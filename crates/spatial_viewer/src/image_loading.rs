@@ -25,7 +25,7 @@ use crate::{
     background_work::{spawn_background, CancelToken, CompletedWork},
     decode_budget::DecodeBudget,
     folders::BillboardGrowth,
-    load_sampling::{cone_probes, load_utility, load_utility_at, Rng, WeightedReservoir},
+    load_sampling::load_utility_at,
     media_decode::{
         billboard_surface_bytes, billboard_surface_to_bevy_image, decode_video_still,
         encode_billboard_surface, fit_image_to_square, open_image_file, BillboardTextureEncoding,
@@ -52,7 +52,6 @@ const COORDINATE_LABEL_FONT_SIZE: f32 = 46.0;
 
 const BILLBOARD_ORIENTATION_MAX_DISTANCE_FACTOR: f32 = 96.0;
 const BILLBOARD_NEAR_VISIBLE_DOT: f32 = -0.15;
-const BILLBOARD_PENDING_FALLBACK_CELL_LIMIT: usize = 64;
 const BILLBOARD_COORDINATE_LABEL_SPAWNS_PER_FRAME: usize = 2;
 const BILLBOARD_RECEIVE_MAX_UPLOADS_PER_FRAME: usize = 8;
 const BILLBOARD_RECEIVE_MAX_SPAWNS_PER_FRAME: usize = 8;
@@ -83,18 +82,18 @@ const BILLBOARD_QUALITY_LOOKAHEAD_SECONDS: f32 = 0.75;
 /// it a fast cruise would place the projected camera far across the catalog
 /// and ask for full quality nearly everywhere.
 const BILLBOARD_QUALITY_LOOKAHEAD_MAX_STEPS: f32 = 12.0;
-/// Populated cells whose points are offered to the sampler per frame. The
-/// walk visits cells in order of the most any point inside them could be
-/// worth, so this bounds the per-frame cost while spending it on the cells
-/// the draw would favour anyway.
+/// Maximum fine spatial cells yielding admissible candidates evaluated per
+/// frame by the best-first search. Branch-and-bound normally proves top-K
+/// optimality in a handful of cells; this bounds work when many nearby cells
+/// admit candidates.
 const BILLBOARD_PENDING_CELLS_PER_FRAME: usize = 192;
-/// Cells the walk may examine per frame, populated or not. Bounds the cost
-/// of crossing empty space in a sparse catalog; the size of the 13-cell cube
-/// the walk used to search.
-const BILLBOARD_PENDING_CELL_LOOKUPS_PER_FRAME: usize = 2_197;
-/// Positions sampled ahead of the camera per frame, beyond what the walk
-/// covered, so the far part of the view is offered to the draw too.
-const BILLBOARD_FAR_PROBES_PER_FRAME: usize = 64;
+/// Higher upper bound on total fine cells scanned per frame, including cells
+/// whose points are all blocked by the budget, so a small admissible image
+/// sitting behind more than [`BILLBOARD_PENDING_CELLS_PER_FRAME`] blocked cells
+/// is not permanently starved while still bounding worst-case per-frame CPU.
+const BILLBOARD_PENDING_SCAN_CELLS_PER_FRAME: usize = 2048;
+/// Fine cells per axis grouped into one coarse cell in [`SpatialPendingIndex`].
+const COARSE_CELL_SPAN: i32 = 4;
 /// How many times more an image must be worth than each resident it would
 /// displace before a decode is started to replace them. See
 /// [`DisplacementBar::ToStart`].
@@ -301,16 +300,42 @@ impl BillboardPoint {
     /// Counts only the image rectangle, which is all the decode encodes: a
     /// portrait image on a square canvas leaves a wide letterbox margin that
     /// is never encoded or uploaded.
+    #[cfg(test)]
     pub fn texture_bytes(&self, format: BillboardTextureFormat) -> usize {
-        estimated_texture_bytes(self.source_size, format)
+        estimated_texture_bytes(self.source_size, format, 0)
+    }
+
+    pub(crate) fn texture_bytes_capped(
+        &self,
+        format: BillboardTextureFormat,
+        max_texture_side: u32,
+    ) -> usize {
+        estimated_texture_bytes(self.source_size, format, max_texture_side)
     }
 }
 
-fn estimated_texture_bytes(size: Option<UVec2>, format: BillboardTextureFormat) -> usize {
-    billboard_surface_bytes(
-        size.unwrap_or(UVec2::splat(BILLBOARD_UNKNOWN_SOURCE_SIDE)),
-        format,
-    )
+fn fitted_source_size(source: UVec2, max_texture_side: u32) -> UVec2 {
+    if max_texture_side == 0 || source.x == 0 || source.y == 0 {
+        return source;
+    }
+    let source_side = source.x.max(source.y);
+    let target_side = source_side.min(max_texture_side.max(1));
+    if target_side == source_side {
+        return source;
+    }
+    let scale = target_side as f32 / source_side as f32;
+    let width = ((source.x as f32 * scale).round() as u32).clamp(1, target_side);
+    let height = ((source.y as f32 * scale).round() as u32).clamp(1, target_side);
+    UVec2::new(width, height)
+}
+
+fn estimated_texture_bytes(
+    size: Option<UVec2>,
+    format: BillboardTextureFormat,
+    max_texture_side: u32,
+) -> usize {
+    let source = size.unwrap_or(UVec2::splat(BILLBOARD_UNKNOWN_SOURCE_SIDE));
+    billboard_surface_bytes(fitted_source_size(source, max_texture_side), format)
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -388,11 +413,20 @@ pub struct ImageLoadingState {
     /// count cannot bound the memory that actually runs out.
     texture_budget_bytes: usize,
     max_in_flight: usize,
-    /// Advanced once per frame so the weighted draw is deterministic per run.
-    sample_seed: u64,
+    /// User-configured resolution cap (`0` = uncapped), synced each scheduling
+    /// frame from [`BillboardControls`] so byte reservations match actual
+    /// decode sizes.
+    max_texture_side: u32,
+    /// Device maximum 2D texture side, synced from [`BillboardTextureEncoding`].
+    device_max_texture_side: u32,
     /// Format decodes encode their surface in, decided once from the
     /// negotiated render device.
     texture_format: BillboardTextureFormat,
+    /// Actual decoded bytes observed for unprobed points (`source_size: None`)
+    /// so a discarded or evicted unprobed image is not re-estimated at the
+    /// provisional default on the next frame. Keyed to the observed visual so
+    /// a path or media revision change drops the stale size.
+    observed_bytes: HashMap<usize, ObservedTextureBytes>,
     last_reported_completed: usize,
     last_upload_count: usize,
     last_upload_bytes: usize,
@@ -405,6 +439,22 @@ pub struct ImageLoadingState {
     /// can be counted as a reload. Cleared with the catalog, because image
     /// ids are only unique within one.
     evicted_ids: HashSet<usize>,
+    /// Suppresses periodic stdout progress summaries during headless
+    /// in-memory benchmarks.
+    #[cfg(test)]
+    quiet_progress_logs: bool,
+    /// Disables the wall-clock `BILLBOARD_RECEIVE_FRAME_BUDGET` guard during
+    /// deterministic in-memory benchmark runs so host CPU jitter cannot alter
+    /// per-frame receive counts.
+    #[cfg(test)]
+    ignore_receive_time_budget: bool,
+}
+
+struct ObservedTextureBytes {
+    visual: BillboardVisual,
+    texture_limit: u32,
+    format: BillboardTextureFormat,
+    bytes: usize,
 }
 
 struct InFlightLoad {
@@ -479,20 +529,38 @@ struct SchedulingView {
 }
 
 impl SchedulingView {
-    /// Offset from the camera to `position`, measured from whichever of the
-    /// current and projected camera positions is nearer to it. Every quality
-    /// and priority decision uses this rather than the raw distance, so an
-    /// image being approached is treated as already close: it is decoded at
-    /// its arrival resolution in one pass instead of landing as a low preview
-    /// that has to be thrown away a moment later.
-    fn approach_offset(self, position: Vec3) -> Vec3 {
-        let current = position - self.position;
-        let projected = position - self.lookahead_position;
-        if projected.length_squared() < current.length_squared() {
-            projected
+    /// Distance from `position` to the camera's approach segment
+    /// `[position, lookahead_position]` and the best alignment with `forward`
+    /// from either endpoint.
+    ///
+    /// Evaluating the segment rather than only the nearer endpoint prevents a
+    /// point directly ahead of the camera from flipping to behind-camera
+    /// alignment once `lookahead_position` passes it during flight.
+    fn approach_distance_and_alignment(self, position: Vec3) -> (f32, f32) {
+        let travel = self.lookahead_position - self.position;
+        let travel_len_sq = travel.length_squared();
+        let closest_on_segment = if travel_len_sq <= f32::EPSILON {
+            self.position
         } else {
-            current
-        }
+            let t = ((position - self.position).dot(travel) / travel_len_sq).clamp(0.0, 1.0);
+            self.position + travel * t
+        };
+        let distance = position.distance(closest_on_segment);
+        let align_from = |origin: Vec3| {
+            let offset = position - origin;
+            let len = offset.length();
+            if len <= f32::EPSILON {
+                1.0
+            } else {
+                (offset / len).dot(self.forward)
+            }
+        };
+        let alignment = if travel_len_sq <= f32::EPSILON {
+            align_from(self.position)
+        } else {
+            align_from(self.position).max(align_from(self.lookahead_position))
+        };
+        (distance, alignment)
     }
 }
 
@@ -504,7 +572,7 @@ pub struct BillboardFacingSnapshot {
 }
 
 /// A pending point identified by where it sits in the index, so it can be
-/// offered to the sampler without being removed and then put back.
+/// evaluated by the candidate search without being removed and then put back.
 #[derive(Clone, Copy)]
 struct PendingCandidate {
     cell: SpatialCell,
@@ -519,53 +587,62 @@ struct SpatialCell {
 }
 
 impl SpatialCell {
-    /// The six cells sharing a face with this one.
-    fn face_neighbours(self) -> [SpatialCell; 6] {
-        let Self { x, y, z } = self;
-        [
-            Self { x: x - 1, y, z },
-            Self { x: x + 1, y, z },
-            Self { x, y: y - 1, z },
-            Self { x, y: y + 1, z },
-            Self { x, y, z: z - 1 },
-            Self { x, y, z: z + 1 },
-        ]
+    fn coarse(self) -> Self {
+        Self {
+            x: self.x.div_euclid(COARSE_CELL_SPAN),
+            y: self.y.div_euclid(COARSE_CELL_SPAN),
+            z: self.z.div_euclid(COARSE_CELL_SPAN),
+        }
     }
 }
 
-/// A cell waiting to be visited by the pending walk, ordered by the most any
-/// point inside it could be worth; ties fall back to the cell so the order
-/// never depends on insertion order.
-struct CellVisit {
-    bound: f32,
-    cell: SpatialCell,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum SearchNodeKind {
+    Coarse(SpatialCell),
+    Fine(SpatialCell),
 }
 
-impl Ord for CellVisit {
+/// A coarse or fine spatial cell waiting to be explored by the branch-and-bound
+/// candidate search, ordered by the maximum utility any point inside it could
+/// achieve. Ties fall back to deterministic node order.
+struct SearchNode {
+    bound: f32,
+    kind: SearchNodeKind,
+}
+
+impl Ord for SearchNode {
     fn cmp(&self, other: &Self) -> Ordering {
         self.bound
             .total_cmp(&other.bound)
-            .then_with(|| other.cell.cmp(&self.cell))
+            .then_with(|| other.kind.cmp(&self.kind))
     }
 }
 
-impl PartialOrd for CellVisit {
+impl PartialOrd for SearchNode {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
 
-impl PartialEq for CellVisit {
+impl PartialEq for SearchNode {
     fn eq(&self, other: &Self) -> bool {
         self.cmp(other) == Ordering::Equal
     }
 }
 
-impl Eq for CellVisit {}
+impl Eq for SearchNode {}
 
-/// Keeps the far-probe stream independent of the reservoir's, which is
-/// seeded with the same per-frame seed.
-const FAR_PROBE_SEED_SALT: u64 = 0x5eed_f00d_cafe_d00d;
+#[derive(Default)]
+struct PendingCell {
+    points: Vec<BillboardPoint>,
+    scored_count: usize,
+}
+
+#[derive(Default)]
+struct CoarsePendingCell {
+    fine_cells: Vec<SpatialCell>,
+    scored_count: usize,
+}
 
 /// Pending-load spatial index for a whole point set, built ahead of a scene
 /// reset (on the catalog load thread) so the reset itself is O(1).
@@ -584,22 +661,18 @@ impl PreparedPendingIndex {
     }
 }
 
-/// Points with no texture yet, bucketed by position so the sampler can offer
-/// the ones near the camera without walking the whole catalog.
+/// Points with no texture yet, organized in a two-level coarse/fine spatial
+/// grid so branch-and-bound search finds the highest-utility admissible
+/// candidates in bounded time regardless of camera position, empty cavities,
+/// or distant outliers.
 pub struct SpatialPendingIndex {
     cell_size: f32,
-    cells: HashMap<SpatialCell, Vec<BillboardPoint>>,
+    cells: HashMap<SpatialCell, PendingCell>,
+    coarse_cells: HashMap<SpatialCell, CoarsePendingCell>,
     slots: HashMap<usize, PendingCandidate>,
     len: usize,
-    /// Smallest and largest cell coordinates ever populated, so the walk
-    /// does not wander into empty space outside the catalog.
-    cell_min: SpatialCell,
-    cell_max: SpatialCell,
-    /// Per-frame scratch for the walk, kept to reuse its allocations.
-    walk_frontier: BinaryHeap<CellVisit>,
-    walk_queued: HashSet<SpatialCell>,
-    /// Cells whose points were offered this frame, by the walk or a probe.
-    walk_offered: HashSet<SpatialCell>,
+    /// Per-frame priority queue scratch, kept to reuse its allocation.
+    walk_heap: BinaryHeap<SearchNode>,
 }
 
 pub fn create_billboard_mesh(meshes: &mut Assets<Mesh>, world_size: f32) -> BillboardMesh {
@@ -633,14 +706,20 @@ impl ImageLoadingState {
             inadmissible_passes: 0,
             texture_budget_bytes,
             max_in_flight: max_in_flight.max(1),
-            sample_seed: 0,
+            max_texture_side: 0,
+            device_max_texture_side: 0,
             texture_format: BillboardTextureFormat::default(),
+            observed_bytes: HashMap::new(),
             last_reported_completed: 0,
             last_upload_count: 0,
             last_upload_bytes: 0,
             encode_tally: SurfaceEncodeTally::default(),
             cache_churn: BillboardCacheChurn::default(),
             evicted_ids: HashSet::new(),
+            #[cfg(test)]
+            quiet_progress_logs: false,
+            #[cfg(test)]
+            ignore_receive_time_budget: false,
         }
     }
 
@@ -668,6 +747,7 @@ impl ImageLoadingState {
         }
         self.failed.clear();
         self.evicted_ids.clear();
+        self.observed_bytes.clear();
         self.completed = CompletedWork::default();
         self.pending_admissible = !self.pending.is_empty();
         self.inadmissible_passes = 0;
@@ -726,6 +806,11 @@ impl ImageLoadingState {
             points_by_id
                 .get(id)
                 .is_some_and(|point| point.visual() == *failed)
+        });
+        self.observed_bytes.retain(|id, observed| {
+            points_by_id.get(id).is_some_and(|point| {
+                point.source_size.is_none() && point.visual() == observed.visual
+            })
         });
         let mut retired = Vec::new();
         self.revised_residents.clear();
@@ -799,6 +884,9 @@ impl ImageLoadingState {
                 });
             }
         }
+        if previous.visual() != visual || next.source_size.is_some() {
+            self.observed_bytes.remove(&id);
+        }
         if let Some(record) = self.loaded.get_mut(&id) {
             if record.visual != visual {
                 self.revised_residents.insert(id);
@@ -807,12 +895,11 @@ impl ImageLoadingState {
             }
             record.point = next.clone();
         } else if next.is_decodable() {
-            if !self.in_flight.contains_key(&id) && !self.failed.contains_key(&id) {
-                if let Some(pending) = self.pending.get_mut(id) {
-                    *pending = next.clone();
-                } else {
-                    self.return_to_pending(next.clone());
-                }
+            if !self.in_flight.contains_key(&id)
+                && !self.failed.contains_key(&id)
+                && !self.pending.replace_in_place(id, next.clone())
+            {
+                self.return_to_pending(next.clone());
             }
         } else if self.pending.remove(id).is_some() {
             self.coverage_revision += 1;
@@ -898,21 +985,74 @@ impl ImageLoadingState {
             .sum()
     }
 
+    /// Effective decoded VRAM cost of `point` under the current format,
+    /// resolution cap, and any previously observed decode size for unprobed
+    /// media.
+    fn point_texture_bytes(&self, point: &BillboardPoint) -> usize {
+        estimate_point_texture_bytes(
+            point,
+            self.max_texture_side,
+            self.device_max_texture_side,
+            self.texture_format,
+            &self.observed_bytes,
+        )
+    }
+
+    /// Committed-byte reduction from evicting resident `image_id` now.
+    ///
+    /// An unreserved resident frees all of its bytes. A reserved displacement
+    /// victim frees only the portion of its bytes exceeding what its reserving
+    /// load needed to cover `incoming`, so cutting the VRAM budget can evict a
+    /// large far reserved resident instead of sacrificing a smaller near
+    /// unreserved one while still avoiding early eviction of victims that
+    /// would free zero committed bytes.
+    fn committed_reduction_if_evicted(&self, image_id: usize) -> usize {
+        let Some(record) = self.loaded.get(&image_id) else {
+            return 0;
+        };
+        let resident_bytes = record.resident_bytes;
+        let mut net_incoming_delta = 0usize;
+        for (in_flight_id, load) in &self.in_flight {
+            if self.loaded.contains_key(in_flight_id) || !load.reserved_victims.contains(&image_id)
+            {
+                continue;
+            }
+            let incoming = self.point_texture_bytes(&load.point);
+            let displaced: usize = load
+                .reserved_victims
+                .iter()
+                .filter_map(|id| self.loaded.get(id))
+                .map(|rec| rec.resident_bytes)
+                .sum();
+            let before = incoming.saturating_sub(displaced);
+            let after = incoming.saturating_sub(displaced.saturating_sub(resident_bytes));
+            net_incoming_delta = net_incoming_delta.saturating_add(after.saturating_sub(before));
+        }
+        resident_bytes.saturating_sub(net_incoming_delta)
+    }
+
     fn committed_with_resident_bytes(&self, resident: usize) -> usize {
-        let first_loads = self
+        // Each in-flight replacement can credit at most its own incoming bytes
+        // from its reserved victims: a small arrival reserving a larger victim
+        // must never manufacture negative net bytes ("phantom free room") while
+        // the victim is still resident, or other arrivals land first and
+        // overshoot the VRAM budget.
+        let net_incoming: usize = self
             .in_flight
             .iter()
-            .filter(|(id, _)| !self.loaded.contains_key(id));
-        let incoming: usize = first_loads
-            .clone()
-            .map(|(_, load)| load.point.texture_bytes(self.texture_format))
+            .filter(|(id, _)| !self.loaded.contains_key(id))
+            .map(|(_, load)| {
+                let incoming = self.point_texture_bytes(&load.point);
+                let displaced: usize = load
+                    .reserved_victims
+                    .iter()
+                    .filter_map(|image_id| self.loaded.get(image_id))
+                    .map(|record| record.resident_bytes)
+                    .sum();
+                incoming.saturating_sub(displaced)
+            })
             .sum();
-        let displaced: usize = first_loads
-            .flat_map(|(_, load)| &load.reserved_victims)
-            .filter_map(|image_id| self.loaded.get(image_id))
-            .map(|record| record.resident_bytes)
-            .sum();
-        (resident + incoming).saturating_sub(displaced)
+        resident.saturating_add(net_incoming)
     }
 
     /// Residents some in-flight load is scheduled to displace.
@@ -977,14 +1117,6 @@ impl ImageLoadingState {
         }
     }
 
-    /// Seed for this frame's weighted draw. Advancing per frame keeps
-    /// selection reproducible for a given run while ensuring successive
-    /// frames do not repeat the same draw from an unchanged candidate set.
-    fn next_sample_seed(&mut self) -> u64 {
-        self.sample_seed = self.sample_seed.wrapping_add(1);
-        self.sample_seed
-    }
-
     /// Records a manually moved position for a loaded billboard so eviction
     /// scoring and a later return to the pending queue keep the new location.
     pub fn update_loaded_position(&mut self, image_id: usize, position: Vec3) {
@@ -1010,7 +1142,7 @@ impl ImageLoadingState {
 
     /// Whether admitting `point` would exceed the VRAM budget.
     fn cache_is_full_for(&self, point: &BillboardPoint) -> bool {
-        self.cache_is_full_for_bytes(point.texture_bytes(self.texture_format))
+        self.cache_is_full_for_bytes(self.point_texture_bytes(point))
     }
 
     fn cache_is_full_for_bytes(&self, bytes: usize) -> bool {
@@ -1096,47 +1228,86 @@ impl ImageLoadingState {
         cancelled
     }
 
-    /// Draws up to `capacity` pending points to decode, removing them from
-    /// the pending index.
-    ///
-    /// Taking points out of the index to offer them would strand the ones not
-    /// drawn, so candidates are referenced by cell and index and only the
-    /// drawn ones are removed.
+    /// Selects up to `capacity` highest-utility admissible pending points to
+    /// decode, removing them from the pending index in descending utility order.
     fn draw_load_candidates(
         &mut self,
         valuation: Valuation,
         capacity: usize,
     ) -> Vec<BillboardPoint> {
-        let seed = self.next_sample_seed();
+        if capacity == 0 || self.pending.is_empty() {
+            return Vec::new();
+        }
         let gate = self.admission_gate(valuation);
-        let mut reservoir = WeightedReservoir::new(capacity, seed);
-        self.pending
-            .offer_candidates(&mut reservoir, valuation, gate, seed);
-        let points = self.pending.take_candidates(reservoir.take());
+        let max_texture_side = self.max_texture_side;
+        let device_max_texture_side = self.device_max_texture_side;
+        let texture_format = self.texture_format;
+        let observed_bytes = &self.observed_bytes;
+        let candidates = self
+            .pending
+            .select_candidates(capacity, valuation, &gate, |point| {
+                estimate_point_texture_bytes(
+                    point,
+                    max_texture_side,
+                    device_max_texture_side,
+                    texture_format,
+                    observed_bytes,
+                )
+            });
+        let points = self.pending.take_candidates(candidates);
         if !points.is_empty() {
             self.coverage_revision += 1;
         }
         points
     }
 
-    /// Which candidates the cache could take right now: any that fit the
-    /// room left, and otherwise only those that clear the bar to start
-    /// displacing the least valuable unreserved resident, which is the first
-    /// a replacement would evict.
+    /// Exact admission gate for this frame: records remaining free bytes and
+    /// the cumulative displacement-floor curve across all unreserved residents
+    /// sorted least-valuable first, so any candidate's exact eligibility for
+    /// its byte size is checked in O(log R).
     fn admission_gate(&self, valuation: Valuation) -> AdmissionGate {
         let reserved = self.reserved_victims();
+        let mut unreserved: Vec<(f32, usize, usize)> = self
+            .loaded
+            .values()
+            .filter(|record| !reserved.contains(&record.point.image_id))
+            .map(|record| {
+                (
+                    valuation.of_point(&record.point),
+                    record.point.image_id,
+                    record.resident_bytes,
+                )
+            })
+            .collect();
+        unreserved.sort_unstable_by(|left, right| {
+            left.0
+                .total_cmp(&right.0)
+                .then_with(|| left.1.cmp(&right.1))
+        });
+        let ratio = DisplacementBar::ToStart.value_ratio();
+        let mut cum_bytes = 0usize;
+        let mut displacement_steps = Vec::with_capacity(unreserved.len());
+        for (value, _, bytes) in unreserved {
+            cum_bytes = cum_bytes.saturating_add(bytes);
+            displacement_steps.push((cum_bytes, value * ratio));
+        }
+        let min_displacement_floor = displacement_steps
+            .first()
+            .map_or(f32::INFINITY, |&(_, floor)| floor);
         AdmissionGate {
+            budget_bytes: self.texture_budget_bytes,
             free_bytes: self
                 .texture_budget_bytes
                 .saturating_sub(self.committed_texture_bytes()),
-            displacement_floor: self
-                .loaded
-                .values()
-                .filter(|record| !reserved.contains(&record.point.image_id))
-                .map(|record| valuation.of_point(&record.point))
-                .fold(f32::INFINITY, f32::min)
-                * DisplacementBar::ToStart.value_ratio(),
+            displacement_steps,
+            min_displacement_floor,
+            has_residents: !self.loaded.is_empty(),
+            #[cfg(test)]
             texture_format: self.texture_format,
+            #[cfg(test)]
+            max_texture_side: self.max_texture_side,
+            #[cfg(test)]
+            device_max_texture_side: self.device_max_texture_side,
         }
     }
 
@@ -1174,7 +1345,7 @@ impl ImageLoadingState {
         bar: DisplacementBar,
     ) -> Option<Vec<usize>> {
         let bytes = match bar {
-            DisplacementBar::ToStart => candidate.texture_bytes(self.texture_format),
+            DisplacementBar::ToStart => self.point_texture_bytes(candidate),
             DisplacementBar::OnArrival(bytes) => bytes,
         };
         let mut excess = self
@@ -1253,11 +1424,50 @@ pub fn schedule_image_loads(
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut cloud: ResMut<PointCloud>,
 ) {
-    let paused = billboard_work_paused(&pause_menu, catalog.as_deref());
+    schedule_image_loads_with_dispatcher(
+        &mut commands,
+        &mut state,
+        &controls,
+        &pause_menu,
+        catalog.as_deref(),
+        &navigation,
+        &view_bounds,
+        *texture_encoding,
+        &mut budget,
+        |point| initial_video_still_seconds(point, &video_still_times),
+        camera_query.single().ok(),
+        &mut images,
+        &mut materials,
+        &mut cloud,
+        start_image_load,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn schedule_image_loads_with_dispatcher(
+    commands: &mut Commands,
+    state: &mut ImageLoadingState,
+    controls: &BillboardControls,
+    pause_menu: &PauseMenuState,
+    catalog: Option<&StartMenuState>,
+    navigation: &NavigationSettings,
+    view_bounds: &ViewBounds,
+    texture_encoding: BillboardTextureEncoding,
+    budget: &mut DecodeBudget,
+    video_still_seconds_for: impl Fn(&BillboardPoint) -> Option<f32>,
+    camera: Option<(&Transform, &FlyCamera)>,
+    images: &mut Assets<Image>,
+    materials: &mut Assets<StandardMaterial>,
+    cloud: &mut PointCloud,
+    mut dispatch: impl FnMut(&mut ImageLoadingState, BillboardPoint, u32, Option<f32>, Vec<usize>),
+) {
+    let paused = billboard_work_paused(pause_menu, catalog);
     if paused && state.effective_budget_override.is_none() {
         return;
     }
     state.texture_format = texture_encoding.format;
+    state.max_texture_side = controls.max_texture_side;
+    state.device_max_texture_side = texture_encoding.max_texture_side;
     let next_budget = state
         .effective_budget_override
         .unwrap_or_else(|| controls.texture_budget_bytes());
@@ -1273,32 +1483,25 @@ pub fn schedule_image_loads(
         return;
     }
 
-    let valuation =
-        state.scheduling_valuation(camera_query.single().ok(), &navigation, &view_bounds);
+    let valuation = state.scheduling_valuation(camera, navigation, view_bounds);
 
     // Free workers held by decodes the camera has put out of reach before
     // this frame's scheduling looks for capacity.
-    state.cancel_unreachable_loads(valuation.view, &view_bounds);
+    state.cancel_unreachable_loads(valuation.view, view_bounds);
 
-    evict_over_cache_limit(
-        &mut commands,
-        &mut state,
-        &mut images,
-        &mut materials,
-        &mut cloud,
-        valuation,
-    );
+    evict_over_cache_limit(commands, state, images, materials, cloud, valuation);
 
     if paused || state.uploads_paused() || state.texture_budget_bytes == 0 {
         return;
     }
 
-    // Fill every free worker from ONE weighted sample over all candidates.
+    // Fill every free worker from ONE deterministic best-first pass over all
+    // pending candidates.
     //
     // Every image is decoded once, at source resolution, so the only work
     // that competes here is points that have never been decoded. They are
-    // scored by how much of the view they occupy, so what gets loaded falls
-    // out of the score rather than out of a ration.
+    // ranked by how much of the view they occupy, so what gets loaded falls
+    // out of utility rather than out of a ration.
     let capacity = state
         .max_in_flight
         .saturating_sub(state.in_flight.len())
@@ -1359,10 +1562,10 @@ pub fn schedule_image_loads(
         if !is_resident {
             started_first_load = true;
         }
-        let texture_limit = billboard_texture_limit(&controls, *texture_encoding, point.is_video);
-        let video_still_seconds = initial_video_still_seconds(&point, &video_still_times);
-        start_image_load(
-            &mut state,
+        let texture_limit = billboard_texture_limit(controls, texture_encoding, point.is_video);
+        let video_still_seconds = video_still_seconds_for(&point);
+        dispatch(
+            state,
             point,
             texture_limit,
             video_still_seconds,
@@ -1561,19 +1764,31 @@ pub fn receive_image_loads(
     let mut spawned_billboards = 0;
     let mut processed_results = 0;
 
+    #[cfg(test)]
+    let ignore_time_budget = state.ignore_receive_time_budget;
+    #[cfg(not(test))]
+    let ignore_time_budget = false;
+
     while uploaded_textures < BILLBOARD_RECEIVE_MAX_UPLOADS_PER_FRAME
         && spawned_billboards < BILLBOARD_RECEIVE_MAX_SPAWNS_PER_FRAME
-        && frame_start.elapsed() < BILLBOARD_RECEIVE_FRAME_BUDGET
+        && (ignore_time_budget || frame_start.elapsed() < BILLBOARD_RECEIVE_FRAME_BUDGET)
     {
         let Some(mut completed) = state.completed.pop_front() else {
             break;
         };
         let completed_bytes = completed
-            .result
+            .uploaded_surface
             .as_ref()
-            .ok()
-            .and_then(|decoded| decoded.surface.as_ref())
-            .map_or(0, |surface| surface.pixels.len());
+            .map(|surface| surface.bytes)
+            .or_else(|| {
+                completed
+                    .result
+                    .as_ref()
+                    .ok()
+                    .and_then(|decoded| decoded.surface.as_ref())
+                    .map(|surface| surface.pixels.len())
+            })
+            .unwrap_or(0);
         if !upload_fits_frame_budget(uploaded_textures, uploaded_bytes, completed_bytes) {
             state.completed.push_front(completed);
             break;
@@ -1646,6 +1861,9 @@ pub fn receive_image_loads(
                 });
                 uploaded_textures += 1;
                 uploaded_bytes += completed_bytes;
+            } else if completed.uploaded_surface.is_some() {
+                uploaded_textures += 1;
+                uploaded_bytes += completed_bytes;
             }
         }
 
@@ -1657,6 +1875,18 @@ pub fn receive_image_loads(
                     .uploaded_surface
                     .as_ref()
                     .map_or(0, |surface| surface.bytes);
+                if point.source_size.is_none() && resident_bytes > 0 {
+                    let format = state.texture_format;
+                    state.observed_bytes.insert(
+                        point.image_id,
+                        ObservedTextureBytes {
+                            visual: point.visual(),
+                            texture_limit: completed.texture_limit,
+                            format,
+                            bytes: resident_bytes,
+                        },
+                    );
+                }
 
                 if let Some(record) = state.loaded.get(&point.image_id) {
                     let entity = record.entity;
@@ -1812,16 +2042,22 @@ pub fn receive_image_loads(
     if completed_count >= state.last_reported_completed + 50
         || (finished_loading_window && completed_count != state.last_reported_completed)
     {
-        println!(
-            "Loaded {} image textures ({} failed, {} in flight, {} pending, {} queued, {:.1}/{:.1} GiB VRAM)",
-            state.loaded.len(),
-            state.failed.len(),
-            state.in_flight.len(),
-            state.pending.len(),
-            state.completed.len(),
-            state.committed_texture_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
-            state.texture_budget_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-        );
+        #[cfg(test)]
+        let quiet = state.quiet_progress_logs;
+        #[cfg(not(test))]
+        let quiet = false;
+        if !quiet {
+            println!(
+                "Loaded {} image textures ({} failed, {} in flight, {} pending, {} queued, {:.1}/{:.1} GiB VRAM)",
+                state.loaded.len(),
+                state.failed.len(),
+                state.in_flight.len(),
+                state.pending.len(),
+                state.completed.len(),
+                state.committed_texture_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
+                state.texture_budget_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            );
+        }
         state.last_reported_completed = completed_count;
     }
 }
@@ -2145,14 +2381,16 @@ fn evict_over_cache_limit(
     if !state.cache_over_limit() {
         return;
     }
-    // A reserved resident's room is already credited to the budget, so
-    // evicting it early would free nothing the budget does not count.
-    let reserved = state.reserved_victims();
+    // Skip residents whose eviction would not reduce committed bytes (i.e. a
+    // reserved victim whose entire size is already credited to cover its
+    // reserving load's incoming size). Oversized reserved victims do reduce
+    // committed bytes and remain eligible so a budget cut evicts far residents
+    // before better near ones.
     for image_id in state.eviction_order(valuation) {
         if !state.cache_over_limit() {
             break;
         }
-        if reserved.contains(&image_id) {
+        if state.committed_reduction_if_evicted(image_id) == 0 {
             continue;
         }
         evict_loaded_billboard(
@@ -2405,21 +2643,10 @@ impl SpatialPendingIndex {
         let mut index = Self {
             cell_size,
             cells: HashMap::new(),
+            coarse_cells: HashMap::new(),
             slots: HashMap::new(),
             len: 0,
-            cell_min: SpatialCell {
-                x: i32::MAX,
-                y: i32::MAX,
-                z: i32::MAX,
-            },
-            cell_max: SpatialCell {
-                x: i32::MIN,
-                y: i32::MIN,
-                z: i32::MIN,
-            },
-            walk_frontier: BinaryHeap::new(),
-            walk_queued: HashSet::new(),
-            walk_offered: HashSet::new(),
+            walk_heap: BinaryHeap::new(),
         };
         for point in points {
             index.insert(point);
@@ -2432,314 +2659,273 @@ impl SpatialPendingIndex {
             return;
         }
         let cell = self.cell_for(point.position);
-        self.cell_min = SpatialCell {
-            x: self.cell_min.x.min(cell.x),
-            y: self.cell_min.y.min(cell.y),
-            z: self.cell_min.z.min(cell.z),
-        };
-        self.cell_max = SpatialCell {
-            x: self.cell_max.x.max(cell.x),
-            y: self.cell_max.y.max(cell.y),
-            z: self.cell_max.z.max(cell.z),
-        };
-        let points = self.cells.entry(cell).or_default();
+        let is_scored = point.score.is_some();
+        let inserted_fine = !self.cells.contains_key(&cell);
+        let entry = self.cells.entry(cell).or_default();
         self.slots.insert(
             point.image_id,
             PendingCandidate {
                 cell,
-                index: points.len(),
+                index: entry.points.len(),
             },
         );
-        points.push(point);
+        entry.points.push(point);
+        if is_scored {
+            entry.scored_count += 1;
+        }
+        let coarse = self.coarse_cells.entry(cell.coarse()).or_default();
+        if inserted_fine {
+            coarse.fine_cells.push(cell);
+        }
+        if is_scored {
+            coarse.scored_count += 1;
+        }
         self.len += 1;
     }
 
-    /// Distance from `origin` to the farthest corner of the populated cell
-    /// range: how far into the catalog the view can reach.
-    fn farthest_cell_distance(&self, origin: Vec3) -> f32 {
-        if self.cell_min.x > self.cell_max.x {
-            return 0.0;
+    fn replace_in_place(&mut self, image_id: usize, next: BillboardPoint) -> bool {
+        let Some(&slot) = self.slots.get(&image_id) else {
+            return false;
+        };
+        let Some(entry) = self.cells.get_mut(&slot.cell) else {
+            return false;
+        };
+        let Some(existing) = entry.points.get_mut(slot.index) else {
+            return false;
+        };
+        let was_scored = existing.score.is_some();
+        let now_scored = next.score.is_some();
+        *existing = next;
+        if was_scored != now_scored {
+            let coarse = self
+                .coarse_cells
+                .get_mut(&slot.cell.coarse())
+                .expect("coarse cell tracks occupied fine cell");
+            if now_scored {
+                entry.scored_count += 1;
+                coarse.scored_count += 1;
+            } else {
+                entry.scored_count = entry.scored_count.saturating_sub(1);
+                coarse.scored_count = coarse.scored_count.saturating_sub(1);
+            }
         }
-        let minimum = Vec3::new(
-            self.cell_min.x as f32,
-            self.cell_min.y as f32,
-            self.cell_min.z as f32,
-        ) * self.cell_size;
-        let maximum = Vec3::new(
-            (self.cell_max.x + 1) as f32,
-            (self.cell_max.y + 1) as f32,
-            (self.cell_max.z + 1) as f32,
-        ) * self.cell_size;
-        let farthest = Vec3::new(
-            if origin.x - minimum.x > maximum.x - origin.x {
-                minimum.x
-            } else {
-                maximum.x
-            },
-            if origin.y - minimum.y > maximum.y - origin.y {
-                minimum.y
-            } else {
-                maximum.y
-            },
-            if origin.z - minimum.z > maximum.z - origin.z {
-                minimum.z
-            } else {
-                maximum.z
-            },
-        );
-        farthest.distance(origin)
+        true
     }
 
-    fn contains_cell_range(&self, cell: SpatialCell) -> bool {
-        (self.cell_min.x..=self.cell_max.x).contains(&cell.x)
-            && (self.cell_min.y..=self.cell_max.y).contains(&cell.y)
-            && (self.cell_min.z..=self.cell_max.z).contains(&cell.z)
-    }
-
-    /// The most [`candidate_value`] could be for any point inside `cell`:
+    /// The most [`Valuation::of_point`] could be for any point inside `cell`:
     /// the utility at the cell's nearest distance and its best alignment
     /// with the view, from whichever camera position is more favourable;
     /// zero when the whole cell is beyond the render boundary.
+    #[cfg(test)]
     fn cell_value_bound(&self, cell: SpatialCell, valuation: Valuation) -> f32 {
-        let Valuation {
-            view,
-            bounds,
-            reference_distance,
-            ..
-        } = valuation;
         let minimum = Vec3::new(cell.x as f32, cell.y as f32, cell.z as f32) * self.cell_size;
         let maximum = minimum + Vec3::splat(self.cell_size);
-        // Clamping gives the cell's nearest point on every axis at once, so
-        // if even it is beyond the boundary, every point in the cell is.
-        if bounds.is_beyond(view.position, view.position.clamp(minimum, maximum)) {
-            return 0.0;
-        }
-        let centre = (minimum + maximum) * 0.5;
-        let radius = self.cell_size * 3f32.sqrt() * 0.5;
-        let bound_from = |origin: Vec3| {
-            let nearest = origin.clamp(minimum, maximum).distance(origin);
-            let to_centre = centre - origin;
-            let centre_distance = to_centre.length();
-            if centre_distance <= radius {
-                return load_utility_at(nearest, 1.0, reference_distance);
-            }
-            // The cell lies inside a cone of half-angle asin(radius /
-            // distance) around its centre, so its best alignment is the
-            // centre's angle to the view axis less that half-angle.
-            let sin_spread = radius / centre_distance;
-            let cos_spread = (1.0 - sin_spread * sin_spread).sqrt();
-            let cos_centre = to_centre.dot(view.forward) / centre_distance;
-            let sin_centre = (1.0 - cos_centre * cos_centre).max(0.0).sqrt();
-            let best_alignment = if cos_centre >= cos_spread {
-                1.0
-            } else {
-                cos_centre * cos_spread + sin_centre * sin_spread
-            };
-            load_utility_at(nearest, best_alignment, reference_distance)
-        };
-        bound_from(view.position).max(bound_from(view.lookahead_position))
-            * valuation.max_score_multiplier()
+        box_value_bound(minimum, maximum, true, valuation)
     }
 
-    /// Offers pending points to the sampler, walking cells in order of the
-    /// most any point inside them could be worth.
+    /// Finds up to `capacity` highest-utility admissible pending candidates
+    /// using best-first branch-and-bound over occupied coarse and fine cells.
     ///
-    /// Points are offered by reference (cell plus index) rather than removed:
-    /// a removed candidate that lost the draw would have to be reinserted,
-    /// and reinsertion invalidates the indices of everything offered after
-    /// it. Only the drawn points are taken, in [`Self::take_candidates`].
+    /// Because every occupied coarse cell is seeded directly, this works
+    /// identically whether the camera sits inside the cloud, outside its
+    /// bounding box, in an empty cavity between clusters, or on a 2D plane.
     ///
-    /// The walk is what keeps this affordable on a large catalog. It is a
-    /// best-first flood from the camera's cell: each step visits the queued
-    /// cell with the highest [`Self::cell_value_bound`] and queues its
-    /// neighbours. The utility falls slowly ahead and fast behind, so the
-    /// visited region stretches out along the view instead of being a cube
-    /// around the camera, and the [`BILLBOARD_PENDING_CELLS_PER_FRAME`]
-    /// budget goes to the cells the draw would favour.
-    ///
-    /// The budget still ends the walk a few widths out in a dense catalog,
-    /// while the utility gives everything farther along the view a real
-    /// share. That far part is sampled rather than walked:
-    /// [`BILLBOARD_FAR_PROBES_PER_FRAME`] positions drawn by [`cone_probes`]
-    /// each offer the points of the cell they land in, weighted by their
-    /// value over the chance that cell was probed. A cell probed one frame
-    /// in a hundred is offered at a hundred times its value, so across
-    /// frames the draw follows the utility the whole way out.
-    ///
-    /// Candidates `gate` rules out are not offered at all, and a cell holding
-    /// only those does not count against the budget: with the cache full, a
-    /// draw spent on an image that cannot displace anything does no work.
-    fn offer_candidates(
+    /// When a higher-utility candidate cannot fit in remaining free room and
+    /// cannot displace residents (`AdmissionKind::Blocked`), its value raises
+    /// a `slack_floor` (`max_blocked / ToStart_ratio`) so low-value distant
+    /// images never pour into fragmentation slack only to be immediately
+    /// evicted on the next arrival.
+    fn select_candidates(
         &mut self,
-        reservoir: &mut WeightedReservoir<LoadCandidate>,
+        capacity: usize,
         valuation: Valuation,
-        gate: AdmissionGate,
-        seed: u64,
-    ) {
-        let Valuation {
-            view,
-            reference_distance,
-            ..
-        } = valuation;
-        if self.cells.is_empty() {
-            return;
+        gate: &AdmissionGate,
+        point_bytes: impl Fn(&BillboardPoint) -> usize,
+    ) -> Vec<LoadCandidate> {
+        if capacity == 0 || self.cells.is_empty() {
+            return Vec::new();
         }
 
-        let mut frontier = std::mem::take(&mut self.walk_frontier);
-        let mut queued = std::mem::take(&mut self.walk_queued);
-        let mut offered = std::mem::take(&mut self.walk_offered);
-        frontier.clear();
-        queued.clear();
-        offered.clear();
-        for start in [
-            self.cell_for(view.position),
-            self.cell_for(view.lookahead_position),
-        ] {
-            if queued.insert(start) {
-                frontier.push(CellVisit {
-                    bound: self.cell_value_bound(start, valuation),
-                    cell: start,
+        let mut heap = std::mem::take(&mut self.walk_heap);
+        heap.clear();
+
+        let coarse_span = self.cell_size * COARSE_CELL_SPAN as f32;
+        let initial_floor = if gate.free_bytes == 0 {
+            gate.min_displacement_floor
+        } else {
+            0.0
+        };
+        for (&coarse_cell, entry) in &self.coarse_cells {
+            let minimum = Vec3::new(
+                coarse_cell.x as f32,
+                coarse_cell.y as f32,
+                coarse_cell.z as f32,
+            ) * coarse_span;
+            let maximum = minimum + Vec3::splat(coarse_span);
+            let bound = box_value_bound(minimum, maximum, entry.scored_count > 0, valuation);
+            if bound > initial_floor {
+                heap.push(SearchNode {
+                    bound,
+                    kind: SearchNodeKind::Coarse(coarse_cell),
                 });
             }
         }
 
-        let mut lookups = 0;
-        let mut cells_offered = 0;
-        let mut offers = Vec::new();
-        while let Some(CellVisit { cell, .. }) = frontier.pop() {
-            lookups += 1;
-            offered.insert(cell);
-            if let Some(points) = self.cells.get(&cell) {
-                let offers_before = offers.len();
-                for (index, point) in points.iter().enumerate() {
-                    let value = valuation.of_point(point);
-                    if value <= 0.0 || !gate.admits(point, value) {
-                        continue;
-                    }
-                    offers.push((
-                        value,
-                        LoadCandidate {
-                            candidate: PendingCandidate { cell, index },
-                        },
-                    ));
-                }
-                if offers.len() > offers_before {
-                    cells_offered += 1;
-                }
-            }
-            if cells_offered >= BILLBOARD_PENDING_CELLS_PER_FRAME
-                || lookups >= BILLBOARD_PENDING_CELL_LOOKUPS_PER_FRAME
-            {
+        // Top-`capacity` selected candidates, kept sorted by (value DESC, image_id ASC).
+        let mut selected: Vec<(f32, usize, bool, PendingCandidate)> =
+            Vec::with_capacity(capacity + 1);
+        let mut max_blocked_value = 0.0f32;
+        let mut slack_floor = 0.0f32;
+        let mut admissible_cells_visited = 0usize;
+        let mut total_fine_cells_visited = 0usize;
+
+        while let Some(top) = heap.peek() {
+            let stop_bound = if selected.len() >= capacity {
+                selected[capacity - 1].0
+            } else if gate.free_bytes == 0 {
+                gate.min_displacement_floor
+            } else if max_blocked_value > 0.0 {
+                slack_floor.min(gate.min_displacement_floor)
+            } else {
+                0.0
+            };
+            if top.bound <= stop_bound {
                 break;
             }
-            for neighbour in cell.face_neighbours() {
-                if self.contains_cell_range(neighbour) && queued.insert(neighbour) {
-                    frontier.push(CellVisit {
-                        bound: self.cell_value_bound(neighbour, valuation),
-                        cell: neighbour,
-                    });
-                }
-            }
-        }
-
-        let cell_volume = self.cell_size.powi(3);
-        let mut rng = Rng::new(seed ^ FAR_PROBE_SEED_SALT);
-        let far = self.farthest_cell_distance(view.position);
-        for probe in cone_probes(
-            view.position,
-            view.forward,
-            reference_distance.max(1.0),
-            far,
-            BILLBOARD_FAR_PROBES_PER_FRAME,
-            &mut rng,
-        ) {
-            let cell = self.cell_for(probe.position);
-            if !offered.insert(cell) {
-                continue;
-            }
-            let Some(points) = self.cells.get(&cell) else {
-                continue;
-            };
-            // Chance that at least one of this frame's probes lands in the
-            // cell, taking the density as constant across it.
-            let probed = 1.0
-                - (-(BILLBOARD_FAR_PROBES_PER_FRAME as f32) * cell_volume * probe.density).exp();
-            if probed <= 0.0 {
-                continue;
-            }
-            for (index, point) in points.iter().enumerate() {
-                let value = valuation.of_point(point);
-                if value <= 0.0 || !gate.admits(point, value) {
-                    continue;
-                }
-                offers.push((
-                    value / probed,
-                    LoadCandidate {
-                        candidate: PendingCandidate { cell, index },
-                    },
-                ));
-            }
-        }
-        self.walk_frontier = frontier;
-        self.walk_queued = queued;
-        self.walk_offered = offered;
-
-        // A sparse streamed catalog can leave the camera with no populated
-        // cell nearby; sample a bounded slice of the rest so those points are
-        // still reachable rather than waiting for the camera to arrive.
-        if offers.is_empty() {
-            let cells = self
-                .cells
-                .keys()
-                .copied()
-                .take(BILLBOARD_PENDING_FALLBACK_CELL_LIMIT)
-                .collect::<Vec<_>>();
-            for cell in cells {
-                let Some(points) = self.cells.get(&cell) else {
-                    continue;
-                };
-                for (index, point) in points.iter().enumerate() {
-                    let value = valuation.of_point(point);
-                    if value <= 0.0 || !gate.admits(point, value) {
+            let node = heap.pop().expect("peeked node exists");
+            match node.kind {
+                SearchNodeKind::Coarse(coarse_cell) => {
+                    let Some(coarse) = self.coarse_cells.get(&coarse_cell) else {
                         continue;
+                    };
+                    for &fine_cell in &coarse.fine_cells {
+                        let Some(entry) = self.cells.get(&fine_cell) else {
+                            continue;
+                        };
+                        let minimum =
+                            Vec3::new(fine_cell.x as f32, fine_cell.y as f32, fine_cell.z as f32)
+                                * self.cell_size;
+                        let maximum = minimum + Vec3::splat(self.cell_size);
+                        let bound =
+                            box_value_bound(minimum, maximum, entry.scored_count > 0, valuation);
+                        if bound > stop_bound {
+                            heap.push(SearchNode {
+                                bound,
+                                kind: SearchNodeKind::Fine(fine_cell),
+                            });
+                        }
                     }
-                    offers.push((
-                        value,
-                        LoadCandidate {
-                            candidate: PendingCandidate { cell, index },
-                        },
-                    ));
+                }
+                SearchNodeKind::Fine(fine_cell) => {
+                    let Some(entry) = self.cells.get(&fine_cell) else {
+                        continue;
+                    };
+                    total_fine_cells_visited += 1;
+                    let mut cell_admitted = false;
+                    for (index, point) in entry.points.iter().enumerate() {
+                        let value = valuation.of_point(point);
+                        if value <= 0.0 {
+                            continue;
+                        }
+                        let bytes = point_bytes(point);
+                        match gate.classify(bytes, value) {
+                            AdmissionKind::Blocked => {
+                                if gate.has_residents
+                                    && bytes <= gate.budget_bytes
+                                    && value > max_blocked_value
+                                {
+                                    max_blocked_value = value;
+                                    slack_floor =
+                                        max_blocked_value / DisplacementBar::ToStart.value_ratio();
+                                    selected.retain(|&(v, _, via_free, _)| {
+                                        !via_free || v >= slack_floor
+                                    });
+                                }
+                            }
+                            AdmissionKind::FreeRoom => {
+                                if value >= slack_floor {
+                                    cell_admitted = true;
+                                    insert_top_k(
+                                        &mut selected,
+                                        capacity,
+                                        (
+                                            value,
+                                            point.image_id,
+                                            true,
+                                            PendingCandidate {
+                                                cell: fine_cell,
+                                                index,
+                                            },
+                                        ),
+                                    );
+                                }
+                            }
+                            AdmissionKind::Displacement => {
+                                cell_admitted = true;
+                                insert_top_k(
+                                    &mut selected,
+                                    capacity,
+                                    (
+                                        value,
+                                        point.image_id,
+                                        false,
+                                        PendingCandidate {
+                                            cell: fine_cell,
+                                            index,
+                                        },
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                    if cell_admitted {
+                        admissible_cells_visited += 1;
+                    }
+                    if admissible_cells_visited >= BILLBOARD_PENDING_CELLS_PER_FRAME
+                        || total_fine_cells_visited >= BILLBOARD_PENDING_SCAN_CELLS_PER_FRAME
+                    {
+                        break;
+                    }
                 }
             }
         }
 
-        for (value, candidate) in offers {
-            reservoir.offer(value, candidate);
-        }
+        self.walk_heap = heap;
+        selected
+            .into_iter()
+            .map(|(_, _, _, candidate)| LoadCandidate { candidate })
+            .collect()
     }
 
-    /// Removes the drawn points from the index and returns them.
+    /// Removes the selected points from the index and returns them in their
+    /// original priority order (highest utility first).
     ///
     /// Removal is `swap_remove`, which moves a cell's last point into the
     /// vacated slot, so within each cell the highest index is taken first and
     /// every remaining index in the batch stays valid.
-    fn take_candidates(&mut self, mut candidates: Vec<LoadCandidate>) -> Vec<BillboardPoint> {
-        candidates.sort_by(|left, right| {
-            left.candidate
-                .cell
-                .cmp(&right.candidate.cell)
-                .then_with(|| right.candidate.index.cmp(&left.candidate.index))
+    fn take_candidates(&mut self, candidates: Vec<LoadCandidate>) -> Vec<BillboardPoint> {
+        let mut indexed: Vec<(usize, PendingCandidate)> = candidates
+            .into_iter()
+            .enumerate()
+            .map(|(rank, LoadCandidate { candidate })| (rank, candidate))
+            .collect();
+        indexed.sort_by(|(_, left), (_, right)| {
+            left.cell
+                .cmp(&right.cell)
+                .then_with(|| right.index.cmp(&left.index))
         });
-        let mut points = Vec::with_capacity(candidates.len());
-        for LoadCandidate { candidate } in candidates {
-            points.push(self.take_slot(candidate));
+        let mut taken: Vec<(usize, BillboardPoint)> = Vec::with_capacity(indexed.len());
+        for (rank, candidate) in indexed {
+            taken.push((rank, self.take_slot(candidate)));
         }
-        points
+        taken.sort_unstable_by_key(|(rank, _)| *rank);
+        taken.into_iter().map(|(_, point)| point).collect()
     }
 
+    #[cfg(test)]
     fn get_mut(&mut self, image_id: usize) -> Option<&mut BillboardPoint> {
         let slot = self.slots.get(&image_id)?;
-        self.cells.get_mut(&slot.cell)?.get_mut(slot.index)
+        self.cells.get_mut(&slot.cell)?.points.get_mut(slot.index)
     }
 
     fn remove(&mut self, image_id: usize) -> Option<BillboardPoint> {
@@ -2748,13 +2934,32 @@ impl SpatialPendingIndex {
     }
 
     fn take_slot(&mut self, slot: PendingCandidate) -> BillboardPoint {
-        let points = self.cells.get_mut(&slot.cell).expect("indexed cell");
-        let point = points.swap_remove(slot.index);
-        if let Some(moved) = points.get(slot.index) {
+        let entry = self.cells.get_mut(&slot.cell).expect("indexed cell");
+        let point = entry.points.swap_remove(slot.index);
+        if let Some(moved) = entry.points.get(slot.index) {
             self.slots.insert(moved.image_id, slot);
         }
-        if points.is_empty() {
+        let was_scored = point.score.is_some();
+        if was_scored {
+            entry.scored_count = entry.scored_count.saturating_sub(1);
+        }
+        let became_empty = entry.points.is_empty();
+        if became_empty {
             self.cells.remove(&slot.cell);
+        }
+        let coarse_key = slot.cell.coarse();
+        if let Some(coarse) = self.coarse_cells.get_mut(&coarse_key) {
+            if was_scored {
+                coarse.scored_count = coarse.scored_count.saturating_sub(1);
+            }
+            if became_empty {
+                if let Some(pos) = coarse.fine_cells.iter().position(|c| *c == slot.cell) {
+                    coarse.fine_cells.swap_remove(pos);
+                }
+                if coarse.fine_cells.is_empty() {
+                    self.coarse_cells.remove(&coarse_key);
+                }
+            }
         }
         self.slots.remove(&point.image_id);
         self.len -= 1;
@@ -2762,10 +2967,12 @@ impl SpatialPendingIndex {
     }
 
     fn cell_for(&self, position: Vec3) -> SpatialCell {
+        const MAX_COORD: f32 = (i32::MAX / (COARSE_CELL_SPAN * 2)) as f32;
+        let to_coord = |v: f32| (v / self.cell_size).floor().clamp(-MAX_COORD, MAX_COORD) as i32;
         SpatialCell {
-            x: (position.x / self.cell_size).floor() as i32,
-            y: (position.y / self.cell_size).floor() as i32,
-            z: (position.z / self.cell_size).floor() as i32,
+            x: to_coord(position.x),
+            y: to_coord(position.y),
+            z: to_coord(position.z),
         }
     }
 
@@ -2777,7 +2984,7 @@ impl SpatialPendingIndex {
     fn positions(&self) -> impl Iterator<Item = Vec3> + '_ {
         self.cells
             .values()
-            .flat_map(|points| points.iter().map(|point| point.position))
+            .flat_map(|cell| cell.points.iter().map(|point| point.position))
     }
 
     fn is_empty(&self) -> bool {
@@ -2785,19 +2992,116 @@ impl SpatialPendingIndex {
     }
 }
 
+fn box_value_bound(minimum: Vec3, maximum: Vec3, has_scored: bool, valuation: Valuation) -> f32 {
+    let Valuation {
+        view,
+        bounds,
+        reference_distance,
+        ..
+    } = valuation;
+    // Clamping gives the box's nearest point on every axis at once, so
+    // if even it is beyond the boundary, every point in the box is.
+    if bounds.is_beyond(view.position, view.position.clamp(minimum, maximum)) {
+        return 0.0;
+    }
+    let centre = (minimum + maximum) * 0.5;
+    let radius = (maximum - minimum).length() * 0.5;
+    let best_alignment_from = |origin: Vec3| {
+        let to_centre = centre - origin;
+        let centre_distance = to_centre.length();
+        if centre_distance <= radius {
+            return 1.0;
+        }
+        // The box lies inside a cone of half-angle asin(radius /
+        // distance) around its centre, so its best alignment is the
+        // centre's angle to the view axis less that half-angle.
+        let sin_spread = radius / centre_distance;
+        let cos_spread = (1.0 - sin_spread * sin_spread).sqrt();
+        let cos_centre = to_centre.dot(view.forward) / centre_distance;
+        let sin_centre = (1.0 - cos_centre * cos_centre).max(0.0).sqrt();
+        if cos_centre >= cos_spread {
+            1.0
+        } else {
+            cos_centre * cos_spread + sin_centre * sin_spread
+        }
+    };
+    let seg_min = view.position.min(view.lookahead_position);
+    let seg_max = view.position.max(view.lookahead_position);
+    let gap = (minimum - seg_max).max(seg_min - maximum).max(Vec3::ZERO);
+    let nearest = gap.length();
+    let best_alignment =
+        best_alignment_from(view.position).max(best_alignment_from(view.lookahead_position));
+    let score_multiplier = if has_scored {
+        valuation.max_score_multiplier()
+    } else {
+        1.0
+    };
+    load_utility_at(nearest, best_alignment, reference_distance) * score_multiplier
+}
+
+fn insert_top_k(
+    selected: &mut Vec<(f32, usize, bool, PendingCandidate)>,
+    capacity: usize,
+    item: (f32, usize, bool, PendingCandidate),
+) {
+    let cmp = |a: &(f32, usize, bool, PendingCandidate),
+               b: &(f32, usize, bool, PendingCandidate)| {
+        b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1))
+    };
+    if selected.len() >= capacity && cmp(&item, &selected[capacity - 1]) != Ordering::Less {
+        return;
+    }
+    let pos = selected
+        .iter()
+        .position(|existing| cmp(&item, existing) == Ordering::Less)
+        .unwrap_or(selected.len());
+    selected.insert(pos, item);
+    if selected.len() > capacity {
+        selected.truncate(capacity);
+    }
+}
+
+fn axis_robust_span(values: &mut [f32]) -> f32 {
+    if values.len() < 2 {
+        return 0.0;
+    }
+    let lo_idx = values.len() / 20;
+    let hi_idx = values.len().saturating_sub(1).saturating_sub(lo_idx);
+    let (_, lo, _) = values.select_nth_unstable_by(lo_idx, f32::total_cmp);
+    let lo = *lo;
+    let (_, hi, _) = values.select_nth_unstable_by(hi_idx, f32::total_cmp);
+    let hi = *hi;
+    (hi - lo).max(0.0)
+}
+
 fn pending_cell_size(points: &[BillboardPoint]) -> f32 {
     if points.len() <= 1 {
         return 1.0;
     }
 
-    let mut min = points[0].position;
-    let mut max = points[0].position;
-    for point in points.iter().skip(1) {
-        min = min.min(point.position);
-        max = max.max(point.position);
+    // Use the 5th-to-95th percentile span per axis so a few distant outliers do
+    // not blow up `cell_size` and collapse dense clusters into a single cell.
+    let mut xs: Vec<f32> = points.iter().map(|p| p.position.x).collect();
+    let mut ys: Vec<f32> = points.iter().map(|p| p.position.y).collect();
+    let mut zs: Vec<f32> = points.iter().map(|p| p.position.z).collect();
+    let robust_extent = axis_robust_span(&mut xs)
+        .max(axis_robust_span(&mut ys))
+        .max(axis_robust_span(&mut zs));
+
+    let max_extent = if robust_extent > 1e-3 {
+        robust_extent
+    } else {
+        let mut min = points[0].position;
+        let mut max = points[0].position;
+        for point in points.iter().skip(1) {
+            min = min.min(point.position);
+            max = max.max(point.position);
+        }
+        let extent = max - min;
+        extent.x.max(extent.y).max(extent.z)
     }
-    let extent = max - min;
-    let max_extent = extent.x.max(extent.y).max(extent.z).max(1.0);
+    .max(1.0);
+
     let target_cells_per_axis = (points.len() as f32).cbrt().ceil().max(1.0);
     (max_extent / target_cells_per_axis).max(1.0)
 }
@@ -2845,32 +3149,68 @@ fn billboard_texture_limit(
     encoding: BillboardTextureEncoding,
     is_video: bool,
 ) -> u32 {
+    billboard_texture_limit_for(
+        controls.max_texture_side,
+        encoding.max_texture_side,
+        is_video,
+    )
+}
+
+fn billboard_texture_limit_for(
+    max_texture_side: u32,
+    device_max_texture_side: u32,
+    is_video: bool,
+) -> u32 {
     let requested = if is_video {
-        if controls.max_texture_side == 0 {
+        if max_texture_side == 0 {
             BILLBOARD_VIDEO_TEXTURE_SIDE
         } else {
-            controls.max_texture_side.min(BILLBOARD_VIDEO_TEXTURE_SIDE)
+            max_texture_side.min(BILLBOARD_VIDEO_TEXTURE_SIDE)
         }
     } else {
-        controls.max_texture_side
+        max_texture_side
     };
     // `0` means source resolution, which the device limit still bounds: the
     // whole image is one texture now, so a source larger than
     // `max_texture_dimension_2d` would be rejected outright by wgpu rather
     // than merely look wrong.
-    if requested == 0 {
-        encoding.max_texture_side
+    if device_max_texture_side == 0 {
+        requested
+    } else if requested == 0 {
+        device_max_texture_side
     } else {
-        requested.min(encoding.max_texture_side)
+        requested.min(device_max_texture_side)
     }
 }
 
-/// Weight of a candidate at `position`: its [`load_utility`], measured from
-/// whichever of the camera's current and projected position is nearer, so
-/// an image being flown toward is weighted as though already close.
+fn estimate_point_texture_bytes(
+    point: &BillboardPoint,
+    max_texture_side: u32,
+    device_max_texture_side: u32,
+    texture_format: BillboardTextureFormat,
+    observed_bytes: &HashMap<usize, ObservedTextureBytes>,
+) -> usize {
+    let limit =
+        billboard_texture_limit_for(max_texture_side, device_max_texture_side, point.is_video);
+    if point.source_size.is_none() {
+        if let Some(observed) = observed_bytes.get(&point.image_id) {
+            if observed.texture_limit == limit
+                && observed.format == texture_format
+                && observed.visual == point.visual()
+            {
+                return observed.bytes;
+            }
+        }
+    }
+    point.texture_bytes_capped(texture_format, limit)
+}
+
+/// Weight of a candidate at `position`: its [`load_utility_at`], measured from
+/// the closest point along the camera's approach segment to its lookahead
+/// position, so an image being flown toward is weighted as though already close.
 ///
 /// Returns exactly zero outside the render boundary. That is not a cap on how
-/// far the sampler may reach — it is the fact that those points are hidden
+/// far candidate search may reach — it is the fact that those points are hidden
 /// behind the opaque boundary walls and cannot be seen at any quality, so
 /// decoding one could never show the user anything. Every point that *is*
 /// rendered keeps a non-zero weight, however small.
@@ -2883,11 +3223,8 @@ fn candidate_value(
     if view_bounds.is_beyond(view.position, position) {
         return 0.0;
     }
-    load_utility(
-        view.approach_offset(position),
-        view.forward,
-        reference_distance,
-    )
+    let (distance, alignment) = view.approach_distance_and_alignment(position);
+    load_utility_at(distance, alignment, reference_distance)
 }
 
 /// What a billboard is worth to the cache this frame, combining its
@@ -2928,16 +3265,31 @@ fn score_priority_multiplier(score: Option<f32>, any_scored: bool) -> f32 {
     crate::scores::normalized_score(score).map_or(1.0, |score| 1.0 + 15.0 * score)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AdmissionKind {
+    FreeRoom,
+    Displacement,
+    Blocked,
+}
+
 /// Which pending points the cache could take this frame. See
 /// [`ImageLoadingState::admission_gate`].
-#[derive(Clone, Copy)]
 struct AdmissionGate {
+    budget_bytes: usize,
     free_bytes: usize,
-    /// The value a candidate must exceed to start displacing the least
-    /// valuable resident; `INFINITY` with none resident, when only a point
-    /// that fits can be taken.
-    displacement_floor: f32,
+    /// Prefix sums `(cumulative_freed_bytes, victim_value * ToStart_ratio)`
+    /// over unreserved residents in ascending value order.
+    displacement_steps: Vec<(usize, f32)>,
+    /// Lowest displacement floor across all unreserved residents (`INFINITY`
+    /// when none exist).
+    min_displacement_floor: f32,
+    has_residents: bool,
+    #[cfg(test)]
     texture_format: BillboardTextureFormat,
+    #[cfg(test)]
+    max_texture_side: u32,
+    #[cfg(test)]
+    device_max_texture_side: u32,
 }
 
 impl AdmissionGate {
@@ -2945,25 +3297,53 @@ impl AdmissionGate {
     #[cfg(test)]
     fn open() -> Self {
         Self {
+            budget_bytes: usize::MAX,
             free_bytes: usize::MAX,
-            displacement_floor: f32::NEG_INFINITY,
+            displacement_steps: Vec::new(),
+            min_displacement_floor: f32::NEG_INFINITY,
+            has_residents: false,
             texture_format: BillboardTextureFormat::default(),
+            max_texture_side: 0,
+            device_max_texture_side: 0,
         }
     }
 
+    fn classify(&self, bytes: usize, value: f32) -> AdmissionKind {
+        if bytes <= self.free_bytes {
+            return AdmissionKind::FreeRoom;
+        }
+        if value <= self.min_displacement_floor {
+            return AdmissionKind::Blocked;
+        }
+        let excess = bytes - self.free_bytes;
+        let idx = self
+            .displacement_steps
+            .partition_point(|&(cum, _)| cum < excess);
+        if let Some(&(_, floor)) = self.displacement_steps.get(idx) {
+            if value > floor {
+                return AdmissionKind::Displacement;
+            }
+        }
+        AdmissionKind::Blocked
+    }
+
+    #[cfg(test)]
     fn admits(&self, point: &BillboardPoint, value: f32) -> bool {
-        point.texture_bytes(self.texture_format) <= self.free_bytes
-            || value > self.displacement_floor
+        let limit = billboard_texture_limit_for(
+            self.max_texture_side,
+            self.device_max_texture_side,
+            point.is_video,
+        );
+        let bytes = point.texture_bytes_capped(self.texture_format, limit);
+        self.classify(bytes, value) != AdmissionKind::Blocked
     }
 }
 
 /// Whether admitting `candidate` in place of `resident` improves the cache.
 ///
-/// This is what bounds the sampler's tail without a cap: a far point that
-/// wins an unlikely draw still has to be worth more than the worst resident
-/// to displace it. When it is not, the decode is skipped and the point is
-/// returned to the pending index, so an improbable draw costs one comparison
-/// rather than a wasted decode and an evicted near billboard.
+/// Enforces hysteresis between starting a replacement decode (`ToStart`) and
+/// committing it on arrival (`OnArrival`), so minor valuation noise or stale
+/// in-flight work cannot churn residents back and forth.
 fn replacement_improves_cache(
     candidate: &BillboardPoint,
     resident: &LoadedBillboardRecord,
@@ -3049,6 +3429,134 @@ fn axis_vector(axis: BillboardFacingAxis) -> Vec3 {
         BillboardFacingAxis::Y => Vec3::Y,
         BillboardFacingAxis::Z => Vec3::Z,
         BillboardFacingAxis::All => unreachable!("all-axes billboards do not use a locked axis"),
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct SimulatedCompletion {
+    pub(crate) point: BillboardPoint,
+    pub(crate) texture_limit: u32,
+    pub(crate) cancel: CancelToken,
+    pub(crate) decoded_side: u32,
+    pub(crate) decoded_width: u32,
+    pub(crate) decoded_height: u32,
+    pub(crate) resident_bytes: usize,
+}
+
+#[cfg(test)]
+impl ImageLoadingState {
+    pub(crate) fn set_quiet_progress_logs(&mut self, quiet: bool) {
+        self.quiet_progress_logs = quiet;
+    }
+
+    pub(crate) fn set_ignore_receive_time_budget(&mut self, ignore: bool) {
+        self.ignore_receive_time_budget = ignore;
+    }
+
+    pub(crate) fn set_texture_format(&mut self, format: BillboardTextureFormat) {
+        self.texture_format = format;
+    }
+
+    pub(crate) fn register_simulated_in_flight(
+        &mut self,
+        point: BillboardPoint,
+        texture_limit: u32,
+        reserved_victims: Vec<usize>,
+    ) -> CancelToken {
+        let cancel = CancelToken::new();
+        self.in_flight.insert(
+            point.image_id,
+            InFlightLoad {
+                point,
+                texture_limit,
+                cancel: cancel.clone(),
+                reserved_victims,
+            },
+        );
+        cancel
+    }
+
+    pub(crate) fn push_simulated_completion(
+        &mut self,
+        completion: SimulatedCompletion,
+        images: &mut Assets<Image>,
+        materials: &mut Assets<StandardMaterial>,
+    ) {
+        let SimulatedCompletion {
+            point,
+            texture_limit,
+            cancel,
+            decoded_side,
+            decoded_width,
+            decoded_height,
+            resident_bytes,
+        } = completion;
+        let result = if cancel.is_cancelled() {
+            Err("Decode cancelled".to_owned())
+        } else {
+            Ok(DecodedBillboardImage {
+                side: decoded_side,
+                surface: None,
+                encode_tally: SurfaceEncodeTally::default(),
+            })
+        };
+        let uploaded_surface = if result.is_ok() {
+            let texture_handle = images.add(Image::default());
+            let material_handle = materials.add(StandardMaterial::default());
+            Some(UploadedBillboardSurface {
+                layout: BillboardSurfaceLayout {
+                    x: 0,
+                    y: 0,
+                    width: decoded_width,
+                    height: decoded_height,
+                },
+                texture_handle,
+                material_handle,
+                bytes: resident_bytes,
+            })
+        } else {
+            None
+        };
+        self.completed.push(ImageLoadResult {
+            point,
+            texture_limit,
+            encode_tally: SurfaceEncodeTally::default(),
+            encode_tally_counted: false,
+            result,
+            cancel,
+            uploaded_surface,
+        });
+    }
+
+    pub(crate) fn loaded_ids(&self) -> impl Iterator<Item = usize> + '_ {
+        self.loaded.keys().copied()
+    }
+
+    pub(crate) fn loaded_len(&self) -> usize {
+        self.loaded.len()
+    }
+
+    pub(crate) fn pending_len(&self) -> usize {
+        self.pending.len()
+    }
+
+    pub(crate) fn resident_bytes(&self) -> usize {
+        self.resident_texture_bytes()
+    }
+
+    pub(crate) fn cache_churn(&self) -> BillboardCacheChurn {
+        self.cache_churn
+    }
+
+    pub(crate) fn point_value(
+        &self,
+        point: &BillboardPoint,
+        camera: Option<(&Transform, &FlyCamera)>,
+        navigation: &NavigationSettings,
+        bounds: &ViewBounds,
+    ) -> f32 {
+        self.scheduling_valuation(camera, navigation, bounds)
+            .of_point(point)
     }
 }
 
@@ -3364,17 +3872,19 @@ mod tests {
         bounds: &ViewBounds,
         navigation: &NavigationSettings,
         capacity: usize,
-        seed: u64,
+        _seed: u64,
     ) -> Vec<BillboardPoint> {
-        let mut reservoir = WeightedReservoir::new(capacity, seed);
         let valuation = Valuation {
             view,
             bounds,
             reference_distance: navigation.reference_distance,
             any_scored: false,
         };
-        pending.offer_candidates(&mut reservoir, valuation, AdmissionGate::open(), seed);
-        pending.take_candidates(reservoir.take())
+        let gate = AdmissionGate::open();
+        let candidates = pending.select_candidates(capacity, valuation, &gate, |point| {
+            point.texture_bytes(BillboardTextureFormat::default())
+        });
+        pending.take_candidates(candidates)
     }
 
     /// Where a full cache's draws go when the camera holds still: the
@@ -3620,7 +4130,7 @@ mod tests {
         let remaining = pending
             .cells
             .values()
-            .flatten()
+            .flat_map(|cell| cell.points.iter())
             .map(|point| point.image_id)
             .collect::<HashSet<_>>();
         assert!(
@@ -3735,16 +4245,22 @@ mod tests {
     }
 
     #[test]
-    fn approach_offset_never_exceeds_the_direct_distance() {
+    fn approach_distance_keeps_corridor_ahead_and_never_boosts_behind() {
         let view = SchedulingView {
             position: Vec3::ZERO,
             forward: Vec3::Z,
             lookahead_position: Vec3::Z * 50.0,
         };
-        // Behind the camera: the projection moves away from the point, so the
-        // current position stays authoritative and nothing is demoted.
-        let behind = Vec3::Z * -20.0;
-        assert_eq!(view.approach_offset(behind), behind);
+        // Behind the camera: keeps its direct distance and behind alignment.
+        let (behind_dist, behind_align) = view.approach_distance_and_alignment(Vec3::Z * -20.0);
+        assert!((behind_dist - 20.0).abs() < 1e-5);
+        assert!((behind_align - (-1.0)).abs() < 1e-5);
+
+        // Halfway between the camera and lookahead: stays on the corridor with
+        // forward alignment instead of flipping behind the lookahead point.
+        let (mid_dist, mid_align) = view.approach_distance_and_alignment(Vec3::Z * 25.0);
+        assert!(mid_dist.abs() < 1e-5);
+        assert!((mid_align - 1.0).abs() < 1e-5);
     }
 
     /// A point of a known source size, so byte-budget tests can state their
@@ -5310,6 +5826,264 @@ mod tests {
         assert!(
             !state.pending.slots.contains_key(&2),
             "failed point with unchanged visual must stay out of pending"
+        );
+    }
+
+    #[test]
+    fn small_replacement_reserving_large_victim_creates_no_phantom_free_room() {
+        let mut state = ImageLoadingState::new(Vec::new(), 0, 4, 0);
+        state.texture_format = BillboardTextureFormat::Bc7;
+        let large_resident = sized_point(1, Vec3::Z * 100.0, 3072);
+        let resident_bytes = large_resident.texture_bytes(BillboardTextureFormat::Bc7);
+        state.loaded.insert(
+            1,
+            resident_record(large_resident, BillboardTextureFormat::Bc7),
+        );
+        state.texture_budget_bytes = resident_bytes;
+        state.in_flight.insert(
+            2,
+            InFlightLoad {
+                point: sized_point(2, Vec3::Z * 5.0, 512),
+                texture_limit: 0,
+                cancel: CancelToken::new(),
+                reserved_victims: vec![1],
+            },
+        );
+
+        assert_eq!(
+            state.committed_texture_bytes(),
+            resident_bytes,
+            "reserving a larger victim must never reduce committed bytes below resident bytes"
+        );
+    }
+
+    #[test]
+    fn capped_max_texture_side_bounds_scheduled_byte_reservations() {
+        let mut state = ImageLoadingState::new(Vec::new(), 2 * 1024 * 1024, 4, 0);
+        state.texture_format = BillboardTextureFormat::Bc7;
+        state.max_texture_side = 1024;
+        let large = sized_point(1, Vec3::Z * 5.0, 3072);
+        assert_eq!(state.point_texture_bytes(&large), 1024 * 1024);
+        assert!(!state.cache_is_full_for(&large));
+    }
+
+    #[test]
+    fn discarded_unprobed_decode_remembers_observed_bytes_to_stop_retry_loops() {
+        // Budget fits one 1024px BC7 resident (1 MiB) + 512 KiB slack; an
+        // unprobed candidate further away decodes to 3072px (9 MiB), fails
+        // arrival replacement, and is returned to pending with its true 9 MiB
+        // cost remembered so it is not re-admitted as a provisional 2048px tile.
+        let near = sized_point(1, Vec3::Z * 2.0, 1024);
+        let far_unprobed = test_point(2, Vec3::Z * 20.0);
+        let mut state = ImageLoadingState::new(Vec::new(), 1024 * 1024 + 512 * 1024, 2, 0);
+        state.texture_format = BillboardTextureFormat::Bc7;
+        let state = receive_decoded(
+            state,
+            vec![near],
+            far_unprobed.clone(),
+            Some(UVec2::splat(3072)),
+        );
+        assert_eq!(state.cache_churn.discarded_decodes, 1);
+        assert_eq!(state.point_texture_bytes(&far_unprobed), 3072 * 3072);
+        let bounds = ViewBounds::default();
+        let valuation = unit_valuation(stationary_view(Vec3::ZERO, Vec3::Z), &bounds);
+        let mut state = state;
+        assert!(
+            state.draw_load_candidates(valuation, 2).is_empty(),
+            "observed oversized unprobed candidate must not be immediately re-drawn"
+        );
+    }
+
+    #[test]
+    fn small_admissible_image_beyond_192_blocked_cells_is_not_starved() {
+        // Place 300 large blocked pending images across > 250 distinct fine
+        // cells closer than a small admissible image that fits in remaining
+        // free room and clears `slack_floor`. Counting blocked cells against
+        // the 192-cell cap would starve the small image indefinitely.
+        let mut points = Vec::new();
+        let mut next_id = 1usize;
+        // One high-value resident so `has_residents == true` and large pending
+        // points are blocked from displacing it.
+        let resident_pt = sized_point(next_id, Vec3::Z * 1.0, 2048);
+        next_id += 1;
+
+        // Place 294 large pending points at integer spacing 1.0 in z = [25, 30]
+        // (so `cell_size == 1.0` puts each point in its own fine cell, placing
+        // > 250 distinct blocked fine cells ahead of `small_pt`) while keeping
+        // `small_value >= max_blocked / 4` ((32 / 25)^4 ~= 2.68 < 4.0).
+        for ix in -3..=3 {
+            for iy in -3..=3 {
+                for iz in 0..6 {
+                    let pos = Vec3::new(ix as f32, iy as f32, 25.0 + iz as f32);
+                    points.push(sized_point(next_id, pos, 2048));
+                    next_id += 1;
+                }
+            }
+        }
+        // Small 128px BC7 image (16 KiB) sitting behind > 250 blocked fine
+        // cells, still well above `max_blocked_value / 4.0`.
+        let small_id = next_id;
+        let small_pt = sized_point(small_id, Vec3::new(0.0, 0.0, 32.0), 128);
+        points.push(small_pt.clone());
+
+        let resident_bytes = 2048 * 2048; // 4 MiB BC7
+        let budget = resident_bytes + 1024 * 1024; // 1 MiB free room (< 4 MiB, > 16 KiB)
+        let mut state = ImageLoadingState::new(points, budget, 4, 0);
+        state.texture_format = BillboardTextureFormat::Bc7;
+        state.loaded.insert(
+            resident_pt.image_id,
+            LoadedBillboardRecord {
+                visual: resident_pt.visual(),
+                point: resident_pt,
+                resident_bytes,
+                entity: Entity::PLACEHOLDER,
+                texture_side: 2048,
+                texture_limit: 0,
+                surface_assets: BillboardSurfaceAssets::default(),
+            },
+        );
+
+        let bounds = ViewBounds::default();
+        let valuation = unit_valuation(stationary_view(Vec3::ZERO, Vec3::Z), &bounds);
+        let small_value = valuation.of_point(&small_pt);
+        let preceding_cells = state
+            .pending
+            .cells
+            .keys()
+            .filter(|&&cell| state.pending.cell_value_bound(cell, valuation) > small_value)
+            .count();
+        assert!(
+            preceding_cells > BILLBOARD_PENDING_CELLS_PER_FRAME,
+            "test setup must place >{} blocked cells ahead of the small image (got {preceding_cells})",
+            BILLBOARD_PENDING_CELLS_PER_FRAME
+        );
+        let drawn = state.draw_load_candidates(valuation, 4);
+        assert!(
+            drawn.iter().any(|pt| pt.image_id == small_id),
+            "small admissible candidate behind {preceding_cells} blocked cells must not be starved (drawn={})",
+            drawn.len()
+        );
+    }
+
+    #[test]
+    fn lowering_budget_evicts_oversized_far_reserved_resident_before_near_resident() {
+        // Far 9 MiB resident reserved by a small 1 MiB in-flight load, alongside
+        // a near 1 MiB unreserved resident. Cutting budget to 4 MiB must evict
+        // the far 9 MiB resident (freeing 8 MiB of committed bytes) and preserve
+        // the near 1 MiB resident.
+        let far = sized_point(1, Vec3::Z * 40.0, 3072); // 9 MiB BC7
+        let near = sized_point(2, Vec3::Z * 2.0, 1024); // 1 MiB BC7
+        let incoming = sized_point(3, Vec3::Z * 3.0, 1024); // 1 MiB BC7
+
+        let mut app = App::new();
+        let mut state = ImageLoadingState::new(Vec::new(), 12 * 1024 * 1024, 4, 0);
+        state.texture_format = BillboardTextureFormat::Bc7;
+
+        let far_entity = app.world_mut().spawn_empty().id();
+        let near_entity = app.world_mut().spawn_empty().id();
+        state.loaded.insert(
+            far.image_id,
+            LoadedBillboardRecord {
+                visual: far.visual(),
+                point: far,
+                resident_bytes: 9 * 1024 * 1024,
+                entity: far_entity,
+                texture_side: 3072,
+                texture_limit: 0,
+                surface_assets: BillboardSurfaceAssets::default(),
+            },
+        );
+        state.loaded.insert(
+            near.image_id,
+            LoadedBillboardRecord {
+                visual: near.visual(),
+                point: near,
+                resident_bytes: 1024 * 1024,
+                entity: near_entity,
+                texture_side: 1024,
+                texture_limit: 0,
+                surface_assets: BillboardSurfaceAssets::default(),
+            },
+        );
+        state.in_flight.insert(
+            incoming.image_id,
+            InFlightLoad {
+                point: incoming,
+                texture_limit: 0,
+                cancel: CancelToken::new(),
+                reserved_victims: vec![1],
+            },
+        );
+
+        // Cut budget to 4 MiB.
+        state.texture_budget_bytes = 4 * 1024 * 1024;
+        app.insert_resource(state)
+            .init_resource::<Assets<Image>>()
+            .init_resource::<Assets<StandardMaterial>>()
+            .init_resource::<PointCloud>();
+
+        let bounds = ViewBounds::default();
+        let valuation = unit_valuation(stationary_view(Vec3::ZERO, Vec3::Z), &bounds);
+        let world = app.world_mut();
+        world.resource_scope(|world, mut state: Mut<ImageLoadingState>| {
+            world.resource_scope(|world, mut images: Mut<Assets<Image>>| {
+                world.resource_scope(|world, mut materials: Mut<Assets<StandardMaterial>>| {
+                    world.resource_scope(|world, mut cloud: Mut<PointCloud>| {
+                        let mut queue = bevy::ecs::world::CommandQueue::default();
+                        let mut commands = Commands::new(&mut queue, world);
+                        evict_over_cache_limit(
+                            &mut commands,
+                            &mut state,
+                            &mut images,
+                            &mut materials,
+                            &mut cloud,
+                            valuation,
+                        );
+                        queue.apply(world);
+                    });
+                });
+            });
+        });
+
+        let state = app.world().resource::<ImageLoadingState>();
+        assert!(
+            !state.loaded.contains_key(&1),
+            "oversized far reserved resident must be evicted to satisfy lowered budget"
+        );
+        assert!(
+            state.loaded.contains_key(&2),
+            "better near resident must survive budget cut once far reserved resident frees room"
+        );
+        assert!(!state.cache_over_limit());
+    }
+
+    #[test]
+    fn update_points_clears_observed_bytes_when_media_visual_changes() {
+        let original = test_point(1, Vec3::Z * 5.0);
+        let mut state = ImageLoadingState::new(vec![original.clone()], 16 * 1024 * 1024, 2, 0);
+        state.texture_format = BillboardTextureFormat::Bc7;
+        state.observed_bytes.insert(
+            1,
+            ObservedTextureBytes {
+                visual: original.visual(),
+                texture_limit: 0,
+                format: BillboardTextureFormat::Bc7,
+                bytes: 9 * 1024 * 1024,
+            },
+        );
+        assert_eq!(state.point_texture_bytes(&original), 9 * 1024 * 1024);
+
+        // Changing media_rev on an unprobed point invalidates the old observed size.
+        let mut revised = original.clone();
+        revised.media_rev = 2;
+        state.update_points(vec![revised.clone()]);
+        assert!(
+            !state.observed_bytes.contains_key(&1),
+            "update_points must drop observed_bytes when the point's visual changes"
+        );
+        assert_eq!(
+            state.point_texture_bytes(&revised),
+            revised.texture_bytes_capped(BillboardTextureFormat::Bc7, 0)
         );
     }
 }

@@ -37,3 +37,35 @@ flat zero is not mistaken for an idle CPU.
 
 Always benchmark release builds (`cargo run --release`).
 Debug builds are unoptimized and report substantially lower FPS.
+
+## In-memory image-loading & cache-churn benchmark
+
+To measure how billboard scheduling and eviction feel across point densities
+(500 to 65,000 points), spatial layouts (uniform 3D grids, clustered clouds with
+distant outliers, flat 2D sheets), texture size distributions (uniform, realistic
+mixed, bimodal extreme, unprobed dimensions, `max_texture_side` caps), scored
+search, and camera trajectories (parked inside, parked outside looking in, 180°
+turn, slow cruise, stop-and-go flight) without disk I/O or a GPU:
+
+```bash
+cargo test --release -p spatial_viewer --bin spatial_viewer image_loading_bench::full_benchmark_suite -- --ignored --nocapture
+```
+
+The harness drives the production scheduler (`schedule_image_loads_with_dispatcher`),
+`DecodeBudget`, and receiver (`receive_image_loads`) at a fixed 60 Hz timestep and
+reports user-feel metrics:
+
+- **Flash & churn**: `fl1s` / `fl3s` (images evicted within 1s / 3s of loading),
+  `farFl` (flashes beyond 8 reference distances), `stEv/s` (steady-state
+  evictions/second), `dwP10` (10th-percentile dwell time before eviction),
+  `reld` (reloads of previously evicted images), `disc` (discarded decodes),
+  `waste%` (fraction of worker decode time spent on cancelled, discarded
+  [charged a nominal 50 ms each], or sub-second-flashed images).
+- **Perceived coverage & priority**: `near%` (final coverage of the nearest
+  in-front billboards), `tt80s` (time to 80% near coverage), `h16` (mean missing
+  billboards among the 16 closest in front), `util%` (achieved utility vs.
+  optimal greedy-by-utility cache fill for the same budget), `farInv` (frames
+  where a far image loaded while at least one of the 16 closest in-front
+  billboards was still missing).
+- **Budget & cost**: `vram%` (peak resident VRAM / budget), `ovBg` (over-budget
+  evictions), and `us/fr` (mean scheduling CPU time per frame).

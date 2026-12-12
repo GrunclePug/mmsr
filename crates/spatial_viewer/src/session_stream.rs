@@ -1521,6 +1521,7 @@ pub(crate) fn poll_session_stream(
             &mut gizmo_labels,
             &mut assets.meshes,
             &mut assets.materials,
+            &mut assets.point_cloud_materials,
             &mut assets.images,
             &mut queries,
             prepared,

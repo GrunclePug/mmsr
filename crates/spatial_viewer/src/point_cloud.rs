@@ -18,10 +18,18 @@ use std::f32::consts::{FRAC_PI_2, PI};
 
 use crate::label_font::LabelFont;
 use bevy::{
-    asset::RenderAssetUsages,
+    asset::{embedded_asset, RenderAssetUsages},
     math::primitives::Rectangle,
     mesh::{Indices, PrimitiveTopology},
     prelude::*,
+    render::{
+        mesh::RenderMesh,
+        render_asset::{prepare_assets, RenderAssetBytesPerFrameLimiter},
+        render_resource::AsBindGroup,
+        texture::GpuImage,
+        Render, RenderApp, RenderSystems,
+    },
+    shader::{load_shader_library, ShaderRef},
 };
 
 use crate::axis_gizmo::{render_label_text, LabelTextLine};
@@ -53,6 +61,94 @@ const WALL_TEXT_WIDTH_FRACTION: f32 = 0.55;
 const WALL_TEXT_FONT_SIZE: f32 = 96.0;
 const WALL_TEXT: &str = "More points beyond this point";
 const WALL_FACE_COUNT: usize = 6;
+
+/// Registers the unlit distance-stabilized [`PointCloudMaterial`] and prevents
+/// `RenderAssetBytesPerFrameLimiter` exhausted by billboard texture uploads from
+/// removing and deferring already-allocated [`RenderMesh`]es for a frame.
+pub struct PointCloudPlugin;
+
+impl Plugin for PointCloudPlugin {
+    fn build(&self, app: &mut App) {
+        load_shader_library!(app, "point_cloud_common.wgsl");
+        embedded_asset!(app, "point_cloud.wgsl");
+        embedded_asset!(app, "point_cloud_prepass.wgsl");
+        app.add_plugins(MaterialPlugin::<PointCloudMaterial>::default());
+
+        if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
+            render_app
+                .init_resource::<SavedMeshPrepareLimit>()
+                .add_systems(
+                    Render,
+                    (
+                        suspend_upload_budget_for_meshes
+                            .after(prepare_assets::<GpuImage>)
+                            .before(prepare_assets::<RenderMesh>),
+                        restore_upload_budget_after_meshes.after(prepare_assets::<RenderMesh>),
+                    )
+                        .in_set(RenderSystems::PrepareAssets),
+                );
+        }
+    }
+}
+
+/// Unlit, view-independent material for point-cloud marker cubes.
+///
+/// Replaces lit PBR `StandardMaterial` so cubes read cleanly from every angle
+/// without dark shadow faces or view-dependent specular highlights, and enforces
+/// a minimum screen-space footprint so distant cubes maintain consistent
+/// luminance whether the camera is stationary or moving.
+#[derive(Asset, TypePath, AsBindGroup, Debug, Clone, Default)]
+pub struct PointCloudMaterial {}
+
+impl Material for PointCloudMaterial {
+    fn vertex_shader() -> ShaderRef {
+        "embedded://spatial_viewer/point_cloud.wgsl".into()
+    }
+
+    fn fragment_shader() -> ShaderRef {
+        "embedded://spatial_viewer/point_cloud.wgsl".into()
+    }
+
+    fn prepass_vertex_shader() -> ShaderRef {
+        "embedded://spatial_viewer/point_cloud_prepass.wgsl".into()
+    }
+
+    fn alpha_mode(&self) -> AlphaMode {
+        AlphaMode::Opaque
+    }
+}
+
+/// Temporarily holds [`RenderAssetBytesPerFrameLimiter::max_bytes`] across
+/// `prepare_assets::<RenderMesh>`.
+///
+/// `MeshAllocator` allocates and uploads vertex/index buffers before
+/// `prepare_assets::<RenderMesh>` without consulting the per-frame byte limiter,
+/// whereas `prepare_assets::<RenderMesh>` runs after `prepare_assets::<GpuImage>`
+/// and deletes any modified `RenderMesh` before checking `bpf.exhausted()`. When
+/// a billboard texture upload exhausts the per-frame budget on the same frame a
+/// point-cloud chunk rebuilds (hiding/showing a point as a billboard loads or
+/// evicts), deferring `RenderMesh` drops the entire chunk of ~1,024 near cubes
+/// for one or more frames. Suspending the limiter only around
+/// `prepare_assets::<RenderMesh>` keeps the `GpuImage` upload throttle intact
+/// while preventing modified chunk meshes from vanishing.
+#[derive(Resource, Default)]
+struct SavedMeshPrepareLimit(Option<usize>);
+
+fn suspend_upload_budget_for_meshes(
+    mut limiter: ResMut<RenderAssetBytesPerFrameLimiter>,
+    mut saved: ResMut<SavedMeshPrepareLimit>,
+) {
+    saved.0 = limiter.max_bytes.take();
+}
+
+fn restore_upload_budget_after_meshes(
+    mut limiter: ResMut<RenderAssetBytesPerFrameLimiter>,
+    mut saved: ResMut<SavedMeshPrepareLimit>,
+) {
+    if let Some(max_bytes) = saved.0.take() {
+        limiter.max_bytes = Some(max_bytes);
+    }
+}
 
 /// One projected point in the cloud.
 pub struct PointCloudPoint {
@@ -166,7 +262,7 @@ pub struct PointCloud {
     dirty_queue: Vec<u32>,
     point_size: f32,
     cell_size: f32,
-    material: Option<Handle<StandardMaterial>>,
+    material: Option<Handle<PointCloudMaterial>>,
     /// Bumped whenever point visibility or the chunk set changes so the view
     /// bounds pass knows to recompute.
     epoch: u64,
@@ -327,7 +423,7 @@ impl PointCloud {
         &mut self,
         commands: &mut Commands,
         meshes: &mut Assets<Mesh>,
-        materials: &mut Assets<StandardMaterial>,
+        materials: &mut Assets<PointCloudMaterial>,
         points: Vec<PointCloudPoint>,
         point_size: f32,
     ) {
@@ -348,7 +444,7 @@ impl PointCloud {
         &mut self,
         commands: &mut Commands,
         meshes: &mut Assets<Mesh>,
-        materials: &mut Assets<StandardMaterial>,
+        materials: &mut Assets<PointCloudMaterial>,
         layout: PointCloudLayout,
     ) {
         for chunk in &self.chunks {
@@ -362,13 +458,7 @@ impl PointCloud {
 
         let material = self
             .material
-            .get_or_insert_with(|| {
-                materials.add(StandardMaterial {
-                    base_color: Color::WHITE,
-                    perceptual_roughness: 0.72,
-                    ..default()
-                })
-            })
+            .get_or_insert_with(|| materials.add(PointCloudMaterial::default()))
             .clone();
 
         let point_count = layout.positions.len();
@@ -431,6 +521,8 @@ fn empty_chunk_mesh() -> Mesh {
     )
     .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, Vec::<[f32; 3]>::new())
     .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, Vec::<[f32; 3]>::new())
+    .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, Vec::<[f32; 2]>::new())
+    .with_inserted_attribute(Mesh::ATTRIBUTE_UV_1, Vec::<[f32; 2]>::new())
     .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, Vec::<[f32; 4]>::new())
     .with_inserted_indices(Indices::U32(Vec::new()))
 }
@@ -593,6 +685,8 @@ fn build_chunk_mesh(
         .count();
     let mut mesh_positions = Vec::with_capacity(visible_count * 24);
     let mut mesh_normals = Vec::with_capacity(visible_count * 24);
+    let mut mesh_uv0 = Vec::with_capacity(visible_count * 24);
+    let mut mesh_uv1 = Vec::with_capacity(visible_count * 24);
     let mut mesh_colors = Vec::with_capacity(visible_count * 24);
     let mut mesh_indices = Vec::with_capacity(visible_count * 36);
 
@@ -606,12 +700,20 @@ fn build_chunk_mesh(
         for (normal, corners) in &FACES {
             let base = mesh_positions.len() as u32;
             for corner in corners {
+                let offset_x = corner[0] * point_size;
+                let offset_y = corner[1] * point_size;
+                let offset_z = corner[2] * point_size;
                 mesh_positions.push([
-                    center.x + corner[0] * point_size,
-                    center.y + corner[1] * point_size,
-                    center.z + corner[2] * point_size,
+                    center.x + offset_x,
+                    center.y + offset_y,
+                    center.z + offset_z,
                 ]);
                 mesh_normals.push(*normal);
+                // Pack the local corner offset and cube edge length into UV_0/UV_1
+                // so forward and prepass shaders can expand distant sub-pixel
+                // cubes around their exact center without distorting AABBs.
+                mesh_uv0.push([offset_x, offset_y]);
+                mesh_uv1.push([offset_z, point_size]);
                 mesh_colors.push(color);
             }
             mesh_indices.extend_from_slice(&[base, base + 1, base + 2, base + 2, base + 3, base]);
@@ -624,6 +726,8 @@ fn build_chunk_mesh(
     )
     .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, mesh_positions)
     .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, mesh_normals)
+    .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, mesh_uv0)
+    .with_inserted_attribute(Mesh::ATTRIBUTE_UV_1, mesh_uv1)
     .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, mesh_colors)
     .with_inserted_indices(Indices::U32(mesh_indices))
 }
@@ -953,10 +1057,10 @@ mod tests {
     fn build_cloud(points: Vec<PointCloudPoint>) -> (World, PointCloud) {
         let mut world = World::new();
         world.init_resource::<Assets<Mesh>>();
-        world.init_resource::<Assets<StandardMaterial>>();
+        world.init_resource::<Assets<PointCloudMaterial>>();
         let mut cloud = PointCloud::default();
         world.resource_scope(|world, mut meshes: Mut<Assets<Mesh>>| {
-            world.resource_scope(|world, mut materials: Mut<Assets<StandardMaterial>>| {
+            world.resource_scope(|world, mut materials: Mut<Assets<PointCloudMaterial>>| {
                 let mut queue = bevy::ecs::world::CommandQueue::default();
                 let mut commands = Commands::new(&mut queue, world);
                 cloud.rebuild(&mut commands, &mut meshes, &mut materials, points, 0.2);
@@ -993,10 +1097,10 @@ mod tests {
     fn rebuild_defers_chunk_baking_to_the_edit_queue() {
         let mut world = World::new();
         world.init_resource::<Assets<Mesh>>();
-        world.init_resource::<Assets<StandardMaterial>>();
+        world.init_resource::<Assets<PointCloudMaterial>>();
         let mut cloud = PointCloud::default();
         world.resource_scope(|world, mut meshes: Mut<Assets<Mesh>>| {
-            world.resource_scope(|world, mut materials: Mut<Assets<StandardMaterial>>| {
+            world.resource_scope(|world, mut materials: Mut<Assets<PointCloudMaterial>>| {
                 let mut queue = bevy::ecs::world::CommandQueue::default();
                 let mut commands = Commands::new(&mut queue, world);
                 cloud.rebuild(
@@ -1273,5 +1377,156 @@ mod tests {
 
         let unbounded = ViewBounds::default();
         assert!(!unbounded.is_beyond(Vec3::ZERO, Vec3::splat(1.0e9)));
+    }
+
+    #[test]
+    fn chunk_mesh_packs_cube_center_and_point_size_in_uv_attributes() {
+        let center = Vec3::new(12.5, -3.25, 48.0);
+        let point_size = 0.25;
+        let mesh = build_chunk_mesh(
+            &[center],
+            &[[1.0, 1.0, 1.0, 1.0]],
+            &[false],
+            &[false],
+            &[false],
+            &[0],
+            point_size,
+        );
+        let Some(bevy::mesh::VertexAttributeValues::Float32x3(positions)) =
+            mesh.attribute(Mesh::ATTRIBUTE_POSITION)
+        else {
+            panic!("expected positions");
+        };
+        let Some(bevy::mesh::VertexAttributeValues::Float32x2(uv0)) =
+            mesh.attribute(Mesh::ATTRIBUTE_UV_0)
+        else {
+            panic!("expected UV_0 offsets");
+        };
+        let Some(bevy::mesh::VertexAttributeValues::Float32x2(uv1)) =
+            mesh.attribute(Mesh::ATTRIBUTE_UV_1)
+        else {
+            panic!("expected UV_1 z-offset and point size");
+        };
+        assert_eq!(positions.len(), 24);
+        for i in 0..24 {
+            let offset = Vec3::new(uv0[i][0], uv0[i][1], uv1[i][0]);
+            let reconstructed = Vec3::from_array(positions[i]) - offset;
+            assert!((reconstructed - center).length() < 1e-5);
+            assert_eq!(uv1[i][1], point_size);
+        }
+    }
+
+    #[test]
+    fn exhausted_texture_upload_budget_does_not_drop_modified_point_cloud_chunk_mesh() {
+        use bevy::{
+            mesh::MeshVertexBufferLayouts,
+            render::render_asset::{ExtractedAssets, PrepareNextFrameAssets, RenderAssets},
+        };
+        use std::sync::atomic::Ordering;
+
+        let chunk_mesh = build_chunk_mesh(
+            &[Vec3::ZERO, Vec3::X],
+            &[[1.0, 1.0, 1.0, 1.0]; 2],
+            &[false, false],
+            &[false, false],
+            &[false, false],
+            &[0, 1],
+            0.2,
+        );
+        let updated_chunk_mesh = build_chunk_mesh(
+            &[Vec3::ZERO, Vec3::X],
+            &[[1.0, 1.0, 1.0, 1.0]; 2],
+            &[true, false],
+            &[false, false],
+            &[false, false],
+            &[0, 1],
+            0.2,
+        );
+        let chunk_id = AssetId::<Mesh>::invalid();
+
+        let make_world = |with_bracket: bool| {
+            let mut world = World::new();
+            world.init_resource::<ExtractedAssets<RenderMesh>>();
+            world.init_resource::<RenderAssets<RenderMesh>>();
+            world.init_resource::<PrepareNextFrameAssets<RenderMesh>>();
+            world.init_resource::<RenderAssets<GpuImage>>();
+            world.init_resource::<MeshVertexBufferLayouts>();
+            world.init_resource::<SavedMeshPrepareLimit>();
+            world.insert_resource(RenderAssetBytesPerFrameLimiter {
+                max_bytes: Some(4 * 1024 * 1024),
+                bytes_written: std::sync::atomic::AtomicUsize::new(0),
+            });
+
+            // Prepare the initial chunk mesh while budget is available.
+            world
+                .resource_mut::<ExtractedAssets<RenderMesh>>()
+                .extracted
+                .push((chunk_id, chunk_mesh.clone()));
+            let mut init_schedule = Schedule::default();
+            init_schedule.add_systems(prepare_assets::<RenderMesh>);
+            init_schedule.run(&mut world);
+            assert!(
+                world
+                    .resource::<RenderAssets<RenderMesh>>()
+                    .get(chunk_id)
+                    .is_some(),
+                "initial chunk mesh must be prepared"
+            );
+
+            // Simulate `prepare_assets::<GpuImage>` uploading an 8.9 MiB billboard
+            // texture on the same frame the near point-cloud chunk rebuilds.
+            world
+                .resource::<RenderAssetBytesPerFrameLimiter>()
+                .bytes_written
+                .store(9 * 1024 * 1024, Ordering::Relaxed);
+            world
+                .resource_mut::<ExtractedAssets<RenderMesh>>()
+                .extracted
+                .push((chunk_id, updated_chunk_mesh.clone()));
+
+            let mut schedule = Schedule::default();
+            if with_bracket {
+                schedule.add_systems(
+                    (
+                        suspend_upload_budget_for_meshes,
+                        prepare_assets::<RenderMesh>,
+                        restore_upload_budget_after_meshes,
+                    )
+                        .chain(),
+                );
+            } else {
+                schedule.add_systems(prepare_assets::<RenderMesh>);
+            }
+            schedule.run(&mut world);
+            world
+        };
+
+        // Without the bracket, Bevy removes the modified chunk mesh and defers
+        // it behind the exhausted texture budget, causing all cubes in the chunk
+        // to disappear for a frame.
+        let unbracketed = make_world(false);
+        assert!(
+            unbracketed
+                .resource::<RenderAssets<RenderMesh>>()
+                .get(chunk_id)
+                .is_none(),
+            "baseline reproduction: exhausted budget removes modified RenderMesh"
+        );
+
+        // With the bracket, the modified chunk mesh stays resident in the same
+        // frame and the per-frame upload budget is restored afterwards.
+        let bracketed = make_world(true);
+        let prepared = bracketed
+            .resource::<RenderAssets<RenderMesh>>()
+            .get(chunk_id)
+            .expect("chunk RenderMesh must not disappear when a billboard texture exhausts the upload budget");
+        assert_eq!(prepared.vertex_count, 24);
+        assert_eq!(
+            bracketed
+                .resource::<RenderAssetBytesPerFrameLimiter>()
+                .max_bytes,
+            Some(4 * 1024 * 1024),
+            "upload budget must be restored after preparing meshes"
+        );
     }
 }

@@ -82,6 +82,8 @@ mod fit_view;
 mod folder_labels;
 mod folders;
 mod image_loading;
+#[cfg(test)]
+mod image_loading_bench;
 mod indexed_projection;
 mod item_actions;
 mod legacy_axes;
@@ -160,7 +162,8 @@ use manual_spacing::{
 use media_probe::{receive_media_probes, MediaProbes};
 use media_settings::{save_media_settings, save_media_settings_on_exit, MediaSettings};
 use point_cloud::{
-    apply_point_cloud_edits, spawn_boundary_walls, update_view_bounds, PointCloud, ViewBounds,
+    apply_point_cloud_edits, spawn_boundary_walls, update_view_bounds, PointCloud,
+    PointCloudMaterial, PointCloudPlugin, ViewBounds,
 };
 use scores::{
     navigate_scores, sync_score_rims, update_score_point_colors, ScoreMatches, ScoreRimAssets,
@@ -713,6 +716,7 @@ fn main() -> Result<()> {
         .add_systems(Update, sources_client::drive_sources)
         .add_systems(Update, media_settings::adopt_saved_settings)
         .add_plugins(FolderWallPlugin)
+        .add_plugins(PointCloudPlugin)
         .add_plugins(video_texture::VideoTexturePlugin)
         .add_plugins(live_windows::LiveWindowsPlugin)
         .add_plugins(performance::PerformanceHarnessPlugin)
@@ -1140,6 +1144,7 @@ fn setup_scene(
     mut initial_player_placement: ResMut<InitialPlayerPlacement>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    mut point_cloud_materials: ResMut<Assets<PointCloudMaterial>>,
     mut wall_materials: ResMut<Assets<FolderWallMaterial>>,
     mut color_materials: ResMut<Assets<ColorMaterial>>,
     mut images: ResMut<Assets<Image>>,
@@ -1259,7 +1264,7 @@ fn setup_scene(
     cloud.rebuild(
         &mut commands,
         &mut meshes,
-        &mut materials,
+        &mut point_cloud_materials,
         point_cloud_points(&scene.image_points),
         point_size,
     );

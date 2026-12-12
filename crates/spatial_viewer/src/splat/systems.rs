@@ -787,10 +787,10 @@ mod tests {
 
     /// Builds a point cloud holding `ids`, for the marker tests below.
     fn cloud_with(ids: &[usize]) -> PointCloud {
-        use crate::point_cloud::PointCloudPoint;
+        use crate::point_cloud::{PointCloudMaterial, PointCloudPoint};
         let mut world = World::new();
         world.init_resource::<Assets<Mesh>>();
-        world.init_resource::<Assets<StandardMaterial>>();
+        world.init_resource::<Assets<PointCloudMaterial>>();
         let points: Vec<PointCloudPoint> = ids
             .iter()
             .enumerate()
@@ -802,7 +802,7 @@ mod tests {
             .collect();
         let mut cloud = PointCloud::default();
         world.resource_scope(|world, mut meshes: Mut<Assets<Mesh>>| {
-            world.resource_scope(|world, mut materials: Mut<Assets<StandardMaterial>>| {
+            world.resource_scope(|world, mut materials: Mut<Assets<PointCloudMaterial>>| {
                 let mut queue = bevy::ecs::world::CommandQueue::default();
                 let mut commands = Commands::new(&mut queue, world);
                 cloud.rebuild(&mut commands, &mut meshes, &mut materials, points, 0.2);

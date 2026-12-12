@@ -50,7 +50,9 @@ use crate::image_loading::{
     BillboardPoint, ImageLoadingState, MediaBillboard, PreparedPendingIndex,
 };
 use crate::manual_spacing::{ImagePointIndex, SelectionHighlights, SelectionState};
-use crate::point_cloud::{PointCloud, PointCloudLayout, PointCloudPoint, ViewBounds};
+use crate::point_cloud::{
+    PointCloud, PointCloudLayout, PointCloudMaterial, PointCloudPoint, ViewBounds,
+};
 use crate::scores::scored_point_color;
 use crate::session_stream::SessionStreamTask;
 use crate::sources_store::{assign_entry_ids, legacy_url_catalogs, local_roots, save_last_sources};
@@ -646,6 +648,7 @@ impl SceneReloadQueries<'_, '_> {
 pub(crate) struct SceneReloadAssets<'w> {
     pub(crate) meshes: ResMut<'w, Assets<Mesh>>,
     pub(crate) materials: ResMut<'w, Assets<StandardMaterial>>,
+    pub(crate) point_cloud_materials: ResMut<'w, Assets<PointCloudMaterial>>,
     pub(crate) images: ResMut<'w, Assets<Image>>,
 }
 
@@ -1030,6 +1033,7 @@ pub(crate) fn poll_catalog_load_task(
                 &mut gizmo_labels,
                 &mut assets.meshes,
                 &mut assets.materials,
+                &mut assets.point_cloud_materials,
                 &mut assets.images,
                 &mut scene_queries,
                 loaded,
@@ -1227,6 +1231,7 @@ pub(crate) fn apply_projection_to_scene(
     gizmo_labels: &mut AxisGizmoLabels,
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
+    point_cloud_materials: &mut Assets<PointCloudMaterial>,
     images: &mut Assets<Image>,
     scene_queries: &mut SceneReloadQueries,
     prepared: PreparedProjection,
@@ -1255,7 +1260,7 @@ pub(crate) fn apply_projection_to_scene(
     let initial_view_distance = initial_camera_distance(cell, scene.billboard_world_size);
     let axis_labels = projection.axis_labels.clone().map(axis_label);
 
-    cloud.rebuild_from_layout(commands, meshes, materials, point_cloud_layout);
+    cloud.rebuild_from_layout(commands, meshes, point_cloud_materials, point_cloud_layout);
     *gizmo_labels = AxisGizmoLabels::new(axis_labels.clone(), projection.axis_pole_labels.clone());
     if was_empty && !projection.points.is_empty() {
         *view_bounds = ViewBounds::default();
@@ -2071,6 +2076,7 @@ pub(crate) mod tests {
         app.init_resource::<ViewBounds>();
         app.init_resource::<Assets<Mesh>>();
         app.init_resource::<Assets<StandardMaterial>>();
+        app.init_resource::<Assets<PointCloudMaterial>>();
         app.init_resource::<Assets<Image>>();
         let camera = app
             .world_mut()
