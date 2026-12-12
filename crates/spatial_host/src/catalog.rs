@@ -131,8 +131,11 @@ pub struct Catalog {
     pub revision: u64,
     pub(crate) dirty_probes: VecDeque<u64>,
     pub(crate) source_revision: u64,
+    pub(crate) output_revision: u64,
+    pub(crate) lookup_revision: u64,
+    order_revision: u64,
     // Indices into the live items in BTreeMap key order.
-    ordered: RefCell<(u64, Vec<usize>)>,
+    ordered: RefCell<((u64, u64), Vec<usize>)>,
     next_discovery_ordinal: usize,
     live_count: usize,
     origin_order: BTreeMap<usize, usize>,
@@ -332,8 +335,9 @@ impl Catalog {
 
     pub fn ordered_items(&self) -> Vec<&Item> {
         let items: Vec<_> = self.items().collect();
+        let order_key = (self.source_revision, self.order_revision);
         let mut ordered = self.ordered.borrow_mut();
-        if ordered.0 != self.revision {
+        if ordered.0 != order_key {
             let mut indices: Vec<_> = (0..items.len()).collect();
             indices.sort_unstable_by_key(|&index| {
                 let item = items[index];
@@ -341,7 +345,7 @@ impl Catalog {
                 let order = origin_rank(&self.origin_order, key);
                 (order, item.discovery_ordinal)
             });
-            *ordered = (self.revision, indices);
+            *ordered = (order_key, indices);
         }
         ordered.1.iter().map(|&index| items[index]).collect()
     }
@@ -349,6 +353,9 @@ impl Catalog {
     pub fn set_origin_order(&mut self, order: BTreeMap<usize, usize>) {
         if self.origin_order != order {
             self.origin_order = order;
+            self.order_revision += 1;
+            self.output_revision += 1;
+            self.lookup_revision += 1;
             for item in self
                 .items
                 .values_mut()
@@ -518,6 +525,8 @@ impl Catalog {
                 self.dirty_probes.push_back(item.id);
             }
             self.source_revision += 1;
+            self.output_revision += 1;
+            self.lookup_revision += 1;
             self.revision += 1;
         }
         item.id
@@ -536,6 +545,8 @@ impl Catalog {
                 self.dirty_probes.push_back(item.id);
             }
             self.source_revision += 1;
+            self.output_revision += 1;
+            self.lookup_revision += 1;
             self.revision += 1;
         }
     }
@@ -568,6 +579,8 @@ impl Catalog {
                 let probe_id = item.invalidate_inputs(old_facets).then_some(item.id);
                 self.dirty_probes.extend(probe_id);
                 self.source_revision += 1;
+                self.output_revision += 1;
+                self.lookup_revision += 1;
                 self.revision += 1;
             }
         }
@@ -626,10 +639,17 @@ impl Catalog {
     ) {
         if let Some(item) = self.item_mut(id) {
             if item.probe_facets != facets || item.probe_reprs != reprs {
+                let reprs_changed = item.probe_reprs != reprs;
+                let source_url_changed =
+                    item.probe_facets.get("std.source_url") != facets.get("std.source_url");
                 let old_facets = item.facets();
                 item.probe_facets = facets;
                 item.probe_reprs = reprs;
                 item.bump_output(old_facets);
+                self.output_revision += 1;
+                if reprs_changed || source_url_changed {
+                    self.lookup_revision += 1;
+                }
                 self.revision += 1;
             }
         }
@@ -653,6 +673,8 @@ impl Catalog {
                 self.dirty_probes.push_back(item.id);
             }
             self.source_revision += 1;
+            self.output_revision += 1;
+            self.lookup_revision += 1;
             self.revision += 1;
         }
     }
@@ -740,27 +762,57 @@ impl Catalog {
                 let probe_id = item.invalidate_inputs(old_facets).then_some(item.id);
                 self.dirty_probes.extend(probe_id);
                 self.source_revision += 1;
+                self.output_revision += 1;
+                self.lookup_revision += 1;
                 self.revision += 1;
                 return false;
             }
         }
-        let old_facets = item.facets();
+        let next_state = output.state.unwrap_or(EnricherItemState::Done);
         let entry = item.enrichment.get_mut(enricher).expect("checked fence");
-        entry.state = output.state.unwrap_or(EnricherItemState::Done);
-        if entry.state == EnricherItemState::Done {
-            entry.attributes = output.attributes;
-            entry.scores = output
-                .scores
-                .into_iter()
-                .filter(|(_, score)| score.is_finite())
-                .collect();
-            entry.representations = output.representations;
-        } else if entry.state != EnricherItemState::Pending {
-            entry.attributes.clear();
-            entry.scores.clear();
-            entry.representations.clear();
+        let (next_attrs, next_scores, next_reprs) = if next_state == EnricherItemState::Done {
+            (
+                output.attributes,
+                output
+                    .scores
+                    .into_iter()
+                    .filter(|(_, score)| score.is_finite())
+                    .collect(),
+                output.representations,
+            )
+        } else if next_state != EnricherItemState::Pending {
+            (BTreeMap::new(), BTreeMap::new(), Vec::new())
+        } else {
+            (
+                entry.attributes.clone(),
+                entry.scores.clone(),
+                entry.representations.clone(),
+            )
+        };
+        let outputs_changed = entry.attributes != next_attrs
+            || entry.scores != next_scores
+            || entry.representations != next_reprs;
+        let state_changed = entry.state != next_state;
+        let lookup_changed = entry.representations != next_reprs
+            || entry.attributes.get("std.source_url") != next_attrs.get("std.source_url");
+        if outputs_changed {
+            let old_facets = item.facets();
+            let entry = item.enrichment.get_mut(enricher).expect("checked fence");
+            entry.state = next_state;
+            entry.attributes = next_attrs;
+            entry.scores = next_scores;
+            entry.representations = next_reprs;
+            item.bump_output(old_facets);
+            self.output_revision += 1;
+            if lookup_changed {
+                self.lookup_revision += 1;
+            }
+        } else {
+            entry.state = next_state;
+            if state_changed {
+                self.output_revision += 1;
+            }
         }
-        item.bump_output(old_facets);
         self.revision += 1;
         true
     }
@@ -769,8 +821,19 @@ impl Catalog {
         for item in self.items.values_mut() {
             if item.enrichment.contains_key(enricher) {
                 let old_facets = item.facets();
-                item.enrichment.remove(enricher);
-                item.bump_output(old_facets);
+                let removed = item.enrichment.remove(enricher).expect("checked enricher");
+                let had_outputs = !removed.attributes.is_empty()
+                    || !removed.scores.is_empty()
+                    || !removed.representations.is_empty();
+                let had_lookup = !removed.representations.is_empty()
+                    || removed.attributes.contains_key("std.source_url");
+                if had_outputs {
+                    item.bump_output(old_facets);
+                    self.output_revision += 1;
+                    if had_lookup {
+                        self.lookup_revision += 1;
+                    }
+                }
                 self.revision += 1;
             }
         }

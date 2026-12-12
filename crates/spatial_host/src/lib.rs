@@ -5,6 +5,7 @@ pub mod composer;
 pub mod core_builtin;
 mod pipeline;
 pub mod pkgmgr;
+mod probe;
 mod registry;
 mod scheduler;
 pub mod server;
@@ -12,6 +13,7 @@ pub mod session;
 pub mod supervisor;
 mod transport;
 mod viewport_page;
+mod wake;
 mod warm_cache;
 
 use anyhow::{anyhow, Result};

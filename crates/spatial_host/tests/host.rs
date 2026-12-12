@@ -2369,12 +2369,18 @@ role = "primary"
         .unwrap();
         assert_eq!(crashes.lines().next(), Some("3"));
         assert_eq!(crashes.lines().last(), Some("1"));
-        let plugins = harness.api.list_plugins().unwrap();
-        let crash = plugins
-            .plugins
-            .iter()
-            .find(|plugin| plugin.id == "builtin:unlucky")
-            .unwrap();
+        let crash = loop {
+            let plugins = harness.api.list_plugins().unwrap();
+            let crash = plugins
+                .plugins
+                .into_iter()
+                .find(|plugin| plugin.id == "builtin:unlucky")
+                .unwrap();
+            if !crash.enabled || Instant::now() >= deadline {
+                break crash;
+            }
+            thread::sleep(Duration::from_millis(25));
+        };
         assert!(!crash.enabled);
         assert_eq!(crash.status, PluginStatus::Error);
         assert!(crash

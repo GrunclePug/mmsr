@@ -25,9 +25,11 @@ use crate::composer::Rejection;
 use crate::pipeline::{Pipeline, Scene};
 use crate::scheduler::{Lane, Scheduler};
 use crate::supervisor::{Event, Supervisor};
+use crate::wake::Wake;
 
 pub const PROJECTION_DEADLINE: Duration = Duration::from_secs(25);
-const TICK: Duration = Duration::from_millis(250);
+const ACTIVITY_INTERVAL: Duration = Duration::from_millis(100);
+const FINITE_COMPLETION_MARGIN: Duration = Duration::from_millis(250);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 const HEARTBEAT: Duration = Duration::from_secs(5);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
@@ -103,6 +105,7 @@ impl CatalogReader {
 }
 
 enum Command {
+    Wake,
     Attach(ProjectionRequest, StreamTarget, Sender<Result<()>>),
     Submit(ProjectionRequest, Sender<Result<Option<Value>>>),
     Viewport(ViewportRequest, Sender<Result<()>>),
@@ -388,6 +391,10 @@ impl Sessions {
         startup: Startup,
     ) -> Result<SessionHandle> {
         let (tx, rx) = mpsc::channel();
+        let wake_tx = tx.clone();
+        let wake = Wake::new(move || {
+            let _ = wake_tx.send(Command::Wake);
+        });
         let lookup = Arc::new(RwLock::new(LookupIndex::default()));
         let session = self.manager.supervisor.id();
         let worker = WorkerStart {
@@ -399,6 +406,7 @@ impl Sessions {
             identities: self.manager.identities.clone(),
             scheduler: self.manager.scheduler.clone(),
             lookup: lookup.clone(),
+            wake,
             session,
         };
         let manager = Arc::downgrade(&self.manager);
@@ -607,6 +615,7 @@ struct WorkerStart {
     identities: Identities,
     scheduler: Scheduler,
     lookup: Arc<RwLock<LookupIndex>>,
+    wake: Wake,
     session: u64,
 }
 
@@ -626,7 +635,10 @@ struct Worker {
     activity_events: bool,
     task_events: bool,
     task_rev: Option<u64>,
+    published_task_shape: Option<(u32, u32, u32, usize)>,
     last_activity: Option<Instant>,
+    activity_pending: bool,
+    publication_pending: bool,
     viewport_pose: Option<([f32; 3], [f32; 3])>,
     lookup: Arc<RwLock<LookupIndex>>,
     gpu_yield_ack: bool,
@@ -636,6 +648,7 @@ struct Worker {
     submit_replies: BTreeMap<u64, Result<Option<Value>, String>>,
     settlement: bool,
     covers: VecDeque<(u64, BTreeMap<String, YieldCover>)>,
+    wake: Wake,
 }
 
 struct Publication {
@@ -675,7 +688,7 @@ impl Publication {
 }
 
 impl WorkerStart {
-    fn into_worker(self, now: Instant) -> (Worker, Startup) {
+    fn into_worker(self, now: Instant) -> (Worker, Startup, Wake) {
         let Self {
             id,
             request,
@@ -685,15 +698,23 @@ impl WorkerStart {
             identities,
             scheduler,
             lookup,
+            wake,
             session,
         } = self;
         let settlement = request.has_capability(CAPABILITY_SESSION_SETTLEMENT);
         let activity_events = request.has_capability(CAPABILITY_ACTIVITY_EVENTS);
         let gpu_yield_ack = request.has_capability(CAPABILITY_GPU_YIELD_ACK);
         let task_events = request.has_capability(CAPABILITY_TASK_QUEUE);
+        scheduler.register_wake(session, wake.clone());
         let worker = Worker {
-            pipeline: Pipeline::with_scheduler(
-                supervisor, session, cache, request, identities, scheduler,
+            pipeline: Pipeline::with_scheduler_and_wake(
+                supervisor,
+                session,
+                cache,
+                request,
+                identities,
+                scheduler,
+                wake.clone(),
             ),
             stream: StreamState::new(id),
             target: None,
@@ -704,7 +725,10 @@ impl WorkerStart {
             activity_events,
             task_events,
             task_rev: None,
+            published_task_shape: None,
             last_activity: None,
+            activity_pending: false,
+            publication_pending: false,
             viewport_pose: None,
             lookup,
             gpu_yield_ack,
@@ -714,14 +738,17 @@ impl WorkerStart {
             submit_replies: BTreeMap::new(),
             settlement,
             covers: VecDeque::new(),
+            wake: wake.clone(),
         };
-        (worker, startup)
+        (worker, startup, wake)
     }
 
     fn run(self, rx: &Receiver<Command>) -> Result<()> {
-        let events = self.supervisor.subscribe(self.session)?;
+        let events = self
+            .supervisor
+            .subscribe_with_wake(self.session, self.wake.clone())?;
         let now = Instant::now();
-        let (mut worker, startup) = self.into_worker(now);
+        let (mut worker, startup, wake) = self.into_worker(now);
         worker.refresh_lookup();
         let finite = match startup {
             Startup::Stream(target) => {
@@ -734,50 +761,73 @@ impl WorkerStart {
                 Some((tx, deadline))
             }
         };
-        let mut next_tick = now;
         loop {
+            // Clear before polling so any producer completing during this pass
+            // re-arms the wake signal and delivers a wakeup without loss.
+            wake.clear();
             let now = Instant::now();
-            if now >= next_tick {
-                for event in events.try_iter().take(256) {
-                    worker.event(event);
-                }
-                worker.pipeline.tick(now);
-                worker.refresh_lookup();
-                if let Some((tx, deadline)) = &finite {
-                    let complete = worker.pipeline.ready() || now + TICK >= *deadline;
-                    if tx
-                        .send((worker.pipeline.cached_scene()?.projection_wire(), complete))
-                        .is_err()
-                        || complete
-                    {
-                        return Ok(());
-                    }
-                } else {
-                    if worker
-                        .target
-                        .as_ref()
-                        .is_some_and(|target| !target.connected())
-                    {
-                        worker.detach();
-                    }
-                    if worker.target.is_some() {
-                        worker.publish(false)?;
-                        worker.last_contact = now;
-                    } else if now.duration_since(worker.last_contact) >= IDLE_TIMEOUT {
-                        return Ok(());
-                    }
-                }
-                next_tick = now + TICK;
+            let mut drained_events = 0usize;
+            for event in events.try_iter().take(256) {
+                drained_events += 1;
+                worker.event(event);
             }
-            match rx.recv_timeout(next_tick.saturating_duration_since(Instant::now())) {
+            if drained_events == 256 {
+                wake.wake();
+            }
+            worker.pipeline.tick(now);
+            worker.refresh_lookup();
+            if let Some((tx, deadline)) = &finite {
+                let complete =
+                    worker.pipeline.ready() || now + FINITE_COMPLETION_MARGIN >= *deadline;
+                if tx
+                    .send((worker.pipeline.cached_scene()?.projection_wire(), complete))
+                    .is_err()
+                    || complete
+                {
+                    return Ok(());
+                }
+            } else {
+                if worker
+                    .target
+                    .as_ref()
+                    .is_some_and(|target| !target.connected())
+                {
+                    worker.detach();
+                }
+                if worker.target.is_some() {
+                    worker.publish(false)?;
+                    worker.last_contact = now;
+                } else if now.duration_since(worker.last_contact) >= IDLE_TIMEOUT {
+                    return Ok(());
+                }
+            }
+            let wait = worker
+                .next_deadline(now, finite.as_ref().map(|(_, d)| *d))
+                .map_or(IDLE_TIMEOUT, |due| {
+                    due.saturating_duration_since(Instant::now())
+                });
+            match rx.recv_timeout(wait) {
                 Ok(Command::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
                 Ok(Command::Cancel(reply)) => {
                     drop(worker);
                     let _ = reply.send(Ok(()));
                     return Ok(());
                 }
+                Ok(Command::Wake) => {}
                 Ok(command) => worker.command(command),
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+            while let Ok(command) = rx.try_recv() {
+                match command {
+                    Command::Stop => return Ok(()),
+                    Command::Cancel(reply) => {
+                        drop(worker);
+                        let _ = reply.send(Ok(()));
+                        return Ok(());
+                    }
+                    Command::Wake => {}
+                    command => worker.command(command),
+                }
             }
         }
     }
@@ -785,6 +835,7 @@ impl WorkerStart {
 
 impl Worker {
     fn attach(&mut self, target: StreamTarget) {
+        target.set_wake(self.wake.clone());
         self.target = Some(target);
         self.pipeline.scheduler.attach(self.pipeline.session_id());
         self.pipeline
@@ -801,12 +852,38 @@ impl Worker {
             .viewer_presence(self.pipeline.session_id(), false);
     }
 
+    fn next_deadline(&self, now: Instant, finite_deadline: Option<Instant>) -> Option<Instant> {
+        let mut earliest = self.pipeline.next_deadline(now);
+        let mut consider = |due: Instant| {
+            earliest = Some(earliest.map_or(due, |current| current.min(due)));
+        };
+        if let Some(deadline) = finite_deadline {
+            consider(
+                deadline
+                    .checked_sub(FINITE_COMPLETION_MARGIN)
+                    .unwrap_or(now),
+            );
+        } else if self.target.is_none() {
+            consider(self.last_contact + IDLE_TIMEOUT);
+        } else {
+            if self.publication_pending {
+                consider(self.publication.last + Duration::from_secs(1));
+            }
+            if self.activity_pending {
+                if let Some(last) = self.last_activity {
+                    consider(last + ACTIVITY_INTERVAL);
+                }
+            }
+        }
+        earliest
+    }
+
     fn command(&mut self, command: Command) {
-        if !matches!(command, Command::Inspect(..)) {
+        if !matches!(command, Command::Inspect(..) | Command::Wake) {
             self.last_contact = Instant::now();
         }
         match command {
-            Command::Stop | Command::Cancel(_) => unreachable!(),
+            Command::Stop | Command::Cancel(_) | Command::Wake => unreachable!(),
             Command::Attach(request, target, reply) => {
                 if !target.connected() {
                     return;
@@ -816,7 +893,10 @@ impl Worker {
                 self.activity_events = request.has_capability(CAPABILITY_ACTIVITY_EVENTS);
                 self.task_events = request.has_capability(CAPABILITY_TASK_QUEUE);
                 self.task_rev = None;
+                self.published_task_shape = None;
                 self.last_activity = None;
+                self.activity_pending = false;
+                self.publication_pending = false;
                 self.gpu_yield_ack = request.has_capability(CAPABILITY_GPU_YIELD_ACK);
                 self.attach(target);
                 self.source_notices.clear();
@@ -1016,10 +1096,14 @@ impl Worker {
             }
             self.publication.record(now, count);
             self.publication.rejection = self.pipeline.rejection.clone();
+            self.publication_pending = false;
             self.send_scenes(scene);
-        } else if force_baseline || rejected {
-            if let Some(scene) = previous.cloned() {
-                self.send_scenes(scene);
+        } else {
+            self.publication_pending = !handoff_pending && self.pipeline.ingest_active();
+            if force_baseline || rejected {
+                if let Some(scene) = previous.cloned() {
+                    self.send_scenes(scene);
+                }
             }
         }
         if force_baseline {
@@ -1045,7 +1129,7 @@ impl Worker {
 
     fn refresh_lookup(&self) {
         let revision = (
-            self.pipeline.catalog.revision,
+            self.pipeline.catalog.lookup_revision,
             self.pipeline.lookup_revision(),
         );
         if self.lookup.read().expect("catalog lookup").revision != Some(revision) {
@@ -1073,23 +1157,40 @@ impl Worker {
     }
 
     fn publish_activity(&mut self, now: Instant) {
-        if !(self.activity_events || self.gpu_yield_ack || self.task_events)
-            || self
-                .last_activity
-                .is_some_and(|last| now.duration_since(last) < TICK)
-        {
+        if !(self.activity_events || self.gpu_yield_ack || self.task_events) {
             return;
         }
         let summary = self
             .task_events
             .then(|| self.pipeline.scheduler.summary(self.pipeline.session_id()));
         let revision = summary.as_ref().map(|summary| summary.rev);
-        if self.published_activities == self.activities && revision == self.task_rev {
+        let activities_changed = self.published_activities != self.activities;
+        if !activities_changed && revision == self.task_rev {
+            self.activity_pending = false;
+            return;
+        }
+        let task_shape = summary.as_ref().map(|summary| {
+            (
+                summary.running,
+                summary.queued,
+                summary.paused,
+                summary.tasks.len(),
+            )
+        });
+        let urgent = activities_changed || task_shape != self.published_task_shape;
+        if !urgent
+            && self
+                .last_activity
+                .is_some_and(|last| now.duration_since(last) < ACTIVITY_INTERVAL)
+        {
+            self.activity_pending = true;
             return;
         }
         self.published_activities.clone_from(&self.activities);
         self.last_activity = Some(now);
+        self.activity_pending = false;
         self.task_rev = revision;
+        self.published_task_shape = task_shape;
         self.activity_seq = self.pipeline.supervisor.id();
         let seq = self.activity_seq;
         let plus: Vec<_> = self
@@ -1398,11 +1499,22 @@ struct StreamQueue {
     scenes: usize,
     events: VecDeque<(bool, VecDeque<Value>)>,
     closed: bool,
+    wake: Option<Wake>,
 }
 
 struct StreamTarget(Arc<(Mutex<StreamQueue>, Condvar)>);
 
 impl StreamTarget {
+    fn set_wake(&self, wake: Wake) {
+        let mut queue = self.0 .0.lock().unwrap();
+        if queue.closed {
+            drop(queue);
+            wake.wake();
+        } else {
+            queue.wake = Some(wake);
+        }
+    }
+
     fn connected(&self) -> bool {
         !self.0 .0.lock().unwrap().closed
     }
@@ -1450,7 +1562,12 @@ impl StreamTarget {
                     && old["kind"] == value["kind"]
                     && match kind {
                         Some("activity") => true,
-                        Some("action_state") => old["job_id"] == value["job_id"],
+                        Some("action_state") => {
+                            old["job_id"] == value["job_id"]
+                                && old["state"]["status"] == value["state"]["status"]
+                                && old["state"]["progress"].is_number()
+                                    == value["state"]["progress"].is_number()
+                        }
                         Some("progress") => old["source"] == value["source"],
                         _ => false,
                     }
@@ -1497,8 +1614,15 @@ impl Stream {
 }
 
 fn close_stream(shared: &(Mutex<StreamQueue>, Condvar)) {
-    shared.0.lock().unwrap().closed = true;
+    let wake = {
+        let mut queue = shared.0.lock().unwrap();
+        queue.closed = true;
+        queue.wake.take()
+    };
     shared.1.notify_one();
+    if let Some(wake) = wake {
+        wake.wake();
+    }
 }
 
 impl Drop for Stream {
@@ -1567,9 +1691,10 @@ mod tests {
             identities: Identities::default(),
             scheduler: Scheduler::default(),
             lookup: Arc::default(),
+            wake: Wake::noop(),
         };
         let previous_contact = Instant::now() - IDLE_TIMEOUT;
-        let (mut worker, _) = start.into_worker(previous_contact);
+        let (mut worker, _, _) = start.into_worker(previous_contact);
         let (reply, response) = mpsc::channel();
         worker.command(Command::Inspect(CatalogSnapshotParams::default(), reply));
         assert_eq!(response.try_recv().unwrap().unwrap().session_id, "fixture");
@@ -1837,5 +1962,22 @@ mod tests {
         assert!(publication.due(start + Duration::from_secs(1), 160, true));
         assert!(publication.due(start, 160, false));
         assert!(publication.due(start, 256, true));
+    }
+
+    #[test]
+    fn closing_stream_wakes_attached_session_immediately() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let woke = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&woke);
+        let wake = Wake::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        });
+        let (target, stream) = Stream::channel();
+        target.set_wake(wake);
+        assert_eq!(woke.load(Ordering::SeqCst), 0);
+        drop(stream);
+        assert_eq!(woke.load(Ordering::SeqCst), 1);
+        assert!(!target.connected());
     }
 }

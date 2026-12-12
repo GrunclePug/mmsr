@@ -96,6 +96,10 @@ impl WarmCache {
         self.saved != Some(revision) && self.in_flight.is_none() && (force || now >= self.next_save)
     }
 
+    pub(crate) fn next_due(&self, revision: (u64, u64)) -> Option<Instant> {
+        (self.saved != Some(revision) && self.in_flight.is_none()).then_some(self.next_save)
+    }
+
     pub(crate) fn mark_saved(&mut self, revision: (u64, u64)) {
         self.saved = Some(revision);
     }

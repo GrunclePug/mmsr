@@ -796,7 +796,7 @@ mod live_plugin {
     #[test]
     fn camera_requests_enrich_nearby_off_page_items_first() {
         let scratch = tempfile::tempdir().unwrap();
-        let count = 40;
+        let count = 600;
         let folder = media(scratch.path(), count);
         let plugins = scratch.path().join("plugins");
         let state = scratch.path().join("state");

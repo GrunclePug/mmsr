@@ -30,6 +30,7 @@ use crate::catalog::{approved_path, Attachments};
 use crate::registry::Registry;
 use crate::session::CatalogReader;
 use crate::transport::{self, Event as TransportEvent, Packet, Process};
+use crate::wake::Wake;
 
 pub use crate::registry::{Plugin, PluginChange};
 pub use crate::transport::tcp_authenticate;
@@ -247,7 +248,7 @@ enum Command {
     HttpRoute(HttpMethod, String, mpsc::Sender<Option<String>>),
     AttachCatalog(CatalogReader),
     Bundled(mpsc::Sender<Vec<Plugin>>),
-    Subscribe(u64, SyncSender<Event>),
+    Subscribe(u64, SyncSender<Event>, Wake),
     Unsubscribe(u64),
     Admin(Admin, mpsc::Sender<Result<Value>>),
     PublishChange(
@@ -316,7 +317,7 @@ struct Call {
 }
 
 enum Reply {
-    User(mpsc::Sender<CallResult>),
+    User(mpsc::Sender<CallResult>, Option<Wake>),
     Hello,
     Configure,
     Health,
@@ -379,7 +380,7 @@ struct Actor {
     registry: Registry,
     catalog: Option<CatalogReader>,
     workers: BTreeMap<String, Worker>,
-    listeners: BTreeMap<u64, SyncSender<Event>>,
+    listeners: BTreeMap<u64, (SyncSender<Event>, Wake)>,
     sources: BTreeMap<u64, SourceListener>,
     action_listeners: BTreeMap<String, ActionListener>,
     source_releases: BTreeSet<(String, u64, u64)>,
@@ -523,8 +524,12 @@ impl Supervisor {
     }
 
     pub fn subscribe(&self, session: u64) -> Result<Receiver<Event>> {
+        self.subscribe_with_wake(session, Wake::noop())
+    }
+
+    pub(crate) fn subscribe_with_wake(&self, session: u64, wake: Wake) -> Result<Receiver<Event>> {
         let (tx, rx) = mpsc::sync_channel(64);
-        self.send(Command::Subscribe(session, tx))?;
+        self.send(Command::Subscribe(session, tx, wake))?;
         Ok(rx)
     }
 
@@ -600,6 +605,17 @@ impl Supervisor {
         params: &impl Serialize,
         options: CallOptions,
     ) -> Result<PendingCall> {
+        self.call_with_wake(plugin, method, params, options, None)
+    }
+
+    pub(crate) fn call_with_wake(
+        &self,
+        plugin: &str,
+        method: &str,
+        params: &impl Serialize,
+        options: CallOptions,
+        wake: Option<Wake>,
+    ) -> Result<PendingCall> {
         let id = self.id();
         let (tx, rx) = mpsc::channel();
         let abandoned = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -610,7 +626,7 @@ impl Supervisor {
             attachments: options.attachments,
             grants: options.grants,
             timeout: options.timeout,
-            reply: Reply::User(tx),
+            reply: Reply::User(tx, wake),
             abandoned: abandoned.clone(),
         };
         self.send(Command::Call(plugin.into(), call))?;
@@ -765,21 +781,32 @@ impl Actor {
         self.flush_activities();
     }
 
+    fn bump_plugins_rev(&self) {
+        self.plugins_rev.fetch_add(1, Ordering::Release);
+        for (_, wake) in self.listeners.values() {
+            wake.wake();
+        }
+    }
+
     fn flush_activities(&mut self) {
         self.pending_activities.retain(|(session, id), notice| {
-            self.listeners.get(session).is_some_and(|target| {
-                matches!(
-                    target.try_send(Event::Activity {
-                        plugin_id: id.clone(),
-                        generation: self
-                            .registry
-                            .plugins
-                            .get(id)
-                            .map_or(0, |plugin| plugin.worker_gen),
-                        notice: notice.clone()
-                    }),
-                    Err(mpsc::TrySendError::Full(_))
-                )
+            self.listeners.get(session).is_some_and(|(target, wake)| {
+                match target.try_send(Event::Activity {
+                    plugin_id: id.clone(),
+                    generation: self
+                        .registry
+                        .plugins
+                        .get(id)
+                        .map_or(0, |plugin| plugin.worker_gen),
+                    notice: notice.clone(),
+                }) {
+                    Ok(()) => {
+                        wake.wake();
+                        false
+                    }
+                    Err(mpsc::TrySendError::Full(_)) => true,
+                    Err(mpsc::TrySendError::Disconnected(_)) => false,
+                }
             })
         });
         let ready: Vec<_> = self
@@ -821,8 +848,8 @@ impl Actor {
             Command::Bundled(reply) => {
                 let _ = reply.send(self.registry.bundled().cloned().collect());
             }
-            Command::Subscribe(id, target) => {
-                self.listeners.insert(id, target);
+            Command::Subscribe(id, target, wake) => {
+                self.listeners.insert(id, (target, wake));
                 for (plugin_id, notice) in &self.activities {
                     self.pending_activities
                         .insert((id, plugin_id.clone()), notice.clone());
@@ -1010,7 +1037,7 @@ impl Actor {
                 })?);
             }
         }
-        self.plugins_rev.fetch_add(1, Ordering::Release);
+        self.bump_plugins_rev();
         Ok(serde_json::to_value(self.registry.list())?)
     }
 
@@ -1079,7 +1106,7 @@ impl Actor {
             }
         }
         self.registry.apply(&mut change, current)?;
-        self.plugins_rev.fetch_add(1, Ordering::Release);
+        self.bump_plugins_rev();
         for id in &change.removes {
             self.workers.remove(id);
             self.activities.remove(id);
@@ -1193,12 +1220,15 @@ impl Actor {
             return;
         }
         let origin = self.registry.origin(id);
-        let plugin = self.registry.plugins.get_mut(id).expect("known plugin");
-        plugin.worker_gen += 1;
-        let generation = plugin.worker_gen;
-        plugin.status = PluginStatus::Starting;
-        self.plugins_rev.fetch_add(1, Ordering::Release);
-        plugin.message = None;
+        {
+            let plugin = self.registry.plugins.get_mut(id).expect("known plugin");
+            plugin.worker_gen += 1;
+            plugin.status = PluginStatus::Starting;
+            plugin.message = None;
+        }
+        let generation = self.registry.plugins[id].worker_gen;
+        self.bump_plugins_rev();
+        let plugin = &self.registry.plugins[id];
         let tx = self.tx.clone();
         let key = id.to_owned();
         let emit =
@@ -1227,8 +1257,8 @@ impl Actor {
     fn set_error(&mut self, id: &str, reason: &str) {
         let plugin = self.registry.plugins.get_mut(id).expect("known plugin");
         plugin.status = PluginStatus::Error;
-        self.plugins_rev.fetch_add(1, Ordering::Release);
         plugin.message = Some(reason.into());
+        self.bump_plugins_rev();
         let worker = self.workers.get_mut(id).expect("known worker");
         worker.next_start = Instant::now() + Duration::from_secs(2);
         for call in worker.waiting.drain(..) {
@@ -1237,12 +1267,15 @@ impl Actor {
     }
 
     fn broadcast(&mut self, event: Event) {
-        self.listeners.retain(|_, target| {
-            !matches!(
-                target.try_send(event.clone()),
-                Err(mpsc::TrySendError::Disconnected(_))
-            )
-        });
+        self.listeners
+            .retain(|_, (target, wake)| match target.try_send(event.clone()) {
+                Ok(()) => {
+                    wake.wake();
+                    true
+                }
+                Err(mpsc::TrySendError::Full(_)) => true,
+                Err(mpsc::TrySendError::Disconnected(_)) => false,
+            });
     }
 
     fn reset(&mut self, id: &str, reason: &str, crashed: bool) {
@@ -1320,7 +1353,7 @@ impl Actor {
                 report(call.reply, Err(Failure::Unavailable(reason.into())));
             }
         }
-        self.plugins_rev.fetch_add(1, Ordering::Release);
+        self.bump_plugins_rev();
         self.broadcast(Event::Restarted {
             plugin_id: id.into(),
             generation,
@@ -1429,7 +1462,7 @@ impl Actor {
         };
         match sent {
             Ok(()) => {}
-            Err(mpsc::TrySendError::Full(packet)) if matches!(call.reply, Reply::User(_)) => {
+            Err(mpsc::TrySendError::Full(packet)) if matches!(call.reply, Reply::User(..)) => {
                 let RpcMessage::Request(request) = packet.message else {
                     unreachable!()
                 };
@@ -1438,7 +1471,7 @@ impl Actor {
                 return Some(call);
             }
             Err(_) => {
-                let internal = !matches!(call.reply, Reply::User(_));
+                let internal = !matches!(call.reply, Reply::User(..));
                 report(
                     call.reply,
                     Err(Failure::Unavailable(
@@ -1628,7 +1661,7 @@ impl Actor {
                             let plugin = self.registry.plugins.get_mut(id).expect("known plugin");
                             plugin.status = PluginStatus::Running;
                             plugin.message = None;
-                            self.plugins_rev.fetch_add(1, Ordering::Release);
+                            self.bump_plugins_rev();
                         }
                     }
                     Reply::Health => match result.and_then(decode::<PluginHealthResult>) {
@@ -1642,7 +1675,7 @@ impl Actor {
                             if plugin.status != status || plugin.message != health.message {
                                 plugin.status = status;
                                 plugin.message = health.message;
-                                self.plugins_rev.fetch_add(1, Ordering::Release);
+                                self.bump_plugins_rev();
                             }
                         }
                         Ok(_) => {}
@@ -1766,10 +1799,11 @@ impl Actor {
 
     fn flush_sources(&mut self) {
         for source in self.sources.values_mut() {
-            if let Some(target) = self.listeners.get(&source.session) {
+            if let Some((target, wake)) = self.listeners.get(&source.session) {
+                let mut sent = false;
                 while let Some(event) = source.queued.pop_front() {
                     match target.try_send(event) {
-                        Ok(()) => {}
+                        Ok(()) => sent = true,
                         Err(mpsc::TrySendError::Full(event)) => {
                             source.queued.push_front(event);
                             break;
@@ -1779,6 +1813,9 @@ impl Actor {
                             break;
                         }
                     }
+                }
+                if sent {
+                    wake.wake();
                 }
             }
         }
@@ -1920,8 +1957,11 @@ impl Actor {
 }
 
 fn report(reply: Reply, result: CallResult) {
-    if let Reply::User(reply) = reply {
+    if let Reply::User(reply, wake) = reply {
         let _ = reply.send(result);
+        if let Some(wake) = wake {
+            wake.wake();
+        }
     }
 }
 
@@ -2096,7 +2136,7 @@ mod tests {
                     attachments: Vec::new(),
                     grants: Vec::new(),
                     timeout: GRACE,
-                    reply: Reply::User(tx.clone()),
+                    reply: Reply::User(tx.clone(), None),
                     abandoned: Default::default(),
                 },
             );

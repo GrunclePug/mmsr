@@ -19,9 +19,9 @@ use spatial_plugin_protocol::content::{methods::*, SelectorMatch};
 use spatial_plugin_protocol::panel_ast::{strip_plugin_controls, PluginSectionInput};
 use spatial_plugin_protocol::{
     CanonicalPluginId, EnrichBatchParams, EnrichBatchResult, EnrichItemOutput, EnricherDecl,
-    EnricherItemState, EnricherResource, FacetColumn, FacetSchema, FacetValue, ItemKey,
-    LayoutFacetInputs, LayoutProjectParams, LayoutProjectResult, MediaFetchParams,
-    MediaFetchResult, PluginActivityNotice, Representation, RepresentationAccess, ScoreAxisPolicy,
+    EnricherItemState, EnricherResource, FacetColumn, FacetSchema, ItemKey, LayoutFacetInputs,
+    LayoutProjectParams, LayoutProjectResult, MediaFetchParams, MediaFetchResult,
+    PluginActivityNotice, Representation, RepresentationAccess, ScoreAxisPolicy,
     SourceIngestParams, SourceItem, SourceItemsBatchParams, SourceValidateParams,
     SourceValidateResult,
 };
@@ -33,11 +33,13 @@ use crate::catalog::{
 };
 use crate::composer::{self, Panel, PanelInput, Rejection, HIGHLIGHT, LAYOUT, PLACE, UNMAPPED};
 use crate::core_builtin::{self, GRID, LOCAL_FS};
+use crate::probe::{ImageProbePool, ProbeOutput, ProbeResult, ProbeTask, IMAGE_PROBE_CHUNK};
 use crate::scheduler::{Lane, Permit, Scheduler};
 use crate::supervisor::{
     CallOptions, Failure, PendingCall, Plugin, ReadGrant, SourceReadRoots, Supervisor,
 };
 use crate::viewport_page::{select_resident, squared_distance};
+use crate::wake::Wake;
 use crate::warm_cache::{CachedProjection, Envelope, WarmCache, MAX_ITEMS, MAX_LAYOUTS};
 
 const LOCAL_RESCAN: Duration = Duration::from_secs(30);
@@ -47,8 +49,11 @@ const JOB_TIMEOUT: Duration = Duration::from_secs(25);
 const ENRICH_TIMEOUT: Duration = Duration::from_secs(120);
 const SOURCE_CONCURRENCY: usize = 4;
 const SOURCE_TIMEOUT: Duration = Duration::from_secs(6 * 60 * 60);
-const BATCH_SIZE: usize = 16;
-const IMAGE_PROBE_BATCH: usize = 32;
+const CPU_ENRICH_BATCH_SIZE: usize = 256;
+const GPU_ENRICH_BATCH_SIZE: usize = 1024;
+const SCAN_INITIAL_CHUNK: usize = 64;
+const SCAN_CHUNK: usize = 512;
+const SCAN_CHANNEL_CAPACITY: usize = 64;
 const MAX_PAGE: usize = 100_000;
 /// Items per layout slice when a first page reads every placed item.
 const LAYOUT_SLICE: usize = 4096;
@@ -71,6 +76,7 @@ pub struct Pipeline {
     pub supervisor: Supervisor,
     cache: PathBuf,
     pub(crate) scheduler: Scheduler,
+    wake: Wake,
     plugins_rev: u64,
     warm: Option<WarmCache>,
     persisted_layouts: VecDeque<CachedProjection>,
@@ -105,9 +111,12 @@ pub struct Pipeline {
     root_check_due: Instant,
     roots_changed: bool,
     extensions: BTreeSet<String>,
-    probes: Vec<Probe>,
+    image_probes: ImageProbePool,
+    probe_pending: BTreeSet<u64>,
+    media_probes: Vec<MediaProbe>,
     probe_media: VecDeque<u64>,
     probe_done: u64,
+    probe_roots_gen: u64,
     probe_order: Option<(u64, u64, [f32; 3])>,
     probed: BTreeMap<u64, u64>,
     unapproved_probes: BTreeSet<u64>,
@@ -116,6 +125,7 @@ pub struct Pipeline {
     layouts: BTreeMap<String, CachedLayout>,
     enrichment_layout_rev: u64,
     layout_changes: Option<LayoutChanges>,
+    enrich_columns: BTreeMap<(String, Enricher), EnrichColumn>,
     enrich_idle: BTreeMap<(String, Enricher), EnrichIdle>,
     retry_delay: BTreeMap<(String, Enricher), Duration>,
     gpu_waits: BTreeMap<String, String>,
@@ -215,20 +225,39 @@ enum ScanEvent {
     Complete,
 }
 
-type ProbeOutput = (BTreeMap<String, FacetValue>, Vec<Representation>);
-
-struct Probe {
+struct MediaProbe {
     id: u64,
     primary_rev: u64,
     rx: Receiver<Option<ProbeOutput>>,
     cancellation: Arc<AtomicBool>,
-    media: bool,
 }
 
-struct ProbeJob {
-    repr: Representation,
-    roots: Vec<PathBuf>,
-    result: mpsc::Sender<Option<ProbeOutput>>,
+#[derive(PartialEq)]
+struct EnrichColumnKey {
+    catalog_rev: u64,
+    probe_done: u64,
+    worker_gen: u64,
+    config_rev: u64,
+    controls_sig: String,
+    positions_rev: u64,
+    camera_pos: Option<[f32; 3]>,
+    camera_request: Option<u64>,
+    probing: bool,
+}
+
+/// Contiguous, camera-ordered work column for one enricher, regenerated only
+/// when inputs, plugin revision, or camera pose change.
+struct EnrichColumn {
+    key: EnrichColumnKey,
+    /// Unsettled item IDs to pop sequentially via `cursor`.
+    ids: Vec<u64>,
+    cursor: usize,
+    /// O(1) progress counters seeded on column build and incremented on settle.
+    settled: u64,
+    total: u64,
+    /// Whether this enricher skipped an item waiting for `core:probe` (e.g. a
+    /// video awaiting poster generation), so probe progress triggers a rebuild.
+    waited_for_probe: bool,
 }
 
 #[derive(Clone)]
@@ -481,6 +510,7 @@ impl Pipeline {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn with_scheduler(
         supervisor: Supervisor,
         session: u64,
@@ -489,7 +519,34 @@ impl Pipeline {
         identities: Identities,
         scheduler: Scheduler,
     ) -> Self {
+        Self::with_scheduler_and_wake(
+            supervisor,
+            session,
+            cache,
+            request,
+            identities,
+            scheduler,
+            Wake::noop(),
+        )
+    }
+
+    pub(crate) fn with_scheduler_and_wake(
+        supervisor: Supervisor,
+        session: u64,
+        cache: PathBuf,
+        request: ProjectionRequest,
+        identities: Identities,
+        scheduler: Scheduler,
+        wake: Wake,
+    ) -> Self {
         let seen_lend_epoch = scheduler.lend_epoch();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let image_probes = ImageProbePool::new(
+            cache.join("posters"),
+            scheduler.cpu_workers(),
+            Arc::clone(&cancelled),
+            wake.clone(),
+        );
         let mut pipeline = Self {
             catalog: Catalog::with_identities(identities.clone()),
             values: request.control_values.clone(),
@@ -501,6 +558,7 @@ impl Pipeline {
             supervisor,
             cache,
             scheduler,
+            wake,
             plugins_rev: 0,
             warm: None,
             persisted_layouts: VecDeque::new(),
@@ -525,7 +583,7 @@ impl Pipeline {
             source_validation: BTreeMap::new(),
             source_read_roots: Arc::default(),
             scan: None,
-            cancelled: Arc::default(),
+            cancelled,
             scan_seen: BTreeMap::new(),
             scan_due: Instant::now(),
             scan_started: false,
@@ -533,9 +591,12 @@ impl Pipeline {
             root_check_due: Instant::now(),
             roots_changed: false,
             extensions: BTreeSet::new(),
-            probes: Vec::new(),
+            image_probes,
+            probe_pending: BTreeSet::new(),
+            media_probes: Vec::new(),
             probe_media: VecDeque::new(),
             probe_done: 0,
+            probe_roots_gen: 0,
             probe_order: None,
             probed: BTreeMap::new(),
             unapproved_probes: BTreeSet::new(),
@@ -544,6 +605,7 @@ impl Pipeline {
             layouts: BTreeMap::new(),
             enrichment_layout_rev: 0,
             layout_changes: None,
+            enrich_columns: BTreeMap::new(),
             enrich_idle: BTreeMap::new(),
             retry_delay: BTreeMap::new(),
             gpu_waits: BTreeMap::new(),
@@ -992,6 +1054,8 @@ impl Pipeline {
                 }
             });
             self.pending_retry.retain(|(owner, _, _), _| owner != id);
+            self.enrich_columns.retain(|(owner, _), _| owner != id);
+            self.enrich_idle.retain(|(owner, _), _| owner != id);
             for decl in &plugin.manifest.enrichers {
                 self.catalog.withdraw(&enricher(plugin, decl));
             }
@@ -1045,6 +1109,8 @@ impl Pipeline {
         self.fetch_attempted.clear();
         self.announced.retain(|(id, _, _, _)| id != plugin_id);
         self.pending_retry.retain(|(id, _, _), _| id != plugin_id);
+        self.enrich_columns.retain(|(id, _), _| id != plugin_id);
+        self.enrich_idle.retain(|(id, _), _| id != plugin_id);
     }
 
     pub(crate) fn lookup_revision(&self) -> u64 {
@@ -1100,6 +1166,8 @@ impl Pipeline {
         self.retry_delay
             .retain(|(plugin_id, enricher), _| !matches_gpu(plugin_id, enricher));
         self.enrich_idle
+            .retain(|(plugin_id, enricher), _| !matches_gpu(plugin_id, enricher));
+        self.enrich_columns
             .retain(|(plugin_id, enricher), _| !matches_gpu(plugin_id, enricher));
         for ((plugin_id, enricher, _), retry) in &mut self.pending_retry {
             if matches_gpu(plugin_id, enricher) {
@@ -1242,13 +1310,17 @@ impl Pipeline {
                     .source_validation
                     .entry(key.clone())
                     .or_insert_with(|| {
-                        match self.supervisor.call(
+                        match self.supervisor.call_with_wake(
                             id,
                             SOURCE_VALIDATE,
                             &SourceValidateParams {
                                 config: entry.config.clone(),
                             },
-                            JOB_TIMEOUT,
+                            CallOptions {
+                                timeout: JOB_TIMEOUT,
+                                ..Default::default()
+                            },
+                            Some(self.wake.clone()),
                         ) {
                             Ok(call) => SourceValidation::Pending(call),
                             Err(_) => SourceValidation::Settled(BTreeSet::new()),
@@ -1282,7 +1354,7 @@ impl Pipeline {
                 .supervisor
                 .listen_source(id, ingest, self.session)
                 .and_then(|()| {
-                    self.supervisor.call(
+                    self.supervisor.call_with_wake(
                         id,
                         SOURCE_INGEST,
                         &SourceIngestParams {
@@ -1290,7 +1362,11 @@ impl Pipeline {
                             entries: vec![entry.clone()],
                             credit_window: 4,
                         },
-                        SOURCE_TIMEOUT,
+                        CallOptions {
+                            timeout: SOURCE_TIMEOUT,
+                            ..Default::default()
+                        },
+                        Some(self.wake.clone()),
                     )
                 });
             self.source_notices
@@ -1419,7 +1495,8 @@ impl Pipeline {
         {
             self.start_scan();
         }
-        for _ in 0..64 {
+        let mut drained = 0usize;
+        while drained < 64 {
             let event = match self.scan.as_ref().map(|scan| scan.rx.try_recv()) {
                 Some(Ok(event)) => event,
                 Some(Err(TryRecvError::Disconnected)) => {
@@ -1433,6 +1510,7 @@ impl Pipeline {
                 }
                 _ => break,
             };
+            drained += 1;
             match event {
                 ScanEvent::Items(origin, items) => {
                     let seen = self.scan_seen.entry(origin.clone()).or_default();
@@ -1475,6 +1553,9 @@ impl Pipeline {
                     break;
                 }
             }
+        }
+        if drained == 64 && self.scan.is_some() {
+            self.wake.wake();
         }
     }
 
@@ -1537,18 +1618,20 @@ impl Pipeline {
         }
         let extensions = self.extensions.clone();
         let excluded = self.scan_exclusions();
-        let (tx, rx) = mpsc::sync_channel(4);
+        let (tx, rx) = mpsc::sync_channel(SCAN_CHANNEL_CAPACITY);
         let cancelled = Arc::new(AtomicBool::new(false));
+        let wake = self.wake.clone();
         self.scan = Some(Scan {
             rx,
             cancelled: cancelled.clone(),
         });
         thread::spawn(move || {
+            let mut chunk_limit = SCAN_INITIAL_CHUNK;
             for (origin, root) in roots {
                 if cancelled.load(Ordering::Acquire) || permit.cancelled() {
                     return;
                 }
-                let mut batch = Vec::new();
+                let mut batch = Vec::with_capacity(chunk_limit);
                 let notices = core_builtin::walk_local(
                     &root,
                     &extensions,
@@ -1556,22 +1639,33 @@ impl Pipeline {
                     || cancelled.load(Ordering::Acquire) || permit.cancelled(),
                     |item| {
                         batch.push(item);
-                        batch.len() < 64
-                            || tx
-                                .send(ScanEvent::Items(origin.clone(), std::mem::take(&mut batch)))
-                                .is_ok()
+                        if batch.len() < chunk_limit {
+                            return true;
+                        }
+                        chunk_limit = SCAN_CHUNK;
+                        let ok = tx
+                            .send(ScanEvent::Items(origin.clone(), std::mem::take(&mut batch)))
+                            .is_ok();
+                        if ok {
+                            wake.wake();
+                        }
+                        ok
                     },
                 );
-                if !batch.is_empty() && tx.send(ScanEvent::Items(origin.clone(), batch)).is_err() {
-                    return;
+                if !batch.is_empty() {
+                    if tx.send(ScanEvent::Items(origin.clone(), batch)).is_err() {
+                        return;
+                    }
+                    wake.wake();
                 }
                 let message = (!notices.is_empty()).then(|| notices.join(". "));
                 if tx.send(ScanEvent::Notice(origin, message)).is_err() {
                     return;
                 }
+                wake.wake();
             }
-            if !permit.cancelled() {
-                let _ = tx.send(ScanEvent::Complete);
+            if !permit.cancelled() && tx.send(ScanEvent::Complete).is_ok() {
+                wake.wake();
             }
         });
     }
@@ -1637,13 +1731,24 @@ impl Pipeline {
                 (approved(&previous) != approved(&roots)).then_some(item.id)
             })
             .collect();
-        for id in changed {
-            self.probed.remove(&id);
-            self.catalog.dirty_probes.push_back(id);
-            for probe in self.probes.iter().filter(|probe| probe.id == id) {
+        for id in &changed {
+            self.probed.remove(id);
+            self.probe_pending.remove(id);
+            self.catalog.dirty_probes.push_back(*id);
+            for probe in self.media_probes.iter().filter(|probe| probe.id == *id) {
                 probe.cancellation.store(true, Ordering::Release);
             }
-            self.catalog.probe(id, BTreeMap::new(), Vec::new());
+            self.catalog.probe(*id, BTreeMap::new(), Vec::new());
+        }
+        if !changed.is_empty() {
+            self.probe_roots_gen = self.probe_roots_gen.saturating_add(1);
+            self.image_probes.cancel_column();
+            let pending: Vec<_> = std::mem::take(&mut self.probe_pending)
+                .into_iter()
+                .collect();
+            for id in pending {
+                self.catalog.dirty_probes.push_back(id);
+            }
         }
     }
 
@@ -1735,10 +1840,16 @@ impl Pipeline {
     fn poll_probe(&mut self) {
         self.unapproved_probes
             .retain(|id| self.catalog.item(*id).is_some());
+        self.image_probes
+            .set_target_workers(self.scheduler.effective_cpu_workers());
+
+        for result in self.image_probes.drain() {
+            self.finish_image_probe(result);
+        }
+
         let mut index = 0;
-        let mut drained = 0;
-        while index < self.probes.len() && drained < 256 {
-            let probe = &self.probes[index];
+        while index < self.media_probes.len() {
+            let probe = &self.media_probes[index];
             let output = match probe.rx.try_recv() {
                 Ok(output) => output,
                 Err(TryRecvError::Disconnected) => None,
@@ -1747,13 +1858,61 @@ impl Pipeline {
                     continue;
                 }
             };
-            let probe = self.probes.swap_remove(index);
-            drained += 1;
-            self.finish_probe(probe, output);
+            let probe = self.media_probes.swap_remove(index);
+            self.finish_media_probe(probe, output);
         }
+
+        if self.image_probes.permit_cancelled() {
+            self.image_probes.cancel_column();
+            self.image_probes.take_permit();
+            for id in std::mem::take(&mut self.probe_pending) {
+                self.catalog.dirty_probes.push_back(id);
+            }
+        } else if self.image_probes.has_live_permit() && !self.image_probes.is_busy() {
+            let remaining: Vec<u64> = self
+                .probe_pending
+                .iter()
+                .copied()
+                .filter(|&id| self.needs_probe_item(id).is_some())
+                .collect();
+            self.probe_pending.clear();
+            if remaining.is_empty() {
+                self.image_probes.take_permit();
+            } else {
+                for id in remaining {
+                    self.catalog.dirty_probes.push_back(id);
+                }
+            }
+        }
+
         if self.scheduler.stopped(self.session, "core:probe") {
             return;
         }
+
+        // Partition newly dirty items into image probes and media (FFprobe) probes.
+        if !self.catalog.dirty_probes.is_empty() {
+            let dirty = std::mem::take(&mut self.catalog.dirty_probes);
+            let mut seen = BTreeSet::new();
+            for id in dirty {
+                if !seen.insert(id) {
+                    continue;
+                }
+                if self.needs_probe_item(id).is_none() {
+                    if self.catalog.item(id).is_none() {
+                        self.probed.remove(&id);
+                        self.unapproved_probes.remove(&id);
+                        self.probe_pending.remove(&id);
+                    }
+                    continue;
+                }
+                if self.is_media_probe(id) {
+                    self.probe_media.push_back(id);
+                } else {
+                    self.catalog.dirty_probes.push_back(id);
+                }
+            }
+        }
+
         let order = self.current_camera().map(|camera| {
             (
                 self.catalog.source_revision,
@@ -1761,7 +1920,8 @@ impl Pipeline {
                 camera.position,
             )
         });
-        if order.is_some() && self.probe_order != order {
+        let order_changed = order.is_some() && self.probe_order != order;
+        if order_changed {
             self.probe_order = order;
             let mut queue = std::mem::take(&mut self.catalog.dirty_probes);
             queue
@@ -1774,27 +1934,27 @@ impl Pipeline {
                 .sort_by_cached_key(|id| self.distance_to_view(*id));
             self.probe_media = media;
         }
+
         if self.scheduler.parallel_media() {
             self.poll_media_probe();
         }
-        for _ in 0..256 {
-            let Some(id) = self.catalog.dirty_probes.pop_front() else {
-                break;
-            };
-            if self.is_media_probe(id) {
-                self.probe_media.push_back(id);
-                continue;
-            }
-            if !self.start_probe(id, false) {
-                self.catalog.dirty_probes.push_front(id);
-                break;
-            }
+
+        let need_column = !self.catalog.dirty_probes.is_empty()
+            || (order_changed && !self.probe_pending.is_empty());
+        if need_column {
+            self.rebuild_image_probe_column();
         }
-        if self.catalog.dirty_probes.is_empty() {
+
+        if self.catalog.dirty_probes.is_empty() && self.probe_pending.is_empty() {
             self.poll_media_probe();
         }
-        let pending = self.catalog.dirty_probes.len() + self.probe_media.len() + self.probes.len();
-        if pending == 0 {
+
+        let pending = self.catalog.dirty_probes.len()
+            + self.probe_pending.len()
+            + self.probe_media.len()
+            + self.media_probes.len();
+        if pending == 0 && !self.image_probes.is_busy() {
+            self.image_probes.take_permit();
             self.scheduler.finished(self.session, "core:probe");
         } else {
             self.scheduler.progress(
@@ -1804,6 +1964,103 @@ impl Pipeline {
                 self.probe_done + pending as u64,
             );
         }
+    }
+
+    fn rebuild_image_probe_column(&mut self) {
+        let mut candidate_ids =
+            Vec::with_capacity(self.probe_pending.len() + self.catalog.dirty_probes.len());
+        let mut seen = BTreeSet::new();
+        for &id in self
+            .catalog
+            .dirty_probes
+            .iter()
+            .chain(self.probe_pending.iter())
+        {
+            if seen.insert(id) && self.needs_probe_item(id).is_some() {
+                candidate_ids.push(id);
+            }
+        }
+        if candidate_ids.is_empty() {
+            self.catalog.dirty_probes.clear();
+            self.probe_pending.clear();
+            self.image_probes.cancel_column();
+            self.image_probes.take_permit();
+            return;
+        }
+        if self.current_camera().is_some() {
+            candidate_ids.sort_by_cached_key(|id| self.distance_to_view(*id));
+        }
+        let effective = self.scheduler.effective_cpu_workers();
+        let wanted_slots = candidate_ids
+            .len()
+            .div_ceil(IMAGE_PROBE_CHUNK)
+            .min(effective.saturating_sub(1).max(1))
+            .max(1);
+        let permit = if self.image_probes.has_live_permit()
+            && self.image_probes.granted_slots() >= wanted_slots
+            && self.image_probes.granted_slots() <= effective
+        {
+            None
+        } else {
+            // Drop any undersized or oversubscribed permit before requesting a
+            // fresh slot count so the scheduler's CPU accounting stays exact.
+            self.image_probes.take_permit();
+            let distance = self.distance_to_view(candidate_ids[0]);
+            let Some(granted) = self.scheduler.try_permits(
+                self.session,
+                "core:probe",
+                "Reading file info",
+                Lane::Cpu,
+                distance,
+                wanted_slots,
+            ) else {
+                // Stop any previously running column so no probe worker runs
+                // outside the scheduler's CPU accounting after dropping the permit.
+                self.image_probes.cancel_column();
+                self.catalog.dirty_probes = candidate_ids.into_iter().collect();
+                self.probe_pending.clear();
+                return;
+            };
+            Some(granted)
+        };
+
+        self.catalog.dirty_probes.clear();
+        self.probe_pending.clear();
+        let source_roots_guard = self.source_read_roots.read().expect("source roots");
+        let mut roots_cache: BTreeMap<usize, Arc<Vec<PathBuf>>> = BTreeMap::new();
+        let mut tasks = Vec::with_capacity(candidate_ids.len());
+        let roots_gen = self.probe_roots_gen;
+        for id in candidate_ids {
+            let Some(item) = self.needs_probe_item(id) else {
+                continue;
+            };
+            let Some((owner, repr, _)) = item.primary_file() else {
+                continue;
+            };
+            let primary_rev = item.primary_rev;
+            let repr = repr.clone();
+            let roots = roots_cache
+                .entry(owner.order)
+                .or_insert_with(|| {
+                    let mut roots = self.representation_roots(Some(owner));
+                    if let Some(extra) = source_roots_guard.get(&owner.plugin_id) {
+                        roots.extend(extra.iter().cloned());
+                    }
+                    Arc::new(roots)
+                })
+                .clone();
+            self.unapproved_probes.remove(&id);
+            self.probe_pending.insert(id);
+            tasks.push(ProbeTask {
+                id,
+                primary_rev,
+                roots_gen,
+                repr,
+                roots,
+            });
+        }
+        drop(source_roots_guard);
+        self.image_probes.install_column(tasks, permit);
     }
 
     fn is_media_probe(&self, id: u64) -> bool {
@@ -1816,18 +2073,44 @@ impl Pipeline {
     }
 
     fn poll_media_probe(&mut self) {
-        while !self.probes.iter().any(|probe| probe.media) {
+        let limit = self.scheduler.media_probe_limit();
+        while self.media_probes.len() < limit {
             let Some(id) = self.probe_media.pop_front() else {
                 break;
             };
-            if !self.start_probe(id, true) {
+            if !self.start_media_probe(id) {
                 self.probe_media.push_front(id);
                 break;
             }
         }
     }
 
-    fn finish_probe(&mut self, probe: Probe, output: Option<ProbeOutput>) {
+    fn finish_image_probe(&mut self, result: ProbeResult) {
+        if result.roots_gen != self.probe_roots_gen {
+            return;
+        }
+        self.probe_pending.remove(&result.id);
+        if self
+            .catalog
+            .item(result.id)
+            .is_none_or(|item| item.primary_rev != result.primary_rev)
+        {
+            return;
+        }
+        if self.probed.get(&result.id) == Some(&result.primary_rev) {
+            return;
+        }
+        self.probed.insert(result.id, result.primary_rev);
+        if let Some((facets, reprs)) = result.output {
+            self.catalog.probe(result.id, facets, reprs);
+            self.cache_rev += 1;
+        } else {
+            self.unapproved_probes.insert(result.id);
+        }
+        self.probe_done += 1;
+    }
+
+    fn finish_media_probe(&mut self, probe: MediaProbe, output: Option<ProbeOutput>) {
         if self
             .catalog
             .item(probe.id)
@@ -1836,103 +2119,48 @@ impl Pipeline {
             return;
         }
         if probe.cancellation.load(Ordering::Acquire) {
-            if !self.probes.iter().any(|active| active.id == probe.id) {
+            if !self.media_probes.iter().any(|active| active.id == probe.id) {
                 self.probed.remove(&probe.id);
                 self.catalog.dirty_probes.push_back(probe.id);
             }
             return;
         }
-        self.probed.insert(probe.id, probe.primary_rev);
+        let already = self.probed.insert(probe.id, probe.primary_rev) == Some(probe.primary_rev);
         if let Some((facets, reprs)) = output {
             self.catalog.probe(probe.id, facets, reprs);
             self.cache_rev += 1;
         } else {
             self.unapproved_probes.insert(probe.id);
         }
-        self.probe_done += 1;
+        if !already {
+            self.probe_done += 1;
+        }
     }
 
-    fn start_probe(&mut self, id: u64, media: bool) -> bool {
-        if self.pending_probe_item(id).is_none() {
+    fn start_media_probe(&mut self, id: u64) -> bool {
+        if self.pending_media_probe_item(id).is_none() {
             if self.catalog.item(id).is_none() {
                 self.probed.remove(&id);
                 self.unapproved_probes.remove(&id);
             }
             return true;
         }
-        let lane = if media { Lane::MediaProbe } else { Lane::Cpu };
         let Some(permit) = self.scheduler.try_permit(
             self.session,
             "core:probe",
             "Reading file info",
-            lane,
+            Lane::MediaProbe,
             self.distance_to_view(id),
         ) else {
             return false;
         };
         let cancellation = permit.cancellation();
-        let mut jobs = Vec::with_capacity(if media { 1 } else { IMAGE_PROBE_BATCH });
-        jobs.extend(self.probe_job(id, media, &cancellation));
-        if !media {
-            // Amortize thread creation and the session tick across short header reads.
-            for _ in 1..IMAGE_PROBE_BATCH {
-                let Some(id) = self.catalog.dirty_probes.pop_front() else {
-                    break;
-                };
-                if self.is_media_probe(id) {
-                    self.probe_media.push_back(id);
-                } else {
-                    jobs.extend(self.probe_job(id, false, &cancellation));
-                }
-            }
-        }
-        let cache = self.cache.join("posters");
-        let session_cancelled = self.cancelled.clone();
-        thread::spawn(move || {
-            let cancelled = || session_cancelled.load(Ordering::Acquire) || permit.cancelled();
-            for job in jobs {
-                if cancelled() {
-                    break;
-                }
-                let output = match &job.repr.access {
-                    RepresentationAccess::FilePath { path }
-                        if approved_path(Path::new(path), &job.roots).is_some() =>
-                    {
-                        Some(core_builtin::probe_file_cancellable(
-                            &job.repr, &cache, cancelled,
-                        ))
-                    }
-                    _ => None,
-                };
-                let _ = job.result.send(output);
-            }
-        });
-        true
-    }
-
-    fn pending_probe_item(&self, id: u64) -> Option<&Item> {
-        let item = self.catalog.item(id)?;
-        if self.probed.get(&id) == Some(&item.primary_rev)
-            || self.probes.iter().any(|probe| {
-                probe.id == id
-                    && probe.primary_rev == item.primary_rev
-                    && !probe.cancellation.load(Ordering::Acquire)
-            })
-        {
-            return None;
-        }
-        item.primary_file()?;
-        Some(item)
-    }
-
-    fn probe_job(
-        &mut self,
-        id: u64,
-        media: bool,
-        cancellation: &Arc<AtomicBool>,
-    ) -> Option<ProbeJob> {
-        let item = self.pending_probe_item(id)?;
-        let (owner, repr, _) = item.primary_file()?;
+        let Some(item) = self.pending_media_probe_item(id) else {
+            return true;
+        };
+        let Some((owner, repr, _)) = item.primary_file() else {
+            return true;
+        };
         let mut roots = self.representation_roots(Some(owner));
         if let Some(extra) = self
             .source_read_roots
@@ -1946,18 +2174,54 @@ impl Pipeline {
         let primary_rev = item.primary_rev;
         let (result, rx) = mpsc::channel();
         self.unapproved_probes.remove(&id);
-        self.probes.push(Probe {
+        self.media_probes.push(MediaProbe {
             id,
             primary_rev,
             rx,
-            cancellation: cancellation.clone(),
-            media,
+            cancellation,
         });
-        Some(ProbeJob {
-            repr,
-            roots,
-            result,
-        })
+        let cache = self.cache.join("posters");
+        let session_cancelled = self.cancelled.clone();
+        let wake = self.wake.clone();
+        thread::spawn(move || {
+            let cancelled = || session_cancelled.load(Ordering::Acquire) || permit.cancelled();
+            if !cancelled() {
+                let output = match &repr.access {
+                    RepresentationAccess::FilePath { path }
+                        if approved_path(Path::new(path), &roots).is_some() =>
+                    {
+                        Some(core_builtin::probe_file_cancellable(
+                            &repr, &cache, cancelled,
+                        ))
+                    }
+                    _ => None,
+                };
+                let _ = result.send(output);
+                wake.wake();
+            }
+        });
+        true
+    }
+
+    fn needs_probe_item(&self, id: u64) -> Option<&Item> {
+        let item = self.catalog.item(id)?;
+        if self.probed.get(&id) == Some(&item.primary_rev) {
+            return None;
+        }
+        item.primary_file()?;
+        Some(item)
+    }
+
+    fn pending_media_probe_item(&self, id: u64) -> Option<&Item> {
+        let item = self.needs_probe_item(id)?;
+        if self.media_probes.iter().any(|probe| {
+            probe.id == id
+                && probe.primary_rev == item.primary_rev
+                && !probe.cancellation.load(Ordering::Acquire)
+        }) {
+            return None;
+        }
+        Some(item)
     }
 
     fn representation_roots(&self, owner: Option<&Origin>) -> Vec<PathBuf> {
@@ -2067,12 +2331,79 @@ impl Pipeline {
     }
 
     pub fn ready(&self) -> bool {
+        let enricher_starting = self.plugins.values().any(|plugin| {
+            plugin.enabled
+                && plugin.status == spatial_api::PluginStatus::Starting
+                && plugin.manifest.enrichers.iter().any(|decl| {
+                    !self
+                        .scheduler
+                        .stopped(self.session, &enrich_task(plugin, decl))
+                })
+        });
         self.initial_load_settled()
             && self.pending_layout.is_none()
             && !self.ingest_active()
-            && self.probes.is_empty()
+            && !enricher_starting
+            && !self.image_probes.is_busy()
+            && self.probe_pending.is_empty()
+            && self.media_probes.is_empty()
             && self.catalog.dirty_probes.is_empty()
             && self.probe_media.is_empty()
+    }
+
+    /// Earliest future time-based deadline for the session worker to wake when
+    /// no asynchronous completion event arrives sooner.
+    ///
+    /// Past or already-due entries (`due <= now`) are ignored: anything ready at
+    /// `now` already had its chance to run during `tick(now)`, and anything
+    /// blocked on a disabled plugin, stopped task, or scheduler gate wakes via
+    /// explicit events rather than spinning on a zero timeout.
+    pub(crate) fn next_deadline(&self, now: Instant) -> Option<Instant> {
+        let mut earliest: Option<Instant> = None;
+        let mut consider = |due: Instant| {
+            if due > now {
+                earliest = Some(earliest.map_or(due, |current| current.min(due)));
+            }
+        };
+        let has_local = self
+            .source_specs
+            .values()
+            .any(|(_, entry)| entry.plugin_id == LOCAL_FS);
+        if has_local {
+            consider(self.root_check_due);
+            if self.scan.is_none() && !self.scheduler.stopped(self.session, "core:scan") {
+                consider(self.scan_due);
+            }
+        }
+        for work in self.sources.values() {
+            if !work.complete && !work.failed {
+                if let Some(replied) = work.replied {
+                    consider(replied + Duration::from_secs(2));
+                }
+            }
+        }
+        for (_, due) in self.enrich_idle.values() {
+            consider(*due);
+        }
+        for retry in self.pending_retry.values() {
+            consider(retry.due);
+        }
+        if let Some(changes) = self
+            .layout_changes
+            .as_ref()
+            .filter(|changes| !changes.ids.is_empty())
+        {
+            consider(changes.due);
+        }
+        if let Some(warm) = self.warm.as_ref() {
+            if let Some(due) = warm.next_due((self.catalog.source_revision, self.cache_rev)) {
+                consider(due);
+            }
+        }
+        if let Some(due) = self.scheduler.next_deadline(self.session, now) {
+            consider(due);
+        }
+        earliest
     }
 
     fn active_layout(&self) -> String {
@@ -2246,6 +2577,14 @@ impl Pipeline {
                 false,
             );
         }
+        if self
+            .failed_layout
+            .as_ref()
+            .is_some_and(|(failed_id, _)| failed_id != &id)
+        {
+            self.failed_layout = None;
+            self.layout_attempt = None;
+        }
         let Some((plugin, decl)) = self.layout_plugin(&id).filter(|_| available) else {
             return;
         };
@@ -2329,7 +2668,7 @@ impl Pipeline {
             enrichment_rev,
         );
         let dirty_key = signature(&(
-            self.catalog.revision,
+            self.catalog.output_revision,
             &request_inputs,
             &bindings.filters,
             &self.values,
@@ -2457,7 +2796,7 @@ impl Pipeline {
         }
         let submit =
             old_submit.or_else(|| submit_index.and_then(|index| self.submits.remove(index)));
-        let call = self.supervisor.call_with(
+        let call = self.supervisor.call_with_wake(
             &plugin_id,
             LAYOUT_PROJECT,
             &params,
@@ -2466,6 +2805,7 @@ impl Pipeline {
                 attachments,
                 grants: Vec::new(),
             },
+            Some(self.wake.clone()),
         );
         self.layout_input_rev = layout_input_rev;
         self.last_layout_request = Some((request_key.clone(), self.catalog.source_revision));
@@ -2541,7 +2881,7 @@ impl Pipeline {
         if let Some(result) = slices.reply(reply)? {
             return Ok(Some(result));
         }
-        pending.call = self.supervisor.call_with(
+        pending.call = self.supervisor.call_with_wake(
             &slices.plugin_id,
             LAYOUT_PROJECT,
             &slices.params,
@@ -2550,6 +2890,7 @@ impl Pipeline {
                 attachments: slices.attachments.clone(),
                 grants: Vec::new(),
             },
+            Some(self.wake.clone()),
         )?;
         Ok(None)
     }
@@ -2782,10 +3123,16 @@ impl Pipeline {
             role: repr.role,
             mime: repr.mime.clone(),
         };
-        if let Ok(call) =
-            self.supervisor
-                .call(&origin.plugin_id, MEDIA_FETCH, &params, ENRICH_TIMEOUT)
-        {
+        if let Ok(call) = self.supervisor.call_with_wake(
+            &origin.plugin_id,
+            MEDIA_FETCH,
+            &params,
+            CallOptions {
+                timeout: ENRICH_TIMEOUT,
+                ..Default::default()
+            },
+            Some(self.wake.clone()),
+        ) {
             self.fetch_attempted.insert(key, digest);
             self.fetches.insert(
                 key,
@@ -2838,6 +3185,7 @@ impl Pipeline {
         if let Some(work) = self.enrichment.get(&key) {
             if work.permit.cancelled() {
                 let work = self.enrichment.remove(&key).expect("cancelled work");
+                self.enrich_columns.remove(&key);
                 for (id, (fence, _)) in &work.fences {
                     self.catalog.requeue(*id, &enricher, fence);
                 }
@@ -2870,14 +3218,18 @@ impl Pipeline {
                 })
             })
             .flatten();
-        let submit = submit_index.and_then(|index| self.submits.get(index));
-        let controls = self.enrich_controls(plugin, submit);
+        let has_submit = submit_index.is_some();
+        let controls = self.enrich_controls(
+            plugin,
+            submit_index.and_then(|index| self.submits.get(index)),
+        );
         let now = Instant::now();
         let lane = if decl.resources == EnricherResource::Gpu {
             Lane::Gpu
         } else {
             Lane::Cpu
         };
+        let batch_size = enrich_batch_size(lane);
         let label = if key.0 == "builtin:embeddings" {
             "Embedding media"
         } else {
@@ -2896,7 +3248,7 @@ impl Pipeline {
             self.scheduler
                 .set_bypass_idle(self.session, &task_id, label, lane, always_gpu);
         }
-        if submit.is_none() && !run_now && lane == Lane::Gpu {
+        if !has_submit && !run_now && lane == Lane::Gpu {
             let auto_index = plugin.settings.get("auto_index");
             let background = always_gpu
                 || matches!(auto_index, Some(ControlValue::Text(mode)) if mode == "idle")
@@ -2912,35 +3264,103 @@ impl Pipeline {
                 return;
             }
         }
-        let planning_rev = (self.catalog.revision, self.probe_done);
+        let catalog_rev = self.enricher_column_catalog_rev(decl);
+        let probe_rev = self.enrich_probe_rev(&key, decl);
+        let planning_rev = (catalog_rev, probe_rev);
         // An around-camera request this enricher has not served yet.
         let camera_request = self
             .current_camera()
             .and_then(|camera| camera.request)
             .filter(|request| self.camera_planned.get(&key) != Some(request));
         let around_camera = camera_request.is_some();
-        if submit.is_none()
+        let has_splits = self
+            .retry_batches
+            .get(&key)
+            .is_some_and(|splits| !splits.is_empty());
+        if !has_submit
             && !run_now
             && !around_camera
+            && !has_splits
             && self.enrich_idle.get(&key).is_some_and(|(rev, due)| {
                 now < *due && (*rev == planning_rev || self.retry_delay.contains_key(&key))
             })
         {
             return;
         }
+        self.enrich_idle.remove(&key);
         if !self
             .scheduler
             .may_prepare(self.session, &task_id, label, lane)
         {
             return;
         }
+        let probing = !self.scheduler.stopped(self.session, "core:probe");
+        let col_key = EnrichColumnKey {
+            catalog_rev,
+            probe_done: probe_rev,
+            worker_gen: plugin.worker_gen,
+            config_rev: plugin.config_rev,
+            controls_sig: signature(&controls),
+            positions_rev: self.positions_rev.get(),
+            camera_pos: self.current_camera().map(|camera| camera.position),
+            camera_request,
+            probing,
+        };
+        let has_due_retry = self
+            .pending_retry
+            .iter()
+            .any(|((owner, target, _), retry)| {
+                owner == &key.0
+                    && target == &enricher
+                    && (has_submit || run_now || now >= retry.due)
+            });
+        let need_rebuild = match self.enrich_columns.get(&key) {
+            None => true,
+            Some(column) => {
+                column.key != col_key || (column.cursor >= column.ids.len() && has_due_retry)
+            }
+        };
+        if need_rebuild {
+            let mut ids = Vec::new();
+            let mut settled = 0u64;
+            let mut total = 0u64;
+            for item in self.catalog.items() {
+                total += 1;
+                let (gen, _) = input_gens(plugin, decl, &enricher, item, &controls);
+                if item.has_generation(&enricher, &gen)
+                    && !matches!(
+                        item.output_state(&enricher),
+                        Some(EnricherItemState::Pending)
+                    )
+                {
+                    settled += 1;
+                } else {
+                    ids.push(item.id);
+                }
+            }
+            if self.current_camera().is_some() {
+                ids.sort_by_cached_key(|id| self.distance_to_view(*id));
+            }
+            self.enrich_columns.insert(
+                key.clone(),
+                EnrichColumn {
+                    key: col_key,
+                    ids,
+                    cursor: 0,
+                    settled,
+                    total,
+                    waited_for_probe: false,
+                },
+            );
+        }
+
         let plan = EnrichPlan {
             plugin,
             decl,
             enricher: &enricher,
             controls: &controls,
             request_id,
-            probing: !self.scheduler.stopped(self.session, "core:probe"),
+            probing,
         };
         let splits = self
             .retry_batches
@@ -2955,22 +3375,26 @@ impl Pipeline {
         // Split retry batches keep their boundaries so a crashing item is
         // still isolated. A camera request ranks each intact split batch by
         // its nearest item against the nearest fresh item that needs work.
-        let (retry_index, ids) = match splits {
+        enum BatchSource {
+            Column,
+            Split(usize, Vec<u64>),
+            FilteredFresh(Vec<u64>),
+        }
+        let source = match splits {
             Some(splits) if around_camera => {
                 let split: BTreeSet<_> = splits.iter().flatten().copied().collect();
-                let fresh = ranked(
-                    self.catalog
-                        .items()
-                        .map(|item| item.id)
-                        .filter(|id| !split.contains(id))
-                        .collect(),
-                );
+                let fresh: Vec<u64> = self.enrich_columns[&key]
+                    .ids
+                    .iter()
+                    .copied()
+                    .filter(|id| !split.contains(id))
+                    .collect();
                 // Rank by exactly what the batch below would send.
                 let dispatchable = |id: &u64| {
                     let retry = self
                         .pending_retry
                         .get(&(key.0.clone(), enricher.clone(), *id));
-                    if retry.is_some_and(|retry| now < retry.due && submit.is_none() && !run_now) {
+                    if retry.is_some_and(|retry| now < retry.due && !has_submit && !run_now) {
                         return false;
                     }
                     let step = self.enrich_step(&plan, *id, retry.is_some());
@@ -2994,15 +3418,12 @@ impl Pipeline {
                     .min()
                     .filter(|(nearest, _)| nearest_fresh.is_none_or(|fresh| *nearest <= fresh));
                 match nearest_split {
-                    Some((_, index)) => (Some(index), ranked(splits[index].clone())),
-                    None => (None, fresh),
+                    Some((_, index)) => BatchSource::Split(index, ranked(splits[index].clone())),
+                    None => BatchSource::FilteredFresh(fresh),
                 }
             }
-            Some(splits) => (Some(0), ranked(splits[0].clone())),
-            None => (
-                None,
-                ranked(self.catalog.items().map(|item| item.id).collect()),
-            ),
+            Some(splits) => BatchSource::Split(0, ranked(splits[0].clone())),
+            None => BatchSource::Column,
         };
         let mut grants = Vec::new();
         let mut fences = BTreeMap::new();
@@ -3010,43 +3431,61 @@ impl Pipeline {
         let mut fetches = Vec::new();
         let mut unavailable = Vec::new();
         let mut retry_due = None;
-        for id in ids {
-            if batch.len() >= BATCH_SIZE {
-                break;
-            }
+        let mut skipped_for_probe = false;
+        let mut roots_cache: BTreeMap<Option<usize>, Arc<Vec<PathBuf>>> = BTreeMap::new();
+        let mut next_cursor = None;
+
+        let mut process_id = |this: &mut Self, id: u64| -> bool {
             let retry_key = (key.0.clone(), enricher.clone(), id);
-            if let Some(retry) = self.pending_retry.get(&retry_key) {
-                if now < retry.due && submit.is_none() && !run_now {
+            if let Some(retry) = this.pending_retry.get(&retry_key) {
+                if now < retry.due && !has_submit && !run_now {
                     retry_due =
                         Some(retry_due.map_or(retry.due, |due: Instant| due.min(retry.due)));
-                    continue;
+                    return false;
                 }
-                self.pending_retry.remove(&retry_key);
-                self.catalog.clear_pending(id, &enricher);
+                this.pending_retry.remove(&retry_key);
+                this.catalog.clear_pending(id, &enricher);
             }
-            let (fence, poison_gen) = match self.enrich_step(&plan, id, false) {
-                EnrichStep::Skip => continue,
+            let (fence, poison_gen) = match this.enrich_step(&plan, id, false) {
+                EnrichStep::Skip => {
+                    if probing
+                        && this.catalog.item(id).is_some_and(|item| {
+                            item.primary_file().is_some()
+                                && this.probed.get(&id) != Some(&item.primary_rev)
+                        })
+                    {
+                        skipped_for_probe = true;
+                    }
+                    return false;
+                }
                 EnrichStep::Settle(fence, state) => {
                     unavailable.push((id, fence, state));
-                    continue;
+                    return false;
                 }
                 EnrichStep::Fetch(index, fence) => {
                     fetches.push((id, index));
                     unavailable.push((id, fence, EnricherItemState::Pending));
-                    continue;
+                    return false;
                 }
                 EnrichStep::Dispatch(fence, poison_gen) => (fence, poison_gen),
             };
-            let item = self.catalog.item(id).expect("dispatchable item");
+            let item = this.catalog.item(id).expect("dispatchable item");
             let (owner, _, repr) = item.representations()[fence.repr_index];
             let input = item
                 .enrich_input(&fence, &enricher)
                 .expect("dispatchable input");
             if let RepresentationAccess::FilePath { path } = &repr.access {
-                let mut roots = self.representation_roots(owner);
-                if owner.is_none() {
-                    roots.push(plugin.data_dir.clone());
-                }
+                let owner_key = owner.map(|origin| origin.order);
+                let roots = roots_cache
+                    .entry(owner_key)
+                    .or_insert_with(|| {
+                        let mut roots = this.representation_roots(owner);
+                        if owner.is_none() {
+                            roots.push(plugin.data_dir.clone());
+                        }
+                        Arc::new(roots)
+                    })
+                    .clone();
                 // The wire item contains exactly one selected representation.
                 grants.push(ReadGrant {
                     item_id: id,
@@ -3054,23 +3493,71 @@ impl Pipeline {
                     path: PathBuf::from(path),
                     mime: input.repr.mime.clone(),
                     stamp: fence.stamp.clone(),
-                    roots: Arc::new(roots),
+                    roots,
                     source_roots: owner
-                        .map(|origin| (self.source_read_roots.clone(), origin.plugin_id.clone())),
+                        .map(|origin| (this.source_read_roots.clone(), origin.plugin_id.clone())),
                 });
             }
             fences.insert(id, (fence, poison_gen));
             batch.push(input);
+            batch.len() >= batch_size
+        };
+
+        let retry_index = match source {
+            BatchSource::Column => {
+                let start = self.enrich_columns[&key].cursor;
+                let len = self.enrich_columns[&key].ids.len();
+                let mut idx = start;
+                while idx < len {
+                    let id = self.enrich_columns[&key].ids[idx];
+                    idx += 1;
+                    if process_id(self, id) {
+                        break;
+                    }
+                }
+                next_cursor = Some(idx);
+                None
+            }
+            BatchSource::Split(index, ids) => {
+                for id in ids {
+                    if process_id(self, id) {
+                        break;
+                    }
+                }
+                Some(index)
+            }
+            BatchSource::FilteredFresh(ids) => {
+                for id in ids {
+                    if process_id(self, id) {
+                        break;
+                    }
+                }
+                None
+            }
+        };
+
+        if skipped_for_probe {
+            if let Some(column) = self.enrich_columns.get_mut(&key) {
+                column.waited_for_probe = true;
+            }
         }
         for (id, index) in fetches {
             self.fetch(id, index);
         }
+        let mut settled_now = 0u64;
         for (id, fence, state) in unavailable {
             if self.catalog.begin(id, &enricher, fence.clone())
                 && state != EnricherItemState::Pending
+                && self
+                    .catalog
+                    .settle(&enricher, failure_output(id, &fence, state))
             {
-                self.catalog
-                    .settle(&enricher, failure_output(id, &fence, state));
+                settled_now += 1;
+            }
+        }
+        if settled_now > 0 {
+            if let Some(column) = self.enrich_columns.get_mut(&key) {
+                column.settled = column.settled.saturating_add(settled_now).min(column.total);
             }
         }
         let announcement = (
@@ -3079,11 +3566,18 @@ impl Pipeline {
             plugin.worker_gen,
             plugin.config_rev,
         );
+        let defer_announce =
+            skipped_for_probe || (self.catalog.len() == 0 && self.discovery_active());
         if batch.is_empty()
             && submit_index.is_none()
             && !run_now
-            && self.announced.contains(&announcement)
+            && (self.announced.contains(&announcement) || defer_announce)
         {
+            if let Some(cursor) = next_cursor {
+                if let Some(column) = self.enrich_columns.get_mut(&key) {
+                    column.cursor = cursor;
+                }
+            }
             if let Some(index) = retry_index {
                 self.retry_batches
                     .get_mut(&key)
@@ -3094,14 +3588,34 @@ impl Pipeline {
             if let Some(request) = camera_request {
                 self.camera_planned.insert(key.clone(), request);
             }
-            self.enrich_idle.insert(
-                key,
-                (
-                    (self.catalog.revision, self.probe_done),
-                    retry_due.unwrap_or(now + LOCAL_RESCAN),
-                ),
-            );
+            // Also consider pending retries skipped in earlier batches of this sweep.
             if retry_due.is_none() {
+                retry_due = self
+                    .pending_retry
+                    .iter()
+                    .filter(|((owner, target, _), _)| owner == &key.0 && target == &enricher)
+                    .map(|(_, retry)| retry.due)
+                    .min();
+            }
+            if let Some(due) = retry_due {
+                if due <= now {
+                    // Ready retry items exist; rebuild on the next turn without idling.
+                    self.enrich_columns.remove(&key);
+                    self.wake.wake();
+                    return;
+                }
+            }
+            let updated_probe_rev = self.enrich_probe_rev(&key, decl);
+            if !(self.catalog.len() == 0 && self.discovery_active()) {
+                self.enrich_idle.insert(
+                    key,
+                    (
+                        (self.enricher_column_catalog_rev(decl), updated_probe_rev),
+                        retry_due.unwrap_or(now + LOCAL_RESCAN),
+                    ),
+                );
+            }
+            if retry_due.is_none() && !skipped_for_probe {
                 self.scheduler.finished(self.session, &task_id);
             }
             return;
@@ -3115,12 +3629,22 @@ impl Pipeline {
         else {
             return;
         };
+        if let Some(cursor) = next_cursor {
+            if let Some(column) = self.enrich_columns.get_mut(&key) {
+                column.cursor = cursor;
+            }
+        }
         if let Some(index) = retry_index {
             self.retry_batches
                 .get_mut(&key)
                 .and_then(|splits| splits.remove(index));
         }
-        let (settled, total) = enricher_progress(&self.catalog, plugin, decl, &enricher, &controls);
+        let (settled, total) = self
+            .enrich_columns
+            .get(&key)
+            .map_or((0, self.catalog.len() as u64), |col| {
+                (col.settled, col.total)
+            });
         self.scheduler
             .progress(self.session, &task_id, settled, total);
         for (id, (fence, _)) in &fences {
@@ -3140,7 +3664,7 @@ impl Pipeline {
             lend_gpu,
             lend_gpu_epoch,
         };
-        match self.supervisor.call_with(
+        match self.supervisor.call_with_wake(
             &key.0,
             ENRICH_BATCH,
             &params,
@@ -3149,6 +3673,7 @@ impl Pipeline {
                 grants,
                 attachments: Vec::new(),
             },
+            Some(self.wake.clone()),
         ) {
             Ok(call) => {
                 self.announced.insert(announcement);
@@ -3169,6 +3694,7 @@ impl Pipeline {
                 );
             }
             Err(error) => {
+                self.enrich_columns.remove(&key);
                 for (id, (fence, _)) in fences {
                     self.catalog.settle(
                         &enricher,
@@ -3182,6 +3708,29 @@ impl Pipeline {
                     );
                 }
             }
+        }
+    }
+
+    fn enricher_column_catalog_rev(&self, decl: &EnricherDecl) -> u64 {
+        if decl.requires_facets.is_empty() {
+            self.catalog.lookup_revision
+        } else {
+            self.catalog.output_revision
+        }
+    }
+
+    /// Keeps `probe_done` pinned while a column sweep is in progress so newly
+    /// probed media files do not reset `cursor` back to 0 mid-pass. Once the
+    /// sweep completes, returns `self.probe_done` when facets or waited items
+    /// depend on probe completion.
+    fn enrich_probe_rev(&self, key: &(String, Enricher), decl: &EnricherDecl) -> u64 {
+        match self.enrich_columns.get(key) {
+            Some(column) if column.cursor < column.ids.len() => column.key.probe_done,
+            Some(column) if !decl.requires_facets.is_empty() || column.waited_for_probe => {
+                self.probe_done
+            }
+            None if !decl.requires_facets.is_empty() => self.probe_done,
+            _ => 0,
         }
     }
 
@@ -3347,9 +3896,13 @@ impl Pipeline {
                             (*delay * 2).min(Duration::from_secs(30))
                         });
                     self.retry_delay.insert(key.clone(), delay);
+                    let probe_rev = self.enrich_probe_rev(key, decl);
                     self.enrich_idle.insert(
                         key.clone(),
-                        ((self.catalog.revision, self.probe_done), now + delay),
+                        (
+                            (self.enricher_column_catalog_rev(decl), probe_rev),
+                            now + delay,
+                        ),
                     );
                     self.scheduler.waiting(
                         self.session,
@@ -3374,6 +3927,8 @@ impl Pipeline {
                     PENDING_RETRY_DELAY
                 };
                 let mut remaining = work.fences;
+                let mut pending_outputs = Vec::new();
+                let mut settled_in_batch = 0u64;
                 for output in result.results {
                     let id = output.item_id;
                     let Some((fence, _)) = remaining.get(&id) else {
@@ -3390,17 +3945,7 @@ impl Pipeline {
                         && output.gen == fence.gen
                     {
                         remaining.remove(&id);
-                        self.pending_retry.insert(
-                            (plugin_id.clone(), enricher.clone(), id),
-                            PendingRetry {
-                                due: now
-                                    + if output.background_pending {
-                                        delay
-                                    } else {
-                                        PENDING_RETRY_DELAY
-                                    },
-                            },
-                        );
+                        pending_outputs.push((id, output.background_pending));
                         continue;
                     }
                     let scores: Vec<_> = output
@@ -3412,6 +3957,7 @@ impl Pipeline {
                     let placed_by_plugin = output.state == Some(EnricherItemState::Done)
                         && !plugin.manifest.layouts.is_empty();
                     if self.catalog.settle(enricher, output) {
+                        settled_in_batch += 1;
                         if self
                             .catalog
                             .item(id)
@@ -3436,11 +3982,38 @@ impl Pipeline {
                         self.known_scores.extend(scores);
                     }
                 }
+                for (id, background_pending) in pending_outputs {
+                    let retry_after = if background_pending {
+                        delay
+                    } else if settled_in_batch > 0 {
+                        // Batch made forward progress; retry remaining items without a 2s stall
+                        // once the current column sweep finishes.
+                        Duration::ZERO
+                    } else {
+                        PENDING_RETRY_DELAY
+                    };
+                    self.pending_retry.insert(
+                        (plugin_id.clone(), enricher.clone(), id),
+                        PendingRetry {
+                            due: now + retry_after,
+                        },
+                    );
+                }
+                if !remaining.is_empty() {
+                    self.enrich_columns.remove(key);
+                }
                 for (id, (fence, _)) in remaining {
                     self.catalog.requeue(id, enricher, &fence);
                 }
-                let (settled, total) =
-                    enricher_progress(&self.catalog, plugin, decl, enricher, &controls);
+                let (settled, total) = if let Some(column) = self.enrich_columns.get_mut(key) {
+                    column.settled = column
+                        .settled
+                        .saturating_add(settled_in_batch)
+                        .min(column.total);
+                    (column.settled, column.total)
+                } else {
+                    enricher_progress(&self.catalog, plugin, decl, enricher, &controls)
+                };
                 self.scheduler
                     .progress(self.session, &task_id, settled, total);
                 let section = (plugin_id.clone(), format!("enrich:{}", enricher.id));
@@ -3459,6 +4032,7 @@ impl Pipeline {
             Err(Failure::Crashed {
                 attributed: true, ..
             }) if !work.fences.is_empty() => {
+                self.enrich_columns.remove(key);
                 let mut ids: Vec<_> = work.fences.keys().copied().collect();
                 if ids.len() == 1 {
                     let id = ids[0];
@@ -3481,6 +4055,7 @@ impl Pipeline {
                 }
             }
             Err(Failure::Rejected(reason) | Failure::MethodNotFound(reason)) => {
+                self.enrich_columns.remove(key);
                 if let Some(plugin) = self.plugins.get(plugin_id) {
                     if let Some(decl) = plugin
                         .manifest
@@ -3513,6 +4088,7 @@ impl Pipeline {
                 }
             }
             Err(_) => {
+                self.enrich_columns.remove(key);
                 for (id, (fence, _)) in work.fences {
                     self.catalog.requeue(id, enricher, &fence);
                 }
@@ -3565,7 +4141,7 @@ impl Pipeline {
             .as_ref()
             .map(|r| (r.submit_seq, &r.section, &r.message));
         let key = signature(&(
-            self.catalog.revision,
+            self.catalog.output_revision,
             self.layouts_rev,
             self.plugins_rev,
             &self.values,
@@ -4071,6 +4647,14 @@ fn enricher_progress(
     (settled, total)
 }
 
+fn enrich_batch_size(lane: Lane) -> usize {
+    if lane == Lane::Gpu {
+        GPU_ENRICH_BATCH_SIZE
+    } else {
+        CPU_ENRICH_BATCH_SIZE
+    }
+}
+
 fn input_gens(
     plugin: &Plugin,
     decl: &EnricherDecl,
@@ -4078,19 +4662,23 @@ fn input_gens(
     item: &Item,
     controls: &ControlValues,
 ) -> (String, String) {
-    let facets = item.facets_without(Some(enricher));
-    let facets: Vec<_> = decl
-        .requires_facets
-        .iter()
-        .map(|key| {
-            let revision = if decl.provides.contains(key) {
-                0
-            } else {
-                item.facet_revision(key)
-            };
-            (key, facets.get(key), revision)
-        })
-        .collect();
+    let facets_map;
+    let facets: Vec<_> = if decl.requires_facets.is_empty() {
+        Vec::new()
+    } else {
+        facets_map = item.facets_without(Some(enricher));
+        decl.requires_facets
+            .iter()
+            .map(|key| {
+                let revision = if decl.provides.contains(key) {
+                    0
+                } else {
+                    item.facet_revision(key)
+                };
+                (key, facets_map.get(key), revision)
+            })
+            .collect()
+    };
     let selected = match item.select(&decl.accepts, enricher) {
         SelectorMatch::Direct(index) | SelectorMatch::NeedsFetch(index) => item
             .representations()
@@ -4233,15 +4821,21 @@ fn valid_value(widget: &ControlWidget, value: &ControlValue) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use spatial_plugin_protocol::FacetValue;
 
     fn drain_probe(pipeline: &mut Pipeline) {
+        let deadline = Instant::now() + Duration::from_secs(2);
         pipeline.poll_probe();
-        let probe = pipeline.probes.pop().expect("probe submitted");
-        let result = probe
-            .rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("probe returned");
-        pipeline.finish_probe(probe, result);
+        while pipeline.image_probes.is_busy()
+            || !pipeline.probe_pending.is_empty()
+            || !pipeline.catalog.dirty_probes.is_empty()
+            || !pipeline.media_probes.is_empty()
+            || !pipeline.probe_media.is_empty()
+        {
+            assert!(Instant::now() < deadline, "probe did not finish in time");
+            thread::sleep(Duration::from_millis(2));
+            pipeline.poll_probe();
+        }
     }
 
     const FIXTURE_LAYOUT: &str = "fixture::example";
@@ -4529,12 +5123,14 @@ role = "primary"
         report(&mut pipeline, camera, true);
         pipeline.poll_probe();
 
-        assert_eq!(pipeline.probes.first().map(|probe| probe.id), Some(ids[39]));
-        let reach = |probe: &Probe| squared_distance(positions[&probe.id], camera);
-        let (first, rest) = pipeline.probes.split_at(IMAGE_PROBE_BATCH);
-        let farthest_first = first.iter().map(reach).fold(0.0, f32::max);
-        assert!(!rest.is_empty());
-        assert!(rest.iter().all(|probe| reach(probe) >= farthest_first));
+        let column = pipeline.image_probes.active_column_ids();
+        assert_eq!(column.len(), 40);
+        assert_eq!(column.first(), Some(&ids[39]));
+        let distances: Vec<f32> = column
+            .iter()
+            .map(|id| squared_distance(positions[id], camera))
+            .collect();
+        assert!(distances.windows(2).all(|pair| pair[0] <= pair[1] + 1e-4));
     }
 
     #[test]
@@ -4561,7 +5157,8 @@ role = "primary"
     #[test]
     fn a_camera_request_waits_for_a_permit_before_it_is_served() {
         let scratch = tempfile::tempdir().unwrap();
-        let (mut pipeline, ids) = camera_fixture(scratch.path(), 40, 4, fixture_layout(), 1);
+        let total = CPU_ENRICH_BATCH_SIZE + 24;
+        let (mut pipeline, ids) = camera_fixture(scratch.path(), total, 4, fixture_layout(), 1);
         line_layout(&mut pipeline, on_line(&ids, |index| index as f32));
         mark_probed(&mut pipeline, &ids);
         let (plugin, decl, key) = enricher_key(&pipeline);
@@ -4570,7 +5167,7 @@ role = "primary"
         pipeline
             .retry_batches
             .insert(key.clone(), VecDeque::from([far.clone()]));
-        report(&mut pipeline, [39.0, 0.0, 0.0], true);
+        report(&mut pipeline, [(total - 1) as f32, 0.0, 0.0], true);
 
         // An older CPU request wins the permit after planning succeeds.
         let busy = pipeline
@@ -4592,7 +5189,10 @@ role = "primary"
         pipeline.start_enrichment(&plugin, &decl);
         assert_eq!(
             dispatched(&pipeline, &key),
-            ids[40 - BATCH_SIZE..].iter().copied().collect()
+            ids[total - CPU_ENRICH_BATCH_SIZE..]
+                .iter()
+                .copied()
+                .collect()
         );
         assert!(pipeline.camera_planned.contains_key(&key));
         assert_eq!(pipeline.retry_batches[&key], VecDeque::from([far]));
@@ -4601,18 +5201,19 @@ role = "primary"
     #[test]
     fn camera_requests_rank_split_retries_without_merging_them() {
         let scratch = tempfile::tempdir().unwrap();
-        let (mut pipeline, ids) = camera_fixture(scratch.path(), 40, 4, fixture_layout(), 4);
+        let total = CPU_ENRICH_BATCH_SIZE + 24;
+        let (mut pipeline, ids) = camera_fixture(scratch.path(), total, 4, fixture_layout(), 4);
         line_layout(&mut pipeline, on_line(&ids, |index| index as f32));
         mark_probed(&mut pipeline, &ids);
         let (plugin, decl, key) = enricher_key(&pipeline);
         let far = vec![ids[0], ids[1]];
-        let near = vec![ids[30], ids[39]];
+        let near = vec![ids[total - 10], ids[total - 1]];
         pipeline
             .retry_batches
             .insert(key.clone(), VecDeque::from([far.clone(), near.clone()]));
 
         // The nearest split batch beats fresh items and is sent intact.
-        report(&mut pipeline, [39.0, 0.0, 0.0], true);
+        report(&mut pipeline, [(total - 1) as f32, 0.0, 0.0], true);
         pipeline.start_enrichment(&plugin, &decl);
         assert_eq!(dispatched(&pipeline, &key), near.iter().copied().collect());
         assert_eq!(pipeline.retry_batches[&key], VecDeque::from([far.clone()]));
@@ -4620,15 +5221,16 @@ role = "primary"
 
         // A nearer fresh item goes first, and the fresh batch leaves every
         // split item, however near, in its own batch.
-        let mixed = vec![ids[19], ids[2]];
+        let mid = total / 2;
+        let mixed = vec![ids[mid - 1], ids[2]];
         pipeline
             .retry_batches
             .insert(key.clone(), VecDeque::from([far.clone(), mixed.clone()]));
-        report(&mut pipeline, [20.0, 0.0, 0.0], true);
+        report(&mut pipeline, [mid as f32, 0.0, 0.0], true);
         pipeline.start_enrichment(&plugin, &decl);
         let sent = dispatched(&pipeline, &key);
-        assert_eq!(sent.len(), BATCH_SIZE);
-        assert!(sent.contains(&ids[20]));
+        assert_eq!(sent.len(), CPU_ENRICH_BATCH_SIZE);
+        assert!(sent.contains(&ids[mid]));
         assert!(sent
             .iter()
             .all(|id| !far.contains(id) && !mixed.contains(id)));
@@ -5044,11 +5646,7 @@ label = "Example"
                 )
             })
             .collect();
-        first.poll_probe();
-        while let Some(probe) = first.probes.pop() {
-            let output = probe.rx.recv_timeout(Duration::from_secs(2)).unwrap();
-            first.finish_probe(probe, output);
-        }
+        drain_probe(&mut first);
         let (plugin, decl) = first.layout_plugin(layout).unwrap();
         let key = first.layout_cache_key(plugin, layout, None, &first.bindings(), decl.score_axis);
         first.persisted_layouts.push_front(CachedProjection {
@@ -5142,12 +5740,11 @@ label = "Example"
         );
         let primary_rev = pipeline.catalog.item(id).unwrap().primary_rev;
         let (_tx, rx) = mpsc::channel();
-        pipeline.probes.push(Probe {
+        pipeline.media_probes.push(MediaProbe {
             id,
             primary_rev,
             rx,
             cancellation: Arc::default(),
-            media: true,
         });
         pipeline.scan_started = true;
         assert!(pipeline.initial_load_settled());
@@ -5490,14 +6087,7 @@ label = "Example"
         let source = core_builtin::source_item(&image, &BTreeSet::new()).unwrap();
         let key = source.item_key.clone();
         let id = pipeline.catalog.upsert(&origin, source);
-        pipeline.poll_probe();
-        let probe = pipeline.probes.pop().unwrap();
-        assert!(probe
-            .rx
-            .recv_timeout(Duration::from_secs(2))
-            .unwrap()
-            .is_none());
-        pipeline.unapproved_probes.insert(id);
+        drain_probe(&mut pipeline);
         assert!(pipeline.unapproved_probes.contains(&id));
         pipeline.catalog.remove(&origin, &key);
         pipeline.poll_probe();
@@ -5528,11 +6118,10 @@ label = "Example"
         let id = pipeline.catalog.upsert(&origin, source.clone());
         let primary_rev = pipeline.catalog.item(id).unwrap().primary_rev;
         let (tx, rx) = mpsc::channel();
-        pipeline.probes.push(Probe {
+        pipeline.media_probes.push(MediaProbe {
             id,
             primary_rev,
             rx,
-            media: true,
             cancellation: Arc::default(),
         });
         pipeline.probed.insert(id, primary_rev);
@@ -5548,7 +6137,7 @@ label = "Example"
         .unwrap();
         pipeline.poll_probe();
 
-        assert!(pipeline.probes.is_empty());
+        assert!(pipeline.media_probes.is_empty());
         assert_eq!(
             pipeline
                 .catalog
@@ -5676,7 +6265,7 @@ label = "Example"
             plugin_id: LOCAL_FS.into(),
             alias: LOCAL_FS.into(),
         };
-        let total_items = BATCH_SIZE + 12;
+        let total_items = CPU_ENRICH_BATCH_SIZE + 12;
         let controls = ControlValues::new();
         for i in 0..total_items {
             let p = media.join(format!("img_{i:03}.png"));
@@ -5694,8 +6283,8 @@ label = "Example"
             if i < 4 {
                 // In-flight / deferred Pending fences share `gen` but are NOT settled.
                 assert!(pipeline.catalog.begin(id, &gpu_enricher, fence));
-            } else if i >= BATCH_SIZE {
-                // Settle only items *past* BATCH_SIZE so an early break would report 0.
+            } else if i >= CPU_ENRICH_BATCH_SIZE {
+                // Settle only items *past* the batch size so an early break would report 0.
                 assert!(pipeline.catalog.begin(id, &gpu_enricher, fence));
                 assert!(pipeline.catalog.settle(
                     &gpu_enricher,
@@ -5776,5 +6365,83 @@ label = "Example"
             pipeline.pending_retry.get(&cpu_retry_key).map(|r| r.due),
             Some(soon)
         );
+    }
+
+    #[test]
+    fn stale_probe_result_from_old_roots_generation_is_ignored() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (mut pipeline, ids) = camera_fixture(scratch.path(), 1, 1, ControlValues::new(), 2);
+        let id = ids[0];
+        let primary_rev = pipeline.catalog.item(id).unwrap().primary_rev;
+        pipeline.probed.remove(&id);
+        pipeline.unapproved_probes.remove(&id);
+        pipeline.probe_roots_gen = 5;
+
+        // Result from an older roots generation must neither mark the item probed
+        // nor leave it stuck in unapproved_probes.
+        pipeline.finish_image_probe(ProbeResult {
+            id,
+            primary_rev,
+            roots_gen: 4,
+            output: None,
+        });
+        assert!(!pipeline.probed.contains_key(&id));
+        assert!(!pipeline.unapproved_probes.contains(&id));
+
+        // Result matching the current roots generation commits normally.
+        pipeline.finish_image_probe(ProbeResult {
+            id,
+            primary_rev,
+            roots_gen: 5,
+            output: Some((BTreeMap::new(), Vec::new())),
+        });
+        assert_eq!(pipeline.probed.get(&id), Some(&primary_rev));
+    }
+
+    #[test]
+    fn next_deadline_ignores_expired_entries_for_stopped_or_disabled_tasks() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (mut pipeline, _ids) = camera_fixture(scratch.path(), 1, 1, ControlValues::new(), 2);
+        let now = Instant::now();
+        let past = now - Duration::from_secs(5);
+        let future = now + Duration::from_secs(12);
+        let enricher = Enricher {
+            alias: "fixture".into(),
+            id: "work".into(),
+            priority: 0,
+        };
+        let key = ("builtin:fixture".to_owned(), enricher.clone());
+        // Cancel the enricher so tick() skips clearing its idle/retry timers.
+        pipeline.scheduler.waiting(
+            pipeline.session,
+            "fixture:work",
+            "fixture",
+            Lane::Cpu,
+            "Waiting",
+        );
+        assert!(pipeline.scheduler.control(
+            pipeline.session,
+            "fixture:work",
+            spatial_api::TaskControlAction::Cancel,
+        ));
+        pipeline.enrich_idle.insert(key, ((0, 0), past));
+        pipeline.pending_retry.insert(
+            ("builtin:fixture".to_owned(), enricher, 1),
+            PendingRetry { due: past },
+        );
+        pipeline.layout_changes = Some(LayoutChanges {
+            ids: BTreeSet::from([1]),
+            due: past,
+            delay: PENDING_RETRY_DELAY,
+        });
+        pipeline.root_check_due = future;
+        pipeline.scan_due = future;
+
+        let next = pipeline.next_deadline(now);
+        assert!(
+            next.is_none_or(|due| due > now),
+            "expired deadline must not cause a zero-wait busy spin: {next:?}"
+        );
+        assert_eq!(next, Some(future));
     }
 }

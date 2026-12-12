@@ -5,6 +5,8 @@ use std::time::{Duration, Instant};
 
 use spatial_api::{TaskControlAction, TaskEntry, TaskState, TaskSummary};
 
+use crate::wake::Wake;
+
 const GPU_QUIET: Duration = Duration::from_secs(2);
 const REQUEST_TTL: Duration = Duration::from_secs(2);
 
@@ -46,6 +48,7 @@ struct State {
     tasks: BTreeMap<(u64, String), Task>,
     viewers: BTreeMap<u64, Viewer>,
     summaries: BTreeMap<u64, TaskSummary>,
+    wakes: BTreeMap<u64, Wake>,
     next_order: u64,
     lend_epoch: u64,
 }
@@ -78,6 +81,7 @@ struct Request {
 
 struct Active {
     lane: Lane,
+    slots: usize,
     cancelled: Arc<AtomicBool>,
 }
 
@@ -99,18 +103,24 @@ impl Permit {
 
 impl Drop for Permit {
     fn drop(&mut self) {
-        let mut state = self.scheduler.inner.lock().unwrap();
-        if let Some(task) = state.tasks.get_mut(&self.key) {
-            task.running
-                .retain(|active| !Arc::ptr_eq(&self.cancelled, &active.cancelled));
-            if (task.retired || task.lane == Lane::Interactive)
-                && task.running.is_empty()
-                && !task.paused
-                && !task.cancelled
-                && !task.run_now
-            {
-                state.tasks.remove(&self.key);
+        let wakes: Vec<Wake> = {
+            let mut state = self.scheduler.inner.lock().unwrap();
+            if let Some(task) = state.tasks.get_mut(&self.key) {
+                task.running
+                    .retain(|active| !Arc::ptr_eq(&self.cancelled, &active.cancelled));
+                if (task.retired || task.lane == Lane::Interactive)
+                    && task.running.is_empty()
+                    && !task.paused
+                    && !task.cancelled
+                    && !task.run_now
+                {
+                    state.tasks.remove(&self.key);
+                }
             }
+            state.wakes.values().cloned().collect()
+        };
+        for wake in wakes {
+            wake.wake();
         }
     }
 }
@@ -118,7 +128,7 @@ impl Drop for Permit {
 impl Default for Scheduler {
     fn default() -> Self {
         let cores = std::thread::available_parallelism().map_or(1, usize::from);
-        Self::new(cores.saturating_sub((cores / 4).max(2)).clamp(1, 8))
+        Self::new(cores.saturating_sub((cores / 8).max(2)).max(1))
     }
 }
 
@@ -128,6 +138,35 @@ impl Scheduler {
             inner: Arc::default(),
             cpu_workers,
         }
+    }
+
+    pub(crate) fn cpu_workers(&self) -> usize {
+        self.cpu_workers
+    }
+
+    fn cpu_limit_and_backlog(&self, state: &State) -> (usize, bool) {
+        let backlog = state.viewers.values().any(|viewer| viewer.backlog != 0);
+        let limit = if backlog {
+            (self.cpu_workers / 4).max(1)
+        } else {
+            self.cpu_workers
+        };
+        (limit, backlog)
+    }
+
+    pub(crate) fn effective_cpu_workers(&self) -> usize {
+        let state = self.inner.lock().unwrap();
+        self.cpu_limit_and_backlog(&state).0
+    }
+
+    pub(crate) fn media_probe_limit(&self) -> usize {
+        let state = self.inner.lock().unwrap();
+        let (limit, backlog) = self.cpu_limit_and_backlog(&state);
+        media_limit_for(limit, backlog)
+    }
+
+    pub(crate) fn register_wake(&self, session: u64, wake: Wake) {
+        self.inner.lock().unwrap().wakes.insert(session, wake);
     }
 
     pub(crate) fn attach(&self, session: u64) {
@@ -142,24 +181,36 @@ impl Scheduler {
         lend: bool,
         now: Instant,
     ) {
-        let mut state = self.inner.lock().unwrap();
-        let was_lent = state.viewers.values().any(|viewer| viewer.lend);
-        let viewer = state.viewers.entry(session).or_insert(Viewer {
-            backlog: 0,
-            quiet_since: None,
-            lend: false,
-        });
-        let was_decoding = viewer.backlog != 0;
-        viewer.backlog = backlog;
-        viewer.lend = lend;
-        if was_decoding || backlog > 0 || moving {
-            viewer.quiet_since = Some(now);
-        } else {
-            viewer.quiet_since.get_or_insert(now);
-        }
-        let now_lent = state.viewers.values().any(|viewer| viewer.lend);
-        if !was_lent && now_lent {
-            state.lend_epoch = state.lend_epoch.saturating_add(1);
+        let wakes: Vec<Wake> = {
+            let mut state = self.inner.lock().unwrap();
+            let was_lent = state.viewers.values().any(|viewer| viewer.lend);
+            let had_backlog = state.viewers.values().any(|viewer| viewer.backlog != 0);
+            let viewer = state.viewers.entry(session).or_insert(Viewer {
+                backlog: 0,
+                quiet_since: None,
+                lend: false,
+            });
+            let was_decoding = viewer.backlog != 0;
+            viewer.backlog = backlog;
+            viewer.lend = lend;
+            if was_decoding || backlog > 0 || moving {
+                viewer.quiet_since = Some(now);
+            } else {
+                viewer.quiet_since.get_or_insert(now);
+            }
+            let now_lent = state.viewers.values().any(|viewer| viewer.lend);
+            let has_backlog = state.viewers.values().any(|viewer| viewer.backlog != 0);
+            if !was_lent && now_lent {
+                state.lend_epoch = state.lend_epoch.saturating_add(1);
+            }
+            if was_lent != now_lent || had_backlog != has_backlog {
+                state.wakes.values().cloned().collect()
+            } else {
+                Vec::new()
+            }
+        };
+        for wake in wakes {
+            wake.wake();
         }
     }
 
@@ -174,30 +225,44 @@ impl Scheduler {
     }
 
     pub(crate) fn detach(&self, session: u64) {
-        self.inner.lock().unwrap().viewers.remove(&session);
+        let wakes: Vec<Wake> = {
+            let mut state = self.inner.lock().unwrap();
+            state.viewers.remove(&session);
+            state.wakes.values().cloned().collect()
+        };
+        for wake in wakes {
+            wake.wake();
+        }
     }
 
     pub(crate) fn remove_session(&self, session: u64) {
-        let mut state = self.inner.lock().unwrap();
-        state.viewers.remove(&session);
-        state.summaries.remove(&session);
-        state.tasks.retain(|(owner, _), task| {
-            if *owner != session {
-                return true;
-            }
-            for active in &task.running {
-                active.cancelled.store(true, Ordering::Release);
-            }
-            task.pending = None;
-            task.visible = false;
-            task.retired = true;
-            task.paused = false;
-            task.cancelled = false;
-            task.run_now = false;
-            task.bypass_idle = false;
-            // In-process calls can outlive their session and still use the resource.
-            !task.running.is_empty()
-        });
+        let wakes: Vec<Wake> = {
+            let mut state = self.inner.lock().unwrap();
+            state.viewers.remove(&session);
+            state.summaries.remove(&session);
+            state.wakes.remove(&session);
+            state.tasks.retain(|(owner, _), task| {
+                if *owner != session {
+                    return true;
+                }
+                for active in &task.running {
+                    active.cancelled.store(true, Ordering::Release);
+                }
+                task.pending = None;
+                task.visible = false;
+                task.retired = true;
+                task.paused = false;
+                task.cancelled = false;
+                task.run_now = false;
+                task.bypass_idle = false;
+                // In-process calls can outlive their session and still use the resource.
+                !task.running.is_empty()
+            });
+            state.wakes.values().cloned().collect()
+        };
+        for wake in wakes {
+            wake.wake();
+        }
     }
 
     pub(crate) fn parallel_media(&self) -> bool {
@@ -256,6 +321,22 @@ impl Scheduler {
         lane: Lane,
         distance: u32,
     ) -> Option<Permit> {
+        self.try_permits(session, id, label, lane, distance, 1)
+            .map(|(permit, _)| permit)
+    }
+
+    /// Requests up to `max_slots` concurrent CPU slots under one permit so
+    /// multi-threaded worker pools stay accurately accounted against the
+    /// scheduler's CPU limit. Non-CPU lanes always grant 1 slot.
+    pub(crate) fn try_permits(
+        &self,
+        session: u64,
+        id: &str,
+        label: &str,
+        lane: Lane,
+        distance: u32,
+        max_slots: usize,
+    ) -> Option<(Permit, usize)> {
         let now = Instant::now();
         let key = (session, id.to_owned());
         let mut state = self.inner.lock().unwrap();
@@ -321,6 +402,19 @@ impl Scheduler {
                 return None;
             }
         }
+        let slots = if lane == Lane::Cpu && max_slots > 1 {
+            let (limit, _) = self.cpu_limit_and_backlog(&state);
+            let cpu: usize = state
+                .tasks
+                .values()
+                .flat_map(|task| &task.running)
+                .filter(|active| active.lane.cpu())
+                .map(|active| active.slots)
+                .sum();
+            limit.saturating_sub(cpu).min(max_slots).max(1)
+        } else {
+            1
+        };
         let cancelled = Arc::new(AtomicBool::new(false));
         let task = state.tasks.get_mut(&key).unwrap();
         task.pending = None;
@@ -329,13 +423,17 @@ impl Scheduler {
         task.entry.reason = None;
         task.running.push(Active {
             lane,
+            slots,
             cancelled: Arc::clone(&cancelled),
         });
-        Some(Permit {
-            scheduler: self.clone(),
-            key,
-            cancelled,
-        })
+        Some((
+            Permit {
+                scheduler: self.clone(),
+                key,
+                cancelled,
+            },
+            slots,
+        ))
     }
 
     fn wait_reason(
@@ -346,7 +444,7 @@ impl Scheduler {
         now: Instant,
     ) -> Option<&'static str> {
         let active = || state.tasks.values().flat_map(|task| &task.running);
-        let backlog = state.viewers.values().any(|viewer| viewer.backlog != 0);
+        let (limit, backlog) = self.cpu_limit_and_backlog(state);
         if lane == Lane::Gpu {
             let lent = state.viewers.values().any(|viewer| viewer.lend);
             let idle = state.viewers.values().all(|viewer| {
@@ -359,13 +457,18 @@ impl Scheduler {
             }
         }
         if lane.cpu() {
-            let limit = if backlog { 1 } else { self.cpu_workers };
-            let cpu = active().filter(|active| active.lane.cpu()).count();
-            if lane == Lane::MediaProbe
-                && (active().any(|active| active.lane == Lane::MediaProbe)
-                    || (limit > 1 && cpu >= limit - 1))
-            {
-                return Some("CPU busy");
+            let cpu: usize = active()
+                .filter(|active| active.lane.cpu())
+                .map(|active| active.slots)
+                .sum();
+            if lane == Lane::MediaProbe {
+                let active_media = active()
+                    .filter(|active| active.lane == Lane::MediaProbe)
+                    .count();
+                let media_limit = media_limit_for(limit, backlog);
+                if active_media >= media_limit || (limit > 1 && cpu >= limit - 1) {
+                    return Some("CPU busy");
+                }
             }
             if cpu >= limit {
                 return Some(if backlog { "Viewer busy" } else { "CPU busy" });
@@ -448,29 +551,95 @@ impl Scheduler {
             .is_some_and(|task| task.run_now)
     }
 
-    pub(crate) fn control(&self, session: u64, id: &str, action: TaskControlAction) -> bool {
-        let mut state = self.inner.lock().unwrap();
-        let Some(task) = state.tasks.get_mut(&(session, id.into())) else {
-            return false;
+    /// Earliest time-based scheduler wakeup for `session`: either GPU quiet
+    /// expiry or the `REQUEST_TTL` expiry of an older contender blocking a
+    /// runnable task in `session`.
+    pub(crate) fn next_deadline(&self, session: u64, now: Instant) -> Option<Instant> {
+        let state = self.inner.lock().unwrap();
+        let mut earliest: Option<Instant> = None;
+        let mut consider = |due: Instant| {
+            if due > now {
+                earliest = Some(earliest.map_or(due, |current| current.min(due)));
+            }
         };
-        if task.lane == Lane::Interactive {
-            return false;
+        let gpu_waiting = state.tasks.iter().any(|((owner, _), task)| {
+            *owner == session
+                && task.lane == Lane::Gpu
+                && task.visible
+                && !task.paused
+                && !task.cancelled
+                && task.running.is_empty()
+                && task.entry.reason.as_deref() == Some("Viewer busy")
+        });
+        if gpu_waiting && !state.viewers.values().any(|viewer| viewer.backlog != 0) {
+            if let Some(quiet_at) = state
+                .viewers
+                .values()
+                .filter_map(|viewer| viewer.quiet_since.map(|since| since + GPU_QUIET))
+                .max()
+            {
+                consider(quiet_at);
+            }
         }
-        match action {
-            TaskControlAction::Pause => task.paused = true,
-            TaskControlAction::Cancel => {
-                task.cancelled = true;
-                for active in &task.running {
-                    active.cancelled.store(true, Ordering::Release);
+        // If any runnable task in `session` was deferred behind an older fresh
+        // contender in the same pool, wake when that contender's TTL ages out.
+        for (key, task) in &state.tasks {
+            if key.0 != session
+                || task.paused
+                || task.cancelled
+                || task.pending.is_none()
+                || self.wait_reason(&state, key, task.lane, now).is_some()
+            {
+                continue;
+            }
+            for (other_key, other) in &state.tasks {
+                if other_key == key
+                    || other.paused
+                    || other.cancelled
+                    || !same_pool(task.lane, other.lane)
+                {
+                    continue;
+                }
+                if let Some(req) = &other.pending {
+                    let expires = req.seen + REQUEST_TTL;
+                    if expires > now {
+                        consider(expires);
+                    }
                 }
             }
-            TaskControlAction::Resume | TaskControlAction::RunNow => {
-                task.paused = false;
-                task.cancelled = false;
-                task.run_now = action == TaskControlAction::RunNow;
-                task.entry.state = TaskState::Queued;
-                task.entry.reason = None;
+        }
+        earliest
+    }
+
+    pub(crate) fn control(&self, session: u64, id: &str, action: TaskControlAction) -> bool {
+        let wake = {
+            let mut state = self.inner.lock().unwrap();
+            let Some(task) = state.tasks.get_mut(&(session, id.into())) else {
+                return false;
+            };
+            if task.lane == Lane::Interactive {
+                return false;
             }
+            match action {
+                TaskControlAction::Pause => task.paused = true,
+                TaskControlAction::Cancel => {
+                    task.cancelled = true;
+                    for active in &task.running {
+                        active.cancelled.store(true, Ordering::Release);
+                    }
+                }
+                TaskControlAction::Resume | TaskControlAction::RunNow => {
+                    task.paused = false;
+                    task.cancelled = false;
+                    task.run_now = action == TaskControlAction::RunNow;
+                    task.entry.state = TaskState::Queued;
+                    task.entry.reason = None;
+                }
+            }
+            state.wakes.get(&session).cloned()
+        };
+        if let Some(wake) = wake {
+            wake.wake();
         }
         true
     }
@@ -559,6 +728,14 @@ impl Scheduler {
 
 fn same_pool(a: Lane, b: Lane) -> bool {
     a == b || (a.cpu() && b.cpu())
+}
+
+fn media_limit_for(cpu_limit: usize, backlog: bool) -> usize {
+    if backlog || cpu_limit <= 2 {
+        1
+    } else {
+        (cpu_limit / 2).clamp(1, 16)
+    }
 }
 
 impl State {
@@ -778,5 +955,46 @@ mod tests {
         assert_eq!(summary_ids.len(), 16);
         assert_eq!(summary_ids.last().map(String::as_str), Some("late-runner"));
         drop(late);
+    }
+
+    #[test]
+    fn multi_slot_cpu_permits_account_against_capacity_and_expose_ttl_deadline() {
+        let scheduler = Scheduler::new(4);
+        let (probe, slots) = scheduler
+            .try_permits(1, "core:probe", "Reading file info", Lane::Cpu, 0, 3)
+            .unwrap();
+        assert_eq!(slots, 3);
+        let enricher = scheduler
+            .try_permit(1, "worker:enricher", "Enrich", Lane::Cpu, 0)
+            .unwrap();
+        // All 4 CPU slots are now occupied (3 probe + 1 enricher).
+        assert!(scheduler
+            .try_permit(1, "other:enricher", "Other", Lane::Cpu, 500)
+            .is_none());
+        drop(probe);
+        // After probe drops its 3 slots, a closer multi-slot request receives up to 3.
+        let (probe2, slots2) = scheduler
+            .try_permits(1, "core:probe", "Reading file info", Lane::Cpu, 0, 10)
+            .unwrap();
+        assert_eq!(slots2, 3);
+        drop((probe2, enricher));
+
+        // A runnable task blocked behind a fresher contender exposes a TTL wakeup deadline.
+        let holder = scheduler
+            .try_permit(1, "holder", "Holder", Lane::Gpu, 0)
+            .unwrap();
+        assert!(scheduler
+            .try_permit(1, "older", "Older", Lane::Gpu, 10)
+            .is_none());
+        assert!(scheduler
+            .try_permit(2, "newer", "Newer", Lane::Gpu, 20)
+            .is_none());
+        drop(holder);
+        // Session 2's newer task is blocked behind session 1's older pending request.
+        assert!(scheduler
+            .try_permit(2, "newer", "Newer", Lane::Gpu, 20)
+            .is_none());
+        let deadline = scheduler.next_deadline(2, Instant::now());
+        assert!(deadline.is_some());
     }
 }
