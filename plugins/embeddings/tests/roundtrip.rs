@@ -1082,7 +1082,9 @@ fn cold_root_publishes_each_slice_without_waiting_for_completion() {
                 ndjson(json!({"pending_files":paths.len() - done.load(Ordering::Relaxed)}))
             }
             "index_folders" => {
-                let count = request["steps"].as_u64().unwrap() as usize;
+                let steps = request["steps"].as_u64().unwrap() as usize;
+                let batch_size = request["batch_size"].as_u64().unwrap() as usize;
+                let count = (steps * batch_size).min(paths.len() - done.load(Ordering::Relaxed));
                 let new = done.fetch_add(count, Ordering::Relaxed) + count;
                 ndjson(json!({"state": "idle", "indexed": count, "remaining": paths.len() - new}))
             }
@@ -1148,12 +1150,144 @@ fn cold_root_publishes_each_slice_without_waiting_for_completion() {
             .unwrap()
             .contains(&format!("{ready} / 7")));
     }
-    let steps: Vec<_> = daemon
+    let requested_files: Vec<_> = daemon
         .calls("index_folders")
         .into_iter()
-        .map(|call| call.body["steps"].as_u64().unwrap())
+        .map(|call| {
+            (
+                call.body["steps"].as_u64().unwrap(),
+                call.body["batch_size"].as_u64().unwrap(),
+            )
+        })
         .collect();
-    assert_eq!(steps, [1, 2, 4]);
+    assert_eq!(requested_files, [(1, 1), (1, 2), (1, 4)]);
+    // Initial estimate runs once; subsequent slices track `step.remaining`.
+    assert_eq!(daemon.calls("estimate").len(), 1);
+    session.finish();
+}
+
+#[test]
+fn restart_settles_already_indexed_items_before_running_batched_indexing() {
+    use std::sync::atomic::AtomicUsize;
+
+    let folder = tempfile::tempdir().unwrap();
+    let socket = folder.path().join("media.sock");
+    let paths: Vec<_> = (0..8)
+        .map(|i| file(folder.path(), &format!("{i}.png"), b"a"))
+        .collect();
+    // Simulate a restart where files 0..4 are already indexed in SQLite and 4..8 are pending.
+    let done = Arc::new(AtomicUsize::new(4));
+    let daemon = Mock::start(&socket, {
+        let paths = paths.clone();
+        let done = Arc::clone(&done);
+        move |request| match request["cmd"].as_str().unwrap() {
+            "hello" => hello_v2(),
+            "status" => ndjson(json!({
+                "indexing": {"state": "idle"},
+                "backend": {"default_layout_space_id": "visual:mean"},
+                "gpu": {
+                    "supports_gpu": true,
+                    "gpu_resident": true,
+                    "driver_vram_free_bytes": 16_000_000_000u64,
+                    "peak_vram_mib": 4096,
+                    "active_gpu_rpcs": 0,
+                    "active_leases": []
+                }
+            })),
+            "estimate" => {
+                ndjson(json!({"pending_files": paths.len() - done.load(Ordering::Relaxed)}))
+            }
+            "index_folders" => {
+                let steps = request["steps"].as_u64().unwrap() as usize;
+                let batch_size = request["batch_size"].as_u64().unwrap() as usize;
+                let remaining = paths.len() - done.load(Ordering::Relaxed);
+                let count = (steps * batch_size).min(remaining);
+                let new = done.fetch_add(count, Ordering::Relaxed) + count;
+                ndjson(json!({"state": "idle", "indexed": count, "remaining": paths.len() - new}))
+            }
+            "vectors" => indexed(
+                paths
+                    .iter()
+                    .take(done.load(Ordering::Relaxed))
+                    .map(|path| {
+                        (
+                            path.to_str().unwrap().into(),
+                            "image",
+                            "visual",
+                            None,
+                            Some([1.0, 0.0, 0.0, 0.0]),
+                        )
+                    })
+                    .collect(),
+            ),
+            cmd => panic!("unexpected media-index command {cmd}"),
+        }
+    });
+    let mut session = Session::start();
+    session.configure(&socket, json!({"roots": folder.path(), "device": "auto"}));
+    let make_item = |i: usize| {
+        item(
+            i as u64 + 1,
+            &paths[i],
+            true,
+            RepresentationRole::Primary,
+            "image/png",
+        )
+    };
+    // Batch 1 mixes already-indexed (0, 1) and unindexed (4, 5): hydrates vectors
+    // once and settles (0, 1) immediately without blocking on index_folders.
+    let batch1 = session.enrich(
+        3,
+        &[make_item(0), make_item(1), make_item(4), make_item(5)],
+        json!({}),
+    );
+    assert_eq!(batch1.results[0].state, Some(EnricherItemState::Done));
+    assert_eq!(batch1.results[1].state, Some(EnricherItemState::Done));
+    assert_eq!(batch1.results[2].state, Some(EnricherItemState::Pending));
+    assert_eq!(batch1.results[3].state, Some(EnricherItemState::Pending));
+    assert_eq!(daemon.calls("vectors").len(), 1);
+    assert_eq!(daemon.calls("estimate").len(), 1);
+    assert!(daemon.calls("index_folders").is_empty());
+
+    // Batch 2 mixes already-indexed (2, 3) and unindexed (6, 7): settles (2, 3)
+    // directly from memory with ZERO daemon RPCs.
+    let status_before = daemon.calls("status").len();
+    let batch2 = session.enrich(
+        4,
+        &[make_item(2), make_item(3), make_item(6), make_item(7)],
+        json!({}),
+    );
+    assert_eq!(batch2.results[0].state, Some(EnricherItemState::Done));
+    assert_eq!(batch2.results[1].state, Some(EnricherItemState::Done));
+    assert_eq!(batch2.results[2].state, Some(EnricherItemState::Pending));
+    assert_eq!(batch2.results[3].state, Some(EnricherItemState::Pending));
+    assert_eq!(daemon.calls("vectors").len(), 1);
+    assert_eq!(daemon.calls("status").len(), status_before);
+    assert!(daemon.calls("index_folders").is_empty());
+
+    // Batch 3 asks for the 4 remaining unindexed items with lend_gpu=true:
+    // indexes all 4 in a single batched GPU call (`batch_size == 4`, not 1).
+    session.send_request(
+        5,
+        ENRICH_BATCH,
+        json!({
+            "enricher_id": "embeddings",
+            "request_id": 5,
+            "items": [make_item(4), make_item(5), make_item(6), make_item(7)],
+            "control_values": {},
+            "lend_gpu": true,
+        }),
+    );
+    let batch3: EnrichBatchResult = session.result(5);
+    assert!(batch3
+        .results
+        .iter()
+        .all(|out| out.state == Some(EnricherItemState::Done)));
+    let calls = daemon.calls("index_folders");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].body["batch_size"], json!(4));
+    assert_eq!(calls[0].body["steps"], json!(1));
+    assert_eq!(daemon.calls("estimate").len(), 1);
     session.finish();
 }
 

@@ -76,6 +76,16 @@ mod unix {
     const ROOT_RETRY_MIN: Duration = Duration::from_secs(2);
     const ROOT_RETRY_MAX: Duration = Duration::from_secs(16);
     const EXTERNAL_PROGRESS_INTERVAL: Duration = Duration::from_secs(10);
+    /// Matches media-index's default indexing batch size so the GPU backend
+    /// runs real batched inference instead of single-image steps.
+    const INDEX_BATCH_SIZE: usize = 32;
+    const IDLE_MAX_SLICE_FILES: usize = 64;
+    const LEND_GPU_MAX_SLICE_FILES: usize = 256;
+    const LEND_GPU_MIN_SLICE_TIME: Duration = Duration::from_secs(8);
+    /// Cap one ephemeral `embed_paths` RPC batch well below the host's 120 s
+    /// `ENRICH_TIMEOUT` so slow devices return partial progress instead of
+    /// timing out and requeuing the whole batch.
+    const EPHEMERAL_BATCH_BUDGET: Duration = Duration::from_secs(20);
 
     pub(super) fn enrich(
         runtime: &Runtime,
@@ -288,6 +298,10 @@ mod unix {
 
     struct IndexSnapshot {
         rows: Rows,
+        /// Session id for which `delivered` tracks already-returned cached rows.
+        delivered_session: u64,
+        /// Paths whose current cached row was already delivered to the current session.
+        delivered: BTreeSet<String>,
         started: SystemTime,
         observed: BTreeMap<String, ContentStamp>,
         failures: BTreeMap<String, String>,
@@ -490,6 +504,10 @@ mod unix {
             // stays short.
             for root in persistent.keys() {
                 if let Some(snapshot) = bulk.indexed.get_mut(*root) {
+                    if snapshot.delivered_session != params.session {
+                        snapshot.delivered.clear();
+                        snapshot.delivered_session = params.session;
+                    }
                     if !params.lend_gpu {
                         snapshot.was_lending = false;
                     } else {
@@ -515,15 +533,22 @@ mod unix {
             }
 
             // Give one root a slice per batch, rotating among the roots with work.
+            // Roots that already have loaded vectors matching undelivered items in
+            // this batch settle those items immediately without blocking on daemon RPCs.
             let next_root = persistent
                 .iter()
                 .filter(|(root, items)| {
                     bulk.indexed.get(**root).is_none_or(|snapshot| {
-                        snapshot.files_changed(items)
-                            || snapshot.retry.as_ref().map_or_else(
-                                || !snapshot.phase.settled(),
-                                |retry| Instant::now() >= retry.due,
-                            )
+                        let fast_cached = snapshot.last_refresh.is_some()
+                            && !snapshot.files_changed(items)
+                            && snapshot.retry.is_none()
+                            && snapshot.has_undelivered_rows(items);
+                        !fast_cached
+                            && (snapshot.files_changed(items)
+                                || snapshot.retry.as_ref().map_or_else(
+                                    || !snapshot.phase.settled(),
+                                    |retry| Instant::now() >= retry.due,
+                                ))
                     })
                 })
                 .min_by_key(|(root, _)| {
@@ -551,6 +576,10 @@ mod unix {
                     .indexed
                     .entry(root.clone())
                     .or_insert_with(IndexSnapshot::new);
+                if snapshot.delivered_session != params.session {
+                    snapshot.delivered.clear();
+                    snapshot.delivered_session = params.session;
+                }
                 if params.lend_gpu {
                     if params.lend_gpu_epoch != 0 {
                         snapshot.last_lend_epoch = params.lend_gpu_epoch;
@@ -601,7 +630,10 @@ mod unix {
                         snapshot.observed.insert(item.path.clone(), stamp.clone());
                     }
                     let mut outcome = match snapshot.rows.get(&item.path) {
-                        Some(row) => Outcome::from_row(row),
+                        Some(row) => {
+                            snapshot.delivered.insert(item.path.clone());
+                            Outcome::from_row(row)
+                        }
                         None if snapshot.retry.is_some() => Outcome::background_pending(),
                         None => match &snapshot.phase {
                             IndexPhase::Complete => {
@@ -681,6 +713,8 @@ mod unix {
         fn new() -> Self {
             Self {
                 rows: BTreeMap::new(),
+                delivered_session: 0,
+                delivered: BTreeSet::new(),
                 started: SystemTime::now(),
                 observed: BTreeMap::new(),
                 failures: BTreeMap::new(),
@@ -694,6 +728,14 @@ mod unix {
                 last_lend_epoch: 0,
                 was_lending: false,
             }
+        }
+
+        fn has_undelivered_rows(&self, inputs: &[&Input]) -> bool {
+            inputs.iter().any(|input| {
+                !self.changed(input)
+                    && self.rows.contains_key(&input.path)
+                    && !self.delivered.contains(&input.path)
+            })
         }
 
         fn changed(&self, input: &Input) -> bool {
@@ -719,6 +761,7 @@ mod unix {
                 .collect::<Vec<_>>()
             {
                 self.rows.remove(&input.path);
+                self.delivered.remove(&input.path);
                 self.failures.remove(&input.path);
                 self.observed.remove(&input.path);
             }
@@ -753,13 +796,17 @@ mod unix {
             let root = root.to_str().context("Indexed root is not UTF-8")?;
             if runtime.config.auto_index == "off" {
                 self.rows = wire.vectors(root)?;
+                self.last_refresh = Some(Instant::now());
+                self.refresh_needed = false;
                 self.remaining = Some(0);
                 self.phase = IndexPhase::Complete;
                 self.retry = None;
                 runtime.daemon.index_progress(ctx, combine(self.progress()));
                 return Ok(());
             }
-            let estimate = wire.is_v2();
+            // Only call `estimate` (a full directory walk in media-index) when the
+            // remaining count is unknown; subsequent slices track `step.remaining`.
+            let estimate = wire.is_v2() && self.remaining.is_none();
             let follow_job = self.retry.is_some()
                 || matches!(self.phase, IndexPhase::Paused | IndexPhase::Running);
             let next_phase = match wire.pending_files(root, estimate, follow_job)? {
@@ -771,8 +818,8 @@ mod unix {
                         RootPending::Remaining(count) => Some(count),
                         _ => self.remaining,
                     };
-                    // Unknown counts require a vector refresh before deciding whether
-                    // the daemon needs an indexing slice.
+                    // Unknown counts or initial hydration load existing vectors once
+                    // before deciding whether an indexing slice is needed.
                     if self.last_refresh.is_none()
                         || (self.refresh_needed && matches!(remaining, None | Some(0)))
                     {
@@ -793,17 +840,39 @@ mod unix {
                         runtime.daemon.index_progress(ctx, combine(self.progress()));
                         return Ok(());
                     }
-                    let steps = self.size.count.min(remaining.unwrap_or(usize::MAX));
+                    // If the loaded snapshot already satisfies undelivered items in this
+                    // batch (e.g. after a restart), settle them immediately instead of
+                    // blocking behind an indexing slice first.
+                    if self.has_undelivered_rows(inputs) {
+                        self.phase = IndexPhase::Indexing;
+                        self.retry = None;
+                        runtime.daemon.index_progress(ctx, combine(self.progress()));
+                        return Ok(());
+                    }
+                    let max_files = if lend_gpu {
+                        LEND_GPU_MAX_SLICE_FILES
+                    } else {
+                        IDLE_MAX_SLICE_FILES
+                    };
+                    let min_files = if lend_gpu { INDEX_BATCH_SIZE } else { 1 };
+                    let target_files = self
+                        .size
+                        .count
+                        .clamp(min_files, max_files)
+                        .min(remaining.unwrap_or(usize::MAX))
+                        .max(1);
+                    let batch_size = target_files.min(INDEX_BATCH_SIZE).max(1);
+                    let steps = target_files.div_ceil(batch_size);
                     let progress = combine(self.progress());
                     let (step, elapsed) = runtime.daemon.background_inference(
                         wire,
                         ctx,
-                        steps,
+                        target_files,
                         progress,
                         lend_gpu,
                         |wire, device| {
                             let start = Instant::now();
-                            let step = wire.index_folders(root, steps, device)?;
+                            let step = wire.index_folders(root, steps, batch_size, device)?;
                             Ok((step, start.elapsed()))
                         },
                     )?;
@@ -823,7 +892,13 @@ mod unix {
                         _ if step.remaining == 0 => IndexPhase::Complete,
                         _ if stalled => IndexPhase::Stalled,
                         _ => {
-                            self.size.observe(elapsed, runtime.config.batch_time, 64);
+                            let target_time = if lend_gpu {
+                                runtime.config.batch_time.max(LEND_GPU_MIN_SLICE_TIME)
+                            } else {
+                                runtime.config.batch_time
+                            };
+                            self.size.count = target_files;
+                            self.size.observe(elapsed, target_time, max_files);
                             IndexPhase::Indexing
                         }
                     }
@@ -954,7 +1029,12 @@ mod unix {
             by_path.entry(&input.path).or_default().push(input);
         }
         let mut batches = by_path.into_iter().peekable();
+        let budget_start = Instant::now();
+        let mut completed_any = false;
         while batches.peek().is_some() {
+            if completed_any && budget_start.elapsed() >= EPHEMERAL_BATCH_BUDGET {
+                break;
+            }
             scope.check()?;
             let start = Instant::now();
             let batch: Vec<_> = batches.by_ref().take(bulk.path_batch_size.count).collect();
@@ -1065,6 +1145,7 @@ mod unix {
             }
             bulk.path_batch_size
                 .observe(start.elapsed(), runtime.config.batch_time, 32);
+            completed_any = true;
         }
         Ok(())
     }

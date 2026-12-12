@@ -23,6 +23,7 @@ const MAX_HEADER: usize = 256 * 1024 * 1024;
 const POLL: Duration = Duration::from_millis(40);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
 const ROOT_RPC_TIMEOUT: Duration = Duration::from_secs(25);
+const INDEX_RPC_TIMEOUT: Duration = Duration::from_secs(90);
 const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 const TEXT_TIMEOUT: Duration = Duration::from_secs(30);
 const TEXT_CACHE_CAPACITY: usize = 32;
@@ -1229,12 +1230,22 @@ impl Wire<'_, '_> {
         }
     }
 
-    pub fn index_folders(&mut self, root: &str, steps: usize, device: &str) -> Result<IndexStep> {
-        let header = self.with_timeout(ROOT_RPC_TIMEOUT, |wire| {
+    pub fn index_folders(
+        &mut self,
+        root: &str,
+        steps: usize,
+        batch_size: usize,
+        device: &str,
+    ) -> Result<IndexStep> {
+        let header = self.with_timeout(INDEX_RPC_TIMEOUT, |wire| {
             // Omitting excludes preserves the root's registered or inherited exclusions.
             wire.request(json!({
-                "cmd": "index_folders", "roots": [root], "steps": steps, "batch_size": 1,
-                "pool": "mean", "device": device
+                "cmd": "index_folders",
+                "roots": [root],
+                "steps": steps.max(1),
+                "batch_size": batch_size.max(1),
+                "pool": "mean",
+                "device": device
             }))
         })?;
         header.status()?;
@@ -1796,7 +1807,7 @@ mod tests {
             wire.pending_files("/root", true, false).unwrap(),
             RootPending::Remaining(1)
         ));
-        assert_eq!(wire.index_folders("/root", 1, "cpu").unwrap().indexed, 1);
+        assert_eq!(wire.index_folders("/root", 1, 1, "cpu").unwrap().indexed, 1);
         assert!(wire.vectors("/root").unwrap().is_empty());
         assert_eq!(wire.deadline, bulk_deadline);
 
