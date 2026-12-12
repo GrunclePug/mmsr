@@ -430,13 +430,20 @@ func (id *RPCID) UnmarshalJSON(data []byte) error {
 }
 
 const (
-	CodeParseError     int64 = -32700
-	CodeInvalidRequest int64 = -32600
-	CodeMethodNotFound int64 = -32601
-	CodeInvalidParams  int64 = -32602
-	CodeInternalError  int64 = -32603
-	CodeCancelled      int64 = -32800
-	CodeAccessDenied   int64 = -32001
+	CodeParseError           int64 = -32700
+	CodeInvalidRequest       int64 = -32600
+	CodeMethodNotFound       int64 = -32601
+	CodeInvalidParams        int64 = -32602
+	CodeInternalError        int64 = -32603
+	CodeCancelled            int64 = -32800
+	CodeAccessDenied         int64 = -32001
+	CodePermissionDenied     int64 = -32001
+	CodeFrameTooLarge        int64 = -32002
+	CodeStaleCoordRevision   int64 = -32010
+	CodeUnprojectUnsupported int64 = -32011
+	CodeInvalidSourcePath    int64 = -32013
+	CodeApprovalRequired     int64 = -32014
+	CodeFrameNotCached       int64 = -32015
 )
 
 // RPCError represents a JSON-RPC 2.0 error object.
@@ -455,10 +462,15 @@ func NewRPCError(code int64, message string) *RPCError {
 	return &RPCError{Code: code, Message: message}
 }
 
-// IsAccessDenied reports whether err is a JSON-RPC -32001 access denied error.
+// IsAccessDenied reports whether err is a JSON-RPC -32001 access/permission denied error.
 func IsAccessDenied(err error) bool {
 	var rpcErr *RPCError
 	return errors.As(err, &rpcErr) && rpcErr.Code == CodeAccessDenied
+}
+
+// IsPermissionDenied reports whether err is a JSON-RPC -32001 permission denied error.
+func IsPermissionDenied(err error) bool {
+	return IsAccessDenied(err)
 }
 
 // RPCRequest is a JSON-RPC 2.0 request envelope.

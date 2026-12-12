@@ -249,7 +249,7 @@ class PluginSession:
         return self.proc.stderr.read().decode("utf-8", errors="replace")
 
 
-def check_golden_fixtures() -> None:
+def check_golden_fixtures() -> int:
     golden_path = FIXTURES_DIR / "golden_frames.json"
     data = json.loads(golden_path.read_text(encoding="utf-8"))
     assert data["protocol_version"] == 1
@@ -274,6 +274,7 @@ def check_golden_fixtures() -> None:
             assert payload[12:] == bytes.fromhex(entry["payload_hex"])
         else:
             raise AssertionError(f"unexpected frame kind {kind}")
+    return len(frames)
 
 
 def run_plugin_conformance(
@@ -777,8 +778,8 @@ def _run_host_smoke(host_bin: Path, scratch: Path, plugins: dict[Path, str]) -> 
 
 
 def run_builtin_suite(transports: list[str], host_bin: Path | None = None) -> None:
-    check_golden_fixtures()
-    print("PASS  golden_frames          fixtures=13")
+    fixture_count = check_golden_fixtures()
+    print(f"PASS  golden_frames          fixtures={fixture_count}")
 
     sdk_pythonpath = str(PYTHON_SDK_DIR / "src")
     py_env = {"PYTHONPATH": sdk_pythonpath}

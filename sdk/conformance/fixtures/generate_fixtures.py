@@ -189,6 +189,283 @@ def build_golden_frames() -> dict[str, object]:
         "id": 10,
         "error": {"code": -32001, "message": "access denied"},
     }
+    resource_demand = {
+        "vram_mib": 4096,
+        "already_resident_vram_mib": 1024,
+        "ram_mib": 2048,
+        "cpu_slots": 2,
+        "gpu_exclusive": False,
+        "gpu_index": 0,
+        "device": "local_gpu",
+    }
+    resource_acquire_req = {
+        "jsonrpc": "2.0",
+        "id": 50,
+        "method": "host.resource_acquire",
+        "params": {
+            "demand": resource_demand,
+            "priority": "active",
+            "yieldable": True,
+            "label": "Inference batch",
+            "session": 7,
+            "wait_timeout_ms": 15000,
+            "ttl_ms": 60000,
+            "viewer_yield": "if_needed",
+        },
+    }
+    resource_acquire_resp = {
+        "jsonrpc": "2.0",
+        "id": 50,
+        "result": {
+            "status": "granted",
+            "lease_id": "lease-001",
+            "expires_in_ms": 60000,
+            "granted": resource_demand,
+            "parallel_with": ["plugin-index"],
+            "preempted": ["plugin-bg"],
+            "reclaimed": ["plugin-cache"],
+            "viewer_yielded": False,
+            "snapshot": {
+                "gpu_vram_total_mib": 16384,
+                "gpu_vram_source": "nvml",
+                "gpu_headroom_mib": 1536,
+                "viewer_vram_mib": 1024,
+                "reserved_vram_mib": 4096,
+                "available_vram_mib": 9728,
+                "ram_headroom_mib": 4096,
+                "reserved_ram_mib": 2048,
+                "cpu_limit": 8,
+                "reserved_cpu_slots": 2,
+                "active_leases": [
+                    {
+                        "lease_id": "lease-001",
+                        "plugin_id": "path:/plugins/demo",
+                        "alias": "demo",
+                        "label": "Inference batch",
+                        "priority": "active",
+                        "state": "active",
+                        "vram_mib": 4096,
+                        "ram_mib": 2048,
+                        "cpu_slots": 2,
+                        "gpu_exclusive": False,
+                        "gpu_index": 0,
+                        "yieldable": True,
+                    }
+                ],
+                "retained_caches": [
+                    {
+                        "plugin_id": "path:/plugins/cache",
+                        "alias": "cache",
+                        "gpu_index": 0,
+                        "retained_vram_mib": 512,
+                        "retained_ram_mib": 256,
+                        "reclaimable": True,
+                    }
+                ],
+            },
+        },
+    }
+    resource_pause_req = {
+        "jsonrpc": "2.0",
+        "id": 51,
+        "method": "plugin.resource_pause",
+        "params": {
+            "seq": 7,
+            "lease_ids": ["lease-001"],
+            "reason": "higher priority task",
+            "preempted_by": "interactive-gen",
+            "target_vram_mib": 4096,
+            "deadline_ms": 5000,
+        },
+    }
+    resource_reclaim_req = {
+        "jsonrpc": "2.0",
+        "id": 52,
+        "method": "plugin.resource_reclaim",
+        "params": {
+            "gpu_index": 0,
+            "reason": "vram pressure",
+            "requested_by": "interactive-gen",
+            "target_vram_mib": 2048,
+            "urgent": True,
+            "deadline_ms": 4000,
+        },
+    }
+    resource_reclaim_resp = {
+        "jsonrpc": "2.0",
+        "id": 52,
+        "result": {
+            "released_vram_mib": 2048,
+            "retained_vram_mib": 512,
+            "retained_ram_mib": 256,
+            "retry_after_ms": 500,
+            "message": "evicted inactive weights",
+        },
+    }
+    layout_unproject_req = {
+        "jsonrpc": "2.0",
+        "id": 60,
+        "method": "layout.unproject",
+        "params": {
+            "session": 4,
+            "layout_id": "dimensions",
+            "frame_id": "dims-v1",
+            "coord_revision": 12,
+            "position_cube": [0.25, -0.5, 0.75],
+            "hint": {
+                "slot": [2, 1, 5],
+                "slot_fraction": [0.5, 0.25, -0.25],
+                "anchor_point_key": "file:/photos/a.jpg",
+            },
+            "k": 8,
+            "neighbor_metric": "cube3d",
+            "nullspace_prior": "local_knn",
+            "include_embedding": True,
+            "include_neighbor_embeddings": False,
+        },
+    }
+    layout_unproject_resp = {
+        "jsonrpc": "2.0",
+        "id": 60,
+        "result": {
+            "frame_id": "dims-v1",
+            "coord_revision": 12,
+            "layout_id": "dimensions",
+            "dimensions": {
+                "axes": [
+                    {
+                        "facet_key": "std.category",
+                        "axis_label": "Category",
+                        "kind": "categorical",
+                        "rank": 2,
+                        "rank_count": 4,
+                        "in_bounds": True,
+                        "extrapolated": False,
+                        "is_missing_slot": False,
+                        "value": "landscape",
+                        "slot_fraction": 0.5,
+                    },
+                    {
+                        "facet_key": "std.aspect",
+                        "axis_label": "Aspect",
+                        "kind": "numeric",
+                        "rank": 1,
+                        "rank_count": 3,
+                        "in_bounds": True,
+                        "extrapolated": False,
+                        "is_missing_slot": False,
+                        "numeric_value": 1.5,
+                        "numeric_clamped": 1.5,
+                        "bin_bounds": [1.0, 2.0],
+                        "slot_fraction": 0.25,
+                    },
+                    {
+                        "facet_key": "std.media_length_bucket",
+                        "axis_label": "Duration",
+                        "kind": "media_length",
+                        "rank": 5,
+                        "rank_count": 6,
+                        "in_bounds": True,
+                        "extrapolated": False,
+                        "is_missing_slot": False,
+                        "value": ">=2h",
+                        "bin_bounds": [7200.0, None],
+                        "slot_fraction": -0.25,
+                    },
+                ],
+                "cell_center_cube": [0.25, -0.5, 0.75],
+                "cell_ranks": [2, 1, 5],
+            },
+            "embedding": {
+                "model_id": "clip-vit-b32",
+                "dim": 4,
+                "projection_mode": "pca",
+                "nullspace_prior_used": "local_knn",
+                "target_vector": [0.5, 0.5, -0.5, 0.5],
+                "raw_norm": 1.0,
+                "reprojection_error_cube": 0.015625,
+                "confidence": 0.875,
+                "out_of_hull": False,
+                "fallback_used": False,
+                "approximate_axes": False,
+                "axis_descriptions": ["bright", "warm", "detailed"],
+                "axis_poles": [
+                    {
+                        "axis": 0,
+                        "negative": "dark",
+                        "positive": "bright",
+                        "coord_norm": 0.25,
+                    }
+                ],
+            },
+            "neighbors": [
+                {
+                    "item_id": 10,
+                    "item_key": "file:/photos/a.jpg",
+                    "local_file": "/photos/a.jpg",
+                    "position_cube": [0.25, -0.5, 0.75],
+                    "distance_cube": 0.0,
+                    "cosine_similarity": 0.9375,
+                    "weight": 1.0,
+                    "matched_axes": [True, True, True],
+                }
+            ],
+            "suggested_group": {
+                "key": "cell:2:1:5",
+                "index": [2, 1, 5],
+                "offset": [0.0, 0.0, 0.0],
+            },
+            "coordinate_labels": ["landscape", "1.5", ">=2h"],
+            "in_bounds": True,
+            "cell_occupied": True,
+            "cell_item_count": 1,
+        },
+    }
+    reactive_viewport_event_req = {
+        "jsonrpc": "2.0",
+        "id": 70,
+        "method": "reactive.viewport_event",
+        "params": {
+            "session_id": "reactive-sess-01",
+            "stream_epoch": 3,
+            "coord_revision": 12,
+            "layout_id": "dimensions",
+            "trigger": "dwell",
+            "position_cube": [0.0, 0.0, 1.5],
+            "forward": [0.0, 0.0, -1.0],
+            "target_cube": [0.25, -0.5, 0.75],
+            "speed": 0.0,
+            "active": True,
+            "dwell_ms": 450,
+            "nearest_point_key": "file:/photos/a.jpg",
+            "nearest_distance_cube": 0.125,
+        },
+    }
+    channel_publish_req = {
+        "jsonrpc": "2.0",
+        "id": 80,
+        "method": "host.channel_publish",
+        "params": {
+            "session_id": "reactive-sess-01",
+            "channel": "demo.metadata.v1",
+            "payload": {"tag": "portrait", "score": 0.75},
+        },
+    }
+    channel_publish_resp = {
+        "jsonrpc": "2.0",
+        "id": 80,
+        "result": {"delivered": 2},
+    }
+    channel_event_note = {
+        "jsonrpc": "2.0",
+        "method": "plugin.channel_event",
+        "params": {
+            "session_id": "reactive-sess-01",
+            "channel": "demo.metadata.v1",
+            "publisher_plugin_id": "path:/plugins/demo",
+            "payload": {"tag": "portrait", "score": 0.75},
+        },
+    }
 
     return {
         "protocol_version": 1,
@@ -276,6 +553,72 @@ def build_golden_frames() -> dict[str, object]:
                 "kind": 0,
                 "message": read_item_denied,
                 "wire_hex": frame_json_rpc(read_item_denied).hex(),
+            },
+            {
+                "name": "host_resource_acquire_request",
+                "kind": 0,
+                "message": resource_acquire_req,
+                "wire_hex": frame_json_rpc(resource_acquire_req).hex(),
+            },
+            {
+                "name": "host_resource_acquire_response",
+                "kind": 0,
+                "message": resource_acquire_resp,
+                "wire_hex": frame_json_rpc(resource_acquire_resp).hex(),
+            },
+            {
+                "name": "plugin_resource_pause_request",
+                "kind": 0,
+                "message": resource_pause_req,
+                "wire_hex": frame_json_rpc(resource_pause_req).hex(),
+            },
+            {
+                "name": "plugin_resource_reclaim_request",
+                "kind": 0,
+                "message": resource_reclaim_req,
+                "wire_hex": frame_json_rpc(resource_reclaim_req).hex(),
+            },
+            {
+                "name": "plugin_resource_reclaim_response",
+                "kind": 0,
+                "message": resource_reclaim_resp,
+                "wire_hex": frame_json_rpc(resource_reclaim_resp).hex(),
+            },
+            {
+                "name": "layout_unproject_request",
+                "kind": 0,
+                "message": layout_unproject_req,
+                "wire_hex": frame_json_rpc(layout_unproject_req).hex(),
+            },
+            {
+                "name": "layout_unproject_response",
+                "kind": 0,
+                "message": layout_unproject_resp,
+                "wire_hex": frame_json_rpc(layout_unproject_resp).hex(),
+            },
+            {
+                "name": "reactive_viewport_event_request",
+                "kind": 0,
+                "message": reactive_viewport_event_req,
+                "wire_hex": frame_json_rpc(reactive_viewport_event_req).hex(),
+            },
+            {
+                "name": "host_channel_publish_request",
+                "kind": 0,
+                "message": channel_publish_req,
+                "wire_hex": frame_json_rpc(channel_publish_req).hex(),
+            },
+            {
+                "name": "host_channel_publish_response",
+                "kind": 0,
+                "message": channel_publish_resp,
+                "wire_hex": frame_json_rpc(channel_publish_resp).hex(),
+            },
+            {
+                "name": "plugin_channel_event_notification",
+                "kind": 0,
+                "message": channel_event_note,
+                "wire_hex": frame_json_rpc(channel_event_note).hex(),
             },
         ],
     }

@@ -398,6 +398,16 @@ def rpc_id_as_u64(rpc_id: RpcId) -> int | None:
     return None
 
 
+PERMISSION_DENIED: int = -32001
+FRAME_TOO_LARGE: int = -32002
+STALE_COORD_REVISION: int = -32010
+UNPROJECT_UNSUPPORTED: int = -32011
+INVALID_SOURCE_PATH: int = -32013
+APPROVAL_REQUIRED: int = -32014
+FRAME_NOT_CACHED: int = -32015
+CANCELLED: int = -32800
+
+
 class RpcError(Exception):
     """JSON-RPC 2.0 error object, also raisable directly from handlers."""
 
@@ -406,8 +416,15 @@ class RpcError(Exception):
     METHOD_NOT_FOUND: int = -32601
     INVALID_PARAMS: int = -32602
     INTERNAL_ERROR: int = -32603
-    CANCELLED: int = -32800
-    ACCESS_DENIED: int = -32001
+    CANCELLED: int = CANCELLED
+    ACCESS_DENIED: int = PERMISSION_DENIED
+    PERMISSION_DENIED: int = PERMISSION_DENIED
+    FRAME_TOO_LARGE: int = FRAME_TOO_LARGE
+    STALE_COORD_REVISION: int = STALE_COORD_REVISION
+    UNPROJECT_UNSUPPORTED: int = UNPROJECT_UNSUPPORTED
+    INVALID_SOURCE_PATH: int = INVALID_SOURCE_PATH
+    APPROVAL_REQUIRED: int = APPROVAL_REQUIRED
+    FRAME_NOT_CACHED: int = FRAME_NOT_CACHED
 
     def __init__(self, code: int, message: str, data: Any = None) -> None:
         self.code = int(code)

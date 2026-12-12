@@ -10,14 +10,19 @@ const ProtocolVersion uint32 = 1
 
 // Standard host<->plugin JSON-RPC 2.0 method names.
 const (
-	MethodPluginAuth      = "plugin.auth"
-	MethodPluginHello     = "plugin.hello"
-	MethodPluginConfigure = "plugin.configure"
-	MethodPluginHealth    = "plugin.health"
-	MethodPluginShutdown  = "plugin.shutdown"
-	MethodPluginHeartbeat = "plugin.heartbeat"
-	MethodPluginActivity  = "plugin.activity"
-	MethodPluginLog       = "plugin.log"
+	MethodPluginAuth            = "plugin.auth"
+	MethodPluginHello           = "plugin.hello"
+	MethodPluginConfigure       = "plugin.configure"
+	MethodPluginHealth          = "plugin.health"
+	MethodPluginShutdown        = "plugin.shutdown"
+	MethodPluginHeartbeat       = "plugin.heartbeat"
+	MethodPluginActivity        = "plugin.activity"
+	MethodPluginLog             = "plugin.log"
+	MethodPluginConfigPanel     = "plugin.config_panel"
+	MethodPluginResourcePause   = "plugin.resource_pause"
+	MethodPluginResourceResume  = "plugin.resource_resume"
+	MethodPluginResourceReclaim = "plugin.resource_reclaim"
+	MethodPluginChannelEvent    = "plugin.channel_event"
 
 	MethodSourceSchema   = "source.schema"
 	MethodSourceValidate = "source.validate"
@@ -29,16 +34,34 @@ const (
 	MethodMediaDownload      = "media.download"
 	MethodMediaFetch         = "media.fetch"
 
-	MethodEnrichBatch   = "enrich.batch"
-	MethodLayoutProject = "layout.project"
+	MethodEnrichBatch     = "enrich.batch"
+	MethodLayoutProject   = "layout.project"
+	MethodLayoutUnproject = "layout.unproject"
+
+	MethodReactiveSessionOpen   = "reactive.session_open"
+	MethodReactiveControls      = "reactive.controls"
+	MethodReactiveViewportEvent = "reactive.viewport_event"
+	MethodReactiveTaskControl   = "reactive.task_control"
+	MethodReactiveSessionClose  = "reactive.session_close"
 
 	MethodActionList    = "action.list"
 	MethodActionState   = "action.state"
 	MethodActionExecute = "action.execute"
 	MethodActionCancel  = "action.cancel"
 
-	MethodHostReadItem = "host.read_item"
-	MethodHostYieldAck = "host.yield_ack"
+	MethodHostReadItem            = "host.read_item"
+	MethodHostYieldAck            = "host.yield_ack"
+	MethodHostResourceAcquire     = "host.resource_acquire"
+	MethodHostResourceUpdate      = "host.resource_update"
+	MethodHostResourceRenew       = "host.resource_renew"
+	MethodHostResourceRelease     = "host.resource_release"
+	MethodHostResourceQuery       = "host.resource_query"
+	MethodHostUnproject           = "host.unproject"
+	MethodHostReactivePanelUpdate = "host.reactive_panel_update"
+	MethodHostSessionPointsUpsert = "host.session_points_upsert"
+	MethodHostSessionPointsRemove = "host.session_points_remove"
+	MethodHostEnsureLocalSource   = "host.ensure_local_source"
+	MethodHostChannelPublish      = "host.channel_publish"
 
 	MethodCancelRequest = "$/cancelRequest"
 )
@@ -188,6 +211,7 @@ type FacetColumn struct {
 	Codes             []uint32 `json:"codes,omitempty"`
 	NullCode          uint32   `json:"null_code,omitempty"`
 	Len               int      `json:"len,omitempty"`
+	IsList            bool     `json:"is_list,omitempty"`
 }
 
 // MarshalJSON encodes exact tagged fields for each FacetColumn encoding.
@@ -214,7 +238,8 @@ func (c FacetColumn) MarshalJSON() ([]byte, error) {
 			CodesAttachmentID uint32   `json:"codes_attachment_id"`
 			NullCode          uint32   `json:"null_code"`
 			Len               int      `json:"len"`
-		}{c.Encoding, c.Key, c.DisplayName, dict, c.CodesAttachmentID, c.NullCode, c.Len})
+			IsList            bool     `json:"is_list,omitempty"`
+		}{c.Encoding, c.Key, c.DisplayName, dict, c.CodesAttachmentID, c.NullCode, c.Len, c.IsList})
 	case "categorical_inline":
 		dict := c.Dict
 		if dict == nil {
@@ -231,7 +256,8 @@ func (c FacetColumn) MarshalJSON() ([]byte, error) {
 			Dict        []string `json:"dict"`
 			Codes       []uint32 `json:"codes"`
 			NullCode    uint32   `json:"null_code"`
-		}{c.Encoding, c.Key, c.DisplayName, dict, codes, c.NullCode})
+			IsList      bool     `json:"is_list,omitempty"`
+		}{c.Encoding, c.Key, c.DisplayName, dict, codes, c.NullCode, c.IsList})
 	default:
 		return nil, fmt.Errorf("unknown FacetColumn encoding %q", c.Encoding)
 	}
@@ -324,12 +350,13 @@ func (s EnricherItemState) MarshalJSON() ([]byte, error) {
 // ---------------------------------------------------------------------------
 
 type PluginHelloParams struct {
-	ProtocolVersion uint32  `json:"protocol_version"`
-	HostVersion     string  `json:"host_version"`
-	PluginID        string  `json:"plugin_id"`
-	Alias           string  `json:"alias"`
-	DataDir         string  `json:"data_dir"`
-	Token           *string `json:"token,omitempty"`
+	ProtocolVersion  uint32   `json:"protocol_version"`
+	HostVersion      string   `json:"host_version"`
+	PluginID         string   `json:"plugin_id"`
+	Alias            string   `json:"alias"`
+	DataDir          string   `json:"data_dir"`
+	Token            *string  `json:"token,omitempty"`
+	HostCapabilities []string `json:"host_capabilities,omitempty"`
 }
 
 type PluginHelloResult struct {
@@ -349,12 +376,77 @@ type PluginHealthResult struct {
 	Message *string `json:"message,omitempty"`
 }
 
+// ResourceDemand declares compute/memory requirements for resource leases and telemetry.
+type ResourceDemand struct {
+	VRAMMiB                uint32 `json:"vram_mib"`
+	AlreadyResidentVRAMMiB uint32 `json:"already_resident_vram_mib"`
+	RAMMiB                 uint32 `json:"ram_mib"`
+	CPUSlots               uint16 `json:"cpu_slots"`
+	GPUExclusive           bool   `json:"gpu_exclusive"`
+	GPUIndex               uint16 `json:"gpu_index"`
+	Device                 string `json:"device"`
+}
+
+// MarshalJSON ensures Device defaults to "local_gpu" when omitted.
+func (d ResourceDemand) MarshalJSON() ([]byte, error) {
+	device := d.Device
+	if device == "" {
+		device = "local_gpu"
+	}
+	return json.Marshal(struct {
+		VRAMMiB                uint32 `json:"vram_mib"`
+		AlreadyResidentVRAMMiB uint32 `json:"already_resident_vram_mib"`
+		RAMMiB                 uint32 `json:"ram_mib"`
+		CPUSlots               uint16 `json:"cpu_slots"`
+		GPUExclusive           bool   `json:"gpu_exclusive"`
+		GPUIndex               uint16 `json:"gpu_index"`
+		Device                 string `json:"device"`
+	}{
+		VRAMMiB:                d.VRAMMiB,
+		AlreadyResidentVRAMMiB: d.AlreadyResidentVRAMMiB,
+		RAMMiB:                 d.RAMMiB,
+		CPUSlots:               d.CPUSlots,
+		GPUExclusive:           d.GPUExclusive,
+		GPUIndex:               d.GPUIndex,
+		Device:                 device,
+	})
+}
+
+// UnmarshalJSON defaults Device to "local_gpu" if omitted.
+func (d *ResourceDemand) UnmarshalJSON(data []byte) error {
+	type alias ResourceDemand
+	var tmp alias
+	if err := json.Unmarshal(data, &tmp); err != nil {
+		return err
+	}
+	if tmp.Device == "" {
+		tmp.Device = "local_gpu"
+	}
+	*d = ResourceDemand(tmp)
+	return nil
+}
+
+// TaskProgressDetail reports per-category progress telemetry for the task HUD.
+type TaskProgressDetail struct {
+	Label       string  `json:"label"`
+	DoneBytes   uint64  `json:"done_bytes,omitempty"`
+	TotalBytes  uint64  `json:"total_bytes,omitempty"`
+	BytesPerSec *uint64 `json:"bytes_per_sec,omitempty"`
+	DoneCount   uint64  `json:"done_count,omitempty"`
+	TotalCount  uint64  `json:"total_count,omitempty"`
+}
+
 type PluginActivityNotice struct {
-	BusyLocalGPU   bool    `json:"busy_local_gpu"`
-	LocalGPUShared bool    `json:"local_gpu_shared"`
-	EvictToMiB     *uint32 `json:"evict_to_mib,omitempty"`
-	ActiveJobs     uint32  `json:"active_jobs"`
-	Message        *string `json:"message,omitempty"`
+	BusyLocalGPU   bool                 `json:"busy_local_gpu"`
+	YieldRequest   *uint64              `json:"yield_request,omitempty"`
+	LocalGPUShared bool                 `json:"local_gpu_shared"`
+	EvictToMiB     *uint32              `json:"evict_to_mib,omitempty"`
+	ActiveJobs     uint32               `json:"active_jobs"`
+	Message        *string              `json:"message,omitempty"`
+	Progress       *[2]uint64           `json:"progress,omitempty"`
+	EtaSeconds     *uint64              `json:"eta_seconds,omitempty"`
+	Details        []TaskProgressDetail `json:"details,omitempty"`
+	ResourceDemand *ResourceDemand      `json:"resource_demand,omitempty"`
 }
 
 // ---------------------------------------------------------------------------
@@ -390,6 +482,7 @@ type SourceItemsBatchParams struct {
 	Items           []SourceItem `json:"items"`
 	Removals        []string     `json:"removals"`
 	ProgressMessage *string      `json:"progress_message,omitempty"`
+	Warnings        []string     `json:"warnings,omitempty"`
 	Complete        bool         `json:"complete"`
 }
 
@@ -506,6 +599,7 @@ func (item EnrichBatchItem) FailedResult(reason string) EnrichItemOutput {
 type EnrichBatchParams struct {
 	EnricherID    string              `json:"enricher_id"`
 	RequestID     uint64              `json:"request_id"`
+	Session       uint64              `json:"session,omitempty"`
 	Items         []EnrichBatchItem   `json:"items"`
 	ControlValues map[string]any      `json:"control_values"`
 	LendGPU       bool                `json:"lend_gpu,omitempty"`
@@ -528,6 +622,7 @@ type EnrichBatchResult struct {
 	Results      []EnrichItemOutput `json:"results"`
 	Sections     []json.RawMessage  `json:"sections,omitempty"`
 	FacetSchemas []FacetSchema      `json:"facet_schemas,omitempty"`
+	ResourceHint *ResourceDemand    `json:"resource_hint,omitempty"`
 }
 
 // ---------------------------------------------------------------------------
@@ -670,9 +765,12 @@ type ActionExecuteParams struct {
 	ActionID          string        `json:"action_id"`
 	JobID             string        `json:"job_id"`
 	ItemKeys          []string      `json:"item_keys"`
+	IngestIDs         []*uint64     `json:"ingest_ids,omitempty"`
 	CurrentEntries    []SourceEntry `json:"current_entries"`
 	DownloadDirectory *string       `json:"download_directory,omitempty"`
 	Value             any           `json:"value,omitempty"`
+	SessionID         *string       `json:"session_id,omitempty"`
+	SpacePosition     *[3]float32   `json:"space_position,omitempty"`
 }
 
 type ActionExecuteResult struct {
@@ -682,4 +780,437 @@ type ActionExecuteResult struct {
 
 type ActionCancelParams struct {
 	JobID string `json:"job_id"`
+}
+
+// ---------------------------------------------------------------------------
+// Resource lease & cooperative preemption payloads
+// ---------------------------------------------------------------------------
+
+type ResourceAcquireParams struct {
+	Demand        ResourceDemand `json:"demand"`
+	Priority      string         `json:"priority"`
+	Yieldable     bool           `json:"yieldable"`
+	Label         *string        `json:"label,omitempty"`
+	TaskID        *string        `json:"task_id,omitempty"`
+	Session       *uint64        `json:"session,omitempty"`
+	SessionID     *string        `json:"session_id,omitempty"`
+	WaitTimeoutMS uint64         `json:"wait_timeout_ms"`
+	TTLMS         uint64         `json:"ttl_ms"`
+	ViewerYield   string         `json:"viewer_yield"`
+}
+
+type ActiveLeaseSummary struct {
+	LeaseID         *string `json:"lease_id,omitempty"`
+	PluginID        string  `json:"plugin_id"`
+	Alias           string  `json:"alias"`
+	Label           *string `json:"label,omitempty"`
+	Priority        string  `json:"priority"`
+	State           string  `json:"state"`
+	VRAMMiB         uint32  `json:"vram_mib"`
+	RAMMiB          uint32  `json:"ram_mib"`
+	CPUSlots        uint16  `json:"cpu_slots"`
+	GPUExclusive    bool    `json:"gpu_exclusive"`
+	GPUIndex        uint16  `json:"gpu_index"`
+	Yieldable       bool    `json:"yieldable"`
+	RetainedVRAMMiB uint32  `json:"retained_vram_mib,omitempty"`
+}
+
+type RetainedCacheSummary struct {
+	PluginID        string `json:"plugin_id"`
+	Alias           string `json:"alias"`
+	GPUIndex        uint16 `json:"gpu_index"`
+	RetainedVRAMMiB uint32 `json:"retained_vram_mib"`
+	RetainedRAMMiB  uint32 `json:"retained_ram_mib"`
+	Reclaimable     bool   `json:"reclaimable"`
+}
+
+type ResourceBudgetSnapshot struct {
+	GPUVRAMTotalMiB   *uint32                `json:"gpu_vram_total_mib,omitempty"`
+	GPUVRAMSource     string                 `json:"gpu_vram_source"`
+	GPUHeadroomMiB    uint32                 `json:"gpu_headroom_mib"`
+	ViewerVRAMMiB     uint32                 `json:"viewer_vram_mib"`
+	ReservedVRAMMiB   uint32                 `json:"reserved_vram_mib"`
+	AvailableVRAMMiB  uint32                 `json:"available_vram_mib"`
+	DriverFreeVRAMMiB *uint32                `json:"driver_free_vram_mib,omitempty"`
+	RAMTotalMiB       *uint32                `json:"ram_total_mib,omitempty"`
+	RAMHeadroomMiB    uint32                 `json:"ram_headroom_mib"`
+	ReservedRAMMiB    uint32                 `json:"reserved_ram_mib"`
+	AvailableRAMMiB   *uint32                `json:"available_ram_mib,omitempty"`
+	CPULimit          uint16                 `json:"cpu_limit"`
+	ReservedCPUSlots  uint16                 `json:"reserved_cpu_slots"`
+	ActiveLeases      []ActiveLeaseSummary   `json:"active_leases,omitempty"`
+	RetainedCaches    []RetainedCacheSummary `json:"retained_caches,omitempty"`
+}
+
+type ResourceAcquireResult struct {
+	Status        string                 `json:"status"`
+	LeaseID       *string                `json:"lease_id,omitempty"`
+	ExpiresInMS   *uint64                `json:"expires_in_ms,omitempty"`
+	Granted       *ResourceDemand        `json:"granted,omitempty"`
+	ParallelWith  []string               `json:"parallel_with,omitempty"`
+	Preempted     []string               `json:"preempted,omitempty"`
+	Reclaimed     []string               `json:"reclaimed,omitempty"`
+	ViewerYielded bool                   `json:"viewer_yielded"`
+	Snapshot      ResourceBudgetSnapshot `json:"snapshot"`
+	Reason        *string                `json:"reason,omitempty"`
+}
+
+// ResourceUpdateResult aliases ResourceAcquireResult.
+type ResourceUpdateResult = ResourceAcquireResult
+
+type ResourceUpdateParams struct {
+	LeaseID       string         `json:"lease_id"`
+	Demand        ResourceDemand `json:"demand"`
+	Label         *string        `json:"label,omitempty"`
+	WaitTimeoutMS uint64         `json:"wait_timeout_ms"`
+	TTLMS         uint64         `json:"ttl_ms"`
+	ViewerYield   string         `json:"viewer_yield"`
+}
+
+type ResourceRenewParams struct {
+	LeaseID string `json:"lease_id"`
+	TTLMS   uint64 `json:"ttl_ms"`
+}
+
+type ResourceRenewResult struct {
+	OK          bool   `json:"ok"`
+	ExpiresInMS uint64 `json:"expires_in_ms"`
+	State       string `json:"state"`
+}
+
+type ResourceReleaseParams struct {
+	LeaseID         *string `json:"lease_id,omitempty"`
+	RetainedVRAMMiB uint32  `json:"retained_vram_mib"`
+	RetainedRAMMiB  uint32  `json:"retained_ram_mib"`
+	GPUIndex        uint16  `json:"gpu_index"`
+}
+
+type ResourceReleaseResult struct {
+	Released bool `json:"released"`
+}
+
+type ResourceQueryParams struct {
+	Demand   ResourceDemand `json:"demand"`
+	Priority string         `json:"priority"`
+}
+
+type ResourceQueryResult struct {
+	Snapshot             ResourceBudgetSnapshot `json:"snapshot"`
+	AdmitNow             bool                   `json:"admit_now"`
+	AdmitWithReclaim     bool                   `json:"admit_with_reclaim"`
+	AdmitWithPreemption  bool                   `json:"admit_with_preemption"`
+	AdmitWithViewerYield bool                   `json:"admit_with_viewer_yield"`
+	WouldReclaim         []string               `json:"would_reclaim,omitempty"`
+	WouldPreempt         []string               `json:"would_preempt,omitempty"`
+	Reason               *string                `json:"reason,omitempty"`
+}
+
+type ResourcePauseParams struct {
+	Seq           uint64   `json:"seq"`
+	LeaseIDs      []string `json:"lease_ids"`
+	Reason        string   `json:"reason"`
+	PreemptedBy   string   `json:"preempted_by"`
+	TargetVRAMMiB uint32   `json:"target_vram_mib"`
+	DeadlineMS    uint64   `json:"deadline_ms"`
+}
+
+type ResourcePauseResult struct {
+	Paused          bool    `json:"paused"`
+	RetainedVRAMMiB uint32  `json:"retained_vram_mib"`
+	RetainedRAMMiB  uint32  `json:"retained_ram_mib"`
+	Message         *string `json:"message,omitempty"`
+}
+
+type ResourceResumeParams struct {
+	Seq      uint64   `json:"seq"`
+	LeaseIDs []string `json:"lease_ids"`
+	Reason   string   `json:"reason"`
+}
+
+type ResourceReclaimParams struct {
+	GPUIndex      uint16 `json:"gpu_index"`
+	Reason        string `json:"reason"`
+	RequestedBy   string `json:"requested_by"`
+	TargetVRAMMiB uint32 `json:"target_vram_mib"`
+	Urgent        bool   `json:"urgent"`
+	DeadlineMS    uint64 `json:"deadline_ms"`
+}
+
+type ResourceReclaimResult struct {
+	ReleasedVRAMMiB uint32  `json:"released_vram_mib"`
+	RetainedVRAMMiB uint32  `json:"retained_vram_mib"`
+	RetainedRAMMiB  uint32  `json:"retained_ram_mib"`
+	RetryAfterMS    *uint64 `json:"retry_after_ms,omitempty"`
+	Message         *string `json:"message,omitempty"`
+}
+
+// ---------------------------------------------------------------------------
+// Unprojection, reactive session & config panel payloads
+// ---------------------------------------------------------------------------
+
+type UnprojectHint struct {
+	Slot           *[3]int64   `json:"slot,omitempty"`
+	SlotFraction   *[3]float32 `json:"slot_fraction,omitempty"`
+	AnchorPointKey *string     `json:"anchor_point_key,omitempty"`
+}
+
+type LayoutUnprojectParams struct {
+	Session                   uint64         `json:"session"`
+	LayoutID                  string         `json:"layout_id"`
+	FrameID                   string         `json:"frame_id"`
+	CoordRevision             uint64         `json:"coord_revision"`
+	PositionCube              [3]float32     `json:"position_cube"`
+	Hint                      *UnprojectHint `json:"hint,omitempty"`
+	K                         uint32         `json:"k"`
+	NeighborMetric            string         `json:"neighbor_metric"`
+	NullspacePrior            string         `json:"nullspace_prior"`
+	IncludeEmbedding          bool           `json:"include_embedding"`
+	IncludeNeighborEmbeddings bool           `json:"include_neighbor_embeddings"`
+}
+
+type UnprojectDimensionAxis struct {
+	FacetKey       string       `json:"facet_key"`
+	AxisLabel      string       `json:"axis_label"`
+	Kind           string       `json:"kind"`
+	Rank           int64        `json:"rank"`
+	RankCount      int          `json:"rank_count"`
+	InBounds       bool         `json:"in_bounds"`
+	Extrapolated   bool         `json:"extrapolated"`
+	IsMissingSlot  bool         `json:"is_missing_slot"`
+	Value          *string      `json:"value,omitempty"`
+	Tokens         []string     `json:"tokens,omitempty"`
+	NumericValue   *float64     `json:"numeric_value,omitempty"`
+	NumericClamped *float64     `json:"numeric_clamped,omitempty"`
+	BinBounds      *[2]*float64 `json:"bin_bounds,omitempty"`
+	DateValue      *string      `json:"date_value,omitempty"`
+	SlotFraction   float32      `json:"slot_fraction"`
+	PrevValue      *string      `json:"prev_value,omitempty"`
+	NextValue      *string      `json:"next_value,omitempty"`
+}
+
+type UnprojectDimensionsResult struct {
+	Axes           [3]UnprojectDimensionAxis `json:"axes"`
+	CellCenterCube [3]float32                `json:"cell_center_cube"`
+	CellRanks      [3]int64                  `json:"cell_ranks"`
+}
+
+type UnprojectAxisPole struct {
+	Axis      uint8   `json:"axis"`
+	Negative  string  `json:"negative"`
+	Positive  string  `json:"positive"`
+	CoordNorm float32 `json:"coord_norm"`
+}
+
+type UnprojectEmbeddingResult struct {
+	ModelID            string              `json:"model_id"`
+	Dim                int                 `json:"dim"`
+	ProjectionMode     string              `json:"projection_mode"`
+	NullspacePriorUsed string              `json:"nullspace_prior_used"`
+	TargetVector       []float32           `json:"target_vector,omitempty"`
+	RawNorm            float32             `json:"raw_norm"`
+	ReprojectionError  float32             `json:"reprojection_error_cube"`
+	Confidence         float32             `json:"confidence"`
+	OutOfHull          bool                `json:"out_of_hull"`
+	FallbackUsed       bool                `json:"fallback_used"`
+	ApproximateAxes    bool                `json:"approximate_axes"`
+	AxisDescriptions   [3]string           `json:"axis_descriptions"`
+	AxisPoles          []UnprojectAxisPole `json:"axis_poles,omitempty"`
+}
+
+type UnprojectNeighbor struct {
+	ItemID           uint64         `json:"item_id"`
+	ItemKey          string         `json:"item_key"`
+	LocalFile        *string        `json:"local_file,omitempty"`
+	PositionCube     [3]float32     `json:"position_cube"`
+	DistanceCube     float32        `json:"distance_cube"`
+	CosineSimilarity *float32       `json:"cosine_similarity,omitempty"`
+	Weight           float32        `json:"weight"`
+	MatchedAxes      *[3]bool       `json:"matched_axes,omitempty"`
+	Embedding        []float32      `json:"embedding,omitempty"`
+	Facets           map[string]any `json:"facets,omitempty"`
+}
+
+type LayoutUnprojectResult struct {
+	FrameID          string                     `json:"frame_id"`
+	CoordRevision    uint64                     `json:"coord_revision"`
+	LayoutID         string                     `json:"layout_id"`
+	Dimensions       *UnprojectDimensionsResult `json:"dimensions,omitempty"`
+	Embedding        *UnprojectEmbeddingResult  `json:"embedding,omitempty"`
+	Neighbors        []UnprojectNeighbor        `json:"neighbors,omitempty"`
+	SuggestedGroup   *PointGroup                `json:"suggested_group,omitempty"`
+	CoordinateLabels [3]*string                 `json:"coordinate_labels"`
+	InBounds         bool                       `json:"in_bounds"`
+	CellOccupied     bool                       `json:"cell_occupied"`
+	CellItemCount    int                        `json:"cell_item_count"`
+}
+
+type HostUnprojectParams struct {
+	SessionID                 string         `json:"session_id"`
+	CoordRevision             uint64         `json:"coord_revision"`
+	PositionCube              [3]float32     `json:"position_cube"`
+	Hint                      *UnprojectHint `json:"hint,omitempty"`
+	K                         *uint32        `json:"k,omitempty"`
+	NeighborMetric            string         `json:"neighbor_metric"`
+	NullspacePrior            string         `json:"nullspace_prior"`
+	IncludeEmbedding          bool           `json:"include_embedding"`
+	IncludeNeighborEmbeddings bool           `json:"include_neighbor_embeddings"`
+	IncludeFacets             bool           `json:"include_facets"`
+	FacetKeys                 []string       `json:"facet_keys,omitempty"`
+}
+
+type ReactivePanelState struct {
+	Sections        []json.RawMessage `json:"sections,omitempty"`
+	Stats           []StatLine        `json:"stats,omitempty"`
+	DwellArmed      *bool             `json:"dwell_armed,omitempty"`
+	DwellMS         *uint32           `json:"dwell_ms,omitempty"`
+	DedupRadiusCube *float32          `json:"dedup_radius_cube,omitempty"`
+	LookAheadCubes  *float32          `json:"look_ahead_cubes,omitempty"`
+	Error           *string           `json:"error,omitempty"`
+	ClearDrafts     bool              `json:"clear_drafts"`
+}
+
+type ReactiveSessionOpenParams struct {
+	ReactiveID    string         `json:"reactive_id"`
+	SessionID     string         `json:"session_id"`
+	LayoutID      string         `json:"layout_id"`
+	CoordRevision uint64         `json:"coord_revision"`
+	Sources       []SourceEntry  `json:"sources,omitempty"`
+	ControlValues map[string]any `json:"control_values,omitempty"`
+}
+
+type ReactiveControlsParams struct {
+	ReactiveID    string         `json:"reactive_id"`
+	SessionID     string         `json:"session_id"`
+	LayoutID      string         `json:"layout_id"`
+	CoordRevision uint64         `json:"coord_revision"`
+	Sources       []SourceEntry  `json:"sources,omitempty"`
+	ControlValues map[string]any `json:"control_values,omitempty"`
+	Activated     *string        `json:"activated,omitempty"`
+}
+
+type ReactiveViewportEventParams struct {
+	SessionID                  string                 `json:"session_id"`
+	StreamEpoch                uint64                 `json:"stream_epoch"`
+	CoordRevision              uint64                 `json:"coord_revision"`
+	LayoutID                   string                 `json:"layout_id"`
+	Trigger                    string                 `json:"trigger"`
+	PositionCube               [3]float32             `json:"position_cube"`
+	Forward                    [3]float32             `json:"forward"`
+	TargetCube                 [3]float32             `json:"target_cube"`
+	Speed                      float32                `json:"speed"`
+	Active                     bool                   `json:"active"`
+	DwellMS                    uint32                 `json:"dwell_ms"`
+	NearestPointKey            *string                `json:"nearest_point_key,omitempty"`
+	NearestDistanceCube        *float32               `json:"nearest_distance_cube,omitempty"`
+	Unproject                  *LayoutUnprojectResult `json:"unproject,omitempty"`
+	UnprojectUnavailableReason *string                `json:"unproject_unavailable_reason,omitempty"`
+}
+
+type ReactiveViewportEventAck struct {
+	Accepted bool    `json:"accepted"`
+	JobID    *string `json:"job_id,omitempty"`
+	Reason   *string `json:"reason,omitempty"`
+}
+
+type ReactiveTaskControlParams struct {
+	SessionID string `json:"session_id"`
+	TaskID    string `json:"task_id"`
+	Action    string `json:"action"`
+}
+
+type ReactiveSessionCloseParams struct {
+	SessionID string `json:"session_id"`
+}
+
+// ReactivePanelUpdateParams flattens ReactivePanelState alongside session_id.
+type ReactivePanelUpdateParams struct {
+	SessionID string `json:"session_id"`
+	ReactivePanelState
+}
+
+type ReactivePointUpsert struct {
+	LocalID          string         `json:"local_id"`
+	Status           string         `json:"status"`
+	PositionCube     *[3]float32    `json:"position_cube,omitempty"`
+	Group            *PointGroup    `json:"group,omitempty"`
+	CoordinateLabels *[3]*string    `json:"coordinate_labels,omitempty"`
+	FaceLabel        *string        `json:"face_label,omitempty"`
+	Progress         *float32       `json:"progress,omitempty"`
+	PreviewFile      *string        `json:"preview_file,omitempty"`
+	LocalFile        *string        `json:"local_file,omitempty"`
+	LocalFiles       []string       `json:"local_files,omitempty"`
+	ExpectedPrefix   *string        `json:"expected_prefix,omitempty"`
+	OutputDir        *string        `json:"output_dir,omitempty"`
+	Facets           map[string]any `json:"facets,omitempty"`
+	PinPosition      bool           `json:"pin_position"`
+	ErrorDetail      *string        `json:"error_detail,omitempty"`
+}
+
+type SessionPointsUpsertParams struct {
+	SessionID     string                `json:"session_id"`
+	CoordRevision *uint64               `json:"coord_revision,omitempty"`
+	Points        []ReactivePointUpsert `json:"points"`
+}
+
+type UpsertedPointReceipt struct {
+	LocalID  string `json:"local_id"`
+	PointKey string `json:"point_key"`
+	ImageID  uint64 `json:"image_id"`
+	Status   string `json:"status"`
+	MediaRev uint64 `json:"media_rev"`
+}
+
+type SessionPointsUpsertResult struct {
+	Accepted []UpsertedPointReceipt `json:"accepted,omitempty"`
+}
+
+type SessionPointsRemoveParams struct {
+	SessionID string   `json:"session_id"`
+	LocalIDs  []string `json:"local_ids"`
+}
+
+type SessionPointsRemoveResult struct {
+	Removed []string `json:"removed,omitempty"`
+}
+
+type EnsureLocalSourceParams struct {
+	SessionID string  `json:"session_id"`
+	Path      string  `json:"path"`
+	Label     *string `json:"label,omitempty"`
+	Recursive bool    `json:"recursive"`
+	Watch     bool    `json:"watch"`
+	Persist   bool    `json:"persist"`
+}
+
+type EnsureLocalSourceResult struct {
+	EntryID       string        `json:"entry_id"`
+	CanonicalPath string        `json:"canonical_path"`
+	Added         bool          `json:"added"`
+	Watching      bool          `json:"watching"`
+	Sources       []SourceEntry `json:"sources,omitempty"`
+}
+
+type ConfigPanelParams struct {
+	Settings map[string]any `json:"settings"`
+}
+
+// ---------------------------------------------------------------------------
+// Plugin-namespaced channel pub/sub payloads
+// ---------------------------------------------------------------------------
+
+type ChannelPublishParams struct {
+	SessionID string         `json:"session_id"`
+	Channel   string         `json:"channel"`
+	Payload   map[string]any `json:"payload"`
+}
+
+type ChannelPublishResult struct {
+	Delivered int `json:"delivered"`
+}
+
+type ChannelEventParams struct {
+	SessionID         string         `json:"session_id"`
+	Channel           string         `json:"channel"`
+	PublisherPluginID string         `json:"publisher_plugin_id"`
+	Payload           map[string]any `json:"payload"`
 }

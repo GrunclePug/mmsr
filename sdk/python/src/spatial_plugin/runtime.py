@@ -9,11 +9,12 @@ import queue
 import sys
 import threading
 import tomllib
+from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, overload
 
 from .binary import AttachmentMap, MessageAttachments
 from .framing import (
@@ -43,11 +44,20 @@ from .protocol import (
     ActionExecuteResult,
     ActionListResult,
     ActionStateParams,
+    ChannelEventParams,
+    ChannelPublishParams,
+    ChannelPublishResult,
+    ConfigPanelParams,
     EnrichBatch,
     EnrichBatchResult,
     EnrichItemOutput,
+    EnsureLocalSourceParams,
+    EnsureLocalSourceResult,
+    HostUnprojectParams,
     LayoutProjectParams,
     LayoutProjectResult,
+    LayoutUnprojectParams,
+    LayoutUnprojectResult,
     MediaDownload,
     MediaDownloadParams,
     MediaFetchParams,
@@ -60,12 +70,42 @@ from .protocol import (
     PluginHealthResult,
     PluginHelloParams,
     PluginHelloResult,
+    ReactiveControlsParams,
+    ReactivePanelState,
+    ReactivePanelUpdateParams,
+    ReactivePointUpsert,
+    ReactiveSessionCloseParams,
+    ReactiveSessionOpenParams,
+    ReactiveTaskControlParams,
+    ReactiveViewportEventAck,
+    ReactiveViewportEventParams,
+    ResourceAcquireParams,
+    ResourceAcquireResult,
+    ResourceBudgetSnapshot,
+    ResourceDemand,
+    ResourcePauseParams,
+    ResourcePauseResult,
+    ResourceQueryParams,
+    ResourceQueryResult,
+    ResourceReclaimParams,
+    ResourceReclaimResult,
+    ResourceReleaseParams,
+    ResourceReleaseResult,
+    ResourceRenewParams,
+    ResourceRenewResult,
+    ResourceResumeParams,
+    ResourceUpdateParams,
+    SessionPointsRemoveParams,
+    SessionPointsRemoveResult,
+    SessionPointsUpsertParams,
+    SessionPointsUpsertResult,
     SourceIngestParams,
     SourceItem,
     SourceItemsBatchParams,
     SourceSchema,
     SourceValidateParams,
     SourceValidateResult,
+    TaskProgressDetail,
 )
 from .transport import (
     ENV_DATA_DIR,
@@ -114,6 +154,15 @@ class CancelToken:
         if call_now:
             callback()
 
+    def off_cancel(self, callback: Callable[[], None]) -> bool:
+        """Unregisters a previously attached cancel callback to prevent leaks."""
+        with self._lock:
+            try:
+                self._callbacks.remove(callback)
+                return True
+            except ValueError:
+                return False
+
     def wait(self, timeout: float | None = None) -> bool:
         """Blocks until cancelled or ``timeout`` expires; returns ``True`` if cancelled."""
         return self._event.wait(timeout=timeout)
@@ -121,6 +170,222 @@ class CancelToken:
     def raise_if_cancelled(self) -> None:
         if self._event.is_set():
             raise CancelledError("request cancelled")
+
+
+_MAX_ABANDONED_ACQUIRE_REQS = 1024
+
+
+class ResourceAcquisitionError(Exception):
+    """Raised when ``PluginContext.resource_lease`` does not receive a granted lease."""
+
+    def __init__(self, result: ResourceAcquireResult) -> None:
+        self.status: str = result.status
+        self.reason: str | None = result.reason
+        self.snapshot: ResourceBudgetSnapshot = result.snapshot
+        self.result: ResourceAcquireResult = result
+        detail = f": {result.reason}" if result.reason else ""
+        super().__init__(f"resource acquisition failed ({result.status}){detail}")
+
+
+class ResourceLease:
+    """Managed host resource lease with background renewal and idempotent release."""
+
+    def __init__(
+        self,
+        ctx: PluginContext,
+        result: ResourceAcquireResult,
+        demand: ResourceDemand,
+        *,
+        ttl_ms: int,
+        retained_vram_mib: int = 0,
+        retained_ram_mib: int = 0,
+        auto_renew: bool = True,
+    ) -> None:
+        assert result.lease_id is not None
+        self._ctx = ctx
+        self.lease_id: str = result.lease_id
+        self.demand: ResourceDemand = demand
+        self.granted: ResourceDemand | None = result.granted
+        self.expires_in_ms: int = (
+            result.expires_in_ms if result.expires_in_ms is not None else ttl_ms
+        )
+        self.ttl_ms: int = max(1, int(ttl_ms))
+        self.parallel_with: list[str] = list(result.parallel_with)
+        self.preempted: list[str] = list(result.preempted)
+        self.reclaimed: list[str] = list(result.reclaimed)
+        self.viewer_yielded: bool = bool(result.viewer_yielded)
+        self.snapshot: ResourceBudgetSnapshot = result.snapshot
+        self.result: ResourceAcquireResult = result
+
+        self._lock = threading.Lock()
+        self._released = False
+        self._retained_vram_mib: int = max(0, int(retained_vram_mib))
+        self._retained_ram_mib: int = max(0, int(retained_ram_mib))
+        self._gpu_index: int = int(demand.gpu_index)
+        self._stop_event = threading.Event()
+        self._renew_cancel = CancelToken()
+        self._renew_thread: threading.Thread | None = None
+
+        if auto_renew:
+            self._renew_thread = threading.Thread(
+                target=self._renew_loop,
+                name=f"spatial-resource-renew-{self.lease_id}",
+                daemon=True,
+            )
+            self._renew_thread.start()
+
+    @property
+    def released(self) -> bool:
+        with self._lock:
+            return self._released
+
+    def set_retained(self, vram_mib: int = 0, *, ram_mib: int = 0) -> None:
+        """Sets the idle retained memory reported when this lease is released."""
+        with self._lock:
+            self._retained_vram_mib = max(0, int(vram_mib))
+            self._retained_ram_mib = max(0, int(ram_mib))
+
+    def _renew_loop(self) -> None:
+        while True:
+            with self._lock:
+                if self._released:
+                    return
+                interval = max(0.05, (self.ttl_ms / 1000.0) / 3.0)
+            if self._stop_event.wait(timeout=interval):
+                return
+            with self._lock:
+                if self._released:
+                    return
+                ttl_ms = self.ttl_ms
+            if self._ctx.is_shutting_down:
+                return
+            try:
+                res = self._ctx.renew_resource(
+                    self.lease_id,
+                    ttl_ms=ttl_ms,
+                    timeout=min(10.0, max(1.0, ttl_ms / 1000.0)),
+                    cancel=self._renew_cancel,
+                )
+            except Exception:
+                if self._stop_event.is_set() or self._ctx.is_shutting_down:
+                    return
+                continue
+            with self._lock:
+                if not self._released:
+                    self.expires_in_ms = res.expires_in_ms
+            if not res.ok and res.state == "expired":
+                return
+
+    def update(
+        self,
+        demand: ResourceDemand | None = None,
+        *,
+        vram_mib: int | None = None,
+        already_resident_vram_mib: int | None = None,
+        ram_mib: int | None = None,
+        cpu_slots: int | None = None,
+        gpu_exclusive: bool | None = None,
+        label: str | None = None,
+        wait_timeout_s: float = 5.0,
+        ttl_s: float | None = None,
+        viewer_yield: str = "if_needed",
+        cancel: CancelToken | None = None,
+    ) -> ResourceAcquireResult:
+        """Adjusts resource demand on this active lease."""
+        with self._lock:
+            current = self.demand
+            current_ttl_ms = self.ttl_ms
+        if demand is None:
+            next_demand = ResourceDemand(
+                vram_mib=current.vram_mib if vram_mib is None else int(vram_mib),
+                already_resident_vram_mib=(
+                    current.already_resident_vram_mib
+                    if already_resident_vram_mib is None
+                    else int(already_resident_vram_mib)
+                ),
+                ram_mib=current.ram_mib if ram_mib is None else int(ram_mib),
+                cpu_slots=current.cpu_slots if cpu_slots is None else int(cpu_slots),
+                gpu_exclusive=(
+                    current.gpu_exclusive if gpu_exclusive is None else bool(gpu_exclusive)
+                ),
+                gpu_index=current.gpu_index,
+                device=current.device,
+            )
+        else:
+            next_demand = demand
+        next_ttl_ms = current_ttl_ms if ttl_s is None else max(1, int(round(ttl_s * 1000.0)))
+        params = ResourceUpdateParams(
+            lease_id=self.lease_id,
+            demand=next_demand,
+            label=label,
+            wait_timeout_ms=max(0, int(round(wait_timeout_s * 1000.0))),
+            ttl_ms=next_ttl_ms,
+            viewer_yield=viewer_yield,
+        )
+        res = self._ctx.update_resource(params, cancel=cancel)
+        if res.status == "granted":
+            with self._lock:
+                self.demand = next_demand
+                self._gpu_index = int(next_demand.gpu_index)
+                self.granted = res.granted
+                self.ttl_ms = next_ttl_ms
+                if res.expires_in_ms is not None:
+                    self.expires_in_ms = res.expires_in_ms
+                self.parallel_with = list(res.parallel_with)
+                self.preempted = list(res.preempted)
+                self.reclaimed = list(res.reclaimed)
+                self.viewer_yielded = bool(res.viewer_yielded)
+                self.snapshot = res.snapshot
+                self.result = res
+        return res
+
+    def renew(self, *, ttl_s: float | None = None) -> ResourceRenewResult:
+        """Manually extends this lease TTL."""
+        with self._lock:
+            ttl_ms = self.ttl_ms if ttl_s is None else max(1, int(round(ttl_s * 1000.0)))
+        res = self._ctx.renew_resource(self.lease_id, ttl_ms=ttl_ms)
+        with self._lock:
+            self.ttl_ms = ttl_ms
+            self.expires_in_ms = res.expires_in_ms
+        return res
+
+    def release(
+        self,
+        *,
+        retained_vram_mib: int | None = None,
+        retained_ram_mib: int | None = None,
+    ) -> bool:
+        """Idempotently releases this lease and stops background renewal."""
+        with self._lock:
+            if self._released:
+                return False
+            self._released = True
+            vram = self._retained_vram_mib if retained_vram_mib is None else int(retained_vram_mib)
+            ram = self._retained_ram_mib if retained_ram_mib is None else int(retained_ram_mib)
+            gpu_index = self._gpu_index
+            renew_thread = self._renew_thread
+        self._stop_event.set()
+        self._renew_cancel.cancel()
+        if renew_thread is not None and renew_thread is not threading.current_thread():
+            renew_thread.join(timeout=1.0)
+        if self._ctx.is_shutting_down:
+            return False
+        try:
+            res = self._ctx.release_resource(
+                self.lease_id,
+                retained_vram_mib=max(0, vram),
+                retained_ram_mib=max(0, ram),
+                gpu_index=gpu_index,
+            )
+            return res.released
+        except (RpcError, CancelledError, TimeoutError, OSError):
+            return False
+
+    def __enter__(self) -> ResourceLease:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.release()
 
 
 @dataclass(slots=True)
@@ -132,7 +397,19 @@ class _OutboundPacket:
 
 @dataclass(slots=True)
 class _PendingCall:
-    future: Future[tuple[Any, MessageAttachments]]
+    event: threading.Event
+    done: bool = False
+    result: Any = None
+    attachments: MessageAttachments | None = None
+    error: Exception | None = None
+
+
+@dataclass(slots=True)
+class _ResourceControlWork:
+    req: RpcRequest | None
+    note: RpcNotification | None
+    token: CancelToken
+    attachments: MessageAttachments
 
 
 @dataclass(slots=True)
@@ -195,6 +472,17 @@ class PluginContext:
     def last_yield_ack(self) -> int:
         return self._runtime.last_yield_ack
 
+    @property
+    def host_capabilities(self) -> frozenset[str]:
+        return self._runtime.host_capabilities
+
+    def host_supports(self, capability: str) -> bool:
+        return capability in self._runtime.host_capabilities
+
+    @property
+    def is_shutting_down(self) -> bool:
+        return self._runtime.is_shutting_down
+
     def log(self, level: str, message: str) -> None:
         """Sends a structured ``plugin.log`` notification to the host."""
         self._runtime.send_notification(
@@ -206,18 +494,28 @@ class PluginContext:
         self,
         *,
         busy_local_gpu: bool = False,
+        yield_request: int | None = None,
         local_gpu_shared: bool = False,
         evict_to_mib: int | None = None,
         active_jobs: int = 0,
         message: str | None = None,
+        progress: tuple[int, int] | None = None,
+        eta_seconds: int | None = None,
+        details: Iterable[TaskProgressDetail] = (),
+        resource_demand: ResourceDemand | None = None,
     ) -> None:
         """Sends a ``plugin.activity`` notification to the host."""
         notice = PluginActivityNotice(
             busy_local_gpu=busy_local_gpu,
+            yield_request=yield_request,
             local_gpu_shared=local_gpu_shared,
             evict_to_mib=evict_to_mib,
             active_jobs=active_jobs,
             message=message,
+            progress=progress,
+            eta_seconds=eta_seconds,
+            details=list(details),
+            resource_demand=resource_demand,
         )
         self._runtime.send_notification(Methods.PLUGIN_ACTIVITY, notice.to_dict())
 
@@ -229,6 +527,7 @@ class PluginContext:
         items: Iterable[SourceItem | dict[str, Any]] = (),
         removals: Iterable[str] = (),
         progress_message: str | None = None,
+        warnings: Iterable[str] = (),
         complete: bool = False,
         cancel: CancelToken | None = None,
     ) -> None:
@@ -240,6 +539,7 @@ class PluginContext:
             items=list(items),
             removals=list(removals),
             progress_message=progress_message,
+            warnings=list(warnings),
             complete=complete,
         )
         self._runtime.send_notification(Methods.SOURCE_ITEMS, batch.to_dict())
@@ -251,6 +551,7 @@ class PluginContext:
         *,
         max_bytes: int | None = None,
         timeout: float | None = 30.0,
+        cancel: CancelToken | None = None,
     ) -> tuple[str, bytes]:
         """Requests item bytes from the host via ``host.read_item``."""
         params: dict[str, Any] = {
@@ -262,6 +563,7 @@ class PluginContext:
             Methods.HOST_READ_ITEM,
             params,
             timeout=timeout,
+            cancel=cancel,
         )
         try:
             if not isinstance(result, Mapping):
@@ -285,6 +587,7 @@ class PluginContext:
         *,
         attachments: list[tuple[int, bytes]] | None = None,
         timeout: float | None = 30.0,
+        cancel: CancelToken | None = None,
     ) -> tuple[Any, MessageAttachments]:
         """Sends an arbitrary JSON-RPC request from the plugin to the host."""
         return self._runtime.call_host(
@@ -292,7 +595,378 @@ class PluginContext:
             params,
             attachments=attachments,
             timeout=timeout,
+            cancel=cancel,
         )
+
+    def acquire_resource(
+        self,
+        params: ResourceAcquireParams,
+        *,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> ResourceAcquireResult:
+        """Requests a dynamic resource lease via ``host.resource_acquire``."""
+        effective_timeout = (
+            timeout if timeout is not None else max((params.wait_timeout_ms / 1000.0) + 10.0, 30.0)
+        )
+        result, attachments = self._runtime.call_host(
+            Methods.HOST_RESOURCE_ACQUIRE,
+            params.to_dict(),
+            timeout=effective_timeout,
+            cancel=cancel,
+            release_on_late_grant=True,
+        )
+        attachments.release()
+        if not isinstance(result, Mapping):
+            raise RpcError(RpcError.INTERNAL_ERROR, "invalid host.resource_acquire response")
+        return ResourceAcquireResult.from_dict(result)
+
+    def resource_lease(
+        self,
+        *,
+        demand: ResourceDemand | None = None,
+        vram_mib: int = 0,
+        already_resident_vram_mib: int = 0,
+        ram_mib: int = 0,
+        cpu_slots: int = 0,
+        gpu_exclusive: bool = False,
+        gpu_index: int = 0,
+        device: str = "local_gpu",
+        priority: str = "active",
+        yieldable: bool = False,
+        label: str | None = None,
+        task_id: str | None = None,
+        session: int | None = None,
+        session_id: str | None = None,
+        wait_timeout_s: float = 15.0,
+        ttl_s: float = 60.0,
+        viewer_yield: str = "if_needed",
+        cancel: CancelToken | None = None,
+        retained_vram_mib: int = 0,
+        retained_ram_mib: int = 0,
+        auto_renew: bool = True,
+    ) -> ResourceLease:
+        """Acquires a managed :class:`ResourceLease` context manager."""
+        resolved_demand = (
+            demand
+            if demand is not None
+            else ResourceDemand(
+                vram_mib=vram_mib,
+                already_resident_vram_mib=already_resident_vram_mib,
+                ram_mib=ram_mib,
+                cpu_slots=cpu_slots,
+                gpu_exclusive=gpu_exclusive,
+                gpu_index=gpu_index,
+                device=device,
+            )
+        )
+        ttl_ms = max(1, int(round(ttl_s * 1000.0)))
+        wait_timeout_ms = max(0, int(round(wait_timeout_s * 1000.0)))
+        params = ResourceAcquireParams(
+            demand=resolved_demand,
+            priority=priority,
+            yieldable=yieldable,
+            label=label,
+            task_id=task_id,
+            session=session,
+            session_id=session_id,
+            wait_timeout_ms=wait_timeout_ms,
+            ttl_ms=ttl_ms,
+            viewer_yield=viewer_yield,
+        )
+        result = self.acquire_resource(params, cancel=cancel)
+        if result.status != "granted" or not result.lease_id:
+            raise ResourceAcquisitionError(result)
+        return ResourceLease(
+            self,
+            result,
+            resolved_demand,
+            ttl_ms=ttl_ms,
+            retained_vram_mib=retained_vram_mib,
+            retained_ram_mib=retained_ram_mib,
+            auto_renew=auto_renew,
+        )
+
+    def update_resource(
+        self,
+        params: ResourceUpdateParams,
+        *,
+        cancel: CancelToken | None = None,
+        timeout: float | None = None,
+    ) -> ResourceAcquireResult:
+        """Updates demand on an existing lease via ``host.resource_update``."""
+        effective_timeout = (
+            timeout if timeout is not None else max((params.wait_timeout_ms / 1000.0) + 10.0, 30.0)
+        )
+        result, attachments = self._runtime.call_host(
+            Methods.HOST_RESOURCE_UPDATE,
+            params.to_dict(),
+            timeout=effective_timeout,
+            cancel=cancel,
+        )
+        attachments.release()
+        if not isinstance(result, Mapping):
+            raise RpcError(RpcError.INTERNAL_ERROR, "invalid host.resource_update response")
+        return ResourceAcquireResult.from_dict(result)
+
+    def renew_resource(
+        self,
+        lease_id: str,
+        *,
+        ttl_ms: int = 60_000,
+        timeout: float | None = 15.0,
+        cancel: CancelToken | None = None,
+    ) -> ResourceRenewResult:
+        """Extends a lease TTL via ``host.resource_renew``."""
+        params = ResourceRenewParams(lease_id=lease_id, ttl_ms=ttl_ms)
+        result, attachments = self._runtime.call_host(
+            Methods.HOST_RESOURCE_RENEW,
+            params.to_dict(),
+            timeout=timeout,
+            cancel=cancel,
+        )
+        attachments.release()
+        if not isinstance(result, Mapping):
+            raise RpcError(RpcError.INTERNAL_ERROR, "invalid host.resource_renew response")
+        return ResourceRenewResult.from_dict(result)
+
+    def release_resource(
+        self,
+        lease_id: str | None = None,
+        *,
+        retained_vram_mib: int = 0,
+        retained_ram_mib: int = 0,
+        gpu_index: int = 0,
+        timeout: float | None = 10.0,
+    ) -> ResourceReleaseResult:
+        """Releases a lease or updates idle retained cache via ``host.resource_release``."""
+        params = ResourceReleaseParams(
+            lease_id=lease_id,
+            retained_vram_mib=retained_vram_mib,
+            retained_ram_mib=retained_ram_mib,
+            gpu_index=gpu_index,
+        )
+        result, attachments = self._runtime.call_host(
+            Methods.HOST_RESOURCE_RELEASE,
+            params.to_dict(),
+            timeout=timeout,
+        )
+        attachments.release()
+        if not isinstance(result, Mapping):
+            raise RpcError(RpcError.INTERNAL_ERROR, "invalid host.resource_release response")
+        return ResourceReleaseResult.from_dict(result)
+
+    def query_resources(
+        self,
+        demand: ResourceDemand | ResourceQueryParams,
+        *,
+        priority: str = "active",
+        timeout: float | None = 15.0,
+    ) -> ResourceQueryResult:
+        """Queries live capacity and dry-run admission via ``host.resource_query``."""
+        params = (
+            demand
+            if isinstance(demand, ResourceQueryParams)
+            else ResourceQueryParams(demand=demand, priority=priority)
+        )
+        result, attachments = self._runtime.call_host(
+            Methods.HOST_RESOURCE_QUERY,
+            params.to_dict(),
+            timeout=timeout,
+        )
+        attachments.release()
+        if not isinstance(result, Mapping):
+            raise RpcError(RpcError.INTERNAL_ERROR, "invalid host.resource_query response")
+        return ResourceQueryResult.from_dict(result)
+
+    def unproject(
+        self,
+        params: HostUnprojectParams,
+        *,
+        cancel: CancelToken | None = None,
+        timeout: float | None = 30.0,
+    ) -> LayoutUnprojectResult:
+        """Unprojects a 3D cube coordinate through the active layout via ``host.unproject``."""
+        result, attachments = self._runtime.call_host(
+            Methods.HOST_UNPROJECT,
+            params.to_dict(),
+            timeout=timeout,
+            cancel=cancel,
+        )
+        attachments.release()
+        if not isinstance(result, Mapping):
+            raise RpcError(RpcError.INTERNAL_ERROR, "invalid host.unproject response")
+        return LayoutUnprojectResult.from_dict(result)
+
+    def upsert_session_points(
+        self,
+        params: SessionPointsUpsertParams,
+        *,
+        cancel: CancelToken | None = None,
+        timeout: float | None = 30.0,
+    ) -> SessionPointsUpsertResult:
+        """Inserts or updates reactive session points via ``host.session_points_upsert``."""
+        result, attachments = self._runtime.call_host(
+            Methods.HOST_SESSION_POINTS_UPSERT,
+            params.to_dict(),
+            timeout=timeout,
+            cancel=cancel,
+        )
+        attachments.release()
+        if not isinstance(result, Mapping):
+            raise RpcError(RpcError.INTERNAL_ERROR, "invalid host.session_points_upsert response")
+        return SessionPointsUpsertResult.from_dict(result)
+
+    def promote_session_point(
+        self,
+        session_id: str,
+        local_id: str,
+        local_file: str,
+        *,
+        local_files: Iterable[str] = (),
+        facets: Mapping[str, Any] | None = None,
+        coord_revision: int | None = None,
+        pin_position: bool = False,
+        cancel: CancelToken | None = None,
+        timeout: float | None = 30.0,
+    ) -> SessionPointsUpsertResult:
+        """Promotes an existing reactive placeholder to ``ready`` with its output file."""
+        point = ReactivePointUpsert(
+            local_id=local_id,
+            status="ready",
+            local_file=local_file,
+            local_files=list(local_files),
+            facets=dict(facets) if facets else {},
+            pin_position=pin_position,
+        )
+        return self.upsert_session_points(
+            SessionPointsUpsertParams(
+                session_id=session_id,
+                coord_revision=coord_revision,
+                points=[point],
+            ),
+            cancel=cancel,
+            timeout=timeout,
+        )
+
+    @overload
+    def remove_session_points(
+        self,
+        params: SessionPointsRemoveParams,
+        local_ids: None = None,
+        *,
+        cancel: CancelToken | None = None,
+        timeout: float | None = 30.0,
+    ) -> SessionPointsRemoveResult: ...
+
+    @overload
+    def remove_session_points(
+        self,
+        params: str,
+        local_ids: Iterable[str],
+        *,
+        cancel: CancelToken | None = None,
+        timeout: float | None = 30.0,
+    ) -> SessionPointsRemoveResult: ...
+
+    def remove_session_points(
+        self,
+        params: SessionPointsRemoveParams | str,
+        local_ids: Iterable[str] | None = None,
+        *,
+        cancel: CancelToken | None = None,
+        timeout: float | None = 30.0,
+    ) -> SessionPointsRemoveResult:
+        """Removes reactive placeholders via ``host.session_points_remove``."""
+        req = (
+            params
+            if isinstance(params, SessionPointsRemoveParams)
+            else SessionPointsRemoveParams(session_id=params, local_ids=list(local_ids or ()))
+        )
+        result, attachments = self._runtime.call_host(
+            Methods.HOST_SESSION_POINTS_REMOVE,
+            req.to_dict(),
+            timeout=timeout,
+            cancel=cancel,
+        )
+        attachments.release()
+        if not isinstance(result, Mapping):
+            raise RpcError(RpcError.INTERNAL_ERROR, "invalid host.session_points_remove response")
+        return SessionPointsRemoveResult.from_dict(result)
+
+    def ensure_local_source(
+        self,
+        params: EnsureLocalSourceParams,
+        *,
+        cancel: CancelToken | None = None,
+        timeout: float | None = 75.0,
+    ) -> EnsureLocalSourceResult:
+        """Ensures a local folder is watched via ``host.ensure_local_source``."""
+        result, attachments = self._runtime.call_host(
+            Methods.HOST_ENSURE_LOCAL_SOURCE,
+            params.to_dict(),
+            timeout=timeout,
+            cancel=cancel,
+        )
+        attachments.release()
+        if not isinstance(result, Mapping):
+            raise RpcError(RpcError.INTERNAL_ERROR, "invalid host.ensure_local_source response")
+        return EnsureLocalSourceResult.from_dict(result)
+
+    @overload
+    def update_reactive_panel(
+        self,
+        params: ReactivePanelUpdateParams,
+        state: None = None,
+    ) -> None: ...
+
+    @overload
+    def update_reactive_panel(
+        self,
+        params: str,
+        state: ReactivePanelState,
+    ) -> None: ...
+
+    def update_reactive_panel(
+        self,
+        params: ReactivePanelUpdateParams | str,
+        state: ReactivePanelState | None = None,
+    ) -> None:
+        """Pushes an asynchronous reactive panel update via ``host.reactive_panel_update``."""
+        payload = (
+            params
+            if isinstance(params, ReactivePanelUpdateParams)
+            else ReactivePanelUpdateParams.from_panel_state(
+                params, state if state is not None else ReactivePanelState()
+            )
+        )
+        self._runtime.send_notification(Methods.HOST_REACTIVE_PANEL_UPDATE, payload.to_dict())
+
+    def publish_channel(
+        self,
+        session_id: str,
+        channel: str,
+        payload: Mapping[str, Any],
+        *,
+        cancel: CancelToken | None = None,
+        timeout: float | None = 30.0,
+    ) -> ChannelPublishResult:
+        """Publishes a plugin-namespaced metadata event via ``host.channel_publish``."""
+        params = ChannelPublishParams(
+            session_id=session_id,
+            channel=channel,
+            payload=dict(payload),
+        )
+        result, attachments = self._runtime.call_host(
+            Methods.HOST_CHANNEL_PUBLISH,
+            params.to_dict(),
+            timeout=timeout,
+            cancel=cancel,
+        )
+        attachments.release()
+        if not isinstance(result, Mapping):
+            raise RpcError(RpcError.INTERNAL_ERROR, "invalid host.channel_publish response")
+        return ChannelPublishResult.from_dict(result)
 
 
 def _invoke_handler(
@@ -420,12 +1094,25 @@ class Plugin:
         self._enrichers: dict[str, _EnricherRegistration] = {}
         self._sources: dict[str, _SourceRegistration] = {}
         self._layouts: dict[str, _LayoutRegistration] = {}
+        self._layout_unproject_handlers: dict[str, Callable[..., Any]] = {}
+        self._default_layout_unproject_handler: Callable[..., Any] | None = None
         self._actions: dict[str, _ActionRegistration] = {}
         self._custom_methods: dict[str, Callable[..., Any]] = {}
 
         self._configure_handler: Callable[..., Any] | None = None
         self._health_handler: Callable[..., Any] | None = None
         self._shutdown_handler: Callable[..., Any] | None = None
+        self._teardown_hooks: list[Callable[..., Any]] = []
+        self._config_panel_handler: Callable[..., Any] | None = None
+        self._resource_pause_handler: Callable[..., Any] | None = None
+        self._resource_reclaim_handler: Callable[..., Any] | None = None
+        self._resource_resume_handler: Callable[..., Any] | None = None
+        self._reactive_session_open_handler: Callable[..., Any] | None = None
+        self._reactive_controls_handler: Callable[..., Any] | None = None
+        self._reactive_viewport_event_handler: Callable[..., Any] | None = None
+        self._reactive_task_control_handler: Callable[..., Any] | None = None
+        self._reactive_session_close_handler: Callable[..., Any] | None = None
+        self._channel_event_handler: Callable[..., Any] | None = None
         self._source_schema_handler: Callable[..., Any] | None = None
         self._source_validate_handler: Callable[..., Any] | None = None
         self._media_resolve_stream_handler: Callable[..., Any] | None = None
@@ -570,8 +1257,92 @@ class Plugin:
         return fn
 
     def shutdown(self, fn: Callable[..., Any]) -> Callable[..., Any]:
-        """Registers a ``plugin.shutdown`` hook."""
+        """Registers a ``plugin.shutdown`` hook (also invoked once on transport EOF)."""
         self._shutdown_handler = fn
+        return fn
+
+    def teardown(self, fn: Callable[..., Any]) -> Callable[..., Any]:
+        """Registers an idempotent teardown hook run on ``plugin.shutdown`` or transport EOF."""
+        self._teardown_hooks.append(fn)
+        return fn
+
+    def add_teardown_hook(self, fn: Callable[..., Any]) -> None:
+        """Registers an idempotent teardown hook run on ``plugin.shutdown`` or transport EOF."""
+        self._teardown_hooks.append(fn)
+
+    def config_panel(self, fn: Callable[..., Any]) -> Callable[..., Any]:
+        """Registers a ``plugin.config_panel`` handler and advertises ``config_panel``."""
+        self._config_panel_handler = fn
+        return fn
+
+    def resource_pause(self, fn: Callable[..., Any]) -> Callable[..., Any]:
+        """Registers a ``plugin.resource_pause`` handler and advertises ``resource_pause``."""
+        self._resource_pause_handler = fn
+        return fn
+
+    def resource_reclaim(self, fn: Callable[..., Any]) -> Callable[..., Any]:
+        """Registers a ``plugin.resource_reclaim`` handler and advertises ``resource_reclaim``."""
+        self._resource_reclaim_handler = fn
+        return fn
+
+    def resource_resume(self, fn: Callable[..., Any]) -> Callable[..., Any]:
+        """Registers a ``plugin.resource_resume`` notification handler."""
+        self._resource_resume_handler = fn
+        return fn
+
+    @overload
+    def layout_unproject(self, target: Callable[..., Any]) -> Callable[..., Any]: ...
+
+    @overload
+    def layout_unproject(
+        self, target: str | None = None
+    ) -> Callable[[Callable[..., Any]], Callable[..., Any]]: ...
+
+    def layout_unproject(
+        self, target: str | Callable[..., Any] | None = None
+    ) -> Callable[..., Any]:
+        """Registers a ``layout.unproject`` handler and advertises ``layout_unproject``."""
+        if callable(target):
+            self._default_layout_unproject_handler = target
+            return target
+
+        def decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
+            if target is None:
+                self._default_layout_unproject_handler = fn
+            else:
+                self._layout_unproject_handlers[target] = fn
+            return fn
+
+        return decorator
+
+    def reactive_session_open(self, fn: Callable[..., Any]) -> Callable[..., Any]:
+        """Registers a ``reactive.session_open`` handler and advertises ``reactive``."""
+        self._reactive_session_open_handler = fn
+        return fn
+
+    def reactive_controls(self, fn: Callable[..., Any]) -> Callable[..., Any]:
+        """Registers a ``reactive.controls`` handler and advertises ``reactive``."""
+        self._reactive_controls_handler = fn
+        return fn
+
+    def reactive_viewport_event(self, fn: Callable[..., Any]) -> Callable[..., Any]:
+        """Registers a ``reactive.viewport_event`` handler and advertises ``reactive``."""
+        self._reactive_viewport_event_handler = fn
+        return fn
+
+    def reactive_task_control(self, fn: Callable[..., Any]) -> Callable[..., Any]:
+        """Registers a ``reactive.task_control`` handler and advertises ``reactive``."""
+        self._reactive_task_control_handler = fn
+        return fn
+
+    def reactive_session_close(self, fn: Callable[..., Any]) -> Callable[..., Any]:
+        """Registers a ``reactive.session_close`` handler and advertises ``reactive``."""
+        self._reactive_session_close_handler = fn
+        return fn
+
+    def channel_event(self, fn: Callable[..., Any]) -> Callable[..., Any]:
+        """Registers a ``plugin.channel_event`` handler and advertises ``channels``."""
+        self._channel_event_handler = fn
         return fn
 
     def media_resolve_stream(self, fn: Callable[..., Any]) -> Callable[..., Any]:
@@ -612,6 +1383,27 @@ class Plugin:
             caps.append("layout")
         if self._actions:
             caps.append("action")
+        if self._resource_pause_handler is not None:
+            caps.append("resource_pause")
+        if self._resource_reclaim_handler is not None:
+            caps.append("resource_reclaim")
+        if self._layout_unproject_handlers or self._default_layout_unproject_handler is not None:
+            caps.append("layout_unproject")
+        if any(
+            handler is not None
+            for handler in (
+                self._reactive_session_open_handler,
+                self._reactive_controls_handler,
+                self._reactive_viewport_event_handler,
+                self._reactive_task_control_handler,
+                self._reactive_session_close_handler,
+            )
+        ):
+            caps.append("reactive")
+        if self._config_panel_handler is not None:
+            caps.append("config_panel")
+        if self._channel_event_handler is not None:
+            caps.append("channels")
         for extra in self._extra_capabilities:
             if extra not in caps:
                 caps.append(extra)
@@ -659,7 +1451,11 @@ class _PluginRuntime:
         self._active_action_jobs: dict[str, CancelToken] = {}
         self._next_host_req_id: int = 1
         self._pending_calls: dict[int, _PendingCall] = {}
+        self._abandoned_acquire_reqs: OrderedDict[int, bool] = OrderedDict()
         self._last_yield_ack: int = 0
+        self._host_capabilities: frozenset[str] = frozenset()
+        self._teardown_called: bool = False
+        self._last_resource_seq: int = 0
 
         self._credit_cond = threading.Condition()
         self._credits: dict[int, int] = {}
@@ -668,6 +1464,12 @@ class _PluginRuntime:
         self._executor = ThreadPoolExecutor(
             max_workers=max_workers,
             thread_name_prefix="spatial-plugin-worker",
+        )
+        self._resource_control_queue: queue.Queue[_ResourceControlWork | None] = queue.Queue()
+        self._resource_control_thread = threading.Thread(
+            target=self._resource_control_loop,
+            name="spatial-plugin-resource-control",
+            daemon=True,
         )
         self._writer_thread = threading.Thread(
             target=self._writer_loop,
@@ -680,8 +1482,18 @@ class _PluginRuntime:
         with self._lock:
             return self._last_yield_ack
 
+    @property
+    def host_capabilities(self) -> frozenset[str]:
+        with self._lock:
+            return self._host_capabilities
+
+    @property
+    def is_shutting_down(self) -> bool:
+        return self._shutdown_event.is_set()
+
     def run(self) -> None:
         self._writer_thread.start()
+        self._resource_control_thread.start()
         try:
             while not self._shutdown_event.is_set():
                 try:
@@ -697,15 +1509,190 @@ class _PluginRuntime:
 
                 self._handle_frame(frame)
         finally:
-            self._shutdown_event.set()
+            with self._lock:
+                self._shutdown_event.set()
             self._cancel_all_inflight()
             self._fail_all_pending_calls("transport closed")
             with self._credit_cond:
                 self._credit_cond.notify_all()
+            self._run_teardown_once(raise_on_shutdown_error=False)
+            self._resource_control_queue.put(None)
+            self._resource_control_thread.join(timeout=5.0)
             self._executor.shutdown(wait=True, cancel_futures=True)
             self._outbound.put(None)
             self._writer_thread.join(timeout=5.0)
             self._attachments.clear()
+
+    def _run_teardown_once(self, *, raise_on_shutdown_error: bool) -> None:
+        with self._lock:
+            if self._teardown_called:
+                return
+            self._teardown_called = True
+        shutdown_err: Exception | None = None
+        if self.plugin._shutdown_handler is not None:
+            try:
+                _invoke_handler(
+                    self.plugin._shutdown_handler,
+                    None,
+                    has_primary=False,
+                    ctx=self._ctx,
+                    cancel=CancelToken(),
+                    attachments=MessageAttachments(),
+                )
+            except Exception as exc:
+                shutdown_err = exc
+                if not raise_on_shutdown_error:
+                    print(
+                        f"[spatial-plugin] shutdown hook error: {exc}", file=sys.stderr, flush=True
+                    )
+        for hook in list(self.plugin._teardown_hooks):
+            try:
+                _invoke_handler(
+                    hook,
+                    None,
+                    has_primary=False,
+                    ctx=self._ctx,
+                    cancel=CancelToken(),
+                    attachments=MessageAttachments(),
+                )
+            except Exception as exc:
+                print(f"[spatial-plugin] teardown hook error: {exc}", file=sys.stderr, flush=True)
+        if raise_on_shutdown_error and shutdown_err is not None:
+            raise shutdown_err
+
+    def _resource_control_loop(self) -> None:
+        while True:
+            work = self._resource_control_queue.get()
+            if work is None:
+                return
+            if self._shutdown_event.is_set():
+                work.attachments.release()
+                if work.req is not None:
+                    with self._lock:
+                        self._active_cancels.pop(work.req.id, None)
+                continue
+            if work.token.is_cancelled:
+                work.attachments.release()
+                if work.req is not None:
+                    with self._lock:
+                        self._active_cancels.pop(work.req.id, None)
+                    self._enqueue(
+                        RpcResponse.err(
+                            work.req.id,
+                            RpcError(RpcError.CANCELLED, "request cancelled"),
+                        )
+                    )
+                continue
+            try:
+                if work.req is not None:
+                    self._run_resource_control_request(work.req, work.token, work.attachments)
+                elif work.note is not None:
+                    work.attachments.release()
+                    self._run_resource_resume_notification(work.note)
+            except Exception as exc:
+                print(
+                    f"[spatial-plugin] resource control loop error: {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
+    def _run_resource_control_request(
+        self,
+        req: RpcRequest,
+        token: CancelToken,
+        attachments: MessageAttachments,
+    ) -> None:
+        raw_params = req.params if isinstance(req.params, Mapping) else {}
+        try:
+            if req.method == Methods.PLUGIN_RESOURCE_PAUSE:
+                params = ResourcePauseParams.from_dict(raw_params)
+                if params.seq > 0:
+                    self._last_resource_seq = max(self._last_resource_seq, params.seq)
+                if self.plugin._resource_pause_handler is None:
+                    raise RpcError(
+                        RpcError.METHOD_NOT_FOUND,
+                        f"method not implemented: {req.method}",
+                    )
+                res = _invoke_handler(
+                    self.plugin._resource_pause_handler,
+                    params,
+                    has_primary=True,
+                    ctx=self._ctx,
+                    cancel=token,
+                    attachments=attachments,
+                )
+                if isinstance(res, ResourcePauseResult):
+                    payload = res.to_dict()
+                elif isinstance(res, dict):
+                    payload = res
+                else:
+                    payload = ResourcePauseResult(paused=bool(res)).to_dict()
+            elif req.method == Methods.PLUGIN_RESOURCE_RECLAIM:
+                reclaim_params = ResourceReclaimParams.from_dict(raw_params)
+                if self.plugin._resource_reclaim_handler is None:
+                    raise RpcError(
+                        RpcError.METHOD_NOT_FOUND,
+                        f"method not implemented: {req.method}",
+                    )
+                res = _invoke_handler(
+                    self.plugin._resource_reclaim_handler,
+                    reclaim_params,
+                    has_primary=True,
+                    ctx=self._ctx,
+                    cancel=token,
+                    attachments=attachments,
+                )
+                if isinstance(res, ResourceReclaimResult):
+                    payload = res.to_dict()
+                elif isinstance(res, dict):
+                    payload = res
+                else:
+                    payload = ResourceReclaimResult().to_dict()
+            else:
+                raise RpcError(RpcError.METHOD_NOT_FOUND, f"unknown method: {req.method}")
+
+            if token.is_cancelled:
+                self._enqueue(
+                    RpcResponse.err(req.id, RpcError(RpcError.CANCELLED, "request cancelled"))
+                )
+            else:
+                self._enqueue(RpcResponse.ok(req.id, payload))
+        except CancelledError as exc:
+            self._enqueue(
+                RpcResponse.err(
+                    req.id,
+                    RpcError(RpcError.CANCELLED, str(exc) or "request cancelled"),
+                )
+            )
+        except RpcError as exc:
+            self._enqueue(RpcResponse.err(req.id, exc))
+        except Exception as exc:
+            self._enqueue(RpcResponse.err(req.id, RpcError(RpcError.INTERNAL_ERROR, str(exc))))
+        finally:
+            attachments.release()
+            with self._lock:
+                self._active_cancels.pop(req.id, None)
+
+    def _run_resource_resume_notification(self, note: RpcNotification) -> None:
+        raw_params = note.params if isinstance(note.params, Mapping) else {}
+        try:
+            params = ResourceResumeParams.from_dict(raw_params)
+            if params.seq > 0 and params.seq < self._last_resource_seq:
+                return
+            if params.seq > 0:
+                self._last_resource_seq = max(self._last_resource_seq, params.seq)
+            if self.plugin._resource_resume_handler is None:
+                return
+            _invoke_handler(
+                self.plugin._resource_resume_handler,
+                params,
+                has_primary=True,
+                ctx=self._ctx,
+                cancel=CancelToken(),
+                attachments=MessageAttachments(),
+            )
+        except Exception as exc:
+            print(f"[spatial-plugin] resource_resume error: {exc}", file=sys.stderr, flush=True)
 
     def _writer_loop(self) -> None:
         while True:
@@ -717,7 +1704,8 @@ class _PluginRuntime:
                     write_binary_attachment(self._transport, msg_id, attachment_id, data)
                 write_json_rpc(self._transport, packet.message)
             except OSError:
-                self._shutdown_event.set()
+                with self._lock:
+                    self._shutdown_event.set()
             finally:
                 if packet.flushed is not None:
                     packet.flushed.set()
@@ -743,6 +1731,20 @@ class _PluginRuntime:
     def send_notification(self, method: str, params: Any) -> None:
         self._enqueue(RpcNotification(method=method, params=params))
 
+    def _fire_and_forget_release(self, lease_id: str) -> None:
+        with self._lock:
+            if self._shutdown_event.is_set():
+                return
+            req_id = self._next_host_req_id
+            self._next_host_req_id += 1
+        self._enqueue(
+            RpcRequest(
+                id=req_id,
+                method=Methods.HOST_RESOURCE_RELEASE,
+                params=ResourceReleaseParams(lease_id=lease_id).to_dict(),
+            )
+        )
+
     def call_host(
         self,
         method: str,
@@ -750,25 +1752,93 @@ class _PluginRuntime:
         *,
         attachments: list[tuple[int, bytes]] | None = None,
         timeout: float | None = 30.0,
+        cancel: CancelToken | None = None,
+        release_on_late_grant: bool = False,
     ) -> tuple[Any, MessageAttachments]:
+        if cancel is not None and cancel.is_cancelled:
+            raise CancelledError("host call cancelled")
+
+        track_late_grant = release_on_late_grant or method == Methods.HOST_RESOURCE_ACQUIRE
         with self._lock:
+            if self._shutdown_event.is_set():
+                raise RpcError(RpcError.INTERNAL_ERROR, "plugin shutting down")
             req_id = self._next_host_req_id
             self._next_host_req_id += 1
-            future: Future[tuple[Any, MessageAttachments]] = Future()
-            self._pending_calls[req_id] = _PendingCall(future=future)
+            pending = _PendingCall(event=threading.Event())
+            self._pending_calls[req_id] = pending
 
-        wire_attachments = [(req_id, att_id, payload) for att_id, payload in (attachments or [])]
-        self._enqueue(
-            RpcRequest(id=req_id, method=method, params=params),
-            attachments=wire_attachments,
-        )
+        cancelled_locally = threading.Event()
+        sent = False
+
+        def _on_cancel() -> None:
+            cancelled_locally.set()
+            pending.event.set()
+
+        if cancel is not None:
+            cancel.on_cancel(_on_cancel)
         try:
-            return future.result(timeout=timeout)
-        except Exception:
-            with self._lock:
+            if not cancelled_locally.is_set():
+                wire_attachments = [
+                    (req_id, att_id, payload) for att_id, payload in (attachments or [])
+                ]
+                self._enqueue(
+                    RpcRequest(id=req_id, method=method, params=params),
+                    attachments=wire_attachments,
+                )
+                sent = True
+                pending.event.wait(timeout=timeout)
+        finally:
+            if cancel is not None:
+                cancel.off_cancel(_on_cancel)
+
+        pending_was_done = False
+        late_lease_id: str | None = None
+        shutting_down = False
+        with self._lock:
+            if pending.done:
+                pending_was_done = True
+                res_val = pending.result
+                res_att = pending.attachments
+                res_err = pending.error
+                if cancelled_locally.is_set():
+                    if res_att is not None:
+                        res_att.release()
+                    if (
+                        track_late_grant
+                        and res_err is None
+                        and isinstance(res_val, Mapping)
+                        and res_val.get("status") == "granted"
+                        and res_val.get("lease_id")
+                    ):
+                        late_lease_id = str(res_val["lease_id"])
+                else:
+                    if res_err is not None:
+                        if res_att is not None:
+                            res_att.release()
+                        raise res_err
+                    return res_val, (res_att if res_att is not None else MessageAttachments())
+            else:
                 self._pending_calls.pop(req_id, None)
-            self._attachments.discard_message(req_id)
-            raise
+                if sent and track_late_grant:
+                    self._abandoned_acquire_reqs[req_id] = True
+                    while len(self._abandoned_acquire_reqs) > _MAX_ABANDONED_ACQUIRE_REQS:
+                        self._abandoned_acquire_reqs.popitem(last=False)
+                shutting_down = self._shutdown_event.is_set()
+
+        if pending_was_done:
+            if late_lease_id is not None:
+                self._fire_and_forget_release(late_lease_id)
+            raise CancelledError("host request cancelled")
+
+        self._attachments.discard_message(req_id)
+        if sent and not shutting_down:
+            self.send_notification(
+                Methods.CANCEL_REQUEST,
+                CancelParams(request_id=req_id).to_dict(),
+            )
+        if cancelled_locally.is_set():
+            raise CancelledError("host request cancelled")
+        raise TimeoutError(f"host request {method} timed out after {timeout}s")
 
     def acquire_source_credit(self, ingest_id: int, *, cancel: CancelToken | None = None) -> None:
         def _wake() -> None:
@@ -778,14 +1848,18 @@ class _PluginRuntime:
         if cancel is not None:
             cancel.on_cancel(_wake)
 
-        with self._credit_cond:
-            while self._credits.get(ingest_id, 0) <= 0:
-                if cancel is not None and cancel.is_cancelled:
-                    raise CancelledError("source ingest cancelled while waiting for credit")
-                if self._shutdown_event.is_set():
-                    raise CancelledError("plugin shutting down")
-                self._credit_cond.wait(timeout=0.5)
-            self._credits[ingest_id] -= 1
+        try:
+            with self._credit_cond:
+                while self._credits.get(ingest_id, 0) <= 0:
+                    if cancel is not None and cancel.is_cancelled:
+                        raise CancelledError("source ingest cancelled while waiting for credit")
+                    if self._shutdown_event.is_set():
+                        raise CancelledError("plugin shutting down")
+                    self._credit_cond.wait(timeout=0.5)
+                self._credits[ingest_id] -= 1
+        finally:
+            if cancel is not None:
+                cancel.off_cancel(_wake)
 
     def _add_source_credit(self, ingest_id: int, credits: int) -> None:
         with self._credit_cond:
@@ -831,16 +1905,34 @@ class _PluginRuntime:
             if numeric_id is not None
             else MessageAttachments()
         )
+        was_abandoned = False
         with self._lock:
             pending = self._pending_calls.pop(numeric_id, None) if numeric_id is not None else None
-        if pending is None:
-            attachments.release()
+            if pending is not None:
+                pending.done = True
+                if resp.error is not None:
+                    pending.error = resp.error
+                else:
+                    pending.result = resp.result
+                    pending.attachments = attachments
+                pending.event.set()
+            elif numeric_id is not None:
+                was_abandoned = self._abandoned_acquire_reqs.pop(numeric_id, False)
+
+        if pending is not None:
+            if resp.error is not None:
+                attachments.release()
             return
-        if resp.error is not None:
-            attachments.release()
-            pending.future.set_exception(resp.error)
-        else:
-            pending.future.set_result((resp.result, attachments))
+
+        attachments.release()
+        if (
+            was_abandoned
+            and resp.error is None
+            and isinstance(resp.result, Mapping)
+            and resp.result.get("status") == "granted"
+            and resp.result.get("lease_id")
+        ):
+            self._fire_and_forget_release(str(resp.result["lease_id"]))
 
     def _handle_notification(self, note: RpcNotification) -> None:
         params = note.params if isinstance(note.params, Mapping) else {}
@@ -851,13 +1943,52 @@ class _PluginRuntime:
                 return
             self._cancel_request(cancel_params.request_id)
         elif note.method == Methods.SOURCE_CREDIT:
-            ingest_id = int(params.get("ingest_id", 0))
-            credits = int(params.get("credits", 0))
+            try:
+                ingest_id = int(params.get("ingest_id", 0))
+                credits = int(params.get("credits", 0))
+            except (TypeError, ValueError):
+                return
             self._add_source_credit(ingest_id, credits)
         elif note.method == Methods.HOST_YIELD_ACK:
-            seq = int(params.get("seq", 0))
+            try:
+                seq = int(params.get("seq", 0))
+            except (TypeError, ValueError):
+                return
             with self._lock:
                 self._last_yield_ack = max(self._last_yield_ack, seq)
+        elif note.method == Methods.PLUGIN_RESOURCE_RESUME:
+            self._resource_control_queue.put(
+                _ResourceControlWork(
+                    req=None,
+                    note=note,
+                    token=CancelToken(),
+                    attachments=MessageAttachments(),
+                )
+            )
+        elif note.method == Methods.REACTIVE_SESSION_CLOSE:
+            if self.plugin._reactive_session_close_handler is not None:
+                try:
+                    close_params = ReactiveSessionCloseParams.from_dict(params)
+                except (KeyError, TypeError, ValueError):
+                    return
+                self._executor.submit(
+                    self._run_custom_notification,
+                    self.plugin._reactive_session_close_handler,
+                    close_params,
+                    CancelToken(),
+                )
+        elif note.method == Methods.PLUGIN_CHANNEL_EVENT:
+            if self.plugin._channel_event_handler is not None:
+                try:
+                    channel_params = ChannelEventParams.from_dict(params)
+                except (KeyError, TypeError, ValueError):
+                    return
+                self._executor.submit(
+                    self._run_custom_notification,
+                    self.plugin._channel_event_handler,
+                    channel_params,
+                    CancelToken(),
+                )
         elif note.method == Methods.PLUGIN_HEARTBEAT:
             return
         elif note.method in self.plugin._custom_methods:
@@ -902,33 +2033,43 @@ class _PluginRuntime:
         )
 
         # Shutdown runs synchronously on the reader path so the response is guaranteed flushed.
+        # Mark shutdown and fail all pending host calls BEFORE invoking shutdown/teardown hooks
+        # so worker threads blocked in call_host wake up instead of deadlocking the reader thread.
         if req.method == Methods.PLUGIN_SHUTDOWN:
             attachments.release()
+            with self._lock:
+                self._shutdown_event.set()
             self._cancel_all_inflight()
-            if self.plugin._shutdown_handler is not None:
-                try:
-                    _invoke_handler(
-                        self.plugin._shutdown_handler,
-                        None,
-                        has_primary=False,
-                        ctx=self._ctx,
-                        cancel=CancelToken(),
-                        attachments=MessageAttachments(),
-                    )
-                except Exception as exc:
-                    self._enqueue(
-                        RpcResponse.err(req.id, RpcError(RpcError.INTERNAL_ERROR, str(exc))),
-                        wait_flush=True,
-                    )
-                    self._shutdown_event.set()
-                    return
+            self._fail_all_pending_calls("plugin shutting down")
+            with self._credit_cond:
+                self._credit_cond.notify_all()
+            try:
+                self._run_teardown_once(raise_on_shutdown_error=True)
+            except Exception as exc:
+                self._enqueue(
+                    RpcResponse.err(req.id, RpcError(RpcError.INTERNAL_ERROR, str(exc))),
+                    wait_flush=True,
+                )
+                return
             self._enqueue(RpcResponse.ok(req.id, {}), wait_flush=True)
-            self._shutdown_event.set()
             return
 
         token = CancelToken()
         with self._lock:
             self._active_cancels[req.id] = token
+
+        # Resource preemption/reclaim run on the dedicated control thread outside self._executor
+        # so a 100%-saturated worker pool never deadlocks preemption.
+        if req.method in (Methods.PLUGIN_RESOURCE_PAUSE, Methods.PLUGIN_RESOURCE_RECLAIM):
+            self._resource_control_queue.put(
+                _ResourceControlWork(
+                    req=req,
+                    note=None,
+                    token=token,
+                    attachments=attachments,
+                )
+            )
+            return
 
         if req.method == Methods.SOURCE_INGEST and isinstance(req.params, Mapping):
             ingest_id = int(req.params.get("ingest_id", 0))
@@ -993,6 +2134,8 @@ class _PluginRuntime:
                 self.plugin.alias = hello.alias
             if hello.data_dir:
                 self.plugin.data_dir = Path(hello.data_dir)
+            with self._lock:
+                self._host_capabilities = frozenset(hello.host_capabilities)
             result = PluginHelloResult(
                 protocol_version=PROTOCOL_VERSION,
                 plugin_version=self.plugin.version,
@@ -1078,6 +2221,150 @@ class _PluginRuntime:
             raise RpcError(
                 RpcError.INTERNAL_ERROR, "layout handler must return LayoutProjectResult"
             )
+
+        if method == Methods.LAYOUT_UNPROJECT:
+            unproject_params = LayoutUnprojectParams.from_dict(raw_params)
+            handler = self.plugin._layout_unproject_handlers.get(unproject_params.layout_id)
+            if handler is None:
+                handler = self.plugin._default_layout_unproject_handler
+            if handler is None and len(self.plugin._layout_unproject_handlers) == 1:
+                handler = next(iter(self.plugin._layout_unproject_handlers.values()))
+            if handler is None:
+                raise RpcError(
+                    RpcError.UNPROJECT_UNSUPPORTED,
+                    f"layout.unproject not supported for layout_id: {unproject_params.layout_id}",
+                )
+            res = _invoke_handler(
+                handler,
+                unproject_params,
+                has_primary=True,
+                ctx=self._ctx,
+                cancel=token,
+                attachments=attachments,
+            )
+            if isinstance(res, LayoutUnprojectResult):
+                return res.to_dict()
+            if isinstance(res, dict):
+                return res
+            raise RpcError(
+                RpcError.INTERNAL_ERROR,
+                "layout_unproject handler must return LayoutUnprojectResult",
+            )
+
+        if method == Methods.REACTIVE_SESSION_OPEN:
+            if self.plugin._reactive_session_open_handler is None:
+                raise RpcError(RpcError.METHOD_NOT_FOUND, f"method not implemented: {method}")
+            open_params = ReactiveSessionOpenParams.from_dict(raw_params)
+            res = _invoke_handler(
+                self.plugin._reactive_session_open_handler,
+                open_params,
+                has_primary=True,
+                ctx=self._ctx,
+                cancel=token,
+                attachments=attachments,
+            )
+            if isinstance(res, ReactivePanelState):
+                return res.to_dict()
+            if isinstance(res, dict):
+                return res
+            return ReactivePanelState().to_dict()
+
+        if method == Methods.REACTIVE_CONTROLS:
+            if self.plugin._reactive_controls_handler is None:
+                raise RpcError(RpcError.METHOD_NOT_FOUND, f"method not implemented: {method}")
+            ctrl_params = ReactiveControlsParams.from_dict(raw_params)
+            res = _invoke_handler(
+                self.plugin._reactive_controls_handler,
+                ctrl_params,
+                has_primary=True,
+                ctx=self._ctx,
+                cancel=token,
+                attachments=attachments,
+            )
+            if isinstance(res, ReactivePanelState):
+                return res.to_dict()
+            if isinstance(res, dict):
+                return res
+            return ReactivePanelState().to_dict()
+
+        if method == Methods.REACTIVE_VIEWPORT_EVENT:
+            if self.plugin._reactive_viewport_event_handler is None:
+                raise RpcError(RpcError.METHOD_NOT_FOUND, f"method not implemented: {method}")
+            vp_params = ReactiveViewportEventParams.from_dict(raw_params)
+            res = _invoke_handler(
+                self.plugin._reactive_viewport_event_handler,
+                vp_params,
+                has_primary=True,
+                ctx=self._ctx,
+                cancel=token,
+                attachments=attachments,
+            )
+            if isinstance(res, ReactiveViewportEventAck):
+                return res.to_dict()
+            if isinstance(res, dict):
+                return res
+            return {}
+
+        if method == Methods.REACTIVE_TASK_CONTROL:
+            if self.plugin._reactive_task_control_handler is None:
+                raise RpcError(RpcError.METHOD_NOT_FOUND, f"method not implemented: {method}")
+            task_params = ReactiveTaskControlParams.from_dict(raw_params)
+            res = _invoke_handler(
+                self.plugin._reactive_task_control_handler,
+                task_params,
+                has_primary=True,
+                ctx=self._ctx,
+                cancel=token,
+                attachments=attachments,
+            )
+            return res if isinstance(res, dict) else {}
+
+        if method == Methods.REACTIVE_SESSION_CLOSE:
+            if self.plugin._reactive_session_close_handler is None:
+                raise RpcError(RpcError.METHOD_NOT_FOUND, f"method not implemented: {method}")
+            close_params = ReactiveSessionCloseParams.from_dict(raw_params)
+            res = _invoke_handler(
+                self.plugin._reactive_session_close_handler,
+                close_params,
+                has_primary=True,
+                ctx=self._ctx,
+                cancel=token,
+                attachments=attachments,
+            )
+            return res if isinstance(res, dict) else {}
+
+        if method == Methods.PLUGIN_CONFIG_PANEL:
+            if self.plugin._config_panel_handler is None:
+                raise RpcError(RpcError.METHOD_NOT_FOUND, f"method not implemented: {method}")
+            cfg_panel_params = ConfigPanelParams.from_dict(raw_params)
+            res = _invoke_handler(
+                self.plugin._config_panel_handler,
+                cfg_panel_params,
+                has_primary=True,
+                ctx=self._ctx,
+                cancel=token,
+                attachments=attachments,
+            )
+            if res is None or isinstance(res, dict):
+                return res
+            raise RpcError(
+                RpcError.INTERNAL_ERROR,
+                "config_panel handler must return a dict or None",
+            )
+
+        if method == Methods.PLUGIN_CHANNEL_EVENT:
+            if self.plugin._channel_event_handler is None:
+                raise RpcError(RpcError.METHOD_NOT_FOUND, f"method not implemented: {method}")
+            channel_params = ChannelEventParams.from_dict(raw_params)
+            res = _invoke_handler(
+                self.plugin._channel_event_handler,
+                channel_params,
+                has_primary=True,
+                ctx=self._ctx,
+                cancel=token,
+                attachments=attachments,
+            )
+            return res if isinstance(res, dict) else {}
 
         if method == Methods.SOURCE_SCHEMA:
             if self.plugin._source_schema_handler is not None:
@@ -1295,10 +2582,12 @@ class _PluginRuntime:
             token.cancel()
 
     def _fail_all_pending_calls(self, reason: str) -> None:
+        err = RpcError(RpcError.INTERNAL_ERROR, reason)
         with self._lock:
             pending = list(self._pending_calls.values())
             self._pending_calls.clear()
-        err = RpcError(RpcError.INTERNAL_ERROR, reason)
-        for call in pending:
-            if not call.future.done():
-                call.future.set_exception(err)
+            for call in pending:
+                if not call.done:
+                    call.done = True
+                    call.error = err
+                    call.event.set()

@@ -107,3 +107,68 @@ func TestGoSDKMatchesGoldenFrames(t *testing.T) {
 		}
 	}
 }
+
+func TestGoSDKTypedDecodeOfAdditiveGoldenFrames(t *testing.T) {
+	goldenPath := filepath.Join("..", "conformance", "fixtures", "golden_frames.json")
+	rawFile, err := os.ReadFile(goldenPath)
+	if err != nil {
+		t.Fatalf("failed to read golden fixtures: %v", err)
+	}
+	var golden goldenFile
+	if err := json.Unmarshal(rawFile, &golden); err != nil {
+		t.Fatalf("failed to parse golden fixtures: %v", err)
+	}
+	if len(golden.Frames) < 24 {
+		t.Fatalf("expected at least 24 golden frames, got %d", len(golden.Frames))
+	}
+
+	byName := make(map[string]json.RawMessage, len(golden.Frames))
+	for _, entry := range golden.Frames {
+		byName[entry.Name] = entry.Message
+	}
+
+	checkTyped := func(name, field string, target any) {
+		t.Helper()
+		rawMsg, ok := byName[name]
+		if !ok {
+			t.Fatalf("missing golden frame %q", name)
+		}
+		var env map[string]json.RawMessage
+		if err := json.Unmarshal(rawMsg, &env); err != nil {
+			t.Fatalf("%s: unmarshal envelope: %v", name, err)
+		}
+		rawField, ok := env[field]
+		if !ok {
+			t.Fatalf("%s: missing field %q", name, field)
+		}
+		if err := json.Unmarshal(rawField, target); err != nil {
+			t.Fatalf("%s: unmarshal typed %T: %v", name, target, err)
+		}
+		reencoded, err := json.Marshal(target)
+		if err != nil {
+			t.Fatalf("%s: marshal typed %T: %v", name, target, err)
+		}
+		var wantObj, gotObj any
+		if err := json.Unmarshal(rawField, &wantObj); err != nil {
+			t.Fatalf("%s: unmarshal want: %v", name, err)
+		}
+		if err := json.Unmarshal(reencoded, &gotObj); err != nil {
+			t.Fatalf("%s: unmarshal got: %v", name, err)
+		}
+		if !reflect.DeepEqual(wantObj, gotObj) {
+			t.Fatalf("%s: typed round-trip mismatch\nwant: %s\ngot:  %s", name, rawField, reencoded)
+		}
+	}
+
+	checkTyped("host_resource_acquire_request", "params", &ResourceAcquireParams{})
+	checkTyped("host_resource_acquire_response", "result", &ResourceAcquireResult{})
+	checkTyped("plugin_resource_pause_request", "params", &ResourcePauseParams{})
+	checkTyped("plugin_resource_reclaim_request", "params", &ResourceReclaimParams{})
+	checkTyped("plugin_resource_reclaim_response", "result", &ResourceReclaimResult{})
+	checkTyped("layout_unproject_request", "params", &LayoutUnprojectParams{})
+	checkTyped("layout_unproject_response", "result", &LayoutUnprojectResult{})
+	checkTyped("reactive_viewport_event_request", "params", &ReactiveViewportEventParams{})
+	checkTyped("host_channel_publish_request", "params", &ChannelPublishParams{})
+	checkTyped("host_channel_publish_response", "result", &ChannelPublishResult{})
+	checkTyped("plugin_channel_event_notification", "params", &ChannelEventParams{})
+}

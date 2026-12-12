@@ -236,6 +236,428 @@
         }
       },
       "wire_hex": "0000004b007b226a736f6e727063223a22322e30222c226964223a31302c226572726f72223a7b22636f6465223a2d33323030312c226d657373616765223a226163636573732064656e696564227d7d"
+    },
+    {
+      "name": "host_resource_acquire_request",
+      "kind": 0,
+      "message": {
+        "jsonrpc": "2.0",
+        "id": 50,
+        "method": "host.resource_acquire",
+        "params": {
+          "demand": {
+            "vram_mib": 4096,
+            "already_resident_vram_mib": 1024,
+            "ram_mib": 2048,
+            "cpu_slots": 2,
+            "gpu_exclusive": false,
+            "gpu_index": 0,
+            "device": "local_gpu"
+          },
+          "priority": "active",
+          "yieldable": true,
+          "label": "Inference batch",
+          "session": 7,
+          "wait_timeout_ms": 15000,
+          "ttl_ms": 60000,
+          "viewer_yield": "if_needed"
+        }
+      },
+      "wire_hex": "00000164007b226a736f6e727063223a22322e30222c226964223a35302c226d6574686f64223a22686f73742e7265736f757263655f61637175697265222c22706172616d73223a7b2264656d616e64223a7b227672616d5f6d6962223a343039362c22616c72656164795f7265736964656e745f7672616d5f6d6962223a313032342c2272616d5f6d6962223a323034382c226370755f736c6f7473223a322c226770755f6578636c7573697665223a66616c73652c226770755f696e646578223a302c22646576696365223a226c6f63616c5f677075227d2c227072696f72697479223a22616374697665222c227969656c6461626c65223a747275652c226c6162656c223a22496e666572656e6365206261746368222c2273657373696f6e223a372c22776169745f74696d656f75745f6d73223a31353030302c2274746c5f6d73223a36303030302c227669657765725f7969656c64223a2269665f6e6565646564227d7d"
+    },
+    {
+      "name": "host_resource_acquire_response",
+      "kind": 0,
+      "message": {
+        "jsonrpc": "2.0",
+        "id": 50,
+        "result": {
+          "status": "granted",
+          "lease_id": "lease-001",
+          "expires_in_ms": 60000,
+          "granted": {
+            "vram_mib": 4096,
+            "already_resident_vram_mib": 1024,
+            "ram_mib": 2048,
+            "cpu_slots": 2,
+            "gpu_exclusive": false,
+            "gpu_index": 0,
+            "device": "local_gpu"
+          },
+          "parallel_with": [
+            "plugin-index"
+          ],
+          "preempted": [
+            "plugin-bg"
+          ],
+          "reclaimed": [
+            "plugin-cache"
+          ],
+          "viewer_yielded": false,
+          "snapshot": {
+            "gpu_vram_total_mib": 16384,
+            "gpu_vram_source": "nvml",
+            "gpu_headroom_mib": 1536,
+            "viewer_vram_mib": 1024,
+            "reserved_vram_mib": 4096,
+            "available_vram_mib": 9728,
+            "ram_headroom_mib": 4096,
+            "reserved_ram_mib": 2048,
+            "cpu_limit": 8,
+            "reserved_cpu_slots": 2,
+            "active_leases": [
+              {
+                "lease_id": "lease-001",
+                "plugin_id": "path:/plugins/demo",
+                "alias": "demo",
+                "label": "Inference batch",
+                "priority": "active",
+                "state": "active",
+                "vram_mib": 4096,
+                "ram_mib": 2048,
+                "cpu_slots": 2,
+                "gpu_exclusive": false,
+                "gpu_index": 0,
+                "yieldable": true
+              }
+            ],
+            "retained_caches": [
+              {
+                "plugin_id": "path:/plugins/cache",
+                "alias": "cache",
+                "gpu_index": 0,
+                "retained_vram_mib": 512,
+                "retained_ram_mib": 256,
+                "reclaimable": true
+              }
+            ]
+          }
+        }
+      },
+      "wire_hex": "000003f2007b226a736f6e727063223a22322e30222c226964223a35302c22726573756c74223a7b22737461747573223a226772616e746564222c226c656173655f6964223a226c656173652d303031222c22657870697265735f696e5f6d73223a36303030302c226772616e746564223a7b227672616d5f6d6962223a343039362c22616c72656164795f7265736964656e745f7672616d5f6d6962223a313032342c2272616d5f6d6962223a323034382c226370755f736c6f7473223a322c226770755f6578636c7573697665223a66616c73652c226770755f696e646578223a302c22646576696365223a226c6f63616c5f677075227d2c22706172616c6c656c5f77697468223a5b22706c7567696e2d696e646578225d2c22707265656d70746564223a5b22706c7567696e2d6267225d2c227265636c61696d6564223a5b22706c7567696e2d6361636865225d2c227669657765725f7969656c646564223a66616c73652c22736e617073686f74223a7b226770755f7672616d5f746f74616c5f6d6962223a31363338342c226770755f7672616d5f736f75726365223a226e766d6c222c226770755f68656164726f6f6d5f6d6962223a313533362c227669657765725f7672616d5f6d6962223a313032342c2272657365727665645f7672616d5f6d6962223a343039362c22617661696c61626c655f7672616d5f6d6962223a393732382c2272616d5f68656164726f6f6d5f6d6962223a343039362c2272657365727665645f72616d5f6d6962223a323034382c226370755f6c696d6974223a382c2272657365727665645f6370755f736c6f7473223a322c226163746976655f6c6561736573223a5b7b226c656173655f6964223a226c656173652d303031222c22706c7567696e5f6964223a22706174683a2f706c7567696e732f64656d6f222c22616c696173223a2264656d6f222c226c6162656c223a22496e666572656e6365206261746368222c227072696f72697479223a22616374697665222c227374617465223a22616374697665222c227672616d5f6d6962223a343039362c2272616d5f6d6962223a323034382c226370755f736c6f7473223a322c226770755f6578636c7573697665223a66616c73652c226770755f696e646578223a302c227969656c6461626c65223a747275657d5d2c2272657461696e65645f636163686573223a5b7b22706c7567696e5f6964223a22706174683a2f706c7567696e732f6361636865222c22616c696173223a226361636865222c226770755f696e646578223a302c2272657461696e65645f7672616d5f6d6962223a3531322c2272657461696e65645f72616d5f6d6962223a3235362c227265636c61696d61626c65223a747275657d5d7d7d7d"
+    },
+    {
+      "name": "plugin_resource_pause_request",
+      "kind": 0,
+      "message": {
+        "jsonrpc": "2.0",
+        "id": 51,
+        "method": "plugin.resource_pause",
+        "params": {
+          "seq": 7,
+          "lease_ids": [
+            "lease-001"
+          ],
+          "reason": "higher priority task",
+          "preempted_by": "interactive-gen",
+          "target_vram_mib": 4096,
+          "deadline_ms": 5000
+        }
+      },
+      "wire_hex": "000000d2007b226a736f6e727063223a22322e30222c226964223a35312c226d6574686f64223a22706c7567696e2e7265736f757263655f7061757365222c22706172616d73223a7b22736571223a372c226c656173655f696473223a5b226c656173652d303031225d2c22726561736f6e223a22686967686572207072696f72697479207461736b222c22707265656d707465645f6279223a22696e7465726163746976652d67656e222c227461726765745f7672616d5f6d6962223a343039362c22646561646c696e655f6d73223a353030307d7d"
+    },
+    {
+      "name": "plugin_resource_reclaim_request",
+      "kind": 0,
+      "message": {
+        "jsonrpc": "2.0",
+        "id": 52,
+        "method": "plugin.resource_reclaim",
+        "params": {
+          "gpu_index": 0,
+          "reason": "vram pressure",
+          "requested_by": "interactive-gen",
+          "target_vram_mib": 2048,
+          "urgent": true,
+          "deadline_ms": 4000
+        }
+      },
+      "wire_hex": "000000c7007b226a736f6e727063223a22322e30222c226964223a35322c226d6574686f64223a22706c7567696e2e7265736f757263655f7265636c61696d222c22706172616d73223a7b226770755f696e646578223a302c22726561736f6e223a227672616d207072657373757265222c227265717565737465645f6279223a22696e7465726163746976652d67656e222c227461726765745f7672616d5f6d6962223a323034382c22757267656e74223a747275652c22646561646c696e655f6d73223a343030307d7d"
+    },
+    {
+      "name": "plugin_resource_reclaim_response",
+      "kind": 0,
+      "message": {
+        "jsonrpc": "2.0",
+        "id": 52,
+        "result": {
+          "released_vram_mib": 2048,
+          "retained_vram_mib": 512,
+          "retained_ram_mib": 256,
+          "retry_after_ms": 500,
+          "message": "evicted inactive weights"
+        }
+      },
+      "wire_hex": "000000a6007b226a736f6e727063223a22322e30222c226964223a35322c22726573756c74223a7b2272656c65617365645f7672616d5f6d6962223a323034382c2272657461696e65645f7672616d5f6d6962223a3531322c2272657461696e65645f72616d5f6d6962223a3235362c2272657472795f61667465725f6d73223a3530302c226d657373616765223a226576696374656420696e6163746976652077656967687473227d7d"
+    },
+    {
+      "name": "layout_unproject_request",
+      "kind": 0,
+      "message": {
+        "jsonrpc": "2.0",
+        "id": 60,
+        "method": "layout.unproject",
+        "params": {
+          "session": 4,
+          "layout_id": "dimensions",
+          "frame_id": "dims-v1",
+          "coord_revision": 12,
+          "position_cube": [
+            0.25,
+            -0.5,
+            0.75
+          ],
+          "hint": {
+            "slot": [
+              2,
+              1,
+              5
+            ],
+            "slot_fraction": [
+              0.5,
+              0.25,
+              -0.25
+            ],
+            "anchor_point_key": "file:/photos/a.jpg"
+          },
+          "k": 8,
+          "neighbor_metric": "cube3d",
+          "nullspace_prior": "local_knn",
+          "include_embedding": true,
+          "include_neighbor_embeddings": false
+        }
+      },
+      "wire_hex": "0000018c007b226a736f6e727063223a22322e30222c226964223a36302c226d6574686f64223a226c61796f75742e756e70726f6a656374222c22706172616d73223a7b2273657373696f6e223a342c226c61796f75745f6964223a2264696d656e73696f6e73222c226672616d655f6964223a2264696d732d7631222c22636f6f72645f7265766973696f6e223a31322c22706f736974696f6e5f63756265223a5b302e32352c2d302e352c302e37355d2c2268696e74223a7b22736c6f74223a5b322c312c355d2c22736c6f745f6672616374696f6e223a5b302e352c302e32352c2d302e32355d2c22616e63686f725f706f696e745f6b6579223a2266696c653a2f70686f746f732f612e6a7067227d2c226b223a382c226e65696768626f725f6d6574726963223a22637562653364222c226e756c6c73706163655f7072696f72223a226c6f63616c5f6b6e6e222c22696e636c7564655f656d62656464696e67223a747275652c22696e636c7564655f6e65696768626f725f656d62656464696e6773223a66616c73657d7d"
+    },
+    {
+      "name": "layout_unproject_response",
+      "kind": 0,
+      "message": {
+        "jsonrpc": "2.0",
+        "id": 60,
+        "result": {
+          "frame_id": "dims-v1",
+          "coord_revision": 12,
+          "layout_id": "dimensions",
+          "dimensions": {
+            "axes": [
+              {
+                "facet_key": "std.category",
+                "axis_label": "Category",
+                "kind": "categorical",
+                "rank": 2,
+                "rank_count": 4,
+                "in_bounds": true,
+                "extrapolated": false,
+                "is_missing_slot": false,
+                "value": "landscape",
+                "slot_fraction": 0.5
+              },
+              {
+                "facet_key": "std.aspect",
+                "axis_label": "Aspect",
+                "kind": "numeric",
+                "rank": 1,
+                "rank_count": 3,
+                "in_bounds": true,
+                "extrapolated": false,
+                "is_missing_slot": false,
+                "numeric_value": 1.5,
+                "numeric_clamped": 1.5,
+                "bin_bounds": [
+                  1.0,
+                  2.0
+                ],
+                "slot_fraction": 0.25
+              },
+              {
+                "facet_key": "std.media_length_bucket",
+                "axis_label": "Duration",
+                "kind": "media_length",
+                "rank": 5,
+                "rank_count": 6,
+                "in_bounds": true,
+                "extrapolated": false,
+                "is_missing_slot": false,
+                "value": ">=2h",
+                "bin_bounds": [
+                  7200.0,
+                  null
+                ],
+                "slot_fraction": -0.25
+              }
+            ],
+            "cell_center_cube": [
+              0.25,
+              -0.5,
+              0.75
+            ],
+            "cell_ranks": [
+              2,
+              1,
+              5
+            ]
+          },
+          "embedding": {
+            "model_id": "clip-vit-b32",
+            "dim": 4,
+            "projection_mode": "pca",
+            "nullspace_prior_used": "local_knn",
+            "target_vector": [
+              0.5,
+              0.5,
+              -0.5,
+              0.5
+            ],
+            "raw_norm": 1.0,
+            "reprojection_error_cube": 0.015625,
+            "confidence": 0.875,
+            "out_of_hull": false,
+            "fallback_used": false,
+            "approximate_axes": false,
+            "axis_descriptions": [
+              "bright",
+              "warm",
+              "detailed"
+            ],
+            "axis_poles": [
+              {
+                "axis": 0,
+                "negative": "dark",
+                "positive": "bright",
+                "coord_norm": 0.25
+              }
+            ]
+          },
+          "neighbors": [
+            {
+              "item_id": 10,
+              "item_key": "file:/photos/a.jpg",
+              "local_file": "/photos/a.jpg",
+              "position_cube": [
+                0.25,
+                -0.5,
+                0.75
+              ],
+              "distance_cube": 0.0,
+              "cosine_similarity": 0.9375,
+              "weight": 1.0,
+              "matched_axes": [
+                true,
+                true,
+                true
+              ]
+            }
+          ],
+          "suggested_group": {
+            "key": "cell:2:1:5",
+            "index": [
+              2,
+              1,
+              5
+            ],
+            "offset": [
+              0.0,
+              0.0,
+              0.0
+            ]
+          },
+          "coordinate_labels": [
+            "landscape",
+            "1.5",
+            ">=2h"
+          ],
+          "in_bounds": true,
+          "cell_occupied": true,
+          "cell_item_count": 1
+        }
+      },
+      "wire_hex": "00000680007b226a736f6e727063223a22322e30222c226964223a36302c22726573756c74223a7b226672616d655f6964223a2264696d732d7631222c22636f6f72645f7265766973696f6e223a31322c226c61796f75745f6964223a2264696d656e73696f6e73222c2264696d656e73696f6e73223a7b2261786573223a5b7b2266616365745f6b6579223a227374642e63617465676f7279222c22617869735f6c6162656c223a2243617465676f7279222c226b696e64223a2263617465676f726963616c222c2272616e6b223a322c2272616e6b5f636f756e74223a342c22696e5f626f756e6473223a747275652c226578747261706f6c61746564223a66616c73652c2269735f6d697373696e675f736c6f74223a66616c73652c2276616c7565223a226c616e647363617065222c22736c6f745f6672616374696f6e223a302e357d2c7b2266616365745f6b6579223a227374642e617370656374222c22617869735f6c6162656c223a22417370656374222c226b696e64223a226e756d65726963222c2272616e6b223a312c2272616e6b5f636f756e74223a332c22696e5f626f756e6473223a747275652c226578747261706f6c61746564223a66616c73652c2269735f6d697373696e675f736c6f74223a66616c73652c226e756d657269635f76616c7565223a312e352c226e756d657269635f636c616d706564223a312e352c2262696e5f626f756e6473223a5b312e302c322e305d2c22736c6f745f6672616374696f6e223a302e32357d2c7b2266616365745f6b6579223a227374642e6d656469615f6c656e6774685f6275636b6574222c22617869735f6c6162656c223a224475726174696f6e222c226b696e64223a226d656469615f6c656e677468222c2272616e6b223a352c2272616e6b5f636f756e74223a362c22696e5f626f756e6473223a747275652c226578747261706f6c61746564223a66616c73652c2269735f6d697373696e675f736c6f74223a66616c73652c2276616c7565223a223e3d3268222c2262696e5f626f756e6473223a5b373230302e302c6e756c6c5d2c22736c6f745f6672616374696f6e223a2d302e32357d5d2c2263656c6c5f63656e7465725f63756265223a5b302e32352c2d302e352c302e37355d2c2263656c6c5f72616e6b73223a5b322c312c355d7d2c22656d62656464696e67223a7b226d6f64656c5f6964223a22636c69702d7669742d623332222c2264696d223a342c2270726f6a656374696f6e5f6d6f6465223a22706361222c226e756c6c73706163655f7072696f725f75736564223a226c6f63616c5f6b6e6e222c227461726765745f766563746f72223a5b302e352c302e352c2d302e352c302e355d2c227261775f6e6f726d223a312e302c22726570726f6a656374696f6e5f6572726f725f63756265223a302e3031353632352c22636f6e666964656e6365223a302e3837352c226f75745f6f665f68756c6c223a66616c73652c2266616c6c6261636b5f75736564223a66616c73652c22617070726f78696d6174655f61786573223a66616c73652c22617869735f6465736372697074696f6e73223a5b22627269676874222c227761726d222c2264657461696c6564225d2c22617869735f706f6c6573223a5b7b2261786973223a302c226e65676174697665223a226461726b222c22706f736974697665223a22627269676874222c22636f6f72645f6e6f726d223a302e32357d5d7d2c226e65696768626f7273223a5b7b226974656d5f6964223a31302c226974656d5f6b6579223a2266696c653a2f70686f746f732f612e6a7067222c226c6f63616c5f66696c65223a222f70686f746f732f612e6a7067222c22706f736974696f6e5f63756265223a5b302e32352c2d302e352c302e37355d2c2264697374616e63655f63756265223a302e302c22636f73696e655f73696d696c6172697479223a302e393337352c22776569676874223a312e302c226d6174636865645f61786573223a5b747275652c747275652c747275655d7d5d2c227375676765737465645f67726f7570223a7b226b6579223a2263656c6c3a323a313a35222c22696e646578223a5b322c312c355d2c226f6666736574223a5b302e302c302e302c302e305d7d2c22636f6f7264696e6174655f6c6162656c73223a5b226c616e647363617065222c22312e35222c223e3d3268225d2c22696e5f626f756e6473223a747275652c2263656c6c5f6f63637570696564223a747275652c2263656c6c5f6974656d5f636f756e74223a317d7d"
+    },
+    {
+      "name": "reactive_viewport_event_request",
+      "kind": 0,
+      "message": {
+        "jsonrpc": "2.0",
+        "id": 70,
+        "method": "reactive.viewport_event",
+        "params": {
+          "session_id": "reactive-sess-01",
+          "stream_epoch": 3,
+          "coord_revision": 12,
+          "layout_id": "dimensions",
+          "trigger": "dwell",
+          "position_cube": [
+            0.0,
+            0.0,
+            1.5
+          ],
+          "forward": [
+            0.0,
+            0.0,
+            -1.0
+          ],
+          "target_cube": [
+            0.25,
+            -0.5,
+            0.75
+          ],
+          "speed": 0.0,
+          "active": true,
+          "dwell_ms": 450,
+          "nearest_point_key": "file:/photos/a.jpg",
+          "nearest_distance_cube": 0.125
+        }
+      },
+      "wire_hex": "0000017d007b226a736f6e727063223a22322e30222c226964223a37302c226d6574686f64223a2272656163746976652e76696577706f72745f6576656e74222c22706172616d73223a7b2273657373696f6e5f6964223a2272656163746976652d736573732d3031222c2273747265616d5f65706f6368223a332c22636f6f72645f7265766973696f6e223a31322c226c61796f75745f6964223a2264696d656e73696f6e73222c2274726967676572223a226477656c6c222c22706f736974696f6e5f63756265223a5b302e302c302e302c312e355d2c22666f7277617264223a5b302e302c302e302c2d312e305d2c227461726765745f63756265223a5b302e32352c2d302e352c302e37355d2c227370656564223a302e302c22616374697665223a747275652c226477656c6c5f6d73223a3435302c226e6561726573745f706f696e745f6b6579223a2266696c653a2f70686f746f732f612e6a7067222c226e6561726573745f64697374616e63655f63756265223a302e3132357d7d"
+    },
+    {
+      "name": "host_channel_publish_request",
+      "kind": 0,
+      "message": {
+        "jsonrpc": "2.0",
+        "id": 80,
+        "method": "host.channel_publish",
+        "params": {
+          "session_id": "reactive-sess-01",
+          "channel": "demo.metadata.v1",
+          "payload": {
+            "tag": "portrait",
+            "score": 0.75
+          }
+        }
+      },
+      "wire_hex": "000000ab007b226a736f6e727063223a22322e30222c226964223a38302c226d6574686f64223a22686f73742e6368616e6e656c5f7075626c697368222c22706172616d73223a7b2273657373696f6e5f6964223a2272656163746976652d736573732d3031222c226368616e6e656c223a2264656d6f2e6d657461646174612e7631222c227061796c6f6164223a7b22746167223a22706f727472616974222c2273636f7265223a302e37357d7d7d"
+    },
+    {
+      "name": "host_channel_publish_response",
+      "kind": 0,
+      "message": {
+        "jsonrpc": "2.0",
+        "id": 80,
+        "result": {
+          "delivered": 2
+        }
+      },
+      "wire_hex": "00000032007b226a736f6e727063223a22322e30222c226964223a38302c22726573756c74223a7b2264656c697665726564223a327d7d"
+    },
+    {
+      "name": "plugin_channel_event_notification",
+      "kind": 0,
+      "message": {
+        "jsonrpc": "2.0",
+        "method": "plugin.channel_event",
+        "params": {
+          "session_id": "reactive-sess-01",
+          "channel": "demo.metadata.v1",
+          "publisher_plugin_id": "path:/plugins/demo",
+          "payload": {
+            "tag": "portrait",
+            "score": 0.75
+          }
+        }
+      },
+      "wire_hex": "000000ce007b226a736f6e727063223a22322e30222c226d6574686f64223a22706c7567696e2e6368616e6e656c5f6576656e74222c22706172616d73223a7b2273657373696f6e5f6964223a2272656163746976652d736573732d3031222c226368616e6e656c223a2264656d6f2e6d657461646174612e7631222c227075626c69736865725f706c7567696e5f6964223a22706174683a2f706c7567696e732f64656d6f222c227061796c6f6164223a7b22746167223a22706f727472616974222c2273636f7265223a302e37357d7d7d"
     }
   ]
 }
