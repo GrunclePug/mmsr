@@ -166,6 +166,9 @@ fn command(plugin: &Plugin, origin: Origin) -> Result<Command> {
             }
             command
         }
+        PluginRuntimeKind::Wasm => {
+            bail!("Wasm plugins run in the viewer sandbox and have no host worker process")
+        }
         PluginRuntimeKind::Unknown => bail!("Unsupported plugin runtime"),
     };
     command.env_clear();

@@ -39,6 +39,7 @@ fn params(count: usize) -> LayoutProjectParams {
     LayoutProjectParams {
         catalog_id: String::new(),
         session: 0,
+        projection_seq: 0,
         catalog_complete: true,
         source_warnings: Default::default(),
         layout_id: "shapes".into(),
@@ -95,6 +96,7 @@ fn all_shapes_match_the_legacy_local_folder_projections() {
         codes: (0..paths.len() as u32).collect(),
         dict: paths,
         null_code: u32::MAX,
+        is_list: false,
     });
 
     params.facet_columns.push(FacetColumn::CategoricalInline {
@@ -107,6 +109,7 @@ fn all_shapes_match_the_legacy_local_folder_projections() {
             .collect(),
         dict: vec!["image".into(), "video".into()],
         null_code: u32::MAX,
+        is_list: false,
     });
 
     let shapes = Shapes::default();
@@ -254,6 +257,7 @@ fn folder_levels_use_the_host_dictionary_and_preserve_rank_order() {
         codes_attachment_id: 7,
         null_code: u32::MAX,
         len: 4,
+        is_list: false,
     });
     params
         .control_values
@@ -410,6 +414,7 @@ fn requested_sources_choose_shape_before_discovery_and_count_url_videos() {
             dict: vec![value.into()],
             codes: vec![0],
             null_code: u32::MAX,
+            is_list: false,
         });
     }
     let after = run(&shapes, &page);

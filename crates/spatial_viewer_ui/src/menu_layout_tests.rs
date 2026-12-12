@@ -426,6 +426,7 @@ fn the_task_list_scrolls_and_keeps_its_footer_in_reach_at_the_smallest_window() 
             done: tasks.len() as u64,
             total: 4 * tasks.len() as u64,
             tasks,
+            resources: None,
         }),
         popover_open: true,
         ..default()
@@ -626,6 +627,7 @@ fn task_popover_keeps_width_and_x_position_when_pill_text_and_rows_change() {
                 can_cancel: true,
                 ..default()
             }],
+            resources: None,
         }),
         popover_open: true,
         ..default()
@@ -682,6 +684,7 @@ fn task_popover_keeps_width_and_x_position_when_pill_text_and_rows_change() {
             can_cancel: true,
             ..default()
         }],
+        resources: None,
     });
     // Even on the very first layout pass after the pill text grows, width and x must hold.
     app.update();

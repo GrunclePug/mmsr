@@ -472,6 +472,8 @@ pub struct ActionExecuteRequest {
     pub download_directory: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<ControlValue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space_position: Option<[f32; 3]>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -493,6 +495,7 @@ pub enum PluginRuntimeKind {
     Python,
     Go,
     Luau,
+    Wasm,
     #[serde(other)]
     Unknown,
 }
@@ -504,8 +507,189 @@ pub enum PluginRole {
     Enricher,
     Layout,
     Action,
+    Viewer,
+    Reactive,
     #[serde(other)]
     Unknown,
+}
+
+/// Surface kinds a sandboxed viewer-side Wasm module may request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ViewerSurfaceKind {
+    Ui,
+    #[serde(rename = "scene_3d", alias = "scene3d")]
+    Scene3d,
+    PixelBuffer,
+    #[serde(other)]
+    Unknown,
+}
+
+/// Resource limits for a sandboxed viewer-side Wasm module, clamped by both
+/// host and viewer against hard safety ceilings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ViewerModuleLimits {
+    pub max_memory_mib: u32,
+    pub max_fuel_per_frame: u64,
+    pub max_init_fuel: u64,
+    pub max_ui_nodes: u32,
+    pub max_scene_primitives: u32,
+    pub max_pixel_buffers: u32,
+    pub max_pixel_width: u32,
+    pub max_pixel_height: u32,
+    pub max_pixel_bytes_total: u32,
+    pub max_tick_hz: u32,
+}
+
+impl ViewerModuleLimits {
+    pub const HARD_MAX_MEMORY_MIB: u32 = 64;
+    pub const HARD_MAX_FUEL_PER_FRAME: u64 = 8_000_000;
+    pub const HARD_MAX_INIT_FUEL: u64 = 100_000_000;
+    pub const HARD_MAX_UI_NODES: u32 = 512;
+    pub const HARD_MAX_SCENE_PRIMITIVES: u32 = 2_048;
+    pub const HARD_MAX_PIXEL_BUFFERS: u32 = 4;
+    pub const HARD_MAX_PIXEL_WIDTH: u32 = 1_024;
+    pub const HARD_MAX_PIXEL_HEIGHT: u32 = 1_024;
+    pub const HARD_MAX_PIXEL_BYTES_TOTAL: u32 = 16 * 1024 * 1024;
+    pub const HARD_MAX_TICK_HZ: u32 = 60;
+
+    /// Returns a copy clamped within the non-negotiable sandbox ceilings.
+    pub fn clamped(self) -> Self {
+        Self {
+            max_memory_mib: self.max_memory_mib.clamp(1, Self::HARD_MAX_MEMORY_MIB),
+            max_fuel_per_frame: self
+                .max_fuel_per_frame
+                .clamp(10_000, Self::HARD_MAX_FUEL_PER_FRAME),
+            max_init_fuel: self.max_init_fuel.clamp(100_000, Self::HARD_MAX_INIT_FUEL),
+            max_ui_nodes: self.max_ui_nodes.min(Self::HARD_MAX_UI_NODES),
+            max_scene_primitives: self
+                .max_scene_primitives
+                .min(Self::HARD_MAX_SCENE_PRIMITIVES),
+            max_pixel_buffers: self.max_pixel_buffers.min(Self::HARD_MAX_PIXEL_BUFFERS),
+            max_pixel_width: self.max_pixel_width.min(Self::HARD_MAX_PIXEL_WIDTH),
+            max_pixel_height: self.max_pixel_height.min(Self::HARD_MAX_PIXEL_HEIGHT),
+            max_pixel_bytes_total: self
+                .max_pixel_bytes_total
+                .min(Self::HARD_MAX_PIXEL_BYTES_TOTAL),
+            max_tick_hz: self.max_tick_hz.clamp(1, Self::HARD_MAX_TICK_HZ),
+        }
+    }
+}
+
+impl Default for ViewerModuleLimits {
+    fn default() -> Self {
+        Self {
+            max_memory_mib: 16,
+            max_fuel_per_frame: 2_000_000,
+            max_init_fuel: 50_000_000,
+            max_ui_nodes: 256,
+            max_scene_primitives: 512,
+            max_pixel_buffers: 2,
+            max_pixel_width: 512,
+            max_pixel_height: 512,
+            max_pixel_bytes_total: 4 * 1024 * 1024,
+            max_tick_hz: 30,
+        }
+    }
+}
+
+/// Allowlisted backend HTTP route exposed to a hybrid plugin's viewer module.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewerHttpRoute {
+    pub prefix: String,
+    #[serde(default)]
+    pub methods: Vec<String>,
+}
+
+/// Compact viewer-module status included inside [`PluginSummary`] and install plans.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewerModuleSummary {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub surfaces: Vec<ViewerSurfaceKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Validated viewer-side module descriptor served by `GET /viewer-plugins`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ViewerModuleDescriptor {
+    pub plugin_id: String,
+    pub plugin_alias: String,
+    pub plugin_name: String,
+    pub plugin_version: String,
+    pub plugin_runtime: PluginRuntimeKind,
+    pub module_id: String,
+    pub qualified_id: String,
+    pub label: String,
+    #[serde(default)]
+    pub description: String,
+    pub wit_world: String,
+    pub sha256: String,
+    pub byte_len: u64,
+    #[serde(default)]
+    pub surfaces: Vec<ViewerSurfaceKind>,
+    #[serde(default)]
+    pub permissions: Vec<String>,
+    #[serde(default)]
+    pub limits: ViewerModuleLimits,
+    #[serde(default = "default_true")]
+    pub default_visible: bool,
+    #[serde(default)]
+    pub config_rev: u64,
+    #[serde(default)]
+    pub settings: ControlValues,
+    pub artifact_url: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub backend_actions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub backend_http_routes: Vec<ViewerHttpRoute>,
+}
+
+/// Host validation failure for an enabled plugin's viewer module.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewerModuleLoadError {
+    pub plugin_id: String,
+    pub plugin_alias: String,
+    pub module_id: String,
+    pub message: String,
+}
+
+/// Response returned by `GET /viewer-plugins`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ViewerModulesListResponse {
+    pub rev: u64,
+    #[serde(default)]
+    pub modules: Vec<ViewerModuleDescriptor>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub errors: Vec<ViewerModuleLoadError>,
+}
+
+/// User decision for a dynamic local source approval prompt (`POST /sources/approval`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceApprovalDecision {
+    AllowOnce,
+    AllowAlways,
+    Deny,
+}
+
+/// Request payload for `POST /sources/approval`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceApprovalSubmit {
+    pub session_id: String,
+    pub request_id: String,
+    pub decision: SourceApprovalDecision,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn is_zero_usize(value: &usize) -> bool {
+    *value == 0
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -561,6 +745,9 @@ pub struct PluginSummary {
     /// uninstalling it returns to the bundled copy.
     #[serde(default)]
     pub bundled_override: bool,
+    /// Sandboxed viewer-side modules declared by this plugin, if any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub viewer_modules: Vec<ViewerModuleSummary>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -645,6 +832,10 @@ pub struct PluginInstallPlanNode {
     pub is_update: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_version: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub viewer_module_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub viewer_modules: Vec<ViewerModuleSummary>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

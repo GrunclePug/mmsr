@@ -525,6 +525,7 @@ mod rpc_tests {
                     alias: "url-catalog".to_owned(),
                     plugin_dir: data_dir.clone(),
                     data_dir,
+                    host_capabilities: Vec::new(),
                 })
                 .with_source(plugin.clone())
                 .with_action(plugin);

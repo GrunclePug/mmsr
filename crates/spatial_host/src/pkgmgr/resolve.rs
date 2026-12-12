@@ -821,6 +821,7 @@ mod tests {
                 dependencies: Vec::new(),
                 root,
                 source: None,
+                viewer_module_digests: BTreeMap::new(),
             },
             manifest: PluginManifest::parse_toml(raw).unwrap(),
         }

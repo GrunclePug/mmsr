@@ -3638,7 +3638,7 @@ fn large_lent_gpu_root_runs_continuous_wait_false_streams_incremental_vectors_an
     assert!(!st.start_had_steps);
     assert_eq!(st.resume_wait_false, 1);
     assert!(
-        st.seen_since.iter().any(|s| *s == Some(18.0)),
+        st.seen_since.contains(&Some(18.0)),
         "expected incremental vectors(since=18.0), got {:?}",
         st.seen_since
     );

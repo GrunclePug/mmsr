@@ -32,9 +32,11 @@ pub use plugins::{
     PluginConfigRequest, PluginInstallEvent, PluginInstallPlanNode, PluginInstallRequest,
     PluginLogsResponse, PluginMutateRequest, PluginPreviewOp, PluginPreviewRequest,
     PluginPreviewResponse, PluginResolveRequest, PluginResolveResponse, PluginRole,
-    PluginRuntimeKind, PluginStatus, PluginSummary, PluginsListResponse, SourceEntry, SourceSchema,
-    SourceValidateRequest, SourceValidateResponse, SourcesSchemasResponse, TypedEffect,
-    ViewKeyInput, VisibleWhen,
+    PluginRuntimeKind, PluginStatus, PluginSummary, PluginsListResponse, SourceApprovalDecision,
+    SourceApprovalSubmit, SourceEntry, SourceSchema, SourceValidateRequest, SourceValidateResponse,
+    SourcesSchemasResponse, TypedEffect, ViewKeyInput, ViewerHttpRoute, ViewerModuleDescriptor,
+    ViewerModuleLimits, ViewerModuleLoadError, ViewerModuleSummary, ViewerModulesListResponse,
+    ViewerSurfaceKind, VisibleWhen,
 };
 /// What a session server said about submitted control values.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,9 +57,9 @@ pub use theme::{
 };
 
 use reqwest::blocking::{Client, Response};
-use reqwest::StatusCode;
+use reqwest::{redirect, StatusCode, Url};
 use serde::{Deserialize, Deserializer, Serialize};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::time::Duration;
 
 /// The blocking client applies this to each wait — response headers and every
@@ -95,6 +97,20 @@ pub const CAPABILITY_DYNAMIC_SOURCES_V1: &str = "dynamic_sources_v1";
 pub const CAPABILITY_ITEM_ACTIONS_V1: &str = "item_actions_v1";
 pub const CAPABILITY_MEDIA_REV: &str = "media_rev";
 pub const CAPABILITY_VIEW_KEY: &str = "view_key";
+pub const CAPABILITY_VIEWER_PLUGINS_V1: &str = "viewer_plugins_v1";
+pub const CAPABILITY_RESOURCE_SCHEDULER_V1: &str = "resource_scheduler_v1";
+pub const CAPABILITY_REACTIVE_SESSIONS_V1: &str = "reactive_sessions_v1";
+
+/// Header carrying the expected SHA-256 digest on viewer artifact responses.
+pub const ARTIFACT_SHA256_HEADER: &str = "X-Spatial-Sha256";
+/// Default byte cap when decoding viewer module list JSON responses (4 MiB).
+const MAX_VIEWER_LIST_BYTES: usize = 4 * 1024 * 1024;
+/// Hard ceiling for downloaded viewer-side Wasm component artifacts (16 MiB).
+pub const MAX_VIEWER_ARTIFACT_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum bytes read from non-2xx HTTP error responses.
+const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+/// Maximum query length permitted on viewer plugin HTTP proxy paths.
+const MAX_PROXY_QUERY_BYTES: usize = 4_096;
 
 /// Header carrying the per-launch host authentication token on every route
 /// except `GET /health`.
@@ -187,6 +203,13 @@ pub struct ProjectionPoint {
     /// Label rendered on a generic kind tile when the item has no visual face.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub face_label: Option<String>,
+    /// Optional normalized generation progress in `0.0..=1.0` while `status == Generating`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<f32>,
+    /// True when this point's position is provisional (e.g. a reactive placeholder
+    /// awaiting its first true layout placement).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub position_provisional: bool,
 }
 
 impl ProjectionPoint {
@@ -658,6 +681,30 @@ pub enum CatalogStreamEvent {
         action_id: String,
         state: ActionJobState,
     },
+    /// Session sources changed in place (for example after approving a dynamic local source).
+    SourcesUpdated {
+        session_id: String,
+        #[serde(default)]
+        sources: Vec<SourceEntry>,
+        #[serde(default)]
+        roots: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        added_entry_id: Option<String>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        persist: bool,
+    },
+    /// Host requests explicit user approval before activating a plugin-requested local root.
+    SourceApprovalRequest {
+        session_id: String,
+        request_id: String,
+        plugin_id: String,
+        plugin_label: String,
+        canonical_path: String,
+        #[serde(default)]
+        recursive: bool,
+        #[serde(default)]
+        os_trusted: bool,
+    },
     /// Sent while the server is busy with nothing new to report, so a slow
     /// load never trips the read timeout. Receiving one also gives the
     /// callback a chance to cancel an idle stream.
@@ -675,6 +722,24 @@ where
     Option::<String>::deserialize(deserializer).map(Some)
 }
 
+/// Deterministic GPU/RAM accounting snapshot embedded in [`TaskSummary`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ResourceSummary {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gpu_vram_total_mib: Option<u32>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub gpu_vram_source: String,
+    pub gpu_headroom_mib: u32,
+    pub viewer_vram_mib: u32,
+    pub plugins_vram_mib: u32,
+    pub available_vram_mib: u32,
+    pub parallel_gpu_tasks: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ram_total_mib: Option<u32>,
+    pub plugins_ram_mib: u32,
+}
+
 /// Aggregate state of host background tasks (scans, probes, enrichers, layouts).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -687,6 +752,8 @@ pub struct TaskSummary {
     pub done: u64,
     pub total: u64,
     pub tasks: Vec<TaskEntry>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resources: Option<ResourceSummary>,
 }
 
 /// One per-category progress line inside [`TaskEntry::details`].
@@ -724,6 +791,16 @@ pub struct TaskEntry {
     pub eta_seconds: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub details: Vec<TaskProgressDetail>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vram_mib: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ram_mib: Option<u32>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub gpu_exclusive: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_for: Option<String>,
 }
 
 /// Lifecycle state of a scheduled host task.
@@ -765,8 +842,16 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+/// Reason a viewport report should be evaluated for reactive dispatch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ViewportTrigger {
+    Dwell,
+    Manual,
+}
+
 /// A camera and GPU yield report in the session's current coordinate frame.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ViewportRequest {
     pub session_id: String,
     pub stream_epoch: u64,
@@ -787,6 +872,26 @@ pub struct ViewportRequest {
     pub decode_backlog: u32,
     #[serde(default, skip_serializing_if = "is_false")]
     pub lend_gpu: bool,
+    /// Actual GPU texture memory currently committed by the viewer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub committed_vram_bytes: Option<u64>,
+    /// Elapsed stationary camera dwell duration in milliseconds.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub dwell_ms: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger: Option<ViewportTrigger>,
+    /// Whether this viewer allows automatic dwell-triggered reactive dispatch.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub auto_reactive: bool,
+    /// Viewer-resolved local `SlotGrid` slot `[x, y, z]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot_hint: Option<[i64; 3]>,
+    /// Fractional position within `slot_hint` in `[-0.5, 0.5]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot_fraction: Option<[f32; 3]>,
+    /// Distance in cube units to the nearest visible point, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nearest_distance_cube: Option<f32>,
 }
 
 /// A POST failure that preserves whether a viewport report can be retried.
@@ -817,6 +922,7 @@ impl SpatialApiClient {
             token: None,
             client: Client::builder()
                 .timeout(READ_TIMEOUT)
+                .redirect(redirect::Policy::none())
                 .build()
                 .expect("HTTP client configuration is valid"),
         }
@@ -1230,6 +1336,161 @@ impl SpatialApiClient {
         Ok(())
     }
 
+    /// Lists currently enabled and validated viewer-side Wasm modules.
+    /// Returns `Ok(None)` on `304 Not Modified` when `if_none_match` matches.
+    pub fn list_viewer_modules(
+        &self,
+        if_none_match: Option<u64>,
+    ) -> Result<Option<ViewerModulesListResponse>, String> {
+        let mut req = self
+            .client
+            .get(format!("{}/viewer-plugins", self.base_url))
+            .timeout(READ_TIMEOUT);
+        if let Some(rev) = if_none_match {
+            req = req.header(reqwest::header::IF_NONE_MATCH, format!("\"{rev}\""));
+        }
+        let response = self
+            .apply_auth(req)
+            .send()
+            .map_err(|error| error.to_string())?;
+        let status = response.status();
+        if status == StatusCode::NOT_MODIFIED {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            let body = read_bounded_body(response, MAX_ERROR_BODY_BYTES).unwrap_or_default();
+            let message = String::from_utf8_lossy(&body);
+            return Err(server_message(&message).unwrap_or_else(|| format!("{status}")));
+        }
+        let bytes = read_bounded_body(response, MAX_VIEWER_LIST_BYTES)?;
+        serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|error| error.to_string())
+    }
+
+    /// Downloads a validated viewer-side Wasm component artifact by its 64-hex SHA-256 digest,
+    /// enforcing a streaming byte ceiling (clamped to [`MAX_VIEWER_ARTIFACT_BYTES`]) and
+    /// verifying any returned `X-Spatial-Sha256` header.
+    pub fn fetch_viewer_artifact(&self, sha256: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+        if !is_sha256_hex(sha256) {
+            return Err("invalid viewer artifact sha256 digest".to_owned());
+        }
+        let capped_max_bytes = max_bytes.min(MAX_VIEWER_ARTIFACT_BYTES);
+        let response = self
+            .apply_auth(
+                self.client
+                    .get(format!(
+                        "{}/viewer-plugins/artifacts/{sha256}",
+                        self.base_url
+                    ))
+                    .timeout(READ_TIMEOUT),
+            )
+            .send()
+            .map_err(|error| error.to_string())?;
+        let status = response.status();
+        if !status.is_success() {
+            let body = read_bounded_body(response, MAX_ERROR_BODY_BYTES).unwrap_or_default();
+            let message = String::from_utf8_lossy(&body);
+            return Err(server_message(&message).unwrap_or_else(|| format!("{status}")));
+        }
+        if let Some(header_digest) = response.headers().get(ARTIFACT_SHA256_HEADER) {
+            let header_str = header_digest
+                .to_str()
+                .map_err(|_| "invalid X-Spatial-Sha256 response header".to_owned())?;
+            if header_str != sha256 {
+                return Err(format!(
+                    "viewer artifact digest header mismatch: expected {sha256}, got {header_str}"
+                ));
+            }
+        }
+        read_bounded_body(response, capped_max_bytes)
+    }
+
+    /// Issues a plugin-scoped HTTP proxy call (`GET` or `POST`) to
+    /// `/viewer-plugins/proxy/<plugin_alias><path>`, rejecting traversal,
+    /// control characters, WHATWG URL normalization deltas, redirects, and
+    /// responses exceeding `max_response_bytes`.
+    pub fn viewer_plugin_http_proxy(
+        &self,
+        plugin_alias: &str,
+        method: &str,
+        path: &str,
+        body: Option<&serde_json::Value>,
+        max_response_bytes: usize,
+    ) -> Result<(u16, String), String> {
+        validate_proxy_alias(plugin_alias)?;
+        let route_path = validate_proxy_path_and_query(path)?;
+        let full_url = format!(
+            "{}/viewer-plugins/proxy/{plugin_alias}{path}",
+            self.base_url
+        );
+        let base_parsed = Url::parse(&self.base_url)
+            .map_err(|error| format!("invalid client base_url: {error}"))?;
+        let parsed =
+            Url::parse(&full_url).map_err(|error| format!("invalid viewer proxy URL: {error}"))?;
+        let expected_path = format!(
+            "{}/viewer-plugins/proxy/{plugin_alias}{route_path}",
+            base_parsed.path().trim_end_matches('/')
+        );
+        if parsed.scheme() != base_parsed.scheme()
+            || parsed.host_str() != base_parsed.host_str()
+            || parsed.port_or_known_default() != base_parsed.port_or_known_default()
+            || parsed.path() != expected_path
+        {
+            return Err("viewer plugin HTTP proxy URL failed normalization check".to_owned());
+        }
+
+        let builder = match method {
+            "GET" | "get" => self.client.get(parsed).timeout(READ_TIMEOUT),
+            "POST" | "post" => {
+                let req = self.client.post(parsed).timeout(READ_TIMEOUT);
+                match body {
+                    Some(json_body) => req.json(json_body),
+                    None => req,
+                }
+            }
+            other => {
+                return Err(format!(
+                    "unsupported viewer plugin HTTP proxy method: {other}"
+                ));
+            }
+        };
+        let response = self
+            .apply_auth(builder)
+            .send()
+            .map_err(|error| error.to_string())?;
+        let status = response.status();
+        if status.is_redirection() {
+            return Err(format!(
+                "viewer plugin HTTP proxy refused redirect ({status})"
+            ));
+        }
+        let bytes = read_bounded_body(response, max_response_bytes)?;
+        let text = String::from_utf8(bytes)
+            .map_err(|_| "viewer plugin HTTP proxy response was not valid UTF-8".to_owned())?;
+        Ok((status.as_u16(), text))
+    }
+
+    /// Submits the user's decision for a dynamic local source approval request.
+    pub fn submit_source_approval(&self, request: &SourceApprovalSubmit) -> Result<(), String> {
+        let response = self.post("/sources/approval", request, READ_TIMEOUT)?;
+        let _ = response.bytes();
+        Ok(())
+    }
+
+    /// Queries the host's live GPU/RAM/CPU resource budget and active leases (`GET /resources`).
+    pub fn fetch_resources(&self) -> Result<serde_json::Value, String> {
+        self.fetch_resources_as()
+    }
+
+    /// Typed variant of [`Self::fetch_resources`] for callers sharing protocol resource structs.
+    pub fn fetch_resources_as<T>(&self) -> Result<T, String>
+    where
+        T: for<'de> Deserialize<'de>,
+    {
+        self.get_authed_answer("/resources", READ_TIMEOUT)
+    }
+
     fn get_authed_answer<T>(&self, path: &str, timeout: Duration) -> Result<T, String>
     where
         T: for<'de> Deserialize<'de>,
@@ -1328,6 +1589,118 @@ fn encode_path_segment(segment: &str) -> String {
         }
     }
     encoded
+}
+
+fn read_bounded_body(mut response: Response, max_bytes: usize) -> Result<Vec<u8>, String> {
+    if let Some(len) = response.content_length() {
+        if len > max_bytes as u64 {
+            return Err(format!(
+                "response body size {len} exceeds maximum {max_bytes} bytes"
+            ));
+        }
+    }
+    let mut out = Vec::new();
+    let mut limited = (&mut response).take((max_bytes as u64).saturating_add(1));
+    limited
+        .read_to_end(&mut out)
+        .map_err(|error| error.to_string())?;
+    if out.len() > max_bytes {
+        return Err(format!("response body exceeded maximum {max_bytes} bytes"));
+    }
+    Ok(out)
+}
+
+fn is_sha256_hex(raw: &str) -> bool {
+    raw.len() == 64
+        && raw
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn validate_proxy_alias(alias: &str) -> Result<(), String> {
+    if alias.is_empty()
+        || alias.len() > 64
+        || !alias
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+    {
+        return Err(format!("invalid viewer plugin alias: {alias:?}"));
+    }
+    Ok(())
+}
+
+/// Validates a viewer plugin proxy path + optional query string and returns the route path
+/// (without query) if safe.
+fn validate_proxy_path_and_query(path: &str) -> Result<&str, String> {
+    if !path.is_ascii()
+        || path.contains('#')
+        || path.contains('\\')
+        || path.bytes().any(|b| b.is_ascii_control() || b == b' ')
+    {
+        return Err("viewer plugin proxy path contains forbidden characters".to_owned());
+    }
+    let (route_path, query) = match path.split_once('?') {
+        Some((left, right)) => (left, Some(right)),
+        None => (path, None),
+    };
+    if let Some(q) = query {
+        if q.len() > MAX_PROXY_QUERY_BYTES {
+            return Err("viewer plugin proxy query string exceeds size limit".to_owned());
+        }
+    }
+    let Some(tail) = route_path.strip_prefix('/') else {
+        return Err("viewer plugin proxy path must start with '/'".to_owned());
+    };
+    if tail.is_empty() {
+        return Err("viewer plugin proxy path must include at least one segment".to_owned());
+    }
+    for segment in tail.split('/') {
+        if segment.is_empty() || matches!(segment, "." | "..") {
+            return Err("viewer plugin proxy path contains empty or dot segment".to_owned());
+        }
+        let decoded = percent_decode_segment(segment)?;
+        if decoded.is_empty()
+            || matches!(decoded.as_str(), "." | "..")
+            || decoded
+                .bytes()
+                .any(|b| b == b'/' || b == b'\\' || b == b'%' || b.is_ascii_control())
+        {
+            return Err("viewer plugin proxy path contains forbidden encoded segment".to_owned());
+        }
+    }
+    Ok(route_path)
+}
+
+fn percent_decode_segment(segment: &str) -> Result<String, String> {
+    let bytes = segment.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err("malformed percent-encoding in proxy path".to_owned());
+            }
+            let hi = hex_nibble(bytes[i + 1])
+                .ok_or_else(|| "malformed percent-encoding in proxy path".to_owned())?;
+            let lo = hex_nibble(bytes[i + 2])
+                .ok_or_else(|| "malformed percent-encoding in proxy path".to_owned())?;
+            decoded.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            decoded.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(decoded).map_err(|_| "non-UTF-8 percent-encoded proxy segment".to_owned())
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 /// The non-streaming form of a snapshot, returned by `/projection`.
@@ -1821,5 +2194,242 @@ mod tests {
                 .contains("x-spatial-token: secret-launch-token"),
             "authenticated routes must carry X-Spatial-Token: {plugins_req}"
         );
+    }
+
+    #[test]
+    fn viewer_modules_list_artifact_cap_and_proxy_validation() {
+        let valid_sha = "a".repeat(64);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = SpatialApiClient::new(format!("http://{}", listener.local_addr().unwrap()))
+            .with_token("tok");
+        let sha_for_server = valid_sha.clone();
+        let server = std::thread::spawn(move || {
+            // 1. GET /viewer-plugins with If-None-Match -> 304
+            {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                assert!(req.contains("GET /viewer-plugins HTTP/1.1"));
+                assert!(req.to_ascii_lowercase().contains("if-none-match: \"3\""));
+                write!(
+                    sock,
+                    "HTTP/1.1 304 Not Modified\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+            }
+            // 2. GET /viewer-plugins -> 200 JSON
+            {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).unwrap();
+                let body = r#"{"rev":4,"modules":[],"errors":[]}"#;
+                write!(
+                    sock,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+            // 3. GET /viewer-plugins/artifacts/<sha> within cap
+            {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).unwrap();
+                let body = b"\0asm\x0d\0\x01\0";
+                write!(
+                    sock,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/wasm\r\nX-Spatial-Sha256: {sha_for_server}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                )
+                .unwrap();
+                sock.write_all(body).unwrap();
+            }
+            // 4. GET /viewer-plugins/artifacts/<sha> exceeding cap (no Content-Length)
+            {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).unwrap();
+                write!(
+                    sock,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/wasm\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+                let _ = sock.write_all(&[0u8; 64]);
+            }
+            // 5. Proxy GET 200 OK
+            {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                assert!(req.contains(
+                    "GET /viewer-plugins/proxy/inspector/catalog/summary?limit=5 HTTP/1.1"
+                ));
+                let body = r#"{"count":5}"#;
+                write!(
+                    sock,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+            // 6. Proxy redirect refused (Policy::none)
+            {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).unwrap();
+                write!(
+                    sock,
+                    "HTTP/1.1 302 Found\r\nLocation: http://evil.example/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+            }
+            // 7. POST /sources/approval
+            {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                assert!(req.contains("POST /sources/approval HTTP/1.1"));
+                assert!(req.contains("allow_once"));
+                write!(
+                    sock,
+                    "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+            }
+            // 8. GET /resources
+            {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                assert!(req.contains("GET /resources HTTP/1.1"));
+                let body = r#"{"snapshot":{"gpu_vram_total_mib":24576}}"#;
+                write!(
+                    sock,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+
+        assert!(client.list_viewer_modules(Some(3)).unwrap().is_none());
+        let list = client.list_viewer_modules(None).unwrap().unwrap();
+        assert_eq!(list.rev, 4);
+
+        assert!(client.fetch_viewer_artifact("not-a-sha", 1024).is_err());
+        let wasm = client.fetch_viewer_artifact(&valid_sha, 1024).unwrap();
+        assert_eq!(wasm, b"\0asm\x0d\0\x01\0");
+        assert!(client.fetch_viewer_artifact(&valid_sha, 16).is_err());
+
+        // Traversal and normalization attacks fail before hitting the socket.
+        for bad in [
+            "/catalog/../plugins/install",
+            "/catalog/%2e%2e/plugins/enable",
+            "/catalog/..%2fplugins",
+            "/catalog\\..\\plugins",
+            "/catalog/summary#frag",
+            "/catalog//summary",
+            "relative/path",
+        ] {
+            assert!(
+                client
+                    .viewer_plugin_http_proxy("inspector", "GET", bad, None, 1024)
+                    .is_err(),
+                "expected proxy path rejection for {bad}"
+            );
+        }
+        assert!(client
+            .viewer_plugin_http_proxy("../bad", "GET", "/ok", None, 1024)
+            .is_err());
+
+        let (status, text) = client
+            .viewer_plugin_http_proxy("inspector", "GET", "/catalog/summary?limit=5", None, 1024)
+            .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(text, r#"{"count":5}"#);
+
+        assert!(client
+            .viewer_plugin_http_proxy("inspector", "GET", "/catalog/summary", None, 1024)
+            .is_err());
+
+        client
+            .submit_source_approval(&SourceApprovalSubmit {
+                session_id: "s1".into(),
+                request_id: "req-1".into(),
+                decision: SourceApprovalDecision::AllowOnce,
+            })
+            .unwrap();
+
+        let resources = client.fetch_resources().unwrap();
+        assert_eq!(resources["snapshot"]["gpu_vram_total_mib"], 24576);
+
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn new_stream_events_resources_and_limits_round_trip() {
+        let updated = CatalogStreamEvent::SourcesUpdated {
+            session_id: "s1".into(),
+            sources: vec![],
+            roots: vec!["/out".into()],
+            added_entry_id: Some("entry-1".into()),
+            persist: false,
+        };
+        let encoded = serde_json::to_string(&updated).unwrap();
+        assert!(encoded.contains(r#""kind":"sources_updated""#));
+        let decoded: CatalogStreamEvent = serde_json::from_str(&encoded).unwrap();
+        assert!(matches!(
+            decoded,
+            CatalogStreamEvent::SourcesUpdated { persist: false, .. }
+        ));
+
+        let approval = CatalogStreamEvent::SourceApprovalRequest {
+            session_id: "s1".into(),
+            request_id: "tok".into(),
+            plugin_id: "path:/demo".into(),
+            plugin_label: "Demo".into(),
+            canonical_path: "/out".into(),
+            recursive: true,
+            os_trusted: true,
+        };
+        let encoded_approval = serde_json::to_string(&approval).unwrap();
+        assert!(encoded_approval.contains(r#""kind":"source_approval_request""#));
+        let decoded_approval: CatalogStreamEvent = serde_json::from_str(&encoded_approval).unwrap();
+        assert!(matches!(
+            decoded_approval,
+            CatalogStreamEvent::SourceApprovalRequest {
+                recursive: true,
+                ..
+            }
+        ));
+
+        let clamped = ViewerModuleLimits {
+            max_memory_mib: 999,
+            max_fuel_per_frame: 1,
+            max_init_fuel: u64::MAX,
+            max_ui_nodes: 99_999,
+            max_scene_primitives: 99_999,
+            max_pixel_buffers: 99,
+            max_pixel_width: 8192,
+            max_pixel_height: 8192,
+            max_pixel_bytes_total: u32::MAX,
+            max_tick_hz: 240,
+        }
+        .clamped();
+        assert_eq!(
+            clamped.max_memory_mib,
+            ViewerModuleLimits::HARD_MAX_MEMORY_MIB
+        );
+        assert_eq!(clamped.max_fuel_per_frame, 10_000);
+        assert_eq!(
+            clamped.max_init_fuel,
+            ViewerModuleLimits::HARD_MAX_INIT_FUEL
+        );
+        assert_eq!(clamped.max_ui_nodes, ViewerModuleLimits::HARD_MAX_UI_NODES);
+        assert_eq!(clamped.max_tick_hz, ViewerModuleLimits::HARD_MAX_TICK_HZ);
     }
 }

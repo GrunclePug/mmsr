@@ -692,6 +692,7 @@ pub fn tip_content(option: &ControlOption, clamped: bool) -> Option<(String, Str
 }
 
 #[derive(SystemParam)]
+#[allow(clippy::type_complexity)]
 pub struct ControlTipWidgets<'w, 's> {
     buttons: Query<
         'w,
@@ -2655,6 +2656,7 @@ mod menu_combo_tests {
                 can_rollback: false,
                 updatable: false,
                 bundled_override: false,
+                viewer_modules: Vec::new(),
             }],
             rollback_available: false,
         };
@@ -2907,6 +2909,7 @@ mod menu_combo_tests {
                 can_rollback: false,
                 updatable: false,
                 bundled_override: false,
+                viewer_modules: Vec::new(),
             }],
             rollback_available: false,
         };

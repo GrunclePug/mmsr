@@ -2090,6 +2090,7 @@ fn viewport_retries_busy_and_transport_errors_but_drops_client_errors() {
         effective_budget_bytes: 0,
         decode_backlog: 0,
         lend_gpu: false,
+        ..Default::default()
     };
     sender.send(request.clone());
     assert_eq!(requests.recv_timeout(Duration::from_secs(3)).unwrap(), 1);

@@ -16,7 +16,7 @@ pub const WIDGET_NAMESPACE_SEP: &str = "::";
 pub const RESERVED_HOST_PREFIX: &str = "__";
 
 /// Aliases a plugin manifest may never claim.
-const RESERVED_ALIASES: &[&str] = &["builtin", "std", "core", "host"];
+const RESERVED_ALIASES: &[&str] = &["builtin", "std", "core", "host", "reactive"];
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum IdentityError {
@@ -485,6 +485,7 @@ mod tests {
     fn alias_rejects_reserved_and_disambiguates_collisions() {
         assert!(PluginAlias::new("builtin").is_err());
         assert!(PluginAlias::new("std").is_err());
+        assert!(PluginAlias::new("reactive").is_err());
         assert!(PluginAlias::new("__host").is_err());
         assert!(PluginAlias::new("a::b").is_err());
 

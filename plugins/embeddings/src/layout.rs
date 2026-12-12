@@ -956,6 +956,8 @@ fn marker(position: [f64; 3], labels: &[Option<String>; 3]) -> ProjectionPoint {
         face_path: None,
         face_label: None,
         score_detail: None,
+        progress: None,
+        position_provisional: false,
     }
 }
 

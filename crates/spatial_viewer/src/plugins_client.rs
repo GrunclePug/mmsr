@@ -393,6 +393,7 @@ mod tests {
             can_rollback: false,
             updatable: false,
             bundled_override: false,
+            viewer_modules: Vec::new(),
         }
     }
 
@@ -721,6 +722,8 @@ mod tests {
             digest_verified: true,
             is_update: true,
             previous_version: Some("1.0.0".to_owned()),
+            viewer_module_count: 0,
+            viewer_modules: Vec::new(),
         };
         apply_outcome(
             &mut panel,
@@ -898,6 +901,8 @@ mod tests {
             digest_verified: true,
             is_update: false,
             previous_version: None,
+            viewer_module_count: 0,
+            viewer_modules: Vec::new(),
         };
         panel.show_plan(spatial_api::PluginResolveResponse {
             plan_id: "plan-1".to_owned(),

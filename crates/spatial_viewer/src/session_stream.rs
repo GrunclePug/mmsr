@@ -1735,6 +1735,7 @@ fn viewport_request(
         effective_budget_bytes: report.budget as u64,
         decode_backlog: report.decode_backlog,
         lend_gpu: report.lend_gpu,
+        ..Default::default()
     }
 }
 

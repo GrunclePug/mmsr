@@ -833,6 +833,8 @@ impl Host {
                     current_entries: request.current_entries,
                     download_directory: request.download_directory,
                     value: request.value,
+                    session_id: request.session_id.clone(),
+                    space_position: request.space_position,
                 },
                 RPC_DEADLINE,
             )?

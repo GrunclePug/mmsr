@@ -242,6 +242,7 @@ impl View {
             effective_budget_bytes: 0,
             decode_backlog: 0,
             lend_gpu: false,
+            ..Default::default()
         }
     }
 

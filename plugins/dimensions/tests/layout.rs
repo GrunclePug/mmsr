@@ -21,6 +21,7 @@ fn inline(key: &str, name: &str, dict: &[&str], codes: &[u32]) -> FacetColumn {
         dict: dict.iter().map(|value| (*value).into()).collect(),
         codes: codes.into(),
         null_code: MISSING,
+        is_list: false,
     }
 }
 
@@ -41,6 +42,7 @@ fn mixed() -> (LayoutProjectParams, AttachmentMap) {
     let params = LayoutProjectParams {
         catalog_id: String::new(),
         session: 0,
+        projection_seq: 0,
         catalog_complete: true,
         source_warnings: Default::default(),
         layout_id: "dimensions".into(),
@@ -53,6 +55,7 @@ fn mixed() -> (LayoutProjectParams, AttachmentMap) {
                 codes_attachment_id: 3,
                 null_code: MISSING,
                 len: 6,
+                is_list: false,
             },
             inline(
                 "std.created_at",

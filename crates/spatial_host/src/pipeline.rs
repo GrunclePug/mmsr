@@ -2837,6 +2837,7 @@ impl Pipeline {
             item_ids,
             catalog_id,
             session: self.session,
+            projection_seq: 0,
             catalog_complete,
             source_warnings,
             facet_columns,
@@ -5464,6 +5465,7 @@ role = "primary"
                 item_ids: Vec::new(),
                 catalog_id: String::new(),
                 session: 1,
+                projection_seq: 0,
                 catalog_complete: true,
                 source_warnings: BTreeMap::new(),
                 facet_columns: Vec::new(),
@@ -6380,9 +6382,15 @@ label = "Example"
         std::fs::create_dir_all(&gpu_dir).unwrap();
         std::fs::create_dir_all(&cpu_dir).unwrap();
         let manifest_toml = |name: &str, id: &str, res: &str| {
+            let gpu_perm = if res == "gpu" {
+                "[permissions]\ngpu = true\n"
+            } else {
+                ""
+            };
             format!(
                 "id = \"{name}\"\nname = \"{name}\"\ndescription = \"test\"\nversion = \"0.1.0\"\n\
                  runtime = \"rust\"\nentry = \"worker\"\nhost_api = \"^1\"\ncache_version = \"1\"\n\
+                 {gpu_perm}\
                  [[enrichers]]\nid = \"{id}\"\nresources = \"{res}\"\n\
                  [[enrichers.accepts]]\nrole = \"primary\"\nmime = [\"image/*\"]\naccess = [\"file_path\"]\n"
             )
@@ -6642,6 +6650,7 @@ label = "Example"
         let manifest = spatial_plugin_protocol::PluginManifest::parse_toml(
             "id = \"embeddings\"\nname = \"Embeddings\"\ndescription = \"test\"\nversion = \"0.1.0\"\n\
              runtime = \"rust\"\nentry = \"worker\"\nhost_api = \"^1\"\ncache_version = \"1\"\n\
+             [permissions]\ngpu = true\n\
              [[enrichers]]\nid = \"embeddings\"\nresources = \"gpu\"\n\
              [[enrichers.accepts]]\nrole = \"primary\"\nmime = [\"image/*\"]\naccess = [\"file_path\"]\n",
         )

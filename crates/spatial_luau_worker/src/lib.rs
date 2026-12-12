@@ -119,6 +119,7 @@ pub fn run_lua_worker_over_streams<R: Read + Send + 'static, W: Write + Send + '
         alias: config.alias.clone(),
         plugin_dir: config.plugin_dir.clone(),
         data_dir: config.data_dir.clone(),
+        ..PluginIdentity::default()
     };
     let plugin = runtime::Plugin::load(config)?;
     let mut server = PluginServer::new(plugin.clone()).with_identity(identity);

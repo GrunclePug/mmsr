@@ -741,6 +741,7 @@ impl ItemActions {
             current_entries: sources,
             download_directory,
             value: value.map(ControlValue::Bool),
+            space_position: None,
         };
         let client = client.clone();
         let (send, reply) = bounded(1);

@@ -1,6 +1,6 @@
-use spatial_api::SourceSchema;
+use spatial_api::{ControlPanel, SourceSchema};
 
-use crate::protocol::content::{MediaDownloadResult, MediaResolveStreamResult};
+use crate::protocol::content::{methods, MediaDownloadResult, MediaResolveStreamResult};
 use crate::protocol::*;
 use crate::{rpc_failure, AttachmentMap, CancelToken, PluginContext, Result};
 
@@ -31,6 +31,34 @@ pub trait PluginLifecycle: Send + Sync + 'static {
     }
 
     fn on_yield_ack(&self, _seq: u64) {}
+
+    fn on_resource_pause(
+        &self,
+        _ctx: &PluginContext,
+        _params: ResourcePauseParams,
+    ) -> Result<ResourcePauseResult> {
+        unsupported(methods::PLUGIN_RESOURCE_PAUSE)
+    }
+
+    fn on_resource_reclaim(
+        &self,
+        _ctx: &PluginContext,
+        _params: ResourceReclaimParams,
+    ) -> Result<ResourceReclaimResult> {
+        unsupported(methods::PLUGIN_RESOURCE_RECLAIM)
+    }
+
+    fn on_resource_resume(&self, _ctx: &PluginContext, _params: ResourceResumeParams) {}
+
+    fn config_panel(
+        &self,
+        _ctx: &PluginContext,
+        _params: PluginConfigPanelParams,
+    ) -> Result<Option<ControlPanel>> {
+        Ok(None)
+    }
+
+    fn on_channel_event(&self, _ctx: &PluginContext, _params: ChannelEventParams) {}
 }
 
 pub trait HttpHandler: Send + Sync + 'static {
@@ -110,6 +138,56 @@ pub trait LayoutHandler: Send + Sync + 'static {
         params: LayoutProjectParams,
         attachments: AttachmentMap,
     ) -> Result<LayoutProjectResult>;
+
+    fn unproject(
+        &self,
+        _ctx: &PluginContext,
+        _cancel: &CancelToken,
+        _params: LayoutUnprojectParams,
+    ) -> Result<LayoutUnprojectResult> {
+        Err(rpc_failure(
+            RpcError::UNPROJECT_UNSUPPORTED,
+            "layout.unproject is not supported by this layout",
+        ))
+    }
+}
+
+pub trait ReactiveHandler: Send + Sync + 'static {
+    fn session_open(
+        &self,
+        _ctx: &PluginContext,
+        _params: ReactiveSessionOpenParams,
+    ) -> Result<ReactivePanelState> {
+        Ok(ReactivePanelState::default())
+    }
+
+    fn controls(
+        &self,
+        _ctx: &PluginContext,
+        _params: ReactiveControlsParams,
+    ) -> Result<ReactivePanelState> {
+        Ok(ReactivePanelState::default())
+    }
+
+    fn viewport_event(
+        &self,
+        ctx: &PluginContext,
+        cancel: &CancelToken,
+        params: ViewportEventParams,
+    ) -> Result<ViewportEventAck>;
+
+    fn task_control(
+        &self,
+        _ctx: &PluginContext,
+        _params: ReactiveTaskControlParams,
+    ) -> Result<ReactiveTaskControlResult> {
+        Ok(ReactiveTaskControlResult {
+            ok: false,
+            message: Some("reactive.task_control is not implemented".to_owned()),
+        })
+    }
+
+    fn session_close(&self, _ctx: &PluginContext, _params: ReactiveSessionCloseParams) {}
 }
 
 pub trait ActionHandler: Send + Sync + 'static {

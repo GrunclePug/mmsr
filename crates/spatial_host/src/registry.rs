@@ -638,6 +638,7 @@ impl Registry {
                     CanonicalPluginId::LocalPath(_) => false,
                 },
                 bundled_override: self.overridden(id),
+                viewer_modules: Vec::new(),
             }
         }));
         PluginsListResponse {
@@ -766,5 +767,6 @@ fn builtin(id: &str, name: &str, role: PluginRole) -> PluginSummary {
         can_rollback: false,
         updatable: false,
         bundled_override: false,
+        viewer_modules: Vec::new(),
     }
 }

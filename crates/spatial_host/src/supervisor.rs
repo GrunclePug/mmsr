@@ -1590,6 +1590,7 @@ impl Actor {
                     alias: plugin.alias.to_string(),
                     data_dir: plugin.data_dir.to_string_lossy().into(),
                     token: None,
+                    host_capabilities: Vec::new(),
                 };
                 self.internal(id, PLUGIN_HELLO, json!(params), Reply::Hello);
             }

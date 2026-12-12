@@ -13,6 +13,7 @@ gif = "0.14"
 image-webp = "0.2"
 hex = "0.4"
 imagesize = "0.15"
+notify = "8"
 percent-encoding = "2"
 semver = "1"
 serde.workspace = true
@@ -29,6 +30,7 @@ tiny_http = { version = "0.12", default-features = false }
 toml = "0.8"
 ureq = { version = "=3.5.0", default-features = false, features = ["rustls"] }
 walkdir = "2"
+wasmparser = "=0.236.1"
 dirs = "6"
 
 [target.'cfg(unix)'.dependencies]
@@ -42,6 +44,8 @@ windows-sys = { version = "0.61", features = [
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
     "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
 ] }
 

@@ -1431,6 +1431,7 @@ effects = ["set_action_state"]
                                     current_entries: Vec::new(),
                                     download_directory: None,
                                     value: None,
+                                    space_position: None,
                                 })
                                 .unwrap()
                                 .job_id;
@@ -1529,6 +1530,7 @@ effects = ["set_action_state"]
             current_entries: Vec::new(),
             download_directory: None,
             value: None,
+            space_position: None,
         };
         let first = harness.api.execute_action(&request).unwrap();
         assert!(action().disabled);
@@ -2725,6 +2727,7 @@ role = "primary"
                                     effective_budget_bytes: 0,
                                     decode_backlog: 0,
                                     lend_gpu: false,
+                                    ..Default::default()
                                 })
                                 .unwrap();
                             activity = Some((session_id, stream_epoch, seq));
@@ -2841,6 +2844,7 @@ id = "editor"
                                 effective_budget_bytes: 0,
                                 decode_backlog: 0,
                                 lend_gpu: false,
+                                ..Default::default()
                             })
                             .unwrap();
                         acknowledged = true;
@@ -2915,6 +2919,7 @@ id = "editor"
                                     effective_budget_bytes: 0,
                                     decode_backlog: 0,
                                     lend_gpu: false,
+                                    ..Default::default()
                                 })
                                 .unwrap();
                             submit(

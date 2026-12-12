@@ -337,8 +337,20 @@ impl RpcError {
     pub const INVALID_PARAMS: i64 = -32602;
     pub const INTERNAL_ERROR: i64 = -32603;
     pub const CANCELLED: i64 = -32800;
+    /// Caller lacks the manifest permission or runtime approval required for the RPC.
+    pub const PERMISSION_DENIED: i64 = -32001;
     /// The reply would exceed [`MAX_FRAME_BYTES`]; a smaller request may fit.
     pub const FRAME_TOO_LARGE: i64 = -32002;
+    /// Request carried a `coord_revision` or `frame_id` that no longer matches the active session frame.
+    pub const STALE_COORD_REVISION: i64 = -32010;
+    /// Active layout does not implement `layout.unproject`.
+    pub const UNPROJECT_UNSUPPORTED: i64 = -32011;
+    /// Dynamic local source path failed security or canonicalization validation.
+    pub const INVALID_SOURCE_PATH: i64 = -32013;
+    /// Dynamic local source requires explicit user approval before activation.
+    pub const APPROVAL_REQUIRED: i64 = -32014;
+    /// Layout plugin does not hold the requested `frame_id` in its local cache.
+    pub const FRAME_NOT_CACHED: i64 = -32015;
 
     pub fn new(code: i64, message: impl Into<String>) -> Self {
         Self {

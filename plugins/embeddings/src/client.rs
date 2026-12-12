@@ -439,6 +439,7 @@ impl GpuGate {
             progress,
             eta_seconds: telemetry.and_then(|t| t.eta_seconds),
             details: telemetry.map(|t| t.details.clone()).unwrap_or_default(),
+            resource_demand: None,
         };
         let (request, newly_acquired) = {
             let mut burst = self.0.lock().unwrap();
@@ -508,6 +509,7 @@ impl GpuGate {
             progress,
             eta_seconds: telemetry.and_then(|t| t.eta_seconds),
             details: telemetry.map(|t| t.details.clone()).unwrap_or_default(),
+            resource_demand: None,
         };
         if burst.last_notice != notice && ctx.send_activity(notice.clone()).is_ok() {
             burst.last_notice = notice;
@@ -1392,6 +1394,7 @@ impl Daemon {
         self.inference_with_policy(wire, ctx, jobs, Inference::Interactive, call)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn background_inference<T>(
         &self,
         wire: &mut Wire<'_, '_>,

@@ -1424,6 +1424,7 @@ fn runtime_label(runtime: PluginRuntimeKind) -> &'static str {
         PluginRuntimeKind::Python => "python",
         PluginRuntimeKind::Go => "go",
         PluginRuntimeKind::Luau => "luau",
+        PluginRuntimeKind::Wasm => "wasm",
         PluginRuntimeKind::Unknown => "unknown runtime",
     }
 }
@@ -1434,6 +1435,8 @@ fn role_label(role: PluginRole) -> &'static str {
         PluginRole::Enricher => "enricher",
         PluginRole::Layout => "layout",
         PluginRole::Action => "action",
+        PluginRole::Viewer => "viewer",
+        PluginRole::Reactive => "reactive",
         PluginRole::Unknown => "other",
     }
 }
@@ -2755,6 +2758,7 @@ mod tests {
             can_rollback: false,
             updatable: false,
             bundled_override: false,
+            viewer_modules: Vec::new(),
         }
     }
 
@@ -3235,6 +3239,8 @@ mod tests {
             digest_verified: true,
             is_update: false,
             previous_version: None,
+            viewer_module_count: 0,
+            viewer_modules: Vec::new(),
         }
     }
 

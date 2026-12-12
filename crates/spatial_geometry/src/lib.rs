@@ -12,6 +12,10 @@ pub struct SlotGrid {
     widths: [Vec<f32>; 3],
 }
 
+/// Maximum slot rank packed along a single axis to guard against absurd or
+/// untrusted sparse indices triggering multi-gigabyte allocations.
+pub const MAX_SLOT_RANK: usize = 65_536;
+
 impl SlotGrid {
     /// Packs one footprint per group: its slot ranks and its extent in
     /// cubes. A slot is never narrower than one cube, including a rank no
@@ -20,11 +24,16 @@ impl SlotGrid {
         let mut widths: [Vec<f32>; 3] = Default::default();
         for (index, extent) in footprints {
             for (axis, axis_widths) in widths.iter_mut().enumerate() {
-                let rank = index[axis] as usize;
+                let rank = (index[axis] as usize).min(MAX_SLOT_RANK);
                 if axis_widths.len() <= rank {
                     axis_widths.resize(rank + 1, 1.0);
                 }
-                axis_widths[rank] = axis_widths[rank].max(extent[axis]);
+                let width = if extent[axis].is_finite() {
+                    extent[axis].max(1.0)
+                } else {
+                    1.0
+                };
+                axis_widths[rank] = axis_widths[rank].max(width);
             }
         }
         Self {
@@ -35,12 +44,53 @@ impl SlotGrid {
         }
     }
 
-    /// Center of the slot at `index`, in cube units. Every index must be one
-    /// that was packed.
+    /// Number of packed slots along `axis`.
+    pub fn axis_len(&self, axis: usize) -> usize {
+        self.centers[axis].len()
+    }
+
+    /// Center of the slot at `index`, in cube units.
     pub fn center(&self, index: [u32; 3]) -> Vec3 {
         Vec3::from_array(std::array::from_fn(|axis| {
-            self.centers[axis][index[axis] as usize]
+            let rank = index[axis] as usize;
+            if let Some(&center) = self.centers[axis].get(rank) {
+                center
+            } else {
+                self.slot_center(axis, i64::from(index[axis]))
+            }
         }))
+    }
+
+    /// Low and high edges of `rank`'s slot along `axis`, in cube units.
+    /// Past either end (or on an empty axis), slots carry on one cube wide.
+    pub fn slot_bounds(&self, axis: usize, rank: i64) -> (f32, f32) {
+        let (centers, widths) = (&self.centers[axis], &self.widths[axis]);
+        let (Some(&first), Some(&last)) = (centers.first(), centers.last()) else {
+            let center = rank as f32;
+            return (center - 0.5, center + 0.5);
+        };
+        if rank < 0 {
+            let low_edge = first - widths[0] * 0.5;
+            let lo = low_edge + rank as f32;
+            return (lo, lo + 1.0);
+        }
+        if let Some(idx) = usize::try_from(rank)
+            .ok()
+            .filter(|&idx| idx < centers.len())
+        {
+            let half = widths[idx] * 0.5;
+            return (centers[idx] - half, centers[idx] + half);
+        }
+        let high_edge = last + widths[widths.len() - 1] * 0.5;
+        let offset = (rank - centers.len() as i64) as f32;
+        let lo = high_edge + offset;
+        (lo, lo + 1.0)
+    }
+
+    /// Center of `rank`'s slot along `axis`, including extrapolated ranks.
+    pub fn slot_center(&self, axis: usize, rank: i64) -> f32 {
+        let (low, high) = self.slot_bounds(axis, rank);
+        (low + high) * 0.5
     }
 
     /// The low and high edges of all the slots along each axis, in cube
@@ -68,6 +118,9 @@ impl SlotGrid {
     /// The rank whose slot holds `coordinate` along `axis`, in the frame of
     /// [`Self::center`]. Past either end, ranks carry on one cube wide.
     pub fn rank_at(&self, axis: usize, coordinate: f32) -> i64 {
+        if !coordinate.is_finite() {
+            return 0;
+        }
         let (centers, widths) = (&self.centers[axis], &self.widths[axis]);
         let (Some(&first), Some(&last)) = (centers.first(), centers.last()) else {
             return coordinate.round() as i64;
@@ -84,7 +137,7 @@ impl SlotGrid {
             return rank as i64;
         }
         let high = last + widths[widths.len() - 1] * 0.5;
-        centers.len() as i64 + (coordinate - high).floor() as i64
+        (centers.len() as i64).saturating_add((coordinate - high).floor() as i64)
     }
 }
 
@@ -304,5 +357,51 @@ mod tests {
     #[test]
     fn estimate_smallest_axis_gap_returns_none_for_single_point() {
         assert_eq!(estimate_smallest_axis_gap([Vec3::ZERO]), None);
+    }
+
+    #[test]
+    fn slot_bounds_invert_rank_at_in_bounds_and_extrapolated() {
+        let grid = SlotGrid::pack([
+            ([0, 0, 0], Vec3::ONE),
+            ([1, 0, 0], Vec3::new(3.0, 1.0, 1.0)),
+            ([2, 0, 0], Vec3::new(2.0, 1.0, 1.0)),
+        ]);
+        assert_eq!(grid.slot_bounds(0, 0), (-0.5, 0.5));
+        assert_eq!(grid.slot_bounds(0, 1), (0.5, 3.5));
+        assert_eq!(grid.slot_bounds(0, 2), (3.5, 5.5));
+        assert_eq!(grid.slot_bounds(0, -1), (-1.5, -0.5));
+        assert_eq!(grid.slot_bounds(0, -2), (-2.5, -1.5));
+        assert_eq!(grid.slot_bounds(0, 3), (5.5, 6.5));
+        assert_eq!(grid.slot_bounds(0, 4), (6.5, 7.5));
+
+        for rank in -4..=6 {
+            let (low, high) = grid.slot_bounds(0, rank);
+            assert!(low < high, "rank {rank}: {low}..{high}");
+            assert_eq!(grid.rank_at(0, (low + high) * 0.5), rank);
+        }
+
+        let empty = SlotGrid::default();
+        assert_eq!(empty.slot_bounds(0, 0), (-0.5, 0.5));
+        assert_eq!(empty.slot_bounds(0, -2), (-2.5, -1.5));
+        assert_eq!(empty.slot_bounds(0, 3), (2.5, 3.5));
+    }
+
+    #[test]
+    fn pack_clamps_absurd_indices_without_oom_or_panic() {
+        let grid = SlotGrid::pack([
+            ([0, 0, 0], Vec3::ONE),
+            (
+                [u32::MAX, 1_000_000, 0],
+                Vec3::new(f32::NAN, f32::INFINITY, 2.0),
+            ),
+        ]);
+        assert_eq!(grid.axis_len(0), MAX_SLOT_RANK + 1);
+        assert_eq!(grid.axis_len(1), MAX_SLOT_RANK + 1);
+        assert_eq!(grid.axis_len(2), 1);
+        let center = grid.center([u32::MAX, 0, 0]);
+        assert!(center.is_finite());
+        assert_eq!(grid.rank_at(0, f32::NAN), 0);
+        assert_eq!(grid.rank_at(0, 1e30_f32), i64::MAX);
+        assert!(grid.rank_at(0, -1e30_f32) < 0);
     }
 }

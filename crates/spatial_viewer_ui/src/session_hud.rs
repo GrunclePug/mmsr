@@ -1248,6 +1248,7 @@ mod tests {
             done: tasks.iter().map(|task| task.done).sum(),
             total: tasks.iter().map(|task| task.total).sum(),
             tasks,
+            resources: None,
         }
     }
 

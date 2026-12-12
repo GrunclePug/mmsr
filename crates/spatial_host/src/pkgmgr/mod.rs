@@ -24,7 +24,7 @@ use semver::Version;
 use sha2::{Digest, Sha256};
 use spatial_api::{
     PluginInstallPlanNode, PluginPreviewOp, PluginPreviewRequest, PluginPreviewResponse,
-    PluginResolveRequest, PluginResolveResponse, PluginRuntimeKind, PluginsListResponse,
+    PluginResolveRequest, PluginResolveResponse, PluginsListResponse,
 };
 use spatial_plugin_protocol::{
     CanonicalPluginId, LockedPlugin, PluginAlias, PluginManifest, PluginsConfig, PluginsLockfile,
@@ -508,6 +508,7 @@ impl PackageManager {
                 dependencies,
                 root,
                 source,
+                viewer_module_digests: BTreeMap::new(),
             };
             nodes.push(PlanNode {
                 locked: entry.clone(),
@@ -569,10 +570,12 @@ impl PackageManager {
                 build_recipe: node.locked.build_recipe.clone(),
                 permissions: lines,
                 added_permissions: added,
-                os_trusted: node.manifest.runtime != PluginRuntimeKind::Luau,
+                os_trusted: node.manifest.os_trusted(),
                 digest_verified: true,
                 is_update: node.prior.is_some(),
                 previous_version: node.prior.as_ref().map(|prior| prior.version.to_string()),
+                viewer_module_count: node.manifest.viewer_modules.len(),
+                viewer_modules: Vec::new(),
             });
         }
         plan_nodes.sort_by(|left, right| left.id.cmp(&right.id));
@@ -725,6 +728,7 @@ impl Inner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use spatial_api::PluginRuntimeKind;
 
     #[test]
     fn the_consent_digest_binds_the_repository_a_node_is_fetched_from() {
@@ -745,6 +749,8 @@ mod tests {
             digest_verified: true,
             is_update: true,
             previous_version: Some("0.1.0".into()),
+            viewer_module_count: 0,
+            viewer_modules: Vec::new(),
         };
         let digest = |source: &str| {
             plan_digest(

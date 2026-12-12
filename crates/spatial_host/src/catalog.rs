@@ -899,6 +899,8 @@ impl Catalog {
                     .clone()
                     .unwrap_or_else(|| source.primary_kind.clone())
             }),
+            progress: None,
+            position_provisional: false,
         }
     }
 }
@@ -1428,6 +1430,9 @@ pub(crate) fn layout_columns(
             let mut codebook = BTreeMap::new();
             let mut dict = Vec::new();
             let null_code = u32::MAX;
+            let is_list = values
+                .iter()
+                .any(|value| matches!(value, Some(FacetValue::List(_))));
             let codes: Vec<_> = values
                 .into_iter()
                 .map(|value| {
@@ -1447,6 +1452,7 @@ pub(crate) fn layout_columns(
                     dict,
                     codes,
                     null_code,
+                    is_list,
                 });
             } else {
                 attachments.push((
@@ -1460,6 +1466,7 @@ pub(crate) fn layout_columns(
                     codes_attachment_id: attachment_id,
                     null_code,
                     len,
+                    is_list,
                 });
             }
         }

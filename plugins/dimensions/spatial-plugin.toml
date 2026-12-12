@@ -10,6 +10,7 @@ update_source = "github.com/poipoi300/Mixed-Media-Spatial-Renderer//plugins/dime
 id = "dimensions"
 label = "Dimensions"
 score_axis = "axis"
+supports_unproject = true
 
 [layouts.facet_inputs]
 controls = ["x_axis", "y_axis", "z_axis"]

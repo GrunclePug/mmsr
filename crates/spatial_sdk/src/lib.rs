@@ -14,7 +14,9 @@ use std::sync::Arc;
 
 pub use anyhow::Result;
 pub use attachments::{decode_f32_le, decode_u32_le, encode_f32_le, encode_u32_le, AttachmentMap};
-pub use context::{PluginContext, PluginIdentity, ReadItemData};
+pub use context::{
+    PluginContext, PluginIdentity, ReadItemData, ResourceAcquireError, ResourceLeaseGuard,
+};
 pub use handlers::*;
 pub use server::PluginServer;
 pub use spatial_api as api;
@@ -51,7 +53,7 @@ pub struct RpcFailure {
     pub message: String,
 }
 
-fn rpc_failure(code: i64, message: impl Into<String>) -> anyhow::Error {
+pub fn rpc_failure(code: i64, message: impl Into<String>) -> anyhow::Error {
     RpcFailure {
         code,
         message: message.into(),

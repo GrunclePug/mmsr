@@ -85,6 +85,7 @@ fn exchange(
             alias: plugin.alias.to_string(),
             data_dir: plugin.data_dir.to_string_lossy().into(),
             token: None,
+            host_capabilities: Vec::new(),
         }),
     )?;
     if hello.protocol_version != PROTOCOL_VERSION {

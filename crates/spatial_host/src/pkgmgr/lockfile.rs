@@ -360,6 +360,7 @@ mod tests {
             dependencies: Vec::new(),
             root: true,
             source: None,
+            viewer_module_digests: Default::default(),
         }
     }
 

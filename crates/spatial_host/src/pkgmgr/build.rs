@@ -180,7 +180,9 @@ pub fn recipe(runtime: PluginRuntimeKind, entry: &str, prebuilt: bool) -> String
         PluginRuntimeKind::Rust => "cargo build --release --locked".to_owned(),
         PluginRuntimeKind::Go => format!("go build -mod=readonly -o {entry} ."),
         PluginRuntimeKind::Python => "uv sync --frozen --no-dev".to_owned(),
-        PluginRuntimeKind::Luau | PluginRuntimeKind::Unknown => "none".to_owned(),
+        PluginRuntimeKind::Luau | PluginRuntimeKind::Wasm | PluginRuntimeKind::Unknown => {
+            "none".to_owned()
+        }
     }
 }
 
@@ -271,7 +273,7 @@ impl Builder for CommandBuilder {
                 "uv",
                 ["sync", "--frozen", "--no-dev"].map(String::from).to_vec(),
             ),
-            PluginRuntimeKind::Luau => return Ok(()),
+            PluginRuntimeKind::Luau | PluginRuntimeKind::Wasm => return Ok(()),
             PluginRuntimeKind::Unknown => bail!("Unsupported plugin runtime"),
         };
         let mut command = scrubbed_command(program, std::env::vars_os());
@@ -555,7 +557,7 @@ pub fn validate_packaging(runtime: PluginRuntimeKind, dir: &Path) -> Result<()> 
                 bail!("A Python plugin needs a pyproject.toml and a uv.lock next to its manifest");
             }
         }
-        PluginRuntimeKind::Luau | PluginRuntimeKind::Unknown => {}
+        PluginRuntimeKind::Luau | PluginRuntimeKind::Wasm | PluginRuntimeKind::Unknown => {}
     }
     Ok(())
 }

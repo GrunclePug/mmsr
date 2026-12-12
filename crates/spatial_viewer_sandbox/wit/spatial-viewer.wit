@@ -1,0 +1,379 @@
+package spatial:viewer@1.0.0;
+
+interface types {
+    type node-id = u32;
+    type prim-id = u32;
+    type surface-id = u32;
+
+    record vec2 { x: f32, y: f32 }
+    record vec3 { x: f32, y: f32, z: f32 }
+    record quat { x: f32, y: f32, z: f32, w: f32 }
+    record color-rgba { r: f32, g: f32, b: f32, a: f32 }
+
+    enum ui-tone {
+        primary,
+        secondary,
+        muted,
+        readout,
+        header,
+        badge,
+        accent-hardware,
+        accent-search,
+        accent-meter,
+        status-live,
+        status-info,
+        status-ok,
+        status-warning,
+        status-error,
+        axis-x,
+        axis-y,
+        axis-z,
+    }
+
+    enum ui-text-role {
+        body,
+        control,
+        label,
+        title,
+        display,
+        mono,
+    }
+
+    enum ui-surface-style {
+        transparent,
+        chassis,
+        tray,
+        sunken,
+        raised,
+    }
+
+    /// Collision-free HUD anchors managed by the viewer chrome.
+    /// Every plugin panel is capped at 420x600 and wrapped in a non-removable
+    /// host-drawn "Plugin · <alias>" header bar.
+    enum panel-anchor {
+        right-column,
+        left-stack,
+        floating,
+    }
+
+    /// Coordinate frame for 3D scene primitives (`%world` escapes the WIT `world` keyword).
+    enum coord-space {
+        cube,
+        %world,
+    }
+
+    enum billboard-mode {
+        fixed,
+        face-camera,
+        face-camera-y,
+    }
+
+    enum marker-shape {
+        sphere,
+        diamond,
+        ring,
+    }
+
+    enum surface-filter {
+        linear,
+        nearest,
+    }
+
+    enum pointer-button {
+        primary,
+        secondary,
+    }
+
+    enum log-level {
+        debug,
+        info,
+        warn,
+        error,
+    }
+
+    enum http-method {
+        get,
+        post,
+    }
+
+    enum key-nav-action {
+        confirm,
+        cancel,
+        step-up,
+        step-down,
+        step-left,
+        step-right,
+        backspace,
+    }
+
+    record camera-pose {
+        position-world: vec3,
+        position-cube: vec3,
+        forward: vec3,
+        up: vec3,
+        fov-y-radians: f32,
+        viewport-px: vec2,
+    }
+
+    /// Privacy-scoped item summary.
+    /// `point-key` is always an opaque per-session viewer token ("pt:<u64>"),
+    /// never a raw local OS path.
+    record point-summary {
+        point-key: string,
+        label: string,
+        media-type: string,
+        position-cube: vec3,
+        position-world: vec3,
+        width: option<u32>,
+        height: option<u32>,
+        score: option<f32>,
+        group-key: option<string>,
+        coordinate-labels: list<option<string>>,
+    }
+
+    /// Snapshot of scene state delivered on `scene-changed`.
+    /// `selected-points` is capped at 64 entries in deterministic order;
+    /// `selected-count` reports the full selection count.
+    record scene-context {
+        camera: camera-pose,
+        billboard-world-size: f32,
+        coord-revision: u64,
+        scene-revision: u64,
+        bounds-cube: option<tuple<vec3, vec3>>,
+        total-points: u32,
+        visible-points: u32,
+        axis-labels: list<option<string>>,
+        score-label: option<string>,
+        hovered-point: option<point-summary>,
+        selected-points: list<point-summary>,
+        selected-count: u32,
+        hud-hidden: bool,
+    }
+
+    record init-info {
+        qualified-id: string,
+        plugin-id: string,
+        plugin-alias: string,
+        plugin-version: string,
+        settings-json: string,
+        max-ui-nodes: u32,
+        max-scene-primitives: u32,
+        max-pixel-buffers: u32,
+        max-pixel-width: u32,
+        max-pixel-height: u32,
+        max-pixel-bytes-total: u32,
+    }
+
+    variant viewer-event {
+        frame-tick(f32),
+        scene-changed(scene-context),
+        config-changed(string),
+        ui-click(node-id),
+        ui-toggle(tuple<node-id, bool>),
+        ui-slider(tuple<node-id, f32>),
+        ui-select(tuple<node-id, u32>),
+        ui-text-change(tuple<node-id, string>),
+        ui-text-submit(tuple<node-id, string>),
+        ui-hover(tuple<node-id, bool>),
+        surface-pointer-move(tuple<surface-id, vec2>),
+        surface-pointer-down(tuple<surface-id, vec2, pointer-button>),
+        surface-pointer-up(tuple<surface-id, vec2, pointer-button>),
+        surface-pointer-leave(surface-id),
+        surface-scroll(tuple<surface-id, vec2, f32>),
+        surface-resized(tuple<surface-id, u32, u32>),
+        scene-prim-hover(tuple<prim-id, bool>),
+        scene-prim-click(tuple<prim-id, pointer-button, vec3>),
+        /// `(prim-id, position-in-prim-space, is-final)`
+        scene-prim-drag(tuple<prim-id, vec3, bool>),
+        focus-changed(option<node-id>),
+        key-nav(key-nav-action),
+        backend-action-result(tuple<u64, result<string, string>>),
+        backend-http-result(tuple<u64, result<tuple<u16, string>, string>>),
+    }
+}
+
+interface ui {
+    use types.{node-id, surface-id, ui-tone, ui-text-role, ui-surface-style, panel-anchor};
+
+    record panel-spec {
+        title: string,
+        anchor: panel-anchor,
+        width-px: f32,
+        max-height-px: f32,
+        collapsible: bool,
+        expanded: bool,
+        visible: bool,
+    }
+
+    record layout-box {
+        gap-px: f32,
+        padding-px: f32,
+        wrap: bool,
+    }
+
+    record text-widget { text: string, role: ui-text-role, tone: ui-tone }
+    record badge-widget { text: string, tone: ui-tone }
+    record stat-widget { label: string, value: string, tone: ui-tone }
+    record button-widget { label: string, tone: ui-tone, enabled: bool, active: bool }
+    record toggle-widget { label: string, checked: bool, enabled: bool }
+    record slider-widget {
+        label: string,
+        value: f32,
+        min: f32,
+        max: f32,
+        step: f32,
+        unit: option<string>,
+        enabled: bool,
+    }
+    record select-widget { label: string, options: list<string>, selected: u32, enabled: bool }
+    record text-input-widget { placeholder: string, value: string, max-len: u32, enabled: bool }
+    record meter-widget { fraction: f32, label: option<string>, tone: ui-tone }
+    record pixel-canvas-widget {
+        surface: surface-id,
+        display-width-px: f32,
+        display-height-px: f32,
+        interactive: bool,
+    }
+
+    variant ui-widget {
+        column(layout-box),
+        row(layout-box),
+        card(tuple<ui-surface-style, layout-box>),
+        text(text-widget),
+        badge(badge-widget),
+        stat(stat-widget),
+        button(button-widget),
+        toggle(toggle-widget),
+        slider(slider-widget),
+        select(select-widget),
+        text-input(text-input-widget),
+        meter(meter-widget),
+        divider,
+        pixel-canvas(pixel-canvas-widget),
+    }
+
+    record ui-node {
+        id: node-id,
+        parent: option<node-id>,
+        order: u32,
+        visible: bool,
+        widget: ui-widget,
+    }
+
+    set-panel: func(spec: panel-spec) -> result<_, string>;
+    upsert-node: func(node: ui-node) -> result<_, string>;
+    remove-node: func(id: node-id);
+    clear: func();
+}
+
+interface scene {
+    use types.{prim-id, surface-id, vec2, vec3, quat, color-rgba, coord-space, billboard-mode, marker-shape, ui-tone};
+
+    record prim-transform {
+        space: coord-space,
+        translation: vec3,
+        rotation: quat,
+        scale: vec3,
+        billboard: billboard-mode,
+    }
+
+    record quad-prim {
+        size: vec2,
+        color: color-rgba,
+        surface: option<surface-id>,
+        double-sided: bool,
+        unlit: bool,
+        interactive: bool,
+        draggable: bool,
+    }
+
+    /// Vertices are interpreted in the coordinate space of the enclosing
+    /// `prim-transform.space` relative to `prim-transform.translation`.
+    record polyline-prim {
+        points: list<vec3>,
+        thickness: f32,
+        color: color-rgba,
+        closed: bool,
+    }
+
+    record box-frame-prim {
+        half-extents: vec3,
+        color: color-rgba,
+        fill-alpha: f32,
+        line-thickness: f32,
+        interactive: bool,
+    }
+
+    record label-prim {
+        text: string,
+        badge: option<string>,
+        tone: ui-tone,
+        height-cubes: f32,
+        interactive: bool,
+    }
+
+    record marker-prim {
+        shape: marker-shape,
+        radius: f32,
+        color: color-rgba,
+        interactive: bool,
+    }
+
+    variant scene-primitive {
+        quad(quad-prim),
+        polyline(polyline-prim),
+        box-frame(box-frame-prim),
+        label(label-prim),
+        marker(marker-prim),
+    }
+
+    upsert-prim: func(id: prim-id, transform: prim-transform, prim: scene-primitive, visible: bool) -> result<_, string>;
+    remove-prim: func(id: prim-id);
+    clear-prims: func();
+}
+
+interface surface {
+    use types.{surface-id, surface-filter};
+
+    record pixel-rect { x: u32, y: u32, width: u32, height: u32 }
+
+    create-surface: func(id: surface-id, width: u32, height: u32, filter: surface-filter) -> result<_, string>;
+    resize-surface: func(id: surface-id, width: u32, height: u32) -> result<_, string>;
+    /// Tightly packed RGBA8 sRGB (straight alpha), len == rect.width * rect.height * 4.
+    update-surface: func(id: surface-id, rect: pixel-rect, rgba: list<u8>) -> result<_, string>;
+    destroy-surface: func(id: surface-id);
+}
+
+interface host {
+    use types.{log-level, http-method, vec3};
+
+    log: func(level: log-level, msg: string);
+    toast: func(msg: string, is-error: bool);
+    /// Deterministically samples up to `max-points` (clamped <= 4096) visible catalog
+    /// points cached per `scene-revision`. Requires `viewer_scene_read`.
+    /// Each tuple is `(opaque-point-key, position-cube, optional-score)`.
+    sample-point-positions: func(max-points: u32) -> result<list<tuple<string, vec3, option<f32>>>, string>;
+    /// Scoped exclusively to this plugin's explicitly allowlisted actions.
+    /// Click-gesture-gated (at most 1 per explicit `ui-click`, `scene-prim-click`,
+    /// or `surface-pointer-up` paired with a prior `surface-pointer-down` on the same surface).
+    /// `point-keys` are opaque per-session viewer tokens ("pt:<u64>").
+    dispatch-action: func(action-id: string, point-keys: list<string>, value-json: option<string>) -> result<u64, string>;
+    /// Scoped exclusively to this plugin's allowlisted `viewer_plugin_http` routes.
+    request-plugin-http: func(method: http-method, path: string, body-json: option<string>) -> result<u64, string>;
+    /// Click-gesture-gated (at most 1 per explicit user click event;
+    /// `surface-pointer-up` requires a matching `surface-pointer-down` on the same surface).
+    request-camera-focus: func(target-cube: vec3, radius-cubes: f32) -> result<_, string>;
+}
+
+world plugin {
+    import types;
+    import ui;
+    import scene;
+    import surface;
+    import host;
+
+    use types.{init-info, viewer-event};
+
+    export init: func(info: init-info) -> result<_, string>;
+    export on-event: func(event: viewer-event);
+}

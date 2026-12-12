@@ -11,6 +11,7 @@ use spatial_api::{
 
 use crate::identity::ItemKey;
 use crate::manifest::{AcceptSelector, HttpMethod};
+use crate::resources::ResourceDemand;
 use serde_json::Value;
 
 /// HTTP RPC bodies carry their format separately so JSON strings and plain text
@@ -98,17 +99,47 @@ pub struct CatalogOrigin {
 /// Current host↔plugin protocol version.
 pub const PROTOCOL_VERSION: u32 = 1;
 
+/// Standard plugin capability names reported in [`PluginHelloResult::capabilities`].
+pub const PLUGIN_CAPABILITY_SOURCE: &str = "source";
+pub const PLUGIN_CAPABILITY_ENRICHER: &str = "enricher";
+pub const PLUGIN_CAPABILITY_LAYOUT: &str = "layout";
+pub const PLUGIN_CAPABILITY_ACTION: &str = "action";
+pub const PLUGIN_CAPABILITY_HTTP: &str = "http";
+pub const PLUGIN_CAPABILITY_RESOURCE_PAUSE: &str = "resource_pause";
+pub const PLUGIN_CAPABILITY_RESOURCE_RECLAIM: &str = "resource_reclaim";
+pub const PLUGIN_CAPABILITY_LAYOUT_UNPROJECT: &str = "layout_unproject";
+pub const PLUGIN_CAPABILITY_REACTIVE: &str = "reactive";
+pub const PLUGIN_CAPABILITY_CONFIG_PANEL: &str = "config_panel";
+pub const PLUGIN_CAPABILITY_CHANNELS: &str = "channels";
+
 /// Standard JSON-RPC method names.
 pub mod methods {
     pub const HTTP_HANDLE: &str = "http.handle";
     pub const HOST_CATALOG_SNAPSHOT: &str = "host.catalog_snapshot";
+    pub const HOST_RESOURCE_ACQUIRE: &str = "host.resource_acquire";
+    pub const HOST_RESOURCE_UPDATE: &str = "host.resource_update";
+    pub const HOST_RESOURCE_RENEW: &str = "host.resource_renew";
+    pub const HOST_RESOURCE_RELEASE: &str = "host.resource_release";
+    pub const HOST_RESOURCE_QUERY: &str = "host.resource_query";
+    pub const HOST_UNPROJECT: &str = "host.unproject";
+    pub const HOST_REACTIVE_PANEL_UPDATE: &str = "host.reactive_panel_update";
+    pub const HOST_SESSION_POINTS_UPSERT: &str = "host.session_points_upsert";
+    pub const HOST_SESSION_POINTS_REMOVE: &str = "host.session_points_remove";
+    pub const HOST_ENSURE_LOCAL_SOURCE: &str = "host.ensure_local_source";
+    pub const HOST_CHANNEL_PUBLISH: &str = "host.channel_publish";
+
     pub const PLUGIN_HELLO: &str = "plugin.hello";
     pub const PLUGIN_CONFIGURE: &str = "plugin.configure";
+    pub const PLUGIN_CONFIG_PANEL: &str = "plugin.config_panel";
     pub const PLUGIN_HEALTH: &str = "plugin.health";
     pub const PLUGIN_SHUTDOWN: &str = "plugin.shutdown";
     pub const PLUGIN_HEARTBEAT: &str = "plugin.heartbeat";
     pub const PLUGIN_ACTIVITY: &str = "plugin.activity";
     pub const PLUGIN_LEGACY_AXES: &str = "plugin.legacy_axes";
+    pub const PLUGIN_RESOURCE_PAUSE: &str = "plugin.resource_pause";
+    pub const PLUGIN_RESOURCE_RESUME: &str = "plugin.resource_resume";
+    pub const PLUGIN_RESOURCE_RECLAIM: &str = "plugin.resource_reclaim";
+    pub const PLUGIN_CHANNEL_EVENT: &str = "plugin.channel_event";
 
     pub const SOURCE_SCHEMA: &str = "source.schema";
     pub const SOURCE_VALIDATE: &str = "source.validate";
@@ -121,6 +152,13 @@ pub mod methods {
 
     pub const ENRICH_BATCH: &str = "enrich.batch";
     pub const LAYOUT_PROJECT: &str = "layout.project";
+    pub const LAYOUT_UNPROJECT: &str = "layout.unproject";
+
+    pub const REACTIVE_SESSION_OPEN: &str = "reactive.session_open";
+    pub const REACTIVE_CONTROLS: &str = "reactive.controls";
+    pub const REACTIVE_VIEWPORT_EVENT: &str = "reactive.viewport_event";
+    pub const REACTIVE_TASK_CONTROL: &str = "reactive.task_control";
+    pub const REACTIVE_SESSION_CLOSE: &str = "reactive.session_close";
 
     pub const ACTION_LIST: &str = "action.list";
     pub const ACTION_UPDATE: &str = "action.update";
@@ -332,6 +370,9 @@ pub enum FacetColumn {
         codes_attachment_id: u32,
         null_code: u32,
         len: usize,
+        /// True when dictionary entries were formatted from `FacetValue::List`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        is_list: bool,
     },
     /// Small inline categorical column (when byte size is tiny).
     CategoricalInline {
@@ -340,6 +381,9 @@ pub enum FacetColumn {
         dict: Vec<String>,
         codes: Vec<u32>,
         null_code: u32,
+        /// True when dictionary entries were formatted from `FacetValue::List`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        is_list: bool,
     },
 }
 
@@ -390,6 +434,9 @@ pub struct PluginHelloParams {
     pub data_dir: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,
+    /// Optional host capabilities advertised to the worker (e.g. `"resource_scheduler_v1"`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub host_capabilities: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -461,6 +508,9 @@ pub struct PluginActivityNotice {
     /// Optional per-category progress rows (size, throughput, count) for the HUD.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub details: Vec<TaskProgressDetail>,
+    /// Optional advisory live resource demand (GPU fields gated on `permissions.gpu`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_demand: Option<ResourceDemand>,
 }
 
 // ---------------------------------------------------------------------------
@@ -623,6 +673,9 @@ pub struct EnrichBatchResult {
     pub sections: Vec<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub facet_schemas: Vec<FacetSchema>,
+    /// Optional measured per-batch resource footprint hint (GPU fields gated on `permissions.gpu`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_hint: Option<ResourceDemand>,
 }
 
 fn session_is_unset(session: &u64) -> bool {
@@ -642,6 +695,10 @@ pub struct LayoutProjectParams {
     pub catalog_id: String,
     #[serde(default, skip_serializing_if = "session_is_unset")]
     pub session: u64,
+    /// Monotonic sequence minted by the host for one logical full projection
+    /// (shared across slices of that projection and echoed to `layout.unproject`).
+    #[serde(default, skip_serializing_if = "session_is_unset")]
+    pub projection_seq: u64,
     /// Whether the host's initial collection and enrichment have settled.
     #[serde(default)]
     pub catalog_complete: bool,
@@ -698,6 +755,8 @@ pub struct LayoutProjectResult {
     /// Coordinate-frame identity; the host bumps `coord_revision` only when
     /// the composed frame changes.
     pub frame_id: String,
+    #[serde(default, skip_serializing_if = "session_is_unset")]
+    pub projection_seq: u64,
     #[serde(default)]
     pub axis_labels: [Option<String>; 3],
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -771,6 +830,12 @@ pub struct ActionExecuteParams {
     pub download_directory: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<spatial_api::ControlValue>,
+    /// Active session identifier when executed from a live session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    /// Optional 3D cube-space position when invoked from a space-scoped action.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space_position: Option<[f32; 3]>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

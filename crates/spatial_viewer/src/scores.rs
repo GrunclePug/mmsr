@@ -385,6 +385,8 @@ mod tests {
             face_path: None,
             face_label: None,
             score_detail: None,
+            progress: None,
+            position_provisional: false,
         }
     }
 

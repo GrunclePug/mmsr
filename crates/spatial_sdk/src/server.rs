@@ -6,7 +6,7 @@ use std::sync::{mpsc, Arc};
 use std::thread;
 
 use anyhow::{ensure, Context};
-use crossbeam_channel::{bounded, select_biased, Receiver};
+use crossbeam_channel::{bounded, select_biased, unbounded, Receiver, Sender};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -17,10 +17,38 @@ use crate::protocol::*;
 use crate::{
     connect_from_env, rpc_failure, unsupported, ActionHandler, AttachmentMap, CancelToken,
     EnricherHandler, HttpHandler, LayoutHandler, PluginContext, PluginIdentity, PluginLifecycle,
-    Result, RpcFailure, SourceHandler,
+    ReactiveHandler, Result, RpcFailure, SourceHandler,
 };
 
 const MAX_ACTIVE_REQUESTS: usize = 64;
+
+enum ResourceControlCmd {
+    Pause {
+        id: RpcId,
+        params: Value,
+        identity: Arc<PluginIdentity>,
+        cancel: CancelToken,
+    },
+    Reclaim {
+        id: RpcId,
+        params: Value,
+        identity: Arc<PluginIdentity>,
+        cancel: CancelToken,
+    },
+    Resume {
+        params: Value,
+        identity: Arc<PluginIdentity>,
+    },
+    Shutdown,
+}
+
+enum ChannelEventCmd {
+    Event {
+        params: ChannelEventParams,
+        identity: Arc<PluginIdentity>,
+    },
+    Shutdown,
+}
 
 pub struct PluginServer {
     identity: PluginIdentity,
@@ -30,6 +58,7 @@ pub struct PluginServer {
     layout: Option<Arc<dyn LayoutHandler>>,
     action: Option<Arc<dyn ActionHandler>>,
     http: Option<Arc<dyn HttpHandler>>,
+    reactive: Option<Arc<dyn ReactiveHandler>>,
 }
 
 impl PluginServer {
@@ -42,6 +71,7 @@ impl PluginServer {
             layout: None,
             action: None,
             http: None,
+            reactive: None,
         }
     }
 
@@ -75,6 +105,11 @@ impl PluginServer {
         self
     }
 
+    pub fn with_reactive(mut self, handler: impl ReactiveHandler) -> Self {
+        self.reactive = Some(Arc::new(handler));
+        self
+    }
+
     pub fn run(self) -> Result<()> {
         let (reader, writer) = connect_from_env()?;
         self.run_over_streams(reader, writer)
@@ -92,6 +127,8 @@ impl PluginServer {
 
         let (outgoing, messages) = bounded(64);
         let (control, priority) = bounded(16);
+        let (resource_ctrl_tx, resource_ctrl_rx) = unbounded::<ResourceControlCmd>();
+        let (channel_event_tx, channel_event_rx) = unbounded::<ChannelEventCmd>();
         let (finished, exits) = mpsc::channel();
         let connection = Arc::new(Connection::new(outgoing, control));
         let writer_exit = finished.clone();
@@ -105,24 +142,60 @@ impl PluginServer {
                 let _ = writer_exit.send(Exit::Writer(result));
             })?;
 
+        let server = Arc::new(self);
+
+        // Dedicated serialized worker for pause/resume/reclaim control messages so
+        // they never starve behind MAX_ACTIVE_REQUESTS, never block the reader loop,
+        // and execute strictly in arrival order.
+        let ctrl_server = Arc::clone(&server);
+        let ctrl_connection = Arc::clone(&connection);
+        let ctrl_handle = thread::Builder::new()
+            .name("plugin-resource-ctrl".into())
+            .spawn(move || {
+                run_resource_control_loop(ctrl_server, ctrl_connection, resource_ctrl_rx);
+            })?;
+
+        let chan_server = Arc::clone(&server);
+        let chan_connection = Arc::clone(&connection);
+        let chan_handle = thread::Builder::new()
+            .name("plugin-channel-events".into())
+            .spawn(move || {
+                run_channel_event_loop(chan_server, chan_connection, channel_event_rx);
+            })?;
+
+        let ctrl_shutdown_tx = resource_ctrl_tx.clone();
+        let chan_shutdown_tx = channel_event_tx.clone();
         let reader_connection = Arc::clone(&connection);
+        let reader_server = Arc::clone(&server);
         let started = thread::Builder::new()
             .name("plugin-rpc-reader".into())
             .spawn(move || {
                 let result = catch_unwind(AssertUnwindSafe(|| {
-                    Arc::new(self).read_messages(reader, &reader_connection)
+                    reader_server.read_messages(
+                        reader,
+                        &reader_connection,
+                        &resource_ctrl_tx,
+                        &channel_event_tx,
+                    )
                 }))
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("plugin RPC reader panicked")));
+                drop(resource_ctrl_tx);
+                drop(channel_event_tx);
                 let _ = finished.send(Exit::Reader(result));
             });
         if let Err(error) = started {
+            connection.close();
+            let _ = ctrl_shutdown_tx.send(ResourceControlCmd::Shutdown);
+            let _ = chan_shutdown_tx.send(ChannelEventCmd::Shutdown);
             connection.stop_writer();
             return Err(error.into());
         }
 
         let result = exits.recv()?;
         connection.close();
-        match result {
+        let _ = ctrl_shutdown_tx.send(ResourceControlCmd::Shutdown);
+        let _ = chan_shutdown_tx.send(ChannelEventCmd::Shutdown);
+        let outcome = match result {
             Exit::Writer(result) => result,
             Exit::Reader(result) => {
                 connection.stop_writer();
@@ -131,13 +204,18 @@ impl PluginServer {
                     Exit::Reader(_) => unreachable!("one reader"),
                 }
             }
-        }
+        };
+        let _ = ctrl_handle.join();
+        let _ = chan_handle.join();
+        outcome
     }
 
     fn read_messages(
         self: Arc<Self>,
         mut reader: impl Read,
         connection: &Arc<Connection>,
+        resource_ctrl: &Sender<ResourceControlCmd>,
+        channel_events: &Sender<ChannelEventCmd>,
     ) -> Result<()> {
         let budget = MemoryBudget::default_plugin();
         let mut buffered = HashMap::<u64, AttachmentMap>::new();
@@ -164,7 +242,9 @@ impl PluginServer {
                     self.shutdown(connection, identity)?;
                     break;
                 }
-                RpcMessage::Notification(notice) => self.notification(connection, notice),
+                RpcMessage::Notification(notice) => {
+                    self.notification(connection, &identity, resource_ctrl, channel_events, notice)
+                }
                 RpcMessage::Request(request) => {
                     let attachments = take_attachments(&mut buffered, &request.id);
                     match request.method.as_str() {
@@ -190,12 +270,72 @@ impl PluginServer {
                             });
                             reply(connection, request.id, result)?;
                         }
+                        PLUGIN_RESOURCE_PAUSE | PLUGIN_RESOURCE_RECLAIM => {
+                            self.enqueue_resource_control_request(
+                                connection,
+                                &identity,
+                                resource_ctrl,
+                                request,
+                            )?;
+                        }
                         _ => {
                             self.start_request(connection, &identity, request, frame, attachments)?
                         }
                     }
                 }
             }
+        }
+        Ok(())
+    }
+
+    fn enqueue_resource_control_request(
+        &self,
+        connection: &Arc<Connection>,
+        identity: &Arc<PluginIdentity>,
+        resource_ctrl: &Sender<ResourceControlCmd>,
+        request: RpcRequest,
+    ) -> Result<()> {
+        let cancel = CancelToken::default();
+        {
+            let mut state = connection.state.lock().unwrap();
+            ensure!(!state.closed, "plugin connection closed");
+            if state.active.contains_key(&request.id) {
+                return reply(
+                    connection,
+                    request.id,
+                    Err(rpc_failure(
+                        RpcError::INVALID_REQUEST,
+                        "duplicate RPC request ID",
+                    )),
+                );
+            }
+            // Intentionally bypass MAX_ACTIVE_REQUESTS so pause/reclaim can never
+            // starve when normal handler threads are blocked waiting for leases.
+            state.active.insert(request.id.clone(), cancel.clone());
+        }
+        let id = request.id.clone();
+        let cmd = if request.method == PLUGIN_RESOURCE_PAUSE {
+            ResourceControlCmd::Pause {
+                id: request.id,
+                params: request.params,
+                identity: Arc::clone(identity),
+                cancel,
+            }
+        } else {
+            ResourceControlCmd::Reclaim {
+                id: request.id,
+                params: request.params,
+                identity: Arc::clone(identity),
+                cancel,
+            }
+        };
+        if resource_ctrl.send(cmd).is_err() {
+            connection.state.lock().unwrap().active.remove(&id);
+            return reply(
+                connection,
+                id,
+                Err(anyhow::anyhow!("resource control worker closed")),
+            );
         }
         Ok(())
     }
@@ -209,10 +349,34 @@ impl PluginServer {
             ));
         }
         Arc::make_mut(identity).apply_hello(&hello)?;
+        let mut capabilities = self.lifecycle.capabilities();
+        let mut push_cap = |cap: &str| {
+            if !capabilities.iter().any(|existing| existing == cap) {
+                capabilities.push(cap.to_owned());
+            }
+        };
+        if self.source.is_some() {
+            push_cap(PLUGIN_CAPABILITY_SOURCE);
+        }
+        if self.enricher.is_some() {
+            push_cap(PLUGIN_CAPABILITY_ENRICHER);
+        }
+        if self.layout.is_some() {
+            push_cap(PLUGIN_CAPABILITY_LAYOUT);
+        }
+        if self.action.is_some() {
+            push_cap(PLUGIN_CAPABILITY_ACTION);
+        }
+        if self.http.is_some() {
+            push_cap(PLUGIN_CAPABILITY_HTTP);
+        }
+        if self.reactive.is_some() {
+            push_cap(PLUGIN_CAPABILITY_REACTIVE);
+        }
         value(PluginHelloResult {
             protocol_version: PROTOCOL_VERSION,
             plugin_version: self.lifecycle.plugin_version().to_owned(),
-            capabilities: self.lifecycle.capabilities(),
+            capabilities,
             cache_version: self.lifecycle.cache_version().map(str::to_owned),
         })
     }
@@ -228,7 +392,14 @@ impl PluginServer {
         self.lifecycle.shutdown(&ctx)
     }
 
-    fn notification(&self, connection: &Connection, notice: RpcNotification) {
+    fn notification(
+        &self,
+        connection: &Arc<Connection>,
+        identity: &Arc<PluginIdentity>,
+        resource_ctrl: &Sender<ResourceControlCmd>,
+        channel_events: &Sender<ChannelEventCmd>,
+        notice: RpcNotification,
+    ) {
         #[derive(Deserialize)]
         struct Credit {
             ingest_id: u64,
@@ -277,6 +448,38 @@ impl PluginServer {
                     if connection.yield_ack.fetch_max(ack.seq, Ordering::AcqRel) < ack.seq {
                         let lifecycle = Arc::clone(&self.lifecycle);
                         thread::spawn(move || lifecycle.on_yield_ack(ack.seq));
+                    }
+                }
+            }
+            PLUGIN_RESOURCE_RESUME => {
+                let _ = resource_ctrl.send(ResourceControlCmd::Resume {
+                    params: notice.params,
+                    identity: Arc::clone(identity),
+                });
+            }
+            PLUGIN_CHANNEL_EVENT => {
+                if let Ok(event_params) = params::<ChannelEventParams>(notice.params) {
+                    let _ = channel_events.send(ChannelEventCmd::Event {
+                        params: event_params,
+                        identity: Arc::clone(identity),
+                    });
+                }
+            }
+            REACTIVE_SESSION_CLOSE => {
+                if let Some(reactive) = &self.reactive {
+                    if let Ok(close_params) = params::<ReactiveSessionCloseParams>(notice.params) {
+                        let reactive = Arc::clone(reactive);
+                        let ctx = PluginContext::new(
+                            Arc::clone(connection),
+                            Arc::clone(identity),
+                            CancelToken::default(),
+                            None,
+                        );
+                        thread::spawn(move || {
+                            let _ = catch_unwind(AssertUnwindSafe(|| {
+                                reactive.session_close(&ctx, close_params);
+                            }));
+                        });
                     }
                 }
             }
@@ -407,6 +610,14 @@ impl PluginServer {
                 ctx.update_config_rev(rev);
                 value(())
             }
+            PLUGIN_CONFIG_PANEL => {
+                let panel_params = if input.is_null() {
+                    PluginConfigPanelParams::default()
+                } else {
+                    params(input)?
+                };
+                value(self.lifecycle.config_panel(ctx, panel_params)?)
+            }
             PLUGIN_HEALTH => value(self.lifecycle.health(ctx)?),
             HTTP_HANDLE => value(handler(&self.http, method)?.handle(ctx, params(input)?)?),
             SOURCE_SCHEMA => value(handler(&self.source, method)?.schema(ctx)?),
@@ -438,6 +649,23 @@ impl PluginServer {
                 params(input)?,
                 attachments,
             )?),
+            LAYOUT_UNPROJECT => {
+                value(handler(&self.layout, method)?.unproject(ctx, cancel, params(input)?)?)
+            }
+            REACTIVE_SESSION_OPEN => {
+                value(handler(&self.reactive, method)?.session_open(ctx, params(input)?)?)
+            }
+            REACTIVE_CONTROLS => {
+                value(handler(&self.reactive, method)?.controls(ctx, params(input)?)?)
+            }
+            REACTIVE_VIEWPORT_EVENT => value(handler(&self.reactive, method)?.viewport_event(
+                ctx,
+                cancel,
+                params(input)?,
+            )?),
+            REACTIVE_TASK_CONTROL => {
+                value(handler(&self.reactive, method)?.task_control(ctx, params(input)?)?)
+            }
             ACTION_LIST => value(handler(&self.action, method)?.list(ctx)?),
             ACTION_STATE => value(handler(&self.action, method)?.state(ctx, params(input)?)?),
             ACTION_EXECUTE => {
@@ -446,6 +674,110 @@ impl PluginServer {
             ACTION_CANCEL => value(handler(&self.action, method)?.cancel(ctx, params(input)?)?),
             _ => unsupported(method),
         }
+    }
+}
+
+fn run_resource_control_loop(
+    server: Arc<PluginServer>,
+    connection: Arc<Connection>,
+    rx: Receiver<ResourceControlCmd>,
+) {
+    while let Ok(cmd) = rx.recv() {
+        if connection.state.lock().unwrap().closed {
+            break;
+        }
+        match cmd {
+            ResourceControlCmd::Shutdown => break,
+            ResourceControlCmd::Pause {
+                id,
+                params: input,
+                identity,
+                cancel,
+            } => {
+                let ctx = PluginContext::new(Arc::clone(&connection), identity, cancel, None);
+                let result = catch_unwind(AssertUnwindSafe(|| {
+                    ctx.cancel_token().check()?;
+                    let pause_params: ResourcePauseParams = params(input)?;
+                    value(server.lifecycle.on_resource_pause(&ctx, pause_params)?)
+                }))
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("resource pause handler panicked")));
+                let closed = {
+                    let mut state = connection.state.lock().unwrap();
+                    state.active.remove(&id);
+                    state.closed
+                };
+                if !closed {
+                    let result = ctx.cancel_token().check().and(result);
+                    let _ = connection.send_control_reliable(rpc_response(id, result));
+                }
+            }
+            ResourceControlCmd::Reclaim {
+                id,
+                params: input,
+                identity,
+                cancel,
+            } => {
+                let ctx = PluginContext::new(Arc::clone(&connection), identity, cancel, None);
+                let result = catch_unwind(AssertUnwindSafe(|| {
+                    ctx.cancel_token().check()?;
+                    let reclaim_params: ResourceReclaimParams = params(input)?;
+                    value(server.lifecycle.on_resource_reclaim(&ctx, reclaim_params)?)
+                }))
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("resource reclaim handler panicked")));
+                let closed = {
+                    let mut state = connection.state.lock().unwrap();
+                    state.active.remove(&id);
+                    state.closed
+                };
+                if !closed {
+                    let result = ctx.cancel_token().check().and(result);
+                    let _ = connection.send_control_reliable(rpc_response(id, result));
+                }
+            }
+            ResourceControlCmd::Resume {
+                params: input,
+                identity,
+            } => {
+                if connection.state.lock().unwrap().closed {
+                    continue;
+                }
+                if let Ok(resume_params) = params::<ResourceResumeParams>(input) {
+                    let ctx = PluginContext::new(
+                        Arc::clone(&connection),
+                        identity,
+                        CancelToken::default(),
+                        None,
+                    );
+                    let _ = catch_unwind(AssertUnwindSafe(|| {
+                        server.lifecycle.on_resource_resume(&ctx, resume_params);
+                    }));
+                }
+            }
+        }
+    }
+}
+
+fn run_channel_event_loop(
+    server: Arc<PluginServer>,
+    connection: Arc<Connection>,
+    rx: Receiver<ChannelEventCmd>,
+) {
+    while let Ok(cmd) = rx.recv() {
+        if connection.state.lock().unwrap().closed {
+            break;
+        }
+        let ChannelEventCmd::Event { params, identity } = cmd else {
+            break;
+        };
+        let ctx = PluginContext::new(
+            Arc::clone(&connection),
+            identity,
+            CancelToken::default(),
+            None,
+        );
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            server.lifecycle.on_channel_event(&ctx, params);
+        }));
     }
 }
 

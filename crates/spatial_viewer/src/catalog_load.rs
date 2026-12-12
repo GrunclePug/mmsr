@@ -853,6 +853,8 @@ pub(crate) fn handle_start_menu_requests(
             | CatalogStreamEvent::Delta { .. }
             | CatalogStreamEvent::Activity { .. }
             | CatalogStreamEvent::ActionState { .. }
+            | CatalogStreamEvent::SourcesUpdated { .. }
+            | CatalogStreamEvent::SourceApprovalRequest { .. }
             | CatalogStreamEvent::Unknown => true,
         });
         if let Err(error) = result {
@@ -2040,6 +2042,8 @@ pub(crate) mod tests {
                 face_path: None,
                 face_label: None,
                 score_detail: None,
+                progress: None,
+                position_provisional: false,
             })
             .collect();
         projection.total = points.len();
