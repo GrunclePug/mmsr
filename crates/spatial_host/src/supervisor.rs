@@ -163,6 +163,20 @@ pub struct PendingCall {
 }
 
 impl PendingCall {
+    #[cfg(test)]
+    pub(crate) fn mock_settled() -> Self {
+        let (tx, _cmd_rx) = mpsc::sync_channel(1);
+        let (_res_tx, rx) = mpsc::channel();
+        Self {
+            id: 0,
+            plugin: String::new(),
+            rx,
+            tx,
+            settled: true,
+            abandoned: Arc::default(),
+        }
+    }
+
     pub fn try_result<T: DeserializeOwned>(&mut self) -> Option<std::result::Result<T, Failure>> {
         let result = match self.rx.try_recv() {
             Ok(result) => result,

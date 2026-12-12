@@ -1551,6 +1551,34 @@ impl ScoreBindings {
     }
 }
 
+/// Compact 3D block dimensions `(columns, rows, layers)` holding `count` docked
+/// items so large unmapped sets form a near-cubic block rather than a 1D line.
+pub fn dock_block_dims(count: usize) -> [usize; 3] {
+    if count <= 1 {
+        return [1, 1, 1];
+    }
+    let columns = (count as f64).cbrt().ceil().max(1.0) as usize;
+    let remaining = count.div_ceil(columns);
+    let rows = (remaining as f64).sqrt().ceil().max(1.0) as usize;
+    let layers = remaining.div_ceil(rows);
+    [columns.min(count), rows.min(remaining), layers.max(1)]
+}
+
+/// Centered cube-unit offset of `slot` within a compact dock block of `dims`.
+pub fn dock_cell_offset(slot: usize, dims: [usize; 3]) -> [f32; 3] {
+    let [columns, rows, layers] = dims;
+    let per_layer = columns.saturating_mul(rows).max(1);
+    let layer = slot / per_layer;
+    let in_layer = slot % per_layer;
+    let row = in_layer / columns.max(1);
+    let col = in_layer % columns.max(1);
+    [
+        col as f32 - (columns.saturating_sub(1) as f32) * 0.5,
+        row as f32 - (rows.saturating_sub(1) as f32) * 0.5,
+        layer as f32 - (layers.saturating_sub(1) as f32) * 0.5,
+    ]
+}
+
 pub fn dock_point(id: u64, reason: &str, index: u32) -> LayoutPointOutput {
     LayoutPointOutput {
         item_id: id,
@@ -1626,5 +1654,32 @@ mod inspection_tests {
             .unwrap();
         assert_eq!(oversize.items.len(), 1);
         assert_eq!(oversize.next_cursor.as_deref(), Some("fixture:a"));
+    }
+
+    #[test]
+    fn dock_block_packs_large_unmapped_groups_into_compact_cube() {
+        let count = 6_865;
+        let dims = dock_block_dims(count);
+        assert!(
+            dims.iter().all(|&side| side <= 20),
+            "dock block must be compact across all 3 axes, got {dims:?}"
+        );
+        assert!(dims[0] * dims[1] * dims[2] >= count);
+        let mut cells = BTreeSet::new();
+        for slot in 0..count {
+            let offset = dock_cell_offset(slot, dims);
+            for coord in offset {
+                assert!(
+                    coord.abs() <= 10.0,
+                    "offset {offset:?} exceeded cube radius"
+                );
+            }
+            let cell = offset.map(|coord| (coord + 0.5).floor() as i32);
+            assert!(
+                cells.insert(cell),
+                "duplicate dock cell {cell:?} at slot {slot}"
+            );
+        }
+        assert_eq!(cells.len(), count);
     }
 }

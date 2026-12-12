@@ -27,9 +27,9 @@ use spatial_plugin_protocol::{
 };
 
 use crate::catalog::{
-    approved_path, dock_point, generation, layout_columns, local_source_paths, qualify,
-    validated_source_roots, Attachments, Catalog, Enricher, Fence, Identities, Item, Origin,
-    ScoreBindings, ScoreFilter,
+    approved_path, dock_block_dims, dock_cell_offset, dock_point, generation, layout_columns,
+    local_source_paths, qualify, validated_source_roots, Attachments, Catalog, Enricher, Fence,
+    Identities, Item, Origin, ScoreBindings, ScoreFilter,
 };
 use crate::composer::{self, Panel, PanelInput, Rejection, HIGHLIGHT, LAYOUT, PLACE, UNMAPPED};
 use crate::core_builtin::{self, GRID, LOCAL_FS};
@@ -3248,6 +3248,56 @@ impl Pipeline {
             self.scheduler
                 .set_bypass_idle(self.session, &task_id, label, lane, always_gpu);
         }
+        let catalog_rev = self.enricher_column_catalog_rev(decl);
+        let probe_rev = self.enrich_probe_rev(&key, decl);
+        let planning_rev = (catalog_rev, probe_rev);
+        let probing = !self.scheduler.stopped(self.session, "core:probe");
+        let controls_sig = signature(&controls);
+        let announcement = (
+            key.0.clone(),
+            decl.id.clone(),
+            plugin.worker_gen,
+            plugin.config_rev,
+        );
+        // An around-camera request this enricher has not served yet.
+        let camera_request = self
+            .current_camera()
+            .and_then(|camera| camera.request)
+            .filter(|request| self.camera_planned.get(&key) != Some(request));
+        let around_camera = camera_request.is_some();
+        let has_splits = self
+            .retry_batches
+            .get(&key)
+            .is_some_and(|splits| !splits.is_empty());
+        let has_any_retry = self
+            .pending_retry
+            .keys()
+            .any(|(owner, target, _)| owner == &key.0 && target == &enricher);
+        let column_all_settled = self.enrich_columns.get(&key).is_some_and(|column| {
+            column.settled == column.total
+                && column.total == self.catalog.len() as u64
+                && column.cursor >= column.ids.len()
+                && !column.waited_for_probe
+                && column.key.catalog_rev == catalog_rev
+                && column.key.probe_done == probe_rev
+                && column.key.worker_gen == plugin.worker_gen
+                && column.key.config_rev == plugin.config_rev
+                && column.key.controls_sig == controls_sig
+                && column.key.probing == probing
+        });
+        if !has_submit
+            && !run_now
+            && !has_splits
+            && !has_any_retry
+            && column_all_settled
+            && self.announced.contains(&announcement)
+        {
+            if let Some(request) = camera_request {
+                self.camera_planned.insert(key.clone(), request);
+            }
+            self.scheduler.finished(self.session, &task_id);
+            return;
+        }
         if !has_submit && !run_now && lane == Lane::Gpu {
             let auto_index = plugin.settings.get("auto_index");
             let background = always_gpu
@@ -3264,19 +3314,6 @@ impl Pipeline {
                 return;
             }
         }
-        let catalog_rev = self.enricher_column_catalog_rev(decl);
-        let probe_rev = self.enrich_probe_rev(&key, decl);
-        let planning_rev = (catalog_rev, probe_rev);
-        // An around-camera request this enricher has not served yet.
-        let camera_request = self
-            .current_camera()
-            .and_then(|camera| camera.request)
-            .filter(|request| self.camera_planned.get(&key) != Some(request));
-        let around_camera = camera_request.is_some();
-        let has_splits = self
-            .retry_batches
-            .get(&key)
-            .is_some_and(|splits| !splits.is_empty());
         if !has_submit
             && !run_now
             && !around_camera
@@ -3294,13 +3331,12 @@ impl Pipeline {
         {
             return;
         }
-        let probing = !self.scheduler.stopped(self.session, "core:probe");
         let col_key = EnrichColumnKey {
             catalog_rev,
             probe_done: probe_rev,
             worker_gen: plugin.worker_gen,
             config_rev: plugin.config_rev,
-            controls_sig: signature(&controls),
+            controls_sig,
             positions_rev: self.positions_rev.get(),
             camera_pos: self.current_camera().map(|camera| camera.position),
             camera_request,
@@ -3560,12 +3596,6 @@ impl Pipeline {
                 column.settled = column.settled.saturating_add(settled_now).min(column.total);
             }
         }
-        let announcement = (
-            key.0.clone(),
-            decl.id.clone(),
-            plugin.worker_gen,
-            plugin.config_rev,
-        );
         let defer_announce =
             skipped_for_probe || (self.catalog.len() == 0 && self.discovery_active());
         if batch.is_empty()
@@ -3982,6 +4012,7 @@ impl Pipeline {
                         self.known_scores.extend(scores);
                     }
                 }
+                let had_pending_outputs = !pending_outputs.is_empty();
                 for (id, background_pending) in pending_outputs {
                     let retry_after = if background_pending {
                         delay
@@ -3999,7 +4030,8 @@ impl Pipeline {
                         },
                     );
                 }
-                if !remaining.is_empty() {
+                let had_remaining = !remaining.is_empty();
+                if had_remaining {
                     self.enrich_columns.remove(key);
                 }
                 for (id, (fence, _)) in remaining {
@@ -4016,6 +4048,31 @@ impl Pipeline {
                 };
                 self.scheduler
                     .progress(self.session, &task_id, settled, total);
+                let has_pending_retry = self
+                    .pending_retry
+                    .keys()
+                    .any(|(owner, target, _)| owner == plugin_id && target == enricher);
+                let has_splits = self
+                    .retry_batches
+                    .get(key)
+                    .is_some_and(|splits| !splits.is_empty());
+                let column_complete = self.enrich_columns.get(key).is_some_and(|column| {
+                    column.cursor >= column.ids.len()
+                        && !column.waited_for_probe
+                        && column.key.catalog_rev == self.enricher_column_catalog_rev(decl)
+                });
+                if !deferred
+                    && !had_remaining
+                    && !had_pending_outputs
+                    && total > 0
+                    && settled == total
+                    && total == self.catalog.len() as u64
+                    && !has_pending_retry
+                    && !has_splits
+                    && column_complete
+                {
+                    self.scheduler.finished(self.session, &task_id);
+                }
                 let section = (plugin_id.clone(), format!("enrich:{}", enricher.id));
                 if self.sections.get(&section) != Some(&result.sections) {
                     self.sections.insert(section, result.sections);
@@ -4289,7 +4346,7 @@ impl Pipeline {
         let mut axis_pole_labels = frame.axis_pole_labels.clone();
         if score_policy == ScoreAxisPolicy::ZOverride && !layout_places {
             if let Some(channel) = &bindings.place {
-                axis_labels[2] = Some(channel.clone());
+                axis_labels[2] = Some(composer::score_label(channel, &self.known_scores));
                 if let Some(labels) = &mut axis_pole_labels {
                     labels[2] = None;
                 }
@@ -4425,22 +4482,36 @@ impl Pipeline {
                 .reduce(f32::min)
                 .unwrap_or(0.0)
                 - 3.0;
+            let mut cursor_x = 0.0f32;
+            let dock_groups: Vec<_> = dock
+                .iter()
+                .enumerate()
+                .map(|(index, (reason, items))| {
+                    let dims = dock_block_dims(items.len());
+                    let width = dims[0] as f32;
+                    let height = dims[1] as f32;
+                    let center_x = cursor_x + (width - 1.0) * 0.5;
+                    let center_y = dock_min - (height - 1.0) * 0.5;
+                    cursor_x += width + 2.0;
+                    (index, reason, items, dims, center_x, center_y)
+                })
+                .collect();
             points.extend(
-                dock.iter()
-                    .enumerate()
-                    .flat_map(|(index, (reason, items))| {
-                        items
-                            .iter()
-                            .enumerate()
-                            .map(move |(slot, item)| (index, reason, slot, *item))
+                dock_groups
+                    .into_iter()
+                    .flat_map(|(index, reason, items, dims, center_x, center_y)| {
+                        items.iter().enumerate().map(move |(slot, item)| {
+                            (index, reason, slot, *item, dims, center_x, center_y)
+                        })
                     })
                     .skip(skip_dock)
                     .take(remaining)
-                    .map(|(index, reason, slot, item)| {
+                    .map(|(index, reason, slot, item, dims, center_x, center_y)| {
+                        let offset = dock_cell_offset(slot, dims);
                         let mut position = dock_point(item.id, reason, index as u32);
-                        position.position = [slot as f32, dock_min - index as f32 * 1.2, 0.0];
+                        position.position = [center_x + offset[0], center_y + offset[1], offset[2]];
                         let group = position.group.as_mut().expect("dock group");
-                        group.offset = [slot as f32, 0.0, 0.0];
+                        group.offset = offset;
                         project_point(item, &position)
                     }),
             );
@@ -4455,7 +4526,12 @@ impl Pipeline {
                     axis_pole_labels,
                     score_label: layout_scores
                         .map(|scores| scores.label.clone())
-                        .or(bindings.highlight),
+                        .or_else(|| {
+                            bindings
+                                .highlight
+                                .as_deref()
+                                .map(|channel| composer::score_label(channel, &self.known_scores))
+                        }),
                     cap_table: self.catalog.caps().to_vec(),
                     offset,
                     limit,
@@ -6443,5 +6519,146 @@ label = "Example"
             "expired deadline must not cause a zero-wait busy spin: {next:?}"
         );
         assert_eq!(next, Some(future));
+    }
+
+    #[test]
+    fn finished_gpu_enricher_does_not_requeue_when_viewer_is_busy_or_camera_moves() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (mut pipeline, ids) = camera_fixture(scratch.path(), 2, 1, ControlValues::new(), 2);
+        let now = Instant::now();
+        let manifest = spatial_plugin_protocol::PluginManifest::parse_toml(
+            "id = \"embeddings\"\nname = \"Embeddings\"\ndescription = \"test\"\nversion = \"0.1.0\"\n\
+             runtime = \"rust\"\nentry = \"worker\"\nhost_api = \"^1\"\ncache_version = \"1\"\n\
+             [[enrichers]]\nid = \"embeddings\"\nresources = \"gpu\"\n\
+             [[enrichers.accepts]]\nrole = \"primary\"\nmime = [\"image/*\"]\naccess = [\"file_path\"]\n",
+        )
+        .unwrap();
+        let cid = CanonicalPluginId::builtin("embeddings").unwrap();
+        let plugin_alias =
+            spatial_plugin_protocol::PluginAlias::assign("embeddings", &cid, |_| false);
+        let gpu_plugin = Plugin {
+            id: cid,
+            alias: plugin_alias,
+            dir: scratch.path().to_path_buf(),
+            data_dir: scratch.path().to_path_buf(),
+            manifest,
+            enabled: true,
+            settings: ControlValues::new(),
+            config_rev: 1,
+            worker_gen: 1,
+            status: spatial_api::PluginStatus::Running,
+            message: None,
+        };
+        let decl = gpu_plugin.manifest.enrichers[0].clone();
+        let target = enricher(&gpu_plugin, &decl);
+        let plugin_key = gpu_plugin.id.to_string();
+        let key = (plugin_key.clone(), target.clone());
+        let task_id = enrich_task(&gpu_plugin, &decl);
+        pipeline.plugins.clear();
+        pipeline
+            .plugins
+            .insert(plugin_key.clone(), gpu_plugin.clone());
+        let controls = pipeline.enrich_controls(&gpu_plugin, None);
+        let probing = !pipeline.scheduler.stopped(pipeline.session, "core:probe");
+        let mut fences = BTreeMap::new();
+        for &id in &ids {
+            let item = pipeline.catalog.item(id).unwrap();
+            let (gen, poison_gen) = input_gens(&gpu_plugin, &decl, &target, item, &controls);
+            let fence = Fence {
+                request_id: 1,
+                gen: gen.clone(),
+                repr_index: 0,
+                stamp: None,
+            };
+            assert!(pipeline.catalog.begin(id, &target, fence.clone()));
+            fences.insert(id, (fence, poison_gen));
+        }
+        pipeline.announced.insert((
+            plugin_key.clone(),
+            decl.id.clone(),
+            gpu_plugin.worker_gen,
+            gpu_plugin.config_rev,
+        ));
+        pipeline.enrich_columns.insert(
+            key.clone(),
+            EnrichColumn {
+                key: EnrichColumnKey {
+                    catalog_rev: pipeline.enricher_column_catalog_rev(&decl),
+                    probe_done: 0,
+                    worker_gen: gpu_plugin.worker_gen,
+                    config_rev: gpu_plugin.config_rev,
+                    controls_sig: signature(&controls),
+                    positions_rev: pipeline.positions_rev.get(),
+                    camera_pos: pipeline.current_camera().map(|camera| camera.position),
+                    camera_request: None,
+                    probing,
+                },
+                ids: ids.clone(),
+                cursor: ids.len(),
+                settled: 0,
+                total: ids.len() as u64,
+                waited_for_probe: false,
+            },
+        );
+        pipeline
+            .scheduler
+            .viewer_load(pipeline.session, 0, false, true, now);
+        let permit = pipeline
+            .scheduler
+            .try_permit(pipeline.session, &task_id, "Embedding media", Lane::Gpu, 0)
+            .unwrap();
+        let results = fences
+            .iter()
+            .map(
+                |(&id, (fence, _))| spatial_plugin_protocol::EnrichItemOutput {
+                    item_id: id,
+                    request_id: fence.request_id,
+                    gen: fence.gen.clone(),
+                    state: Some(EnricherItemState::Done),
+                    attributes: BTreeMap::new(),
+                    representations: Vec::new(),
+                    scores: BTreeMap::new(),
+                    background_pending: false,
+                },
+            )
+            .collect();
+        let work = EnrichWork {
+            permit,
+            call: PendingCall::mock_settled(),
+            fences,
+            generation: gpu_plugin.worker_gen,
+            submit: None,
+            lend_gpu_epoch: 1,
+        };
+        pipeline.finish_enrichment(
+            &key,
+            work,
+            Ok(EnrichBatchResult {
+                results,
+                ..Default::default()
+            }),
+        );
+        // Viewer becomes busy (not lending, moving camera) and start_enrichment runs again.
+        pipeline
+            .scheduler
+            .viewer_load(pipeline.session, 4, true, false, now);
+        pipeline.camera = Some(Camera {
+            coord_revision: 0,
+            position: [10.0, 2.0, -5.0],
+            pinned: None,
+            request: None,
+        });
+        pipeline.start_enrichment(&gpu_plugin, &decl);
+        pipeline.start_enrichment(&gpu_plugin, &decl);
+
+        let summary = pipeline.scheduler.summary(pipeline.session);
+        assert_eq!(
+            summary.queued, 0,
+            "finished GPU enricher must not re-queue: {summary:?}"
+        );
+        assert!(
+            summary.tasks.iter().all(|task| task.id != task_id),
+            "finished GPU enricher must stay hidden after completion: {summary:?}"
+        );
     }
 }

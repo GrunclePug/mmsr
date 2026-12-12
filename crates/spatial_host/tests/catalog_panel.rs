@@ -681,3 +681,79 @@ fn generic_layouts_receive_numeric_timestamp_columns() {
             .collect::<Vec<_>>()
     );
 }
+
+#[test]
+fn scores_controls_use_human_labels_and_option_tooltips() {
+    let layouts = BTreeMap::from([(GRID.into(), "Grid".into())]);
+    let frame = LayoutProjectResult::default();
+    let values = ControlValues::new();
+    let single_scores = BTreeSet::from(["score:embeddings:similarity".into()]);
+    let panel = compose(PanelInput {
+        layouts: &layouts,
+        active_layout: GRID,
+        frame: &frame,
+        score_policy: ScoreAxisPolicy::ZOverride,
+        scores: &single_scores,
+        values: &values,
+        plugins: Vec::new(),
+        rejection: None,
+    })
+    .unwrap();
+    let wire = panel.wire();
+    let sections = wire["widgets"][0]["sections"].as_array().unwrap();
+    let scores_section = sections.iter().find(|s| s["id"] == "__scores").unwrap();
+    let controls = scores_section["children"].as_array().unwrap();
+    let highlight = controls.iter().find(|c| c["id"] == HIGHLIGHT).unwrap();
+    let highlight_opts = highlight["options"].as_array().unwrap();
+    assert_eq!(highlight_opts[1]["value"], "score:embeddings:similarity");
+    assert_eq!(highlight_opts[1]["label"], "Similarity");
+    assert!(highlight_opts
+        .iter()
+        .all(|opt| opt["detail"].as_str().is_some_and(|d| !d.is_empty())));
+    let place = controls.iter().find(|c| c["id"] == PLACE).unwrap();
+    assert!(place["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|opt| opt["detail"].as_str().is_some_and(|d| !d.is_empty())));
+    let filter = controls
+        .iter()
+        .find(|c| c["id"] == filter_id("score:embeddings:similarity"))
+        .unwrap();
+    assert_eq!(filter["label"], "Filter");
+    assert!(filter["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|opt| opt["detail"].as_str().is_some_and(|d| !d.is_empty())));
+
+    // Duplicate score names across plugins disambiguate with the plugin alias.
+    let dup_scores = BTreeSet::from(["score:alpha:rank".into(), "score:beta:rank".into()]);
+    let dup_panel = compose(PanelInput {
+        layouts: &layouts,
+        active_layout: GRID,
+        frame: &frame,
+        score_policy: ScoreAxisPolicy::Axis,
+        scores: &dup_scores,
+        values: &values,
+        plugins: Vec::new(),
+        rejection: None,
+    })
+    .unwrap();
+    let dup_wire = dup_panel.wire();
+    let dup_controls = dup_wire["widgets"][0]["sections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == "__scores")
+        .unwrap()["children"]
+        .as_array()
+        .unwrap();
+    let dup_labels: Vec<_> = dup_controls.iter().find(|c| c["id"] == HIGHLIGHT).unwrap()["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|opt| opt["label"].as_str().unwrap())
+        .collect();
+    assert_eq!(dup_labels, ["None", "Alpha · Rank", "Beta · Rank"]);
+}

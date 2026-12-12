@@ -104,6 +104,55 @@ fn option(value: &str, label: &str) -> Value {
     json!({"value": value, "label": label})
 }
 
+fn option_with_detail(value: &str, label: &str, detail: impl Into<String>) -> Value {
+    json!({"value": value, "label": label, "detail": detail.into()})
+}
+
+fn humanize_identifier(raw: &str) -> String {
+    let words: Vec<_> = raw
+        .split(['_', '-', '.'])
+        .filter(|part| !part.is_empty())
+        .collect();
+    if words.is_empty() {
+        return raw.to_owned();
+    }
+    let joined = words.join(" ");
+    let mut chars = joined.chars();
+    match chars.next() {
+        Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+        None => joined,
+    }
+}
+
+fn parse_score_channel(channel: &str) -> Option<(&str, &str)> {
+    let rest = channel.strip_prefix("score:")?;
+    rest.split_once(':')
+}
+
+/// User-facing label for a score channel (`score:<alias>:<name>`), disambiguated
+/// with the plugin alias only when multiple channels share the same name.
+pub fn score_label(channel: &str, all_scores: &BTreeSet<String>) -> String {
+    let Some((alias, name)) = parse_score_channel(channel) else {
+        return channel.to_owned();
+    };
+    let nice_name = humanize_identifier(name);
+    let duplicate = all_scores
+        .iter()
+        .filter_map(|other| parse_score_channel(other))
+        .filter(|(_, other_name)| humanize_identifier(other_name) == nice_name)
+        .count()
+        > 1;
+    if duplicate {
+        format!("{} · {nice_name}", humanize_identifier(alias))
+    } else {
+        nice_name
+    }
+}
+
+fn score_source_label(channel: &str) -> Option<String> {
+    parse_score_channel(channel).map(|(alias, _)| humanize_identifier(alias))
+}
+
 fn select(id: &str, label: &str, value: &str, options: Vec<Value>, persist: &str) -> Value {
     json!({"kind": "select", "id": id, "label": label, "value": value, "options": options,
           "submits": true, "persist": persist})
@@ -113,8 +162,24 @@ pub fn compose(mut input: PanelInput<'_>) -> Result<Panel, PanelAstError> {
     let host = json!({
         "id": "__view", "label": "View", "children": [
             select(LAYOUT, "Layout", input.active_layout, input.layouts.iter().map(|(id, label)| option(id, label)).collect(), "view"),
-            select(UNMAPPED, "Unmapped items", text_value(input.values, UNMAPPED, "dock"),
-                   vec![option("dock", "Dock"), option("hide", "Hide")], "view")
+            select(
+                UNMAPPED,
+                "Unmapped items",
+                text_value(input.values, UNMAPPED, "dock"),
+                vec![
+                    option_with_detail(
+                        "dock",
+                        "Dock",
+                        "Collect items without a layout position into compact dock blocks below the scene.",
+                    ),
+                    option_with_detail(
+                        "hide",
+                        "Hide",
+                        "Hide items that have no position in the active layout.",
+                    ),
+                ],
+                "view",
+            )
         ]
     });
     let mut host_sections = vec![host];
@@ -122,14 +187,63 @@ pub fn compose(mut input: PanelInput<'_>) -> Result<Panel, PanelAstError> {
         host_sections.push(grid_section(input.values));
     }
     if !input.scores.is_empty() {
-        let options: Vec<_> = std::iter::once(option("", "None"))
-            .chain(input.scores.iter().map(|channel| option(channel, channel)))
+        let channel_labels: Vec<(&String, String, Option<String>)> = input
+            .scores
+            .iter()
+            .map(|channel| {
+                (
+                    channel,
+                    score_label(channel, input.scores),
+                    score_source_label(channel),
+                )
+            })
             .collect();
+        let describe_channel = |label: &str, source: Option<&str>| match source {
+            Some(source) => format!("{label} ({source})"),
+            None => label.to_owned(),
+        };
+        let highlight_options: Vec<_> = std::iter::once(option_with_detail(
+            "",
+            "None",
+            "Show all items without score-based color emphasis.",
+        ))
+        .chain(channel_labels.iter().map(|(channel, label, source)| {
+            let subject = describe_channel(label, source.as_deref());
+            option_with_detail(
+                channel,
+                label,
+                format!(
+                    "Color and emphasize items by {subject}. Higher scores stand out and load with higher priority."
+                ),
+            )
+        }))
+        .collect();
+        let place_options: Vec<_> = std::iter::once(option_with_detail(
+            "",
+            "None",
+            "Keep the layout's default positions without mapping a score onto an axis.",
+        ))
+        .chain(channel_labels.iter().map(|(channel, label, source)| {
+            let subject = describe_channel(label, source.as_deref());
+            let detail = match input.score_policy {
+                ScoreAxisPolicy::ZOverride => {
+                    format!("Move items along the Z axis by {subject} so higher-scoring items sit forward.")
+                }
+                ScoreAxisPolicy::Axis => {
+                    format!("Expose {subject} as an axis in the active layout.")
+                }
+                ScoreAxisPolicy::Unsupported => {
+                    "This layout does not support placing items by score.".to_owned()
+                }
+            };
+            option_with_detail(channel, label, detail)
+        }))
+        .collect();
         let mut place = select(
             PLACE,
             "Place",
             text_value(input.values, PLACE, ""),
-            options.clone(),
+            place_options,
             "view",
         );
         if input.score_policy == ScoreAxisPolicy::Unsupported {
@@ -141,22 +255,41 @@ pub fn compose(mut input: PanelInput<'_>) -> Result<Panel, PanelAstError> {
                 HIGHLIGHT,
                 "Highlight",
                 text_value(input.values, HIGHLIGHT, ""),
-                options,
+                highlight_options,
                 "none",
             ),
             place,
         ];
-        for channel in input.scores {
+        let single_score = channel_labels.len() == 1;
+        for (channel, label, source) in &channel_labels {
             let id = filter_id(channel);
             let setting = text_value(input.values, &id, "");
+            let row_label = if single_score {
+                "Filter"
+            } else {
+                label.as_str()
+            };
+            let subject = describe_channel(label, source.as_deref());
             controls.push(select(
                 &id,
-                channel,
+                row_label,
                 setting,
                 vec![
-                    option("", "No filter"),
-                    option("threshold", "Minimum score"),
-                    option("top", "Top items"),
+                    option_with_detail(
+                        "",
+                        "No filter",
+                        format!("Keep all items regardless of their {subject} score."),
+                    ),
+                    option_with_detail(
+                        "threshold",
+                        "Minimum score",
+                        format!("Keep only items whose {subject} score meets or exceeds a minimum threshold."),
+                    ),
+                    option_with_detail(
+                        "top",
+                        "Top items",
+                        format!("Keep only the highest-scoring items ranked by {subject}."),
+                    ),
                 ],
                 "view",
             ));

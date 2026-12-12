@@ -285,7 +285,7 @@ impl Scheduler {
         bypass_idle: bool,
     ) {
         let mut state = self.inner.lock().unwrap();
-        let task = state.task((session, id.into()), label, lane);
+        let task = state.task_quiet((session, id.into()), label, lane);
         task.bypass_idle = bypass_idle;
     }
 
@@ -740,6 +740,20 @@ fn media_limit_for(cpu_limit: usize, backlog: bool) -> usize {
 
 impl State {
     fn task(&mut self, key: (u64, String), label: &str, lane: Lane) -> &mut Task {
+        self.task_with_visibility(key, label, lane, true)
+    }
+
+    fn task_quiet(&mut self, key: (u64, String), label: &str, lane: Lane) -> &mut Task {
+        self.task_with_visibility(key, label, lane, false)
+    }
+
+    fn task_with_visibility(
+        &mut self,
+        key: (u64, String),
+        label: &str,
+        lane: Lane,
+        make_visible: bool,
+    ) -> &mut Task {
         let id = key.1.clone();
         let next_order = &mut self.next_order;
         let task = self.tasks.entry(key).or_insert_with(|| {
@@ -762,16 +776,18 @@ impl State {
                 cancelled: false,
                 run_now: false,
                 bypass_idle: false,
-                visible: true,
+                visible: make_visible,
                 retired: false,
             }
         });
-        if !task.visible {
+        if make_visible && !task.visible {
             task.order = *next_order;
             *next_order = next_order.saturating_add(1);
         }
         task.lane = lane;
-        task.visible = true;
+        if make_visible {
+            task.visible = true;
+        }
         task
     }
 }
