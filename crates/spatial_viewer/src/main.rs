@@ -111,6 +111,7 @@ mod video_stream;
 mod video_strip;
 mod video_strip_layout;
 mod video_texture;
+mod viewer_plugins;
 
 use arrangement_history::{apply_edit_requests, ArrangementHistory};
 use arrangement_store::{

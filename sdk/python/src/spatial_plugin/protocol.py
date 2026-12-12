@@ -3107,7 +3107,7 @@ class EnsureLocalSourceParams:
     label: str | None = None
     recursive: bool = True
     watch: bool = True
-    persist: bool = True
+    persist: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -3129,7 +3129,7 @@ class EnsureLocalSourceParams:
             label=str(raw["label"]) if raw.get("label") is not None else None,
             recursive=bool(raw.get("recursive", True)),
             watch=bool(raw.get("watch", True)),
-            persist=bool(raw.get("persist", True)),
+            persist=bool(raw.get("persist", False)),
         )
 
 
