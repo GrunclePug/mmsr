@@ -65,8 +65,8 @@ mod unix {
 
     use super::*;
     use crate::client::{
-        can_reuse_connection, is_retryable, DaemonIdentity, GpuBlocked, RemoteError, RootPending,
-        Row, Rows, Scope, Wire,
+        can_reuse_connection, is_cuda_oom, is_retryable, DaemonIdentity, GpuBlocked, RemoteError,
+        RootPending, Row, Rows, Scope, Wire,
     };
     use crate::store::{
         distinct_space, lock_cancellable, similarity, SearchPath, StoredItem, Vector,
@@ -76,9 +76,9 @@ mod unix {
     const ROOT_RETRY_MIN: Duration = Duration::from_secs(2);
     const ROOT_RETRY_MAX: Duration = Duration::from_secs(16);
     const EXTERNAL_PROGRESS_INTERVAL: Duration = Duration::from_secs(10);
-    /// Matches media-index's default indexing batch size so the GPU backend
-    /// runs real batched inference instead of single-image steps.
-    const INDEX_BATCH_SIZE: usize = 32;
+    /// Starting GPU indexing batch size; adapts downward (`8 -> 4 -> 2 -> 1`) if
+    /// media-index reports CUDA OOM while sharing VRAM with the viewer.
+    const INDEX_BATCH_SIZE: usize = 8;
     const IDLE_MAX_SLICE_FILES: usize = 64;
     const LEND_GPU_MAX_SLICE_FILES: usize = 256;
     const LEND_GPU_MIN_SLICE_TIME: Duration = Duration::from_secs(8);
@@ -307,6 +307,7 @@ mod unix {
         failures: BTreeMap<String, String>,
         phase: IndexPhase,
         size: SliceSize,
+        max_batch_size: usize,
         remaining: Option<usize>,
         last_attempt: Option<Instant>,
         last_refresh: Option<Instant>,
@@ -596,6 +597,7 @@ mod unix {
                 let error = snapshot
                     .step(
                         wire,
+                        scope,
                         runtime,
                         ctx,
                         root,
@@ -720,6 +722,7 @@ mod unix {
                 failures: BTreeMap::new(),
                 phase: IndexPhase::Indexing,
                 size: SliceSize::default(),
+                max_batch_size: INDEX_BATCH_SIZE,
                 remaining: None,
                 last_attempt: None,
                 last_refresh: None,
@@ -778,6 +781,7 @@ mod unix {
         fn step(
             &mut self,
             wire: &mut Wire<'_, '_>,
+            scope: &Scope<'_>,
             runtime: &Runtime,
             ctx: &PluginContext,
             root: &Path,
@@ -854,28 +858,46 @@ mod unix {
                     } else {
                         IDLE_MAX_SLICE_FILES
                     };
-                    let min_files = if lend_gpu { INDEX_BATCH_SIZE } else { 1 };
-                    let target_files = self
-                        .size
-                        .count
-                        .clamp(min_files, max_files)
-                        .min(remaining.unwrap_or(usize::MAX))
-                        .max(1);
-                    let batch_size = target_files.min(INDEX_BATCH_SIZE).max(1);
-                    let steps = target_files.div_ceil(batch_size);
                     let progress = combine(self.progress());
-                    let (step, elapsed) = runtime.daemon.background_inference(
-                        wire,
-                        ctx,
-                        target_files,
-                        progress,
-                        lend_gpu,
-                        |wire, device| {
-                            let start = Instant::now();
-                            let step = wire.index_folders(root, steps, batch_size, device)?;
-                            Ok((step, start.elapsed()))
-                        },
-                    )?;
+                    let (target_files, step, elapsed) = loop {
+                        scope.check()?;
+                        let min_files = if lend_gpu { self.max_batch_size } else { 1 };
+                        let target_files = self
+                            .size
+                            .count
+                            .clamp(min_files, max_files)
+                            .min(remaining.unwrap_or(usize::MAX))
+                            .max(1);
+                        let batch_size = target_files.min(self.max_batch_size).max(1);
+                        let steps = target_files.div_ceil(batch_size);
+                        match runtime.daemon.background_inference(
+                            wire,
+                            ctx,
+                            target_files,
+                            progress,
+                            lend_gpu,
+                            |wire, device| {
+                                let start = Instant::now();
+                                let step = wire.index_folders(root, steps, batch_size, device)?;
+                                Ok((step, start.elapsed()))
+                            },
+                        ) {
+                            Ok((step, elapsed)) => break (target_files, step, elapsed),
+                            Err(error)
+                                if batch_size > 1
+                                    && is_cuda_oom(&error)
+                                    && can_reuse_connection(&error) =>
+                            {
+                                self.max_batch_size = (batch_size / 2).max(1);
+                                self.size.count = self
+                                    .size
+                                    .count
+                                    .min(self.max_batch_size.saturating_mul(4))
+                                    .max(1);
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    };
                     self.refresh_needed |= step.indexed > 0;
                     self.failures.extend(step.errors);
                     let stalled = step.indexed == 0
@@ -948,7 +970,7 @@ mod unix {
                     due: Instant::now() + delay,
                     delay,
                     reason: format!("{error:#}"),
-                    gpu_blocked: error.is::<GpuBlocked>(),
+                    gpu_blocked: error.is::<GpuBlocked>() || is_cuda_oom(error),
                 });
             }
         }
@@ -1055,14 +1077,22 @@ mod unix {
                 }
             }
             let mut reply = if may_infer {
-                runtime.daemon.background_inference(
+                match runtime.daemon.background_inference(
                     wire,
                     ctx,
                     paths.len(),
                     None,
                     lend_gpu,
                     |wire, device| wire.embed_paths(&paths, &known, device),
-                )?
+                ) {
+                    Ok(reply) => reply,
+                    Err(error) => {
+                        if is_cuda_oom(&error) && bulk.path_batch_size.count > 1 {
+                            bulk.path_batch_size.count = (bulk.path_batch_size.count / 2).max(1);
+                        }
+                        return Err(error);
+                    }
+                }
             } else {
                 wire.embed_paths(&paths, &known, "cpu")?
             };

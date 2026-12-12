@@ -1574,20 +1574,43 @@ pub(crate) struct RemoteError {
 }
 
 impl RemoteError {
-    pub fn is_retryable(&self) -> bool {
-        matches!(
-            self.code.as_str(),
-            "timeout"
-                | "timed_out"
-                | "request_timeout"
-                | "deadline_exceeded"
-                | "shutting_down"
-                | "busy"
-                | "gpu_unavailable"
-                | "insufficient_vram"
-                | "gpu_yield_blocked"
-        )
+    /// True when the daemon ran inference and hit a runtime GPU allocation OOM
+    /// where retrying with a smaller batch size can recover (distinct from
+    /// `insufficient_vram`, which is pre-flight admission before batching).
+    pub fn is_cuda_oom(&self) -> bool {
+        if self.code == "insufficient_vram" {
+            return false;
+        }
+        let lower = self.message.to_ascii_lowercase();
+        lower.contains("cuda out of memory")
+            || lower.contains("out of memory")
+            || lower.contains("outofmemoryerror")
+            || lower.contains("cublas_status_alloc_failed")
     }
+
+    pub fn is_retryable(&self) -> bool {
+        self.is_cuda_oom()
+            || matches!(
+                self.code.as_str(),
+                "timeout"
+                    | "timed_out"
+                    | "request_timeout"
+                    | "deadline_exceeded"
+                    | "shutting_down"
+                    | "busy"
+                    | "gpu_unavailable"
+                    | "insufficient_vram"
+                    | "gpu_yield_blocked"
+            )
+    }
+}
+
+pub(crate) fn is_cuda_oom(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<RemoteError>()
+            .is_some_and(RemoteError::is_cuda_oom)
+    })
 }
 
 pub(crate) fn can_reuse_connection(error: &anyhow::Error) -> bool {

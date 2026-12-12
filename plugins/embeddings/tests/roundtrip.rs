@@ -3239,3 +3239,128 @@ fn gpu_blocked_root_keeps_estimate_in_multi_root_progress() {
     assert_eq!(session.activity().progress, Some((1, 6)));
     session.finish();
 }
+
+#[test]
+fn cuda_oom_halves_indexing_batch_size_and_settles_instead_of_failing() {
+    use std::sync::Mutex;
+
+    let folder = tempfile::tempdir().unwrap();
+    let socket = folder.path().join("oom.sock");
+    let root = folder.path().join("media");
+    fs::create_dir(&root).unwrap();
+    let files: Vec<_> = (0..8)
+        .map(|i| {
+            file(
+                &root,
+                &format!("img_{i}.png"),
+                format!("data-{i}").as_bytes(),
+            )
+        })
+        .collect();
+    let seen_batches = Arc::new(Mutex::new(Vec::<u64>::new()));
+    let indexed_paths = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_batches_cb = Arc::clone(&seen_batches);
+    let indexed_paths_cb = Arc::clone(&indexed_paths);
+    let files_cb = files.clone();
+    let _daemon = Mock::start(&socket, move |request| match request["cmd"].as_str() {
+        Some("hello") => hello_v2(),
+        Some("status") => ndjson(json!({
+            "ok": true,
+            "protocol_version": 2,
+            "backend": {"default_layout_space_id": "visual:mean"},
+            "gpu": {
+                "supports_gpu": true,
+                "gpu_resident": true,
+                "driver_vram_free_bytes": 16_000_000_000u64,
+                "peak_vram_mib": 4096,
+                "active_gpu_rpcs": 0,
+                "active_leases": [],
+            },
+            "indexing": {"state": "idle", "roots": [], "requests": []},
+        })),
+        Some("estimate") => {
+            let done = indexed_paths_cb.lock().unwrap().len();
+            ndjson(json!({"pending_files": files_cb.len().saturating_sub(done)}))
+        }
+        Some("index_folders") => {
+            let batch_size = request["batch_size"].as_u64().unwrap();
+            seen_batches_cb.lock().unwrap().push(batch_size);
+            if batch_size > 2 {
+                return remote_error(
+                    "internal_error",
+                    "CUDA out of memory. Tried to allocate 1.2 GiB",
+                );
+            }
+            let mut done = indexed_paths_cb.lock().unwrap();
+            for path in &files_cb {
+                let s = path.to_string_lossy().into_owned();
+                if !done.contains(&s) {
+                    done.push(s);
+                }
+            }
+            ndjson(json!({"state": "idle", "indexed": files_cb.len(), "remaining": 0}))
+        }
+        Some("vectors") => {
+            let done = indexed_paths_cb.lock().unwrap();
+            indexed(
+                done.iter()
+                    .map(|p| {
+                        (
+                            p.clone(),
+                            "image",
+                            "visual",
+                            None,
+                            Some([1.0, 0.0, 0.0, 0.0]),
+                        )
+                    })
+                    .collect(),
+            )
+        }
+        cmd => panic!("unexpected media-index command {cmd:?}"),
+    });
+
+    let mut session = Session::start();
+    session.configure(&socket, json!({"device": "auto", "roots": root}));
+    let batch: Vec<_> = files
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            item(
+                i as u64 + 1,
+                p,
+                true,
+                RepresentationRole::Primary,
+                "image/png",
+            )
+        })
+        .collect();
+    session.send_request(
+        3,
+        ENRICH_BATCH,
+        json!({
+            "enricher_id": "embeddings",
+            "request_id": 3,
+            "session": 1,
+            "items": batch,
+            "control_values": {},
+            "lend_gpu": true,
+            "lend_gpu_epoch": 1,
+        }),
+    );
+    let reply: EnrichBatchResult = session.result(3);
+    assert!(
+        reply
+            .results
+            .iter()
+            .all(|out| out.state == Some(EnricherItemState::Done)),
+        "items should settle after adaptive OOM backoff: {:?}",
+        reply.results
+    );
+    assert_eq!(*seen_batches.lock().unwrap(), vec![8, 4, 2]);
+    let sections_text = serde_json::to_string(&reply.sections).unwrap();
+    assert!(
+        !sections_text.contains("Indexing failed"),
+        "recoverable OOM must not leave root in failed state: {sections_text}"
+    );
+    session.finish();
+}
