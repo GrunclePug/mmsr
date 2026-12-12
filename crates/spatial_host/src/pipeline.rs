@@ -107,6 +107,11 @@ pub struct Pipeline {
     scan_seen: BTreeMap<Origin, BTreeSet<ItemKey>>,
     scan_due: Instant,
     scan_started: bool,
+    /// True once the initial local filesystem scan for the current local
+    /// sources has finished (or when there are no local sources). Subsequent
+    /// periodic rescans reconcile additions/removals without flipping
+    /// `catalog_complete` back to false when nothing changed.
+    initial_scan_complete: bool,
     root_stamps: Vec<Option<SystemTime>>,
     root_check_due: Instant,
     roots_changed: bool,
@@ -123,8 +128,16 @@ pub struct Pipeline {
     sources: BTreeMap<SourceKey, SourceWork>,
     pub source_notices: BTreeMap<(usize, &'static str), Value>,
     layouts: BTreeMap<String, CachedLayout>,
-    enrichment_layout_rev: u64,
-    layout_changes: Option<LayoutChanges>,
+    /// Per-plugin revision bumped when a plugin's own enrichers settle items
+    /// (covering plugin-internal state like embedding vectors that is not in
+    /// `facet_columns`). Scoped per plugin so background enrichment in one
+    /// plugin never forces unrelated layouts to rerun.
+    plugin_layout_rev: BTreeMap<String, u64>,
+    plugin_layout_changes: BTreeMap<String, LayoutChanges>,
+    /// Coalescing window for facet/score enrichment updates. Throttles rapid
+    /// layout updates while facets stream in, without forcing a layout run
+    /// when the active layout's `facets_revision` did not change.
+    facet_layout_changes: Option<LayoutChanges>,
     enrich_columns: BTreeMap<(String, Enricher), EnrichColumn>,
     enrich_idle: BTreeMap<(String, Enricher), EnrichIdle>,
     retry_delay: BTreeMap<(String, Enricher), Duration>,
@@ -587,6 +600,7 @@ impl Pipeline {
             scan_seen: BTreeMap::new(),
             scan_due: Instant::now(),
             scan_started: false,
+            initial_scan_complete: false,
             root_stamps: Vec::new(),
             root_check_due: Instant::now(),
             roots_changed: false,
@@ -603,8 +617,9 @@ impl Pipeline {
             sources: BTreeMap::new(),
             source_notices: BTreeMap::new(),
             layouts: BTreeMap::new(),
-            enrichment_layout_rev: 0,
-            layout_changes: None,
+            plugin_layout_rev: BTreeMap::new(),
+            plugin_layout_changes: BTreeMap::new(),
+            facet_layout_changes: None,
             enrich_columns: BTreeMap::new(),
             enrich_idle: BTreeMap::new(),
             retry_delay: BTreeMap::new(),
@@ -999,6 +1014,7 @@ impl Pipeline {
             self.scan = None;
             self.scan_due = Instant::now();
             self.scan_started = false;
+            self.initial_scan_complete = false;
         }
     }
 
@@ -1026,6 +1042,7 @@ impl Pipeline {
             self.extensions = extensions;
             self.scan_due = Instant::now();
             self.scan = None;
+            self.initial_scan_complete = false;
         }
         let disabled: Vec<_> = self
             .plugins
@@ -1056,6 +1073,7 @@ impl Pipeline {
             self.pending_retry.retain(|(owner, _, _), _| owner != id);
             self.enrich_columns.retain(|(owner, _), _| owner != id);
             self.enrich_idle.retain(|(owner, _), _| owner != id);
+            self.plugin_layout_changes.remove(id);
             for decl in &plugin.manifest.enrichers {
                 self.catalog.withdraw(&enricher(plugin, decl));
             }
@@ -1579,6 +1597,7 @@ impl Pipeline {
                     for (origin, seen) in seen {
                         self.catalog.reconcile(&origin, &seen);
                     }
+                    self.initial_scan_complete = true;
                     self.scan = None;
                     self.scan_due = now + LOCAL_RESCAN;
                     break;
@@ -1591,12 +1610,16 @@ impl Pipeline {
     }
 
     fn start_scan(&mut self) {
-        if self.scheduler.stopped(self.session, "core:scan")
-            || !self
-                .source_specs
-                .values()
-                .any(|(_, entry)| entry.plugin_id == LOCAL_FS)
-        {
+        let has_local_sources = self
+            .source_specs
+            .values()
+            .any(|(_, entry)| entry.plugin_id == LOCAL_FS);
+        if !has_local_sources {
+            self.scan_started = true;
+            self.initial_scan_complete = true;
+            return;
+        }
+        if self.scheduler.stopped(self.session, "core:scan") {
             self.scan_started = true;
             return;
         }
@@ -2292,7 +2315,7 @@ impl Pipeline {
 
     fn discovery_active(&self) -> bool {
         !self.scan_started
-            || self.scan.is_some()
+            || (self.scan.is_some() && !self.initial_scan_complete)
             || self.source_specs.iter().any(|(key, (_, entry))| {
                 entry.plugin_id != LOCAL_FS
                     && self.plugins.get(&entry.plugin_id).is_some_and(|plugin| {
@@ -2316,7 +2339,10 @@ impl Pipeline {
     }
 
     pub fn ingest_active(&self) -> bool {
-        self.discovery_active() || !self.enrichment.is_empty() || !self.fetches.is_empty()
+        self.discovery_active()
+            || self.scan.is_some()
+            || !self.enrichment.is_empty()
+            || !self.fetches.is_empty()
     }
 
     pub fn layout_handoff_pending(&self, previous_layout: &str) -> bool {
@@ -2419,8 +2445,19 @@ impl Pipeline {
         for retry in self.pending_retry.values() {
             consider(retry.due);
         }
+        let active_layout = self.active_layout();
+        if let Some((plugin, _)) = self.layout_plugin(&active_layout) {
+            let plugin_id = plugin.id.to_string();
+            if let Some(changes) = self
+                .plugin_layout_changes
+                .get(&plugin_id)
+                .filter(|changes| !changes.ids.is_empty())
+            {
+                consider(changes.due);
+            }
+        }
         if let Some(changes) = self
-            .layout_changes
+            .facet_layout_changes
             .as_ref()
             .filter(|changes| !changes.ids.is_empty())
         {
@@ -2665,17 +2702,32 @@ impl Pipeline {
             let count = self.sources.get(key).map_or(0, |work| work.warnings.len());
             *source_warnings.entry(origin.plugin_id.clone()).or_default() += count;
         }
+        let plugin_id = plugin.id.to_string();
         if self.scheduler.stopped(self.session, &task_id) && submit.is_none() {
             return;
         }
+        let now = Instant::now();
+        let change_threshold = (self.catalog.len() / 20).max(256);
+        let plugin_throttled = self
+            .plugin_layout_changes
+            .get(&plugin_id)
+            .is_some_and(|changes| {
+                !changes.ids.is_empty() && changes.ids.len() < change_threshold && changes.due > now
+            });
+        let plugin_changes_ready =
+            self.plugin_layout_changes
+                .get(&plugin_id)
+                .is_some_and(|changes| {
+                    !changes.ids.is_empty()
+                        && (changes.ids.len() >= change_threshold || changes.due <= now)
+                });
+        let facet_throttled = self.facet_layout_changes.as_ref().is_some_and(|changes| {
+            !changes.ids.is_empty() && changes.ids.len() < change_threshold && changes.due > now
+        });
         if self.layouts.contains_key(&id)
             && submit.is_none()
             && !run_now
-            && self.layout_changes.as_ref().is_some_and(|changes| {
-                !changes.ids.is_empty()
-                    && changes.ids.len() < (self.catalog.len() / 20).max(256)
-                    && changes.due > Instant::now()
-            })
+            && (plugin_throttled || (facet_throttled && !plugin_changes_ready))
             && self
                 .last_layout_request
                 .as_ref()
@@ -2686,17 +2738,18 @@ impl Pipeline {
         {
             return;
         }
-        let changes_pending = self
-            .layout_changes
-            .as_ref()
+        let plugin_changes_pending = self
+            .plugin_layout_changes
+            .get(&plugin_id)
             .is_some_and(|changes| !changes.ids.is_empty());
-        let enrichment_rev = self.enrichment_layout_rev + u64::from(changes_pending);
+        let plugin_enrichment_rev = self.plugin_layout_rev.get(&plugin_id).copied().unwrap_or(0)
+            + u64::from(plugin_changes_pending);
         let request_inputs = (
             &request_key,
             &catalog_id,
             catalog_complete,
             &source_warnings,
-            enrichment_rev,
+            plugin_enrichment_rev,
         );
         let dirty_key = signature(&(
             self.catalog.output_revision,
@@ -2714,6 +2767,11 @@ impl Pipeline {
                     observed == &dirty_key && self.layout_attempt.as_ref() == Some(revision)
                 })
         {
+            if !facet_throttled {
+                if let Some(changes) = &mut self.facet_layout_changes {
+                    changes.ids.clear();
+                }
+            }
             self.complete_layout();
             return;
         }
@@ -2751,6 +2809,11 @@ impl Pipeline {
         ));
         let layout_input_rev = Some((dirty_key, signature.clone()));
         if !superseded_by_submit && !run_now && self.layout_attempt.as_ref() == Some(&signature) {
+            if !facet_throttled {
+                if let Some(changes) = &mut self.facet_layout_changes {
+                    changes.ids.clear();
+                }
+            }
             self.layout_input_rev = layout_input_rev;
             self.complete_layout();
             return;
@@ -2783,7 +2846,6 @@ impl Pipeline {
             limit,
             place_score_channel,
         };
-        let plugin_id = plugin.id.to_string();
         let slices = first_page.then(|| LayoutSlices {
             plugin_id: plugin_id.clone(),
             params: LayoutProjectParams {
@@ -2818,9 +2880,15 @@ impl Pipeline {
             }
             return;
         };
-        if let Some(changes) = &mut self.layout_changes {
+        if let Some(changes) = self.plugin_layout_changes.get_mut(&plugin_id) {
             if !changes.ids.is_empty() {
-                self.enrichment_layout_rev += 1;
+                *self.plugin_layout_rev.entry(plugin_id.clone()).or_default() += 1;
+                changes.ids.clear();
+                changes.delay = (changes.delay * 2).min(Duration::from_secs(10));
+            }
+        }
+        if let Some(changes) = &mut self.facet_layout_changes {
+            if !changes.ids.is_empty() {
                 changes.ids.clear();
                 changes.delay = (changes.delay * 2).min(Duration::from_secs(10));
             }
@@ -4019,19 +4087,33 @@ impl Pipeline {
                         && !plugin.manifest.layouts.is_empty();
                     if self.catalog.settle(enricher, output) {
                         settled_in_batch += 1;
-                        if self
-                            .catalog
-                            .item(id)
-                            .is_some_and(|item| item.facet_rev != old_facet_rev)
-                            || placed_by_plugin
-                            || !scores.is_empty()
-                        {
-                            let changes =
-                                self.layout_changes.get_or_insert_with(|| LayoutChanges {
+                        if placed_by_plugin {
+                            let changes = self
+                                .plugin_layout_changes
+                                .entry(plugin_id.clone())
+                                .or_insert_with(|| LayoutChanges {
                                     ids: BTreeSet::new(),
                                     due: now,
                                     delay: PENDING_RETRY_DELAY,
                                 });
+                            if changes.ids.is_empty() {
+                                changes.due = now + changes.delay;
+                            }
+                            changes.ids.insert(id);
+                        }
+                        if self
+                            .catalog
+                            .item(id)
+                            .is_some_and(|item| item.facet_rev != old_facet_rev)
+                            || !scores.is_empty()
+                        {
+                            let changes =
+                                self.facet_layout_changes
+                                    .get_or_insert_with(|| LayoutChanges {
+                                        ids: BTreeSet::new(),
+                                        due: now,
+                                        delay: PENDING_RETRY_DELAY,
+                                    });
                             if changes.ids.is_empty() {
                                 changes.due = now + changes.delay;
                             }
@@ -6536,7 +6618,7 @@ label = "Example"
             ("builtin:fixture".to_owned(), enricher, 1),
             PendingRetry { due: past },
         );
-        pipeline.layout_changes = Some(LayoutChanges {
+        pipeline.facet_layout_changes = Some(LayoutChanges {
             ids: BTreeSet::from([1]),
             due: past,
             delay: PENDING_RETRY_DELAY,
@@ -6690,6 +6772,341 @@ label = "Example"
         assert!(
             summary.tasks.iter().all(|task| task.id != task_id),
             "finished GPU enricher must stay hidden after completion: {summary:?}"
+        );
+    }
+
+    fn test_layout_plugin(dir: &Path, id: &str, manifest_toml: &str) -> Plugin {
+        let manifest = spatial_plugin_protocol::PluginManifest::parse_toml(manifest_toml).unwrap();
+        let cid = CanonicalPluginId::builtin(id).unwrap();
+        let alias = spatial_plugin_protocol::PluginAlias::assign(id, &cid, |_| false);
+        Plugin {
+            id: cid,
+            alias,
+            dir: dir.to_path_buf(),
+            data_dir: dir.to_path_buf(),
+            manifest,
+            enabled: true,
+            settings: ControlValues::new(),
+            config_rev: 1,
+            worker_gen: 1,
+            status: spatial_api::PluginStatus::Running,
+            message: None,
+        }
+    }
+
+    #[test]
+    fn periodic_local_rescan_without_changes_does_not_retrigger_layout() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (mut pipeline, _ids) = camera_fixture(scratch.path(), 2, 1, ControlValues::new(), 2);
+        let shapes = test_layout_plugin(
+            scratch.path(),
+            "shapes",
+            "id = \"shapes\"\nname = \"Shapes\"\ndescription = \"test\"\nversion = \"0.1.0\"\n\
+             runtime = \"rust\"\nentry = \"worker\"\nhost_api = \"^1\"\ncache_version = \"1\"\n\
+             [[layouts]]\nid = \"shapes\"\nlabel = \"Shapes\"\nfacet_inputs = [\"std.path\"]\n",
+        );
+        let shapes_layout_id = shapes.layout_id(&shapes.manifest.layouts[0].id);
+        pipeline.plugins.clear();
+        pipeline.plugins.insert(shapes.id.to_string(), shapes);
+        pipeline
+            .values
+            .insert(LAYOUT.into(), ControlValue::Text(shapes_layout_id.clone()));
+        pipeline.scan_started = true;
+        pipeline.initial_scan_complete = true;
+
+        // First poll starts the initial layout and records `layout_attempt` and
+        // `layout_input_rev` for the settled inputs; finish it before rescanning.
+        pipeline.poll_layout();
+        let settled_attempt = pipeline
+            .layout_attempt
+            .clone()
+            .expect("initial layout attempt recorded");
+        assert!(!pipeline.discovery_active());
+        pipeline.pending_layout = None;
+        pipeline
+            .scheduler
+            .finished(pipeline.session, &layout_task(&shapes_layout_id));
+
+        // Simulate a 30s periodic local rescan starting and finishing with the
+        // exact same files (no additions, removals, or modifications).
+        let origin = pipeline.source_specs.values().next().unwrap().0.clone();
+        let media = scratch.path().join("media");
+        let existing_items: Vec<SourceItem> = (0..2)
+            .map(|index| {
+                core_builtin::source_item(&media.join(format!("{index:03}.png")), &BTreeSet::new())
+                    .unwrap()
+            })
+            .collect();
+        let (tx, rx) = mpsc::sync_channel(8);
+        pipeline.scan = Some(Scan {
+            rx,
+            cancelled: Arc::new(AtomicBool::new(false)),
+        });
+        assert!(
+            !pipeline.discovery_active(),
+            "periodic rescan after initial discovery must not flip discovery_active"
+        );
+        assert!(
+            pipeline.ingest_active(),
+            "periodic rescan still keeps ingest_active true so large additions coalesce publications"
+        );
+        pipeline.poll_layout();
+        assert_eq!(
+            pipeline.layout_attempt.as_deref(),
+            Some(settled_attempt.as_str())
+        );
+        assert!(
+            pipeline.pending_layout.is_none(),
+            "starting a periodic rescan must not launch Updating layout"
+        );
+
+        tx.send(ScanEvent::Items(origin, existing_items)).unwrap();
+        tx.send(ScanEvent::Complete).unwrap();
+        pipeline.poll_scan(Instant::now());
+        assert!(pipeline.scan.is_none());
+        assert!(!pipeline.ingest_active());
+        pipeline.poll_layout();
+        assert_eq!(
+            pipeline.layout_attempt.as_deref(),
+            Some(settled_attempt.as_str()),
+            "no-op periodic rescan must not invalidate the settled layout signature"
+        );
+        assert!(
+            pipeline.pending_layout.is_none(),
+            "finishing a no-op periodic rescan must not launch Updating layout"
+        );
+        assert!(
+            pipeline
+                .scheduler
+                .summary(pipeline.session)
+                .tasks
+                .iter()
+                .all(|task| task.label != "Updating layout"),
+            "no spurious Updating layout task should appear on a no-op rescan"
+        );
+
+        // When a periodic rescan actually removes files, layout DOES update.
+        let (tx, rx) = mpsc::sync_channel(4);
+        pipeline.scan = Some(Scan {
+            rx,
+            cancelled: Arc::new(AtomicBool::new(false)),
+        });
+        tx.send(ScanEvent::Complete).unwrap();
+        pipeline.poll_scan(Instant::now());
+        pipeline.poll_layout();
+        assert_ne!(
+            pipeline.layout_attempt.as_deref(),
+            Some(settled_attempt.as_str()),
+            "a rescan that actually removes files must trigger a real layout update"
+        );
+    }
+
+    #[test]
+    fn unrelated_enrichment_does_not_retrigger_active_layout_but_owned_enrichment_does() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (mut pipeline, ids) = camera_fixture(scratch.path(), 2, 1, ControlValues::new(), 2);
+        let shapes = test_layout_plugin(
+            scratch.path(),
+            "shapes",
+            "id = \"shapes\"\nname = \"Shapes\"\ndescription = \"test\"\nversion = \"0.1.0\"\n\
+             runtime = \"rust\"\nentry = \"worker\"\nhost_api = \"^1\"\ncache_version = \"1\"\n\
+             [[layouts]]\nid = \"shapes\"\nlabel = \"Shapes\"\nfacet_inputs = [\"std.path\"]\n",
+        );
+        let embeddings = test_layout_plugin(
+            scratch.path(),
+            "embeddings",
+            "id = \"embeddings\"\nname = \"Embeddings\"\ndescription = \"test\"\nversion = \"0.1.0\"\n\
+             runtime = \"rust\"\nentry = \"worker\"\nhost_api = \"^1\"\ncache_version = \"1\"\n\
+             [[enrichers]]\nid = \"embeddings\"\nresources = \"gpu\"\n\
+             [[enrichers.accepts]]\nrole = \"primary\"\nmime = [\"image/*\"]\naccess = [\"file_path\"]\n\
+             [[layouts]]\nid = \"embeddings\"\nlabel = \"Embeddings\"\nfacet_inputs = []\n",
+        );
+        let shapes_id = shapes.layout_id(&shapes.manifest.layouts[0].id);
+        let embeddings_id = embeddings.layout_id(&embeddings.manifest.layouts[0].id);
+        let emb_decl = embeddings.manifest.enrichers[0].clone();
+        let emb_target = enricher(&embeddings, &emb_decl);
+        let emb_plugin_key = embeddings.id.to_string();
+        pipeline.plugins.clear();
+        pipeline.plugins.insert(shapes.id.to_string(), shapes);
+        pipeline
+            .plugins
+            .insert(emb_plugin_key.clone(), embeddings.clone());
+        pipeline
+            .values
+            .insert(LAYOUT.into(), ControlValue::Text(shapes_id.clone()));
+        pipeline.scan_started = true;
+        pipeline.initial_scan_complete = true;
+
+        // Settle the initial shapes layout attempt.
+        pipeline.poll_layout();
+        let settled_shapes = pipeline
+            .layout_attempt
+            .clone()
+            .expect("shapes layout attempt recorded");
+        pipeline.pending_layout = None;
+        pipeline
+            .scheduler
+            .finished(pipeline.session, &layout_task(&shapes_id));
+
+        // Embeddings enriches an item and also emits an unrelated facet (`exif.lens`)
+        // that `shapes` does not consume.
+        let controls = pipeline.enrich_controls(&embeddings, None);
+        let item_id = ids[0];
+        let item = pipeline.catalog.item(item_id).unwrap();
+        let (gen, poison_gen) = input_gens(&embeddings, &emb_decl, &emb_target, item, &controls);
+        let fence = Fence {
+            request_id: 1,
+            gen: gen.clone(),
+            repr_index: 0,
+            stamp: None,
+        };
+        assert!(pipeline.catalog.begin(item_id, &emb_target, fence.clone()));
+        let permit = pipeline
+            .scheduler
+            .try_permit(
+                pipeline.session,
+                "embeddings:embeddings",
+                "Embeddings",
+                Lane::Gpu,
+                1,
+            )
+            .unwrap();
+        let mut attributes = BTreeMap::new();
+        attributes.insert("exif.lens".into(), FacetValue::Text("50mm".into()));
+        let work = EnrichWork {
+            permit,
+            call: PendingCall::mock_settled(),
+            fences: BTreeMap::from([(item_id, (fence.clone(), poison_gen))]),
+            generation: embeddings.worker_gen,
+            submit: None,
+            lend_gpu_epoch: 1,
+        };
+        pipeline.finish_enrichment(
+            &(emb_plugin_key.clone(), emb_target),
+            work,
+            Ok(EnrichBatchResult {
+                results: vec![spatial_plugin_protocol::EnrichItemOutput {
+                    item_id,
+                    request_id: fence.request_id,
+                    gen: fence.gen,
+                    state: Some(EnricherItemState::Done),
+                    attributes,
+                    representations: Vec::new(),
+                    scores: BTreeMap::new(),
+                    background_pending: false,
+                }],
+                ..Default::default()
+            }),
+        );
+
+        // Expire the coalescing window and re-poll while `shapes` is active.
+        let past = Instant::now() - Duration::from_secs(1);
+        if let Some(changes) = pipeline.plugin_layout_changes.get_mut(&emb_plugin_key) {
+            changes.due = past;
+        }
+        if let Some(changes) = &mut pipeline.facet_layout_changes {
+            changes.due = past;
+        }
+        pipeline.poll_layout();
+        assert_eq!(
+            pipeline.layout_attempt.as_deref(),
+            Some(settled_shapes.as_str()),
+            "unrelated embeddings enrichment and unused facets must not rerun shapes layout"
+        );
+        assert!(
+            pipeline.pending_layout.is_none(),
+            "unrelated enrichment must not start an Updating layout task for shapes"
+        );
+        assert!(
+            pipeline
+                .plugin_layout_changes
+                .get(&emb_plugin_key)
+                .is_some_and(|changes| !changes.ids.is_empty()),
+            "embeddings' own pending layout change must remain queued until embeddings runs"
+        );
+        assert!(
+            pipeline
+                .facet_layout_changes
+                .as_ref()
+                .is_some_and(|changes| changes.ids.is_empty()),
+            "evaluated no-op facet changes must be drained so no dead timer remains"
+        );
+
+        // Switching to `embeddings` consumes its queued plugin enrichment and
+        // bumps its plugin-scoped revision.
+        pipeline
+            .values
+            .insert(LAYOUT.into(), ControlValue::Text(embeddings_id));
+        pipeline.poll_layout();
+        assert_eq!(
+            pipeline.plugin_layout_rev.get(&emb_plugin_key).copied(),
+            Some(1),
+            "active layout owning the enricher must consume its plugin enrichment update"
+        );
+    }
+
+    #[test]
+    fn stopping_first_scan_and_changing_extensions_preserve_initial_discovery() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (mut pipeline, _) = camera_fixture(scratch.path(), 2, 1, ControlValues::new(), 2);
+
+        // Pause `core:scan` before the initial walk runs: discovery must not
+        // hang while stopped, nor mark `initial_scan_complete` prematurely.
+        pipeline.scheduler.waiting(
+            pipeline.session,
+            "core:scan",
+            "Scanning files",
+            Lane::Scan,
+            "Waiting",
+        );
+        assert!(pipeline.scheduler.control(
+            pipeline.session,
+            "core:scan",
+            spatial_api::TaskControlAction::Cancel,
+        ));
+        pipeline.scan_started = false;
+        pipeline.initial_scan_complete = false;
+        pipeline.start_scan();
+        assert!(pipeline.scan_started);
+        assert!(
+            !pipeline.initial_scan_complete,
+            "stopping core:scan before the first walk must not mark initial_scan_complete"
+        );
+        assert!(
+            !pipeline.discovery_active(),
+            "a stopped scan with no active walker must not block discovery_active"
+        );
+
+        // Once resumed, the real first walk runs with discovery_active == true
+        // until ScanEvent::Complete arrives.
+        assert!(pipeline.scheduler.control(
+            pipeline.session,
+            "core:scan",
+            spatial_api::TaskControlAction::Resume,
+        ));
+        let (tx, rx) = mpsc::sync_channel(4);
+        pipeline.scan = Some(Scan {
+            rx,
+            cancelled: Arc::new(AtomicBool::new(false)),
+        });
+        assert!(
+            pipeline.discovery_active(),
+            "resuming the stopped initial scan must report discovery_active while walking"
+        );
+        tx.send(ScanEvent::Complete).unwrap();
+        pipeline.poll_scan(Instant::now());
+        assert!(pipeline.initial_scan_complete);
+        assert!(!pipeline.discovery_active());
+
+        // Changing accepted plugin extensions forces a full rescan and resets
+        // `initial_scan_complete` so partial additions are not presented as
+        // `catalog_complete: true`.
+        pipeline.extensions.insert("webp".into());
+        pipeline.plugins_rev = pipeline.supervisor.plugins_rev().wrapping_sub(1);
+        pipeline.refresh_plugins();
+        assert!(
+            !pipeline.initial_scan_complete,
+            "accepted extension changes must reset initial_scan_complete for the forced rescan"
         );
     }
 }
