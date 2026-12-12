@@ -65,8 +65,8 @@ mod unix {
 
     use super::*;
     use crate::client::{
-        can_reuse_connection, is_cuda_oom, is_retryable, DaemonIdentity, GpuBlocked, RemoteError,
-        RootPending, Row, Rows, Scope, Wire,
+        can_reuse_connection, is_cuda_oom, is_retryable, DaemonIdentity, EstimateTotals,
+        GpuBlocked, RemoteError, RootPending, Row, Rows, RunTelemetry, Scope, Wire,
     };
     use crate::store::{
         distinct_space, lock_cancellable, similarity, SearchPath, StoredItem, Vector,
@@ -79,6 +79,14 @@ mod unix {
     /// Starting GPU indexing batch size; adapts downward (`8 -> 4 -> 2 -> 1`) if
     /// media-index reports CUDA OOM while sharing VRAM with the viewer.
     const INDEX_BATCH_SIZE: usize = 8;
+    /// Roots with more than this many pending files run continuously with
+    /// `wait=false` while `lend_gpu` is enabled so GPU utilization stays flat.
+    const BACKGROUND_INDEX_THRESHOLD: usize = 32;
+    /// Starting batch size for continuous `wait=false` GPU indexing (`32 -> 16 -> ... -> 1`).
+    const BACKGROUND_BATCH_SIZE: usize = 32;
+    const BACKGROUND_POLL_INTERVAL: Duration = Duration::from_secs(1);
+    const BACKGROUND_POLL_BUDGET: Duration = Duration::from_secs(3);
+    const POLL_SLICE: Duration = Duration::from_millis(50);
     const IDLE_MAX_SLICE_FILES: usize = 64;
     const LEND_GPU_MAX_SLICE_FILES: usize = 256;
     const LEND_GPU_MIN_SLICE_TIME: Duration = Duration::from_secs(8);
@@ -298,6 +306,10 @@ mod unix {
 
     struct IndexSnapshot {
         rows: Rows,
+        /// Incremental `vectors(since=...)` watermark returned by media-index.
+        vectors_cursor: Option<f64>,
+        /// Monotonic deletion/prune generation returned by media-index.
+        vectors_generation: Option<u64>,
         /// Session id for which `delivered` tracks already-returned cached rows.
         delivered_session: u64,
         /// Paths whose current cached row was already delivered to the current session.
@@ -308,7 +320,13 @@ mod unix {
         phase: IndexPhase,
         size: SliceSize,
         max_batch_size: usize,
+        background_batch_size: usize,
         remaining: Option<usize>,
+        estimate_totals: Option<EstimateTotals>,
+        telemetry: Option<RunTelemetry>,
+        started_background_job: bool,
+        background_request_id: Option<serde_json::Value>,
+        paused_by_us: bool,
         last_attempt: Option<Instant>,
         last_refresh: Option<Instant>,
         refresh_needed: bool,
@@ -423,14 +441,42 @@ mod unix {
         results: &mut [Outcome],
         sections: &mut Vec<serde_json::Value>,
     ) -> Result<()> {
+        let _enrich_guard = runtime.daemon.enter_enrich();
         let mut bulk = lock_cancellable(&runtime.bulk, || scope.check())?;
+        if runtime.daemon.take_watchdog_paused() {
+            for snapshot in bulk.indexed.values_mut() {
+                if snapshot.started_background_job {
+                    snapshot.started_background_job = false;
+                    snapshot.paused_by_us = true;
+                    snapshot.phase = IndexPhase::Paused;
+                }
+            }
+        }
         let mut root_failure_reported = false;
         let result = runtime.daemon.with_bulk(scope, |wire| {
             if bulk.identity.as_ref() != Some(wire.identity()) {
+                runtime.daemon.disarm_background_watchdog();
+                runtime.daemon.gpu.release_background_borrow(ctx);
                 *bulk = BulkState {
                     identity: Some(wire.identity().clone()),
                     ..BulkState::default()
                 };
+            }
+            if !params.lend_gpu {
+                let mut had_background = false;
+                for snapshot in bulk.indexed.values_mut() {
+                    if snapshot.started_background_job {
+                        had_background = true;
+                        snapshot.started_background_job = false;
+                        snapshot.paused_by_us = true;
+                        snapshot.phase = IndexPhase::Paused;
+                    }
+                }
+                if had_background {
+                    let _ = wire.pause_and_wait_quiet();
+                    runtime.daemon.disarm_background_watchdog();
+                    runtime.daemon.gpu.release_background_borrow(ctx);
+                }
             }
             let roots = if inputs.iter().any(|input| input.local_primary) {
                 let configured = runtime
@@ -534,8 +580,14 @@ mod unix {
             }
 
             // Give one root a slice per batch, rotating among the roots with work.
+            // If one root currently owns the continuous background job, keep polling
+            // it until it finishes or pauses so roots never contend on one borrow.
             // Roots that already have loaded vectors matching undelivered items in
             // this batch settle those items immediately without blocking on daemon RPCs.
+            let active_background_root = bulk
+                .indexed
+                .iter()
+                .find_map(|(root, snap)| snap.started_background_job.then(|| root.clone()));
             let next_root = persistent
                 .iter()
                 .filter(|(root, items)| {
@@ -553,15 +605,24 @@ mod unix {
                     })
                 })
                 .min_by_key(|(root, _)| {
-                    bulk.indexed
-                        .get(**root)
-                        .and_then(|snapshot| snapshot.last_attempt)
+                    let is_active = active_background_root
+                        .as_ref()
+                        .is_some_and(|active| active == **root);
+                    (
+                        !is_active,
+                        bulk.indexed
+                            .get(**root)
+                            .and_then(|snapshot| snapshot.last_attempt),
+                    )
                 })
                 .map(|(root, _)| *root);
             let mut index_error = None;
             if let Some(root) = next_root {
-                // Sum progress from all other known roots so multi-root activity
-                // reports stay aggregate instead of alternating per root.
+                let other_owns_background = active_background_root
+                    .as_ref()
+                    .is_some_and(|active| active != root);
+                // Sum progress and telemetry from all other known roots so multi-root
+                // activity reports stay aggregate instead of alternating per root.
                 let other_progress = bulk
                     .indexed
                     .iter()
@@ -573,6 +634,12 @@ mod unix {
                             acc_total.saturating_add(total),
                         )
                     });
+                let other_telemetry: Vec<RunTelemetry> = bulk
+                    .indexed
+                    .iter()
+                    .filter(|(other, _)| *other != root)
+                    .filter_map(|(_, snap)| snap.telemetry.clone())
+                    .collect();
                 let snapshot = bulk
                     .indexed
                     .entry(root.clone())
@@ -603,7 +670,9 @@ mod unix {
                         root,
                         items,
                         params.lend_gpu,
+                        other_owns_background,
                         other_progress,
+                        &other_telemetry,
                     )
                     .err();
                 scope.check()?;
@@ -715,6 +784,8 @@ mod unix {
         fn new() -> Self {
             Self {
                 rows: BTreeMap::new(),
+                vectors_cursor: None,
+                vectors_generation: None,
                 delivered_session: 0,
                 delivered: BTreeSet::new(),
                 started: SystemTime::now(),
@@ -723,7 +794,13 @@ mod unix {
                 phase: IndexPhase::Indexing,
                 size: SliceSize::default(),
                 max_batch_size: INDEX_BATCH_SIZE,
+                background_batch_size: BACKGROUND_BATCH_SIZE,
                 remaining: None,
+                estimate_totals: None,
+                telemetry: None,
+                started_background_job: false,
+                background_request_id: None,
+                paused_by_us: false,
                 last_attempt: None,
                 last_refresh: None,
                 refresh_needed: true,
@@ -731,6 +808,67 @@ mod unix {
                 last_lend_epoch: 0,
                 was_lending: false,
             }
+        }
+
+        fn refresh_vectors(
+            &mut self,
+            wire: &mut Wire<'_, '_>,
+            root: &str,
+            force_full: bool,
+        ) -> Result<()> {
+            let since = (!force_full && self.last_refresh.is_some())
+                .then_some(self.vectors_cursor)
+                .flatten();
+            let mut page = wire.vectors_since(root, since)?;
+            if page.incremental
+                && self.vectors_generation.is_some()
+                && page.generation != self.vectors_generation
+            {
+                page = wire.vectors_since(root, None)?;
+            }
+            if page.incremental {
+                for (path, row) in page.rows {
+                    self.rows.insert(path.clone(), row);
+                    self.delivered.remove(&path);
+                    self.failures.remove(&path);
+                }
+            } else {
+                self.rows = page.rows;
+                self.delivered.retain(|path| self.rows.contains_key(path));
+                self.failures
+                    .retain(|path, _| !self.rows.contains_key(path));
+            }
+            if let Some(cursor) = page.cursor {
+                self.vectors_cursor = Some(cursor);
+            }
+            if let Some(generation) = page.generation {
+                self.vectors_generation = Some(generation);
+            }
+            self.last_refresh = Some(Instant::now());
+            self.refresh_needed = false;
+            Ok(())
+        }
+
+        fn apply_failures(&mut self) {
+            for (path, reason) in &self.failures {
+                self.rows
+                    .entry(path.clone())
+                    .or_insert_with(|| Row::Failed(reason.clone()));
+            }
+        }
+
+        fn mark_telemetry_complete(&mut self) {
+            if let Some(telemetry) = &mut self.telemetry {
+                telemetry.eta_seconds = None;
+                for detail in &mut telemetry.details {
+                    detail.done_count = detail.total_count;
+                    detail.done_bytes = detail.total_bytes;
+                }
+            }
+        }
+
+        fn combined_telemetry(&self, other: &[RunTelemetry]) -> Option<RunTelemetry> {
+            RunTelemetry::merge(other.iter().chain(self.telemetry.iter()))
         }
 
         fn has_undelivered_rows(&self, inputs: &[&Input]) -> bool {
@@ -769,7 +907,9 @@ mod unix {
                 self.observed.remove(&input.path);
             }
             self.started = SystemTime::now();
+            self.vectors_cursor = None;
             self.remaining = None;
+            self.estimate_totals = None;
             self.refresh_needed = true;
             self.retry = None;
             if self.phase.settled() {
@@ -787,7 +927,9 @@ mod unix {
             root: &Path,
             inputs: &[&Input],
             lend_gpu: bool,
+            other_owns_background: bool,
             other_progress: (u64, u64),
+            other_telemetry: &[RunTelemetry],
         ) -> Result<()> {
             let combine = |own: Option<(u64, u64)>| {
                 own.map(|(done, total)| {
@@ -799,25 +941,173 @@ mod unix {
             };
             let root = root.to_str().context("Indexed root is not UTF-8")?;
             if runtime.config.auto_index == "off" {
-                self.rows = wire.vectors(root)?;
-                self.last_refresh = Some(Instant::now());
-                self.refresh_needed = false;
+                self.refresh_vectors(wire, root, false)?;
                 self.remaining = Some(0);
                 self.phase = IndexPhase::Complete;
                 self.retry = None;
-                runtime.daemon.index_progress(ctx, combine(self.progress()));
+                self.mark_telemetry_complete();
+                let telemetry = self.combined_telemetry(other_telemetry);
+                runtime
+                    .daemon
+                    .index_progress(ctx, combine(self.progress()), telemetry.as_ref());
                 return Ok(());
             }
             // Only call `estimate` (a full directory walk in media-index) when the
-            // remaining count is unknown; subsequent slices track `step.remaining`.
+            // remaining count is unknown; subsequent slices track `step.remaining`
+            // or live `status.indexing.requests[]` progress.
             let estimate = wire.is_v2() && self.remaining.is_none();
-            let follow_job = self.retry.is_some()
+            let follow_job = self.started_background_job
+                || self.retry.is_some()
                 || matches!(self.phase, IndexPhase::Paused | IndexPhase::Running);
-            let next_phase = match wire.pending_files(root, estimate, follow_job)? {
-                RootPending::Paused => IndexPhase::Paused,
-                RootPending::Running => IndexPhase::Running,
-                RootPending::Failed(reason) => IndexPhase::Failed(reason),
+            let check = match wire.pending_files_with_telemetry(
+                root,
+                estimate,
+                follow_job,
+                self.estimate_totals.as_ref(),
+                self.background_request_id.as_ref(),
+            ) {
+                Ok(check) => check,
+                Err(error) => {
+                    if self.started_background_job {
+                        if can_reuse_connection(&error) {
+                            let _ = wire.pause_and_wait_quiet();
+                        } else {
+                            runtime.daemon.pause_background_best_effort();
+                        }
+                        self.started_background_job = false;
+                        self.paused_by_us = true;
+                        self.phase = IndexPhase::Paused;
+                        runtime.daemon.disarm_background_watchdog();
+                        runtime.daemon.gpu.release_background_borrow(ctx);
+                    }
+                    return Err(error);
+                }
+            };
+            if let Some(totals) = check.estimate_totals {
+                self.estimate_totals = Some(totals);
+            }
+            if let Some(telemetry) = check.telemetry {
+                self.telemetry = Some(telemetry);
+            } else if check.scanning {
+                if let Some(telemetry) = &mut self.telemetry {
+                    telemetry.eta_seconds = None;
+                }
+            }
+            if let Some(run_remaining) = check.run_remaining {
+                self.remaining = Some(run_remaining);
+            }
+            if !check.failed_paths.is_empty() {
+                self.failures.extend(check.failed_paths);
+            }
+            let next_phase = match check.pending {
+                RootPending::Paused => {
+                    if self.paused_by_us
+                        && lend_gpu
+                        && !other_owns_background
+                        && !runtime.daemon.is_closing()
+                        && wire.is_v2()
+                        && runtime.config.device != "cpu"
+                    {
+                        let telemetry = self.combined_telemetry(other_telemetry);
+                        runtime.daemon.prepare_background_gpu(
+                            wire,
+                            ctx,
+                            combine(self.progress()),
+                            telemetry.as_ref(),
+                        )?;
+                        match wire.resume_indexing_background() {
+                            Ok(start) => {
+                                self.paused_by_us = false;
+                                if let Some(req) = start.request {
+                                    self.background_request_id = Some(req);
+                                }
+                                if matches!(start.state.as_str(), "running" | "waiting") {
+                                    self.started_background_job = true;
+                                    self.phase = IndexPhase::Running;
+                                    self.retry = None;
+                                    runtime.daemon.arm_background_watchdog(ctx);
+                                    return self.poll_background_job(
+                                        wire,
+                                        scope,
+                                        runtime,
+                                        ctx,
+                                        root,
+                                        inputs,
+                                        other_progress,
+                                        other_telemetry,
+                                    );
+                                }
+                                runtime.daemon.disarm_background_watchdog();
+                                runtime.daemon.gpu.release_background_borrow(ctx);
+                                self.refresh_needed = true;
+                                IndexPhase::Indexing
+                            }
+                            Err(error) => {
+                                if !can_reuse_connection(&error) {
+                                    runtime.daemon.pause_background_best_effort();
+                                } else {
+                                    let _ = wire.pause_and_wait_quiet();
+                                }
+                                runtime.daemon.disarm_background_watchdog();
+                                runtime.daemon.gpu.release_background_borrow(ctx);
+                                return Err(error);
+                            }
+                        }
+                    } else {
+                        if self.started_background_job {
+                            self.started_background_job = false;
+                            runtime.daemon.disarm_background_watchdog();
+                            runtime.daemon.gpu.release_background_borrow(ctx);
+                        }
+                        IndexPhase::Paused
+                    }
+                }
+                RootPending::Running => {
+                    if self.started_background_job && lend_gpu {
+                        let telemetry = self.combined_telemetry(other_telemetry);
+                        runtime.daemon.gpu.update_background_borrow(
+                            ctx,
+                            combine(self.progress()),
+                            telemetry.as_ref(),
+                        );
+                        runtime.daemon.arm_background_watchdog(ctx);
+                        return self.poll_background_job(
+                            wire,
+                            scope,
+                            runtime,
+                            ctx,
+                            root,
+                            inputs,
+                            other_progress,
+                            other_telemetry,
+                        );
+                    }
+                    IndexPhase::Running
+                }
+                RootPending::Failed(reason) => {
+                    if self.started_background_job {
+                        self.started_background_job = false;
+                        self.background_request_id = None;
+                        runtime.daemon.disarm_background_watchdog();
+                        runtime.daemon.gpu.release_background_borrow(ctx);
+                        if is_oom_message(&reason) && self.background_batch_size > 1 && lend_gpu {
+                            self.background_batch_size = (self.background_batch_size / 2).max(1);
+                            self.retry = None;
+                            self.phase = IndexPhase::Indexing;
+                            return Ok(());
+                        }
+                    }
+                    IndexPhase::Failed(reason)
+                }
                 pending => {
+                    if self.started_background_job {
+                        self.started_background_job = false;
+                        self.background_request_id = None;
+                        self.paused_by_us = false;
+                        runtime.daemon.disarm_background_watchdog();
+                        runtime.daemon.gpu.release_background_borrow(ctx);
+                        self.refresh_needed = true;
+                    }
                     let remaining = match pending {
                         RootPending::Remaining(count) => Some(count),
                         _ => self.remaining,
@@ -827,10 +1117,9 @@ mod unix {
                     if self.last_refresh.is_none()
                         || (self.refresh_needed && matches!(remaining, None | Some(0)))
                     {
-                        self.rows = wire.vectors(root)?;
-                        self.last_refresh = Some(Instant::now());
-                        self.refresh_needed = false;
+                        self.refresh_vectors(wire, root, false)?;
                     }
+                    self.apply_failures();
                     let all_present = !inputs.is_empty()
                         && inputs
                             .iter()
@@ -841,7 +1130,13 @@ mod unix {
                     if remaining == Some(0) || (remaining.is_none() && all_present) {
                         self.phase = IndexPhase::Complete;
                         self.retry = None;
-                        runtime.daemon.index_progress(ctx, combine(self.progress()));
+                        self.mark_telemetry_complete();
+                        let telemetry = self.combined_telemetry(other_telemetry);
+                        runtime.daemon.index_progress(
+                            ctx,
+                            combine(self.progress()),
+                            telemetry.as_ref(),
+                        );
                         return Ok(());
                     }
                     // If the loaded snapshot already satisfies undelivered items in this
@@ -850,8 +1145,88 @@ mod unix {
                     if self.has_undelivered_rows(inputs) {
                         self.phase = IndexPhase::Indexing;
                         self.retry = None;
-                        runtime.daemon.index_progress(ctx, combine(self.progress()));
+                        let telemetry = self.combined_telemetry(other_telemetry);
+                        runtime.daemon.index_progress(
+                            ctx,
+                            combine(self.progress()),
+                            telemetry.as_ref(),
+                        );
                         return Ok(());
+                    }
+                    let use_background = lend_gpu
+                        && !other_owns_background
+                        && !runtime.daemon.is_closing()
+                        && wire.is_v2()
+                        && runtime.config.device != "cpu"
+                        && remaining.is_some_and(|count| count > BACKGROUND_INDEX_THRESHOLD);
+                    if use_background {
+                        let telemetry = self.combined_telemetry(other_telemetry);
+                        runtime.daemon.prepare_background_gpu(
+                            wire,
+                            ctx,
+                            combine(self.progress()),
+                            telemetry.as_ref(),
+                        )?;
+                        match wire.start_background_index(root, self.background_batch_size, "gpu") {
+                            Ok(start) => {
+                                if matches!(start.state.as_str(), "idle" | "completed" | "done")
+                                    || start.remaining == Some(0)
+                                {
+                                    runtime.daemon.disarm_background_watchdog();
+                                    runtime.daemon.gpu.release_background_borrow(ctx);
+                                    self.refresh_vectors(wire, root, false)?;
+                                    self.apply_failures();
+                                    self.remaining = start.remaining.or(Some(0));
+                                    if self.remaining == Some(0) {
+                                        self.phase = IndexPhase::Complete;
+                                        self.mark_telemetry_complete();
+                                    } else {
+                                        self.phase = IndexPhase::Indexing;
+                                    }
+                                    self.retry = None;
+                                    let telemetry = self.combined_telemetry(other_telemetry);
+                                    runtime.daemon.index_progress(
+                                        ctx,
+                                        combine(self.progress()),
+                                        telemetry.as_ref(),
+                                    );
+                                    return Ok(());
+                                }
+                                self.started_background_job = true;
+                                self.background_request_id = start.request;
+                                self.paused_by_us = false;
+                                self.phase = IndexPhase::Running;
+                                self.retry = None;
+                                runtime.daemon.arm_background_watchdog(ctx);
+                                return self.poll_background_job(
+                                    wire,
+                                    scope,
+                                    runtime,
+                                    ctx,
+                                    root,
+                                    inputs,
+                                    other_progress,
+                                    other_telemetry,
+                                );
+                            }
+                            Err(error) => {
+                                if !can_reuse_connection(&error) {
+                                    // Reply may have been lost after the daemon accepted the job.
+                                    runtime.daemon.pause_background_best_effort();
+                                    self.paused_by_us = true;
+                                }
+                                runtime.daemon.disarm_background_watchdog();
+                                runtime.daemon.gpu.release_background_borrow(ctx);
+                                if is_cuda_oom(&error)
+                                    && self.background_batch_size > 1
+                                    && can_reuse_connection(&error)
+                                {
+                                    self.background_batch_size =
+                                        (self.background_batch_size / 2).max(1);
+                                }
+                                return Err(error);
+                            }
+                        }
                     }
                     let max_files = if lend_gpu {
                         LEND_GPU_MAX_SLICE_FILES
@@ -859,6 +1234,7 @@ mod unix {
                         IDLE_MAX_SLICE_FILES
                     };
                     let progress = combine(self.progress());
+                    let telemetry = self.combined_telemetry(other_telemetry);
                     let (target_files, step, elapsed) = loop {
                         scope.check()?;
                         let min_files = if lend_gpu { self.max_batch_size } else { 1 };
@@ -875,6 +1251,7 @@ mod unix {
                             ctx,
                             target_files,
                             progress,
+                            telemetry.as_ref(),
                             lend_gpu,
                             |wire, device| {
                                 let start = Instant::now();
@@ -933,20 +1310,218 @@ mod unix {
                     .last_refresh
                     .is_some_and(|last| last.elapsed() >= EXTERNAL_PROGRESS_INTERVAL);
             if self.refresh_needed || external_progress {
-                self.rows = wire.vectors(root)?;
-                self.failures
-                    .retain(|path, _| !self.rows.contains_key(path));
-                self.last_refresh = Some(Instant::now());
-                self.refresh_needed = false;
+                self.refresh_vectors(wire, root, false)?;
             }
-            for (path, reason) in &self.failures {
-                self.rows
-                    .entry(path.clone())
-                    .or_insert_with(|| Row::Failed(reason.clone()));
+            self.apply_failures();
+            if matches!(self.phase, IndexPhase::Complete) {
+                self.mark_telemetry_complete();
             }
             self.retry = None;
-            runtime.daemon.index_progress(ctx, combine(self.progress()));
+            let telemetry = self.combined_telemetry(other_telemetry).map(|t| {
+                if matches!(self.phase, IndexPhase::Running | IndexPhase::Indexing) {
+                    t
+                } else {
+                    t.without_eta()
+                }
+            });
+            runtime
+                .daemon
+                .index_progress(ctx, combine(self.progress()), telemetry.as_ref());
             Ok(())
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn poll_background_job(
+            &mut self,
+            wire: &mut Wire<'_, '_>,
+            scope: &Scope<'_>,
+            runtime: &Runtime,
+            ctx: &PluginContext,
+            root: &str,
+            inputs: &[&Input],
+            other_progress: (u64, u64),
+            other_telemetry: &[RunTelemetry],
+        ) -> Result<()> {
+            let combine = |own: Option<(u64, u64)>| {
+                own.map(|(done, total)| {
+                    (
+                        other_progress.0.saturating_add(done),
+                        other_progress.1.saturating_add(total),
+                    )
+                })
+            };
+            let budget_start = Instant::now();
+            loop {
+                let sleep_until = Instant::now() + BACKGROUND_POLL_INTERVAL;
+                while Instant::now() < sleep_until {
+                    if let Err(cancel_err) = scope.check() {
+                        let _ = wire.pause_and_wait_quiet();
+                        self.started_background_job = false;
+                        self.paused_by_us = true;
+                        self.phase = IndexPhase::Paused;
+                        runtime.daemon.disarm_background_watchdog();
+                        runtime.daemon.gpu.release_background_borrow(ctx);
+                        return Err(cancel_err);
+                    }
+                    let rem = sleep_until.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        break;
+                    }
+                    std::thread::sleep(rem.min(POLL_SLICE));
+                }
+                let check = match wire.pending_files_with_telemetry(
+                    root,
+                    false,
+                    true,
+                    self.estimate_totals.as_ref(),
+                    self.background_request_id.as_ref(),
+                ) {
+                    Ok(check) => check,
+                    Err(error) => {
+                        if can_reuse_connection(&error) {
+                            let _ = wire.pause_and_wait_quiet();
+                        } else {
+                            runtime.daemon.pause_background_best_effort();
+                        }
+                        self.started_background_job = false;
+                        self.paused_by_us = true;
+                        self.phase = IndexPhase::Paused;
+                        runtime.daemon.disarm_background_watchdog();
+                        runtime.daemon.gpu.release_background_borrow(ctx);
+                        return Err(error);
+                    }
+                };
+                if let Some(telemetry) = check.telemetry {
+                    self.telemetry = Some(telemetry);
+                } else if check.scanning {
+                    if let Some(telemetry) = &mut self.telemetry {
+                        telemetry.eta_seconds = None;
+                    }
+                }
+                if let Some(run_remaining) = check.run_remaining {
+                    self.remaining = Some(run_remaining);
+                }
+                if !check.failed_paths.is_empty() {
+                    self.failures.extend(check.failed_paths);
+                }
+                if let Err(error) = self.refresh_vectors(wire, root, false) {
+                    if can_reuse_connection(&error) {
+                        let _ = wire.pause_and_wait_quiet();
+                    } else {
+                        runtime.daemon.pause_background_best_effort();
+                    }
+                    self.started_background_job = false;
+                    self.paused_by_us = true;
+                    self.phase = IndexPhase::Paused;
+                    runtime.daemon.disarm_background_watchdog();
+                    runtime.daemon.gpu.release_background_borrow(ctx);
+                    return Err(error);
+                }
+                self.apply_failures();
+                match check.pending {
+                    RootPending::Running => {
+                        self.phase = IndexPhase::Running;
+                        let telemetry = self.combined_telemetry(other_telemetry);
+                        runtime.daemon.gpu.update_background_borrow(
+                            ctx,
+                            combine(self.progress()),
+                            telemetry.as_ref(),
+                        );
+                        if self.has_undelivered_rows(inputs)
+                            || budget_start.elapsed() >= BACKGROUND_POLL_BUDGET
+                        {
+                            return Ok(());
+                        }
+                    }
+                    RootPending::Paused => {
+                        self.started_background_job = false;
+                        self.phase = IndexPhase::Paused;
+                        runtime.daemon.disarm_background_watchdog();
+                        runtime.daemon.gpu.release_background_borrow(ctx);
+                        let telemetry = self
+                            .combined_telemetry(other_telemetry)
+                            .map(|t| t.without_eta());
+                        runtime.daemon.index_progress(
+                            ctx,
+                            combine(self.progress()),
+                            telemetry.as_ref(),
+                        );
+                        return Ok(());
+                    }
+                    RootPending::Failed(reason) => {
+                        self.started_background_job = false;
+                        self.background_request_id = None;
+                        runtime.daemon.disarm_background_watchdog();
+                        runtime.daemon.gpu.release_background_borrow(ctx);
+                        if is_oom_message(&reason) && self.background_batch_size > 1 {
+                            self.background_batch_size = (self.background_batch_size / 2).max(1);
+                            self.phase = IndexPhase::Indexing;
+                            self.retry = None;
+                            return Ok(());
+                        }
+                        self.phase = IndexPhase::Failed(reason);
+                        let telemetry = self
+                            .combined_telemetry(other_telemetry)
+                            .map(|t| t.without_eta());
+                        runtime.daemon.index_progress(
+                            ctx,
+                            combine(self.progress()),
+                            telemetry.as_ref(),
+                        );
+                        return Ok(());
+                    }
+                    RootPending::Remaining(rem) => {
+                        self.started_background_job = false;
+                        self.background_request_id = None;
+                        self.paused_by_us = false;
+                        self.remaining = Some(rem);
+                        runtime.daemon.disarm_background_watchdog();
+                        runtime.daemon.gpu.release_background_borrow(ctx);
+                        if rem == 0 {
+                            self.phase = IndexPhase::Complete;
+                            self.mark_telemetry_complete();
+                        } else {
+                            self.phase = IndexPhase::Indexing;
+                        }
+                        let telemetry = self
+                            .combined_telemetry(other_telemetry)
+                            .map(|t| t.without_eta());
+                        runtime.daemon.index_progress(
+                            ctx,
+                            combine(self.progress()),
+                            telemetry.as_ref(),
+                        );
+                        return Ok(());
+                    }
+                    RootPending::Unknown => {
+                        self.started_background_job = false;
+                        self.background_request_id = None;
+                        self.paused_by_us = false;
+                        runtime.daemon.disarm_background_watchdog();
+                        runtime.daemon.gpu.release_background_borrow(ctx);
+                        let all_present = !inputs.is_empty()
+                            && inputs
+                                .iter()
+                                .all(|input| self.rows.contains_key(&input.path));
+                        if all_present {
+                            self.remaining = Some(0);
+                            self.phase = IndexPhase::Complete;
+                            self.mark_telemetry_complete();
+                        } else {
+                            self.phase = IndexPhase::Indexing;
+                        }
+                        let telemetry = self
+                            .combined_telemetry(other_telemetry)
+                            .map(|t| t.without_eta());
+                        runtime.daemon.index_progress(
+                            ctx,
+                            combine(self.progress()),
+                            telemetry.as_ref(),
+                        );
+                        return Ok(());
+                    }
+                }
+            }
         }
 
         fn progress(&self) -> Option<(u64, u64)> {
@@ -1082,6 +1657,7 @@ mod unix {
                     ctx,
                     paths.len(),
                     None,
+                    None,
                     lend_gpu,
                     |wire, device| wire.embed_paths(&paths, &known, device),
                 ) {
@@ -1114,6 +1690,7 @@ mod unix {
                     wire,
                     ctx,
                     retry_paths.len(),
+                    None,
                     None,
                     lend_gpu,
                     |wire, device| wire.embed_paths(&retry_paths, &BTreeMap::new(), device),
@@ -1178,6 +1755,14 @@ mod unix {
             completed_any = true;
         }
         Ok(())
+    }
+
+    fn is_oom_message(message: &str) -> bool {
+        let lower = message.to_ascii_lowercase();
+        lower.contains("cuda out of memory")
+            || lower.contains("out of memory")
+            || lower.contains("outofmemoryerror")
+            || lower.contains("cublas_status_alloc_failed")
     }
 
     fn matching_digest<'a>(

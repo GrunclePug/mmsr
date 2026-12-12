@@ -5,14 +5,14 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::{fs::MetadataExt, net::UnixStream, process::CommandExt};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
-use spatial_plugin_protocol::PluginActivityNotice;
+use spatial_plugin_protocol::{PluginActivityNotice, TaskProgressDetail};
 use spatial_sdk::{CancelToken, PluginContext};
 
 use crate::store::{lock_cancellable, SearchPath, Space, Vector};
@@ -24,6 +24,9 @@ const POLL: Duration = Duration::from_millis(40);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
 const ROOT_RPC_TIMEOUT: Duration = Duration::from_secs(25);
 const INDEX_RPC_TIMEOUT: Duration = Duration::from_secs(90);
+const CONTROL_RPC_TIMEOUT: Duration = Duration::from_secs(3);
+const PAUSE_QUIET_TIMEOUT: Duration = Duration::from_secs(5);
+const WATCHDOG_IDLE_TIMEOUT: Duration = Duration::from_secs(6);
 const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 const TEXT_TIMEOUT: Duration = Duration::from_secs(30);
 const TEXT_CACHE_CAPACITY: usize = 32;
@@ -52,6 +55,274 @@ impl Scope<'_> {
     }
 }
 
+/// Total discoverable files and bytes per modality for a root (from `estimate`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct EstimateTotals {
+    pub by_kind: BTreeMap<String, KindTotal>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct KindTotal {
+    pub total_files: u64,
+    pub total_bytes: u64,
+}
+
+/// Live ETA and per-category progress breakdown reported in `PluginActivityNotice`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RunTelemetry {
+    pub eta_seconds: Option<u64>,
+    pub details: Vec<TaskProgressDetail>,
+}
+
+impl RunTelemetry {
+    pub(crate) fn merge<'a>(
+        items: impl IntoIterator<Item = &'a RunTelemetry>,
+    ) -> Option<RunTelemetry> {
+        let mut eta_seconds: Option<u64> = None;
+        let mut by_label: BTreeMap<(u8, String), TaskProgressDetail> = BTreeMap::new();
+        let mut any = false;
+        for item in items {
+            any = true;
+            if let Some(secs) = item.eta_seconds {
+                eta_seconds = Some(eta_seconds.unwrap_or(0).saturating_add(secs));
+            }
+            for detail in &item.details {
+                let key = (label_order(&detail.label), detail.label.clone());
+                by_label
+                    .entry(key)
+                    .and_modify(|acc| {
+                        acc.done_bytes = acc.done_bytes.saturating_add(detail.done_bytes);
+                        acc.total_bytes = acc.total_bytes.saturating_add(detail.total_bytes);
+                        acc.done_count = acc.done_count.saturating_add(detail.done_count);
+                        acc.total_count = acc.total_count.saturating_add(detail.total_count);
+                        if let Some(bps) = detail.bytes_per_sec.filter(|bps| *bps > 0) {
+                            acc.bytes_per_sec =
+                                Some(acc.bytes_per_sec.unwrap_or(0).saturating_add(bps));
+                        }
+                    })
+                    .or_insert_with(|| detail.clone());
+            }
+        }
+        if !any {
+            return None;
+        }
+        let details: Vec<_> = by_label.into_values().collect();
+        (eta_seconds.is_some() || !details.is_empty()).then_some(RunTelemetry {
+            eta_seconds,
+            details,
+        })
+    }
+
+    pub(crate) fn without_eta(&self) -> Self {
+        Self {
+            eta_seconds: None,
+            details: self.details.clone(),
+        }
+    }
+}
+
+fn kind_order(kind: &str) -> u8 {
+    match kind {
+        "image" => 0,
+        "document" => 1,
+        "code" => 2,
+        "pdf" => 3,
+        "audio" => 4,
+        "video" => 5,
+        _ => 6,
+    }
+}
+
+fn kind_label(kind: &str) -> String {
+    match kind {
+        "image" => "Images".into(),
+        "document" => "Docs".into(),
+        "code" => "Code".into(),
+        "pdf" => "PDFs".into(),
+        "audio" => "Audio".into(),
+        "video" => "Videos".into(),
+        other => {
+            let mut chars = other.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                None => "Other".into(),
+            }
+        }
+    }
+}
+
+fn label_order(label: &str) -> u8 {
+    match label {
+        "Images" => 0,
+        "Docs" => 1,
+        "Code" => 2,
+        "PDFs" => 3,
+        "Audio" => 4,
+        "Videos" => 5,
+        _ => 6,
+    }
+}
+
+fn parse_eta_seconds(value: &Value) -> Option<u64> {
+    let secs = value.as_f64()?;
+    (secs.is_finite() && secs >= 0.0).then(|| secs.ceil() as u64)
+}
+
+fn parse_run_telemetry(
+    job: &Value,
+    totals: Option<&EstimateTotals>,
+    include_eta: bool,
+) -> Option<RunTelemetry> {
+    if job["scanning"].as_bool().unwrap_or(false) {
+        return None;
+    }
+    let eta_seconds = if include_eta {
+        parse_eta_seconds(&job["eta_seconds"])
+    } else {
+        None
+    };
+    let by_kind = job["by_kind"].as_object();
+    let mut kinds: BTreeSet<&str> = BTreeSet::new();
+    if let Some(totals) = totals {
+        for (kind, total) in &totals.by_kind {
+            if total.total_files > 0 {
+                kinds.insert(kind.as_str());
+            }
+        }
+    }
+    if let Some(map) = by_kind {
+        for kind in map.keys() {
+            kinds.insert(kind.as_str());
+        }
+    }
+    let mut ordered: Vec<&str> = kinds.into_iter().collect();
+    ordered.sort_by(|left, right| {
+        kind_order(left)
+            .cmp(&kind_order(right))
+            .then(left.cmp(right))
+    });
+
+    let mut details = Vec::new();
+    for kind in ordered {
+        let run = by_kind.and_then(|map| map.get(kind));
+        let run_total_files = run.and_then(|v| v["total_files"].as_u64()).unwrap_or(0);
+        let run_done_files = run.and_then(|v| v["done_files"].as_u64()).unwrap_or(0);
+        let run_total_bytes = run.and_then(|v| v["total_bytes"].as_u64()).unwrap_or(0);
+        let run_done_bytes = run.and_then(|v| v["done_bytes"].as_u64()).unwrap_or(0);
+        let bytes_per_sec = run
+            .and_then(|v| v["bytes_per_sec"].as_f64())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| v.round() as u64)
+            .filter(|v| *v > 0);
+        let (done_count, total_count, done_bytes, total_bytes) =
+            if let Some(root_total) = totals.and_then(|t| t.by_kind.get(kind)) {
+                let total_count = root_total.total_files.max(run_total_files);
+                let total_bytes = root_total.total_bytes.max(run_total_bytes);
+                let already_files = total_count.saturating_sub(run_total_files);
+                let already_bytes = total_bytes.saturating_sub(run_total_bytes);
+                (
+                    already_files
+                        .saturating_add(run_done_files)
+                        .min(total_count),
+                    total_count,
+                    already_bytes
+                        .saturating_add(run_done_bytes)
+                        .min(total_bytes),
+                    total_bytes,
+                )
+            } else {
+                (
+                    run_done_files.min(run_total_files),
+                    run_total_files,
+                    run_done_bytes.min(run_total_bytes),
+                    run_total_bytes,
+                )
+            };
+        if total_count == 0 {
+            continue;
+        }
+        details.push(TaskProgressDetail {
+            label: kind_label(kind),
+            done_bytes,
+            total_bytes,
+            bytes_per_sec,
+            done_count,
+            total_count,
+        });
+    }
+    (eta_seconds.is_some() || !details.is_empty()).then_some(RunTelemetry {
+        eta_seconds,
+        details,
+    })
+}
+
+fn parse_estimate_telemetry(value: &Value) -> (Option<EstimateTotals>, Option<RunTelemetry>) {
+    let Some(counts) = value["counts"].as_object() else {
+        return (None, None);
+    };
+    let total_bytes_by_kind = value["total_bytes_by_kind"].as_object();
+    let pending_counts = value["pending_counts"].as_object();
+    let pending_bytes_by_kind = value["pending_bytes_by_kind"].as_object();
+    let pending_files = value["pending_files"].as_u64().unwrap_or(0);
+    let eta_seconds = if pending_files > 0 {
+        parse_eta_seconds(&value["estimated_seconds"])
+    } else {
+        None
+    };
+
+    let mut totals = EstimateTotals::default();
+    let mut kinds: Vec<&str> = counts
+        .iter()
+        .filter_map(|(kind, count)| (count.as_u64().unwrap_or(0) > 0).then_some(kind.as_str()))
+        .collect();
+    kinds.sort_by(|left, right| {
+        kind_order(left)
+            .cmp(&kind_order(right))
+            .then(left.cmp(right))
+    });
+
+    let mut details = Vec::new();
+    for kind in kinds {
+        let total_count = counts.get(kind).and_then(Value::as_u64).unwrap_or(0);
+        if total_count == 0 {
+            continue;
+        }
+        let total_bytes = total_bytes_by_kind
+            .and_then(|map| map.get(kind))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let pending_count = pending_counts
+            .and_then(|map| map.get(kind))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let pending_bytes = pending_bytes_by_kind
+            .and_then(|map| map.get(kind))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        totals.by_kind.insert(
+            kind.to_owned(),
+            KindTotal {
+                total_files: total_count,
+                total_bytes,
+            },
+        );
+        details.push(TaskProgressDetail {
+            label: kind_label(kind),
+            done_bytes: total_bytes.saturating_sub(pending_bytes),
+            total_bytes,
+            bytes_per_sec: None,
+            done_count: total_count.saturating_sub(pending_count),
+            total_count,
+        });
+    }
+    let totals_opt = (!totals.by_kind.is_empty()).then_some(totals);
+    let telemetry_opt = (eta_seconds.is_some() || !details.is_empty()).then_some(RunTelemetry {
+        eta_seconds,
+        details,
+    });
+    (totals_opt, telemetry_opt)
+}
+
 #[derive(Default)]
 pub(crate) struct GpuGate(Mutex<GpuBurst>);
 
@@ -60,6 +331,8 @@ struct GpuBurst {
     request: Option<u64>,
     running: usize,
     borrowers: usize,
+    background_borrowed: bool,
+    last_notice: PluginActivityNotice,
     idle_notice: PluginActivityNotice,
 }
 
@@ -67,6 +340,20 @@ struct GpuWork {
     gate: Arc<GpuGate>,
     ctx: PluginContext,
     borrowed: bool,
+}
+
+struct BorrowRollback<'a> {
+    gate: &'a GpuGate,
+    ctx: &'a PluginContext,
+    armed: bool,
+}
+
+impl Drop for BorrowRollback<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.gate.release_background_borrow(self.ctx);
+        }
+    }
 }
 
 /// Temporary viewer billboard VRAM cap requested when borrowing the viewer's GPU.
@@ -78,6 +365,7 @@ impl GpuGate {
         ctx: &PluginContext,
         jobs: usize,
         progress: Option<(u64, u64)>,
+        telemetry: Option<&RunTelemetry>,
         borrowed: bool,
     ) -> Result<(GpuWork, Option<u64>)> {
         let mut burst = self.0.lock().unwrap();
@@ -88,15 +376,19 @@ impl GpuGate {
             active_jobs: u32::try_from(jobs).unwrap_or(u32::MAX),
             message: Some("Embedding media".into()),
             progress,
+            eta_seconds: telemetry.and_then(|t| t.eta_seconds),
+            details: telemetry.map(|t| t.details.clone()).unwrap_or_default(),
             ..Default::default()
         };
         if borrowed {
             if burst.request.is_none() {
-                burst.request = Some(ctx.request_gpu_yield(notice)?);
+                burst.request = Some(ctx.request_gpu_yield(notice.clone())?);
+                burst.last_notice = notice;
             }
             burst.borrowers += 1;
         } else if burst.request.is_none() {
-            ctx.send_activity(notice)?;
+            ctx.send_activity(notice.clone())?;
+            burst.last_notice = notice;
         }
         burst.running += 1;
         burst.idle_notice = PluginActivityNotice::default();
@@ -116,22 +408,131 @@ impl GpuGate {
         ctx: &PluginContext,
         jobs: usize,
         progress: Option<(u64, u64)>,
+        telemetry: Option<&RunTelemetry>,
         timeout: Duration,
     ) -> Result<GpuWork> {
         scope.check()?;
-        let (work, request) = self.report(ctx, jobs, progress, true)?;
+        let (work, request) = self.report(ctx, jobs, progress, telemetry, true)?;
         let request = request.expect("borrow request");
-        let deadline = Instant::now() + timeout;
-        while ctx.last_yield_ack() < request {
-            scope.check()?;
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                break;
-            }
-            thread::sleep(remaining.min(Duration::from_millis(10)));
-        }
-        scope.check()?;
+        wait_yield_ack(scope, ctx, request, timeout)?;
         Ok(work)
+    }
+
+    /// Acquires (or updates) a persistent viewer GPU borrow that spans multiple
+    /// `enrich` calls while a continuous `wait=false` indexing job runs.
+    pub(crate) fn begin_background_borrow(
+        &self,
+        scope: &Scope<'_>,
+        ctx: &PluginContext,
+        progress: Option<(u64, u64)>,
+        telemetry: Option<&RunTelemetry>,
+        timeout: Duration,
+    ) -> Result<()> {
+        scope.check()?;
+        let notice = PluginActivityNotice {
+            busy_local_gpu: true,
+            local_gpu_shared: true,
+            evict_to_mib: Some(BORROW_EVICT_TO_MIB),
+            yield_request: None,
+            active_jobs: 1,
+            message: Some("Embedding media".into()),
+            progress,
+            eta_seconds: telemetry.and_then(|t| t.eta_seconds),
+            details: telemetry.map(|t| t.details.clone()).unwrap_or_default(),
+        };
+        let (request, newly_acquired) = {
+            let mut burst = self.0.lock().unwrap();
+            let newly_acquired = !burst.background_borrowed;
+            if newly_acquired {
+                burst.background_borrowed = true;
+                burst.running += 1;
+                burst.borrowers += 1;
+            }
+            if burst.request.is_none() {
+                match ctx.request_gpu_yield(notice.clone()) {
+                    Ok(seq) => {
+                        burst.request = Some(seq);
+                        let mut tracked = notice;
+                        tracked.yield_request = Some(seq);
+                        burst.last_notice = tracked;
+                    }
+                    Err(error) => {
+                        if newly_acquired {
+                            burst.background_borrowed = false;
+                            burst.running -= 1;
+                            burst.borrowers -= 1;
+                        }
+                        return Err(error);
+                    }
+                }
+            } else {
+                let mut notice = notice;
+                notice.yield_request = burst.request;
+                if burst.last_notice != notice && ctx.send_activity(notice.clone()).is_ok() {
+                    burst.last_notice = notice;
+                }
+            }
+            burst.idle_notice = PluginActivityNotice::default();
+            (
+                burst.request.expect("background borrow request"),
+                newly_acquired,
+            )
+        };
+        let mut rollback = BorrowRollback {
+            gate: self,
+            ctx,
+            armed: newly_acquired,
+        };
+        wait_yield_ack(scope, ctx, request, timeout)?;
+        rollback.armed = false;
+        Ok(())
+    }
+
+    pub(crate) fn update_background_borrow(
+        &self,
+        ctx: &PluginContext,
+        progress: Option<(u64, u64)>,
+        telemetry: Option<&RunTelemetry>,
+    ) {
+        let mut burst = self.0.lock().unwrap();
+        if !burst.background_borrowed {
+            return;
+        }
+        let notice = PluginActivityNotice {
+            busy_local_gpu: true,
+            local_gpu_shared: true,
+            evict_to_mib: Some(BORROW_EVICT_TO_MIB),
+            yield_request: burst.request,
+            active_jobs: 1,
+            message: Some("Embedding media".into()),
+            progress,
+            eta_seconds: telemetry.and_then(|t| t.eta_seconds),
+            details: telemetry.map(|t| t.details.clone()).unwrap_or_default(),
+        };
+        if burst.last_notice != notice && ctx.send_activity(notice.clone()).is_ok() {
+            burst.last_notice = notice;
+        }
+    }
+
+    pub(crate) fn release_background_borrow(&self, ctx: &PluginContext) {
+        let mut burst = self.0.lock().unwrap();
+        if !burst.background_borrowed {
+            return;
+        }
+        burst.background_borrowed = false;
+        burst.running -= 1;
+        burst.borrowers -= 1;
+        if burst.borrowers == 0 {
+            burst.request = None;
+        }
+        if burst.request.is_none() {
+            let notice = PluginActivityNotice {
+                busy_local_gpu: burst.running != 0,
+                ..Default::default()
+            };
+            let _ = ctx.send_activity(notice.clone());
+            burst.last_notice = notice;
+        }
     }
 
     fn idle_activity(
@@ -139,11 +540,18 @@ impl GpuGate {
         ctx: &PluginContext,
         reason: Option<&str>,
         progress: Option<(u64, u64)>,
+        telemetry: Option<&RunTelemetry>,
     ) {
         let mut burst = self.0.lock().unwrap();
         let notice = PluginActivityNotice {
             message: reason.map(str::to_owned),
             progress,
+            eta_seconds: if reason.is_some() {
+                None
+            } else {
+                telemetry.and_then(|t| t.eta_seconds)
+            },
+            details: telemetry.map(|t| t.details.clone()).unwrap_or_default(),
             ..Default::default()
         };
         if burst.running == 0
@@ -153,6 +561,25 @@ impl GpuGate {
             burst.idle_notice = notice;
         }
     }
+}
+
+fn wait_yield_ack(
+    scope: &Scope<'_>,
+    ctx: &PluginContext,
+    request: u64,
+    timeout: Duration,
+) -> Result<()> {
+    let deadline = Instant::now() + timeout;
+    while ctx.last_yield_ack() < request {
+        scope.check()?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        thread::sleep(remaining.min(Duration::from_millis(10)));
+    }
+    scope.check()?;
+    Ok(())
 }
 
 impl Drop for GpuWork {
@@ -166,10 +593,12 @@ impl Drop for GpuWork {
             }
         }
         if burst.request.is_none() && (self.borrowed || burst.running == 0) {
-            let _ = self.ctx.send_activity(PluginActivityNotice {
+            let notice = PluginActivityNotice {
                 busy_local_gpu: burst.running != 0,
                 ..Default::default()
-            });
+            };
+            let _ = self.ctx.send_activity(notice.clone());
+            burst.last_notice = notice;
         }
     }
 }
@@ -209,10 +638,11 @@ impl GpuStatus {
     }
 }
 
-enum Inference {
+enum Inference<'a> {
     Interactive,
     Background {
         progress: Option<(u64, u64)>,
+        telemetry: Option<&'a RunTelemetry>,
         lend_gpu: bool,
     },
 }
@@ -247,12 +677,82 @@ pub(crate) enum RootPending {
     Unknown,
 }
 
+pub(crate) struct RootCheck {
+    pub pending: RootPending,
+    pub telemetry: Option<RunTelemetry>,
+    pub estimate_totals: Option<EstimateTotals>,
+    pub run_remaining: Option<usize>,
+    pub failed_paths: BTreeMap<String, String>,
+    pub scanning: bool,
+}
+
+pub(crate) struct VectorPage {
+    pub rows: Rows,
+    pub cursor: Option<f64>,
+    pub generation: Option<u64>,
+    pub incremental: bool,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct BackgroundIndexStart {
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub remaining: Option<usize>,
+    #[serde(default)]
+    pub request: Option<Value>,
+}
+
+#[derive(Default)]
+struct WatchdogState {
+    spawned: bool,
+    shutdown: bool,
+    closing: bool,
+    active: bool,
+    pausing: bool,
+    in_calls: usize,
+    idle_since: Option<Instant>,
+    paused_by_watchdog: bool,
+    ctx: Option<PluginContext>,
+}
+
+#[derive(Default)]
+struct BorrowWatchdog {
+    state: Mutex<WatchdogState>,
+    wake: Condvar,
+}
+
+pub(crate) struct EnrichCallGuard {
+    watchdog: Arc<BorrowWatchdog>,
+}
+
+impl Drop for EnrichCallGuard {
+    fn drop(&mut self) {
+        let mut state = self.watchdog.state.lock().unwrap();
+        state.in_calls = state.in_calls.saturating_sub(1);
+        if state.in_calls == 0 {
+            state.idle_since = Some(Instant::now());
+            self.watchdog.wake.notify_all();
+        }
+    }
+}
+
 pub(crate) struct Daemon {
     config: Config,
     pub gpu: Arc<GpuGate>,
     bulk: Mutex<Option<Connection>>,
     query: Mutex<QueryConnection>,
     startup: Mutex<Startup>,
+    watchdog: Arc<BorrowWatchdog>,
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let mut state = self.watchdog.state.lock().unwrap();
+        state.shutdown = true;
+        state.active = false;
+        self.watchdog.wake.notify_all();
+    }
 }
 
 #[derive(Default)]
@@ -418,6 +918,168 @@ impl Daemon {
             bulk: Mutex::default(),
             query: Mutex::default(),
             startup: Mutex::default(),
+            watchdog: Arc::default(),
+        }
+    }
+
+    pub fn enter_enrich(&self) -> EnrichCallGuard {
+        let mut state = self.watchdog.state.lock().unwrap();
+        // Wait for an in-flight watchdog pause/release to settle so a new
+        // enrich call cannot race with the old background run's cleanup.
+        while state.pausing {
+            state = self.watchdog.wake.wait(state).unwrap();
+        }
+        state.in_calls += 1;
+        state.idle_since = None;
+        self.watchdog.wake.notify_all();
+        EnrichCallGuard {
+            watchdog: Arc::clone(&self.watchdog),
+        }
+    }
+
+    pub fn is_closing(&self) -> bool {
+        self.watchdog.state.lock().unwrap().closing
+    }
+
+    pub fn arm_background_watchdog(self: &Arc<Self>, ctx: &PluginContext) {
+        let (spawn_needed, closing) = {
+            let mut state = self.watchdog.state.lock().unwrap();
+            if state.closing {
+                (false, true)
+            } else {
+                state.active = true;
+                state.paused_by_watchdog = false;
+                state.ctx = Some(ctx.clone());
+                self.watchdog.wake.notify_all();
+                let spawn = if !state.spawned {
+                    state.spawned = true;
+                    true
+                } else {
+                    false
+                };
+                (spawn, false)
+            }
+        };
+        if closing {
+            self.pause_background_best_effort();
+            self.gpu.release_background_borrow(ctx);
+            return;
+        }
+        if spawn_needed {
+            let weak: Weak<Daemon> = Arc::downgrade(self);
+            let watchdog = Arc::clone(&self.watchdog);
+            let _ = thread::Builder::new()
+                .name("embeddings-borrow-watchdog".into())
+                .spawn(move || {
+                    let mut state = watchdog.state.lock().unwrap();
+                    loop {
+                        if state.shutdown {
+                            return;
+                        }
+                        if !state.active || state.in_calls > 0 {
+                            state = watchdog.wake.wait(state).unwrap();
+                            continue;
+                        }
+                        if !state.closing {
+                            let idle_since = state.idle_since.unwrap_or_else(Instant::now);
+                            let remaining =
+                                WATCHDOG_IDLE_TIMEOUT.saturating_sub(idle_since.elapsed());
+                            if !remaining.is_zero() {
+                                let (next, _) =
+                                    watchdog.wake.wait_timeout(state, remaining).unwrap();
+                                state = next;
+                                continue;
+                            }
+                        }
+                        state.pausing = true;
+                        let ctx = state.ctx.clone();
+                        drop(state);
+                        if let Some(daemon) = weak.upgrade() {
+                            daemon.pause_background_best_effort();
+                            if let Some(ctx) = ctx.as_ref() {
+                                daemon.gpu.release_background_borrow(ctx);
+                            }
+                        } else {
+                            let mut state = watchdog.state.lock().unwrap();
+                            state.pausing = false;
+                            state.active = false;
+                            watchdog.wake.notify_all();
+                            return;
+                        }
+                        state = watchdog.state.lock().unwrap();
+                        state.pausing = false;
+                        state.active = false;
+                        state.paused_by_watchdog = true;
+                        state.ctx = None;
+                        watchdog.wake.notify_all();
+                    }
+                });
+        }
+    }
+
+    pub fn disarm_background_watchdog(&self) {
+        let mut state = self.watchdog.state.lock().unwrap();
+        state.active = false;
+        state.ctx = None;
+        self.watchdog.wake.notify_all();
+    }
+
+    /// Closes this daemon to new background runs and stops any active
+    /// background job once in-flight enrich calls drain (used on reconfigure).
+    pub fn shutdown_background(&self, ctx: &PluginContext) {
+        let pause_now = {
+            let mut state = self.watchdog.state.lock().unwrap();
+            state.closing = true;
+            while state.pausing {
+                state = self.watchdog.wake.wait(state).unwrap();
+            }
+            if state.in_calls == 0 {
+                let active = state.active;
+                state.active = false;
+                state.ctx = None;
+                self.watchdog.wake.notify_all();
+                active
+            } else {
+                // An old enrich call is still running; wake the watchdog so it
+                // pauses and releases immediately once `in_calls` hits 0.
+                state.ctx = Some(ctx.clone());
+                self.watchdog.wake.notify_all();
+                false
+            }
+        };
+        if pause_now {
+            self.pause_background_best_effort();
+            self.gpu.release_background_borrow(ctx);
+        }
+    }
+
+    pub fn take_watchdog_paused(&self) -> bool {
+        let mut state = self.watchdog.state.lock().unwrap();
+        std::mem::take(&mut state.paused_by_watchdog)
+    }
+
+    pub fn pause_background_best_effort(&self) {
+        let cancel = CancelToken::default();
+        let scope = Scope {
+            cancel: &cancel,
+            superseded: None,
+        };
+        if let Ok(mut slot) = self.bulk.try_lock() {
+            if let Ok(mut connection) = self.connection(&mut slot, &scope) {
+                let result = connection.wire(&scope).pause_and_wait_quiet();
+                if result.is_ok() || result.as_ref().is_err_and(can_reuse_connection) {
+                    *slot = Some(connection);
+                }
+                return;
+            }
+        }
+        let Some(path) = &self.config.socket_path else {
+            return;
+        };
+        if let Ok(socket) = UnixStream::connect(path) {
+            if let Ok(mut connection) = Connection::negotiate(socket, &scope) {
+                let _ = connection.wire(&scope).pause_and_wait_quiet();
+            }
         }
     }
 
@@ -736,6 +1398,7 @@ impl Daemon {
         ctx: &PluginContext,
         jobs: usize,
         progress: Option<(u64, u64)>,
+        telemetry: Option<&RunTelemetry>,
         lend_gpu: bool,
         call: impl Fn(&mut Wire<'_, '_>, &str) -> Result<T>,
     ) -> Result<T> {
@@ -743,13 +1406,71 @@ impl Daemon {
             wire,
             ctx,
             jobs,
-            Inference::Background { progress, lend_gpu },
+            Inference::Background {
+                progress,
+                telemetry,
+                lend_gpu,
+            },
             call,
         )
     }
 
-    pub fn index_progress(&self, ctx: &PluginContext, progress: Option<(u64, u64)>) {
-        self.gpu.idle_activity(ctx, None, progress);
+    pub fn index_progress(
+        &self,
+        ctx: &PluginContext,
+        progress: Option<(u64, u64)>,
+        telemetry: Option<&RunTelemetry>,
+    ) {
+        self.gpu.idle_activity(ctx, None, progress, telemetry);
+    }
+
+    /// Acquires a persistent background GPU borrow and verifies the daemon can
+    /// run GPU inference for a continuous `wait=false` indexing job.
+    pub fn prepare_background_gpu(
+        &self,
+        wire: &mut Wire<'_, '_>,
+        ctx: &PluginContext,
+        progress: Option<(u64, u64)>,
+        telemetry: Option<&RunTelemetry>,
+    ) -> Result<()> {
+        let explicit_gpu = self.config.device == "gpu";
+        let status = wire.gpu_status()?;
+        if let Some(reason) = status.as_ref().and_then(GpuStatus::gpu_blocker) {
+            self.gpu.release_background_borrow(ctx);
+            self.gpu
+                .idle_activity(ctx, Some(reason), progress, telemetry);
+            return Err(GpuBlocked(reason.into()).into());
+        }
+        self.gpu.begin_background_borrow(
+            wire.scope,
+            ctx,
+            progress,
+            telemetry,
+            self.config.yield_timeout,
+        )?;
+        let mut rollback = BorrowRollback {
+            gate: &self.gpu,
+            ctx,
+            armed: true,
+        };
+        let post_status = wire.gpu_status()?;
+        let admitted = match post_status.as_ref() {
+            None => true,
+            Some(status) if explicit_gpu => status.gpu_blocker().is_none(),
+            Some(status) => status.admits_auto(),
+        };
+        if admitted {
+            rollback.armed = false;
+            return Ok(());
+        }
+        drop(rollback);
+        let reason = post_status
+            .as_ref()
+            .and_then(GpuStatus::gpu_blocker)
+            .unwrap_or("Waiting for GPU memory (viewer yielded)");
+        self.gpu
+            .idle_activity(ctx, Some(reason), progress, telemetry);
+        Err(GpuBlocked(reason.into()).into())
     }
 
     fn inference_with_policy<T>(
@@ -757,7 +1478,7 @@ impl Daemon {
         wire: &mut Wire<'_, '_>,
         ctx: &PluginContext,
         jobs: usize,
-        inference: Inference,
+        inference: Inference<'_>,
         call: impl Fn(&mut Wire<'_, '_>, &str) -> Result<T>,
     ) -> Result<T> {
         if self.config.device == "cpu" {
@@ -768,9 +1489,13 @@ impl Daemon {
         if status.is_none() && !explicit_gpu {
             return call(wire, "auto");
         }
-        let (progress, viewer_lending) = match inference {
-            Inference::Interactive => (None, false),
-            Inference::Background { progress, lend_gpu } => (progress, lend_gpu),
+        let (progress, telemetry, viewer_lending) = match inference {
+            Inference::Interactive => (None, None, false),
+            Inference::Background {
+                progress,
+                telemetry,
+                lend_gpu,
+            } => (progress, telemetry, lend_gpu),
         };
         if status.as_ref().is_some_and(|status| {
             if explicit_gpu {
@@ -779,7 +1504,7 @@ impl Daemon {
                 status.admits_auto()
             }
         }) {
-            let _work = self.gpu.report(ctx, jobs, progress, false)?;
+            let _work = self.gpu.report(ctx, jobs, progress, telemetry, false)?;
             let result = call(wire, "gpu");
             if !gpu_contention(&result) {
                 return result;
@@ -791,9 +1516,14 @@ impl Daemon {
                 .as_ref()
                 .is_some_and(|status| status.gpu_blocker().is_none())
         {
-            let _work =
-                self.gpu
-                    .begin(wire.scope, ctx, jobs, progress, self.config.yield_timeout)?;
+            let _work = self.gpu.begin(
+                wire.scope,
+                ctx,
+                jobs,
+                progress,
+                telemetry,
+                self.config.yield_timeout,
+            )?;
             if wire
                 .gpu_status()?
                 .is_some_and(|status| status.admits_auto())
@@ -814,7 +1544,8 @@ impl Daemon {
         } else {
             "Waiting for GPU memory"
         };
-        self.gpu.idle_activity(ctx, Some(reason), progress);
+        self.gpu
+            .idle_activity(ctx, Some(reason), progress, telemetry);
         Err(GpuBlocked(reason.into()).into())
     }
 
@@ -923,6 +1654,7 @@ struct Connection {
     fresh: bool,
     root_search: bool,
     path_search: bool,
+    incremental_vectors: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -958,6 +1690,7 @@ impl Connection {
             fresh: true,
             root_search: true,
             path_search: true,
+            incremental_vectors: true,
         };
         let mut wire = connection.wire(scope);
         let header = wire.with_timeout(QUERY_TIMEOUT, |wire| {
@@ -1146,41 +1879,141 @@ impl Wire<'_, '_> {
         }
     }
 
+    #[cfg(test)]
     pub fn pending_files(
         &mut self,
         root: &str,
         estimate: bool,
         follow_job: bool,
     ) -> Result<RootPending> {
+        Ok(self
+            .pending_files_with_telemetry(root, estimate, follow_job, None, None)?
+            .pending)
+    }
+
+    pub fn pending_files_with_telemetry(
+        &mut self,
+        root: &str,
+        estimate: bool,
+        follow_job: bool,
+        totals: Option<&EstimateTotals>,
+        expected_request: Option<&Value>,
+    ) -> Result<RootCheck> {
         let status = self.with_timeout(ROOT_RPC_TIMEOUT, |wire| {
             wire.request(json!({"cmd": "status"}))
         })?;
         status.status()?;
         let value: Value = status.decode()?;
         let indexing = &value["indexing"];
-        let job = indexing["requests"].as_array().and_then(|requests| {
-            requests
-                .iter()
-                .rev()
-                .find(|job| job["roots"] == json!([root]))
-        });
+        let failed_paths: BTreeMap<String, String> = indexing["failed_paths"]
+            .as_object()
+            .map(|map| {
+                let root_path = Path::new(root);
+                map.iter()
+                    .filter(|(path, _)| Path::new(path.as_str()).starts_with(root_path))
+                    .filter_map(|(path, err)| {
+                        err.as_str().map(|msg| (path.clone(), msg.to_owned()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let requests = indexing["requests"].as_array().map(Vec::as_slice);
+        let runs = indexing["runs"].as_array().map(Vec::as_slice);
+        let job = expected_request
+            .and_then(|req_id| {
+                requests
+                    .and_then(|entries| {
+                        entries
+                            .iter()
+                            .rev()
+                            .find(|job| job.get("request") == Some(req_id))
+                    })
+                    .or_else(|| {
+                        runs.and_then(|entries| {
+                            entries
+                                .iter()
+                                .rev()
+                                .find(|job| job.get("request") == Some(req_id))
+                        })
+                    })
+            })
+            .or_else(|| {
+                requests.and_then(|entries| {
+                    entries
+                        .iter()
+                        .rev()
+                        .find(|job| job["roots"] == json!([root]))
+                })
+            })
+            .or_else(|| {
+                runs.and_then(|entries| {
+                    entries
+                        .iter()
+                        .rev()
+                        .find(|job| job["roots"] == json!([root]))
+                })
+            });
+        let scanning = job
+            .and_then(|job| job["scanning"].as_bool())
+            .unwrap_or(false);
+        let job_remaining = |job: &Value| -> Option<usize> {
+            if job["scanning"].as_bool().unwrap_or(false) {
+                return None;
+            }
+            let total = job["total_files"].as_u64()?;
+            let done = job["done_files"].as_u64()?;
+            usize::try_from(total.saturating_sub(done)).ok()
+        };
         if let Some(job) = job {
             match job["state"].as_str() {
-                Some("paused") => return Ok(RootPending::Paused),
-                Some("waiting" | "running") => return Ok(RootPending::Running),
+                Some("paused") => {
+                    return Ok(RootCheck {
+                        pending: RootPending::Paused,
+                        telemetry: parse_run_telemetry(job, totals, false),
+                        estimate_totals: None,
+                        run_remaining: job_remaining(job),
+                        failed_paths,
+                        scanning,
+                    });
+                }
+                Some("waiting" | "running") => {
+                    return Ok(RootCheck {
+                        pending: RootPending::Running,
+                        telemetry: parse_run_telemetry(job, totals, true),
+                        estimate_totals: None,
+                        run_remaining: job_remaining(job),
+                        failed_paths,
+                        scanning,
+                    });
+                }
                 Some("failed") if follow_job => {
                     let reason = job["error"].as_str().unwrap_or("Daemon indexing failed");
-                    return Ok(RootPending::Failed(reason.to_owned()));
+                    return Ok(RootCheck {
+                        pending: RootPending::Failed(reason.to_owned()),
+                        telemetry: parse_run_telemetry(job, totals, false),
+                        estimate_totals: None,
+                        run_remaining: None,
+                        failed_paths,
+                        scanning,
+                    });
                 }
                 _ => {}
             }
         }
         if indexing["state"] == "paused" {
-            return Ok(RootPending::Paused);
+            return Ok(RootCheck {
+                pending: RootPending::Paused,
+                telemetry: job.and_then(|job| parse_run_telemetry(job, totals, false)),
+                estimate_totals: None,
+                run_remaining: job.and_then(job_remaining),
+                failed_paths,
+                scanning,
+            });
         }
+        let job_telemetry = job.and_then(|job| parse_run_telemetry(job, totals, false));
         let fallback = || {
             if let Some(remaining) = job
-                .filter(|job| job["state"] == "idle" || job["state"] == "completed")
+                .filter(|job| matches!(job["state"].as_str(), Some("idle" | "completed" | "done")))
                 .and_then(estimated_remaining)
             {
                 return RootPending::Remaining(remaining);
@@ -1205,26 +2038,51 @@ impl Wire<'_, '_> {
                 .as_str()
                 .is_some_and(|id| id.ends_with(":mean"))
         {
-            return Ok(fallback());
-        }
-        #[derive(Deserialize)]
-        struct Estimate {
-            pending_files: usize,
+            return Ok(RootCheck {
+                pending: fallback(),
+                telemetry: job_telemetry,
+                estimate_totals: None,
+                run_remaining: None,
+                failed_paths,
+                scanning,
+            });
         }
         let header = self.with_timeout(ROOT_RPC_TIMEOUT, |wire| {
             // Omitting excludes preserves the root's registered or inherited exclusions.
             wire.request(json!({"cmd": "estimate", "roots": [root]}))
         })?;
         match header.status() {
-            Ok(_) => Ok(RootPending::Remaining(
-                header.decode::<Estimate>()?.pending_files,
-            )),
+            Ok(_) => {
+                let est: Value = header.decode()?;
+                let pending_files = usize::try_from(
+                    est["pending_files"]
+                        .as_u64()
+                        .context("Missing pending_files in estimate response")?,
+                )
+                .context("pending_files overflow")?;
+                let (estimate_totals, est_telemetry) = parse_estimate_telemetry(&est);
+                Ok(RootCheck {
+                    pending: RootPending::Remaining(pending_files),
+                    telemetry: est_telemetry.or(job_telemetry),
+                    estimate_totals,
+                    run_remaining: None,
+                    failed_paths,
+                    scanning: false,
+                })
+            }
             Err(error)
                 if error
                     .downcast_ref::<RemoteError>()
                     .is_some_and(|error| error.code == "unknown_command") =>
             {
-                Ok(fallback())
+                Ok(RootCheck {
+                    pending: fallback(),
+                    telemetry: job_telemetry,
+                    estimate_totals: None,
+                    run_remaining: None,
+                    failed_paths,
+                    scanning,
+                })
             }
             Err(error) => Err(error),
         }
@@ -1247,6 +2105,81 @@ impl Wire<'_, '_> {
                 "pool": "mean",
                 "device": device
             }))
+        })?;
+        header.status()?;
+        header.decode()
+    }
+
+    pub fn start_background_index(
+        &mut self,
+        root: &str,
+        batch_size: usize,
+        device: &str,
+    ) -> Result<BackgroundIndexStart> {
+        let header = self.with_timeout(ROOT_RPC_TIMEOUT, |wire| {
+            // Continuous background run without a per-slice `steps` cap so the
+            // daemon keeps its GPU pipeline saturated between vector polls.
+            wire.request(json!({
+                "cmd": "index_folders",
+                "roots": [root],
+                "batch_size": batch_size.max(1),
+                "pool": "mean",
+                "device": device,
+                "wait": false
+            }))
+        })?;
+        header.status()?;
+        header.decode()
+    }
+
+    /// Sends `pause` using a fresh short-deadline uncancellable scope, then
+    /// briefly waits until any in-flight GPU batch finishes draining so the
+    /// viewer does not immediately reclaim VRAM on top of an active forward pass.
+    pub fn pause_and_wait_quiet(&mut self) -> Result<()> {
+        let cancel = CancelToken::default();
+        let scope = Scope {
+            cancel: &cancel,
+            superseded: None,
+        };
+        let mut control_wire = Wire {
+            connection: self.connection,
+            scope: &scope,
+            deadline: Instant::now() + CONTROL_RPC_TIMEOUT,
+        };
+        let header = control_wire.request(json!({"cmd": "pause"}))?;
+        header.status()?;
+        // Wait up to PAUSE_QUIET_TIMEOUT for an in-flight GPU batch to finish
+        // draining; bounded so a wedged or dead daemon cannot trap the viewer
+        // at the 256 MiB VRAM cap indefinitely.
+        let quiet_deadline = Instant::now() + PAUSE_QUIET_TIMEOUT;
+        while Instant::now() < quiet_deadline {
+            control_wire.deadline = quiet_deadline.min(Instant::now() + CONTROL_RPC_TIMEOUT);
+            let Ok(status_hdr) = control_wire.request(json!({"cmd": "status"})) else {
+                break;
+            };
+            if status_hdr.status().is_err() {
+                break;
+            }
+            let Ok(val) = status_hdr.decode::<Value>() else {
+                break;
+            };
+            let active_gpu = val["gpu"]["active_gpu_rpcs"].as_u64().unwrap_or(0);
+            let running = val["indexing"]["state"].as_str() == Some("running");
+            if active_gpu == 0 && !running {
+                break;
+            }
+            let rem = quiet_deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            thread::sleep(rem.min(Duration::from_millis(80)));
+        }
+        Ok(())
+    }
+
+    pub fn resume_indexing_background(&mut self) -> Result<BackgroundIndexStart> {
+        let header = self.with_timeout(ROOT_RPC_TIMEOUT, |wire| {
+            wire.request(json!({"cmd": "resume", "wait": false}))
         })?;
         header.status()?;
         header.decode()
@@ -1320,17 +2253,50 @@ impl Wire<'_, '_> {
         result
     }
 
+    #[cfg(test)]
     pub fn vectors(&mut self, root: &str) -> Result<Rows> {
-        self.with_timeout(REQUEST_TIMEOUT, |wire| wire.vectors_for(&[root]))
+        Ok(self.vectors_since(root, None)?.rows)
+    }
+
+    pub fn vectors_since(&mut self, root: &str, since: Option<f64>) -> Result<VectorPage> {
+        let effective_since = since.filter(|_| self.connection.incremental_vectors);
+        self.with_timeout(REQUEST_TIMEOUT, |wire| {
+            match wire.vectors_for_since(&[root], effective_since) {
+                Ok(page) => Ok(page),
+                Err(error)
+                    if effective_since.is_some()
+                        && error.downcast_ref::<RemoteError>().is_some_and(|remote| {
+                            matches!(remote.code.as_str(), "invalid_request" | "unknown_command")
+                        }) =>
+                {
+                    wire.connection.incremental_vectors = false;
+                    wire.vectors_for_since(&[root], None)
+                }
+                Err(error) => Err(error),
+            }
+        })
     }
 
     fn vectors_for(&mut self, roots: &[&str]) -> Result<Rows> {
+        Ok(self.vectors_for_since(roots, None)?.rows)
+    }
+
+    fn vectors_for_since(&mut self, roots: &[&str], since: Option<f64>) -> Result<VectorPage> {
         let mut request = json!({"cmd": "vectors", "roots": roots, "pool": "mean"});
         if self.is_v2() {
             request["binary"] = json!(true);
         }
+        if let Some(cursor) = since {
+            request["since"] = json!(cursor);
+        }
         let header = self.request(request)?;
-        self.read_rows(header, VectorSource::Index)
+        let (rows, cursor, generation) = self.read_rows_with_meta(header, VectorSource::Index)?;
+        Ok(VectorPage {
+            rows,
+            cursor,
+            generation,
+            incremental: since.is_some(),
+        })
     }
 
     pub fn embed_paths(
@@ -1374,9 +2340,19 @@ impl Wire<'_, '_> {
     }
 
     fn read_rows(&mut self, header: Header, source: VectorSource) -> Result<Rows> {
+        Ok(self.read_rows_with_meta(header, source)?.0)
+    }
+
+    fn read_rows_with_meta(
+        &mut self,
+        header: Header,
+        source: VectorSource,
+    ) -> Result<(Rows, Option<f64>, Option<u64>)> {
         match header.status()? {
             1 if !self.is_v2() => {
                 let response: JsonRows = header.decode()?;
+                let cursor = response.cursor;
+                let generation = response.generation;
                 let space = Space {
                     id: response.layout_space_id,
                     dim: response.dim,
@@ -1389,9 +2365,15 @@ impl Wire<'_, '_> {
                     .errors
                     .into_iter()
                     .map(|(path, error)| (path, Row::Failed(error)));
-                Ok(rows.chain(errors).collect())
+                Ok((rows.chain(errors).collect(), cursor, generation))
             }
-            2 if self.is_v2() => self.read_binary(header.decode()?, source),
+            2 if self.is_v2() => {
+                let binary: BinaryHeader = header.decode()?;
+                let cursor = binary.cursor;
+                let generation = binary.generation;
+                let rows = self.read_binary(binary, source)?;
+                Ok((rows, cursor, generation))
+            }
             version => bail!("Unexpected media-index vector response version {version}"),
         }
     }
@@ -1709,6 +2691,10 @@ struct JsonRows {
     vectors: BTreeMap<String, Vec<f32>>,
     #[serde(default)]
     errors: BTreeMap<String, String>,
+    #[serde(default)]
+    cursor: Option<f64>,
+    #[serde(default)]
+    generation: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -1718,6 +2704,10 @@ struct BinaryHeader {
     items: Vec<BinaryItem>,
     binary_streams: Vec<BinaryStream>,
     total_binary_bytes: usize,
+    #[serde(default)]
+    cursor: Option<f64>,
+    #[serde(default)]
+    generation: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -1817,6 +2807,7 @@ mod tests {
             fresh: false,
             root_search: true,
             path_search: true,
+            incremental_vectors: true,
         };
         let cancel = CancelToken::default();
         let scope = Scope {
@@ -1882,6 +2873,7 @@ mod tests {
             fresh: false,
             root_search: true,
             path_search: true,
+            incremental_vectors: true,
         };
         let cancel = CancelToken::default();
         let scope = Scope {
@@ -2086,5 +3078,135 @@ mod tests {
                 .abs()
                 < 1e-6
         );
+    }
+
+    #[test]
+    fn run_telemetry_merges_estimate_totals_and_keeps_completed_kinds_visible() {
+        let est = json!({
+            "counts": {"image": 8668, "video": 406, "document": 45, "pdf": 0, "audio": 0},
+            "total_bytes_by_kind": {"image": 48_360_000_000u64, "video": 84_350_000_000u64, "document": 120_000u64},
+            "pending_counts": {"image": 28, "video": 10},
+            "pending_bytes_by_kind": {"image": 8_200_000u64, "video": 4_770_000_000u64},
+            "pending_files": 38,
+            "estimated_seconds": 120.4
+        });
+        let (totals, initial) = parse_estimate_telemetry(&est);
+        let totals = totals.expect("estimate totals");
+        let initial = initial.expect("initial telemetry");
+        assert_eq!(initial.eta_seconds, Some(121));
+        assert_eq!(initial.details.len(), 3);
+        assert_eq!(initial.details[0].label, "Images");
+        assert_eq!(initial.details[0].done_count, 8640);
+        assert_eq!(initial.details[0].total_count, 8668);
+        assert_eq!(initial.details[1].label, "Docs");
+        assert_eq!(initial.details[1].done_count, 45);
+        assert_eq!(initial.details[1].total_count, 45);
+        assert_eq!(initial.details[2].label, "Videos");
+        assert_eq!(initial.details[2].done_count, 396);
+        assert_eq!(initial.details[2].total_count, 406);
+
+        let job = json!({
+            "scanning": false,
+            "eta_seconds": 42.2,
+            "by_kind": {
+                "image": {
+                    "total_files": 28,
+                    "done_files": 28,
+                    "total_bytes": 8_200_000u64,
+                    "done_bytes": 8_200_000u64,
+                    "bytes_per_sec": 120_000_000.0
+                },
+                "video": {
+                    "total_files": 10,
+                    "done_files": 4,
+                    "total_bytes": 4_770_000_000u64,
+                    "done_bytes": 2_000_000_000u64,
+                    "bytes_per_sec": 95_000_000.0
+                }
+            }
+        });
+        let live = parse_run_telemetry(&job, Some(&totals), true).expect("live telemetry");
+        assert_eq!(live.eta_seconds, Some(43));
+        assert_eq!(live.details.len(), 3);
+        // Images finished: cumulative 8668/8668 and full 48.36 GB retained.
+        assert_eq!(live.details[0].label, "Images");
+        assert_eq!(live.details[0].done_count, 8668);
+        assert_eq!(live.details[0].total_count, 8668);
+        assert_eq!(live.details[0].done_bytes, 48_360_000_000);
+        assert_eq!(live.details[0].bytes_per_sec, Some(120_000_000));
+        // Docs untouched in this run: still visible as completed (45/45).
+        assert_eq!(live.details[1].label, "Docs");
+        assert_eq!(live.details[1].done_count, 45);
+        assert_eq!(live.details[1].total_count, 45);
+        assert_eq!(live.details[1].bytes_per_sec, None);
+        // Videos mid-run: 396 + 4 = 400 / 406.
+        assert_eq!(live.details[2].label, "Videos");
+        assert_eq!(live.details[2].done_count, 400);
+        assert_eq!(live.details[2].total_count, 406);
+        assert_eq!(live.details[2].bytes_per_sec, Some(95_000_000));
+
+        // While scanning is true with empty by_kind, do not flash categories as 100% done.
+        let scanning_job = json!({"scanning": true, "eta_seconds": null, "by_kind": {}});
+        assert_eq!(
+            parse_run_telemetry(&scanning_job, Some(&totals), true),
+            None
+        );
+    }
+
+    #[test]
+    fn vectors_since_tracks_cursor_and_falls_back_on_invalid_request() {
+        let (mut peer, socket) = UnixStream::pair().unwrap();
+        let replies = [
+            json!({
+                "protocol_version": 2,
+                "ok": true,
+                "items": [],
+                "binary_streams": [],
+                "total_binary_bytes": 0,
+                "cursor": 100.5,
+                "generation": 7
+            }),
+            json!({
+                "protocol_version": 2,
+                "ok": false,
+                "error": {"code": "invalid_request", "message": "unsupported since"}
+            }),
+            json!({
+                "protocol_version": 2,
+                "ok": true,
+                "items": [],
+                "binary_streams": [],
+                "total_binary_bytes": 0
+            }),
+        ];
+        for reply in replies {
+            writeln!(peer, "{reply}").unwrap();
+        }
+        let mut connection = Connection {
+            socket: BufReader::new(socket),
+            identity: DaemonIdentity {
+                spaces: Some(BTreeMap::new()),
+                ..Default::default()
+            },
+            fresh: false,
+            root_search: true,
+            path_search: true,
+            incremental_vectors: true,
+        };
+        let cancel = CancelToken::default();
+        let scope = Scope {
+            cancel: &cancel,
+            superseded: None,
+        };
+        let mut wire = connection.wire(&scope);
+        let first = wire.vectors_since("/root", None).unwrap();
+        assert_eq!(first.cursor, Some(100.5));
+        assert_eq!(first.generation, Some(7));
+        assert!(!first.incremental);
+
+        // Second call attempts `since`, receives `invalid_request`, and falls back to full.
+        let fallback = wire.vectors_since("/root", Some(100.5)).unwrap();
+        assert!(!fallback.incremental);
+        assert!(!wire.connection.incremental_vectors);
     }
 }

@@ -689,6 +689,23 @@ pub struct TaskSummary {
     pub tasks: Vec<TaskEntry>,
 }
 
+/// One per-category progress line inside [`TaskEntry::details`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TaskProgressDetail {
+    pub label: String,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub done_bytes: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub total_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes_per_sec: Option<u64>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub done_count: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub total_count: u64,
+}
+
 /// One row in [`TaskSummary::tasks`].
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -703,6 +720,10 @@ pub struct TaskEntry {
     pub lane: String,
     pub can_pause: bool,
     pub can_cancel: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eta_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub details: Vec<TaskProgressDetail>,
 }
 
 /// Lifecycle state of a scheduled host task.

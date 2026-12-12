@@ -18,7 +18,8 @@ pub use content::{
     MediaFetchResult, MediaResolveStreamParams, PluginActivityNotice, PluginConfigureParams,
     PluginHealthResult, PluginHelloParams, PluginHelloResult, Representation, RepresentationAccess,
     RepresentationRole, ScoreAxisPolicy, SourceIngestParams, SourceItem, SourceItemsBatchParams,
-    SourceValidateParams, SourceValidateResult, MAX_CATALOG_SNAPSHOT_ITEMS, PROTOCOL_VERSION,
+    SourceValidateParams, SourceValidateResult, TaskProgressDetail, MAX_CATALOG_SNAPSHOT_ITEMS,
+    PROTOCOL_VERSION,
 };
 pub use framing::{
     read_frame, write_binary_attachment, write_frame, write_json_rpc, BinaryAttachmentHeader,

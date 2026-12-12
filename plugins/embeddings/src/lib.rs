@@ -185,18 +185,30 @@ impl PluginLifecycle for Embeddings {
         Some(CACHE_VERSION)
     }
 
-    fn configure(&self, _ctx: &PluginContext, params: PluginConfigureParams) -> Result<()> {
-        let mut current = self.0.lock().unwrap();
-        if params.config_rev >= current.0 {
-            let runtime = Arc::new(Runtime::new(
-                Config::read(&params.settings)?,
+    fn configure(&self, ctx: &PluginContext, params: PluginConfigureParams) -> Result<()> {
+        let replaced = {
+            let mut current = self.0.lock().unwrap();
+            if params.config_rev >= current.0 {
+                let runtime = Arc::new(Runtime::new(
+                    Config::read(&params.settings)?,
+                    #[cfg(unix)]
+                    Arc::clone(&current.1.daemon.gpu),
+                ));
                 #[cfg(unix)]
-                Arc::clone(&current.1.daemon.gpu),
-            ));
-            #[cfg(unix)]
-            runtime.daemon.start_in_background()?;
-            *current = (params.config_rev, runtime);
+                runtime.daemon.start_in_background()?;
+                let old = std::mem::replace(&mut current.1, runtime);
+                current.0 = params.config_rev;
+                Some(old)
+            } else {
+                None
+            }
+        };
+        #[cfg(unix)]
+        if let Some(old) = replaced {
+            old.daemon.shutdown_background(ctx);
         }
+        #[cfg(not(unix))]
+        let _ = (ctx, replaced);
         Ok(())
     }
 

@@ -3364,3 +3364,284 @@ fn cuda_oom_halves_indexing_batch_size_and_settles_instead_of_failing() {
     );
     session.finish();
 }
+
+#[test]
+fn large_lent_gpu_root_runs_continuous_wait_false_streams_incremental_vectors_and_pauses_on_unlend()
+{
+    use std::sync::Mutex;
+
+    let folder = tempfile::tempdir().unwrap();
+    let socket = folder.path().join("continuous.sock");
+    let root = folder.path().join("media");
+    fs::create_dir(&root).unwrap();
+    let files: Vec<_> = (0..36)
+        .map(|i| {
+            file(
+                &root,
+                &format!("img_{i:02}.png"),
+                format!("payload-{i}").as_bytes(),
+            )
+        })
+        .collect();
+    let canonical_root = fs::canonicalize(&root)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+
+    #[derive(Default)]
+    struct MockState {
+        job_state: String,
+        indexed: usize,
+        generation: u64,
+        vram_free: u64,
+        seen_since: Vec<Option<f64>>,
+        pause_calls: usize,
+        resume_wait_false: usize,
+        start_wait_false: usize,
+        start_had_steps: bool,
+    }
+    let state = Arc::new(Mutex::new(MockState {
+        job_state: "idle".into(),
+        indexed: 0,
+        generation: 1,
+        vram_free: 0,
+        ..Default::default()
+    }));
+    let state_cb = Arc::clone(&state);
+    let files_cb = files.clone();
+    let root_cb = canonical_root.clone();
+
+    let _daemon = Mock::start(&socket, move |request| match request["cmd"].as_str() {
+        Some("hello") => hello_v2(),
+        Some("status") => {
+            let mut st = state_cb.lock().unwrap();
+            if st.job_state == "running" && st.indexed < files_cb.len() {
+                st.indexed = (st.indexed + 18).min(files_cb.len());
+                if st.indexed == files_cb.len() {
+                    st.job_state = "done".into();
+                }
+            }
+            let req_entry = if st.job_state == "idle" {
+                json!([])
+            } else {
+                json!([{
+                    "request": 1,
+                    "roots": [&root_cb],
+                    "state": st.job_state,
+                    "scanning": false,
+                    "total_files": files_cb.len(),
+                    "done_files": st.indexed,
+                    "total_bytes": (files_cb.len() * 1_000_000) as u64,
+                    "done_bytes": (st.indexed * 1_000_000) as u64,
+                    "eta_seconds": if st.job_state == "running" { json!(84.0) } else { json!(null) },
+                    "by_kind": {
+                        "image": {
+                            "total_files": files_cb.len(),
+                            "done_files": st.indexed,
+                            "total_bytes": (files_cb.len() * 1_000_000) as u64,
+                            "done_bytes": (st.indexed * 1_000_000) as u64,
+                            "bytes_per_sec": 120_000_000.0
+                        }
+                    }
+                }])
+            };
+            ndjson(json!({
+                "backend": {"default_layout_space_id": "visual:mean"},
+                "gpu": {
+                    "supports_gpu": true,
+                    "gpu_resident": false,
+                    "driver_vram_free_bytes": st.vram_free,
+                    "peak_vram_mib": 4096,
+                    "active_gpu_rpcs": 0,
+                    "active_leases": [],
+                },
+                "indexing": {
+                    "state": if st.job_state == "done" { "idle" } else { st.job_state.as_str() },
+                    "roots": [&root_cb],
+                    "requests": req_entry,
+                },
+            }))
+        }
+        Some("estimate") => ndjson(json!({
+            "pending_files": files_cb.len(),
+            "total_files": files_cb.len(),
+            "counts": {"image": files_cb.len()},
+            "total_bytes_by_kind": {"image": (files_cb.len() * 1_000_000) as u64},
+            "pending_counts": {"image": files_cb.len()},
+            "pending_bytes_by_kind": {"image": (files_cb.len() * 1_000_000) as u64},
+            "estimated_seconds": 120.0
+        })),
+        Some("index_folders") => {
+            let mut st = state_cb.lock().unwrap();
+            if request.get("wait") == Some(&json!(false)) {
+                st.start_wait_false += 1;
+            }
+            if request.get("steps").is_some() {
+                st.start_had_steps = true;
+            }
+            st.job_state = "running".into();
+            ndjson(json!({"state": "running", "roots": [&root_cb], "request": 1}))
+        }
+        Some("pause") => {
+            let mut st = state_cb.lock().unwrap();
+            st.pause_calls += 1;
+            st.job_state = "paused".into();
+            ndjson(json!({"state": "paused"}))
+        }
+        Some("resume") => {
+            let mut st = state_cb.lock().unwrap();
+            if request.get("wait") == Some(&json!(false)) {
+                st.resume_wait_false += 1;
+            }
+            st.job_state = "running".into();
+            ndjson(json!({"state": "running"}))
+        }
+        Some("vectors") => {
+            let mut st = state_cb.lock().unwrap();
+            let since = request.get("since").and_then(Value::as_f64);
+            st.seen_since.push(since);
+            let start_idx = match since {
+                Some(cursor) => cursor as usize,
+                None => 0,
+            };
+            let rows: Vec<_> = files_cb[start_idx..st.indexed]
+                .iter()
+                .map(|p| {
+                    (
+                        p.to_string_lossy().into_owned(),
+                        "image",
+                        "visual",
+                        None,
+                        Some([1.0, 0.0, 0.0, 0.0]),
+                    )
+                })
+                .collect();
+            let mut resp = indexed(rows);
+            resp.0["cursor"] = json!(st.indexed as f64);
+            resp.0["generation"] = json!(st.generation);
+            resp
+        }
+        cmd => panic!("unexpected media-index command {cmd:?}"),
+    });
+
+    let mut session = Session::start();
+    session.configure(&socket, json!({"device": "auto", "roots": root}));
+    let all_items: Vec<_> = files
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            item(
+                i as u64 + 1,
+                p,
+                true,
+                RepresentationRole::Primary,
+                "image/png",
+            )
+        })
+        .collect();
+
+    // First enrich with lend_gpu=true starts continuous wait=false indexing,
+    // requests persistent GPU yield (256 MiB), and streams the first 18 vectors
+    // along with ETA + per-category details.
+    session.send_request(
+        3,
+        ENRICH_BATCH,
+        json!({
+            "enricher_id": "embeddings",
+            "request_id": 3,
+            "session": 1,
+            "items": all_items,
+            "control_values": {},
+            "lend_gpu": true,
+            "lend_gpu_epoch": 1,
+        }),
+    );
+    let borrow = session.activity();
+    assert!(borrow.busy_local_gpu && borrow.local_gpu_shared);
+    assert_eq!(borrow.evict_to_mib, Some(256));
+    state.lock().unwrap().vram_free = 16_000_000_000;
+    session.notify(
+        "host.yield_ack",
+        json!({"seq": borrow.yield_request.unwrap()}),
+    );
+    let live_notice = session.activity();
+    assert_eq!(live_notice.yield_request, borrow.yield_request);
+    assert_eq!(live_notice.evict_to_mib, Some(256));
+    assert_eq!(live_notice.eta_seconds, Some(84));
+    assert_eq!(live_notice.details.len(), 1);
+    assert_eq!(live_notice.details[0].label, "Images");
+    assert_eq!(live_notice.details[0].done_count, 18);
+    assert_eq!(live_notice.details[0].total_count, 36);
+    assert_eq!(live_notice.details[0].bytes_per_sec, Some(120_000_000));
+
+    let reply1: EnrichBatchResult = session.result(3);
+    let done1 = reply1
+        .results
+        .iter()
+        .filter(|out| out.state == Some(EnricherItemState::Done))
+        .count();
+    assert_eq!(done1, 18);
+
+    // Turning lend_gpu off must pause the daemon's background job and release the borrow.
+    session.send_request(
+        4,
+        ENRICH_BATCH,
+        json!({
+            "enricher_id": "embeddings",
+            "request_id": 4,
+            "session": 1,
+            "items": &all_items[18..],
+            "control_values": {},
+            "lend_gpu": false,
+            "lend_gpu_epoch": 1,
+        }),
+    );
+    let release = session.activity();
+    assert!(!release.busy_local_gpu);
+    let _reply2: EnrichBatchResult = session.result(4);
+    assert_eq!(state.lock().unwrap().pause_calls, 1);
+    let paused_notice = session.activity();
+    assert!(!paused_notice.busy_local_gpu);
+    assert_eq!(paused_notice.eta_seconds, None);
+    assert_eq!(paused_notice.details.len(), 1);
+    assert_eq!(paused_notice.details[0].done_count, 18);
+
+    // Re-enabling lend_gpu resumes our paused job via `resume(wait=false)` and
+    // finishes the remaining 18 items using incremental `vectors(since=18.0)`.
+    session.send_request(
+        5,
+        ENRICH_BATCH,
+        json!({
+            "enricher_id": "embeddings",
+            "request_id": 5,
+            "session": 1,
+            "items": &all_items[18..],
+            "control_values": {},
+            "lend_gpu": true,
+            "lend_gpu_epoch": 2,
+        }),
+    );
+    let borrow2 = session.activity();
+    assert!(borrow2.busy_local_gpu && borrow2.local_gpu_shared);
+    session.notify(
+        "host.yield_ack",
+        json!({"seq": borrow2.yield_request.unwrap()}),
+    );
+    let reply3: EnrichBatchResult = session.result(5);
+    assert!(reply3
+        .results
+        .iter()
+        .all(|out| out.state == Some(EnricherItemState::Done)));
+
+    let st = state.lock().unwrap();
+    assert_eq!(st.start_wait_false, 1);
+    assert!(!st.start_had_steps);
+    assert_eq!(st.resume_wait_false, 1);
+    assert!(
+        st.seen_since.iter().any(|s| *s == Some(18.0)),
+        "expected incremental vectors(since=18.0), got {:?}",
+        st.seen_since
+    );
+    drop(st);
+    session.finish();
+}

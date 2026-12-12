@@ -414,6 +414,7 @@ fn the_task_list_scrolls_and_keeps_its_footer_in_reach_at_the_smallest_window() 
             lane: "gpu".to_owned(),
             can_pause: true,
             can_cancel: true,
+            ..default()
         })
         .collect();
     app.insert_resource(SessionHudState {
@@ -623,6 +624,7 @@ fn task_popover_keeps_width_and_x_position_when_pill_text_and_rows_change() {
                 lane: "cpu".into(),
                 can_pause: true,
                 can_cancel: true,
+                ..default()
             }],
         }),
         popover_open: true,
@@ -678,6 +680,7 @@ fn task_popover_keeps_width_and_x_position_when_pill_text_and_rows_change() {
             lane: "gpu".into(),
             can_pause: true,
             can_cancel: true,
+            ..default()
         }],
     });
     // Even on the very first layout pass after the pill text grows, width and x must hold.

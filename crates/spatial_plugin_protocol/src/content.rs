@@ -418,6 +418,27 @@ pub struct PluginHealthResult {
     pub message: Option<String>,
 }
 
+/// Per-category progress breakdown reported by a long-running plugin task.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TaskProgressDetail {
+    pub label: String,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub done_bytes: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub total_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes_per_sec: Option<u64>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub done_count: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub total_count: u64,
+}
+
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PluginActivityNotice {
     pub busy_local_gpu: bool,
@@ -434,6 +455,12 @@ pub struct PluginActivityNotice {
     /// Optional `(done, total)` progress override for the host task queue HUD.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress: Option<(u64, u64)>,
+    /// Optional estimated seconds remaining for the active task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eta_seconds: Option<u64>,
+    /// Optional per-category progress rows (size, throughput, count) for the HUD.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub details: Vec<TaskProgressDetail>,
 }
 
 // ---------------------------------------------------------------------------

@@ -1128,6 +1128,25 @@ impl Pipeline {
             self.gpu_waits.remove(id);
         }
         if let Some(plugin) = self.plugins.get(id) {
+            let update_telemetry = notice.eta_seconds.is_some()
+                || !notice.details.is_empty()
+                || notice.progress.is_some()
+                || wait.is_some();
+            let details: Option<Vec<spatial_api::TaskProgressDetail>> =
+                (!notice.details.is_empty()).then(|| {
+                    notice
+                        .details
+                        .iter()
+                        .map(|detail| spatial_api::TaskProgressDetail {
+                            label: detail.label.clone(),
+                            done_bytes: detail.done_bytes,
+                            total_bytes: detail.total_bytes,
+                            bytes_per_sec: detail.bytes_per_sec,
+                            done_count: detail.done_count,
+                            total_count: detail.total_count,
+                        })
+                        .collect()
+                });
             for decl in &plugin.manifest.enrichers {
                 let task = enrich_task(plugin, decl);
                 if let Some(reason) = wait {
@@ -1137,6 +1156,18 @@ impl Pipeline {
                         "Embedding media",
                         Lane::Gpu,
                         reason,
+                    );
+                }
+                if update_telemetry {
+                    self.scheduler.telemetry(
+                        self.session,
+                        &task,
+                        if wait.is_some() {
+                            None
+                        } else {
+                            notice.eta_seconds
+                        },
+                        details.clone(),
                     );
                 }
             }

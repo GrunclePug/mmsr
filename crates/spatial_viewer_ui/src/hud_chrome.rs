@@ -48,13 +48,14 @@ impl Plugin for HudFramePlugin {
     }
 }
 
-#[derive(Component)]
-pub(crate) struct HudInk {
+#[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct HudInk {
     role: TextRole,
     source: Ink,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Ink {
     Label(LabelInk),
     Readout,

@@ -12,7 +12,7 @@ use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
 use bevy::ui::{RelativeCursorPosition, UiGlobalTransform};
 use bevy::window::PrimaryWindow;
 use bevy::{prelude::*, ui::FocusPolicy};
-use spatial_api::{TaskControlAction, TaskEntry, TaskState, TaskSummary};
+use spatial_api::{TaskControlAction, TaskEntry, TaskProgressDetail, TaskState, TaskSummary};
 
 use crate::control_panel::PanelFill;
 use crate::hud_chrome::HudInk;
@@ -26,6 +26,8 @@ use crate::{display_if, set_field, HudVisibility, PauseMenuState, ViewerUiPanel}
 /// Task rows the popover holds inside its scrollable list; matches the host's
 /// 16-entry summary cap so every reported task stays reachable by scrolling.
 pub const MAX_POPOVER_ROWS: usize = 16;
+/// Pooled per-category detail rows inside each task card.
+pub const MAX_DETAIL_ROWS: usize = 6;
 /// Height of the bar along the pill's bottom edge.
 const BAR_HEIGHT: f32 = 3.0;
 /// Height of a task row's bar.
@@ -158,9 +160,120 @@ fn state_label(state: TaskState) -> &'static str {
     }
 }
 
-/// A task's progress as "done / total", or its state when the total is not
-/// known.
+/// Formats a remaining duration in seconds for the task header (e.g. `1h 2m 30s left`).
+pub fn format_eta(seconds: u64) -> String {
+    if seconds == 0 {
+        return "<1s left".to_owned();
+    }
+    let hours = seconds / 3600;
+    let minutes = (seconds % 3600) / 60;
+    let secs = seconds % 60;
+    if hours > 0 {
+        format!("{hours}h {minutes}m {secs}s left")
+    } else if minutes > 0 {
+        format!("{minutes}m {secs}s left")
+    } else {
+        format!("{secs}s left")
+    }
+}
+
+/// Formats a byte quantity compactly using decimal units (`B`, `KB`, `MB`, `GB`, `TB`).
+pub fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1_000.0;
+    const MB: f64 = 1_000_000.0;
+    const GB: f64 = 1_000_000_000.0;
+    const TB: f64 = 1_000_000_000_000.0;
+    let value = bytes as f64;
+    if value >= TB {
+        format!("{:.1} TB", value / TB)
+    } else if value >= GB {
+        format!("{:.1} GB", value / GB)
+    } else if value >= MB {
+        format!("{:.1} MB", value / MB)
+    } else if value >= KB {
+        format!("{:.0} KB", value / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn format_byte_progress(done: u64, total: u64) -> String {
+    const KB: f64 = 1_000.0;
+    const MB: f64 = 1_000_000.0;
+    const GB: f64 = 1_000_000_000.0;
+    const TB: f64 = 1_000_000_000_000.0;
+    let done = done.min(total);
+    let total_f = total as f64;
+    let (unit, suffix, decimals) = if total_f >= TB {
+        (TB, "TB", 1)
+    } else if total_f >= GB {
+        (GB, "GB", 1)
+    } else if total_f >= MB {
+        (MB, "MB", 1)
+    } else if total_f >= KB {
+        (KB, "KB", 0)
+    } else {
+        return format!("{done} / {total} B");
+    };
+    let done_f = done as f64;
+    if done == 0 || done_f >= unit * 0.1 {
+        if decimals == 1 {
+            format!("{:.1} / {:.1} {suffix}", done_f / unit, total_f / unit)
+        } else {
+            format!("{:.0} / {:.0} {suffix}", done_f / unit, total_f / unit)
+        }
+    } else {
+        format!("{} / {}", format_bytes(done), format_bytes(total))
+    }
+}
+
+fn format_count(value: u64) -> String {
+    let digits = value.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (idx, ch) in digits.chars().rev().enumerate() {
+        if idx > 0 && idx % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out.chars().rev().collect()
+}
+
+/// Whether a per-category breakdown row has finished all of its work.
+pub fn detail_is_complete(detail: &TaskProgressDetail) -> bool {
+    (detail.total_count > 0 && detail.done_count >= detail.total_count)
+        || (detail.total_count == 0
+            && detail.total_bytes > 0
+            && detail.done_bytes >= detail.total_bytes)
+}
+
+/// Formats a per-category detail line's right-hand stats (`size · speed · count`).
+pub fn format_detail_stats(detail: &TaskProgressDetail) -> String {
+    let mut parts = Vec::with_capacity(3);
+    if detail.total_bytes > 0 {
+        parts.push(format_byte_progress(detail.done_bytes, detail.total_bytes));
+    }
+    if let Some(bps) = detail.bytes_per_sec.filter(|bps| *bps > 0) {
+        parts.push(format!("{}/s", format_bytes(bps)));
+    }
+    if detail.total_count > 0 {
+        parts.push(format!(
+            "{} / {}",
+            format_count(detail.done_count.min(detail.total_count)),
+            format_count(detail.total_count)
+        ));
+    }
+    parts.join(" \u{00b7} ")
+}
+
+/// A task's right-hand header readout: live ETA while running when reported,
+/// otherwise "done / total" or its state when the total is not known.
 pub fn task_count_text(entry: &TaskEntry) -> String {
+    if entry.state == TaskState::Running && (entry.total == 0 || entry.done < entry.total) {
+        if let Some(eta) = entry.eta_seconds {
+            return format_eta(eta);
+        }
+    }
     if entry.total > 0 {
         format!("{} / {}", entry.done.min(entry.total), entry.total)
     } else {
@@ -288,6 +401,7 @@ pub enum SessionPart {
     RowBarFill(usize),
     Badge(usize),
     Key(usize, TaskKey),
+    DetailRow(usize, usize),
     More,
 }
 
@@ -300,6 +414,8 @@ pub enum SessionText {
     Reason(usize),
     Badge(usize),
     Key(usize, TaskKey),
+    DetailLabel(usize, usize),
+    DetailStats(usize, usize),
     More,
 }
 
@@ -622,6 +738,40 @@ fn spawn_task_row(popover: &mut ChildSpawnerCommands, row: usize) {
                     ));
                 }
             });
+            for detail in 0..MAX_DETAIL_ROWS {
+                task.spawn((
+                    Node {
+                        display: Display::None,
+                        width: Val::Percent(100.0),
+                        align_items: AlignItems::Center,
+                        justify_content: JustifyContent::SpaceBetween,
+                        column_gap: Val::Px(8.0),
+                        ..default()
+                    },
+                    SessionPart::DetailRow(row, detail),
+                ))
+                .with_children(|line| {
+                    line.spawn((
+                        hud_text(TextRole::Label, LabelInk::Secondary),
+                        TextLayout::new_with_no_wrap(),
+                        Node {
+                            flex_shrink: 0.0,
+                            ..default()
+                        },
+                        SessionText::DetailLabel(row, detail),
+                    ));
+                    line.spawn((
+                        hud_text(TextRole::Label, LabelInk::Secondary),
+                        TextLayout::new_with_no_wrap(),
+                        Node {
+                            min_width: Val::Px(0.0),
+                            overflow: Overflow::clip(),
+                            ..default()
+                        },
+                        SessionText::DetailStats(row, detail),
+                    ));
+                });
+            }
         });
 }
 
@@ -667,8 +817,16 @@ type PillQuery<'w, 's> = Query<'w, 's, &'static mut Node, With<SessionPill>>;
 type PartQuery<'w, 's> =
     Query<'w, 's, (&'static SessionPart, &'static mut Node), Without<SessionPill>>;
 type PillTextQuery<'w, 's> = Query<'w, 's, &'static mut Text, With<SessionPillText>>;
-type PartTextQuery<'w, 's> =
-    Query<'w, 's, (&'static SessionText, &'static mut Text), Without<SessionPillText>>;
+type PartTextQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static SessionText,
+        &'static mut Text,
+        Option<&'static mut HudInk>,
+    ),
+    Without<SessionPillText>,
+>;
 
 /// Brings the pill, its bar and the popover in step with the state, and
 /// only when the queue's revision, the status, the popover or the menu
@@ -807,6 +965,13 @@ pub fn update_session_hud(
                     .is_some_and(|task| task_action(task, key).is_some());
                 set_field(&mut node, |node| &mut node.display, display_if(shown));
             }
+            SessionPart::DetailRow(row, idx) => {
+                let shown = tasks
+                    .get(row)
+                    .and_then(|task| task.details.get(idx))
+                    .is_some();
+                set_field(&mut node, |node| &mut node.display, display_if(shown));
+            }
             SessionPart::More => {
                 set_field(
                     &mut node,
@@ -816,7 +981,8 @@ pub fn update_session_hud(
             }
         }
     }
-    for (kind, mut text) in &mut texts {
+    for (kind, mut text, ink) in &mut texts {
+        let mut detail_ink = None;
         let value = match *kind {
             SessionText::Label(row) => tasks
                 .get(row)
@@ -836,6 +1002,30 @@ pub fn update_session_hud(
                 .get(row)
                 .map(|task| task_key_label(task, key).to_owned())
                 .unwrap_or_default(),
+            SessionText::DetailLabel(row, idx) => tasks
+                .get(row)
+                .and_then(|task| task.details.get(idx))
+                .map(|detail| {
+                    detail_ink = Some(if detail_is_complete(detail) {
+                        LabelInk::Muted
+                    } else {
+                        LabelInk::Secondary
+                    });
+                    detail.label.clone()
+                })
+                .unwrap_or_default(),
+            SessionText::DetailStats(row, idx) => tasks
+                .get(row)
+                .and_then(|task| task.details.get(idx))
+                .map(|detail| {
+                    detail_ink = Some(if detail_is_complete(detail) {
+                        LabelInk::Muted
+                    } else {
+                        LabelInk::Secondary
+                    });
+                    format_detail_stats(detail)
+                })
+                .unwrap_or_default(),
             SessionText::More => tasks
                 .len()
                 .checked_sub(MAX_POPOVER_ROWS)
@@ -845,6 +1035,9 @@ pub fn update_session_hud(
         };
         if text.0 != value {
             text.0 = value;
+        }
+        if let (Some(target_ink), Some(mut hud_ink)) = (detail_ink, ink) {
+            hud_ink.set_if_neq(HudInk::new(TextRole::Label, target_ink));
         }
     }
     for (button, mut key, rendered) in &mut keys {
@@ -1041,6 +1234,7 @@ mod tests {
             lane: lane.to_owned(),
             can_pause: true,
             can_cancel: true,
+            ..Default::default()
         }
     }
 
@@ -1734,6 +1928,98 @@ mod tests {
                 .drain_task_controls()
                 .is_empty(),
             "stale press on vanished row 0 must not pause the neighbor task"
+        );
+    }
+
+    #[test]
+    fn eta_and_per_category_detail_rows_render_active_and_muted_completed_lines() {
+        assert_eq!(format_eta(0), "<1s left");
+        assert_eq!(format_eta(42), "42s left");
+        assert_eq!(format_eta(14 * 60 + 8), "14m 8s left");
+        assert_eq!(format_eta(3600 + 2 * 60 + 30), "1h 2m 30s left");
+
+        let images_done = TaskProgressDetail {
+            label: "Images".into(),
+            done_bytes: 48_360_000_000,
+            total_bytes: 48_360_000_000,
+            bytes_per_sec: Some(128_000_000),
+            done_count: 8668,
+            total_count: 8668,
+        };
+        let videos_active = TaskProgressDetail {
+            label: "Videos".into(),
+            done_bytes: 79_580_000_000,
+            total_bytes: 84_350_000_000,
+            bytes_per_sec: Some(112_000_000),
+            done_count: 396,
+            total_count: 406,
+        };
+        assert!(detail_is_complete(&images_done));
+        assert!(!detail_is_complete(&videos_active));
+        assert_eq!(
+            format_detail_stats(&images_done),
+            "48.4 / 48.4 GB \u{00b7} 128.0 MB/s \u{00b7} 8,668 / 8,668"
+        );
+        assert_eq!(
+            format_detail_stats(&videos_active),
+            "79.6 / 84.3 GB \u{00b7} 112.0 MB/s \u{00b7} 396 / 406"
+        );
+
+        let running = TaskEntry {
+            eta_seconds: Some(3600 + 2 * 60 + 30),
+            details: vec![images_done.clone(), videos_active.clone()],
+            ..entry("embed", TaskState::Running, 9064, 9121, "gpu")
+        };
+        assert_eq!(task_count_text(&running), "1h 2m 30s left");
+
+        let paused = TaskEntry {
+            eta_seconds: Some(120),
+            ..entry("embed", TaskState::Paused, 9064, 9121, "gpu")
+        };
+        assert_eq!(task_count_text(&paused), "9064 / 9121");
+
+        let mut app = hud_app();
+        open_with_tasks(&mut app, vec![running]);
+        assert_eq!(text_of(&mut app, SessionText::Count(0)), "1h 2m 30s left");
+        assert_eq!(
+            part_node(&mut app, SessionPart::DetailRow(0, 0)).display,
+            Display::Flex
+        );
+        assert_eq!(
+            part_node(&mut app, SessionPart::DetailRow(0, 1)).display,
+            Display::Flex
+        );
+        assert_eq!(
+            part_node(&mut app, SessionPart::DetailRow(0, 2)).display,
+            Display::None
+        );
+        assert_eq!(text_of(&mut app, SessionText::DetailLabel(0, 0)), "Images");
+        assert_eq!(text_of(&mut app, SessionText::DetailLabel(0, 1)), "Videos");
+
+        let ink_of = |app: &mut App, wanted: SessionText| {
+            let world = app.world_mut();
+            let mut query = world.query::<(&SessionText, &HudInk)>();
+            query
+                .iter(world)
+                .find(|(text, _)| **text == wanted)
+                .map(|(_, ink)| *ink)
+                .expect("detail ink spawned")
+        };
+        assert_eq!(
+            ink_of(&mut app, SessionText::DetailLabel(0, 0)),
+            HudInk::new(TextRole::Label, LabelInk::Muted)
+        );
+        assert_eq!(
+            ink_of(&mut app, SessionText::DetailStats(0, 0)),
+            HudInk::new(TextRole::Label, LabelInk::Muted)
+        );
+        assert_eq!(
+            ink_of(&mut app, SessionText::DetailLabel(0, 1)),
+            HudInk::new(TextRole::Label, LabelInk::Secondary)
+        );
+        assert_eq!(
+            ink_of(&mut app, SessionText::DetailStats(0, 1)),
+            HudInk::new(TextRole::Label, LabelInk::Secondary)
         );
     }
 }

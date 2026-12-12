@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use spatial_api::{TaskControlAction, TaskEntry, TaskState, TaskSummary};
+use spatial_api::{TaskControlAction, TaskEntry, TaskProgressDetail, TaskState, TaskSummary};
 
 use crate::wake::Wake;
 
@@ -504,6 +504,31 @@ impl Scheduler {
         }
     }
 
+    pub(crate) fn telemetry(
+        &self,
+        session: u64,
+        id: &str,
+        eta_seconds: Option<u64>,
+        details: Option<Vec<TaskProgressDetail>>,
+    ) {
+        let wake = {
+            let mut state = self.inner.lock().unwrap();
+            let Some(task) = state.tasks.get_mut(&(session, id.into())) else {
+                return;
+            };
+            let next_details = details.unwrap_or_else(|| task.entry.details.clone());
+            if task.entry.eta_seconds == eta_seconds && task.entry.details == next_details {
+                return;
+            }
+            task.entry.eta_seconds = eta_seconds;
+            task.entry.details = next_details;
+            state.wakes.get(&session).cloned()
+        };
+        if let Some(wake) = wake {
+            wake.wake();
+        }
+    }
+
     pub(crate) fn finished(&self, session: u64, id: &str) {
         if let Some(task) = self
             .inner
@@ -513,6 +538,8 @@ impl Scheduler {
             .get_mut(&(session, id.into()))
         {
             task.pending = None;
+            task.entry.eta_seconds = None;
+            task.entry.details.clear();
             if task.entry.state != TaskState::Failed {
                 task.visible = false;
             }
@@ -663,6 +690,7 @@ impl Scheduler {
             let mut entry = task.entry.clone();
             if task.cancelled || task.paused {
                 entry.state = TaskState::Paused;
+                entry.eta_seconds = None;
                 entry.reason = Some(
                     if task.cancelled {
                         "Cancelled"
