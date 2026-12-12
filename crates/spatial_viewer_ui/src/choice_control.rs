@@ -15,6 +15,7 @@
 //! The decisions and the geometry are plain functions, so they are tested
 //! without a window.
 
+use bevy::ecs::system::SystemParam;
 use bevy::input::keyboard::{Key, KeyboardInput};
 use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
 use bevy::prelude::*;
@@ -22,7 +23,10 @@ use bevy::ui::{FocusPolicy, UiGlobalTransform};
 use bevy::window::PrimaryWindow;
 use spatial_api::{ControlOption, ControlValue};
 
-use crate::control_panel::{ControlPanelState, PanelFill};
+use crate::control_panel::{
+    ControlAction, ControlPanelState, ControlTextRole, ControlWidgetButton, ControlWidgetText,
+    PanelFill,
+};
 use crate::hud_frame::{hud_dock_rect, hud_safe_frame, HUD_GAP, HUD_INSET};
 use crate::hud_style::{
     floating_drop_shadow, Chassis, HudIcon, HudKey, HudKeyLabel, HudKeyPip, HudSegmented,
@@ -654,10 +658,16 @@ pub(crate) fn spawn_combo_tip(parent: &mut ChildSpawnerCommands) {
         });
 }
 
-/// The row under the pointer and how long it has been there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TipKey {
+    ComboRow(ComboSource, usize, usize, String),
+    ControlButton(String, u8, usize),
+}
+
+/// The row or control button under the pointer and how long it has been there.
 #[derive(Default)]
 pub(crate) struct TipDwell {
-    key: Option<(ComboSource, usize, usize, String)>,
+    key: Option<TipKey>,
     elapsed: f32,
 }
 
@@ -681,6 +691,31 @@ pub fn tip_content(option: &ControlOption, clamped: bool) -> Option<(String, Str
     Some((title, detail))
 }
 
+#[derive(SystemParam)]
+pub struct ControlTipWidgets<'w, 's> {
+    buttons: Query<
+        'w,
+        's,
+        (
+            &'static ControlWidgetButton,
+            &'static Interaction,
+            &'static ComputedNode,
+            &'static UiGlobalTransform,
+        ),
+        (Without<ComboTip>, Without<ComboRow>),
+    >,
+    texts: Query<'w, 's, (&'static ControlWidgetText, &'static ComputedNode)>,
+}
+
+fn control_button_key(button: &ControlWidgetButton) -> Option<(u8, usize)> {
+    match button.action {
+        ControlAction::SelectOption(index) => Some((0, index)),
+        ControlAction::ToggleDropdown => Some((1, 0)),
+        ControlAction::ToggleChoice { .. } => Some((2, 0)),
+        _ => None,
+    }
+}
+
 type TipQuery<'w, 's> = Query<
     'w,
     's,
@@ -695,8 +730,8 @@ type TipQuery<'w, 's> = Query<
 type TipTextQuery<'w, 's> =
     Query<'w, 's, (&'static ComboTipText, &'static mut Text, &'static mut Node), Without<ComboTip>>;
 
-/// Shows the tooltip of the row the pointer has rested on, beside its open
-/// popup, and hides it when the popup closes, the list filters or scrolls,
+/// Shows the tooltip of the hovered open-popup row or control-panel option
+/// button, and hides it when the popup closes, the list filters or scrolls,
 /// or the pointer leaves.
 #[allow(clippy::too_many_arguments)]
 pub fn update_combo_tip(
@@ -709,15 +744,17 @@ pub fn update_combo_tip(
     viewports: Query<(&ComboRowViewport, &ComputedNode)>,
     labels: Query<(&ComboRowLabel, &ComputedNode)>,
     popups: Query<(&ComboPopup, &ComputedNode, &UiGlobalTransform)>,
+    control_widgets: ControlTipWidgets,
     mut tips: TipQuery,
     mut texts: TipTextQuery,
     mut dwell: Local<TipDwell>,
 ) {
     let menu_open = menu.as_deref().is_some_and(MenuCombobox::is_open);
+    let hud_hidden = hud.as_deref().is_some_and(|hud| hud.hidden);
     let control_open = control
         .as_deref()
         .is_some_and(|state| state.pill_expanded && state.dropdown_active())
-        && !hud.as_deref().is_some_and(|hud| hud.hidden);
+        && !hud_hidden;
     let source = if menu_open {
         Some(ComboSource::Menu)
     } else if control_open {
@@ -743,7 +780,11 @@ pub fn update_combo_tip(
                 if !tip_owns_pointer {
                     return None;
                 }
-                let (saved_source, saved_row, saved_start, saved_filter) = dwell.key.as_ref()?;
+                let Some(TipKey::ComboRow(saved_source, saved_row, saved_start, saved_filter)) =
+                    dwell.key.as_ref()
+                else {
+                    return None;
+                };
                 if *saved_source != source {
                     return None;
                 }
@@ -773,14 +814,96 @@ pub fn update_combo_tip(
             .map(|(_, node)| logical_width(node));
         matches!((view, text), (Some(view), Some(text)) if view > 0.0 && text > view + 0.5)
     };
-    let content = hovered.and_then(|(row, rect)| {
+    let combo_content = hovered.and_then(|(row, rect)| {
         let option = option(row)?;
         let (title, body) = tip_content(&option, clamped(row))?;
         let list = list(row.source).unwrap_or_default();
-        Some((row, rect, title, body, list))
+        let anchor = popups
+            .iter()
+            .find(|(popup, ..)| popup.0 == row.source)
+            .map(|(_, node, transform)| logical_rect(node, transform));
+        Some((
+            TipKey::ComboRow(row.source, row.row, list.start(), list.filter().to_owned()),
+            anchor,
+            rect,
+            title,
+            body,
+        ))
     });
 
-    let Some((row, row_rect, title, body, list)) = content else {
+    let control_content = if source.is_none() && !hud_hidden {
+        control
+            .as_deref()
+            .filter(|state| state.pill_expanded)
+            .and_then(|state| {
+                let hovered_button = control_widgets
+                    .buttons
+                    .iter()
+                    .find(|(button, interaction, ..)| {
+                        **interaction == Interaction::Hovered
+                            && control_button_key(button).is_some()
+                    })
+                    .or_else(|| {
+                        if !tip_owns_pointer {
+                            return None;
+                        }
+                        let Some(TipKey::ControlButton(saved_id, saved_kind, saved_index)) =
+                            dwell.key.as_ref()
+                        else {
+                            return None;
+                        };
+                        control_widgets.buttons.iter().find(|(button, ..)| {
+                            button.control_id == *saved_id
+                                && control_button_key(button) == Some((*saved_kind, *saved_index))
+                        })
+                    });
+                let (button, _, node, transform) = hovered_button?;
+                let (kind, index) = control_button_key(button)?;
+                let option = state.hovered_button_option(&button.control_id, &button.action)?;
+                let button_width = logical_width(node);
+                let button_clamped = match button.action {
+                    ControlAction::SelectOption(opt_index) => {
+                        let available = (button_width - 16.0).max(0.0);
+                        let text_width = control_widgets
+                            .texts
+                            .iter()
+                            .find(|(text, _)| {
+                                text.control_id == button.control_id
+                                    && text.role == ControlTextRole::OptionLabel(opt_index)
+                            })
+                            .map(|(_, text_node)| logical_width(text_node));
+                        option.label.chars().count() > 24
+                            || text_width.is_some_and(|w| available > 0.0 && w > available + 0.5)
+                    }
+                    ControlAction::ToggleDropdown => {
+                        let available = (button_width - TRIGGER_CHROME).max(0.0);
+                        let text_width = control_widgets
+                            .texts
+                            .iter()
+                            .find(|(text, _)| {
+                                text.control_id == button.control_id
+                                    && text.role == ControlTextRole::Value
+                            })
+                            .map(|(_, text_node)| logical_width(text_node));
+                        text_width.is_some_and(|w| available > 0.0 && w > available + 0.5)
+                    }
+                    _ => false,
+                };
+                let (title, body) = tip_content(option, button_clamped)?;
+                let rect = logical_rect(node, transform);
+                Some((
+                    TipKey::ControlButton(button.control_id.clone(), kind, index),
+                    Some(rect),
+                    rect,
+                    title,
+                    body,
+                ))
+            })
+    } else {
+        None
+    };
+
+    let Some((key, anchor, row_rect, title, body)) = combo_content.or(control_content) else {
         dwell.key = None;
         dwell.elapsed = 0.0;
         for (mut node, mut visibility, _, _) in &mut tips {
@@ -789,7 +912,6 @@ pub fn update_combo_tip(
         }
         return;
     };
-    let key = (row.source, row.row, list.start(), list.filter().to_owned());
     if dwell.key.as_ref() != Some(&key) {
         dwell.key = Some(key);
         dwell.elapsed = 0.0;
@@ -817,10 +939,6 @@ pub fn update_combo_tip(
             }
         }
     }
-    let popup = popups
-        .iter()
-        .find(|(popup, ..)| popup.0 == row.source)
-        .map(|(_, node, transform)| logical_rect(node, transform));
     let bounds = windows
         .single()
         .ok()
@@ -829,10 +947,10 @@ pub fn update_combo_tip(
         // Laid out as it is now: shown in the last layout, with these lines.
         let laid_out = node.display == Display::Flex && !retexted && computed.size().y > 0.0;
         set_field(&mut node, |node| &mut node.display, display_if(shown));
-        let placed = match (shown && laid_out, popup, bounds) {
-            (true, Some(popup), Some(bounds)) => {
+        let placed = match (shown && laid_out, anchor, bounds) {
+            (true, Some(anchor), Some(bounds)) => {
                 let size = computed.size() * computed.inverse_scale_factor();
-                let rect = tip_rect(popup, row_rect, size, bounds);
+                let rect = tip_rect(anchor, row_rect, size, bounds);
                 set_field(&mut node, |node| &mut node.left, Val::Px(rect.min.x));
                 set_field(&mut node, |node| &mut node.top, Val::Px(rect.min.y));
                 true
@@ -2057,6 +2175,147 @@ mod tip_tests {
         app.world_mut().resource_mut::<MenuCombobox>().close();
         app.update();
         assert_eq!(tip(&mut app).0, Display::None, "hides when the list closes");
+    }
+
+    #[test]
+    fn control_panel_segmented_and_dropdown_options_show_hover_tooltips() {
+        use spatial_api::{ControlPanel, ControlWidget};
+
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
+                50,
+            )))
+            .init_resource::<MenuCombobox>()
+            .init_resource::<ControlPanelState>()
+            .add_systems(Update, update_combo_tip);
+        let panel = ControlPanel {
+            revision: 1,
+            widgets: vec![
+                ControlWidget::Select {
+                    id: "__score_highlight".to_owned(),
+                    label: "Highlight".to_owned(),
+                    value: String::new(),
+                    options: vec![
+                        ControlOption {
+                            value: String::new(),
+                            label: "None".to_owned(),
+                            detail: Some("No highlight".to_owned()),
+                        },
+                        ControlOption {
+                            value: "score:embeddings:similarity".to_owned(),
+                            label: "Similarity".to_owned(),
+                            detail: Some("Color items by similarity".to_owned()),
+                        },
+                    ],
+                    submits: true,
+                    detail: None,
+                    placeholder: None,
+                    searchable: false,
+                    compact: false,
+                    disabled: false,
+                    submit_action: None,
+                    persist: Default::default(),
+                },
+                ControlWidget::Select {
+                    id: "__filter:score:embeddings:similarity".to_owned(),
+                    label: "Filter".to_owned(),
+                    value: String::new(),
+                    options: vec![
+                        ControlOption {
+                            value: String::new(),
+                            label: "No filter".to_owned(),
+                            detail: Some("Keep all items".to_owned()),
+                        },
+                        ControlOption {
+                            value: "threshold".to_owned(),
+                            label: "Minimum score".to_owned(),
+                            detail: Some("Keep items above threshold".to_owned()),
+                        },
+                        ControlOption {
+                            value: "top".to_owned(),
+                            label: "Top items".to_owned(),
+                            detail: Some("Keep highest scores".to_owned()),
+                        },
+                    ],
+                    submits: true,
+                    detail: None,
+                    placeholder: None,
+                    searchable: false,
+                    compact: false,
+                    disabled: false,
+                    submit_action: None,
+                    persist: Default::default(),
+                },
+            ],
+            ..ControlPanel::default()
+        };
+        {
+            let mut state = app.world_mut().resource_mut::<ControlPanelState>();
+            state.apply_panel(panel, 10, 10);
+            state.pill_expanded = true;
+        }
+        let world = app.world_mut();
+        world.spawn((
+            Window {
+                resolution: (1280, 720).into(),
+                ..default()
+            },
+            PrimaryWindow,
+        ));
+        let seg_btn = world
+            .spawn((
+                ControlWidgetButton {
+                    control_id: "__score_highlight".to_owned(),
+                    action: ControlAction::SelectOption(1),
+                },
+                Interaction::None,
+                Node::default(),
+            ))
+            .id();
+        let drop_btn = world
+            .spawn((
+                ControlWidgetButton {
+                    control_id: "__filter:score:embeddings:similarity".to_owned(),
+                    action: ControlAction::ToggleDropdown,
+                },
+                Interaction::None,
+                Node::default(),
+            ))
+            .id();
+        world
+            .commands()
+            .spawn(Node::default())
+            .with_children(spawn_combo_tip);
+        world.flush();
+        app.update();
+
+        *app.world_mut().get_mut::<Interaction>(seg_btn).unwrap() = Interaction::Hovered;
+        for _ in 0..9 {
+            app.update();
+        }
+        assert_eq!(
+            tip(&mut app),
+            (Display::Flex, "Color items by similarity".to_owned())
+        );
+
+        // Moving hover to a closed dropdown trigger resets dwell and shows its selected option detail.
+        *app.world_mut().get_mut::<Interaction>(seg_btn).unwrap() = Interaction::None;
+        *app.world_mut().get_mut::<Interaction>(drop_btn).unwrap() = Interaction::Hovered;
+        app.update();
+        assert_eq!(
+            tip(&mut app).0,
+            Display::None,
+            "dwell resets on new control"
+        );
+        for _ in 0..9 {
+            app.update();
+        }
+        assert_eq!(tip(&mut app), (Display::Flex, "Keep all items".to_owned()));
+
+        *app.world_mut().get_mut::<Interaction>(drop_btn).unwrap() = Interaction::None;
+        app.update();
+        assert_eq!(tip(&mut app).0, Display::None, "hides when hover leaves");
     }
 }
 

@@ -803,6 +803,37 @@ impl ControlPanelState {
         self.values.get(control_id)
     }
 
+    /// The option represented by a hovered control button: an indexed segment
+    /// of a two-option switch, the sole option of a checkbox choice, or the
+    /// currently selected option of a closed dropdown trigger.
+    pub(crate) fn hovered_button_option(
+        &self,
+        control_id: &str,
+        action: &ControlAction,
+    ) -> Option<&spatial_api::ControlOption> {
+        let widget = self.panel.find(control_id)?;
+        let options = match widget {
+            ControlWidget::Select { options, .. } | ControlWidget::Segmented { options, .. } => {
+                options
+            }
+            _ => return None,
+        };
+        match action {
+            ControlAction::SelectOption(index) => options.get(*index),
+            ControlAction::ToggleChoice { .. } => options.first(),
+            ControlAction::ToggleDropdown => {
+                let current = self
+                    .values
+                    .get(control_id)
+                    .map(ControlValue::as_text)
+                    .or_else(|| widget.value().map(|value| value.as_text()))
+                    .unwrap_or_default();
+                options.iter().find(|option| option.value == current)
+            }
+            _ => None,
+        }
+    }
+
     /// How many edits wait for the named submit scope's action: its drafts,
     /// plus text being typed into one of its fields. A slider being dragged
     /// is still producing its value, so it counts once released.

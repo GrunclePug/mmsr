@@ -270,6 +270,7 @@ fn label_column(control_id: &str) -> impl Bundle {
         Node {
             width: Val::Px(LABEL_WIDTH),
             flex_shrink: 0.0,
+            overflow: Overflow::clip_x(),
             ..default()
         },
     )
@@ -1287,6 +1288,7 @@ fn spawn_segmented_row(
                                 .with_children(|key| {
                                     key.spawn((
                                         Text::new(""),
+                                        TextLayout::new_with_no_wrap(),
                                         HudKeyLabel,
                                         super::ControlWidgetText {
                                             control_id: control_id.to_owned(),
