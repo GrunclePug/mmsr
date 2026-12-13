@@ -29,6 +29,20 @@ enum Request {
     RemoveVirtualOutput {
         name: String,
     },
+    Output {
+        output: String,
+        action: OutputAction,
+    },
+}
+
+#[derive(Serialize)]
+enum OutputAction {
+    Scale { scale: ScaleToSet },
+}
+
+#[derive(Serialize)]
+enum ScaleToSet {
+    Specific(f64),
 }
 
 #[derive(Serialize)]
@@ -76,6 +90,7 @@ enum Response {
     Outputs(HashMap<String, Output>),
     FocusedWindow(Option<Window>),
     VirtualOutputCreated(serde_json::Value),
+    OutputConfigChanged(String),
     Handled,
 }
 
@@ -291,6 +306,22 @@ impl Niri {
         }
     }
 
+    pub(super) fn set_output_scale(&self, output: &str, scale: f64) -> Result<(), Error> {
+        match self.request(Request::Output {
+            output: output.to_owned(),
+            action: OutputAction::Scale {
+                scale: ScaleToSet::Specific(scale),
+            },
+        })? {
+            Response::OutputConfigChanged(status) if status == "Applied" => Ok(()),
+            Response::OutputConfigChanged(status) => Err(Error::Platform(format!(
+                "niri rejected scale change for {output:?}: {status}"
+            ))),
+            Response::Handled => Ok(()),
+            _ => Err(unexpected_reply()),
+        }
+    }
+
     pub(super) fn move_window_to_monitor(&self, id: u64, output: &str) -> Result<(), Error> {
         match self.request(Request::Action(Action::MoveWindowToMonitor {
             id: Some(id),
@@ -487,5 +518,23 @@ mod tests {
             serde_json::to_string(&Request::Action(Action::FocusWindow { id: 42 })).unwrap(),
             r#"{"Action":{"FocusWindow":{"id":42}}}"#
         );
+        assert_eq!(
+            serde_json::to_string(&Request::Output {
+                output: "desktop-windows-stage".into(),
+                action: OutputAction::Scale {
+                    scale: ScaleToSet::Specific(1.25),
+                },
+            })
+            .unwrap(),
+            r#"{"Output":{"output":"desktop-windows-stage","action":{"Scale":{"scale":{"Specific":1.25}}}}}"#
+        );
+        assert!(matches!(
+            parse_reply(r#"{"Ok":{"OutputConfigChanged":"Applied"}}"#),
+            Ok(Response::OutputConfigChanged(status)) if status == "Applied"
+        ));
+        assert!(matches!(
+            parse_reply(r#"{"Ok":{"OutputConfigChanged":"OutputWasMissing"}}"#),
+            Ok(Response::OutputConfigChanged(status)) if status == "OutputWasMissing"
+        ));
     }
 }

@@ -22,6 +22,8 @@ use crate::{Foreground, WindowId};
 const STAGE_OUTPUT_NAME: &str = "desktop-windows-stage";
 const STAGE_MIN_WIDTH: u16 = 3840;
 const STAGE_MIN_HEIGHT: u16 = 2160;
+const STAGE_MAX_WIDTH: u16 = 7680;
+const STAGE_MAX_HEIGHT: u16 = 4320;
 const STAGE_REFRESH_HZ: u32 = 60;
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -56,6 +58,10 @@ pub(super) struct StageSnapshot {
     pub(super) host_output: Option<HostOutputInfo>,
     pub(super) stage_output_name: Option<String>,
     pub(super) stage_output_size: (u32, u32),
+    /// Monotonically incremented every time a staging virtual output is created
+    /// or torn down so the evdev/virtual-pointer worker never reuses a pointer
+    /// bound to a destroyed `wl_output` with the same name.
+    pub(super) stage_output_generation: u64,
     pub(super) stage_failed: bool,
     pub(super) active_stage_window: Option<u64>,
     pub(super) guest_rects: HashMap<u64, GuestRect>,
@@ -71,6 +77,7 @@ impl Default for StageSnapshot {
             host_output: None,
             stage_output_name: None,
             stage_output_size: (0, 0),
+            stage_output_generation: 0,
             stage_failed: false,
             active_stage_window: None,
             guest_rects: HashMap::new(),
@@ -199,6 +206,7 @@ struct WorkerState {
     host_window_id: Option<u64>,
     stage_output: Option<String>,
     stage_size: (u32, u32),
+    stage_generation: u64,
     virtual_output_failed: bool,
     staged: HashMap<u64, SavedPlacement>,
     active_stage_window: Option<u64>,
@@ -213,6 +221,7 @@ impl WorkerState {
             host_window_id: None,
             stage_output: None,
             stage_size: (0, 0),
+            stage_generation: 0,
             virtual_output_failed: false,
             staged: HashMap::new(),
             active_stage_window: None,
@@ -253,7 +262,26 @@ impl WorkerState {
             .map(|ws| (ws.id, (ws.output.clone(), ws.idx)))
             .collect();
 
+        // Determine a real (non-stage) fallback output and scale from our host
+        // window or any real connected output.
+        let host_output_name: Option<String> = self
+            .host_window_id
+            .and_then(|hid| windows.iter().find(|w| w.id == hid))
+            .and_then(|w| w.workspace_id)
+            .and_then(|ws| ws_by_id.get(&ws))
+            .and_then(|(out, _)| out.clone())
+            .filter(|out| !is_stage_output_name(out))
+            .or_else(|| pick_fallback_output(&outputs));
+        let host_scale = host_output_name
+            .as_deref()
+            .and_then(|name| outputs.get(name))
+            .and_then(|out| out.logical)
+            .map(|l| l.scale)
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .unwrap_or(1.0);
+
         let mut staged_changed = false;
+        let mut just_restored = HashMap::new();
         // Restore any guest that left the viewer or closed.
         let to_restore: Vec<u64> = self
             .staged
@@ -265,7 +293,8 @@ impl WorkerState {
             if let Some(saved) = self.staged.remove(&id) {
                 staged_changed = true;
                 if windows.iter().any(|w| w.id == id) {
-                    self.restore_window(id, &saved);
+                    self.restore_window(id, &saved, host_output_name.as_deref());
+                    just_restored.insert(id, saved);
                 }
             }
             if self.active_stage_window == Some(id) {
@@ -275,7 +304,7 @@ impl WorkerState {
 
         // Tear down virtual output once no outer guests remain.
         if desired_guests.is_empty() {
-            self.teardown_stage_output();
+            self.teardown_stage_output(false, &just_restored);
             self.virtual_output_failed = false;
         } else {
             // Stage newly added outer guests onto the virtual output if supported.
@@ -287,7 +316,7 @@ impl WorkerState {
                 .collect();
             if !new_guests.is_empty() {
                 if self.stage_output.is_none() && !self.virtual_output_failed {
-                    self.ensure_stage_output();
+                    self.ensure_stage_output(host_scale);
                 }
                 if let Some(stage_output) = self.stage_output.clone() {
                     let host_was_focused = self
@@ -300,17 +329,13 @@ impl WorkerState {
                                 .and_then(|ws| ws_by_id.get(&ws))
                                 .cloned()
                                 .unwrap_or((None, 1));
-                            let saved = SavedPlacement {
-                                output: orig_output,
-                                workspace_id: win.workspace_id,
-                                workspace_idx: Some(orig_idx),
-                                was_floating: win.is_floating,
-                                floating_pos: win
-                                    .layout
-                                    .as_ref()
-                                    .and_then(|l| l.tile_pos_in_workspace_view),
-                            };
-                            if self.stage_window(id, &stage_output) {
+                            let saved = build_saved_placement(
+                                win,
+                                orig_output,
+                                orig_idx,
+                                host_output_name.as_deref(),
+                            );
+                            if self.stage_window(id, &stage_output, win.is_floating) {
                                 self.staged.insert(id, saved);
                                 staged_changed = true;
                             }
@@ -464,6 +489,7 @@ impl WorkerState {
         guard.host_output = host_output;
         guard.stage_output_name = self.stage_output.clone();
         guard.stage_output_size = self.stage_size;
+        guard.stage_output_generation = self.stage_generation;
         guard.stage_failed = self.virtual_output_failed;
         guard.active_stage_window = self.active_stage_window;
         guard.guest_rects = guest_rects;
@@ -473,17 +499,76 @@ impl WorkerState {
         }
     }
 
-    fn ensure_stage_output(&mut self) {
-        match self.niri.create_virtual_output(
+    fn ensure_stage_output(&mut self, host_scale: f64) {
+        let scale = if host_scale.is_finite() && host_scale > 0.0 {
+            host_scale
+        } else {
+            1.0
+        };
+        let (phys_w, phys_h) = stage_mode_for_scale(scale);
+        let created = match self.niri.create_virtual_output(
             STAGE_OUTPUT_NAME,
-            STAGE_MIN_WIDTH,
-            STAGE_MIN_HEIGHT,
+            phys_w,
+            phys_h,
             STAGE_REFRESH_HZ,
         ) {
-            Ok(name) => {
-                log::info!("created niri virtual staging output {name:?}");
+            Ok(name) => Ok((name, phys_w, phys_h, false)),
+            Err(err) if (phys_w, phys_h) != (STAGE_MIN_WIDTH, STAGE_MIN_HEIGHT) => {
+                log::debug!(
+                    "retrying virtual staging output at default mode after {phys_w}x{phys_h} failed: {err}"
+                );
+                self.niri
+                    .create_virtual_output(
+                        STAGE_OUTPUT_NAME,
+                        STAGE_MIN_WIDTH,
+                        STAGE_MIN_HEIGHT,
+                        STAGE_REFRESH_HZ,
+                    )
+                    .map(|name| (name, STAGE_MIN_WIDTH, STAGE_MIN_HEIGHT, false))
+            }
+            Err(err) => Err(err),
+        };
+        let resolved = match created {
+            Ok(ok) => Ok(ok),
+            Err(err) => {
+                // If an earlier create timed out after succeeding or a previous
+                // teardown failed to remove our own virtual output, adopt it
+                // instead of failing with a misleading "already exists" error.
+                if let Some((existing, w, h)) = self.find_adoptable_stage_output() {
+                    log::info!(
+                        "adopting existing niri virtual staging output {existing:?} after create error: {err}"
+                    );
+                    Ok((existing, w, h, true))
+                } else {
+                    Err(err)
+                }
+            }
+        };
+        match resolved {
+            Ok((name, actual_w, actual_h, adopted)) => {
+                // Always apply scale explicitly (including 1.0) because niri
+                // retains IPC output scale settings in memory by output name.
+                let applied_scale = match self.niri.set_output_scale(&name, scale) {
+                    Ok(()) => scale,
+                    Err(error) => {
+                        log::warn!(
+                            "could not set staging output {name:?} scale to {scale}: {error}"
+                        );
+                        1.0
+                    }
+                };
+                if !adopted || self.stage_generation == 0 {
+                    self.stage_generation = self.stage_generation.wrapping_add(1).max(1);
+                }
+                log::info!(
+                    "staging output {name:?} ready (gen {}, scale {applied_scale})",
+                    self.stage_generation
+                );
                 self.stage_output = Some(name);
-                self.stage_size = (u32::from(STAGE_MIN_WIDTH), u32::from(STAGE_MIN_HEIGHT));
+                self.stage_size = (
+                    (f64::from(actual_w) / applied_scale).round().max(1.0) as u32,
+                    (f64::from(actual_h) / applied_scale).round().max(1.0) as u32,
+                );
             }
             Err(error) => {
                 log::warn!("niri virtual staging output unavailable: {error}");
@@ -497,19 +582,39 @@ impl WorkerState {
         }
     }
 
-    fn stage_window(&self, id: u64, stage_output: &str) -> bool {
+    fn stage_window(&self, id: u64, stage_output: &str, was_floating: bool) -> bool {
+        // Float BEFORE moving onto the tall virtual staging output so tiled
+        // windows keep their original desktop dimensions instead of stretching
+        // to the stage's full height.
+        if !was_floating {
+            if let Err(error) = self.niri.move_window_to_floating(id) {
+                log::warn!("could not float outer guest {id} before staging: {error}");
+                return false;
+            }
+        }
         if let Err(error) = self.niri.move_window_to_monitor(id, stage_output) {
             log::warn!("could not move outer guest {id} to staging output: {error}");
+            if !was_floating {
+                let _ = self.niri.move_window_to_tiling(id);
+            }
             return false;
         }
-        let _ = self.niri.move_window_to_floating(id);
-        let _ = self.niri.move_floating_window(id, 0.0, 0.0);
+        if let Err(error) = self.niri.move_floating_window(id, 0.0, 0.0) {
+            log::warn!("could not park outer guest {id} at stage origin: {error}");
+        }
         true
     }
 
-    fn restore_window(&self, id: u64, saved: &SavedPlacement) {
-        if let Some(output) = &saved.output {
-            let _ = self.niri.move_window_to_monitor(id, output);
+    fn restore_window(&self, id: u64, saved: &SavedPlacement, fallback_output: Option<&str>) {
+        let target_output = saved
+            .output
+            .as_deref()
+            .filter(|out| !is_stage_output_name(out))
+            .or(fallback_output);
+        if let Some(output) = target_output {
+            if let Err(error) = self.niri.move_window_to_monitor(id, output) {
+                log::warn!("could not move restored window {id} back to {output:?}: {error}");
+            }
         }
         if let Some(ws_id) = saved.workspace_id {
             if self
@@ -518,37 +623,244 @@ impl WorkerState {
                 .is_err()
             {
                 if let Some(idx) = saved.workspace_idx {
-                    let _ = self.niri.move_window_to_workspace(
+                    if let Err(error) = self.niri.move_window_to_workspace(
                         id,
                         WorkspaceReference::Index(idx),
                         false,
-                    );
+                    ) {
+                        log::warn!(
+                            "could not move restored window {id} to workspace index {idx}: {error}"
+                        );
+                    }
                 }
             }
         }
         if saved.was_floating {
-            let _ = self.niri.move_window_to_floating(id);
-            if let Some((x, y)) = saved.floating_pos {
-                let _ = self.niri.move_floating_window(id, x, y);
+            if let Err(error) = self.niri.move_window_to_floating(id) {
+                log::warn!("could not re-float restored window {id}: {error}");
             }
-        } else {
-            let _ = self.niri.move_window_to_tiling(id);
+            if let Some((x, y)) = saved.floating_pos {
+                if let Err(error) = self.niri.move_floating_window(id, x, y) {
+                    log::warn!("could not restore floating position for window {id}: {error}");
+                }
+            }
+        } else if let Err(error) = self.niri.move_window_to_tiling(id) {
+            log::warn!("could not re-tile restored window {id}: {error}");
         }
     }
 
-    fn teardown_stage_output(&mut self) {
-        let owned = !self.staged.is_empty() || self.stage_output.is_some();
-        let all: Vec<(u64, SavedPlacement)> = self.staged.drain().collect();
-        for (id, saved) in all {
-            self.restore_window(id, &saved);
-        }
-        self.active_stage_window = None;
-        if let Some(name) = self.stage_output.take() {
-            if let Err(error) = self.niri.remove_virtual_output(&name) {
-                log::debug!("removing niri virtual staging output {name:?}: {error}");
+    fn find_adoptable_stage_output(&self) -> Option<(String, u16, u16)> {
+        if let Some(file) = self
+            .recovery_path()
+            .and_then(|path| std::fs::read(path).ok())
+            .and_then(|bytes| serde_json::from_slice::<StageRecoveryFile>(&bytes).ok())
+        {
+            if file.owner_pid != self.own_pid && process_is_alive(file.owner_pid) {
+                return None;
             }
         }
-        if owned {
+        let outputs = self.niri.all_outputs().ok()?;
+        let (name, output) = outputs
+            .iter()
+            .filter(|(name, _)| is_stage_output_name(name))
+            .min_by(|(a, _), (b, _)| a.cmp(b))?;
+        let (w, h) = output
+            .logical
+            .map_or((STAGE_MIN_WIDTH, STAGE_MIN_HEIGHT), |logical| {
+                let scale = if logical.scale.is_finite() && logical.scale > 0.0 {
+                    logical.scale
+                } else {
+                    1.0
+                };
+                (
+                    (f64::from(logical.width) * scale)
+                        .round()
+                        .clamp(1.0, f64::from(u16::MAX)) as u16,
+                    (f64::from(logical.height) * scale)
+                        .round()
+                        .clamp(1.0, f64::from(u16::MAX)) as u16,
+                )
+            });
+        Some((name.clone(), w, h))
+    }
+
+    fn find_fallback_output(&self) -> Option<String> {
+        let outputs = self.niri.all_outputs().ok()?;
+        if let (Some(hid), Ok(windows), Ok(workspaces)) = (
+            self.host_window_id,
+            self.niri.all_windows(),
+            self.niri.all_workspaces(),
+        ) {
+            if let Some(ws_id) = windows
+                .iter()
+                .find(|w| w.id == hid)
+                .and_then(|w| w.workspace_id)
+            {
+                if let Some(out) = workspaces
+                    .iter()
+                    .find(|ws| ws.id == ws_id)
+                    .and_then(|ws| ws.output.as_ref())
+                    .filter(|out| {
+                        !is_stage_output_name(out)
+                            && outputs.get(*out).is_some_and(|o| o.logical.is_some())
+                    })
+                {
+                    return Some(out.clone());
+                }
+            }
+        }
+        pick_fallback_output(&outputs)
+    }
+
+    /// Evacuates any windows still remaining on `stage_name` (including any
+    /// retry of a failed restore or child windows opened while staged) and
+    /// re-queries niri to confirm zero windows remain before removing the
+    /// virtual output.
+    ///
+    /// Returns `Some(still_on_stage)` with the exact IDs remaining on the
+    /// stage (`empty` means verified evacuated), or `None` if niri could not
+    /// be queried to verify evacuation.
+    fn evacuate_stage_output(
+        &self,
+        stage_name: &str,
+        fallback_output: Option<&str>,
+        restored_guests: &HashMap<u64, SavedPlacement>,
+    ) -> Option<HashSet<u64>> {
+        let windows_on_stage = || -> Option<Vec<(u64, bool)>> {
+            let windows = self.niri.all_windows().ok()?;
+            let workspaces = self.niri.all_workspaces().ok()?;
+            let ws_output: HashMap<u64, Option<String>> = workspaces
+                .into_iter()
+                .map(|ws| (ws.id, ws.output))
+                .collect();
+            Some(
+                windows
+                    .into_iter()
+                    .filter(|win| {
+                        win.workspace_id
+                            .and_then(|ws| ws_output.get(&ws))
+                            .and_then(|o| o.as_deref())
+                            == Some(stage_name)
+                    })
+                    .map(|win| (win.id, win.is_floating))
+                    .collect(),
+            )
+        };
+        let Some(remaining) = windows_on_stage() else {
+            log::warn!("could not verify evacuation of staging output {stage_name:?}");
+            return None;
+        };
+        if remaining.is_empty() {
+            return Some(HashSet::new());
+        }
+        let Some(fallback) = fallback_output else {
+            log::warn!(
+                "cannot evacuate {} window(s) from staging output {stage_name:?}: no active fallback output",
+                remaining.len()
+            );
+            return Some(remaining.into_iter().map(|(id, _)| id).collect());
+        };
+        for (win_id, is_floating) in remaining {
+            log::warn!(
+                "evacuating window {win_id} still on staging output {stage_name:?} to {fallback:?}"
+            );
+            if let Some(saved) = restored_guests.get(&win_id) {
+                self.restore_window(win_id, saved, Some(fallback));
+            } else {
+                if let Err(error) = self.niri.move_window_to_monitor(win_id, fallback) {
+                    log::warn!("evacuating window {win_id} to {fallback:?} failed: {error}");
+                }
+                if !is_floating {
+                    if let Err(error) = self.niri.move_window_to_tiling(win_id) {
+                        log::debug!("tiling evacuated window {win_id} failed: {error}");
+                    }
+                }
+            }
+        }
+        match windows_on_stage() {
+            Some(still_left) if still_left.is_empty() => Some(HashSet::new()),
+            Some(still_left) => {
+                log::warn!(
+                    "{} window(s) still remain on staging output {stage_name:?} after evacuation",
+                    still_left.len()
+                );
+                Some(still_left.into_iter().map(|(id, _)| id).collect())
+            }
+            None => {
+                log::warn!("could not re-verify evacuation of staging output {stage_name:?}");
+                None
+            }
+        }
+    }
+
+    fn teardown_stage_output(
+        &mut self,
+        force_remove: bool,
+        previously_restored: &HashMap<u64, SavedPlacement>,
+    ) {
+        let owned = !self.staged.is_empty() || self.stage_output.is_some();
+        let fallback_output = if owned {
+            self.find_fallback_output()
+        } else {
+            None
+        };
+        let mut restored_guests = previously_restored.clone();
+        let all: Vec<(u64, SavedPlacement)> = self.staged.drain().collect();
+        for (id, saved) in all {
+            self.restore_window(id, &saved, fallback_output.as_deref());
+            restored_guests.insert(id, saved);
+        }
+        self.active_stage_window = None;
+        let mut removed = true;
+        if let Some(name) = self.stage_output.clone() {
+            let evacuation =
+                self.evacuate_stage_output(&name, fallback_output.as_deref(), &restored_guests);
+            let evacuated = matches!(&evacuation, Some(left) if left.is_empty());
+            if evacuated || force_remove {
+                match self.niri.remove_virtual_output(&name) {
+                    Ok(()) => {
+                        self.stage_output = None;
+                        self.stage_generation = self.stage_generation.wrapping_add(1).max(1);
+                    }
+                    Err(error) => {
+                        let still_exists = self
+                            .niri
+                            .all_outputs()
+                            .map_or(true, |outputs| outputs.contains_key(&name));
+                        if still_exists {
+                            log::warn!(
+                                "failed to remove niri virtual staging output {name:?}; will retry: {error}"
+                            );
+                            removed = false;
+                        } else {
+                            self.stage_output = None;
+                            self.stage_generation = self.stage_generation.wrapping_add(1).max(1);
+                        }
+                    }
+                }
+            } else {
+                // Only keep recovery entries for windows confirmed still on the
+                // stage (or all restored guests if the verification query
+                // itself failed) so already-restored windows are never moved
+                // repeatedly on later retries.
+                match evacuation {
+                    Some(still_on_stage) => {
+                        for (id, saved) in restored_guests {
+                            if still_on_stage.contains(&id) {
+                                self.staged.insert(id, saved);
+                            }
+                        }
+                    }
+                    None => {
+                        for (id, saved) in restored_guests {
+                            self.staged.insert(id, saved);
+                        }
+                    }
+                }
+                removed = false;
+            }
+        }
+        if owned && removed {
             self.clear_recovery_state();
         }
     }
@@ -629,7 +941,7 @@ impl WorkerState {
             }
             return;
         };
-        let fallback_output = outputs.keys().find(|name| *name != &stage_name).cloned();
+        let fallback_output = pick_fallback_output(&outputs);
         let saved_map = saved_file.map(|f| f.staged).unwrap_or_default();
 
         if let (Ok(windows), Ok(workspaces)) = (self.niri.all_windows(), self.niri.all_workspaces())
@@ -648,10 +960,12 @@ impl WorkerState {
                     continue;
                 }
                 if let Some(saved) = saved_map.get(&win.id) {
-                    self.restore_window(win.id, saved);
+                    self.restore_window(win.id, saved, fallback_output.as_deref());
                 } else if let Some(ref fallback) = fallback_output {
                     let _ = self.niri.move_window_to_monitor(win.id, fallback);
-                    let _ = self.niri.move_window_to_tiling(win.id);
+                    if !win.is_floating {
+                        let _ = self.niri.move_window_to_tiling(win.id);
+                    }
                 }
             }
         }
@@ -660,6 +974,62 @@ impl WorkerState {
             let _ = std::fs::remove_file(path);
         }
     }
+}
+
+fn is_stage_output_name(name: &str) -> bool {
+    name.contains(STAGE_OUTPUT_NAME)
+}
+
+fn pick_fallback_output(outputs: &HashMap<String, super::niri::Output>) -> Option<String> {
+    outputs
+        .iter()
+        .filter(|(name, out)| !is_stage_output_name(name) && out.logical.is_some())
+        .map(|(name, _)| name)
+        .min()
+        .cloned()
+}
+
+fn build_saved_placement(
+    win: &super::niri::Window,
+    orig_output: Option<String>,
+    orig_idx: u8,
+    fallback_output: Option<&str>,
+) -> SavedPlacement {
+    let from_real_output = orig_output
+        .as_deref()
+        .is_some_and(|out| !is_stage_output_name(out));
+    SavedPlacement {
+        output: if from_real_output {
+            orig_output
+        } else {
+            fallback_output.map(str::to_owned)
+        },
+        workspace_id: from_real_output.then_some(win.workspace_id).flatten(),
+        workspace_idx: from_real_output.then_some(orig_idx),
+        was_floating: win.is_floating,
+        floating_pos: from_real_output
+            .then(|| {
+                win.layout
+                    .as_ref()
+                    .and_then(|l| l.tile_pos_in_workspace_view)
+            })
+            .flatten(),
+    }
+}
+
+fn stage_mode_for_scale(scale: f64) -> (u16, u16) {
+    let scale = if scale.is_finite() && scale > 1.0 {
+        scale
+    } else {
+        1.0
+    };
+    let width = (f64::from(STAGE_MIN_WIDTH) * scale)
+        .round()
+        .clamp(f64::from(STAGE_MIN_WIDTH), f64::from(STAGE_MAX_WIDTH)) as u16;
+    let height = (f64::from(STAGE_MIN_HEIGHT) * scale)
+        .round()
+        .clamp(f64::from(STAGE_MIN_HEIGHT), f64::from(STAGE_MAX_HEIGHT)) as u16;
+    (width, height)
 }
 
 fn process_is_alive(pid: i32) -> bool {
@@ -692,9 +1062,62 @@ fn run_stage(
             )
         };
         if stopping {
-            worker.teardown_stage_output();
+            worker.teardown_stage_output(true, &HashMap::new());
             return;
         }
         worker.sync(&desired_guests, desired_aim, focus_request, &snapshot);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stage_mode_scales_with_host_dpi_within_bounds() {
+        assert_eq!(stage_mode_for_scale(1.0), (3840, 2160));
+        assert_eq!(stage_mode_for_scale(1.25), (4800, 2700));
+        assert_eq!(stage_mode_for_scale(2.0), (7680, 4320));
+        assert_eq!(stage_mode_for_scale(3.0), (7680, 4320));
+        assert_eq!(stage_mode_for_scale(f64::NAN), (3840, 2160));
+    }
+
+    #[test]
+    fn pick_fallback_output_is_deterministic_and_skips_stage_and_disabled() {
+        let enabled = || super::super::niri::Output {
+            logical: Some(super::super::niri::LogicalOutput {
+                width: 1920,
+                height: 1080,
+                scale: 1.0,
+            }),
+        };
+        let disabled = super::super::niri::Output { logical: None };
+        let outputs = HashMap::from([
+            ("desktop-windows-stage".to_owned(), enabled()),
+            ("DP-1".to_owned(), disabled),
+            ("HDMI-A-1".to_owned(), enabled()),
+            ("DP-6".to_owned(), enabled()),
+        ]);
+        assert_eq!(pick_fallback_output(&outputs).as_deref(), Some("DP-6"));
+    }
+
+    #[test]
+    fn saved_placement_never_targets_stage_output_workspace_or_stage_coords() {
+        let win: super::super::niri::Window = serde_json::from_str(
+            r#"{"id":4,"title":"App","app_id":"app","pid":1,"workspace_id":99,"is_focused":false,"is_floating":true,"layout":{"window_size":[800,600],"tile_pos_in_workspace_view":[12.0,34.0],"window_offset_in_tile":[0.0,0.0]}}"#,
+        )
+        .unwrap();
+        let on_stage =
+            build_saved_placement(&win, Some("desktop-windows-stage".into()), 1, Some("DP-6"));
+        assert_eq!(on_stage.output.as_deref(), Some("DP-6"));
+        assert_eq!(on_stage.workspace_id, None);
+        assert_eq!(on_stage.workspace_idx, None);
+        assert_eq!(on_stage.floating_pos, None);
+
+        let on_real = build_saved_placement(&win, Some("DP-6".into()), 2, Some("DP-6"));
+        assert_eq!(on_real.output.as_deref(), Some("DP-6"));
+        assert_eq!(on_real.workspace_id, Some(99));
+        assert_eq!(on_real.workspace_idx, Some(2));
+        assert_eq!(on_real.floating_pos, Some((12.0, 34.0)));
     }
 }

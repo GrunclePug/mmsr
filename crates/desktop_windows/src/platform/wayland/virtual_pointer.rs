@@ -54,9 +54,12 @@ pub(super) struct VirtualPointerClient {
 struct State {
     seat: Option<wl_seat::WlSeat>,
     manager: Option<zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1>,
+    next_output_instance: u64,
     outputs_by_global: HashMap<u32, OutputEntry>,
     output_names: HashMap<String, u32>,
-    pointers_by_output: HashMap<String, zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1>,
+    /// Maps output name -> `(output_instance, virtual pointer)` so removing or
+    /// recreating an output with the same name always destroys the old pointer.
+    pointers_by_output: HashMap<String, (u64, zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1)>,
     default_pointer: Option<zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1>,
     completed_sync: u64,
 }
@@ -64,6 +67,7 @@ struct State {
 struct OutputEntry {
     output: wl_output::WlOutput,
     name: Option<String>,
+    instance: u64,
 }
 
 impl VirtualPointerClient {
@@ -76,6 +80,7 @@ impl VirtualPointerClient {
         let state = State {
             seat: None,
             manager: None,
+            next_output_instance: 1,
             outputs_by_global: HashMap::new(),
             output_names: HashMap::new(),
             pointers_by_output: HashMap::new(),
@@ -167,25 +172,147 @@ impl VirtualPointerClient {
         Ok(())
     }
 
+    /// Non-blockingly reads and dispatches any Wayland events already queued on
+    /// the socket (such as `wl_registry.global_remove` and new `wl_output`
+    /// globals when the staging output is removed and recreated).
+    pub(super) fn poll_events(&mut self) -> Result<(), VirtualPointerError> {
+        for _ in 0..64 {
+            self.queue
+                .dispatch_pending(&mut self.state)
+                .map_err(|error| {
+                    platform_error("dispatching Wayland virtual pointer queue", error)
+                })?;
+            let Some(guard) = self.queue.prepare_read() else {
+                continue;
+            };
+            let fd = guard.connection_fd().as_raw_fd();
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let ready = unsafe { libc::poll(&mut pfd, 1, 0) };
+            if ready < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(platform_error("polling Wayland virtual pointer socket", err).into());
+            }
+            if ready == 0 {
+                break;
+            }
+            if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0
+                && (pfd.revents & libc::POLLIN) == 0
+            {
+                return Err(VirtualPointerError::Disconnected(Error::Platform(
+                    "Wayland compositor disconnected from virtual pointer".into(),
+                )));
+            }
+            match guard.read() {
+                Ok(_) => {}
+                Err(wayland_client::backend::WaylandError::Io(ref err))
+                    if err.kind() == std::io::ErrorKind::WouldBlock =>
+                {
+                    break;
+                }
+                Err(error) => {
+                    return Err(
+                        platform_error("reading Wayland virtual pointer events", error).into(),
+                    );
+                }
+            }
+        }
+        self.queue
+            .dispatch_pending(&mut self.state)
+            .map_err(|error| platform_error("dispatching Wayland virtual pointer queue", error))?;
+        match self.connection.flush() {
+            Ok(()) => Ok(()),
+            Err(wayland_client::backend::WaylandError::Io(ref err))
+                if err.kind() == std::io::ErrorKind::WouldBlock =>
+            {
+                Ok(())
+            }
+            Err(error) => {
+                Err(platform_error("flushing Wayland virtual pointer connection", error).into())
+            }
+        }
+    }
+
+    fn current_output_instance(&self, output_name: &str) -> Option<u64> {
+        let global_id = self.state.output_names.get(output_name)?;
+        self.state
+            .outputs_by_global
+            .get(global_id)
+            .map(|entry| entry.instance)
+    }
+
+    pub(super) fn output_instance(
+        &mut self,
+        output_name: &str,
+    ) -> Result<Option<u64>, VirtualPointerError> {
+        self.poll_events()?;
+        Ok(self.current_output_instance(output_name))
+    }
+
+    /// Destroys a cached virtual pointer bound to a retired output instance
+    /// without discarding any newer `wl_output` global that may already have
+    /// been announced under the same name.
+    pub(super) fn retire_output_pointer(&mut self, output_name: &str, instance: u64) {
+        if self
+            .state
+            .pointers_by_output
+            .get(output_name)
+            .is_some_and(|(cached_inst, _)| *cached_inst == instance)
+        {
+            if let Some((_, vp)) = self.state.pointers_by_output.remove(output_name) {
+                vp.destroy();
+                let _ = self.connection.flush();
+            }
+        }
+    }
+
+    /// Waits (bounded) for `output_name` to be bound to a live `wl_output`
+    /// whose instance differs from `retired_instance` (if any), returning the
+    /// live instance id once ready. If two full compositor roundtrips finish
+    /// and `retired_instance` is still live (e.g. an adopted output that was
+    /// never destroyed), accepts that still-live instance to self-heal.
+    pub(super) fn ensure_output(
+        &mut self,
+        output_name: &str,
+        retired_instance: Option<u64>,
+    ) -> Result<Option<u64>, VirtualPointerError> {
+        self.poll_events()?;
+        let fresh = |client: &Self| {
+            client
+                .current_output_instance(output_name)
+                .filter(|&inst| Some(inst) != retired_instance)
+        };
+        if let Some(inst) = fresh(self) {
+            return Ok(Some(inst));
+        }
+        // First sync drains any queued `global_remove` + new `global` events;
+        // second sync delivers `wl_output.name` for newly bound outputs.
+        for _ in 0..2 {
+            match self.sync_timeout(DEFAULT_SYNC_TIMEOUT) {
+                Ok(()) => {}
+                Err(VirtualPointerError::TimedOut) => return Ok(None),
+                Err(err) => return Err(err),
+            }
+            if let Some(inst) = fresh(self) {
+                return Ok(Some(inst));
+            }
+        }
+        // Both roundtrips completed cleanly: if the output is still present
+        // under `retired_instance`, the compositor never removed it (e.g. it
+        // was adopted without recreation), so accept the live instance rather
+        // than locking out input permanently.
+        Ok(self.current_output_instance(output_name))
+    }
+
+    #[cfg(test)]
     pub(super) fn has_output(&mut self, output_name: &str) -> Result<bool, VirtualPointerError> {
-        if self.state.output_names.contains_key(output_name) {
-            return Ok(true);
-        }
-        match self.sync_timeout(DEFAULT_SYNC_TIMEOUT) {
-            Ok(()) => {}
-            Err(VirtualPointerError::TimedOut) => return Ok(false),
-            Err(err) => return Err(err),
-        }
-        if self.state.output_names.contains_key(output_name) {
-            return Ok(true);
-        }
-        // A newly created virtual output sends `wl_registry.global` in the
-        // first sync and `wl_output.name` in the second.
-        match self.sync_timeout(DEFAULT_SYNC_TIMEOUT) {
-            Ok(()) => Ok(self.state.output_names.contains_key(output_name)),
-            Err(VirtualPointerError::TimedOut) => Ok(false),
-            Err(err) => Err(err),
-        }
+        Ok(self.ensure_output(output_name, None)?.is_some())
     }
 
     fn time_ms(&self) -> u32 {
@@ -195,34 +322,39 @@ impl VirtualPointerClient {
     fn pointer_for_output(
         &mut self,
         output_name: Option<&str>,
+        allow_sync: bool,
     ) -> Result<Option<zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1>, VirtualPointerError> {
-        self.queue
-            .dispatch_pending(&mut self.state)
-            .map_err(|error| platform_error("dispatching Wayland virtual pointer queue", error))?;
+        self.poll_events()?;
         if let Some(name) = output_name {
-            if let Some(vp) = self.state.pointers_by_output.get(name) {
-                return Ok(Some(vp.clone()));
-            }
-            if !self.state.output_names.contains_key(name) {
-                let _ = self.has_output(name)?;
+            if allow_sync && self.current_output_instance(name).is_none() {
+                let _ = self.ensure_output(name, None)?;
             }
             if let Some(&global_id) = self.state.output_names.get(name) {
-                if let (Some(manager), Some(seat), Some(entry)) = (
-                    self.state.manager.as_ref(),
-                    self.state.seat.as_ref(),
-                    self.state.outputs_by_global.get(&global_id),
-                ) {
-                    let qh = self.queue.handle();
-                    let vp = manager.create_virtual_pointer_with_output(
-                        Some(seat),
-                        Some(&entry.output),
-                        &qh,
-                        (),
-                    );
-                    self.state
-                        .pointers_by_output
-                        .insert(name.to_owned(), vp.clone());
-                    return Ok(Some(vp));
+                if let Some(entry) = self.state.outputs_by_global.get(&global_id) {
+                    let instance = entry.instance;
+                    if let Some((cached_inst, vp)) = self.state.pointers_by_output.get(name) {
+                        if *cached_inst == instance {
+                            return Ok(Some(vp.clone()));
+                        }
+                    }
+                    if let Some((_, stale_vp)) = self.state.pointers_by_output.remove(name) {
+                        stale_vp.destroy();
+                    }
+                    if let (Some(manager), Some(seat)) =
+                        (self.state.manager.as_ref(), self.state.seat.as_ref())
+                    {
+                        let qh = self.queue.handle();
+                        let vp = manager.create_virtual_pointer_with_output(
+                            Some(seat),
+                            Some(&entry.output),
+                            &qh,
+                            (),
+                        );
+                        self.state
+                            .pointers_by_output
+                            .insert(name.to_owned(), (instance, vp.clone()));
+                        return Ok(Some(vp));
+                    }
                 }
             }
             // A named output was explicitly requested and is not available:
@@ -256,7 +388,7 @@ impl VirtualPointerClient {
         if width == 0 || height == 0 {
             return Ok(false);
         }
-        let Some(vp) = self.pointer_for_output(output_name)? else {
+        let Some(vp) = self.pointer_for_output(output_name, true)? else {
             return Ok(false);
         };
         let scale = 256.0;
@@ -278,8 +410,19 @@ impl VirtualPointerClient {
         button: PointerButton,
         pressed: bool,
     ) -> Result<bool, VirtualPointerError> {
-        let Some(vp) = self.pointer_for_output(output_name)? else {
-            return Ok(false);
+        let vp = match self.pointer_for_output(output_name, pressed)? {
+            Some(vp) => vp,
+            // Button presses MUST only go to the requested named output so we
+            // never click on the wrong monitor. Releases are seat-wide in the
+            // compositor and MUST still be delivered after a staging output is
+            // torn down so a held button never leaves a stuck ClickGrab.
+            None if !pressed && output_name.is_some() => {
+                let Some(fallback) = self.pointer_for_output(None, false)? else {
+                    return Ok(false);
+                };
+                fallback
+            }
+            None => return Ok(false),
         };
         let state = if pressed {
             wl_pointer::ButtonState::Pressed
@@ -303,7 +446,7 @@ impl VirtualPointerClient {
         if steps == 0 {
             return Ok(false);
         }
-        let Some(vp) = self.pointer_for_output(output_name)? else {
+        let Some(vp) = self.pointer_for_output(output_name, true)? else {
             return Ok(false);
         };
         let axis = if horizontal {
@@ -312,8 +455,8 @@ impl VirtualPointerClient {
             wl_pointer::Axis::VerticalScroll
         };
         let time = self.time_ms();
-        vp.axis_source(wl_pointer::AxisSource::Wheel);
         vp.axis_discrete(time, axis, f64::from(steps) * 15.0, steps);
+        vp.axis_source(wl_pointer::AxisSource::Wheel);
         vp.frame();
         self.connection
             .flush()
@@ -324,7 +467,7 @@ impl VirtualPointerClient {
 
 impl Drop for VirtualPointerClient {
     fn drop(&mut self) {
-        for (_, vp) in self.state.pointers_by_output.drain() {
+        for (_, (_, vp)) in self.state.pointers_by_output.drain() {
             vp.destroy();
         }
         if let Some(vp) = self.state.default_pointer.take() {
@@ -381,19 +524,50 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
                     state.manager = Some(registry.bind(name, version.min(2), qh, ()));
                 }
                 "wl_output" => {
-                    let output = registry.bind(name, version.min(4), qh, name);
-                    state
-                        .outputs_by_global
-                        .insert(name, OutputEntry { output, name: None });
+                    let instance = state.next_output_instance;
+                    state.next_output_instance = state.next_output_instance.wrapping_add(1).max(1);
+                    let output = registry.bind(name, version.min(4), qh, (name, instance));
+                    if let Some(old_entry) = state.outputs_by_global.insert(
+                        name,
+                        OutputEntry {
+                            output,
+                            name: None,
+                            instance,
+                        },
+                    ) {
+                        if let Some(old_name) = old_entry.name {
+                            if state.output_names.get(&old_name) == Some(&name) {
+                                state.output_names.remove(&old_name);
+                            }
+                            if state
+                                .pointers_by_output
+                                .get(&old_name)
+                                .is_some_and(|(cached_inst, _)| *cached_inst == old_entry.instance)
+                            {
+                                if let Some((_, vp)) = state.pointers_by_output.remove(&old_name) {
+                                    vp.destroy();
+                                }
+                            }
+                        }
+                        old_entry.output.release();
+                    }
                 }
                 _ => {}
             },
             wl_registry::Event::GlobalRemove { name } => {
                 if let Some(entry) = state.outputs_by_global.remove(&name) {
                     if let Some(output_name) = entry.name {
-                        state.output_names.remove(&output_name);
-                        if let Some(vp) = state.pointers_by_output.remove(&output_name) {
-                            vp.destroy();
+                        if state.output_names.get(&output_name) == Some(&name) {
+                            state.output_names.remove(&output_name);
+                        }
+                        if state
+                            .pointers_by_output
+                            .get(&output_name)
+                            .is_some_and(|(cached_inst, _)| *cached_inst == entry.instance)
+                        {
+                            if let Some((_, vp)) = state.pointers_by_output.remove(&output_name) {
+                                vp.destroy();
+                            }
                         }
                     }
                     entry.output.release();
@@ -404,19 +578,32 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
     }
 }
 
-impl Dispatch<wl_output::WlOutput, u32> for State {
+impl Dispatch<wl_output::WlOutput, (u32, u64)> for State {
     fn event(
         state: &mut Self,
         _: &wl_output::WlOutput,
         event: wl_output::Event,
-        &global_id: &u32,
+        &(global_id, instance): &(u32, u64),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
         if let wl_output::Event::Name { name } = event {
-            if let Some(entry) = state.outputs_by_global.get_mut(&global_id) {
+            if let Some(entry) = state
+                .outputs_by_global
+                .get_mut(&global_id)
+                .filter(|entry| entry.instance == instance)
+            {
                 entry.name = Some(name.clone());
-                state.output_names.insert(name, global_id);
+                state.output_names.insert(name.clone(), global_id);
+                if state
+                    .pointers_by_output
+                    .get(&name)
+                    .is_some_and(|(cached_inst, _)| *cached_inst != instance)
+                {
+                    if let Some((_, vp)) = state.pointers_by_output.remove(&name) {
+                        vp.destroy();
+                    }
+                }
             }
         }
     }
@@ -425,3 +612,216 @@ impl Dispatch<wl_output::WlOutput, u32> for State {
 wayland_client::delegate_noop!(State: ignore wl_seat::WlSeat);
 wayland_client::delegate_noop!(State: ignore zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1);
 wayland_client::delegate_noop!(State: ignore zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1);
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::net::UnixStream;
+    use std::sync::mpsc;
+    use std::thread;
+
+    use smithay::reexports::wayland_server as ws;
+    use ws::protocol::wl_output as srv_output;
+    use ws::{
+        Client, DataInit, Dispatch as SrvDispatch, Display, DisplayHandle, GlobalDispatch, Resource,
+    };
+
+    use super::*;
+
+    struct TestServerState;
+
+    impl GlobalDispatch<srv_output::WlOutput, String> for TestServerState {
+        fn bind(
+            _state: &mut Self,
+            _handle: &DisplayHandle,
+            _client: &Client,
+            resource: ws::New<srv_output::WlOutput>,
+            global_data: &String,
+            data_init: &mut DataInit<'_, Self>,
+        ) {
+            let output = data_init.init(resource, ());
+            if output.version() >= 4 {
+                output.name(global_data.clone());
+            }
+            output.done();
+        }
+    }
+
+    impl SrvDispatch<srv_output::WlOutput, ()> for TestServerState {
+        fn request(
+            _state: &mut Self,
+            _client: &Client,
+            _resource: &srv_output::WlOutput,
+            _request: srv_output::Request,
+            _data: &(),
+            _dhandle: &DisplayHandle,
+            _data_init: &mut DataInit<'_, Self>,
+        ) {
+        }
+    }
+
+    struct ClientData;
+    impl ws::backend::ClientData for ClientData {}
+
+    fn connect_without_manager(socket: UnixStream) -> VirtualPointerClient {
+        let connection = Connection::from_socket(socket).unwrap();
+        let display = connection.display();
+        let queue = connection.new_event_queue();
+        let qh = queue.handle();
+        let _registry = display.get_registry(&qh, ());
+        let state = State {
+            seat: None,
+            manager: None,
+            next_output_instance: 1,
+            outputs_by_global: HashMap::new(),
+            output_names: HashMap::new(),
+            pointers_by_output: HashMap::new(),
+            default_pointer: None,
+            completed_sync: 0,
+        };
+        let mut client = VirtualPointerClient {
+            connection,
+            queue,
+            state,
+            started_at: Instant::now(),
+            next_sync_seq: 1,
+        };
+        client.sync_timeout(Duration::from_secs(2)).unwrap();
+        client.sync_timeout(Duration::from_secs(2)).unwrap();
+        client
+    }
+
+    #[test]
+    fn recreated_stage_output_replaces_stale_global_id() {
+        let (server_sock, client_sock) = UnixStream::pair().unwrap();
+        let (cmd_tx, cmd_rx) = mpsc::channel::<&'static str>();
+        let (ack_tx, ack_rx) = mpsc::channel::<()>();
+
+        let server = thread::spawn(move || {
+            let mut display: Display<TestServerState> = Display::new().unwrap();
+            let mut dh = display.handle();
+            let mut state = TestServerState;
+            let mut stage_global = Some(
+                dh.create_global::<TestServerState, srv_output::WlOutput, _>(
+                    4,
+                    "desktop-windows-stage".to_owned(),
+                ),
+            );
+            dh.insert_client(server_sock, std::sync::Arc::new(ClientData))
+                .unwrap();
+
+            loop {
+                display.dispatch_clients(&mut state).unwrap();
+                display.flush_clients().unwrap();
+                if let Ok(cmd) = cmd_rx.try_recv() {
+                    match cmd {
+                        "remove" => {
+                            if let Some(old) = stage_global.take() {
+                                dh.remove_global::<TestServerState>(old);
+                            }
+                            display.flush_clients().unwrap();
+                            let _ = ack_tx.send(());
+                        }
+                        "create" => {
+                            stage_global = Some(
+                                dh.create_global::<TestServerState, srv_output::WlOutput, _>(
+                                    4,
+                                    "desktop-windows-stage".to_owned(),
+                                ),
+                            );
+                            display.flush_clients().unwrap();
+                            let _ = ack_tx.send(());
+                        }
+                        "recreate" => {
+                            if let Some(old) = stage_global.take() {
+                                dh.remove_global::<TestServerState>(old);
+                            }
+                            stage_global = Some(
+                                dh.create_global::<TestServerState, srv_output::WlOutput, _>(
+                                    4,
+                                    "desktop-windows-stage".to_owned(),
+                                ),
+                            );
+                            display.flush_clients().unwrap();
+                            let _ = ack_tx.send(());
+                        }
+                        "stop" => break,
+                        _ => {}
+                    }
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+        });
+
+        let mut client = connect_without_manager(client_sock);
+        let first_instance = client
+            .ensure_output("desktop-windows-stage", None)
+            .unwrap()
+            .expect("initial stage output should be bound");
+
+        // Removing the stage output must be observed by `poll_events` / `output_instance`.
+        cmd_tx.send("remove").unwrap();
+        ack_rx.recv().unwrap();
+        thread::sleep(Duration::from_millis(20));
+        assert_eq!(
+            client.output_instance("desktop-windows-stage").unwrap(),
+            None
+        );
+
+        // Recreating under the exact same output name must yield a brand-new instance
+        // (even if the Wayland server reuses the numeric wl_registry global ID).
+        cmd_tx.send("create").unwrap();
+        ack_rx.recv().unwrap();
+        let second_instance = client
+            .ensure_output("desktop-windows-stage", Some(first_instance))
+            .unwrap()
+            .expect("recreated stage output should be bound");
+        assert_ne!(first_instance, second_instance);
+
+        // Back-to-back remove + recreate without an intermediate idle poll must also
+        // invalidate the retired instance and bind the fresh output.
+        cmd_tx.send("recreate").unwrap();
+        ack_rx.recv().unwrap();
+        let third_instance = client
+            .ensure_output("desktop-windows-stage", Some(second_instance))
+            .unwrap()
+            .expect("back-to-back recreated stage output should be bound");
+        assert_ne!(second_instance, third_instance);
+
+        // Self-healing: if an output was NOT actually removed by the server
+        // (e.g. adopted without recreation), `ensure_output` recovers the still-
+        // live instance after completing its roundtrips instead of locking out.
+        let recovered = client
+            .ensure_output("desktop-windows-stage", Some(third_instance))
+            .unwrap()
+            .expect("still-live output should self-heal after roundtrips");
+        assert_eq!(recovered, third_instance);
+
+        let _ = cmd_tx.send("stop");
+        let _ = server.join();
+    }
+
+    #[test]
+    #[ignore = "requires an active Wayland compositor with zwlr_virtual_pointer_manager_v1 (run in isolated nested niri)"]
+    fn compositor_virtual_pointer_wheel_smoke() {
+        let mut client = VirtualPointerClient::connect().unwrap();
+        assert!(client.has_output("winit").unwrap());
+        assert!(client
+            .motion_absolute(Some("winit"), 200.0, 200.0, 1280, 800)
+            .unwrap());
+        assert!(client.axis_wheel(Some("winit"), false, -1).unwrap());
+        assert!(client.axis_wheel(Some("winit"), true, 1).unwrap());
+        // A button press on a missing/removed output MUST NOT fall back,
+        // whereas releasing a button after the output disappears MUST fall back
+        // to the seat-wide pointer so Smithay never strands a ClickGrab.
+        assert!(!client
+            .button(Some("removed-stage-output"), PointerButton::Primary, true)
+            .unwrap());
+        assert!(client
+            .button(Some("winit"), PointerButton::Primary, true)
+            .unwrap());
+        assert!(client
+            .button(Some("removed-stage-output"), PointerButton::Primary, false)
+            .unwrap());
+        client.sync_timeout(Duration::from_secs(1)).unwrap();
+    }
+}

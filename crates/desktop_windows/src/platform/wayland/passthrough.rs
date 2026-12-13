@@ -67,13 +67,19 @@ struct SharedState {
     /// Outer evdev passthrough state shared with the evdev thread.
     outer_active: bool,
     outer_grabbed: bool,
+    /// Whether `VirtualPointerClient` has bound the live `wl_output` global
+    /// for the current `stage_output_generation`. Click-through and stage
+    /// routing remain disabled until this is true.
+    stage_output_bound: bool,
     outer_starting: bool,
     outer_failed: bool,
     outer_notice: Option<String>,
     last_grabbed_motion: Option<Instant>,
     using_ungrabbed_pointer: bool,
     outer_router: OuterRouter,
-    pending_outer_clicks: VecDeque<PointerButton>,
+    /// Queued synthetic outer clicks tagged with the aimed niri window ID so
+    /// clicks queued while binding never land on a different guest later.
+    pending_outer_clicks: VecDeque<(u64, PointerButton)>,
     events: Vec<PassthroughEvent>,
 }
 
@@ -96,6 +102,7 @@ impl Default for SharedState {
             embedded_aimed: None,
             outer_active: false,
             outer_grabbed: false,
+            stage_output_bound: false,
             outer_starting: false,
             outer_failed: false,
             outer_notice: None,
@@ -350,6 +357,9 @@ impl PassthroughSession {
                 RawWindowId::Embedded(id) => Some(id),
                 _ => None,
             });
+            state
+                .pending_outer_clicks
+                .retain(|&(target_id, _)| outer_aim_id == Some(target_id));
             state.aim = aim.clone();
             state.embedded_aimed = next_embedded;
             let leave = prev_embedded.is_some() && next_embedded != prev_embedded;
@@ -509,8 +519,8 @@ impl PassthroughSession {
                         project_embedded_point(id, &aim.projection, pointer)
                             .map(|(x, y)| (id, x, y))
                     }
-                    RawWindowId::Niri { .. } => {
-                        state.pending_outer_clicks.push_back(button);
+                    RawWindowId::Niri { id, .. } => {
+                        state.pending_outer_clicks.push_back((id, button));
                         None
                     }
                     _ => None,
@@ -528,7 +538,11 @@ impl PassthroughSession {
     pub(crate) fn wants_host_click_through(&self) -> bool {
         let aimed_outer = {
             let state = self.shared.lock().unwrap_or_else(|p| p.into_inner());
-            if !state.outer_active || !state.outer_grabbed || state.using_ungrabbed_pointer {
+            if !state.outer_active
+                || !state.outer_grabbed
+                || !state.stage_output_bound
+                || state.using_ungrabbed_pointer
+            {
                 return false;
             }
             state.aim.as_ref().and_then(|aim| match aim.window.0 {
@@ -868,6 +882,7 @@ struct OuterContext {
     host_holds_input: bool,
     host_hit_test: bool,
     pointer_grabbed: bool,
+    stage_output_bound: bool,
     another_has_keyboard: bool,
     guest_has_keyboard: bool,
     compositor_pid: u32,
@@ -1065,6 +1080,7 @@ impl OuterRouter {
     fn sync_aim(&mut self, ctx: &OuterContext) -> Vec<OuterAction> {
         let mut actions = Vec::new();
         let should_be_on_stage = ctx.pointer_grabbed
+            && ctx.stage_output_bound
             && ctx.stage_output.is_some()
             && ctx.aim.is_some()
             && ctx.guest_rect.is_some()
@@ -1257,6 +1273,9 @@ impl OuterRouter {
 
         // Click under crosshair while looking around.
         if ctx.host_holds_input && !reserved {
+            if !ctx.stage_output_bound {
+                return vec![OuterAction::ForwardUinput];
+            }
             if let Some((window_id, projection)) = ctx.aim {
                 let crosshair = [
                     f64::from(ctx.host_size[0]) * 0.5,
@@ -1396,6 +1415,9 @@ impl OuterRouter {
         button: PointerButton,
         ctx: &OuterContext,
     ) -> Vec<OuterAction> {
+        if !ctx.stage_output_bound {
+            return Vec::new();
+        }
         let pos = self.virtual_host_pointer.or(ctx.host_pointer).unwrap_or([
             f64::from(ctx.host_size[0]) * 0.5,
             f64::from(ctx.host_size[1]) * 0.5,
@@ -1485,6 +1507,20 @@ impl TrackedOutputs {
         uinput.emit(events)
     }
 
+    fn release_vptr_for_output(&mut self, output_name: &str, vptr: &mut VirtualPointerClient) {
+        let to_release: Vec<(PointerButton, Option<String>)> = self
+            .vptr_pressed
+            .iter()
+            .filter(|(_, out)| out.as_deref() == Some(output_name))
+            .map(|(&button, out)| (button, out.clone()))
+            .collect();
+        for (button, output) in to_release {
+            if matches!(vptr.button(output.as_deref(), button, false), Ok(true)) {
+                self.vptr_pressed.remove(&button);
+            }
+        }
+    }
+
     fn release_all(&mut self, uinput: &UinputMirror, vptr: &mut VirtualPointerClient) {
         for (button, output) in self.vptr_pressed.drain() {
             let _ = vptr.button(output.as_deref(), button, false);
@@ -1497,6 +1533,81 @@ impl TrackedOutputs {
                 .collect();
             let _ = uinput.emit(&releases);
         }
+    }
+}
+
+/// Pure state machine tracking which `wl_output` instance is bound for the
+/// current niri virtual staging output generation.
+///
+/// Re-checking `latest_gen` in [`finish_bind`] guarantees a stage teardown/
+/// recreate racing with a blocking Wayland sync can never record an old
+/// generation alongside a new output instance (which would otherwise retire
+/// the live instance on the next tick).
+#[derive(Default, Debug, PartialEq, Eq)]
+struct StageBindingTracker {
+    bound_gen: u64,
+    bound_name: Option<String>,
+    active_instance: Option<u64>,
+    retired_instance: Option<u64>,
+}
+
+impl StageBindingTracker {
+    /// Reconciles against a fresh `StageSnapshot`. Returns `(output_name, inst)`
+    /// if a previously bound output instance must now be retired.
+    fn reconcile_snapshot(
+        &mut self,
+        stage_name: Option<&str>,
+        stage_gen: u64,
+    ) -> Option<(String, u64)> {
+        let changed = stage_name.is_none()
+            || stage_gen != self.bound_gen
+            || self.bound_name.as_deref() != stage_name;
+        if !changed {
+            return None;
+        }
+        let prev_inst = self.active_instance.take()?;
+        self.retired_instance = Some(prev_inst);
+        self.bound_name.take().map(|name| (name, prev_inst))
+    }
+
+    fn needs_bind(&self, stage_name: &str, stage_gen: u64) -> bool {
+        self.active_instance.is_none()
+            || self.bound_gen != stage_gen
+            || self.bound_name.as_deref() != Some(stage_name)
+    }
+
+    fn retired_instance(&self) -> Option<u64> {
+        self.retired_instance
+    }
+
+    fn active_instance(&self) -> Option<u64> {
+        self.active_instance
+    }
+
+    /// Commits a bind only if the stage snapshot generation and name did not
+    /// advance while waiting for the Wayland roundtrip.
+    fn finish_bind(
+        &mut self,
+        attempt_gen: u64,
+        attempt_name: &str,
+        instance: u64,
+        latest_gen: u64,
+        latest_name: Option<&str>,
+    ) -> bool {
+        if latest_gen != attempt_gen || latest_name != Some(attempt_name) {
+            return false;
+        }
+        self.active_instance = Some(instance);
+        self.bound_gen = attempt_gen;
+        self.bound_name = Some(attempt_name.to_owned());
+        self.retired_instance = None;
+        true
+    }
+
+    fn on_instance_lost(&mut self) -> Option<(String, u64)> {
+        let prev_inst = self.active_instance.take()?;
+        self.retired_instance = Some(prev_inst);
+        self.bound_name.take().map(|name| (name, prev_inst))
     }
 }
 
@@ -1550,6 +1661,7 @@ fn run_outer_worker(shared: Arc<Mutex<SharedState>>, stage: Arc<NiriStage>, stop
 
     let mut grabbed = false;
     let mut exit_notice: Option<String> = None;
+    let mut stage_binding = StageBindingTracker::default();
 
     while !stop.load(Ordering::Acquire) {
         if devices.is_empty() {
@@ -1563,7 +1675,38 @@ fn run_outer_worker(shared: Arc<Mutex<SharedState>>, stage: Arc<NiriStage>, stop
             break;
         }
 
+        // Continuously drain queued Wayland events (including `global_remove`
+        // and new `wl_output` globals) even while ungrabbed so recreated
+        // staging outputs never reuse stale `zwlr_virtual_pointer_v1` handles.
+        if let Err(VirtualPointerError::Disconnected(error)) = vptr.poll_events() {
+            log::warn!("virtual pointer lost Wayland connection: {error}");
+            exit_notice = Some(format!(
+                "Outer desktop window input stopped: compositor connection lost ({error})."
+            ));
+            break;
+        }
+
         let snap = stage.snapshot();
+        // If the staging output was torn down or recreated, release any buttons
+        // still held on that output BEFORE retiring its virtual pointer so the
+        // compositor never strands a held button / ClickGrab.
+        if let Some((prev_name, prev_inst)) = stage_binding.reconcile_snapshot(
+            snap.stage_output_name.as_deref(),
+            snap.stage_output_generation,
+        ) {
+            tracked.release_vptr_for_output(&prev_name, &mut vptr);
+            vptr.retire_output_pointer(&prev_name, prev_inst);
+            shared
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .stage_output_bound = false;
+        } else if snap.stage_output_name.is_none() || stage_binding.active_instance().is_none() {
+            shared
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .stage_output_bound = false;
+        }
+
         // If an outer desktop guest took niri foreground focus, clear any
         // stale embedded session focus so `foreground()` stays consistent.
         if matches!(snap.foreground, Foreground::Window(id) if !id.is_embedded()) {
@@ -1609,6 +1752,10 @@ fn run_outer_worker(shared: Arc<Mutex<SharedState>>, stage: Arc<NiriStage>, stop
                     let mut state = shared.lock().unwrap_or_else(|p| p.into_inner());
                     state.outer_grabbed = true;
                     state.using_ungrabbed_pointer = false;
+                    // Refresh freshness timestamp so in-flight Wayland pointer
+                    // motion queued right before EVIOCGRAB does not falsely
+                    // mark the pointer as ungrabbed.
+                    state.last_grabbed_motion = Some(Instant::now());
                 } else {
                     for device in &mut devices {
                         let _ = device.ungrab();
@@ -1631,10 +1778,9 @@ fn run_outer_worker(shared: Arc<Mutex<SharedState>>, stage: Arc<NiriStage>, stop
                 &mut tracked,
             );
             grabbed = false;
-            shared
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .outer_grabbed = false;
+            let mut state = shared.lock().unwrap_or_else(|p| p.into_inner());
+            state.outer_grabbed = false;
+            state.stage_output_bound = false;
         }
 
         // Never enter the staging output or run virtual-pointer routing while
@@ -1646,42 +1792,103 @@ fn run_outer_worker(shared: Arc<Mutex<SharedState>>, stage: Arc<NiriStage>, stop
         }
 
         if let Some((stage_name, _, _)) = &ctx.stage_output {
-            match vptr.has_output(stage_name) {
-                Ok(_) => {}
-                Err(VirtualPointerError::TimedOut) => {
-                    log::debug!("virtual pointer output query timed out; retrying");
-                    thread::sleep(Duration::from_millis(20));
-                    continue;
+            if stage_binding.needs_bind(stage_name, snap.stage_output_generation) {
+                let attempt_gen = snap.stage_output_generation;
+                match vptr.ensure_output(stage_name, stage_binding.retired_instance()) {
+                    Ok(Some(inst)) => {
+                        let latest = stage.snapshot();
+                        let bound = stage_binding.finish_bind(
+                            attempt_gen,
+                            stage_name,
+                            inst,
+                            latest.stage_output_generation,
+                            latest.stage_output_name.as_deref(),
+                        );
+                        shared
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .stage_output_bound = bound;
+                    }
+                    Ok(None) => {
+                        shared
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .stage_output_bound = false;
+                    }
+                    Err(VirtualPointerError::TimedOut) => {
+                        log::debug!("virtual pointer output query timed out; retrying");
+                        shared
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .stage_output_bound = false;
+                    }
+                    Err(VirtualPointerError::Disconnected(error)) => {
+                        log::warn!("virtual pointer lost Wayland connection: {error}");
+                        exit_notice = Some(format!(
+                            "Outer desktop window input stopped: compositor connection lost ({error})."
+                        ));
+                        break;
+                    }
                 }
-                Err(VirtualPointerError::Disconnected(error)) => {
-                    log::warn!("virtual pointer lost Wayland connection: {error}");
-                    exit_notice = Some(format!(
-                        "Outer desktop window input stopped: compositor connection lost ({error})."
-                    ));
-                    break;
+            } else {
+                match vptr.output_instance(stage_name) {
+                    Ok(cur) if cur == stage_binding.active_instance() && cur.is_some() => {
+                        shared
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .stage_output_bound = true;
+                    }
+                    Ok(_) => {
+                        if let Some((prev_name, prev_inst)) = stage_binding.on_instance_lost() {
+                            tracked.release_vptr_for_output(&prev_name, &mut vptr);
+                            vptr.retire_output_pointer(&prev_name, prev_inst);
+                        }
+                        shared
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .stage_output_bound = false;
+                    }
+                    Err(VirtualPointerError::TimedOut) => {}
+                    Err(VirtualPointerError::Disconnected(error)) => {
+                        log::warn!("virtual pointer lost Wayland connection: {error}");
+                        exit_notice = Some(format!(
+                            "Outer desktop window input stopped: compositor connection lost ({error})."
+                        ));
+                        break;
+                    }
                 }
             }
+        } else {
+            shared
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .stage_output_bound = false;
         }
 
-        // Rebuild context after `outer_grabbed` may have flipped true so
-        // `ctx.pointer_grabbed` is up to date.
+        // Rebuild context after `outer_grabbed` and `stage_output_bound` updates.
         let (_, _, ctx) = build_context(&shared, &snap);
 
         // Sync aim transitions and execute any queued synthetic right-clicks
-        // (drained ONLY here so clicks are never discarded after poll).
+        // (drained ONLY here and ONLY once the staging output is bound so
+        // clicks are never discarded while binding or after poll).
         let actions = {
             let mut state = shared.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(vhp) = state.outer_router.virtual_host_pointer() {
                 state.host_pointer = Some(vhp);
             }
             let mut list = state.outer_router.sync_aim(&ctx);
-            let synthetic_clicks: Vec<PointerButton> =
-                state.pending_outer_clicks.drain(..).collect();
-            if !synthetic_clicks.is_empty() {
-                let mut click_ctx = ctx.clone();
-                click_ctx.host_pointer = state.host_pointer;
-                for button in synthetic_clicks {
-                    list.extend(state.outer_router.on_synthetic_click(button, &click_ctx));
+            if ctx.stage_output_bound {
+                let synthetic_clicks: Vec<(u64, PointerButton)> =
+                    state.pending_outer_clicks.drain(..).collect();
+                if !synthetic_clicks.is_empty() {
+                    let mut click_ctx = ctx.clone();
+                    click_ctx.host_pointer = state.host_pointer;
+                    let aimed_id = click_ctx.aim.map(|(id, _)| id);
+                    for (target_id, button) in synthetic_clicks {
+                        if aimed_id == Some(target_id) {
+                            list.extend(state.outer_router.on_synthetic_click(button, &click_ctx));
+                        }
+                    }
                 }
             }
             list
@@ -2008,6 +2215,8 @@ fn run_outer_worker(shared: Arc<Mutex<SharedState>>, stage: Arc<NiriStage>, stop
     let mut state = shared.lock().unwrap_or_else(|p| p.into_inner());
     state.outer_active = false;
     state.outer_grabbed = false;
+    state.stage_output_bound = false;
+    state.pending_outer_clicks.clear();
     if let Some(notice) = exit_notice {
         state.outer_failed = true;
         if state.outer_notice.is_none() {
@@ -2049,6 +2258,12 @@ fn ungrab_and_release_all(
         state.outer_router.force_leave_stage(ctx)
     };
     let _ = execute_actions(&leave_actions, uinput, vptr, shared, tracked);
+    if leave_actions
+        .iter()
+        .any(|a| matches!(a, OuterAction::HostWarp { .. }))
+    {
+        let _ = vptr.sync_timeout(WARP_SYNC_TIMEOUT);
+    }
     tracked.release_all(uinput, vptr);
     for set in device_pressed.iter_mut() {
         set.clear();
@@ -2098,6 +2313,7 @@ fn build_context(
         host_holds_input: state.host_holds_input,
         host_hit_test: state.host_hit_test,
         pointer_grabbed: state.outer_grabbed && !state.using_ungrabbed_pointer,
+        stage_output_bound: state.stage_output_bound,
         another_has_keyboard,
         guest_has_keyboard,
         compositor_pid: snap.compositor_pid,
@@ -2140,14 +2356,26 @@ fn execute_actions(
                 output,
                 button,
                 pressed,
-            } => {
-                if *pressed {
-                    tracked.vptr_pressed.insert(*button, output.clone());
-                } else {
-                    tracked.vptr_pressed.remove(button);
+            } => match vptr.button(output.as_deref(), *button, *pressed) {
+                Ok(true) => {
+                    if *pressed {
+                        tracked.vptr_pressed.insert(*button, output.clone());
+                    } else {
+                        tracked.vptr_pressed.remove(button);
+                    }
                 }
-                map_vp(vptr.button(output.as_deref(), *button, *pressed))?;
-            }
+                Ok(false) => {
+                    if !*pressed {
+                        log::warn!(
+                                "virtual pointer release for {button:?} on {output:?} was not delivered"
+                            );
+                    }
+                }
+                Err(VirtualPointerError::TimedOut) => {
+                    log::debug!("virtual pointer sync timed out; continuing");
+                }
+                Err(VirtualPointerError::Disconnected(err)) => return Err(err),
+            },
             OuterAction::StageWheel {
                 output,
                 horizontal,
@@ -2281,6 +2509,7 @@ mod tests {
             host_holds_input: false,
             host_hit_test: true,
             pointer_grabbed: true,
+            stage_output_bound: true,
             another_has_keyboard: false,
             guest_has_keyboard: false,
             compositor_pid: 99,
@@ -2623,7 +2852,7 @@ mod tests {
             .lock()
             .unwrap()
             .pending_outer_clicks
-            .push_back(PointerButton::Secondary);
+            .push_back((42, PointerButton::Secondary));
         let snap = StageSnapshot::default();
         let _ = build_context(&shared, &snap);
         let _ = build_context(&shared, &snap);
@@ -2671,5 +2900,79 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn unbound_stage_output_blocks_entering_stage_and_synthetic_clicks() {
+        let mut router = OuterRouter::default();
+        let mut ctx = base_ctx();
+        ctx.stage_output_bound = false;
+        assert!(router.sync_aim(&ctx).is_empty());
+        assert!(!router.on_stage);
+        assert!(!router.cursor_on_stage);
+        assert!(router
+            .on_synthetic_click(PointerButton::Secondary, &ctx)
+            .is_empty());
+
+        // Crosshair click while looking must also not warp onto an unbound stage.
+        ctx.host_holds_input = true;
+        assert_eq!(
+            router.on_button(PointerButton::Primary, true, &ctx),
+            vec![OuterAction::ForwardUinput]
+        );
+        assert!(!router.cursor_on_stage);
+    }
+
+    #[test]
+    fn stage_binding_tracker_retires_old_instance_and_rejects_mid_bind_gen_race() {
+        let mut tracker = StageBindingTracker::default();
+        assert!(tracker.needs_bind("desktop-windows-stage", 1));
+        assert!(tracker.finish_bind(
+            1,
+            "desktop-windows-stage",
+            10,
+            1,
+            Some("desktop-windows-stage")
+        ));
+        assert!(!tracker.needs_bind("desktop-windows-stage", 1));
+        assert_eq!(tracker.active_instance(), Some(10));
+
+        // Teardown retires instance 10 so the next bind must not reuse it.
+        assert_eq!(
+            tracker.reconcile_snapshot(None, 2),
+            Some(("desktop-windows-stage".to_owned(), 10))
+        );
+        assert_eq!(tracker.active_instance(), None);
+        assert_eq!(tracker.retired_instance(), Some(10));
+
+        // Mid-bind generation race (M1): worker starts binding gen 3, but while
+        // `ensure_output` waits, stage tears down and recreates as gen 5 with
+        // new instance 20. `finish_bind` MUST discard rather than binding
+        // instance 20 to stale gen 3 (which would wrongly retire instance 20!).
+        assert!(tracker.needs_bind("desktop-windows-stage", 3));
+        assert!(!tracker.finish_bind(
+            3,
+            "desktop-windows-stage",
+            20,
+            5,
+            Some("desktop-windows-stage")
+        ));
+        assert_eq!(tracker.active_instance(), None);
+        assert_eq!(tracker.retired_instance(), Some(10));
+
+        // Next tick sees gen 5 and binds instance 20 cleanly.
+        assert_eq!(
+            tracker.reconcile_snapshot(Some("desktop-windows-stage"), 5),
+            None
+        );
+        assert!(tracker.finish_bind(
+            5,
+            "desktop-windows-stage",
+            20,
+            5,
+            Some("desktop-windows-stage")
+        ));
+        assert_eq!(tracker.active_instance(), Some(20));
+        assert_eq!(tracker.retired_instance(), None);
     }
 }
