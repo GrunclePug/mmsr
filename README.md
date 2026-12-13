@@ -74,8 +74,29 @@ With a `media-index` daemon (protocol v2 binary streaming or v1 fallback)
 available on Unix, enable the bundled `builtin:embeddings` plugin in the
 **Plugins** panel and configure its socket path or daemon command there. The
 socket defaults to `MEDIA_INDEX_SOCKET` or `$XDG_RUNTIME_DIR/media-index.sock`.
-Use the control panel to choose PCA, Pick PCs, or Text Axes, and to highlight,
-filter, or place semantic search results across compatible layouts.
+Use the control panel to choose a layout, and to highlight, filter, or place
+semantic search results across compatible layouts.
+
+- **t-SNE 3D**, **UMAP 3D**, and **PaCMAP 3D** keep similar items together.
+  t-SNE is the default when the daemon can fit layouts. PCA shows until the first
+  fit is ready. Items that arrive later are placed next to their nearest
+  neighbors until the catalog has grown enough to be fitted again, or until you
+  press **Refit**.
+- **PCA 3D** and **Pick PCs** show linear components.
+- **Text Axes** gives each axis its own source: prompts, a component, or
+  **Examples**. Examples are items listed by path, file name, or ID, separated
+  by commas. The axis runs from the negative examples to the positive ones, and
+  needs no text encoder. **Instruction** tells the daemon how to compare media
+  with the prompts.
+
+When the index holds more than one embedding space, **Embedding Space** selects
+one of them or a **Weighted mix**. The similarity of two items in a mix is the
+weighted mean of their similarities in each space. Prompts and search work only
+when the selection includes the space that the daemon embeds text in.
+
+t-SNE, UMAP, PaCMAP, and mixes need a daemon that supports them. With an older
+one, PCA stays the default and example axes use the difference between the two
+group means.
 
 ### URL catalogs
 
