@@ -2830,3 +2830,119 @@ fn standalone_module_instance_retains_epoch_watchdog_after_engine_drop() {
         started.elapsed()
     );
 }
+
+#[test]
+fn type_equality_import_gate_and_bundled_wasm_validation() {
+    use std::path::Path;
+    use wasm_encoder::{
+        Alias, ComponentExportKind, ComponentTypeRef, ComponentValType, TypeBounds,
+    };
+
+    fn component_with_single_import(name: &str, ty_kind: u8) -> Vec<u8> {
+        // Minimal core module exporting `f: () -> ()` so we can lift `init` and `on-event`.
+        let mut core = Module::new();
+        let mut c_types = TypeSection::new();
+        c_types.ty().function([], []);
+        core.section(&c_types);
+        let mut c_funcs = FunctionSection::new();
+        c_funcs.function(0);
+        core.section(&c_funcs);
+        let mut c_exports = ExportSection::new();
+        c_exports.export("f", ExportKind::Func, 0);
+        core.section(&c_exports);
+        let mut c_code = CodeSection::new();
+        let mut f = Function::new([]);
+        f.instruction(&Instruction::End);
+        c_code.function(&f);
+        core.section(&c_code);
+
+        let mut cb = ComponentBuilder::default();
+        // Type 0: primitive u32 defined type (for TypeBounds::Eq(0))
+        let (prim_ty, enc) = cb.ty();
+        enc.defined_type().primitive(PrimitiveValType::U32);
+        // Type 1: func () -> ()
+        let (func_ty, enc) = cb.ty();
+        enc.function()
+            .params::<[(&str, ComponentValType); 0], ComponentValType>([])
+            .result(None);
+        match ty_kind {
+            0 => {
+                cb.import(name, ComponentTypeRef::Type(TypeBounds::Eq(prim_ty)));
+            }
+            1 => {
+                cb.import(name, ComponentTypeRef::Type(TypeBounds::SubResource));
+            }
+            _ => {
+                cb.import(name, ComponentTypeRef::Func(func_ty));
+            }
+        }
+        let m_idx = cb.core_module(&core);
+        let inst_idx = cb.core_instantiate(m_idx, Vec::<(&str, wasm_encoder::ModuleArg)>::new());
+        let core_fn = cb.alias(Alias::CoreInstanceExport {
+            instance: inst_idx,
+            kind: ExportKind::Func,
+            name: "f",
+        });
+        let lifted = cb.lift_func(core_fn, func_ty, []);
+        cb.export("init", ComponentExportKind::Func, lifted, None);
+        cb.export("on-event", ComponentExportKind::Func, lifted, None);
+        cb.finish()
+    }
+
+    // 1. Allowed type-equality imports (`init-info`, `viewer-event`) pass and do NOT
+    //    register as runtime interface imports.
+    for allowed in ["init-info", "viewer-event"] {
+        let bytes = component_with_single_import(allowed, 0);
+        let meta = validate_component_bytes(&bytes)
+            .unwrap_or_else(|err| panic!("expected TypeBounds::Eq `{allowed}` to pass: {err}"));
+        assert!(
+            meta.imports.is_empty(),
+            "type-equality import `{allowed}` must not be recorded as a runtime interface import"
+        );
+    }
+
+    // 2. Unauthorized type-equality import is rejected.
+    let bad_eq = component_with_single_import("evil-type", 0);
+    assert_eq!(
+        validate_component_bytes(&bad_eq),
+        Err(ValidationError::DisallowedImport("evil-type".to_owned()))
+    );
+
+    // 3. `TypeBounds::SubResource` is rejected even for an allowlisted type name.
+    let bad_subres = component_with_single_import("init-info", 1);
+    assert_eq!(
+        validate_component_bytes(&bad_subres),
+        Err(ValidationError::DisallowedImport("init-info".to_owned()))
+    );
+
+    // 4. `ComponentTypeRef::Func` is rejected even for allowlisted type or interface names.
+    for name in ["init-info", "spatial:viewer/host@1.0.0"] {
+        let bad_func = component_with_single_import(name, 2);
+        assert_eq!(
+            validate_component_bytes(&bad_func),
+            Err(ValidationError::DisallowedImport(name.to_owned()))
+        );
+    }
+
+    // 5. Both real checked-in bundled `.wasm` components validate cleanly.
+    for rel in [
+        "../../plugins/spatial-minimap/viewer/spatial-minimap.wasm",
+        "../../plugins/catalog-inspector/viewer/catalog-lens.wasm",
+    ] {
+        let full = Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
+        let bytes = std::fs::read(&full)
+            .unwrap_or_else(|err| panic!("failed to read {}: {err}", full.display()));
+        let meta = validate_component_bytes(&bytes)
+            .unwrap_or_else(|err| panic!("bundled {} failed validation: {err}", full.display()));
+        assert!(
+            meta.imports
+                .iter()
+                .all(|imp| imp.starts_with("spatial:viewer/") && imp.ends_with("@1.0.0")),
+            "unexpected runtime imports in {}: {:?}",
+            full.display(),
+            meta.imports
+        );
+        assert!(meta.exports.iter().any(|e| e == "init"));
+        assert!(meta.exports.iter().any(|e| e == "on-event"));
+    }
+}

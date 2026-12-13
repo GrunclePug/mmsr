@@ -231,6 +231,7 @@ an extension when both sides advertise it.
 | `media_rev` | Version display faces and primary media independently |
 | `view_key` | Identify the active layout and its saved-view controls |
 | `plugins_v1` | List, configure and manage plugins |
+| `task_queue` | Report background task queue progress and resource summaries in `activity.tasks` and accept `POST /tasks/control` |
 | `activity_events` | Report server work in `activity` events |
 | `gpu_yield_ack` | Acknowledge GPU yield through `POST /viewport` |
 | `trajectories` | Send paths in server cube space |
@@ -239,6 +240,9 @@ an extension when both sides advertise it.
 | `axis_pole_labels` | Send per-end axis labels in `projection.axis_pole_labels` |
 | `submit_seq` | Number session control submissions and report which ones the stream reflects |
 | `session_viewport` | Accept camera reports through `POST /viewport` and page the session around the camera |
+| `viewer_plugins_v1` | Serve validated sandboxed WebAssembly viewer module descriptors, content-addressed artifacts, and scoped backend proxies |
+| `resource_scheduler_v1` | Coordinate multi-resource GPU/RAM/CPU leases, expose `GET /resources`, and consume live viewer committed VRAM load reports |
+| `reactive_sessions_v1` | Support dwell/manual reactive viewport unprojection, `StatusCard` placeholders, and `sources_updated` / `source_approval_request` events |
 
 With `session_viewport`, a first page (`offset` 0) follows the camera when
 its placed items do not fit. Synthetic points, such as a search marker, take
@@ -353,7 +357,12 @@ kind tile before it has a display face.
 A point's `status` defaults to `ready`. Other statuses are `unexplored`,
 `queued`, `generating`, and `failed`. Treat unfamiliar status strings as
 `unknown`. A point whose status differs from `ready` may carry an empty
-`path` and can be displayed without opening a media file.
+`path` and is rendered as a procedural `StatusCard` billboard without opening
+a media file. Optional `progress` (`0.0..=1.0`) drives the progress bar while
+`status` is `generating`, and `position_provisional: true` marks a reactive
+placeholder awaiting its final layout placement. When a placeholder transitions
+to `ready` at the same coordinates without changing layout groups, the viewer
+promotes its texture in place (`O(1)`) without rebuilding the scene.
 `mutable_position` defaults to `false`. A server can move a placeholder or
 a point with `mutable_position: true` within the same coordinate revision.
 Omit optional non-nullable fields (`status`, `mutable_position`, and snapshot
@@ -406,6 +415,97 @@ session epoch. A layout change during delivery keeps them valid.
 | `yield_ack_seq` | Latest activity sequence acknowledged for this epoch, or zero before an acknowledgement |
 | `yielded` | Whether the viewer is currently yielding GPU resources |
 | `effective_budget_bytes` | Current effective viewer texture budget in bytes |
+| `decode_backlog` | Number of queued/in-flight viewer media decodes (`viewer_load`) |
+| `lend_gpu` | Whether the user is lending GPU capacity to background plugins (`viewer_load`) |
+| `committed_vram_bytes` | Actual GPU texture memory currently committed by the viewer in bytes (`viewer_load`); reported before and alongside `yield_ack_seq` so the host never admits GPU plugins before eviction drains |
+| `dwell_ms` | Elapsed stationary camera dwell duration in milliseconds while active (`0` while moving or paused) |
+| `trigger` | Optional reactive trigger kind: `"dwell"` or `"manual"` (`Manual > Dwell > None` precedence when coalesced) |
+| `auto_reactive` | Whether the viewer enables automatic dwell-triggered reactive dispatch |
+| `slot_hint` | Optional `[x, y, z]` server `SlotGrid` slot index resolved by the viewer (omitted on ungrouped layouts and `__unmapped` docks) |
+| `slot_fraction` | Optional `[fx, fy, fz]` fractional offset inside `slot_hint`, each component in `[-0.5, 0.5]` (`0.0` at slot center) |
+| `nearest_distance_cube` | Optional cube-space distance from `position_cube` to the nearest visible point |
+
+### Viewer plugins, resource scheduler, and dynamic source approvals
+
+The host exposes additional authenticated endpoints when advertising
+`viewer_plugins_v1`, `resource_scheduler_v1`, and `reactive_sessions_v1`. All
+routes require `X-Spatial-Token` and follow standard JSON/size limits.
+
+| Endpoint | Purpose |
+|---|---|
+| `GET /viewer-plugins` | Lists enabled, host-validated WebAssembly viewer module descriptors (`modules`, `errors`, `rev`). Supports `If-None-Match` revision ETags (`304 Not Modified`). |
+| `GET /viewer-plugins/artifacts/<sha256>` | Serves content-addressed `.wasm` component bytes (hard 16 MiB cap, `X-Spatial-Sha256`, immutable caching). |
+| `GET`, `POST /viewer-plugins/proxy/<alias>/*` | Proxies requests from a hybrid viewer module strictly to its own backend plugin's allowlisted `viewer_plugin_http` routes (256 KiB request cap, 1 MiB response cap, stripped headers, no cross-plugin access). |
+| `GET /resources` | Returns the host's live GPU VRAM, system RAM, and CPU resource snapshot, active leases, viewer committed VRAM accounting, and scheduler policy state. |
+| `POST /sources/approval` | Submits an explicit user approval decision (`{"session_id": "...", "request_id": "...", "decision": "allow_once" | "allow_always" | "deny"}`) in response to a `source_approval_request` stream event. |
+
+See [viewer_plugins.md](viewer_plugins.md) for the complete WebAssembly
+Component Model (`spatial:viewer/plugin@1.0.0`) guide, security boundaries,
+and bundled reference plugins.
+
+#### Stream events for dynamic sources
+- `{"kind": "sources_updated", "session_id": "...", "sources": [...], "roots": [...], "added_entry_id": "...", "persist": false}`:
+  Updates the active session's source list in place without restarting the
+  stream or clearing resident billboards.
+- `{"kind": "source_approval_request", "session_id": "...", "request_id": "...", "plugin_id": "...", "plugin_label": "...", "canonical_path": "...", "recursive": true, "os_trusted": false}`:
+  Prompts the user through an explicit confirmation modal before any plugin can
+  mount an unapproved local folder. The viewer never auto-approves untrusted
+  paths and posts the user's answer to `POST /sources/approval`.
+
+#### Host ↔ Plugin JSON-RPC Extensions
+
+Out-of-process backend plugins communicate with `spatial_host` using the
+following protocol methods:
+
+- **Layout Unprojection (`layout.unproject`, `host.unproject`)**: Maps a
+  cube-space camera target plus optional `slot` / `slot_fraction` /
+  `anchor_point_key` / `anchor_group_key` hint back into authoritative axis
+  dimension values, bin bounds, dates, or semantic tokens for reactive
+  generation (`host.unproject` exposes layout unprojection to reactive plugins;
+  `layout.unproject` is implemented by layout plugins).
+- **Deterministic Resource Scheduler (`host.resource_*`, `plugin.resource_*`)**:
+  - `host.resource_acquire`: Requests a leased GPU VRAM (`vram_mib`,
+    `gpu_exclusive`), RAM (`ram_mib`), or CPU (`cpu_slots`) allocation with
+    priority (`background`, `active`, `interactive`).
+  - `host.resource_update`: Adjusts an existing lease's demand or metadata in
+    place.
+  - `host.resource_renew`: Heartbeats an active lease before expiry.
+  - `host.resource_release`: Releases resources immediately on completion or
+    preemption.
+  - `host.resource_query`: Queries the scheduler's current resource snapshot
+    and lease state.
+  - `plugin.resource_pause` / `plugin.resource_resume` /
+    `plugin.resource_reclaim`: Host callbacks asking lower-priority tasks to
+    pause cooperatively, resume after preemption, or reclaim VRAM immediately.
+    Live GPU/RAM accounting is mirrored into `activity.tasks.resources`
+    (`ResourceSummary`) and `GET /resources`.
+- **Pub/Sub Plugin Channels (`host.channel_publish`, `plugin.channel_event`)**:
+  - `host.channel_publish`: Publishes a bounded structured JSON payload onto a
+    named topic channel scoped by plugin permissions.
+  - `plugin.channel_event`: Delivers subscribed topic events asynchronously to
+    listening backend plugins.
+- **Reactive Sessions & Viewport Events (`reactive.*`, `host.*`, `$/cancelRequest`)**:
+  - `reactive.session_open`: Opens a reactive plugin session and returns its
+    dwell/manual viewport configuration (`supports_dwell`, `dwell_ms`,
+    `look_ahead_cubes`, `max_in_flight`, `dwell_armed`).
+  - `reactive.controls`: Delivers reactive panel control updates to the plugin.
+  - `reactive.viewport_event`: Delivered by the host's `DwellGate` when a
+    fenced `Manual` or `Dwell` viewport report satisfies clearance and cadence
+    rules, carrying the camera pose and anchor context.
+  - `reactive.task_control`: Routes user pause/resume/cancel task controls to
+    in-flight reactive work.
+  - `reactive.session_close` and `$/cancelRequest`: Cleanly tear down a
+    reactive session or cancel an in-flight RPC when the session closes,
+    layout changes, or the user cancels the task.
+  - `host.reactive_panel_update`, `host.session_points_upsert`, and
+    `host.session_points_remove`: Host RPCs allowing reactive plugins to push
+    panel updates and stream placeholder/ready session points into the active
+    session.
+- **Dynamic Local Sources (`host.ensure_local_source`)**:
+  Requests that the host mount a canonical local directory into the active
+  session's sources. Pre-approved roots attach immediately and emit
+  `sources_updated`; unapproved roots emit `source_approval_request` and block
+  until the user responds via `POST /sources/approval`.
 
 The viewer opens a rootless session on startup when the server offers it.
 The Billboards panel sets the active texture VRAM budget (`--texture-budget-mib`,

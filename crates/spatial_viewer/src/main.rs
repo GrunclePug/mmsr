@@ -49,15 +49,17 @@ use spatial_viewer_ui::{
     update_session_hud, update_start_button_colors, update_start_panels, update_start_text,
     update_typing_focus, update_ui_input_capture, update_viewer_notices,
     update_window_picker_button_colors, update_window_picker_panels, update_window_picker_text,
-    Action, AnimationSettings, AudioSettings, AxisGizmoState, BenchmarkControls, BillboardControls,
-    BillboardFacingAxis, BillboardFacingSettings, BillboardStats, BindingEditor, ContextMenuPlugin,
-    ContextMenuSystems, ControlInput, ControlInputState, ControlPanelState, ControlsSheetState,
-    DebugSettings, DownloadSettings, EditControls, ExperimentalSettings, ExperimentalStatus,
-    ExperimentalTonemapping, FolderControls, HudVisibility, LookCrosshair, MenuCombobox,
-    NavigationRequest, NavigationSettings, NavigationTargets, PauseMenuState, PerformanceMetrics,
-    PlaybackSettings, RenderResolutionSettings, ScoreHudState, SearchControls, SelectionBox,
-    SessionHudState, SourcesForm, StartMenuState, TextEntry, TypingFocus, UiInputCapture,
-    ViewSettings, ViewerNotices, DEFAULT_SPLAT_FILL_RADIUS, DEFAULT_SPLAT_GAUSSIANS_PER_PIXEL,
+    Action, ActivePluginTextInput, AnimationSettings, AudioSettings, AxisGizmoState,
+    BenchmarkControls, BillboardControls, BillboardFacingAxis, BillboardFacingSettings,
+    BillboardStats, BindingEditor, ContextMenuPlugin, ContextMenuSystems, ControlInput,
+    ControlInputState, ControlPanelState, ControlsSheetState, DebugSettings, DownloadSettings,
+    EditControls, ExperimentalSettings, ExperimentalStatus, ExperimentalTonemapping,
+    FolderControls, HudVisibility, LookCrosshair, MenuCombobox, NavigationRequest,
+    NavigationSettings, NavigationTargets, PauseMenuState, PerformanceMetrics, PlaybackSettings,
+    PluginKeyboardFocus, PluginUiEvent, PluginUiEvents, RenderResolutionSettings, ScoreHudState,
+    SearchControls, SelectionBox, SessionHudState, SourcesForm, StartMenuState, TextEntry,
+    TextEntryTarget, TypingFocus, UiInputCapture, ViewSettings, ViewerNotices,
+    DEFAULT_SPLAT_FILL_RADIUS, DEFAULT_SPLAT_GAUSSIANS_PER_PIXEL,
 };
 
 mod arrangement_history;
@@ -171,7 +173,8 @@ use scores::{
 };
 use search::{run_search, SearchState};
 use session_stream::{
-    apply_session_gpu_policy, poll_session_stream, report_session_viewport, SessionStreamTask,
+    apply_session_gpu_policy, drive_source_approvals, poll_session_stream, report_session_viewport,
+    SessionStreamTask,
 };
 use sources_store::load_last_sources;
 use trajectories::{handle_trajectory_actions, sync_trajectory_overlay, TrajectoryPaths};
@@ -227,6 +230,9 @@ impl ExplorerScene {
             spatial_api::CAPABILITY_DYNAMIC_SOURCES_V1.to_owned(),
             spatial_api::CAPABILITY_ITEM_ACTIONS_V1.to_owned(),
             spatial_api::CAPABILITY_MEDIA_REV.to_owned(),
+            spatial_api::CAPABILITY_VIEWER_PLUGINS_V1.to_owned(),
+            spatial_api::CAPABILITY_RESOURCE_SCHEDULER_V1.to_owned(),
+            spatial_api::CAPABILITY_REACTIVE_SESSIONS_V1.to_owned(),
         ])
     }
 }
@@ -391,6 +397,10 @@ fn main() -> Result<()> {
         .capabilities
         .iter()
         .any(|capability| capability == spatial_api::CAPABILITY_PLUGINS_V1);
+    let viewer_plugins_supported = health
+        .capabilities
+        .iter()
+        .any(|capability| capability == spatial_api::CAPABILITY_VIEWER_PLUGINS_V1);
     let supports_dynamic_sources = health
         .capabilities
         .iter()
@@ -399,6 +409,8 @@ fn main() -> Result<()> {
         .capabilities
         .iter()
         .any(|capability| capability == spatial_api::CAPABILITY_ITEM_ACTIONS_V1);
+    let mut plugins_client_task = plugins_client::PluginsClientTask::default();
+    plugins_client_task.set_viewer_plugins_supported(viewer_plugins_supported);
     let session = SessionStreamTask::from_health(health, args.session_vram_budget_mib);
     let session_viewport = session
         .as_ref()
@@ -662,6 +674,8 @@ fn main() -> Result<()> {
         .init_resource::<BillboardMenuTarget>()
         .init_non_send_resource::<ClipboardHandle>()
         .add_plugins(ContextMenuPlugin::<BillboardMenuCommand>::default())
+        .init_resource::<session_stream::SourceApprovalPromptState>()
+        .add_plugins(ContextMenuPlugin::<session_stream::SourceApprovalMenuCommand>::default())
         .init_resource::<SelectionState>()
         .insert_resource(startup_notices)
         .add_message::<PlaceableMoved>()
@@ -711,8 +725,9 @@ fn main() -> Result<()> {
         .add_plugins(spatial_viewer_ui::MenuStylePlugin)
         .add_plugins(spatial_viewer_ui::ComboboxPlugin)
         .add_plugins(spatial_viewer_ui::PluginsPanelPlugin)
-        .init_resource::<plugins_client::PluginsClientTask>()
+        .insert_resource(plugins_client_task)
         .add_systems(Update, plugins_client::drive_plugins)
+        .add_plugins(viewer_plugins::ViewerPluginsPlugin::default())
         .init_resource::<sources_client::SourcesClientTask>()
         .add_systems(Update, sources_client::drive_sources)
         .add_systems(Update, media_settings::adopt_saved_settings)
@@ -736,6 +751,13 @@ fn main() -> Result<()> {
             Update,
             billboard_menu_systems()
                 .after(manage_right_drag_cursor)
+                .after(ContextMenuSystems::Input)
+                .before(ContextMenuSystems::Render),
+        )
+        .add_systems(
+            Update,
+            drive_source_approvals
+                .after(poll_session_stream)
                 .after(ContextMenuSystems::Input)
                 .before(ContextMenuSystems::Render),
         )
@@ -2113,8 +2135,9 @@ fn enforce_min_window_size(mut windows: Query<&mut Window, With<PrimaryWindow>>)
 }
 
 /// The pause key steps back one thing at a time: an open right-click menu
-/// closes itself, then whatever is being typed stops, then the selection
-/// clears, and only then does the pause menu open (or step back a level).
+/// closes itself, then whatever is being typed stops, then plugin surface focus
+/// clears, then the selection clears, and only then does the pause menu open
+/// (or step back a level).
 /// The controls key opens the menu straight on the controls sheet.
 #[allow(clippy::too_many_arguments)]
 fn toggle_pause_menu(
@@ -2126,11 +2149,41 @@ fn toggle_pause_menu(
     mut menu_combobox: ResMut<MenuCombobox>,
     mut text_entry: ResMut<TextEntry>,
     mut selection: ResMut<SelectionState>,
+    mut plugin_focus: Option<ResMut<PluginKeyboardFocus>>,
+    mut active_plugin_text: Option<ResMut<ActivePluginTextInput>>,
+    mut plugin_ui_events: Option<ResMut<PluginUiEvents>>,
     mut query: Query<&mut FlyCamera>,
 ) {
     let stop_camera = |query: &mut Query<&mut FlyCamera>| {
         if let Ok(mut camera) = query.single_mut() {
             camera.velocity = Vec3::ZERO;
+        }
+    };
+    let blur_plugin_focus = |plugin_focus: &mut Option<ResMut<PluginKeyboardFocus>>,
+                             active_plugin_text: &mut Option<ResMut<ActivePluginTextInput>>,
+                             plugin_ui_events: &mut Option<ResMut<PluginUiEvents>>|
+     -> bool {
+        let mut blurred = None;
+        if let Some(active) = active_plugin_text.as_deref_mut() {
+            if let Some((module_key, _)) = active.0.take() {
+                blurred = Some(module_key);
+            }
+        }
+        if let Some(focus) = plugin_focus.as_deref_mut() {
+            if let Some(module_key) = focus.holder.take() {
+                blurred.get_or_insert(module_key);
+            }
+        }
+        if let Some(module_key) = blurred {
+            if let Some(events) = plugin_ui_events.as_deref_mut() {
+                events.push(PluginUiEvent::FocusChanged {
+                    module_key,
+                    node_id: None,
+                });
+            }
+            true
+        } else {
+            false
         }
     };
     if buttons.iter().any(|(interaction, button)| {
@@ -2140,6 +2193,11 @@ fn toggle_pause_menu(
         controls.clear_focus();
         menu_combobox.close();
         text_entry.cancel();
+        let _ = blur_plugin_focus(
+            &mut plugin_focus,
+            &mut active_plugin_text,
+            &mut plugin_ui_events,
+        );
         if pause_menu.paused {
             pause_menu.resume();
         } else {
@@ -2149,6 +2207,11 @@ fn toggle_pause_menu(
         return;
     }
     if input.just_pressed(Action::ShowControls) {
+        let _ = blur_plugin_focus(
+            &mut plugin_focus,
+            &mut active_plugin_text,
+            &mut plugin_ui_events,
+        );
         pause_menu.toggle_controls();
         stop_camera(&mut query);
         return;
@@ -2165,7 +2228,23 @@ fn toggle_pause_menu(
         return;
     }
     if text_entry.is_active() {
+        if text_entry.editing() == Some(TextEntryTarget::PluginSurface) {
+            let _ = blur_plugin_focus(
+                &mut plugin_focus,
+                &mut active_plugin_text,
+                &mut plugin_ui_events,
+            );
+        }
         text_entry.cancel();
+        return;
+    }
+    if !pause_menu.paused
+        && blur_plugin_focus(
+            &mut plugin_focus,
+            &mut active_plugin_text,
+            &mut plugin_ui_events,
+        )
+    {
         return;
     }
     if !pause_menu.paused && selection.clear() {
@@ -2864,12 +2943,38 @@ mod tests {
     /// performance harness presses keys, but finds them through the bindings.
     #[test]
     fn no_input_is_read_outside_the_bindings() {
-        let sources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        for entry in std::fs::read_dir(sources).expect("source directory") {
-            let path = entry.expect("source entry").path();
-            if path.extension().is_none_or(|extension| extension != "rs") {
-                continue;
+        fn collect_rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).expect("source directory") {
+                let path = entry.expect("source entry").path();
+                if path.is_dir() {
+                    // `live_windows` intentionally translates OS scan codes and
+                    // pointer buttons for captured desktop windows.
+                    if path.file_name().is_some_and(|name| name == "live_windows") {
+                        continue;
+                    }
+                    collect_rs_files(&path, out);
+                    continue;
+                }
+                if path.extension().is_none_or(|extension| extension != "rs") {
+                    continue;
+                }
+                if path.file_name().is_some_and(|name| name == "tests.rs") {
+                    continue;
+                }
+                out.push(path);
             }
+        }
+
+        let sources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        collect_rs_files(&sources, &mut files);
+        assert!(
+            files
+                .iter()
+                .any(|p| p.components().any(|c| c.as_os_str() == "viewer_plugins")),
+            "input binding audit must recurse into viewer_plugins/"
+        );
+        for path in files {
             let source = std::fs::read_to_string(&path).expect("source file");
             for forbidden in ["KeyCode", "MouseButton"].map(|name| format!("{name}::")) {
                 assert!(

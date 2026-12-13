@@ -1171,6 +1171,10 @@ pub struct CameraFocusRequest {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModuleFrameOutput {
     pub key: ModuleKey,
+    /// Monotonic worker load/reload generation that produced this output.
+    /// Consumers drop outputs whose `generation` no longer matches the active
+    /// module generation.
+    pub generation: u64,
     pub status: ModuleStatus,
     pub ui: Option<UiPanelSnapshot>,
     pub scene_3d: Option<Scene3dSnapshot>,
@@ -1198,6 +1202,7 @@ impl ModuleFrameOutput {
             .collect();
         Self {
             key,
+            generation: 0,
             status,
             ui: Some(UiPanelSnapshot::empty(ui_revision)),
             scene_3d: Some(Scene3dSnapshot::empty(scene_revision)),
@@ -1207,6 +1212,12 @@ impl ModuleFrameOutput {
             toasts: Vec::new(),
             logs,
         }
+    }
+
+    /// Stamps the worker load/reload generation on this frame output.
+    pub fn with_generation(mut self, generation: u64) -> Self {
+        self.generation = generation;
+        self
     }
 
     pub fn is_noop(&self) -> bool {

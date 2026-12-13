@@ -7000,6 +7000,7 @@ dependencies = [
  "spatial_api",
  "spatial_geometry",
  "spatial_splat",
+ "spatial_viewer_sandbox",
  "spatial_viewer_ui",
  "tokio",
  "uuid",

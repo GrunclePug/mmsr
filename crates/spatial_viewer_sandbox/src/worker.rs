@@ -141,8 +141,11 @@ impl RuntimeCore {
         let key = spec.key.clone();
         // If replacing an existing live module, emit teardown and drop old store first.
         if let Some(old) = self.modules.get_mut(&key) {
+            let old_gen = old.generation;
             if let Some(inst) = old.instance.take() {
-                let teardown = inst.into_teardown_output(ModuleStatus::Loading);
+                let teardown = inst
+                    .into_teardown_output(ModuleStatus::Loading)
+                    .with_generation(old_gen);
                 self.push_output(teardown);
             }
         }
@@ -178,7 +181,7 @@ impl RuntimeCore {
                 let init_out = inst.take_initial_output();
                 rec.instance = Some(inst);
                 if let Some(out) = init_out {
-                    self.push_output(out);
+                    self.push_output(out.with_generation(generation));
                 }
             }
             Err(fault) => {
@@ -198,7 +201,8 @@ impl RuntimeCore {
                     ui_rev,
                     scene_rev,
                     logs,
-                );
+                )
+                .with_generation(generation);
                 self.push_output(teardown);
             }
         }
@@ -207,8 +211,11 @@ impl RuntimeCore {
     fn unload(&mut self, key: &ModuleKey) {
         self.inbound_events.remove(key);
         if let Some(mut rec) = self.modules.remove(key) {
+            let old_gen = rec.generation;
             if let Some(inst) = rec.instance.take() {
-                let teardown = inst.into_teardown_output(ModuleStatus::Stopped);
+                let teardown = inst
+                    .into_teardown_output(ModuleStatus::Stopped)
+                    .with_generation(old_gen);
                 self.push_output(teardown);
             } else {
                 let (ui_rev, scene_rev) = self.bump_revisions(key);
@@ -219,7 +226,8 @@ impl RuntimeCore {
                     ui_rev,
                     scene_rev,
                     rec.last_logs,
-                );
+                )
+                .with_generation(old_gen);
                 self.push_output(teardown);
             }
         }
@@ -230,10 +238,11 @@ impl RuntimeCore {
         let gen = self.alloc_generation();
         let teardown = {
             let rec = self.modules.get_mut(key)?;
-            let teardown = rec
-                .instance
-                .take()
-                .map(|inst| inst.into_teardown_output(ModuleStatus::Loading));
+            let old_gen = rec.generation;
+            let teardown = rec.instance.take().map(|inst| {
+                inst.into_teardown_output(ModuleStatus::Loading)
+                    .with_generation(old_gen)
+            });
             rec.generation = gen;
             rec.status = ModuleStatus::Loading;
             rec.last_scene_revision = None;
@@ -356,11 +365,15 @@ impl RuntimeCore {
                 continue;
             }
 
-            let step_result = {
+            let (active_gen, step_result) = {
                 let scene_ref = self.latest_scene.as_ref();
                 let rec = self.modules.get_mut(key).expect("module exists");
+                let active_gen = rec.generation;
                 let inst = rec.instance.as_mut().expect("running module has instance");
-                inst.step_events(&batch, scene_ref, remaining_ms)
+                (
+                    active_gen,
+                    inst.step_events(&batch, scene_ref, remaining_ms),
+                )
             };
 
             match step_result {
@@ -371,7 +384,7 @@ impl RuntimeCore {
                         }
                     }
                     if !out.is_noop() {
-                        self.push_output(out);
+                        self.push_output(out.with_generation(active_gen));
                     }
                 }
                 Err(boxed) => {
@@ -383,7 +396,7 @@ impl RuntimeCore {
                         rec.status = ModuleStatus::Quarantined(fault);
                     }
                     self.inbound_events.remove(key);
-                    self.push_output(teardown);
+                    self.push_output(teardown.with_generation(active_gen));
                 }
             }
 
@@ -476,6 +489,31 @@ fn enforce_surface_update_caps(surfaces: &mut Vec<SurfaceUpdate>) {
 /// Coalesces two unconsumed outputs for the same module inside the bounded
 /// `SandboxWorker -> Bevy` mailbox so memory can never grow unboundedly.
 fn coalesce_frame_output(dst: &mut ModuleFrameOutput, mut src: ModuleFrameOutput) {
+    if src.generation != 0 && dst.generation != 0 {
+        if src.generation < dst.generation {
+            // Never let a stale older generation overwrite a newer generation's output.
+            return;
+        }
+        if src.generation > dst.generation {
+            // Newer generation supersedes older unconsumed output while carrying
+            // any pending surface Destroys ahead of the new generation's updates.
+            let mut carried: Vec<SurfaceUpdate> = dst
+                .surfaces
+                .drain(..)
+                .filter(|u| matches!(u, SurfaceUpdate::Destroy { .. }))
+                .collect();
+            for upd in src.surfaces.drain(..) {
+                push_coalesced_surface_update(&mut carried, upd);
+            }
+            *dst = src;
+            dst.surfaces = carried;
+            enforce_surface_update_caps(&mut dst.surfaces);
+            return;
+        }
+    } else if src.generation != 0 {
+        dst.generation = src.generation;
+    }
+
     dst.status = src.status;
     if !dst.status.is_running() {
         dst.backend_calls.clear();
@@ -547,7 +585,7 @@ enum WorkerCommand {
     Reload {
         key: ModuleKey,
         reply: Option<Sender<Option<ModuleStatus>>>,
-        ok_tx: Sender<bool>,
+        gen_tx: Sender<Option<u64>>,
     },
     StepBarrier {
         input: FrameInput,
@@ -556,6 +594,10 @@ enum WorkerCommand {
     QueryStatus {
         key: ModuleKey,
         reply: Sender<Option<ModuleStatus>>,
+    },
+    QueryGeneration {
+        key: ModuleKey,
+        reply: Sender<Option<u64>>,
     },
     QueryAllStatuses {
         reply: Sender<BTreeMap<ModuleKey, ModuleStatus>>,
@@ -759,31 +801,35 @@ impl SandboxWorker {
         }
     }
 
-    /// Explicitly reloads a running or quarantined module from its retained [`ModuleSpec`].
-    pub fn reload_module(&self, key: &ModuleKey) -> bool {
+    /// Explicitly reloads a running or quarantined module from its retained [`ModuleSpec`],
+    /// returning the new monotonic load generation if the module existed.
+    pub fn reload_module_generation(&self, key: &ModuleKey) -> Option<u64> {
         match &self.backend {
             WorkerBackend::Sync(core) => {
                 let mut core = core.lock().unwrap_or_else(|p| p.into_inner());
-                let Some((spec, gen, ui_rev, scene_rev)) = core.prepare_reload(key) else {
-                    return false;
-                };
+                let (spec, gen, ui_rev, scene_rev) = core.prepare_reload(key)?;
                 let res = compile_and_init(&self.engine, spec, ui_rev, scene_rev);
                 core.finish_load(key, gen, res);
-                true
+                Some(gen)
             }
             WorkerBackend::Threaded(inner) => {
-                let (ok_tx, ok_rx) = crossbeam_channel::bounded(1);
+                let (gen_tx, gen_rx) = crossbeam_channel::bounded(1);
                 push_worker_command(
                     inner,
                     WorkerCommand::Reload {
                         key: key.clone(),
                         reply: None,
-                        ok_tx,
+                        gen_tx,
                     },
                 );
-                ok_rx.recv().unwrap_or(false)
+                gen_rx.recv().ok().flatten()
             }
         }
+    }
+
+    /// Explicitly reloads a running or quarantined module from its retained [`ModuleSpec`].
+    pub fn reload_module(&self, key: &ModuleKey) -> bool {
+        self.reload_module_generation(key).is_some()
     }
 
     /// Explicitly reloads a module synchronously, waiting for re-instantiation and `init()`.
@@ -797,14 +843,14 @@ impl SandboxWorker {
                 core.modules.get(key).map(|r| r.status.clone())
             }
             WorkerBackend::Threaded(inner) => {
-                let (ok_tx, _ok_rx) = crossbeam_channel::bounded(1);
+                let (gen_tx, _gen_rx) = crossbeam_channel::bounded(1);
                 let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
                 push_worker_command(
                     inner,
                     WorkerCommand::Reload {
                         key: key.clone(),
                         reply: Some(reply_tx),
-                        ok_tx,
+                        gen_tx,
                     },
                 );
                 reply_rx.recv().ok().flatten()
@@ -882,6 +928,28 @@ impl SandboxWorker {
                     },
                 );
                 reply_rx.recv().unwrap_or_default()
+            }
+        }
+    }
+
+    pub fn module_generation(&self, key: &ModuleKey) -> Option<u64> {
+        match &self.backend {
+            WorkerBackend::Sync(core) => core
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .modules
+                .get(key)
+                .map(|r| r.generation),
+            WorkerBackend::Threaded(inner) => {
+                let (tx, rx) = crossbeam_channel::bounded(1);
+                push_worker_command(
+                    inner,
+                    WorkerCommand::QueryGeneration {
+                        key: key.clone(),
+                        reply: tx,
+                    },
+                );
+                rx.recv().ok().flatten()
             }
         }
     }
@@ -1163,6 +1231,7 @@ fn worker_loop(inner: Arc<ThreadedInner>) {
                     events.remove(&key);
                     match core.register_loading(spec.clone()) {
                         Ok((gen, ui_rev, scene_rev)) => {
+                            flush_core_outputs_to_mailbox(&mut core, &inner);
                             let _ = gen_tx.send(gen);
                             let _ = inner.loader_tx.send(Some(LoadJob {
                                 spec,
@@ -1173,27 +1242,29 @@ fn worker_loop(inner: Arc<ThreadedInner>) {
                             }));
                         }
                         Err(fault) => {
-                            let _ = gen_tx.send(0);
                             let status = ModuleStatus::Quarantined(fault.clone());
-                            if let Some(tx) = reply {
-                                let _ = tx.send(status.clone());
-                            }
                             let (ui_rev, scene_rev) = core.bump_revisions(&key);
                             let teardown = ModuleFrameOutput::teardown(
                                 key,
-                                status,
+                                status.clone(),
                                 std::iter::empty(),
                                 ui_rev,
                                 scene_rev,
                                 Vec::new(),
                             );
                             core.push_output(teardown);
+                            flush_core_outputs_to_mailbox(&mut core, &inner);
+                            let _ = gen_tx.send(0);
+                            if let Some(tx) = reply {
+                                let _ = tx.send(status);
+                            }
                         }
                     }
                 }
                 WorkerCommand::LoadFinished(done) => {
                     events.remove(&done.key);
                     core.finish_load(&done.key, done.generation, done.result);
+                    flush_core_outputs_to_mailbox(&mut core, &inner);
                     let status = core
                         .modules
                         .get(&done.key)
@@ -1210,10 +1281,11 @@ fn worker_loop(inner: Arc<ThreadedInner>) {
                     events.remove(&key);
                     core.unload(&key);
                 }
-                WorkerCommand::Reload { key, reply, ok_tx } => {
+                WorkerCommand::Reload { key, reply, gen_tx } => {
                     events.remove(&key);
                     if let Some((spec, gen, ui_rev, scene_rev)) = core.prepare_reload(&key) {
-                        let _ = ok_tx.send(true);
+                        flush_core_outputs_to_mailbox(&mut core, &inner);
+                        let _ = gen_tx.send(Some(gen));
                         if let Some(tx) = reply {
                             pending_reload_replies.insert((key, gen), tx);
                         }
@@ -1225,7 +1297,7 @@ fn worker_loop(inner: Arc<ThreadedInner>) {
                             reply: None,
                         }));
                     } else {
-                        let _ = ok_tx.send(false);
+                        let _ = gen_tx.send(None);
                         if let Some(tx) = reply {
                             let _ = tx.send(None);
                         }
@@ -1256,6 +1328,10 @@ fn worker_loop(inner: Arc<ThreadedInner>) {
                 WorkerCommand::QueryStatus { key, reply } => {
                     let status = core.modules.get(&key).map(|r| r.status.clone());
                     let _ = reply.send(status);
+                }
+                WorkerCommand::QueryGeneration { key, reply } => {
+                    let gen = core.modules.get(&key).map(|r| r.generation);
+                    let _ = reply.send(gen);
                 }
                 WorkerCommand::QueryAllStatuses { reply } => {
                     let map = core
@@ -1310,6 +1386,7 @@ mod tests {
         let key = ModuleKey::new("p", "m");
         let mut dst = ModuleFrameOutput {
             key: key.clone(),
+            generation: 1,
             status: ModuleStatus::Running,
             ui: Some(crate::types::UiPanelSnapshot::empty(1)),
             scene_3d: Some(crate::types::Scene3dSnapshot::empty(1)),
@@ -1392,6 +1469,7 @@ mod tests {
         let key = ModuleKey::new("p", "surf");
         let mut dst = ModuleFrameOutput {
             key: key.clone(),
+            generation: 1,
             status: ModuleStatus::Running,
             ui: None,
             scene_3d: None,
@@ -1411,6 +1489,7 @@ mod tests {
         for i in 1..=50u32 {
             let src = ModuleFrameOutput {
                 key: key.clone(),
+                generation: 1,
                 status: ModuleStatus::Running,
                 ui: None,
                 scene_3d: None,
@@ -1455,6 +1534,7 @@ mod tests {
             &mut dst,
             ModuleFrameOutput {
                 key: key.clone(),
+                generation: 1,
                 status: ModuleStatus::Running,
                 ui: None,
                 scene_3d: None,
@@ -1477,6 +1557,7 @@ mod tests {
                 &mut dst,
                 ModuleFrameOutput {
                     key: key.clone(),
+                    generation: 1,
                     status: ModuleStatus::Running,
                     ui: None,
                     scene_3d: None,
@@ -1602,5 +1683,81 @@ mod tests {
             !core.inbound_events.contains_key(&key),
             "events dispatched while Quarantined must not be buffered"
         );
+    }
+
+    #[test]
+    fn coalesce_frame_output_respects_generation_ordering() {
+        let key = ModuleKey::new("p", "gen");
+        let mut dst = ModuleFrameOutput {
+            key: key.clone(),
+            generation: 2,
+            status: ModuleStatus::Running,
+            ui: Some(crate::types::UiPanelSnapshot::empty(2)),
+            scene_3d: None,
+            surfaces: vec![SurfaceUpdate::Create {
+                surface_id: 2,
+                width: 8,
+                height: 8,
+                filter: SurfaceFilter::Nearest,
+            }],
+            backend_calls: vec![],
+            camera_focus: None,
+            toasts: vec![ToastMessage {
+                text: "gen2".to_owned(),
+                is_error: false,
+            }],
+            logs: vec![],
+        };
+
+        // Older generation (1 < 2) MUST be ignored completely.
+        let stale =
+            ModuleFrameOutput::teardown(key.clone(), ModuleStatus::Loading, [1], 1, 1, vec![])
+                .with_generation(1);
+        coalesce_frame_output(&mut dst, stale);
+        assert_eq!(dst.generation, 2);
+        assert!(dst.status.is_running());
+        assert_eq!(dst.toasts.len(), 1);
+        assert_eq!(dst.toasts[0].text, "gen2");
+
+        // Newer generation (3 > 2) supersedes older output while preserving prior Destroy ops.
+        let teardown_gen2 =
+            ModuleFrameOutput::teardown(key.clone(), ModuleStatus::Loading, [99], 3, 3, vec![])
+                .with_generation(2);
+        coalesce_frame_output(&mut dst, teardown_gen2);
+        assert_eq!(dst.generation, 2);
+        assert!(!dst.status.is_running());
+
+        let gen3 = ModuleFrameOutput {
+            key,
+            generation: 3,
+            status: ModuleStatus::Running,
+            ui: Some(crate::types::UiPanelSnapshot::empty(4)),
+            scene_3d: None,
+            surfaces: vec![SurfaceUpdate::Create {
+                surface_id: 3,
+                width: 16,
+                height: 16,
+                filter: SurfaceFilter::Linear,
+            }],
+            backend_calls: vec![],
+            camera_focus: None,
+            toasts: vec![ToastMessage {
+                text: "gen3".to_owned(),
+                is_error: false,
+            }],
+            logs: vec![],
+        };
+        coalesce_frame_output(&mut dst, gen3);
+        assert_eq!(dst.generation, 3);
+        assert!(dst.status.is_running());
+        assert_eq!(dst.toasts.len(), 1);
+        assert_eq!(dst.toasts[0].text, "gen3");
+        assert!(dst
+            .surfaces
+            .contains(&SurfaceUpdate::Destroy { surface_id: 99 }));
+        assert!(dst
+            .surfaces
+            .iter()
+            .any(|u| matches!(u, SurfaceUpdate::Create { surface_id: 3, .. })));
     }
 }

@@ -10,9 +10,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use wasmparser::{
-    ComponentExternalKind, ComponentType, ComponentTypeDeclaration, CoreType, ElementItems,
-    FuncValidatorAllocations, InstanceTypeDeclaration, Operator, Parser, Payload, ValidPayload,
-    Validator, WasmFeatures,
+    ComponentExternalKind, ComponentType, ComponentTypeDeclaration, ComponentTypeRef, CoreType,
+    ElementItems, FuncValidatorAllocations, InstanceTypeDeclaration, Operator, Parser, Payload,
+    TypeBounds, ValidPayload, Validator, WasmFeatures,
 };
 
 use crate::limits::{MAX_STORE_MEMORIES, MAX_STORE_TABLES, MAX_TABLE_ELEMENTS};
@@ -115,6 +115,10 @@ pub const ALLOWED_WIT_IMPORTS: &[&str] = &[
     "spatial:viewer/surface@1.0.0",
     "spatial:viewer/host@1.0.0",
 ];
+
+/// Zero-authority type-equality imports emitted by `wit-component` for
+/// `use types.{init-info, viewer-event};` at world scope in `spatial-viewer.wit`.
+pub const ALLOWED_WIT_TYPE_IMPORTS: &[&str] = &["init-info", "viewer-event"];
 
 /// Required top-level lifecycle exports defined by `spatial:viewer/plugin@1.0.0`.
 pub const REQUIRED_LIFECYCLE_EXPORTS: &[&str] = &["init", "on-event"];
@@ -390,10 +394,22 @@ pub fn validate_component_bytes(bytes: &[u8]) -> Result<ValidatedComponentMeta, 
                     if name.starts_with("wasi:") {
                         return Err(ValidationError::WasiImportForbidden(name.to_owned()));
                     }
-                    if !ALLOWED_WIT_IMPORTS.contains(&name) {
-                        return Err(ValidationError::DisallowedImport(name.to_owned()));
+                    match import.ty {
+                        ComponentTypeRef::Instance(_) => {
+                            if !ALLOWED_WIT_IMPORTS.contains(&name) {
+                                return Err(ValidationError::DisallowedImport(name.to_owned()));
+                            }
+                            imports.push(name.to_owned());
+                        }
+                        ComponentTypeRef::Type(TypeBounds::Eq(_)) => {
+                            if !ALLOWED_WIT_TYPE_IMPORTS.contains(&name) {
+                                return Err(ValidationError::DisallowedImport(name.to_owned()));
+                            }
+                        }
+                        _ => {
+                            return Err(ValidationError::DisallowedImport(name.to_owned()));
+                        }
                     }
-                    imports.push(name.to_owned());
                 }
             }
             Payload::ComponentExportSection(reader) if nesting_depth == 0 => {

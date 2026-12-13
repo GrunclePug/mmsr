@@ -1325,6 +1325,44 @@ impl SpatialApiClient {
         self.post_for_answer("/items/action", request, READ_TIMEOUT)
     }
 
+    /// Executes an action on behalf of a sandboxed viewer-side Wasm module,
+    /// tagging the request with `X-Spatial-Viewer-Module: <alias>::<module_id>`
+    /// so the host enforces `viewer_dispatch_actions` allowlisting.
+    pub fn execute_action_for_viewer_module(
+        &self,
+        viewer_module_id: &str,
+        request: &ActionExecuteRequest,
+    ) -> Result<ActionExecuteResponse, String> {
+        let qualified = viewer_module_id.trim();
+        let Some((alias, module_id)) = qualified.split_once("::") else {
+            return Err("viewer_module_id must be qualified as `<alias>::<module_id>`".to_owned());
+        };
+        if alias.is_empty()
+            || module_id.is_empty()
+            || qualified
+                .bytes()
+                .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+        {
+            return Err("viewer_module_id contains invalid characters".to_owned());
+        }
+        let response = self
+            .apply_auth(
+                self.client
+                    .post(format!("{}/items/action", self.base_url))
+                    .header("X-Spatial-Viewer-Module", qualified)
+                    .timeout(READ_TIMEOUT)
+                    .json(request),
+            )
+            .send()
+            .map_err(|error| error.to_string())?;
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().unwrap_or_default();
+            return Err(server_message(&body).unwrap_or_else(|| status.to_string()));
+        }
+        response.json().map_err(|error| error.to_string())
+    }
+
     pub fn cancel_action(&self, job_id: &str) -> Result<(), String> {
         let encoded = encode_path_segment(job_id);
         let response = self.post(
@@ -2431,5 +2469,69 @@ mod tests {
         );
         assert_eq!(clamped.max_ui_nodes, ViewerModuleLimits::HARD_MAX_UI_NODES);
         assert_eq!(clamped.max_tick_hz, ViewerModuleLimits::HARD_MAX_TICK_HZ);
+    }
+
+    #[test]
+    fn execute_action_for_viewer_module_sends_header_and_rejects_malformed_ids() {
+        let request = ActionExecuteRequest {
+            action_id: "inspector::inspect".into(),
+            session_id: Some("s1".into()),
+            point_keys: vec!["file:/a.png".into()],
+            current_entries: Vec::new(),
+            download_directory: None,
+            value: None,
+            space_position: None,
+        };
+        let offline = SpatialApiClient::new("http://127.0.0.1:1");
+        for bad in [
+            "",
+            "unqualified",
+            "::lens",
+            "inspector::",
+            "ins::len\r\nX: 1",
+        ] {
+            assert!(
+                offline
+                    .execute_action_for_viewer_module(bad, &request)
+                    .is_err(),
+                "malformed viewer_module_id {bad:?} must fail closed"
+            );
+        }
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let raw = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let resp_body = r#"{"job_id":"j1","effects":[]}"#;
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            let _ = stream.write_all(reply.as_bytes());
+            raw
+        });
+
+        let client = SpatialApiClient::new(format!("http://{addr}"));
+        let resp = client
+            .execute_action_for_viewer_module("inspector::lens", &request)
+            .expect("action executes cleanly");
+        assert_eq!(resp.job_id.as_deref(), Some("j1"));
+
+        let raw_req = server.join().unwrap();
+        let head = raw_req.split_once("\r\n\r\n").map(|(h, _)| h).unwrap_or("");
+        assert!(head.starts_with("POST /items/action "));
+        assert!(
+            head.lines().any(|line| {
+                line.split_once(':').is_some_and(|(k, v)| {
+                    k.eq_ignore_ascii_case("x-spatial-viewer-module")
+                        && v.trim() == "inspector::lens"
+                })
+            }),
+            "expected X-Spatial-Viewer-Module header, got:\n{head}"
+        );
     }
 }

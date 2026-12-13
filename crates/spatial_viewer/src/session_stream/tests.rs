@@ -339,7 +339,15 @@ fn promotion_and_resync_keep_resident_siblings_and_release_only_removed_assets()
     let points = app.world().resource::<ExplorerScene>().image_points.clone();
     assert_eq!(points[2].point_key.as_deref(), Some("key-3"));
     assert_eq!(points[2].status, PointStatus::Queued);
-    assert!(!points[2].is_decodable());
+    assert!(points[2].is_decodable());
+    assert!(
+        points[2]
+            .tile
+            .as_ref()
+            .and_then(crate::kind_tile::TileFace::status_card)
+            .is_some(),
+        "queued reactive point should render as a procedural StatusCard billboard"
+    );
     let (keep, keep_texture) = make_test_resident(app.world_mut(), points[0].clone());
     let (remove, remove_texture) = make_test_resident(app.world_mut(), points[1].clone());
     let mut promote = delta(1, 1);
@@ -1312,26 +1320,55 @@ fn viewport_round_trips_cube_coordinates_and_preserves_coalesced_requests() {
         rejection_ack: 0,
         yielded: true,
         budget: 0,
+        committed_vram_bytes: 64 * 1024 * 1024,
         active: true,
         decode_backlog: 12,
         lend_gpu: true,
     };
-    let go = viewport_request(report.clone(), &scene, &camera, Vec3::X * 16.0, true);
+    let go = viewport_request(
+        report.clone(),
+        &scene,
+        &camera,
+        Vec3::X * 16.0,
+        true,
+        1500,
+        Some(ViewportTrigger::Manual),
+        true,
+    );
     assert_eq!(go.position_cube, [1.0, 2.0, 3.0]);
     assert_eq!(go.forward, [0.0, 0.0, -1.0]);
     assert_eq!(go.speed, 2.0);
     assert_eq!(go.decode_backlog, 12);
     assert!(go.lend_gpu);
+    assert_eq!(go.committed_vram_bytes, Some(64 * 1024 * 1024));
+    assert_eq!(go.dwell_ms, 1500);
+    assert_eq!(go.trigger, Some(ViewportTrigger::Manual));
+    assert!(go.auto_reactive);
     assert_eq!(go.nearest_point_key.as_deref(), Some("key-2"));
+    assert!(go.nearest_distance_cube.is_some_and(|d| d < 1e-4));
     let mut slot = ViewportSlot::default();
     slot.replace(go);
     let mut latest = report;
     latest.active = false;
     latest.ack = 6;
-    slot.replace(viewport_request(latest, &scene, &camera, Vec3::ZERO, false));
+    slot.replace(viewport_request(
+        latest,
+        &scene,
+        &camera,
+        Vec3::ZERO,
+        false,
+        0,
+        Some(ViewportTrigger::Dwell),
+        false,
+    ));
     let report = slot.request.unwrap();
     assert!(report.request_around_camera);
     assert!(report.active);
+    assert_eq!(
+        report.trigger,
+        Some(ViewportTrigger::Manual),
+        "ViewportSlot::replace must preserve Manual > Dwell > None trigger precedence"
+    );
     assert_eq!(
         (
             report.yield_ack_seq,
@@ -2886,4 +2923,286 @@ fn delayed_legacy_axes_without_projection_update_refreshes_scene_layout() {
         (updated_x - 1.0).abs() < 1e-4,
         "a resolved arrangement refreshes the scene at x = 1, got {updated_x}"
     );
+}
+
+#[test]
+fn sources_updated_updates_sources_in_place_without_restarting_session() {
+    let mut app = session_app();
+    let stream = install_test_stream(&mut app);
+    send(&stream, snapshot(1, 1, &[(1, [0.0; 3])]));
+    app.update();
+
+    let added = SourceEntry {
+        entry_id: "src-added".to_owned(),
+        plugin_id: "builtin:local-fs".to_owned(),
+        config: ControlValues::from([(
+            "path".to_owned(),
+            ControlValue::Text("/data/generated".to_owned()),
+        )]),
+    };
+    send(
+        &stream,
+        CatalogStreamEvent::SourcesUpdated {
+            session_id: "session-1".to_owned(),
+            sources: vec![added.clone()],
+            roots: vec!["/data/generated".to_owned()],
+            added_entry_id: Some("src-added".to_owned()),
+            persist: false,
+        },
+    );
+    app.update();
+
+    let start_menu = app.world().resource::<StartMenuState>();
+    assert_eq!(start_menu.sources, vec![added.clone()]);
+    assert!(!start_menu.loading);
+    let session = app.world().resource::<SessionStreamTask>();
+    assert!(session.connected());
+    assert!(session.supports_viewer_plugins());
+    assert!(session.supports_resource_scheduler());
+    assert!(session.supports_reactive_sessions());
+    assert_eq!(
+        session.source_request.as_ref().map(|r| r.sources.clone()),
+        Some(vec![added])
+    );
+    assert!(
+        !app.world_mut()
+            .resource_mut::<StartMenuState>()
+            .take_load_request(),
+        "SourcesUpdated must update in place without triggering a full catalog reload"
+    );
+}
+
+#[test]
+fn source_approval_request_prompts_independently_of_item_actions_and_posts_user_decision() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (body_tx, body_rx) = crossbeam_channel::bounded::<String>(2);
+    let server = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let body = req
+                .split_once("\r\n\r\n")
+                .map(|(_, b)| b.to_owned())
+                .unwrap_or_default();
+            let _ = body_tx.send(body);
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
+        }
+    });
+
+    let mut app = session_app();
+    // Explicitly test with `item_actions_v1` unsupported (`ItemActions::new(false)`).
+    app.insert_resource(ItemActions::new(false))
+        .init_resource::<SourceApprovalPromptState>()
+        .init_resource::<ContextMenu<SourceApprovalMenuCommand>>()
+        .add_systems(Update, drive_source_approvals.after(poll_session_stream));
+    app.world_mut().resource_mut::<ExplorerScene>().client =
+        SpatialApiClient::new(format!("http://{addr}"));
+    let stream = install_test_stream(&mut app);
+    send(&stream, snapshot(1, 1, &[(1, [0.0; 3])]));
+    app.update();
+
+    send(
+        &stream,
+        CatalogStreamEvent::SourceApprovalRequest {
+            session_id: "session-1".to_owned(),
+            request_id: "req-42".to_owned(),
+            plugin_id: "builtin:gen".to_owned(),
+            plugin_label: "Generator".to_owned(),
+            canonical_path: "/srv/generated".to_owned(),
+            recursive: true,
+            os_trusted: false,
+        },
+    );
+    app.update();
+
+    // Must open the dedicated confirmation modal — never auto-approved.
+    assert!(
+        app.world()
+            .resource::<ContextMenu<SourceApprovalMenuCommand>>()
+            .is_open(),
+        "dedicated source-approval confirmation menu must open even without item_actions_v1"
+    );
+    let pending_id = {
+        let actions = app.world().resource::<ItemActions>();
+        let pending = actions
+            .engine
+            .next_source_approval()
+            .expect("source approval modal must be queued");
+        assert_eq!(pending.title(), "Add local folder?");
+        assert!(pending
+            .prompt_lines()
+            .iter()
+            .any(|line| line.contains("/srv/generated")));
+        pending.id
+    };
+    assert!(
+        body_rx.try_recv().is_err(),
+        "must not POST before user clicks Allow/Deny"
+    );
+
+    // User clicks Allow once in the modal -> POST /sources/approval receives allow_once.
+    app.world_mut()
+        .resource_mut::<ContextMenu<SourceApprovalMenuCommand>>()
+        .activate(
+            SourceApprovalMenuCommand::Answer {
+                id: pending_id,
+                decision: SourceApprovalDecision::AllowOnce,
+            },
+            true,
+        );
+    app.update();
+
+    let posted = body_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("POST /sources/approval should arrive");
+    let parsed: serde_json::Value = serde_json::from_str(&posted).unwrap();
+    assert_eq!(parsed["session_id"], "session-1");
+    assert_eq!(parsed["request_id"], "req-42");
+    assert_eq!(parsed["decision"], "allow_once");
+
+    // Second request dismissed via closing the menu -> fails closed with deny.
+    send(
+        &stream,
+        CatalogStreamEvent::SourceApprovalRequest {
+            session_id: "session-1".to_owned(),
+            request_id: "req-dismiss".to_owned(),
+            plugin_id: "builtin:gen".to_owned(),
+            plugin_label: "Generator".to_owned(),
+            canonical_path: "/srv/other".to_owned(),
+            recursive: false,
+            os_trusted: false,
+        },
+    );
+    app.update();
+    assert!(app
+        .world()
+        .resource::<ContextMenu<SourceApprovalMenuCommand>>()
+        .is_open());
+    app.world_mut()
+        .resource_mut::<ContextMenu<SourceApprovalMenuCommand>>()
+        .close();
+    app.update();
+
+    let denied = body_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("dismissed approval must POST deny");
+    let parsed_deny: serde_json::Value = serde_json::from_str(&denied).unwrap();
+    assert_eq!(parsed_deny["request_id"], "req-dismiss");
+    assert_eq!(parsed_deny["decision"], "deny");
+    server.join().unwrap();
+}
+
+#[test]
+fn source_approval_fails_closed_when_confirmation_ui_unavailable() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (body_tx, body_rx) = crossbeam_channel::bounded::<String>(1);
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 4096];
+        let n = stream.read(&mut buf).unwrap_or(0);
+        let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+        let body = req
+            .split_once("\r\n\r\n")
+            .map(|(_, b)| b.to_owned())
+            .unwrap_or_default();
+        let _ = body_tx.send(body);
+        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
+    });
+
+    // Neither `SourceApprovalPromptState` nor `ContextMenu<SourceApprovalMenuCommand>` is registered.
+    let mut app = session_app();
+    app.insert_resource(ItemActions::new(false))
+        .add_systems(Update, drive_source_approvals.after(poll_session_stream));
+    app.world_mut().resource_mut::<ExplorerScene>().client =
+        SpatialApiClient::new(format!("http://{addr}"));
+    let stream = install_test_stream(&mut app);
+    send(&stream, snapshot(1, 1, &[(1, [0.0; 3])]));
+    app.update();
+
+    send(
+        &stream,
+        CatalogStreamEvent::SourceApprovalRequest {
+            session_id: "session-1".to_owned(),
+            request_id: "req-no-ui".to_owned(),
+            plugin_id: "builtin:gen".to_owned(),
+            plugin_label: "Generator".to_owned(),
+            canonical_path: "/srv/generated".to_owned(),
+            recursive: true,
+            os_trusted: false,
+        },
+    );
+    app.update();
+
+    let posted = body_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("unavailable confirmation UI must fail closed with deny");
+    let parsed: serde_json::Value = serde_json::from_str(&posted).unwrap();
+    assert_eq!(parsed["request_id"], "req-no-ui");
+    assert_eq!(parsed["decision"], "deny");
+    server.join().unwrap();
+}
+
+#[test]
+fn viewport_slot_replace_only_coalesces_triggers_within_same_coord_revision() {
+    let make_req = |coord_rev: u64,
+                    around: bool,
+                    active: bool,
+                    trigger: Option<ViewportTrigger>| ViewportRequest {
+        session_id: "sess-1".to_owned(),
+        stream_epoch: 1,
+        coord_revision: coord_rev,
+        position_cube: [0.0, 0.0, 5.0],
+        forward: [0.0, 0.0, -1.0],
+        speed: 0.0,
+        active,
+        request_around_camera: around,
+        nearest_point_key: None,
+        yield_ack_seq: 0,
+        rejection_ack: 0,
+        yielded: false,
+        effective_budget_bytes: 0,
+        decode_backlog: 0,
+        lend_gpu: false,
+        committed_vram_bytes: None,
+        dwell_ms: 0,
+        trigger,
+        auto_reactive: false,
+        slot_hint: None,
+        slot_fraction: None,
+        nearest_distance_cube: None,
+    };
+
+    // Same session + same coord_revision preserves Manual/Dwell/request_around_camera.
+    let mut slot = ViewportSlot::default();
+    slot.replace(make_req(7, true, true, Some(ViewportTrigger::Manual)));
+    slot.replace(make_req(7, false, false, None));
+    let merged = slot.request.as_ref().expect("merged request");
+    assert!(merged.request_around_camera);
+    assert!(merged.active);
+    assert_eq!(merged.trigger, Some(ViewportTrigger::Manual));
+
+    // Newer coord_revision MUST NOT inherit stale Manual/Dwell/around flags.
+    slot.replace(make_req(8, false, false, None));
+    let replaced = slot.request.as_ref().expect("replaced request");
+    assert_eq!(replaced.coord_revision, 8);
+    assert!(!replaced.request_around_camera);
+    assert!(!replaced.active);
+    assert_eq!(replaced.trigger, None);
+
+    // Same check for Dwell -> newer coord_revision drops Dwell.
+    slot.replace(make_req(8, false, true, Some(ViewportTrigger::Dwell)));
+    slot.replace(make_req(9, false, false, None));
+    let next = slot.request.as_ref().expect("next revision");
+    assert_eq!(next.coord_revision, 9);
+    assert_eq!(next.trigger, None);
 }

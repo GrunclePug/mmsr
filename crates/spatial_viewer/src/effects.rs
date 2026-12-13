@@ -9,7 +9,8 @@
 //! The rules:
 //! - `open_url` opens `http` and `https` addresses only, and only after the
 //!   user has confirmed the exact address: the first time a plugin asks, and
-//!   every time when the plugin is sandboxed (Luau) or its runtime is unknown.
+//!   every time when the plugin is sandboxed (Luau or Wasm), triggered from a
+//!   sandboxed viewer module, or its runtime is unknown.
 //! - `reveal_path` and `open_path` act on a path only once it is canonical
 //!   (so a symlink resolves to where it really points) and inside a root the
 //!   user already trusts: the download folder, a folder added as a source, a
@@ -22,11 +23,13 @@
 //!   folder or an address the user's sources do not already hold.
 
 use std::collections::{HashSet, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use spatial_api::{
-    ActionJobState, ActionJobStatus, OpenSourcesMode, PluginRuntimeKind, SourceEntry, TypedEffect,
+    ActionJobState, ActionJobStatus, OpenSourcesMode, PluginRuntimeKind, SourceApprovalDecision,
+    SourceApprovalSubmit, SourceEntry, TypedEffect,
 };
+use spatial_viewer_ui::sanitize_plugin_text;
 
 use crate::sources_store::{entry_references, SourceReference};
 
@@ -267,30 +270,85 @@ pub(crate) enum ConfirmationKind {
         change: SourceChange,
         additions: Vec<String>,
     },
+    SourceApproval {
+        session_id: String,
+        request_id: String,
+        plugin_label: String,
+        canonical_path: String,
+        recursive: bool,
+        os_trusted: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct PendingConfirmation {
     pub id: u64,
     pub plugin_id: String,
+    /// Optional qualified viewer module id when triggered via a Wasm viewer module.
+    pub viewer_module_id: Option<String>,
     pub kind: ConfirmationKind,
 }
 
 impl PendingConfirmation {
+    fn origin_label(&self) -> String {
+        match self.viewer_module_id.as_deref() {
+            Some(module_id) if !module_id.is_empty() => {
+                format!("{} (viewer module {module_id})", self.plugin_id)
+            }
+            _ => self.plugin_id.clone(),
+        }
+    }
+
     /// What the prompt says, one line per row, with the exact address or
     /// location in full.
     pub(crate) fn prompt_lines(&self) -> Vec<String> {
         match &self.kind {
             ConfirmationKind::OpenUrl { url } => {
-                let mut lines = vec![format!("{} wants to open this link:", self.plugin_id)];
+                let mut lines = vec![format!("{} wants to open this link:", self.origin_label())];
                 lines.extend(wrap_chars(url, PROMPT_LINE_CHARS));
                 lines
             }
             ConfirmationKind::OpenSources { additions, .. } => {
-                let mut lines = vec![format!("{} wants to add to your sources:", self.plugin_id)];
+                let mut lines = vec![format!(
+                    "{} wants to add to your sources:",
+                    self.origin_label()
+                )];
                 for addition in additions {
                     lines.extend(wrap_chars(addition, PROMPT_LINE_CHARS));
                 }
+                lines
+            }
+            ConfirmationKind::SourceApproval {
+                plugin_label,
+                canonical_path,
+                recursive,
+                os_trusted,
+                ..
+            } => {
+                let clean_label = sanitize_plugin_text(plugin_label, 80);
+                let clean_id = sanitize_plugin_text(&self.plugin_id, 80);
+                let label = if !clean_label.is_empty() {
+                    clean_label
+                } else if !clean_id.is_empty() {
+                    clean_id
+                } else {
+                    "Unknown plugin".to_owned()
+                };
+                let trust = if *os_trusted {
+                    "OS-trusted plugin"
+                } else {
+                    "sandboxed plugin"
+                };
+                let scope = if *recursive {
+                    "and its subfolders"
+                } else {
+                    "top level only"
+                };
+                let mut lines = vec![format!(
+                    "{label} ({trust}) wants to add this local folder ({scope}):"
+                )];
+                lines.extend(wrap_chars(canonical_path, PROMPT_LINE_CHARS));
+                lines.push("Allowing shares this folder for this session only.".to_owned());
                 lines
             }
         }
@@ -300,6 +358,7 @@ impl PendingConfirmation {
         match self.kind {
             ConfirmationKind::OpenUrl { .. } => "Open link?",
             ConfirmationKind::OpenSources { .. } => "Change sources?",
+            ConfirmationKind::SourceApproval { .. } => "Add local folder?",
         }
     }
 }
@@ -413,27 +472,242 @@ pub(crate) struct EffectEngine {
     /// same ones is not asked again.
     approved_references: HashSet<SourceReference>,
     pending: VecDeque<PendingConfirmation>,
+    /// Host dynamic-source approval modals presented independently of
+    /// `item_actions_v1` support.
+    pending_source_approvals: VecDeque<PendingConfirmation>,
+    /// Resolved host dynamic-source approval decisions waiting to be posted to
+    /// `POST /sources/approval`.
+    resolved_source_approvals: VecDeque<SourceApprovalSubmit>,
     next_id: u64,
+}
+
+/// Validates a host-provided `SourceApprovalRequest::canonical_path` before it
+/// may be displayed to the user. Rejects empty, relative, traversal (`.` / `..`),
+/// NUL, ASCII control, and Unicode BiDi override/isolate characters.
+pub(crate) fn validate_source_approval_path(canonical_path: &str) -> Result<(), &'static str> {
+    if canonical_path.trim().is_empty() {
+        return Err("source approval path is empty");
+    }
+    if canonical_path.chars().any(is_forbidden_approval_path_char) {
+        return Err("source approval path contains control or BiDi formatting characters");
+    }
+    let path = Path::new(canonical_path);
+    if !path.is_absolute() {
+        return Err("source approval path must be absolute");
+    }
+    if path
+        .components()
+        .any(|component| matches!(component, Component::ParentDir | Component::CurDir))
+        || canonical_path
+            .split(['/', '\\'])
+            .any(|segment| segment == "." || segment == "..")
+    {
+        return Err("source approval path must not contain relative traversal segments");
+    }
+    Ok(())
+}
+
+fn is_forbidden_approval_path_char(ch: char) -> bool {
+    ch == '\0'
+        || ch.is_control()
+        || matches!(
+            ch,
+            '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        )
 }
 
 impl EffectEngine {
     /// Whether `open_url` from this plugin needs the user's word now.
-    fn url_needs_confirmation(&self, plugin_id: &str, runtime: Option<PluginRuntimeKind>) -> bool {
+    fn url_needs_confirmation(
+        &self,
+        plugin_id: &str,
+        runtime: Option<PluginRuntimeKind>,
+        viewer_module_id: Option<&str>,
+    ) -> bool {
+        if viewer_module_id.is_some() {
+            return true;
+        }
         match runtime {
-            Some(PluginRuntimeKind::Luau) | Some(PluginRuntimeKind::Unknown) | None => true,
+            Some(PluginRuntimeKind::Luau)
+            | Some(PluginRuntimeKind::Wasm)
+            | Some(PluginRuntimeKind::Unknown)
+            | None => true,
             Some(_) => !self.confirmed_url_plugins.contains(plugin_id),
         }
     }
 
-    fn queue(&mut self, plugin_id: &str, kind: ConfirmationKind) -> u64 {
+    fn queue(
+        &mut self,
+        plugin_id: &str,
+        viewer_module_id: Option<&str>,
+        kind: ConfirmationKind,
+    ) -> u64 {
         self.next_id += 1;
         let id = self.next_id;
         self.pending.push_back(PendingConfirmation {
             id,
             plugin_id: plugin_id.to_owned(),
+            viewer_module_id: viewer_module_id.map(str::to_owned),
             kind,
         });
         id
+    }
+
+    /// Queues a host-requested dynamic local source approval for explicit user
+    /// confirmation (never auto-approving untrusted plugin paths).
+    ///
+    /// Drops requests with empty `session_id` or `request_id`. Fails closed by
+    /// queuing an immediate `SourceApprovalDecision::Deny` (and returning `None`
+    /// with no modal) if `canonical_path` fails strict validation.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn queue_source_approval(
+        &mut self,
+        session_id: String,
+        request_id: String,
+        plugin_id: String,
+        plugin_label: String,
+        canonical_path: String,
+        recursive: bool,
+        os_trusted: bool,
+    ) -> Option<u64> {
+        if session_id.trim().is_empty() || request_id.trim().is_empty() {
+            return None;
+        }
+        if validate_source_approval_path(&canonical_path).is_err() {
+            let already_resolved = self
+                .resolved_source_approvals
+                .iter()
+                .any(|item| item.session_id == session_id && item.request_id == request_id);
+            if !already_resolved {
+                self.resolved_source_approvals
+                    .push_back(SourceApprovalSubmit {
+                        session_id,
+                        request_id,
+                        decision: SourceApprovalDecision::Deny,
+                    });
+            }
+            return None;
+        }
+        if let Some(existing) = self.pending_source_approvals.iter().find(|item| {
+            matches!(
+                &item.kind,
+                ConfirmationKind::SourceApproval {
+                    session_id: sid,
+                    request_id: rid,
+                    ..
+                } if *sid == session_id && *rid == request_id
+            )
+        }) {
+            return Some(existing.id);
+        }
+        self.next_id += 1;
+        let id = self.next_id;
+        self.pending_source_approvals
+            .push_back(PendingConfirmation {
+                id,
+                plugin_id,
+                viewer_module_id: None,
+                kind: ConfirmationKind::SourceApproval {
+                    session_id,
+                    request_id,
+                    plugin_label,
+                    canonical_path,
+                    recursive,
+                    os_trusted,
+                },
+            });
+        Some(id)
+    }
+
+    /// Drops pending and resolved host source approvals belonging to other sessions.
+    pub(crate) fn clear_source_approvals_for_session(&mut self, keep_session_id: Option<&str>) {
+        self.pending.retain(|item| match &item.kind {
+            ConfirmationKind::SourceApproval { session_id, .. } => {
+                keep_session_id == Some(session_id.as_str())
+            }
+            _ => true,
+        });
+        self.pending_source_approvals
+            .retain(|item| match &item.kind {
+                ConfirmationKind::SourceApproval { session_id, .. } => {
+                    keep_session_id == Some(session_id.as_str())
+                }
+                _ => true,
+            });
+        self.resolved_source_approvals
+            .retain(|submit| keep_session_id == Some(submit.session_id.as_str()));
+    }
+
+    /// The oldest host dynamic-source approval waiting for an explicit user answer.
+    pub(crate) fn next_source_approval(&self) -> Option<&PendingConfirmation> {
+        self.pending_source_approvals.front()
+    }
+
+    /// Returns whether source approval `id` is still awaiting a user answer.
+    pub(crate) fn has_pending_source_approval(&self, id: u64) -> bool {
+        self.pending_source_approvals
+            .iter()
+            .any(|pending| pending.id == id)
+    }
+
+    /// Fails closed by denying all currently pending host source approvals
+    /// (for example when no confirmation UI is available to present them).
+    pub(crate) fn deny_all_pending_source_approvals(&mut self) {
+        while let Some(pending) = self.pending_source_approvals.pop_front() {
+            if let ConfirmationKind::SourceApproval {
+                session_id,
+                request_id,
+                ..
+            } = pending.kind
+            {
+                self.resolved_source_approvals
+                    .push_back(SourceApprovalSubmit {
+                        session_id,
+                        request_id,
+                        decision: SourceApprovalDecision::Deny,
+                    });
+            }
+        }
+    }
+
+    /// Drains user-answered host source approvals ready to submit via `POST /sources/approval`.
+    pub(crate) fn drain_source_approvals(&mut self) -> Vec<SourceApprovalSubmit> {
+        self.resolved_source_approvals.drain(..).collect()
+    }
+
+    /// Answers a pending `SourceApproval` confirmation with an explicit
+    /// [`SourceApprovalDecision`] (`AllowOnce`, `AllowAlways`, or `Deny`).
+    pub(crate) fn answer_source_approval(
+        &mut self,
+        id: u64,
+        decision: SourceApprovalDecision,
+    ) -> bool {
+        let Some(at) = self
+            .pending_source_approvals
+            .iter()
+            .position(|pending| pending.id == id)
+        else {
+            return false;
+        };
+        let Some(pending) = self.pending_source_approvals.remove(at) else {
+            return false;
+        };
+        if let ConfirmationKind::SourceApproval {
+            session_id,
+            request_id,
+            ..
+        } = pending.kind
+        {
+            self.resolved_source_approvals
+                .push_back(SourceApprovalSubmit {
+                    session_id,
+                    request_id,
+                    decision,
+                });
+            true
+        } else {
+            false
+        }
     }
 
     /// The oldest confirmation waiting for an answer.
@@ -449,17 +723,47 @@ impl EffectEngine {
     /// The user's answer to confirmation `id`. `Allow` yields what the
     /// confirmation held back.
     pub(crate) fn answer(&mut self, id: u64, allow: bool) -> Option<SideEffect> {
-        let at = self.pending.iter().position(|pending| pending.id == id)?;
-        let pending = self.pending.remove(at)?;
-        if !allow {
+        let Some(at) = self.pending.iter().position(|pending| pending.id == id) else {
+            let decision = if allow {
+                SourceApprovalDecision::AllowOnce
+            } else {
+                SourceApprovalDecision::Deny
+            };
+            let _ = self.answer_source_approval(id, decision);
             return None;
-        }
+        };
+        let pending = self.pending.remove(at)?;
         match pending.kind {
+            ConfirmationKind::SourceApproval {
+                session_id,
+                request_id,
+                ..
+            } => {
+                self.resolved_source_approvals
+                    .push_back(SourceApprovalSubmit {
+                        session_id,
+                        request_id,
+                        decision: if allow {
+                            SourceApprovalDecision::AllowOnce
+                        } else {
+                            SourceApprovalDecision::Deny
+                        },
+                    });
+                None
+            }
             ConfirmationKind::OpenUrl { url } => {
-                self.confirmed_url_plugins.insert(pending.plugin_id);
+                if !allow {
+                    return None;
+                }
+                if pending.viewer_module_id.is_none() {
+                    self.confirmed_url_plugins.insert(pending.plugin_id);
+                }
                 Some(SideEffect::OpenUrl(url))
             }
             ConfirmationKind::OpenSources { change, .. } => {
+                if !allow {
+                    return None;
+                }
                 for entry in &change.entries {
                     self.approved_references.extend(entry_references(entry));
                 }
@@ -474,6 +778,27 @@ impl EffectEngine {
         context: &EffectContext<'_>,
         effect: TypedEffect,
     ) -> EffectOutcome {
+        self.handle_internal(None, context, effect)
+    }
+
+    /// What `effect` leads to when dispatched via a sandboxed viewer module.
+    /// Always records viewer-module provenance on confirmations and never skips
+    /// `open_url` confirmation.
+    pub(crate) fn handle_from_viewer_module(
+        &mut self,
+        viewer_module_id: &str,
+        context: &EffectContext<'_>,
+        effect: TypedEffect,
+    ) -> EffectOutcome {
+        self.handle_internal(Some(viewer_module_id), context, effect)
+    }
+
+    fn handle_internal(
+        &mut self,
+        viewer_module_id: Option<&str>,
+        context: &EffectContext<'_>,
+        effect: TypedEffect,
+    ) -> EffectOutcome {
         match effect {
             TypedEffect::CopyText { text } => EffectOutcome::Run(SideEffect::CopyText(text)),
             TypedEffect::Toast { message, is_error } => {
@@ -481,10 +806,16 @@ impl EffectEngine {
             }
             TypedEffect::OpenUrl { url } => match validate_open_url(&url) {
                 Ok(url) => {
-                    if self.url_needs_confirmation(context.plugin_id, context.runtime) {
-                        EffectOutcome::Confirm(
-                            self.queue(context.plugin_id, ConfirmationKind::OpenUrl { url }),
-                        )
+                    if self.url_needs_confirmation(
+                        context.plugin_id,
+                        context.runtime,
+                        viewer_module_id,
+                    ) {
+                        EffectOutcome::Confirm(self.queue(
+                            context.plugin_id,
+                            viewer_module_id,
+                            ConfirmationKind::OpenUrl { url },
+                        ))
                     } else {
                         EffectOutcome::Run(SideEffect::OpenUrl(url))
                     }
@@ -519,6 +850,7 @@ impl EffectEngine {
                 } else {
                     EffectOutcome::Confirm(self.queue(
                         context.plugin_id,
+                        viewer_module_id,
                         ConfirmationKind::OpenSources { change, additions },
                     ))
                 }
@@ -1492,5 +1824,291 @@ mod tests {
             );
             assert!(matches!(outcome, EffectOutcome::Confirm(_)), "{outcome:?}");
         }
+    }
+
+    #[test]
+    fn wasm_runtime_and_viewer_module_effects_always_confirm_open_url() {
+        let mut engine = EffectEngine::default();
+        let wasm_ctx = context(Some(PluginRuntimeKind::Wasm), &[]);
+        let open = || TypedEffect::OpenUrl {
+            url: "https://example.org/docs".to_owned(),
+        };
+
+        let EffectOutcome::Confirm(first) = engine.handle(&wasm_ctx, open()) else {
+            panic!("wasm open_url must confirm");
+        };
+        assert_eq!(
+            engine.answer(first, true),
+            Some(SideEffect::OpenUrl("https://example.org/docs".to_owned()))
+        );
+        // Wasm stays sandboxed even after an earlier confirmation.
+        assert!(matches!(
+            engine.handle(&wasm_ctx, open()),
+            EffectOutcome::Confirm(_)
+        ));
+
+        // Even if the backing plugin is Rust, triggering via a viewer module records provenance
+        // and still requires explicit confirmation every time.
+        let rust_ctx = context(Some(PluginRuntimeKind::Rust), &[]);
+        let EffectOutcome::Confirm(mod_confirm) =
+            engine.handle_from_viewer_module("inspector::lens", &rust_ctx, open())
+        else {
+            panic!("viewer-module open_url must confirm");
+        };
+        let pending = engine
+            .pending
+            .iter()
+            .find(|p| p.id == mod_confirm)
+            .expect("pending confirmation recorded");
+        assert_eq!(pending.viewer_module_id.as_deref(), Some("inspector::lens"));
+        assert!(pending
+            .prompt_lines()
+            .iter()
+            .any(|l| l.contains("inspector::lens")));
+        assert_eq!(
+            engine.answer(mod_confirm, true),
+            Some(SideEffect::OpenUrl("https://example.org/docs".to_owned()))
+        );
+        assert!(matches!(
+            engine.handle_from_viewer_module("inspector::lens", &rust_ctx, open()),
+            EffectOutcome::Confirm(_)
+        ));
+    }
+
+    #[test]
+    fn source_approval_modal_never_auto_approves_and_records_allow_and_deny() {
+        let mut engine = EffectEngine::default();
+        let id = engine
+            .queue_source_approval(
+                "sess-1".to_owned(),
+                "req-allow".to_owned(),
+                "builtin:generator".to_owned(),
+                "Image Generator".to_owned(),
+                "/var/data/outputs".to_owned(),
+                true,
+                false,
+            )
+            .expect("valid path must queue");
+        // Duplicate request_id deduplicates without queuing a second modal.
+        let dup = engine
+            .queue_source_approval(
+                "sess-1".to_owned(),
+                "req-allow".to_owned(),
+                "builtin:generator".to_owned(),
+                "Image Generator".to_owned(),
+                "/var/data/outputs".to_owned(),
+                true,
+                false,
+            )
+            .expect("duplicate returns existing id");
+        assert_eq!(id, dup);
+
+        let pending = engine.next_source_approval().expect("modal queued");
+        assert_eq!(pending.title(), "Add local folder?");
+        assert!(pending
+            .prompt_lines()
+            .iter()
+            .any(|l| l.contains("/var/data/outputs")));
+        assert!(engine.drain_source_approvals().is_empty());
+
+        // Answering allow queues AllowOnce (never local SideEffect).
+        assert_eq!(engine.answer(id, true), None);
+        let submits = engine.drain_source_approvals();
+        assert_eq!(
+            submits,
+            vec![SourceApprovalSubmit {
+                session_id: "sess-1".to_owned(),
+                request_id: "req-allow".to_owned(),
+                decision: SourceApprovalDecision::AllowOnce,
+            }]
+        );
+
+        // Answering deny records explicit Deny so the host does not hang.
+        let deny_id = engine
+            .queue_source_approval(
+                "sess-1".to_owned(),
+                "req-deny".to_owned(),
+                "builtin:generator".to_owned(),
+                "Image Generator".to_owned(),
+                "/etc/secret".to_owned(),
+                false,
+                false,
+            )
+            .expect("valid absolute path queues for explicit decision");
+        assert_eq!(engine.answer(deny_id, false), None);
+        assert_eq!(
+            engine.drain_source_approvals(),
+            vec![SourceApprovalSubmit {
+                session_id: "sess-1".to_owned(),
+                request_id: "req-deny".to_owned(),
+                decision: SourceApprovalDecision::Deny,
+            }]
+        );
+
+        // Explicit AllowAlways helper works too.
+        let always_id = engine
+            .queue_source_approval(
+                "sess-1".to_owned(),
+                "req-always".to_owned(),
+                "builtin:generator".to_owned(),
+                "Image Generator".to_owned(),
+                "/var/data/outputs".to_owned(),
+                true,
+                true,
+            )
+            .expect("valid path queues");
+        assert!(engine.answer_source_approval(always_id, SourceApprovalDecision::AllowAlways));
+        assert_eq!(
+            engine.drain_source_approvals(),
+            vec![SourceApprovalSubmit {
+                session_id: "sess-1".to_owned(),
+                request_id: "req-always".to_owned(),
+                decision: SourceApprovalDecision::AllowAlways,
+            }]
+        );
+    }
+
+    #[test]
+    fn source_approval_rejects_malformed_paths_and_fails_closed_with_deny() {
+        let mut engine = EffectEngine::default();
+        let bad_paths = [
+            ("req-empty", ""),
+            ("req-ws", "   "),
+            ("req-rel", "relative/outputs"),
+            ("req-parent", "/var/data/../etc/shadow"),
+            ("req-cur", "/var/data/./outputs"),
+            ("req-win-parent", "/var/data\\..\\etc"),
+            ("req-nul", "/var/data\0/outputs"),
+            ("req-ctrl", "/var/data\n/outputs"),
+            ("req-bidi-rlo", "/var/data/\u{202E}txt.exe"),
+            ("req-bidi-lri", "/var/data/\u{2066}hidden"),
+            ("req-bidi-alm", "/var/data/\u{061C}dir"),
+        ];
+
+        for (req_id, path) in bad_paths {
+            let queued = engine.queue_source_approval(
+                "sess-1".to_owned(),
+                req_id.to_owned(),
+                "builtin:gen".to_owned(),
+                "Generator".to_owned(),
+                path.to_owned(),
+                true,
+                false,
+            );
+            assert_eq!(
+                queued, None,
+                "malformed path {path:?} must never queue a user modal"
+            );
+        }
+        assert!(engine.next_source_approval().is_none());
+
+        let submits = engine.drain_source_approvals();
+        assert_eq!(submits.len(), bad_paths.len());
+        for (submit, (req_id, _)) in submits.iter().zip(bad_paths.iter()) {
+            assert_eq!(submit.session_id, "sess-1");
+            assert_eq!(submit.request_id, *req_id);
+            assert_eq!(submit.decision, SourceApprovalDecision::Deny);
+        }
+
+        // Empty session_id or request_id are dropped silently without submitting.
+        assert_eq!(
+            engine.queue_source_approval(
+                "".to_owned(),
+                "req-x".to_owned(),
+                "builtin:gen".to_owned(),
+                "Generator".to_owned(),
+                "/var/data".to_owned(),
+                false,
+                false,
+            ),
+            None
+        );
+        assert_eq!(
+            engine.queue_source_approval(
+                "sess-1".to_owned(),
+                "   ".to_owned(),
+                "builtin:gen".to_owned(),
+                "Generator".to_owned(),
+                "/var/data".to_owned(),
+                false,
+                false,
+            ),
+            None
+        );
+        assert!(engine.drain_source_approvals().is_empty());
+    }
+
+    #[test]
+    fn source_approval_sanitizes_plugin_labels_and_clears_stale_resolved_sessions() {
+        let mut engine = EffectEngine::default();
+        let id = engine
+            .queue_source_approval(
+                "sess-old".to_owned(),
+                "req-label".to_owned(),
+                "builtin:\u{202E}evil\nid".to_owned(),
+                "Bad\n\u{202E}Label\x1b[31m".to_owned(),
+                "/var/data/album".to_owned(),
+                false,
+                false,
+            )
+            .expect("valid path queues");
+        let lines = engine
+            .next_source_approval()
+            .expect("pending approval")
+            .prompt_lines();
+        assert!(lines
+            .iter()
+            .all(|l| !l.contains('\u{202E}') && !l.contains('\n') && !l.contains('\x1b')));
+        assert!(lines[0].contains("Bad"));
+
+        // Queue a resolved Deny for sess-old AND a pending+resolved pair for sess-new.
+        assert_eq!(
+            engine.queue_source_approval(
+                "sess-old".to_owned(),
+                "req-old-bad".to_owned(),
+                "builtin:gen".to_owned(),
+                "Gen".to_owned(),
+                "../escape".to_owned(),
+                false,
+                false,
+            ),
+            None
+        );
+        let new_id = engine
+            .queue_source_approval(
+                "sess-new".to_owned(),
+                "req-new".to_owned(),
+                "builtin:gen".to_owned(),
+                "Gen".to_owned(),
+                "/var/data/new".to_owned(),
+                true,
+                false,
+            )
+            .expect("new session approval");
+        assert_eq!(
+            engine.queue_source_approval(
+                "sess-new".to_owned(),
+                "req-new-bad".to_owned(),
+                "builtin:gen".to_owned(),
+                "Gen".to_owned(),
+                "relative/path".to_owned(),
+                false,
+                false,
+            ),
+            None
+        );
+
+        engine.clear_source_approvals_for_session(Some("sess-new"));
+        assert!(!engine.has_pending_source_approval(id));
+        assert!(engine.has_pending_source_approval(new_id));
+        let resolved = engine.drain_source_approvals();
+        assert_eq!(
+            resolved,
+            vec![SourceApprovalSubmit {
+                session_id: "sess-new".to_owned(),
+                request_id: "req-new-bad".to_owned(),
+                decision: SourceApprovalDecision::Deny,
+            }]
+        );
     }
 }

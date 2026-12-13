@@ -33,10 +33,55 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.89
         with:
           components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
       - name: cargo fmt (check only)
         if: runner.os == 'Linux'
         run: cargo fmt --all -- --check
+      - name: Verify bundled Wasm viewer plugins (deterministic rebuild)
+        if: runner.os == 'Linux'
+        run: cargo run --locked -p spatial_viewer_pack -- check-bundled --viewer-root . --rebuild
       - name: cargo clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: cargo test
-        run: cargo test --workspace --no-fail-fast
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: cargo test (sandbox, SDK, packager, and workspace)
+        run: cargo test --locked --workspace --no-fail-fast
+
+  sdk-python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - name: Python SDK lint and tests
+        working-directory: sdk/python
+        run: |
+          uv sync --locked
+          uv run ruff check src tests
+          uv run pytest
+
+  sdk-go:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: sdk/go/go.mod
+      - name: Go SDK tests
+        working-directory: sdk/go
+        run: go test -v ./...
+
+  conformance:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.89
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: sdk/go/go.mod
+      - name: Build spatial_host
+        run: cargo build --locked --bin spatial_host
+      - name: Run cross-language conformance suite
+        run: python3 sdk/conformance/run_conformance.py --host-bin target/debug/spatial_host

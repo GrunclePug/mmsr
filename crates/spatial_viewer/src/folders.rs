@@ -647,6 +647,38 @@ pub(crate) struct FolderScene {
     /// The folder changed by the change this layout reflects, whose images
     /// fan out in a stagger.
     toggled: Option<usize>,
+    /// Packed layout slot grid when the projection contains mapped server groups
+    /// (excluding `__unmapped` / `__unmapped:*` docks). Used to compute exact
+    /// `(slot_hint, slot_fraction)` for reactive viewport unprojection.
+    pub slot_grid: Option<SlotGrid>,
+}
+
+fn is_unmapped_group_key(key: &str) -> bool {
+    key == "__unmapped" || key.starts_with("__unmapped:")
+}
+
+impl FolderScene {
+    /// Maps a cube-space position to its `(slot_hint, slot_fraction)` on the
+    /// packed server slot grid, if this layout has mapped server groups.
+    /// Each `slot_fraction` component lies in `[-0.5, 0.5]` (`0.0` at slot center).
+    pub(crate) fn slot_at(&self, position_cube: Vec3) -> Option<([i64; 3], [f32; 3])> {
+        let grid = self.slot_grid.as_ref()?;
+        if !position_cube.is_finite() {
+            return None;
+        }
+        let mut ranks = [0i64; 3];
+        let mut fractions = [0.0f32; 3];
+        for axis in 0..3 {
+            let coord = position_cube[axis];
+            let rank = grid.rank_at(axis, coord);
+            let (low, high) = grid.slot_bounds(axis, rank);
+            let center = (low + high) * 0.5;
+            let width = (high - low).max(f32::EPSILON);
+            ranks[axis] = rank;
+            fractions[axis] = ((coord - center) / width).clamp(-0.5, 0.5);
+        }
+        Some((ranks, fractions))
+    }
 }
 
 /// The cells of each folder taken so far during one drop, by folder index,
@@ -1348,10 +1380,13 @@ pub(crate) fn lay_out_points(
             Assignment::Folder { .. } => None,
         })
         .collect();
+    let has_mapped_grid = groups.iter().any(|group| !is_unmapped_group_key(group.key));
+    let slot_grid = has_mapped_grid.then_some(grid);
     let mut folders = FolderScene {
         origin,
         revision: input.revision,
         by_key: folder_index,
+        slot_grid,
         ..default()
     };
     for (index, (folder, cells)) in planned.into_iter().zip(cells).enumerate() {
@@ -3617,5 +3652,46 @@ mod tests {
             arrangement.placement(7),
             Some(&ManualPlacement::Loose(Vec3::X))
         );
+    }
+
+    #[test]
+    fn slot_grid_excludes_unmapped_docks_and_maps_grouped_slots() {
+        let input = FolderViewState::default().layout_input(
+            1.0,
+            &FolderScene::default(),
+            &ManualArrangement::default(),
+        );
+
+        // Ungrouped layout with only an `__unmapped:*` dock produces no slot_grid.
+        let unmapped_only = ProjectionPage {
+            points: vec![point(1, "__unmapped:missing", [0, 0, 0], [0.0; 3])],
+            ..default()
+        };
+        let laid_unmapped = lay_out_points(&unmapped_only, &input);
+        assert!(laid_unmapped.folders.slot_grid.is_none());
+        assert_eq!(laid_unmapped.folders.slot_at(Vec3::ZERO), None);
+
+        // Grouped layout populates slot_grid and resolves exact slot centers and fractions.
+        let grouped = ProjectionPage {
+            points: vec![
+                point(1, "slot-0", [0, 0, 0], [0.0; 3]),
+                point(2, "slot-1", [1, 0, 0], [0.0; 3]),
+                point(3, "slot-2", [2, 1, 0], [0.0; 3]),
+            ],
+            ..default()
+        };
+        let laid = lay_out_points(&grouped, &input);
+        assert!(laid.folders.slot_grid.is_some());
+        let (ranks, frac) = laid
+            .folders
+            .slot_at(Vec3::new(1.0, 0.0, 0.0))
+            .expect("mapped slot resolves");
+        assert_eq!(ranks, [1, 0, 0]);
+        assert!(
+            frac[0].abs() < 1e-4,
+            "center of slot 1 should have fraction 0.0, got {}",
+            frac[0]
+        );
+        assert_eq!(laid.folders.slot_at(Vec3::splat(f32::NAN)), None);
     }
 }

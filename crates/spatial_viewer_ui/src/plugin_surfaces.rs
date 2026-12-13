@@ -1988,18 +1988,26 @@ pub fn handle_plugin_ui_interactions(
     let right_just_released = pointer.secondary_just_released();
 
     // Report pointer ownership across panels, canvases, and every child interactive widget.
+    // Preserve 3D plugin surface pointer capture set during `PreUpdate`
+    // (`update_plugin_surface_pointer_capture` resets it fresh each frame before
+    // `track_plugin_3d_pointer` runs).
     let over_plugin_surface = widgets
         .interactive
         .iter()
         .any(|interaction| *interaction != Interaction::None);
     if let Some(cap) = capture.as_deref_mut() {
-        cap.pointer_over_plugin_surface = over_plugin_surface;
+        cap.pointer_over_plugin_surface |= over_plugin_surface;
     }
 
-    // Any primary or secondary press outside plugin surfaces releases plugin keyboard focus
-    // so world movement and shortcuts resume cleanly.
+    // Any primary or secondary press outside plugin surfaces (2D HUD or 3D
+    // primitives) releases plugin keyboard focus so world movement and
+    // shortcuts resume cleanly.
+    let over_any_plugin_surface = over_plugin_surface
+        || capture
+            .as_deref()
+            .is_some_and(|cap| cap.pointer_over_plugin_surface);
     let mut blurred_this_frame: HashSet<String> = HashSet::new();
-    if (left_just_pressed || right_just_pressed) && !over_plugin_surface {
+    if (left_just_pressed || right_just_pressed) && !over_any_plugin_surface {
         if let Some(focus) = keyboard_focus.as_deref_mut() {
             if let Some(prev) = focus.holder.take() {
                 if blurred_this_frame.insert(prev.clone()) {

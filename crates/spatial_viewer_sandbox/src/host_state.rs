@@ -1151,6 +1151,7 @@ impl HostState {
 
         Ok(ModuleFrameOutput {
             key: self.spec.key.clone(),
+            generation: 0,
             status: ModuleStatus::Running,
             ui,
             scene_3d,

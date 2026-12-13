@@ -85,9 +85,14 @@ pub(crate) fn hud_dock_rect(window_size: Vec2) -> Rect {
 /// Caps the top-right column's height above the gizmo for the current
 /// window, and scrolls it with the wheel while the pointer is over it, so an
 /// expanded pill neither covers the gizmo nor gets cut off.
+///
+/// Wheel scrolling is suppressed whenever the pointer hovers or presses an
+/// interactive [`crate::plugin_surfaces::PluginPixelCanvas`] so zooming a
+/// docked plugin canvas never simultaneously scrolls the column.
 pub fn fit_hud_right_column(
     windows: Query<&Window, With<PrimaryWindow>>,
     mut wheel: MessageReader<MouseWheel>,
+    canvases: Query<(&Interaction, &crate::plugin_surfaces::PluginPixelCanvas)>,
     mut columns: Query<
         (
             &mut Node,
@@ -116,7 +121,14 @@ pub fn fit_hud_right_column(
     }
     let scale = computed.inverse_scale_factor();
     let max_scroll = ((computed.content_size.y - computed.size().y) * scale).max(0.0);
-    let delta = if cursor.cursor_over() { pixels } else { 0.0 };
+    let over_interactive_canvas = canvases
+        .iter()
+        .any(|(interaction, canvas)| canvas.interactive && *interaction != Interaction::None);
+    let delta = if cursor.cursor_over() && !over_interactive_canvas {
+        pixels
+    } else {
+        0.0
+    };
     let y = (scroll.y - delta).clamp(0.0, max_scroll);
     if scroll.y != y {
         scroll.y = y;
@@ -235,5 +247,54 @@ mod tests {
             assert_eq!(dock.size(), Vec2::new(HUD_DOCK_WIDTH, HUD_DOCK_HEIGHT));
             assert!(dock.max.x + HUD_GAP <= gizmo.min.x);
         }
+    }
+
+    #[test]
+    fn wheel_over_interactive_plugin_canvas_skips_right_column_scroll() {
+        let (mut app, column) = column_app(true);
+        let canvas = app
+            .world_mut()
+            .spawn((
+                Interaction::Hovered,
+                crate::plugin_surfaces::PluginPixelCanvas {
+                    module_key: "spatial-minimap::minimap".to_owned(),
+                    node_id: "10".to_owned(),
+                    surface_id: 1,
+                    interactive: true,
+                },
+            ))
+            .id();
+
+        wheel_down(&mut app, 4.0);
+        app.update();
+        assert_eq!(
+            app.world().get::<ScrollPosition>(column).unwrap().y,
+            0.0,
+            "hovered interactive plugin canvas must suppress right-column scroll"
+        );
+        assert_eq!(
+            app.world().get::<Node>(column).unwrap().max_height,
+            Val::Px(350.0),
+            "right-column max_height still updates when scroll is suppressed"
+        );
+
+        // Pressed interactive canvas also suppresses scroll.
+        *app.world_mut().get_mut::<Interaction>(canvas).unwrap() = Interaction::Pressed;
+        wheel_down(&mut app, 4.0);
+        app.update();
+        assert_eq!(app.world().get::<ScrollPosition>(column).unwrap().y, 0.0);
+
+        // Non-interactive hovered canvas does NOT block column scrolling.
+        *app.world_mut().get_mut::<Interaction>(canvas).unwrap() = Interaction::Hovered;
+        app.world_mut()
+            .get_mut::<crate::plugin_surfaces::PluginPixelCanvas>(canvas)
+            .unwrap()
+            .interactive = false;
+        wheel_down(&mut app, 2.0);
+        app.update();
+        assert!(
+            app.world().get::<ScrollPosition>(column).unwrap().y > 0.0,
+            "non-interactive plugin canvas should still allow scrolling the column"
+        );
     }
 }

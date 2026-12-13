@@ -9,24 +9,28 @@ use std::{
 use bevy::{
     ecs::system::SystemParam,
     prelude::*,
-    winit::{EventLoopProxy, UpdateMode, WinitSettings, WinitUserEvent},
+    window::PrimaryWindow,
+    winit::{EventLoopProxy, EventLoopProxyWrapper, UpdateMode, WinitSettings, WinitUserEvent},
 };
-use crossbeam_channel::{bounded, Receiver, Sender};
+use crossbeam_channel::{bounded, Receiver, Sender, TryRecvError};
 use spatial_api::{
     ActionJobState, CatalogStreamEvent, ControlPanel, ControlValues, HealthResponse,
-    ProjectionPage, ProjectionPoint, ProjectionRequest, SessionSubmitReply, SpatialApiClient,
-    TaskControlRequest, TaskSummary, TrajectoryPath, UrlCatalog, ViewKeyInput, ViewportRequest,
+    ProjectionPage, ProjectionPoint, ProjectionRequest, SessionSubmitReply, SourceApprovalDecision,
+    SourceApprovalSubmit, SourceEntry, SpatialApiClient, TaskControlRequest, TaskSummary,
+    TrajectoryPath, UrlCatalog, ViewKeyInput, ViewportRequest, ViewportTrigger,
     CAPABILITY_ACTIVITY_EVENTS, CAPABILITY_AXIS_POLE_LABELS, CAPABILITY_DELTA_STREAM,
     CAPABILITY_DYNAMIC_SOURCES_V1, CAPABILITY_GPU_YIELD_ACK, CAPABILITY_ITEM_ACTIONS_V1,
-    CAPABILITY_MEDIA_REV, CAPABILITY_PANEL_V2, CAPABILITY_POINT_KEYS, CAPABILITY_ROOTLESS,
+    CAPABILITY_MEDIA_REV, CAPABILITY_PANEL_V2, CAPABILITY_POINT_KEYS,
+    CAPABILITY_REACTIVE_SESSIONS_V1, CAPABILITY_RESOURCE_SCHEDULER_V1, CAPABILITY_ROOTLESS,
     CAPABILITY_SESSION_LOAD_CONTROL, CAPABILITY_SESSION_SETTLEMENT, CAPABILITY_SESSION_VIEWPORT,
     CAPABILITY_SUBMIT_SEQ, CAPABILITY_TASK_QUEUE, CAPABILITY_THEME_SPEC, CAPABILITY_TRAJECTORIES,
-    CAPABILITY_VIEW_KEY,
+    CAPABILITY_VIEWER_PLUGINS_V1, CAPABILITY_VIEW_KEY,
 };
 use spatial_viewer_ui::{
-    Action, BillboardControls, BillboardStats, ControlInput, ControlPanelState, NavigationSettings,
-    NavigationTargets, PauseMenuState, PendingSubmit, ScoreHudState, SessionHudState, SourcesForm,
-    ViewSettings, ViewerNotices,
+    Action, BillboardControls, BillboardStats, ContextMenu, ContextMenuItem, ContextMenuModel,
+    ContextMenuSection, ControlInput, ControlPanelState, NavigationSettings, NavigationTargets,
+    PauseMenuState, PendingSubmit, ScoreHudState, SessionHudState, SourcesForm, ViewSettings,
+    ViewerNotices,
 };
 
 use crate::{
@@ -34,23 +38,25 @@ use crate::{
     axis_gizmo::AxisGizmoLabels,
     background_work::CancelToken,
     catalog_load::{
-        apply_projection_to_scene, place_player, stabilize_streamed_projection_positions,
-        CatalogLoadTask, CatalogMenuState, CoordinateValues, LoadedCatalog, PreparedProjection,
-        ProjectionMetadataSlots, SceneReloadAssets, SceneReloadQueries, StablePositions,
-        StreamPointIdentity,
+        apply_projection_to_scene, delta_preserves_layout, place_player,
+        stabilize_streamed_projection_positions, CatalogLoadTask, CatalogMenuState,
+        CoordinateValues, LoadedCatalog, PreparedProjection, ProjectionMetadataSlots,
+        SceneReloadAssets, SceneReloadQueries, StablePositions, StreamPointIdentity,
     },
     fit_view::{manual_camera_input, CameraFlight},
     folders::FolderViewState,
     image_loading::ImageLoadingState,
     indexed_projection::{DeltaReport, ProjectionIndex},
+    item_actions::ItemActions,
     legacy_axes::{legacy_url_axis_suffix, AxesSettled, LegacyAxesLookup},
+    plugins_client::PluginsClient,
     point_cloud::{PointCloud, ViewBounds},
     sources_store::{legacy_url_catalogs, local_roots, save_last_sources},
     trajectories::TrajectoryPaths,
     ExplorerScene, FlyCamera,
 };
 
-const CAPABILITIES: [&str; 18] = [
+const CAPABILITIES: [&str; 21] = [
     CAPABILITY_SESSION_VIEWPORT,
     CAPABILITY_SESSION_LOAD_CONTROL,
     CAPABILITY_ROOTLESS,
@@ -69,6 +75,9 @@ const CAPABILITIES: [&str; 18] = [
     CAPABILITY_ITEM_ACTIONS_V1,
     CAPABILITY_MEDIA_REV,
     CAPABILITY_TASK_QUEUE,
+    CAPABILITY_VIEWER_PLUGINS_V1,
+    CAPABILITY_RESOURCE_SCHEDULER_V1,
+    CAPABILITY_REACTIVE_SESSIONS_V1,
 ];
 /// The layout whose axes older viewers saved by number.
 const DIMENSIONS_LAYOUT_ID: &str = "dimensions";
@@ -76,6 +85,12 @@ const RECONNECT_DELAYS_MS: [u64; 5] = [250, 500, 1000, 2000, 5000];
 const MOVE_INTERVAL: Duration = Duration::from_millis(250);
 const PROJECTION_REBUILD_INTERVAL: Duration = Duration::from_millis(250);
 const DWELL_INTERVAL: Duration = Duration::from_millis(400);
+/// Periodic stationary dwell heartbeat for reactive sessions so the host's
+/// `DwellGate` observes rising `dwell_ms` up to its configurable threshold.
+const REACTIVE_DWELL_HEARTBEAT: Duration = Duration::from_millis(500);
+const REACTIVE_DWELL_MAX: Duration = Duration::from_millis(10_500);
+/// Minimum committed-VRAM change (bytes) that triggers an immediate load update.
+const VRAM_REPORT_DELTA_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Whether `layout_id` is the layout with three axes, bare or as a plugin
 /// host qualifies it (`<alias>::dimensions`).
@@ -212,6 +227,11 @@ pub(crate) struct SessionStreamTask {
     last_projection_rebuild: Option<Duration>,
     /// Job progress the stream reported, for the item actions to take.
     action_states: Vec<ActionStateUpdate>,
+    /// Host-requested local-source approvals waiting to enter `EffectEngine`'s
+    /// confirmation modal.
+    source_approval_requests: Vec<PendingSourceApproval>,
+    /// In-flight `POST /sources/approval` background submissions.
+    approval_submits: Vec<Receiver<Result<(), String>>>,
     connected: bool,
     /// Set by an explicit [`Self::stop`] until the next [`Self::start`]: no
     /// stream will come back to send submissions on.
@@ -256,6 +276,25 @@ pub(crate) struct ActionStateUpdate {
     pub point_key: Option<String>,
     pub action_id: String,
     pub state: ActionJobState,
+}
+
+/// A host-requested dynamic local source approval awaiting explicit user consent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PendingSourceApproval {
+    pub session_id: String,
+    pub request_id: String,
+    pub plugin_id: String,
+    pub plugin_label: String,
+    pub canonical_path: String,
+    pub recursive: bool,
+    pub os_trusted: bool,
+}
+
+/// In-place session source list update emitted by `CatalogStreamEvent::SourcesUpdated`.
+#[derive(Debug, Clone, PartialEq)]
+struct SourcesUpdate {
+    sources: Vec<SourceEntry>,
+    persist: bool,
 }
 
 /// Whether a server's refusal says the session it was sent is gone, which is
@@ -322,6 +361,8 @@ impl SessionStreamTask {
             deferred_deltas: Vec::new(),
             last_projection_rebuild: None,
             action_states: Vec::new(),
+            source_approval_requests: Vec::new(),
+            approval_submits: Vec::new(),
             connected: false,
             stopped: false,
             reset_scene: false,
@@ -365,8 +406,33 @@ impl SessionStreamTask {
         self.capabilities.contains(CAPABILITY_DYNAMIC_SOURCES_V1)
     }
 
+    /// Whether the host advertises sandboxed viewer plugin modules (`/viewer-plugins`).
+    #[cfg(test)]
+    pub(crate) fn supports_viewer_plugins(&self) -> bool {
+        self.capabilities.contains(CAPABILITY_VIEWER_PLUGINS_V1)
+    }
+
+    /// Whether the host implements deterministic multi-resource GPU/RAM scheduling.
+    pub(crate) fn supports_resource_scheduler(&self) -> bool {
+        self.capabilities.contains(CAPABILITY_RESOURCE_SCHEDULER_V1)
+    }
+
+    /// Whether the host implements reactive viewport unprojection and dwell gating.
+    pub(crate) fn supports_reactive_sessions(&self) -> bool {
+        self.capabilities.contains(CAPABILITY_REACTIVE_SESSIONS_V1)
+    }
+
     pub(crate) fn session_id(&self) -> Option<&str> {
         self.frame.as_ref().map(|frame| frame.id.as_str())
+    }
+
+    pub(crate) fn coord_revision(&self) -> u64 {
+        self.frame.as_ref().map_or(0, |frame| frame.coord_revision)
+    }
+
+    /// Host-requested dynamic local source approvals waiting for explicit user confirmation.
+    pub(crate) fn take_source_approval_requests(&mut self) -> Vec<PendingSourceApproval> {
+        std::mem::take(&mut self.source_approval_requests)
     }
 
     /// Asks the server to project the session again with the values it last
@@ -438,7 +504,9 @@ impl SessionStreamTask {
             && (self.supports_viewport()
                 || self.capabilities.contains(CAPABILITY_GPU_YIELD_ACK)
                 || self.capabilities.contains(CAPABILITY_SESSION_SETTLEMENT)
-                || self.capabilities.contains(CAPABILITY_TASK_QUEUE))
+                || self.capabilities.contains(CAPABILITY_TASK_QUEUE)
+                || self.supports_resource_scheduler()
+                || self.supports_reactive_sessions())
         {
             self.viewport = Some(ViewportSender::start(client.clone()));
         }
@@ -453,6 +521,7 @@ impl SessionStreamTask {
         self.stopped = true;
         self.clear_activity();
         self.deferred_deltas.clear();
+        self.source_approval_requests.clear();
         self.abandon_submissions();
         if let Some(viewport) = &self.viewport {
             viewport.clear();
@@ -626,6 +695,7 @@ impl SessionStreamTask {
         self.stable_positions.clear();
         self.clear_activity();
         self.deferred_deltas.clear();
+        self.source_approval_requests.clear();
         self.last_projection_rebuild = None;
         self.abandon_submissions();
         self.cadence = ViewportCadence::default();
@@ -1076,6 +1146,49 @@ impl SessionStreamTask {
                     action_id,
                     state,
                 }),
+                CatalogStreamEvent::SourcesUpdated {
+                    session_id,
+                    sources,
+                    roots,
+                    persist,
+                    ..
+                } if self
+                    .frame
+                    .as_ref()
+                    .is_some_and(|frame| frame.id == session_id) =>
+                {
+                    // Update the active request in place without restarting the session.
+                    if let Some(request) = self.source_request.as_mut() {
+                        request.sources = sources.clone();
+                        request.roots = roots;
+                    }
+                    changes.sources_updated = Some(SourcesUpdate { sources, persist });
+                }
+                CatalogStreamEvent::SourceApprovalRequest {
+                    session_id,
+                    request_id,
+                    plugin_id,
+                    plugin_label,
+                    canonical_path,
+                    recursive,
+                    os_trusted,
+                } if !session_id.trim().is_empty()
+                    && !request_id.trim().is_empty()
+                    && self
+                        .frame
+                        .as_ref()
+                        .is_some_and(|frame| frame.id == session_id) =>
+                {
+                    self.source_approval_requests.push(PendingSourceApproval {
+                        session_id,
+                        request_id,
+                        plugin_id,
+                        plugin_label,
+                        canonical_path,
+                        recursive,
+                        os_trusted,
+                    });
+                }
                 CatalogStreamEvent::Progress { message, .. } => {
                     if !self.load_complete {
                         self.load_progress = Some(message);
@@ -1181,38 +1294,13 @@ impl PointDelta {
         slots: Option<&ProjectionMetadataSlots>,
         stable_positions: &StablePositions,
     ) -> bool {
-        if !self.removals.is_empty() {
-            return false;
-        }
-        let mut seen = HashSet::with_capacity(self.upserts.len());
-        self.upserts.iter().all(|point| {
-            let Some((previous, key)) = slots
-                .and_then(|slots| slots.point(projection, point.image_id))
-                .zip(point.point_key.as_ref())
-            else {
-                return false;
-            };
-            // A duplicate upsert can change position pinning for later rows.
-            if !seen.insert(key) || previous.point_key.as_ref() != Some(key) {
-                return false;
-            }
-            let position = if point.group.is_none()
-                && point.status == spatial_api::PointStatus::Ready
-                && !point.mutable_position
-            {
-                stable_positions
-                    .get(&StreamPointIdentity::Key(key.clone()))
-                    .copied()
-                    .unwrap_or(point.position)
-            } else {
-                point.position
-            };
-            previous.position == position
-                && previous.group == point.group
-                // A new primary path can adopt a saved arrangement.
-                && previous.path == point.path
-                && (previous.media_type == "query") == (point.media_type == "query")
-        })
+        delta_preserves_layout(
+            &self.upserts,
+            &self.removals,
+            projection,
+            slots,
+            stable_positions,
+        )
     }
 
     fn apply(
@@ -1249,6 +1337,7 @@ struct SessionChanges {
     /// Highest `applied_submit_seq` reported in this batch of events.
     applied_submit_seq: Option<u64>,
     rejections: Vec<spatial_api::SubmitRejection>,
+    sources_updated: Option<SourcesUpdate>,
 }
 
 impl SessionChanges {
@@ -1338,6 +1427,14 @@ pub(crate) fn poll_session_stream(
     }
     if let Some(notice) = session.take_notice() {
         state.notices.post(notice);
+    }
+    if let Some(update) = changes.sources_updated.take() {
+        menu.start_menu.sources = update.sources.clone();
+        if update.persist && std::env::var_os("SPATIAL_VIEWER_PERF_CONFIG").is_none() {
+            if let Err(error) = save_last_sources(&update.sources) {
+                eprintln!("Failed to remember updated sources: {error}");
+            }
+        }
     }
     // Every accepted snapshot names its view, so a layout switch inside one
     // session opens that layout's arrangement, and one reached again after a
@@ -1630,6 +1727,204 @@ pub(crate) fn apply_session_gpu_policy(
     loading.set_session_gpu_policy(budget, yielding);
 }
 
+/// Menu command emitted by the dedicated host dynamic-source approval modal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SourceApprovalMenuCommand {
+    Answer {
+        id: u64,
+        decision: SourceApprovalDecision,
+    },
+}
+
+/// Tracks which dynamic local-source approval modal is currently open.
+#[derive(Resource, Default)]
+pub(crate) struct SourceApprovalPromptState {
+    asked: Option<u64>,
+}
+
+fn source_approval_menu_model(
+    pending: &crate::effects::PendingConfirmation,
+) -> ContextMenuModel<SourceApprovalMenuCommand> {
+    let id = pending.id;
+    ContextMenuModel {
+        title: pending.title().to_owned(),
+        sections: vec![
+            ContextMenuSection {
+                heading: None,
+                items: pending
+                    .prompt_lines()
+                    .into_iter()
+                    .map(|line| ContextMenuItem::Info {
+                        label: line,
+                        value: String::new(),
+                    })
+                    .collect(),
+            },
+            ContextMenuSection {
+                heading: None,
+                items: vec![
+                    ContextMenuItem::Action {
+                        label: "Allow once".to_owned(),
+                        command: SourceApprovalMenuCommand::Answer {
+                            id,
+                            decision: SourceApprovalDecision::AllowOnce,
+                        },
+                    },
+                    ContextMenuItem::Action {
+                        label: "Always allow".to_owned(),
+                        command: SourceApprovalMenuCommand::Answer {
+                            id,
+                            decision: SourceApprovalDecision::AllowAlways,
+                        },
+                    },
+                    ContextMenuItem::Action {
+                        label: "Deny".to_owned(),
+                        command: SourceApprovalMenuCommand::Answer {
+                            id,
+                            decision: SourceApprovalDecision::Deny,
+                        },
+                    },
+                ],
+            },
+        ],
+    }
+}
+
+/// Routes host `SourceApprovalRequest` events into a dedicated user
+/// confirmation modal (independent of `item_actions_v1` support, never
+/// auto-approving, and failing closed with `Deny` if the modal UI is
+/// unavailable) and submits user decisions to `POST /sources/approval` on a
+/// background thread.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn drive_source_approvals(
+    session: Option<ResMut<SessionStreamTask>>,
+    scene: Res<ExplorerScene>,
+    mut item_actions: Option<ResMut<ItemActions>>,
+    mut prompt_state: Option<ResMut<SourceApprovalPromptState>>,
+    mut approval_menu: Option<ResMut<ContextMenu<SourceApprovalMenuCommand>>>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    mut notices: Option<ResMut<ViewerNotices>>,
+    proxy: Option<Res<EventLoopProxyWrapper>>,
+) {
+    let Some(mut session) = session else {
+        return;
+    };
+
+    // Poll in-flight POST /sources/approval responses.
+    let mut still_running = Vec::with_capacity(session.approval_submits.len());
+    for rx in session.approval_submits.drain(..) {
+        match rx.try_recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                if let Some(notices) = notices.as_deref_mut() {
+                    notices.post(format!("Source approval failed: {error}"));
+                }
+            }
+            Err(TryRecvError::Empty) => still_running.push(rx),
+            Err(TryRecvError::Disconnected) => {}
+        }
+    }
+    session.approval_submits = still_running;
+
+    let Some(actions) = item_actions.as_deref_mut() else {
+        // Without an effect engine or confirmation UI, fail closed so the host
+        // never hangs waiting for an unshowable approval modal.
+        let pending = session.take_source_approval_requests();
+        if !pending.is_empty() {
+            let client = PluginsClient::new(scene.client.clone());
+            for req in pending {
+                if req.session_id.trim().is_empty() || req.request_id.trim().is_empty() {
+                    continue;
+                }
+                let rx = client.spawn_submit_source_approval(
+                    SourceApprovalSubmit {
+                        session_id: req.session_id,
+                        request_id: req.request_id,
+                        decision: SourceApprovalDecision::Deny,
+                    },
+                    proxy.as_deref(),
+                );
+                session.approval_submits.push(rx);
+            }
+        }
+        return;
+    };
+
+    // Drop stale approval modals and unresolved submits if the session closed or changed.
+    let active_session_id = session.connected.then(|| session.session_id()).flatten();
+    actions
+        .engine
+        .clear_source_approvals_for_session(active_session_id);
+
+    // Queue newly arrived host approval requests into the explicit user modal
+    // (malformed paths fail closed directly into `resolved_source_approvals`).
+    for req in session.take_source_approval_requests() {
+        let _ = actions.engine.queue_source_approval(
+            req.session_id,
+            req.request_id,
+            req.plugin_id,
+            req.plugin_label,
+            req.canonical_path,
+            req.recursive,
+            req.os_trusted,
+        );
+    }
+
+    // Present pending source approvals through the dedicated confirmation modal
+    // independently of `item_actions_v1` support, or fail closed if no UI exists.
+    if let (Some(prompt), Some(menu)) = (prompt_state.as_deref_mut(), approval_menu.as_deref_mut())
+    {
+        for command in menu.take_activated() {
+            let SourceApprovalMenuCommand::Answer { id, decision } = command;
+            actions.engine.answer_source_approval(id, decision);
+            if prompt.asked == Some(id) {
+                prompt.asked = None;
+            }
+        }
+        if let Some(shown) = prompt.asked {
+            if !actions.engine.has_pending_source_approval(shown) {
+                menu.close();
+                prompt.asked = None;
+            } else if !menu.is_open() {
+                // Dismissing the approval modal without choosing fails closed as Deny.
+                actions
+                    .engine
+                    .answer_source_approval(shown, SourceApprovalDecision::Deny);
+                prompt.asked = None;
+            }
+        }
+        if prompt.asked.is_none() && !menu.is_open() {
+            if let Some(pending) = actions.engine.next_source_approval() {
+                let anchor = windows
+                    .single()
+                    .ok()
+                    .map(|win| {
+                        Vec2::new(
+                            (win.width() * 0.5 - 150.0).max(24.0),
+                            (win.height() * 0.32).max(24.0),
+                        )
+                    })
+                    .unwrap_or_else(|| Vec2::new(320.0, 200.0));
+                prompt.asked = Some(pending.id);
+                menu.open(anchor, source_approval_menu_model(pending));
+            }
+        }
+    } else {
+        // Confirmation UI is unavailable: fail closed immediately so the host never hangs.
+        actions.engine.deny_all_pending_source_approvals();
+    }
+
+    // Submit any user-answered or fail-closed approval decisions to POST /sources/approval.
+    let resolved = actions.engine.drain_source_approvals();
+    if !resolved.is_empty() {
+        let client = PluginsClient::new(scene.client.clone());
+        for submit in resolved {
+            let rx = client.spawn_submit_source_approval(submit, proxy.as_deref());
+            session.approval_submits.push(rx);
+        }
+    }
+}
+
 #[derive(Default)]
 struct ViewportCadence {
     pose: Option<Transform>,
@@ -1646,6 +1941,7 @@ struct ReportedState {
     rejection_ack: u64,
     yielded: bool,
     budget: usize,
+    committed_vram_bytes: u64,
     active: bool,
     decode_backlog: u32,
     lend_gpu: bool,
@@ -1675,11 +1971,35 @@ impl ViewportCadence {
         moving
     }
 
+    fn dwell_ms(&self, now: Duration) -> u32 {
+        self.still_since
+            .map(|since| {
+                now.saturating_sub(since)
+                    .as_millis()
+                    .min(u128::from(u32::MAX)) as u32
+            })
+            .unwrap_or(0)
+    }
+
     fn dwell_due(&self, now: Duration) -> bool {
         !self.dwell_reported
             && self
                 .still_since
                 .is_some_and(|since| now - since >= DWELL_INTERVAL)
+    }
+
+    /// Periodic dwell heartbeat while stationary so reactive plugins with longer
+    /// `dwell_ms` thresholds (default 1500 ms, up to 10 s) receive progress updates.
+    fn reactive_dwell_due(&self, now: Duration) -> bool {
+        let Some(since) = self.still_since else {
+            return false;
+        };
+        let elapsed = now.saturating_sub(since);
+        elapsed >= DWELL_INTERVAL
+            && elapsed <= REACTIVE_DWELL_MAX
+            && self
+                .last_sent
+                .is_none_or(|sent| now.saturating_sub(sent) >= REACTIVE_DWELL_HEARTBEAT)
     }
 
     fn movement_due(&self, now: Duration) -> bool {
@@ -1692,40 +2012,72 @@ pub(crate) fn cube_to_world(cube: [f32; 3], scene: &ExplorerScene) -> Vec3 {
     Vec3::from_array(cube) * scene.billboard_world_size + scene.folders.origin
 }
 
+fn finite_vec3(v: Vec3, fallback: Vec3) -> Vec3 {
+    if v.is_finite() {
+        v
+    } else {
+        fallback
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn viewport_request(
     report: ReportedState,
     scene: &ExplorerScene,
     camera: &Transform,
     velocity: Vec3,
     request_around_camera: bool,
+    dwell_ms: u32,
+    trigger: Option<ViewportTrigger>,
+    auto_reactive: bool,
 ) -> ViewportRequest {
-    let position_cube = (camera.translation - scene.folders.origin) / scene.billboard_world_size;
-    let nearest_point_key = scene
+    let cube_size = scene.billboard_world_size.max(f32::EPSILON);
+    let position_cube = finite_vec3(
+        (camera.translation - scene.folders.origin) / cube_size,
+        Vec3::ZERO,
+    );
+    let forward = finite_vec3(
+        camera
+            .rotation
+            .mul_vec3(Vec3::NEG_Z)
+            .normalize_or(Vec3::NEG_Z),
+        Vec3::NEG_Z,
+    );
+    let speed = {
+        let s = velocity.length() / cube_size;
+        if s.is_finite() {
+            s
+        } else {
+            0.0
+        }
+    };
+    let nearest = scene
         .projection
         .points
         .iter()
         .filter_map(|point| {
             let key = point.point_key.as_ref()?;
-            Some((
-                key,
-                Vec3::from_array(point.position).distance_squared(position_cube),
-            ))
+            let dist_sq = Vec3::from_array(point.position).distance_squared(position_cube);
+            dist_sq.is_finite().then_some((key, dist_sq))
         })
         .min_by(|(left_key, left), (right_key, right)| {
             left.total_cmp(right).then_with(|| left_key.cmp(right_key))
-        })
-        .map(|(key, _)| key.clone());
+        });
+    let (nearest_point_key, nearest_distance_cube) = match nearest {
+        Some((key, dist_sq)) => (Some(key.clone()), Some(dist_sq.sqrt())),
+        None => (None, None),
+    };
+    let (slot_hint, slot_fraction) = match scene.folders.slot_at(position_cube) {
+        Some((slot, frac)) => (Some(slot), Some(frac)),
+        None => (None, None),
+    };
     ViewportRequest {
         session_id: report.frame.id,
         stream_epoch: report.frame.epoch,
         coord_revision: report.frame.coord_revision,
         position_cube: position_cube.to_array(),
-        forward: camera
-            .rotation
-            .mul_vec3(Vec3::NEG_Z)
-            .normalize_or(Vec3::NEG_Z)
-            .to_array(),
-        speed: velocity.length() / scene.billboard_world_size.max(f32::EPSILON),
+        forward: forward.to_array(),
+        speed,
         active: report.active,
         request_around_camera,
         nearest_point_key,
@@ -1735,7 +2087,13 @@ fn viewport_request(
         effective_budget_bytes: report.budget as u64,
         decode_backlog: report.decode_backlog,
         lend_gpu: report.lend_gpu,
-        ..Default::default()
+        committed_vram_bytes: Some(report.committed_vram_bytes),
+        dwell_ms,
+        trigger,
+        auto_reactive,
+        slot_hint,
+        slot_fraction,
+        nearest_distance_cube,
     }
 }
 
@@ -1766,6 +2124,7 @@ pub(crate) fn report_session_viewport(
         .cadence
         .update_motion(now, camera, active, manual_camera_input(&input));
     let budget = loading.effective_texture_budget_bytes();
+    let committed_vram_bytes = loading.committed_vram_bytes();
     let decode_backlog = loading.decode_backlog();
     let yielding = session.yielding();
     session.update_yield_ack(&loading);
@@ -1812,12 +2171,19 @@ pub(crate) fn report_session_viewport(
         return;
     }
     let camera_reports = session.supports_viewport();
+    let reactive = session.supports_reactive_sessions();
     let manual = camera_reports && active && input.just_pressed(Action::SessionGenerateHere);
     let dwell = camera_reports && session.cadence.dwell_due(now);
+    let reactive_dwell =
+        camera_reports && reactive && active && !moving && session.cadence.reactive_dwell_due(now);
     let (Some(frame), Some(viewport)) = (&session.frame, &session.viewport) else {
         return;
     };
     let lending_gpu = session.lend_gpu_to_plugins || session.manual_yield;
+    let vram_changed = session.cadence.last_state.as_ref().is_none_or(|last| {
+        last.committed_vram_bytes.abs_diff(committed_vram_bytes) >= VRAM_REPORT_DELTA_BYTES
+            || (last.committed_vram_bytes == 0) != (committed_vram_bytes == 0)
+    });
     let transitioned = session.cadence.last_state.as_ref().is_none_or(|last| {
         &last.frame != frame
             || last.ack != session.yield_ack_seq
@@ -1837,7 +2203,12 @@ pub(crate) fn report_session_viewport(
             })
     };
     let send = if camera_reports {
-        manual || dwell || transitioned || (moving && session.cadence.movement_due(now))
+        manual
+            || dwell
+            || reactive_dwell
+            || transitioned
+            || (session.supports_resource_scheduler() && vram_changed)
+            || (moving && session.cadence.movement_due(now))
     } else {
         (session.capabilities.contains(CAPABILITY_GPU_YIELD_ACK)
             && (ack_due(session.yield_ack_seq, |last| last.ack)
@@ -1848,6 +2219,7 @@ pub(crate) fn report_session_viewport(
                     .map_or(session.yielded || lending_gpu, |last| {
                         last.yielded != session.yielded || last.lend_gpu != lending_gpu
                     })))
+            || (session.supports_resource_scheduler() && (transitioned || vram_changed))
             || (session.capabilities.contains(CAPABILITY_TASK_QUEUE) && transitioned)
             || (session.capabilities.contains(CAPABILITY_SESSION_SETTLEMENT)
                 && ack_due(session.rejection_ack, |last| last.rejection_ack))
@@ -1861,16 +2233,32 @@ pub(crate) fn report_session_viewport(
         rejection_ack: session.rejection_ack,
         yielded: session.yielded,
         budget,
+        committed_vram_bytes,
         active,
         decode_backlog,
         lend_gpu: lending_gpu,
+    };
+    let dwell_ms = if active && !moving {
+        session.cadence.dwell_ms(now)
+    } else {
+        0
+    };
+    let trigger = if manual {
+        Some(ViewportTrigger::Manual)
+    } else if dwell || reactive_dwell {
+        Some(ViewportTrigger::Dwell)
+    } else {
+        None
     };
     viewport.send(viewport_request(
         report.clone(),
         &scene,
         camera,
         fly.velocity,
-        manual || dwell,
+        manual || dwell || reactive_dwell,
+        dwell_ms,
+        trigger,
+        reactive && active,
     ));
     session.cadence.last_state = Some(report);
     session.cadence.last_sent = Some(now);
@@ -1887,9 +2275,25 @@ struct ViewportSlot {
 impl ViewportSlot {
     fn replace(&mut self, mut request: ViewportRequest) {
         if let Some(previous) = &self.request {
-            if previous.session_id == request.session_id && previous.request_around_camera {
-                request.request_around_camera = true;
-                request.active |= previous.active;
+            if previous.session_id == request.session_id
+                && previous.coord_revision == request.coord_revision
+            {
+                if previous.request_around_camera {
+                    request.request_around_camera = true;
+                    request.active |= previous.active;
+                }
+                // Preserve trigger precedence: Manual > Dwell > None.
+                request.trigger = match (previous.trigger, request.trigger) {
+                    (Some(ViewportTrigger::Manual), _) | (_, Some(ViewportTrigger::Manual)) => {
+                        request.request_around_camera = true;
+                        request.active |= previous.active;
+                        Some(ViewportTrigger::Manual)
+                    }
+                    (Some(ViewportTrigger::Dwell), _) | (_, Some(ViewportTrigger::Dwell)) => {
+                        Some(ViewportTrigger::Dwell)
+                    }
+                    (None, None) => None,
+                };
             }
         }
         self.request = Some(request);

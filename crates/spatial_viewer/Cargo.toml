@@ -34,6 +34,7 @@ futures-lite = "2"
 spatial_api = { path = "../spatial_api" }
 spatial_geometry = { path = "../spatial_geometry" }
 spatial_splat = { path = "../spatial_splat" }
+spatial_viewer_sandbox = { path = "../spatial_viewer_sandbox" }
 spatial_viewer_ui = { path = "../spatial_viewer_ui" }
 uuid = { version = "1", optional = true }
 # Matches the wgpu Bevy 0.18.1 resolves, so the device handed to

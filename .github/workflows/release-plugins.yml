@@ -1,14 +1,13 @@
 # Releases one bundled plugin from a `plugins/<slug>/v<semver>` tag.
 #
-# 1. Run this workflow by hand with the tag you are about to create. It builds
-#    the plugin for every target and attaches the binaries, archives,
-#    SHA256SUMS.txt, BUILD_COMMIT (the commit it built) and assets.toml (the
-#    `[[assets]]` pins for plugins/<slug>/spatial-plugin.toml) to a draft
-#    release for that tag.
-# 2. Commit those pins, tag that commit `plugins/<slug>/v<semver>` and push the
-#    tag. The tag run checks that the tagged commit differs from the built one
-#    only by those pins and that every pin matches the draft's files, then
-#    publishes the release. A tag whose manifest pins nothing is refused.
+# Supports three plugin layouts:
+# - Pure-Rust (`runtime = "rust"`): builds OS binaries, writes assets.toml +
+#   SHA256SUMS.txt + BUILD_COMMIT into a draft release, then verifies pins on tag push.
+# - Hybrid (`runtime = "rust"` + `[[viewer_modules]]`): builds OS binaries AND
+#   deterministically packs & verifies every `.wasm` viewer module via `spatial_viewer_pack`.
+# - Pure-Wasm (`runtime = "wasm"` + `[[viewer_modules]]`): skips native OS builds,
+#   deterministically packs & verifies `.wasm` viewer modules, attaches `.wasm` files +
+#   SHA256SUMS.txt + BUILD_COMMIT, and publishes when the tag matches the pinned digests.
 #
 # The workflow only creates and edits releases; it never pushes commits or
 # moves tags.
@@ -21,7 +20,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Tag to prepare, such as plugins/shapes/v0.2.0"
+        description: "Tag to prepare, such as plugins/shapes/v0.2.0 or plugins/spatial-minimap/v0.1.0"
         required: true
         type: string
 
@@ -40,6 +39,9 @@ jobs:
       tag: ${{ steps.meta.outputs.tag }}
       slug: ${{ steps.meta.outputs.slug }}
       version: ${{ steps.meta.outputs.version }}
+      runtime: ${{ steps.meta.outputs.runtime }}
+      has_native: ${{ steps.meta.outputs.has_native }}
+      has_viewer_modules: ${{ steps.meta.outputs.has_viewer_modules }}
       package: ${{ steps.meta.outputs.package }}
       entry: ${{ steps.meta.outputs.entry }}
       pinned: ${{ steps.meta.outputs.pinned }}
@@ -53,6 +55,7 @@ jobs:
         shell: python3 {0}
         run: |
           import os, re, subprocess, sys, tomllib
+          from pathlib import Path
 
           tag = os.environ["TAG"].strip()
           semver = (
@@ -72,14 +75,50 @@ jobs:
               sys.exit(f"{path} declares id `{manifest.get('id')}`, not `{slug}`")
           if manifest.get("version") != version:
               sys.exit(f"{path} declares version {manifest.get('version')}, not {version}")
-          with open(f"plugins/{slug}/Cargo.toml", "rb") as file:
-              package = tomllib.load(file)["package"]["name"]
+
+          runtime = manifest.get("runtime", "rust")
+          viewer_modules = manifest.get("viewer_modules", [])
+          has_native = runtime != "wasm"
+          has_viewer_modules = bool(viewer_modules)
+
+          seen_mod_ids = set()
+          for module in viewer_modules:
+              mod_id = module.get("id", "")
+              mod_path = module.get("path", "")
+              mod_sha = module.get("sha256", "")
+              if not mod_id or not mod_path:
+                  sys.exit(f"{path}: every [[viewer_modules]] entry needs id and path")
+              if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", mod_id):
+                  sys.exit(f"{path}: invalid viewer module id `{mod_id}`")
+              if mod_id in seen_mod_ids:
+                  sys.exit(f"{path}: duplicate viewer module id `{mod_id}`")
+              seen_mod_ids.add(mod_id)
+              if Path(mod_path).is_absolute() or ".." in Path(mod_path).parts:
+                  sys.exit(f"{path}: invalid viewer module path `{mod_path}`")
+              if not re.fullmatch(r"[0-9a-f]{64}", mod_sha):
+                  sys.exit(f"{path}: viewer module `{mod_id}` needs a 64-char hex sha256")
+
+          package = ""
+          entry = ""
           assets = manifest.get("assets", [])
-          for asset in assets:
-              if asset.get("binary_path") or not re.fullmatch(r"[0-9a-f]{64}", asset.get("sha256", "")):
-                  sys.exit(f"{path}: every [[assets]] entry needs a raw binary and a sha256")
-          if os.environ["EVENT"] == "push" and not assets:
-              sys.exit(f"{path} pins no [[assets]]; prepare the release by running this workflow first")
+
+          if has_native:
+              with open(f"plugins/{slug}/Cargo.toml", "rb") as file:
+                  package = tomllib.load(file)["package"]["name"]
+              entry = manifest.get("entry", "")
+              if not entry:
+                  sys.exit(f"{path}: native plugin must declare entry")
+              for asset in assets:
+                  if asset.get("binary_path") or not re.fullmatch(r"[0-9a-f]{64}", asset.get("sha256", "")):
+                      sys.exit(f"{path}: every [[assets]] entry needs a raw binary and a sha256")
+              if os.environ["EVENT"] == "push" and not assets:
+                  sys.exit(f"{path} pins no [[assets]]; prepare the release by running this workflow first")
+          else:
+              if not has_viewer_modules:
+                  sys.exit(f"{path}: runtime = \"wasm\" plugin must declare at least one [[viewer_modules]]")
+              if assets:
+                  sys.exit(f"{path}: pure-wasm plugins must not declare native [[assets]]")
+
           if os.environ["EVENT"] == "workflow_dispatch":
               tagged = subprocess.run(
                   ["git", "ls-remote", "--tags", "origin", f"refs/tags/{tag}"],
@@ -87,17 +126,21 @@ jobs:
               ).stdout.strip()
               if tagged:
                   sys.exit(f"{tag} is already tagged; releases are never rebuilt for an existing tag")
-              if assets:
+              if has_native and assets:
                   sys.exit(f"{path} already pins assets; bump the version before preparing a release")
+
           with open(os.environ["GITHUB_OUTPUT"], "a") as out:
               out.write(f"tag={tag}\nslug={slug}\nversion={version}\n")
-              out.write(f"package={package}\nentry={manifest['entry']}\n")
-              out.write(f"pinned={'true' if assets else 'false'}\n")
+              out.write(f"runtime={runtime}\n")
+              out.write(f"has_native={'true' if has_native else 'false'}\n")
+              out.write(f"has_viewer_modules={'true' if has_viewer_modules else 'false'}\n")
+              out.write(f"package={package}\nentry={entry}\n")
+              out.write(f"pinned={'true' if (assets or not has_native) else 'false'}\n")
 
   build:
     name: Build ${{ matrix.target }}
     needs: meta
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' && needs.meta.outputs.has_native == 'true'
     strategy:
       fail-fast: true
       matrix:
@@ -121,10 +164,12 @@ jobs:
       SUFFIX: ${{ matrix.suffix }}
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.89
+        with:
+          targets: ${{ matrix.target }}
       - name: Build
         shell: bash
         run: |
-          rustup target add "$TARGET"
           cargo build --release --locked -p "$PACKAGE" --bin "$ENTRY" --target "$TARGET"
       - name: Package
         shell: bash
@@ -150,12 +195,93 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  pack-wasm:
+    name: Pack and verify Wasm viewer modules
+    needs: meta
+    if: needs.meta.outputs.has_viewer_modules == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    env:
+      SLUG: ${{ needs.meta.outputs.slug }}
+      VERSION: ${{ needs.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.89
+        with:
+          targets: wasm32-unknown-unknown
+      - name: Pack and verify deterministic viewer modules
+        shell: python3 {0}
+        run: |
+          import hashlib, os, shutil, subprocess, sys, tomllib
+          from pathlib import Path
+
+          slug = os.environ["SLUG"]
+          version = os.environ["VERSION"]
+          plugin_dir = Path("plugins") / slug
+          manifest = tomllib.loads((plugin_dir / "spatial-plugin.toml").read_text(encoding="utf-8"))
+          dist = Path("dist-wasm")
+          dist.mkdir(parents=True, exist_ok=True)
+          guest_manifest = plugin_dir / "viewer-guest" / "Cargo.toml"
+
+          for module in manifest.get("viewer_modules", []):
+              mod_id = module["id"]
+              rel_path = module["path"]
+              expected_sha = module["sha256"]
+              checked_in = plugin_dir / rel_path
+              if not checked_in.is_file():
+                  sys.exit(f"Missing checked-in viewer module artifact: {checked_in}")
+
+              artifact_name = f"{slug}-{mod_id}-{version}.wasm"
+              out_path = dist / artifact_name
+
+              if guest_manifest.is_file():
+                  subprocess.run(
+                      [
+                          "cargo", "run", "--locked", "-p", "spatial_viewer_pack", "--",
+                          "pack",
+                          "--manifest-path", str(guest_manifest),
+                          "--out", str(out_path),
+                      ],
+                      check=True,
+                  )
+              else:
+                  shutil.copyfile(checked_in, out_path)
+
+              subprocess.run(
+                  [
+                      "cargo", "run", "--locked", "-p", "spatial_viewer_pack", "--",
+                      "verify",
+                      str(out_path),
+                      "--sha256", expected_sha,
+                  ],
+                  check=True,
+              )
+              checked_sha = hashlib.sha256(checked_in.read_bytes()).hexdigest()
+              if checked_sha != expected_sha:
+                  sys.exit(
+                      f"Checked-in {checked_in} sha256 {checked_sha} != manifest sha256 {expected_sha}"
+                  )
+      - if: github.event_name == 'workflow_dispatch'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist-wasm/*
+      - if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-wasm
+          path: dist-wasm/*
+          if-no-files-found: error
+
   publish:
     name: Publish the release
-    needs: [meta, build]
+    needs: [meta, build, pack-wasm]
     if: >-
       always() && needs.meta.result == 'success' &&
-      (needs.build.result == 'success' || needs.build.result == 'skipped')
+      (needs.build.result == 'success' || needs.build.result == 'skipped') &&
+      (needs.pack-wasm.result == 'success' || needs.pack-wasm.result == 'skipped')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -165,45 +291,55 @@ jobs:
       TAG: ${{ needs.meta.outputs.tag }}
       SLUG: ${{ needs.meta.outputs.slug }}
       VERSION: ${{ needs.meta.outputs.version }}
+      HAS_NATIVE: ${{ needs.meta.outputs.has_native }}
+      HAS_VIEWER_MODULES: ${{ needs.meta.outputs.has_viewer_modules }}
       ENTRY: ${{ needs.meta.outputs.entry }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - if: needs.build.result == 'success'
+      - if: github.event_name == 'workflow_dispatch'
         uses: actions/download-artifact@v4
         with:
           pattern: dist-*
           path: dist
           merge-multiple: true
       - name: Write checksums and asset pins
-        if: needs.build.result == 'success'
+        if: github.event_name == 'workflow_dispatch'
         shell: bash
         run: |
           set -euo pipefail
           cd dist
           echo "$GITHUB_SHA" > BUILD_COMMIT
-          for target in x86_64-unknown-linux-gnu x86_64-pc-windows-msvc; do
-            for file in "$ENTRY-$VERSION-$target" "$ENTRY-$VERSION-$target.exe"; do
-              [ -f "$file" ] || continue
-              printf '[[assets]]\ntarget = "%s"\nurl = "https://github.com/%s/releases/download/%s/%s"\nsha256 = "%s"\n\n' \
-                "$target" "$GH_REPO" "$TAG" "$file" "$(sha256sum -- "$file" | cut -d' ' -f1)"
-            done
-          done > assets.toml
-          # Covers the binaries, archives, BUILD_COMMIT and assets.toml.
+          if [ "$HAS_NATIVE" = "true" ]; then
+            for target in x86_64-unknown-linux-gnu x86_64-pc-windows-msvc; do
+              for file in "$ENTRY-$VERSION-$target" "$ENTRY-$VERSION-$target.exe"; do
+                [ -f "$file" ] || continue
+                printf '[[assets]]\ntarget = "%s"\nurl = "https://github.com/%s/releases/download/%s/%s"\nsha256 = "%s"\n\n' \
+                  "$target" "$GH_REPO" "$TAG" "$file" "$(sha256sum -- "$file" | cut -d' ' -f1)"
+              done
+            done > assets.toml
+          fi
+          # Covers native binaries/archives (if any), Wasm viewer modules (if any), BUILD_COMMIT, and assets.toml.
           sha256sum -- * > SHA256SUMS.txt
-          cat assets.toml SHA256SUMS.txt
+          [ -f assets.toml ] && cat assets.toml
+          cat SHA256SUMS.txt
       - name: Prepare a draft release
         if: github.event_name == 'workflow_dispatch'
         shell: bash
         run: |
           set -euo pipefail
+          if [ "$HAS_NATIVE" = "true" ]; then
+            notes="Commit assets.toml into plugins/$SLUG/spatial-plugin.toml, then push the tag $TAG."
+          else
+            notes="Pure-Wasm viewer plugin release. Push the tag $TAG to verify digests and publish."
+          fi
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/* --clobber
           else
             gh release create "$TAG" dist/* --draft --target "$GITHUB_SHA" \
               --title "$SLUG $VERSION" \
-              --notes "Commit assets.toml into plugins/$SLUG/spatial-plugin.toml, then push the tag $TAG."
+              --notes "$notes"
           fi
       - name: Check the pinned assets and publish the prepared release
         if: github.event_name == 'push' && needs.meta.outputs.pinned == 'true'
@@ -238,20 +374,37 @@ jobs:
                   return len(left) == len(right) and all(map(same, left, right))
               return left == right
 
+          slug = os.environ["SLUG"]
           entry = os.environ["ENTRY"]
           version = os.environ["VERSION"]
           repo = os.environ["GH_REPO"]
           tag = os.environ["TAG"]
-          expected_bins = {
-              f"{entry}-{version}-x86_64-unknown-linux-gnu",
-              f"{entry}-{version}-x86_64-pc-windows-msvc.exe",
+          has_native = os.environ["HAS_NATIVE"] == "true"
+
+          path = f"plugins/{slug}/spatial-plugin.toml"
+          with open(path, "rb") as file:
+              after = tomllib.load(file)
+
+          expected_wasm = {
+              f"{slug}-{module['id']}-{version}.wasm": module["sha256"]
+              for module in after.get("viewer_modules", [])
           }
-          expected = expected_bins | {
-              "BUILD_COMMIT",
-              "assets.toml",
-              f"{entry}-{version}-x86_64-unknown-linux-gnu.tar.gz",
-              f"{entry}-{version}-x86_64-pc-windows-msvc.zip",
-          }
+
+          if has_native:
+              expected_bins = {
+                  f"{entry}-{version}-x86_64-unknown-linux-gnu",
+                  f"{entry}-{version}-x86_64-pc-windows-msvc.exe",
+              }
+              expected = expected_bins | set(expected_wasm.keys()) | {
+                  "BUILD_COMMIT",
+                  "assets.toml",
+                  f"{entry}-{version}-x86_64-unknown-linux-gnu.tar.gz",
+                  f"{entry}-{version}-x86_64-pc-windows-msvc.zip",
+              }
+          else:
+              expected_bins = set()
+              expected = set(expected_wasm.keys()) | {"BUILD_COMMIT"}
+
           draft = Path("pinned")
           actual = {item.name for item in draft.iterdir()}
           allowed = expected | {"SHA256SUMS.txt"}
@@ -284,38 +437,49 @@ jobs:
               if hashlib.sha256(file.read_bytes()).hexdigest() != sums[name]:
                   sys.exit(f"The draft's {name} does not match SHA256SUMS.txt")
 
-          path = f"plugins/{os.environ['SLUG']}/spatial-plugin.toml"
+          for wasm_name, expected_sha in sorted(expected_wasm.items()):
+              if sums[wasm_name] != expected_sha:
+                  sys.exit(f"Draft Wasm module {wasm_name} sha256 {sums[wasm_name]} != manifest {expected_sha}")
+
           built = (draft / "BUILD_COMMIT").read_text().strip()
           if not re.fullmatch(r"[0-9a-f]{40}", built):
               sys.exit("The draft release has no valid BUILD_COMMIT")
           tagged = git("rev-parse", "HEAD").strip()
           if subprocess.run(["git", "merge-base", "--is-ancestor", built, tagged]).returncode != 0:
               sys.exit(f"The tagged commit {tagged} does not descend from the built commit {built}")
-          changed = [line for line in git("diff", "--name-only", built, tagged).splitlines() if line]
-          if any(name != path for name in changed):
-              sys.exit(f"Only {path} may change after the build; changed: {', '.join(changed)}")
-          before = tomllib.loads(git("show", f"{built}:{path}"))
-          with open(path, "rb") as file:
-              after = tomllib.load(file)
-          pins = tomllib.loads((draft / "assets.toml").read_text()).get("assets")
-          if "assets" in before or not pins:
-              sys.exit("The built manifest already pinned assets, or the draft pins none")
-          assets = after.pop("assets", None)
-          if not same(before, after):
-              sys.exit(f"{path} may only gain its [[assets]] pins after the build")
-          if not same(assets, pins):
-              sys.exit(f"{path} must pin exactly the [[assets]] of the draft's assets.toml")
-          url_prefix = f"https://github.com/{repo}/releases/download/{tag}/"
-          for asset in assets:
-              url = asset["url"]
-              if not url.startswith(url_prefix):
-                  sys.exit(f"Unexpected asset URL: {url}")
-              name = url.removeprefix(url_prefix)
-              if name not in expected_bins:
-                  sys.exit(f"Unexpected pinned asset filename: {name}")
-              if sums[name] != asset["sha256"]:
-                  sys.exit(f"{name} does not match its pinned digest")
-              print(url)
+
+          if has_native:
+              changed = [line for line in git("diff", "--name-only", built, tagged).splitlines() if line]
+              if any(name != path for name in changed):
+                  sys.exit(f"Only {path} may change after the build; changed: {', '.join(changed)}")
+              before = tomllib.loads(git("show", f"{built}:{path}"))
+              pins = tomllib.loads((draft / "assets.toml").read_text()).get("assets")
+              if "assets" in before or not pins:
+                  sys.exit("The built manifest already pinned assets, or the draft pins none")
+              assets = after.pop("assets", None)
+              if not same(before, after):
+                  sys.exit(f"{path} may only gain its [[assets]] pins after the build")
+              if not same(assets, pins):
+                  sys.exit(f"{path} must pin exactly the [[assets]] of the draft's assets.toml")
+              url_prefix = f"https://github.com/{repo}/releases/download/{tag}/"
+              for asset in assets:
+                  url = asset["url"]
+                  if not url.startswith(url_prefix):
+                      sys.exit(f"Unexpected asset URL: {url}")
+                  name = url.removeprefix(url_prefix)
+                  if name not in expected_bins:
+                      sys.exit(f"Unexpected pinned asset filename: {name}")
+                  if sums[name] != asset["sha256"]:
+                      sys.exit(f"{name} does not match its pinned digest")
+                  print(url)
+              for wasm_name in sorted(expected_wasm.keys()):
+                  print(f"{url_prefix}{wasm_name}")
+          else:
+              if built != tagged:
+                  sys.exit(f"Pure-Wasm tag {tagged} must point directly to built commit {built}")
+              url_prefix = f"https://github.com/{repo}/releases/download/{tag}/"
+              for wasm_name in sorted(expected_wasm.keys()):
+                  print(f"{url_prefix}{wasm_name}")
           EOF
           gh release edit "$TAG" --draft=false --tag "$TAG"
           while read -r url; do
