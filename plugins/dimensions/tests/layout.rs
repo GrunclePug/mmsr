@@ -694,3 +694,392 @@ fn fractional_timestamps_use_local_calendar_days() {
         .any(|option| option.value == "std.media_length_bucket"
             && option.detail.as_deref() == Some("0 coords")));
 }
+
+fn unproject_params(
+    frame_id: &str,
+    session: u64,
+    projection_seq: u64,
+    position_cube: [f32; 3],
+    hint: Option<spatial_sdk::protocol::UnprojectHint>,
+) -> spatial_sdk::protocol::LayoutUnprojectParams {
+    spatial_sdk::protocol::LayoutUnprojectParams {
+        session,
+        layout_id: "dimensions".into(),
+        frame_id: frame_id.into(),
+        projection_seq,
+        coord_revision: 1,
+        position_cube,
+        hint,
+        k: 8,
+        neighbor_metric: Default::default(),
+        nullspace_prior: Default::default(),
+        include_embedding: false,
+        include_neighbor_embeddings: false,
+    }
+}
+
+#[test]
+fn unproject_round_trip_empty_cell_and_frame_not_cached() {
+    use spatial_plugin_dimensions::Dimensions;
+    use spatial_sdk::protocol::{RpcError, UnprojectAxisKind, UnprojectHint};
+
+    let plugin = Dimensions::new();
+    let cancel = CancelToken::default();
+
+    // Cold cache returns FRAME_NOT_CACHED (-32015).
+    let cold_err = plugin
+        .unproject_query(
+            &unproject_params("dimensions:missing", 1, 1, [0.0; 3], None),
+            &cancel,
+        )
+        .unwrap_err();
+    assert_eq!(
+        cold_err
+            .downcast_ref::<spatial_sdk::RpcFailure>()
+            .map(|e| e.code),
+        Some(RpcError::FRAME_NOT_CACHED)
+    );
+
+    let (mut params, attachments) = mixed();
+    params.session = 7;
+    params.projection_seq = 1;
+    // Slice 1 (`offset = 0`, `limit = 2`) caches full cohort; Slice 2 (`offset = 2`) does not evict it.
+    params.offset = 0;
+    params.limit = 2;
+    let first = plugin
+        .project_and_cache(&params, &attachments, &cancel)
+        .unwrap();
+    params.offset = 2;
+    params.limit = 4;
+    let second = plugin
+        .project_and_cache(&params, &attachments, &cancel)
+        .unwrap();
+    assert_eq!(first.frame_id, second.frame_id);
+    assert_eq!(first.points.len() + second.points.len(), 6);
+
+    // Round-trip an occupied cell (`Winter` / `2025-11-07` / `5-15 s`).
+    let occupied_pt = &first.points[0];
+    let occupied = plugin
+        .unproject_query(
+            &unproject_params(&first.frame_id, 7, 1, occupied_pt.position, None),
+            &cancel,
+        )
+        .unwrap();
+    assert!(occupied.in_bounds);
+    assert!(occupied.cell_occupied);
+    assert_eq!(occupied.cell_item_count, 2);
+    assert_eq!(
+        occupied.suggested_group.as_ref().unwrap().key,
+        occupied_pt.group.as_ref().unwrap().key
+    );
+    assert_eq!(
+        occupied.suggested_group.as_ref().unwrap().index,
+        occupied_pt.group.as_ref().unwrap().index
+    );
+    let dims = occupied.dimensions.as_ref().unwrap();
+    assert_eq!(dims.axes[0].kind, UnprojectAxisKind::Categorical);
+    assert_eq!(dims.axes[0].value.as_deref(), Some("Winter"));
+    assert_eq!(dims.axes[1].kind, UnprojectAxisKind::TimestampDay);
+    assert_eq!(dims.axes[1].date_value.as_deref(), Some("2025-11-07"));
+    assert_eq!(dims.axes[2].kind, UnprojectAxisKind::MediaLength);
+    assert_eq!(dims.axes[2].value.as_deref(), Some("5-15 s"));
+    assert_eq!(dims.axes[2].bin_bounds, Some([Some(5.0), Some(15.0)]));
+    // Full cohort cached across slices -> all 6 items available as weighted kNN!
+    assert_eq!(occupied.neighbors.len(), 6);
+    let weight_sum: f32 = occupied.neighbors.iter().map(|n| n.weight).sum();
+    assert!((weight_sum - 1.0).abs() < 1e-4);
+
+    // Query an EMPTY in-bounds cross-product cell via slot_hint (`Autumn` [1] x `2025-11-07` [1] x `5-15 s` [2]).
+    let empty_cell = plugin
+        .unproject_query(
+            &unproject_params(
+                &first.frame_id,
+                7,
+                1,
+                [99.0, 99.0, 99.0],
+                Some(UnprojectHint {
+                    slot: Some([1, 1, 2]),
+                    slot_fraction: Some([0.0, 0.0, 0.0]),
+                    ..Default::default()
+                }),
+            ),
+            &cancel,
+        )
+        .unwrap();
+    assert!(empty_cell.in_bounds);
+    assert!(!empty_cell.cell_occupied);
+    assert_eq!(empty_cell.cell_item_count, 0);
+    assert!(empty_cell.suggested_group.is_some());
+    assert_eq!(
+        empty_cell.dimensions.as_ref().unwrap().axes[0]
+            .value
+            .as_deref(),
+        Some("Autumn")
+    );
+
+    // Stale projection_seq returns STALE_COORD_REVISION (-32010).
+    let stale_err = plugin
+        .unproject_query(
+            &unproject_params(&first.frame_id, 7, 999, occupied_pt.position, None),
+            &cancel,
+        )
+        .unwrap_err();
+    assert_eq!(
+        stale_err
+            .downcast_ref::<spatial_sdk::RpcFailure>()
+            .map(|e| e.code),
+        Some(RpcError::STALE_COORD_REVISION)
+    );
+
+    // Mismatched anchor_group_key (rank shift drift) also returns STALE_COORD_REVISION (-32010).
+    let drift_err = plugin
+        .unproject_query(
+            &unproject_params(
+                &first.frame_id,
+                7,
+                1,
+                occupied_pt.position,
+                Some(UnprojectHint {
+                    slot: Some([2, 1, 2]),
+                    slot_fraction: Some([0.0, 0.0, 0.0]),
+                    anchor_group_key: Some("wrong-group-key".into()),
+                    ..Default::default()
+                }),
+            ),
+            &cancel,
+        )
+        .unwrap_err();
+    assert_eq!(
+        drift_err
+            .downcast_ref::<spatial_sdk::RpcFailure>()
+            .map(|e| e.code),
+        Some(RpcError::STALE_COORD_REVISION)
+    );
+}
+
+#[test]
+fn unproject_numeric_continuous_upper_and_lower_extrapolation_and_open_media_length() {
+    use spatial_plugin_dimensions::Dimensions;
+    use spatial_sdk::protocol::{UnprojectAxisKind, UnprojectHint};
+
+    let plugin = Dimensions::new();
+    let cancel = CancelToken::default();
+
+    let mut attachments = AttachmentMap::default();
+    // Numeric column spanning [0.0, 100.0] with 4 buckets -> width = 25.0.
+    attachments.insert(1, encode_f32_le(&[0.0, 25.0, 75.0, 100.0]));
+    // Duration column including open-ended >= 2h (>= 7200 s).
+    attachments.insert(2, encode_f32_le(&[10.0, 45.0, 900.0, 9_000.0]));
+
+    let params = LayoutProjectParams {
+        catalog_id: "num".into(),
+        session: 2,
+        projection_seq: 1,
+        catalog_complete: true,
+        source_warnings: Default::default(),
+        layout_id: "dimensions".into(),
+        item_ids: vec![1, 2, 3, 4],
+        facet_columns: vec![
+            numeric("sensor.temp", 1, 4),
+            numeric("std.duration_s", 2, 4),
+            FacetColumn::CategoricalInline {
+                key: "custom.tags".into(),
+                display_name: "Tags".into(),
+                dict: vec!["forest / night / fog".into(), "day / clear".into()],
+                codes: vec![0, 0, 1, 1],
+                null_code: MISSING,
+                is_list: true,
+            },
+        ],
+        control_values: [
+            ("x_axis".into(), text("sensor.temp")),
+            ("y_axis".into(), text("std.media_length_bucket")),
+            ("z_axis".into(), text("custom.tags")),
+            ("bucket_count".into(), ControlValue::Number(4.0)),
+        ]
+        .into(),
+        activated: None,
+        offset: 0,
+        limit: 4,
+        place_score_channel: None,
+    };
+
+    let projected = plugin
+        .project_and_cache(&params, &attachments, &cancel)
+        .unwrap();
+
+    // Check list facet token splitting (`is_list = true`).
+    let in_cell = plugin
+        .unproject_query(
+            &unproject_params(
+                &projected.frame_id,
+                2,
+                1,
+                [0.0; 3],
+                Some(UnprojectHint {
+                    slot: Some([0, 2, 1]), // temp bin 0, "5-15 s" (rank 2), "forest / night / fog"
+                    slot_fraction: Some([0.0, 0.0, 0.0]),
+                    ..Default::default()
+                }),
+            ),
+            &cancel,
+        )
+        .unwrap();
+    let dims = in_cell.dimensions.as_ref().unwrap();
+    assert_eq!(dims.axes[2].tokens, vec!["forest", "night", "fog"]);
+    assert_eq!(dims.axes[1].value.as_deref(), Some("5-15 s"));
+    assert_eq!(dims.axes[1].bin_bounds, Some([Some(5.0), Some(15.0)]));
+    assert!((dims.axes[1].numeric_value.unwrap() - 10.0).abs() < 1e-6);
+
+    // Check open-ended MediaLength bucket ("2 h or more", rank 12 -> [Some(7200.0), None]).
+    let open_end = plugin
+        .unproject_query(
+            &unproject_params(
+                &projected.frame_id,
+                2,
+                1,
+                [0.0; 3],
+                Some(UnprojectHint {
+                    slot: Some([0, 12, 0]),
+                    slot_fraction: Some([0.0, 0.0, 0.0]),
+                    ..Default::default()
+                }),
+            ),
+            &cancel,
+        )
+        .unwrap();
+    let len_axis = &open_end.dimensions.as_ref().unwrap().axes[1];
+    assert_eq!(len_axis.kind, UnprojectAxisKind::MediaLength);
+    assert_eq!(len_axis.value.as_deref(), Some("2 h or more"));
+    assert_eq!(len_axis.bin_bounds, Some([Some(7200.0), None]));
+    assert_eq!(len_axis.numeric_value, None);
+
+    // Continuous upper extrapolation across the last numeric rank boundary!
+    let rank_count = dims.axes[0].rank_count as i64;
+    let at_top_edge = plugin
+        .unproject_query(
+            &unproject_params(
+                &projected.frame_id,
+                2,
+                1,
+                [0.0; 3],
+                Some(UnprojectHint {
+                    slot: Some([rank_count - 1, 2, 0]),
+                    slot_fraction: Some([0.5, 0.0, 0.0]),
+                    ..Default::default()
+                }),
+            ),
+            &cancel,
+        )
+        .unwrap();
+    let just_past_top = plugin
+        .unproject_query(
+            &unproject_params(
+                &projected.frame_id,
+                2,
+                1,
+                [0.0; 3],
+                Some(UnprojectHint {
+                    slot: Some([rank_count, 2, 0]),
+                    slot_fraction: Some([-0.5, 0.0, 0.0]),
+                    ..Default::default()
+                }),
+            ),
+            &cancel,
+        )
+        .unwrap();
+    let one_bin_above = plugin
+        .unproject_query(
+            &unproject_params(
+                &projected.frame_id,
+                2,
+                1,
+                [0.0; 3],
+                Some(UnprojectHint {
+                    slot: Some([rank_count, 2, 0]),
+                    slot_fraction: Some([0.5, 0.0, 0.0]),
+                    ..Default::default()
+                }),
+            ),
+            &cancel,
+        )
+        .unwrap();
+
+    let v_edge = at_top_edge.dimensions.as_ref().unwrap().axes[0]
+        .numeric_value
+        .unwrap();
+    let v_past = just_past_top.dimensions.as_ref().unwrap().axes[0]
+        .numeric_value
+        .unwrap();
+    let v_above = one_bin_above.dimensions.as_ref().unwrap().axes[0]
+        .numeric_value
+        .unwrap();
+    assert!((v_edge - 100.0).abs() < 1e-6);
+    // ZERO jump discontinuity at the boundary!
+    assert!((v_past - 100.0).abs() < 1e-6);
+    assert!((v_above - 125.0).abs() < 1e-6);
+    assert!(just_past_top.dimensions.as_ref().unwrap().axes[0].extrapolated);
+    assert!(just_past_top.suggested_group.is_none());
+
+    // Lower extrapolation (`rank = -1`) returns `suggested_group = None` and clamps to `min`.
+    let below = plugin
+        .unproject_query(
+            &unproject_params(
+                &projected.frame_id,
+                2,
+                1,
+                [0.0; 3],
+                Some(UnprojectHint {
+                    slot: Some([-1, 2, 0]),
+                    slot_fraction: Some([0.0, 0.0, 0.0]),
+                    ..Default::default()
+                }),
+            ),
+            &cancel,
+        )
+        .unwrap();
+    let below_axis = &below.dimensions.as_ref().unwrap().axes[0];
+    assert!(below_axis.extrapolated);
+    assert!(!below_axis.in_bounds);
+    assert!(below.suggested_group.is_none());
+    assert!((below_axis.numeric_value.unwrap() - (-12.5)).abs() < 1e-6);
+    assert!((below_axis.numeric_clamped.unwrap() - 0.0).abs() < 1e-6);
+
+    // Out-of-bounds slot with an `anchor_group_key` MUST return STALE_COORD_REVISION (#14).
+    let oob_stale_err = plugin
+        .unproject_query(
+            &unproject_params(
+                &projected.frame_id,
+                2,
+                1,
+                [0.0; 3],
+                Some(UnprojectHint {
+                    slot: Some([-1, 2, 0]),
+                    slot_fraction: Some([0.0, 0.0, 0.0]),
+                    anchor_group_key: Some("stale-group".into()),
+                    ..Default::default()
+                }),
+            ),
+            &cancel,
+        )
+        .unwrap_err();
+    assert_eq!(
+        oob_stale_err
+            .downcast_ref::<spatial_sdk::RpcFailure>()
+            .map(|e| e.code),
+        Some(spatial_sdk::protocol::RpcError::STALE_COORD_REVISION)
+    );
+
+    // Huge query coordinate uses f64 distance clamped to f32::MAX (never Inf) and
+    // fallback weights sum to 1.0 even when k > cohort.len() (#15a).
+    let mut far_req = unproject_params(&projected.frame_id, 2, 1, [f32::MAX * 0.5, 0.0, 0.0], None);
+    far_req.k = 32; // > cohort.len()
+    let far = plugin.unproject_query(&far_req, &cancel).unwrap();
+    assert!(!far.neighbors.is_empty());
+    assert!(far.neighbors.iter().all(|n| n.distance_cube.is_finite()));
+    let weight_sum: f32 = far.neighbors.iter().map(|n| n.weight).sum();
+    assert!(
+        (weight_sum - 1.0).abs() < 1e-4,
+        "fallback weights must sum to 1.0, got {weight_sum}"
+    );
+}

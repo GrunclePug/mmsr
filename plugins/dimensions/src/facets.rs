@@ -3,9 +3,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::ensure;
 use spatial_sdk::api::ControlOption;
-use spatial_sdk::protocol::FacetColumn;
+use spatial_sdk::protocol::{FacetColumn, UnprojectAxisKind};
 use spatial_sdk::{AttachmentMap, Result};
-use time::{OffsetDateTime, UtcOffset};
+use time::{Date, Month, OffsetDateTime, UtcOffset};
 
 pub(crate) const NONE: &str = "none";
 const CREATED_AT: &str = "std.created_at";
@@ -33,9 +33,24 @@ pub(crate) struct Facets<'a> {
     count: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct NumericScale {
+    pub min: f64,
+    pub max: f64,
+    pub width: f64,
+}
+
 pub(crate) struct Axis {
     pub ranks: Vec<u32>,
     pub labels: Vec<Option<String>>,
+    pub kind: UnprojectAxisKind,
+    pub is_list: bool,
+    /// Per-rank bin boundaries `[low, high]` for `Numeric` and `MediaLength` axes.
+    pub rank_bounds: Vec<Option<[Option<f64>; 2]>>,
+    /// Continuous numeric range for `Numeric` axes (`None` when all values are missing).
+    pub numeric_scale: Option<NumericScale>,
+    /// Parsed Julian day ordinals per rank for `TimestampDay` axes.
+    pub day_ordinals: Vec<Option<i64>>,
 }
 
 impl Axis {
@@ -261,8 +276,14 @@ impl<'a> Facets<'a> {
             return Ok(Axis {
                 ranks: vec![0; self.count],
                 labels: vec![None],
+                kind: UnprojectAxisKind::None,
+                is_list: false,
+                rank_bounds: vec![None],
+                numeric_scale: None,
+                day_ordinals: vec![None],
             });
         }
+        let mut is_list = false;
         let mut values: Vec<_> = match self.columns.get(key) {
             Some((_, column @ FacetColumn::NumericF32 { .. })) => {
                 let values = self.numeric(column)?;
@@ -292,21 +313,27 @@ impl<'a> Facets<'a> {
                     .map(|value| value.and_then(local_day))
                     .collect()
             }
-            Some((_, column)) => self
-                .attachments
-                .categorical(column)?
-                .into_iter()
-                .map(|value| {
-                    value.and_then(|value| {
-                        if key == CREATED_AT {
-                            if let Ok(seconds) = value.parse::<f64>() {
-                                return local_day(seconds);
+            Some((_, column)) => {
+                is_list = matches!(
+                    column,
+                    FacetColumn::Categorical { is_list: true, .. }
+                        | FacetColumn::CategoricalInline { is_list: true, .. }
+                );
+                self.attachments
+                    .categorical(column)?
+                    .into_iter()
+                    .map(|value| {
+                        value.and_then(|value| {
+                            if key == CREATED_AT {
+                                if let Ok(seconds) = value.parse::<f64>() {
+                                    return local_day(seconds);
+                                }
                             }
-                        }
-                        Some(value.to_owned())
+                            Some(value.to_owned())
+                        })
                     })
-                })
-                .collect(),
+                    .collect()
+            }
             None if key == MEDIA_LENGTH => {
                 let duration = match self.columns.get(DURATION) {
                     Some((_, column @ FacetColumn::NumericF32 { .. })) => self
@@ -337,7 +364,14 @@ impl<'a> Facets<'a> {
                 }
             }
         }
-        Ok(rank_values(values, key == MEDIA_LENGTH))
+        let kind = if key == MEDIA_LENGTH {
+            UnprojectAxisKind::MediaLength
+        } else if key == CREATED_AT {
+            UnprojectAxisKind::TimestampDay
+        } else {
+            UnprojectAxisKind::Categorical
+        };
+        Ok(rank_values(values, kind, is_list))
     }
 
     fn numeric(&self, column: &FacetColumn) -> Result<Vec<Option<f32>>> {
@@ -411,7 +445,39 @@ fn natural_cmp(mut left: &str, mut right: &str) -> Ordering {
     left.cmp(right)
 }
 
-fn rank_values(values: Vec<Option<String>>, media_length: bool) -> Axis {
+fn media_length_bounds(label: &str) -> Option<[Option<f64>; 2]> {
+    let mut low = 0.0_f64;
+    for &(upper, bucket_label) in &LENGTH_BUCKETS {
+        if bucket_label == label {
+            let high = upper.is_finite().then_some(upper);
+            return Some([Some(low), high]);
+        }
+        low = upper;
+    }
+    None
+}
+
+pub(crate) fn parse_iso_day_ordinal(text: &str) -> Option<i64> {
+    let mut parts = text.split('-');
+    let year = parts.next()?.parse::<i32>().ok()?;
+    let month = parts.next()?.parse::<u8>().ok()?;
+    let day = parts.next()?.parse::<u8>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let month = Month::try_from(month).ok()?;
+    let date = Date::from_calendar_date(year, month, day).ok()?;
+    Some(i64::from(date.to_julian_day()))
+}
+
+pub(crate) fn format_iso_day_ordinal(ordinal: i64) -> Option<String> {
+    let julian = i32::try_from(ordinal).ok()?;
+    let date = Date::from_julian_day(julian).ok()?;
+    Some(date.to_string())
+}
+
+fn rank_values(values: Vec<Option<String>>, kind: UnprojectAxisKind, is_list: bool) -> Axis {
+    let media_length = kind == UnprojectAxisKind::MediaLength;
     let observed: BTreeSet<_> = values.iter().flatten().map(String::as_str).collect();
     let mut labels: Vec<_> = if media_length && !observed.is_empty() {
         LENGTH_BUCKETS.iter().map(|(_, label)| *label).collect()
@@ -435,12 +501,40 @@ fn rank_values(values: Vec<Option<String>>, media_length: bool) -> Axis {
         .iter()
         .map(|value| value.as_deref().map_or(0, |label| by_label[label]))
         .collect();
-    let labels = has_missing
+    let labels: Vec<Option<String>> = has_missing
         .then_some(None)
         .into_iter()
         .chain(labels.into_iter().map(|label| Some(label.to_owned())))
         .collect();
-    Axis { ranks, labels }
+    let rank_bounds = labels
+        .iter()
+        .map(|label| {
+            if media_length {
+                label.as_deref().and_then(media_length_bounds)
+            } else {
+                None
+            }
+        })
+        .collect();
+    let day_ordinals = labels
+        .iter()
+        .map(|label| {
+            if kind == UnprojectAxisKind::TimestampDay {
+                label.as_deref().and_then(parse_iso_day_ordinal)
+            } else {
+                None
+            }
+        })
+        .collect();
+    Axis {
+        ranks,
+        labels,
+        kind,
+        is_list,
+        rank_bounds,
+        numeric_scale: None,
+        day_ordinals,
+    }
 }
 
 fn numeric_buckets<T>(values: &[Option<T>], count: usize) -> Axis
@@ -449,7 +543,9 @@ where
 {
     let mut finite = values.iter().flatten().copied();
     let Some(first) = finite.next() else {
-        return rank_values(vec![None; values.len()], false);
+        let mut axis = rank_values(vec![None; values.len()], UnprojectAxisKind::Numeric, false);
+        axis.numeric_scale = None;
+        return axis;
     };
     let (min, max) = finite.fold((first, first), |(min, max), value| {
         (
@@ -458,13 +554,26 @@ where
         )
     });
     if min == max {
-        return rank_values(
+        let scalar: f64 = min.into();
+        let mut axis = rank_values(
             values
                 .iter()
                 .map(|value| value.map(|_| min.to_string()))
                 .collect(),
+            UnprojectAxisKind::Numeric,
             false,
         );
+        axis.numeric_scale = Some(NumericScale {
+            min: scalar,
+            max: scalar,
+            width: 0.0,
+        });
+        axis.rank_bounds = axis
+            .labels
+            .iter()
+            .map(|label| label.as_ref().map(|_| [Some(scalar), Some(scalar)]))
+            .collect();
+        return axis;
     }
 
     let min = min.into();
@@ -490,12 +599,10 @@ where
         .collect();
     let occupied: BTreeSet<_> = indices.iter().flatten().copied().collect();
     let mut ranks = vec![0; count];
-    let mut labels: Vec<_> = indices
-        .iter()
-        .any(Option::is_none)
-        .then_some(None)
-        .into_iter()
-        .collect();
+    let has_missing = indices.iter().any(Option::is_none);
+    let mut labels: Vec<_> = has_missing.then_some(None).into_iter().collect();
+    let mut rank_bounds: Vec<Option<[Option<f64>; 2]>> =
+        has_missing.then_some(None).into_iter().collect();
     for index in occupied {
         ranks[index] = labels.len() as u32;
         let close = if index + 1 == count { ']' } else { ')' };
@@ -504,13 +611,20 @@ where
             format_bound(bounds[index], width),
             format_bound(bounds[index + 1], width)
         )));
+        rank_bounds.push(Some([Some(bounds[index]), Some(bounds[index + 1])]));
     }
+    let day_ordinals = vec![None; labels.len()];
     Axis {
         ranks: indices
             .into_iter()
             .map(|index| index.map_or(0, |index| ranks[index]))
             .collect(),
         labels,
+        kind: UnprojectAxisKind::Numeric,
+        is_list: false,
+        rank_bounds,
+        numeric_scale: Some(NumericScale { min, max, width }),
+        day_ordinals,
     }
 }
 

@@ -3,13 +3,15 @@ use std::hash::{Hash, Hasher};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use spatial_pca::{LayoutSpaceId, PcaFrame};
+use spatial_pca::{LayoutSpaceId, LinearConstraint, PcaFrame};
 use spatial_plugin_protocol::{
     LayoutPointOutput, LayoutProjectParams, LayoutProjectResult, LayoutScore, LayoutScores,
-    ScoreAxisPolicy,
+    LayoutUnprojectParams, LayoutUnprojectResult, NeighborMetric, NullspacePrior, RpcError,
+    ScoreAxisPolicy, UnprojectAxisPole, UnprojectEmbeddingResult, UnprojectNeighbor,
+    MAX_UNPROJECT_K,
 };
 use spatial_sdk::api::{PanelLayoutHint, ProjectionPoint, StatLine};
-use spatial_sdk::{AttachmentMap, CancelToken, LayoutHandler, PluginContext, Result};
+use spatial_sdk::{rpc_failure, AttachmentMap, CancelToken, LayoutHandler, PluginContext, Result};
 
 use crate::panel::{Axis, Controls, Mode, SearchMode};
 use crate::store::{distinct_space, lock_cancellable, similarity, Space, Vector};
@@ -18,6 +20,11 @@ use crate::{Embeddings, Runtime};
 const CUBE_EXTENT: f64 = 12.0;
 const PCA_BOOTSTRAP: usize = 64;
 const CACHED_BASES: usize = 8;
+const CACHED_FRAMES: usize = 4;
+const KNN_WEIGHT_EPS: f64 = 0.25;
+const CELL_OCCUPIED_RADIUS_CUBE: f32 = 0.75;
+const LOCAL_KNN_PRIOR_RADIUS_FACTOR: f32 = 2.5;
+const LINEAR_RIDGE: f64 = 1e-4;
 
 type Cohort = Vec<(u64, Arc<Vector>)>;
 
@@ -25,6 +32,7 @@ type Cohort = Vec<(u64, Arc<Vector>)>;
 pub(crate) struct LayoutState {
     next_basis: u64,
     fits: VecDeque<Baseline>,
+    frames: VecDeque<CachedEmbeddingFrame>,
 }
 
 struct Baseline {
@@ -36,8 +44,204 @@ struct Baseline {
 
 struct Fitted {
     id: u64,
-    frame: PcaFrame,
+    frame: Arc<PcaFrame>,
     cohort: Vec<Arc<Vector>>,
+}
+
+#[derive(Clone)]
+struct CachedEmbeddingFrame {
+    session: u64,
+    frame_id: String,
+    projection_seq: u64,
+    space: Space,
+    projection_mode: String,
+    controls_scale: f64,
+    pca_frame: Option<Arc<PcaFrame>>,
+    cohort_mean: Vec<f64>,
+    axis_specs: [AxisInverseSpec; 3],
+    axis_labels: [Option<String>; 3],
+    axis_descriptions: [String; 3],
+    axis_poles: Vec<AxisPoleSpec>,
+    approximate_axes: bool,
+    uses_cube_extent_hull: bool,
+    items: Vec<ProjectedEmbeddingItem>,
+    all_points: Vec<LayoutPointOutput>,
+}
+
+#[derive(Clone)]
+struct ProjectedEmbeddingItem {
+    item_id: u64,
+    position_cube: [f32; 3],
+    vector: Arc<Vector>,
+}
+
+#[derive(Clone)]
+struct AxisPoleSpec {
+    axis: u8,
+    negative: String,
+    positive: String,
+    norm_divisor: f64,
+}
+
+#[derive(Clone)]
+enum AxisInverseSpec {
+    Pc {
+        vector: Vec<f64>,
+        mean_dot: f64,
+        factor: f64,
+    },
+    TextLinear {
+        vector: Vec<f64>,
+        factor: f64,
+    },
+    NativeSinglePole {
+        prompt: String,
+        sign: f64,
+        vector: Option<Arc<Vector>>,
+        scale: f64,
+    },
+    SearchPlace {
+        prompt: String,
+        vector: Option<Arc<Vector>>,
+        scale: f64,
+    },
+    Unset,
+}
+
+impl AxisInverseSpec {
+    fn is_active(&self) -> bool {
+        match self {
+            Self::Pc { factor, .. } => factor.abs() > 1e-12,
+            Self::TextLinear { vector, factor } => {
+                factor.abs() > 1e-12 && vector.iter().map(|v| v * v).sum::<f64>() > 1e-12
+            }
+            Self::NativeSinglePole { vector, scale, .. }
+            | Self::SearchPlace { vector, scale, .. } => vector.is_some() && scale.abs() > 1e-12,
+            Self::Unset => false,
+        }
+    }
+
+    fn constraint(&self, coord: f64) -> Option<(Vec<f64>, f64)> {
+        match self {
+            Self::Pc {
+                vector,
+                mean_dot,
+                factor,
+            } if factor.abs() > 1e-12 => Some((vector.clone(), mean_dot + coord / factor)),
+            Self::TextLinear { vector, factor }
+                if factor.abs() > 1e-12 && vector.iter().map(|v| v * v).sum::<f64>() > 1e-12 =>
+            {
+                Some((vector.clone(), coord / factor))
+            }
+            Self::NativeSinglePole {
+                sign,
+                vector: Some(vec),
+                scale,
+                ..
+            } if scale.abs() > 1e-12 => {
+                let target = 2.0 * sign * coord / (scale * CUBE_EXTENT) - 1.0;
+                Some((vec.to_f64(), target))
+            }
+            Self::SearchPlace {
+                vector: Some(vec),
+                scale,
+                ..
+            } if scale.abs() > 1e-12 => {
+                let target = coord / (scale * CUBE_EXTENT);
+                Some((vec.to_f64(), target))
+            }
+            _ => None,
+        }
+    }
+
+    fn forward_coord(&self, unit_v: &[f64]) -> Option<f64> {
+        match self {
+            Self::Pc {
+                vector,
+                mean_dot,
+                factor,
+            } if factor.abs() > 1e-12 => Some(factor * (dot_f64(vector, unit_v) - mean_dot)),
+            Self::TextLinear { vector, factor }
+                if factor.abs() > 1e-12 && vector.iter().map(|v| v * v).sum::<f64>() > 1e-12 =>
+            {
+                Some(factor * dot_f64(vector, unit_v))
+            }
+            Self::NativeSinglePole {
+                sign,
+                vector: Some(vec),
+                scale,
+                ..
+            } if scale.abs() > 1e-12 => {
+                let cos = dot_f64(&vec.to_f64(), unit_v);
+                Some(scale * CUBE_EXTENT * sign * (cos + 1.0) * 0.5)
+            }
+            Self::SearchPlace {
+                vector: Some(vec),
+                scale,
+                ..
+            } if scale.abs() > 1e-12 => {
+                let cos = dot_f64(&vec.to_f64(), unit_v);
+                Some(scale * CUBE_EXTENT * cos)
+            }
+            _ => None,
+        }
+    }
+
+    fn max_abs_coord(&self) -> Option<f64> {
+        match self {
+            Self::TextLinear { vector, factor } if factor.abs() > 1e-12 => {
+                let norm = vector.iter().map(|v| v * v).sum::<f64>().sqrt();
+                (norm > 1e-12).then_some(factor.abs() * norm)
+            }
+            Self::NativeSinglePole {
+                vector: Some(_),
+                scale,
+                ..
+            }
+            | Self::SearchPlace {
+                vector: Some(_),
+                scale,
+                ..
+            } if scale.abs() > 1e-12 => Some(scale.abs() * CUBE_EXTENT),
+            Self::Pc {
+                vector,
+                mean_dot,
+                factor,
+            } if factor.abs() > 1e-12 => {
+                let norm = vector.iter().map(|v| v * v).sum::<f64>().sqrt();
+                Some(factor.abs() * (norm + mean_dot.abs()))
+            }
+            _ => None,
+        }
+    }
+
+    fn missing_prompt(&self) -> Option<&str> {
+        match self {
+            Self::NativeSinglePole {
+                prompt,
+                vector: None,
+                ..
+            }
+            | Self::SearchPlace {
+                prompt,
+                vector: None,
+                ..
+            } if !prompt.is_empty() => Some(prompt.as_str()),
+            _ => None,
+        }
+    }
+
+    fn fill_prompt_vector(&mut self, prompt_key: &str, vec: &Arc<Vector>) {
+        match self {
+            Self::NativeSinglePole { prompt, vector, .. }
+            | Self::SearchPlace { prompt, vector, .. }
+                if vector.is_none() && prompt == prompt_key =>
+            {
+                *vector = Some(Arc::clone(vec));
+            }
+            _ => {}
+        }
+    }
 }
 
 impl LayoutHandler for Embeddings {
@@ -50,6 +254,21 @@ impl LayoutHandler for Embeddings {
     ) -> Result<LayoutProjectResult> {
         anyhow::ensure!(params.layout_id == "embeddings", "Unknown layout");
         project(&self.runtime(), ctx, cancel, params)
+    }
+
+    fn unproject(
+        &self,
+        ctx: &PluginContext,
+        cancel: &CancelToken,
+        params: LayoutUnprojectParams,
+    ) -> Result<LayoutUnprojectResult> {
+        if params.layout_id != "embeddings" {
+            return Err(rpc_failure(
+                RpcError::INVALID_PARAMS,
+                format!("unknown embeddings layout '{}'", params.layout_id),
+            ));
+        }
+        unproject(&self.runtime(), ctx, cancel, params)
     }
 }
 
@@ -179,10 +398,11 @@ fn project(
             query_token.check()
         })?
     };
-    let frame = fit.as_ref().map(|fit| &fit.frame);
+    let frame = fit.as_ref().map(|fit| fit.frame.as_ref());
     let controls = Controls::read(&params.control_values, frame);
     let mut result = LayoutProjectResult {
         frame_id: frame_id(&params, fit.as_deref(), &controls),
+        projection_seq: params.projection_seq,
         score_axis: ScoreAxisPolicy::ZOverride,
         layout_hint: PanelLayoutHint::Wide,
         error: controls.error.clone(),
@@ -388,15 +608,6 @@ fn project(
         (0..cohort.len()).collect::<Vec<_>>()
     };
 
-    let extent = if let Some(fit) = &fit {
-        if controls.mode == Mode::Pca {
-            [0.0; 3]
-        } else {
-            axes.fit_extents(&fit.cohort, cancel)?
-        }
-    } else {
-        [0.0; 3]
-    };
     let displayed_query = query.filter(|_| placed_search);
     let mut labels = axes.labels.clone();
     let mut poles = axes.poles.clone();
@@ -406,41 +617,131 @@ fn project(
     }
 
     let limit = params.limit;
+    let total = selected.len() + usize::from(displayed_query.is_some());
+    let skip_items = params
+        .offset
+        .saturating_sub(usize::from(displayed_query.is_some()));
+
+    #[cfg(unix)]
+    let native_search_active = native.is_some();
+    #[cfg(not(unix))]
+    let native_search_active = false;
+
+    // Serve subsequent slices (`offset > 0`) directly from cached full cohort
+    // before computing fit extents, when available for the same `(session, frame_id, projection_seq)`.
+    let cached_slice = if params.offset > 0 && params.projection_seq != 0 {
+        let layout = runtime.layout.lock().unwrap();
+        layout.slice_cached_points(
+            params.session,
+            &result.frame_id,
+            params.projection_seq,
+            skip_items,
+            limit,
+        )
+    } else {
+        None
+    };
+
+    let extent = if cached_slice.is_some() {
+        [0.0; 3]
+    } else if let Some(fit) = &fit {
+        if controls.mode == Mode::Pca {
+            [0.0; 3]
+        } else {
+            axes.fit_extents(&fit.cohort, cancel)?
+        }
+    } else {
+        [0.0; 3]
+    };
+
     if let Some(query) = displayed_query.filter(|_| params.offset == 0 && limit > 0) {
         let mut position = axes.position(query, extent, None)?;
         position[2] = CUBE_EXTENT * controls.scale;
         result.synthetic_points.push(marker(position, &labels));
     }
+    let take_items = limit.saturating_sub(result.synthetic_points.len());
 
-    let total = selected.len() + usize::from(displayed_query.is_some());
-    let mut points = Vec::new();
-    for index in selected
-        .into_iter()
-        .skip(
-            params
-                .offset
-                .saturating_sub(usize::from(displayed_query.is_some())),
-        )
-        .take(limit.saturating_sub(result.synthetic_points.len()))
-    {
-        cancel.check()?;
-        query_token.check()?;
-        let (id, vector) = &cohort[index];
-        let native_row = native_poles
-            .as_ref()
-            .and_then(|poles| poles.rows.get(id).map(Vec::as_slice));
-        let mut position = axes.position(vector, extent, native_row)?;
-        if placed_search {
-            position[2] = CUBE_EXTENT * controls.scale * (2.0 * f64::from(scores[id].score) - 1.0);
+    let points = if let Some(points) = cached_slice {
+        points
+    } else if params.offset == 0 && can_project && selected_space.is_some() {
+        let mut all_points = Vec::with_capacity(selected.len());
+        let mut projected_items = Vec::with_capacity(selected.len());
+        for index in selected {
+            cancel.check()?;
+            query_token.check()?;
+            let (id, vector) = &cohort[index];
+            let native_row = native_poles
+                .as_ref()
+                .and_then(|poles| poles.rows.get(id).map(Vec::as_slice));
+            let mut position = axes.position(vector, extent, native_row)?;
+            if placed_search {
+                position[2] =
+                    CUBE_EXTENT * controls.scale * (2.0 * f64::from(scores[id].score) - 1.0);
+            }
+            let pos_f32 = position.map(|coord| coord as f32);
+            projected_items.push(ProjectedEmbeddingItem {
+                item_id: *id,
+                position_cube: pos_f32,
+                vector: Arc::clone(vector),
+            });
+            all_points.push(LayoutPointOutput {
+                item_id: *id,
+                position: pos_f32,
+                group: None,
+                coordinate_labels: coordinate_labels(position, &labels),
+                mutable_position: placed_search || frame.is_none(),
+            });
         }
-        points.push(LayoutPointOutput {
-            item_id: *id,
-            position: position.map(|coord| coord as f32),
-            group: None,
-            coordinate_labels: coordinate_labels(position, &labels),
-            mutable_position: placed_search || frame.is_none(),
-        });
-    }
+        let space = selected_space.clone().expect("checked selected_space");
+        let cached_frame = build_cached_embedding_frame(
+            params.session,
+            result.frame_id.clone(),
+            params.projection_seq,
+            space,
+            &controls,
+            fit.as_ref().map(|f| Arc::clone(&f.frame)),
+            &axes,
+            extent,
+            &embeddings,
+            placed_search,
+            native_search_active,
+            &labels,
+            &poles,
+            projected_items,
+            all_points.clone(),
+        );
+        {
+            let mut layout = lock_cancellable(&runtime.layout, || {
+                cancel.check()?;
+                query_token.check()
+            })?;
+            layout.insert_frame(cached_frame);
+        }
+        all_points.into_iter().take(take_items).collect()
+    } else {
+        let mut points = Vec::new();
+        for index in selected.into_iter().skip(skip_items).take(take_items) {
+            cancel.check()?;
+            query_token.check()?;
+            let (id, vector) = &cohort[index];
+            let native_row = native_poles
+                .as_ref()
+                .and_then(|poles| poles.rows.get(id).map(Vec::as_slice));
+            let mut position = axes.position(vector, extent, native_row)?;
+            if placed_search {
+                position[2] =
+                    CUBE_EXTENT * controls.scale * (2.0 * f64::from(scores[id].score) - 1.0);
+            }
+            points.push(LayoutPointOutput {
+                item_id: *id,
+                position: position.map(|coord| coord as f32),
+                group: None,
+                coordinate_labels: coordinate_labels(position, &labels),
+                mutable_position: placed_search || frame.is_none(),
+            });
+        }
+        points
+    };
 
     let shown = points.len() + result.synthetic_points.len();
     result.summary = format!("{}  {shown} pts", controls.label());
@@ -704,7 +1005,117 @@ impl Fitted {
             &vectors,
         )?;
         let cohort = items.iter().map(|(_, vector)| Arc::clone(vector)).collect();
-        Ok(Self { id, frame, cohort })
+        Ok(Self {
+            id,
+            frame: Arc::new(frame),
+            cohort,
+        })
+    }
+}
+
+impl LayoutState {
+    fn insert_frame(&mut self, frame: CachedEmbeddingFrame) {
+        if let Some(pos) = self.frames.iter().position(|existing| {
+            existing.session == frame.session
+                && existing.frame_id == frame.frame_id
+                && (frame.projection_seq == 0 || existing.projection_seq == frame.projection_seq)
+        }) {
+            self.frames.remove(pos);
+        } else if self.frames.len() >= CACHED_FRAMES {
+            self.frames.pop_front();
+        }
+        self.frames.push_back(frame);
+    }
+
+    fn slice_cached_points(
+        &self,
+        session: u64,
+        frame_id: &str,
+        projection_seq: u64,
+        skip: usize,
+        take: usize,
+    ) -> Option<Vec<LayoutPointOutput>> {
+        let frame = self.frames.iter().rev().find(|f| {
+            f.session == session && f.frame_id == frame_id && f.projection_seq == projection_seq
+        })?;
+        Some(
+            frame
+                .all_points
+                .iter()
+                .skip(skip)
+                .take(take)
+                .cloned()
+                .collect(),
+        )
+    }
+
+    fn lookup_frame(
+        &mut self,
+        session: u64,
+        frame_id: &str,
+        projection_seq: u64,
+    ) -> Result<CachedEmbeddingFrame> {
+        if projection_seq != 0 {
+            if let Some(pos) = self.frames.iter().rposition(|f| {
+                f.session == session
+                    && f.frame_id == frame_id
+                    && (f.projection_seq == projection_seq || f.projection_seq == 0)
+            }) {
+                let frame = self.frames.remove(pos).expect("matched frame");
+                self.frames.push_back(frame.clone());
+                return Ok(frame);
+            }
+            if self
+                .frames
+                .iter()
+                .any(|f| f.session == session && f.frame_id == frame_id)
+            {
+                return Err(rpc_failure(
+                    RpcError::STALE_COORD_REVISION,
+                    format!("stale projection_seq {projection_seq} for frame {frame_id}"),
+                ));
+            }
+            return Err(rpc_failure(
+                RpcError::FRAME_NOT_CACHED,
+                format!("embeddings frame '{frame_id}' is not cached"),
+            ));
+        }
+
+        if let Some(pos) = self
+            .frames
+            .iter()
+            .rposition(|f| f.session == session && f.frame_id == frame_id)
+        {
+            let frame = self.frames.remove(pos).expect("matched frame");
+            self.frames.push_back(frame.clone());
+            return Ok(frame);
+        }
+
+        Err(rpc_failure(
+            RpcError::FRAME_NOT_CACHED,
+            format!("embeddings frame '{frame_id}' is not cached"),
+        ))
+    }
+
+    #[cfg(unix)]
+    fn cache_resolved_prompts(
+        &mut self,
+        session: u64,
+        frame_id: &str,
+        projection_seq: u64,
+        resolved: &[(String, Arc<Vector>)],
+    ) {
+        if let Some(frame) = self.frames.iter_mut().rev().find(|f| {
+            f.session == session
+                && f.frame_id == frame_id
+                && (projection_seq == 0 || f.projection_seq == projection_seq)
+        }) {
+            for (prompt, vec) in resolved {
+                for spec in &mut frame.axis_specs {
+                    spec.fill_prompt_vector(prompt, vec);
+                }
+            }
+        }
     }
 }
 
@@ -712,6 +1123,26 @@ fn frame_id(params: &LayoutProjectParams, fit: Option<&Fitted>, controls: &Contr
     let mut hash = DefaultHasher::new();
     params.catalog_id.hash(&mut hash);
     controls.mode.hash(&mut hash);
+    controls.scale.to_bits().hash(&mut hash);
+    // Highlight mode colors points without moving coordinates (and legacy callers
+    // with `projection_seq == 0` expect Place mode to keep the base frame_id while
+    // updating the cached frame in place). Sequenced projections (`projection_seq > 0`)
+    // fold active Filter/Place search state into `frame_id` so coordinate-altering
+    // search changes are strictly fenced for `layout.unproject`.
+    if params.projection_seq > 0
+        && controls.search_mode != SearchMode::Highlight
+        && !controls.query.is_empty()
+    {
+        let search_mode_tag: u8 = match controls.search_mode {
+            SearchMode::Highlight => 0,
+            SearchMode::Filter => 1,
+            SearchMode::Place => 2,
+        };
+        search_mode_tag.hash(&mut hash);
+        controls.query.hash(&mut hash);
+        controls.threshold.to_bits().hash(&mut hash);
+        controls.top_k.hash(&mut hash);
+    }
     if let Some(fit) = fit {
         fit.frame.layout_space_id.model_id.hash(&mut hash);
         fit.frame.scale.to_bits().hash(&mut hash);
@@ -961,6 +1392,669 @@ fn marker(position: [f64; 3], labels: &[Option<String>; 3]) -> ProjectionPoint {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn build_cached_embedding_frame(
+    session: u64,
+    frame_id: String,
+    projection_seq: u64,
+    space: Space,
+    controls: &Controls,
+    pca_frame: Option<Arc<PcaFrame>>,
+    axes: &ProjectionAxes<'_>,
+    extent: [f64; 3],
+    embeddings: &BTreeMap<String, Arc<Vector>>,
+    placed_search: bool,
+    native_search_active: bool,
+    labels: &[Option<String>; 3],
+    poles: &[Option<[String; 2]>; 3],
+    items: Vec<ProjectedEmbeddingItem>,
+    all_points: Vec<LayoutPointOutput>,
+) -> CachedEmbeddingFrame {
+    let dim = space.dim;
+    let lookup_arc = |text: &str| embeddings.get(text).filter(|v| v.space == space).cloned();
+
+    let mut approximate_axes = placed_search && native_search_active;
+    let mut uses_cube_extent_hull = pca_frame.is_some() || placed_search;
+    let mut axis_poles = Vec::new();
+
+    let axis_specs = std::array::from_fn(|axis| {
+        if placed_search && axis == 2 {
+            return AxisInverseSpec::SearchPlace {
+                prompt: controls.query.clone(),
+                vector: lookup_arc(&controls.query),
+                scale: controls.scale,
+            };
+        }
+
+        match axes.source[axis] {
+            ProjectionAxis::Pc(pc) => {
+                if let Some(pca) = &pca_frame {
+                    if let Some(vector) = pca.component_vector(pc) {
+                        let mean_dot = dot_f64(&vector, &pca.mean);
+                        let factor = if extent[axis] > 0.0 {
+                            controls.scale * CUBE_EXTENT * pca.scale / extent[axis]
+                        } else {
+                            controls.scale * pca.scale
+                        };
+                        return AxisInverseSpec::Pc {
+                            vector,
+                            mean_dot,
+                            factor,
+                        };
+                    }
+                }
+                AxisInverseSpec::Unset
+            }
+            ProjectionAxis::Text {
+                negative,
+                positive,
+                native,
+            } => {
+                let (neg_text, pos_text) = poles[axis]
+                    .as_ref()
+                    .map(|p| (p[0].clone(), p[1].clone()))
+                    .unwrap_or_default();
+                if let Some((_, sign)) = native {
+                    approximate_axes = true;
+                    uses_cube_extent_hull = true;
+                    let sign_f64 = f64::from(sign);
+                    let prompt = if sign > 0.0 {
+                        pos_text.clone()
+                    } else {
+                        neg_text.clone()
+                    };
+                    let vector = lookup_arc(&prompt);
+                    axis_poles.push(AxisPoleSpec {
+                        axis: axis as u8,
+                        negative: neg_text,
+                        positive: pos_text,
+                        norm_divisor: controls.scale * CUBE_EXTENT,
+                    });
+                    AxisInverseSpec::NativeSinglePole {
+                        prompt,
+                        sign: sign_f64,
+                        vector,
+                        scale: controls.scale,
+                    }
+                } else {
+                    let mut w = vec![0.0; dim];
+                    if let Some(pos_vec) = positive {
+                        for (dst, &v) in w.iter_mut().zip(&pos_vec.values) {
+                            *dst += f64::from(v);
+                        }
+                    }
+                    if let Some(neg_vec) = negative {
+                        for (dst, &v) in w.iter_mut().zip(&neg_vec.values) {
+                            *dst -= f64::from(v);
+                        }
+                    }
+                    let factor = if extent[axis] > 0.0 {
+                        uses_cube_extent_hull = true;
+                        controls.scale * CUBE_EXTENT / extent[axis]
+                    } else {
+                        // Active even when fit.is_none() (`extent == 0.0`)!
+                        controls.scale
+                    };
+                    let norm_divisor = if extent[axis] > 0.0 {
+                        controls.scale * CUBE_EXTENT
+                    } else {
+                        controls.scale
+                    };
+                    axis_poles.push(AxisPoleSpec {
+                        axis: axis as u8,
+                        negative: neg_text,
+                        positive: pos_text,
+                        norm_divisor,
+                    });
+                    AxisInverseSpec::TextLinear { vector: w, factor }
+                }
+            }
+            ProjectionAxis::Unset => AxisInverseSpec::Unset,
+        }
+    });
+
+    let cohort_mean = if let Some(pca) = &pca_frame {
+        pca.mean.clone()
+    } else if !items.is_empty() {
+        let mut mean = vec![0.0; dim];
+        for item in &items {
+            for (dst, &v) in mean.iter_mut().zip(&item.vector.values) {
+                *dst += f64::from(v);
+            }
+        }
+        let inv = 1.0 / items.len() as f64;
+        for v in &mut mean {
+            *v *= inv;
+        }
+        mean
+    } else {
+        vec![0.0; dim]
+    };
+
+    let projection_mode = if placed_search {
+        "search_place"
+    } else {
+        match controls.mode {
+            Mode::Pca => "pca",
+            Mode::Pick => "pick",
+            Mode::Text => "text",
+        }
+    }
+    .to_owned();
+
+    let axis_descriptions =
+        std::array::from_fn(|axis| labels[axis].clone().unwrap_or_else(|| "Unset".to_owned()));
+
+    CachedEmbeddingFrame {
+        session,
+        frame_id,
+        projection_seq,
+        space,
+        projection_mode,
+        controls_scale: controls.scale,
+        pca_frame,
+        cohort_mean,
+        axis_specs,
+        axis_labels: labels.clone(),
+        axis_descriptions,
+        axis_poles,
+        approximate_axes,
+        uses_cube_extent_hull,
+        items,
+        all_points,
+    }
+}
+
+fn unproject(
+    runtime: &Runtime,
+    ctx: &PluginContext,
+    cancel: &CancelToken,
+    params: LayoutUnprojectParams,
+) -> Result<LayoutUnprojectResult> {
+    if !params.position_cube.iter().all(|v| v.is_finite()) {
+        return Err(rpc_failure(
+            RpcError::INVALID_PARAMS,
+            "position_cube must contain only finite floats",
+        ));
+    }
+    cancel.check()?;
+
+    let mut frame = {
+        let mut layout = lock_cancellable(&runtime.layout, || cancel.check())?;
+        layout.lookup_frame(params.session, &params.frame_id, params.projection_seq)?
+    };
+
+    // Lazily fetch missing native single-pole / search-place text embeddings on demand.
+    #[cfg(unix)]
+    {
+        let mut missing_prompts: Vec<String> = Vec::new();
+        for spec in &frame.axis_specs {
+            if let Some(prompt) = spec.missing_prompt() {
+                if !missing_prompts.iter().any(|p| p == prompt) {
+                    missing_prompts.push(prompt.to_owned());
+                }
+            }
+        }
+        if !missing_prompts.is_empty() {
+            let scope = crate::client::Scope {
+                cancel,
+                superseded: None,
+            };
+            match runtime.daemon.text(ctx, &scope, &missing_prompts) {
+                Ok(vectors) => {
+                    let resolved: Vec<(String, Arc<Vector>)> = missing_prompts
+                        .into_iter()
+                        .zip(vectors)
+                        .filter(|(_, vec)| vec.space == frame.space)
+                        .collect();
+                    if !resolved.is_empty() {
+                        for (prompt, vec) in &resolved {
+                            for spec in &mut frame.axis_specs {
+                                spec.fill_prompt_vector(prompt, vec);
+                            }
+                        }
+                        if let Ok(mut layout) = runtime.layout.lock() {
+                            layout.cache_resolved_prompts(
+                                params.session,
+                                &params.frame_id,
+                                params.projection_seq,
+                                &resolved,
+                            );
+                        }
+                    }
+                }
+                Err(_) => {
+                    cancel.check()?;
+                    // Leave missing axis constraints unset gracefully when daemon is unavailable.
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = ctx;
+
+    unproject_cached_frame(&frame, &params, cancel)
+}
+
+fn unproject_cached_frame(
+    frame: &CachedEmbeddingFrame,
+    params: &LayoutUnprojectParams,
+    cancel: &CancelToken,
+) -> Result<LayoutUnprojectResult> {
+    let dim = frame.space.dim;
+    let query_pos = params.position_cube;
+    let k = params.k.min(MAX_UNPROJECT_K) as usize;
+
+    // 1. Scan 3D cube distances across the full cached cohort once (for cell occupancy,
+    //    LocalKnn nullspace prior, degenerate fallback, and Cube3d/Hybrid kNN).
+    let mut dists_3d: Vec<(f32, usize)> = Vec::with_capacity(frame.items.len());
+    let mut cell_item_count = 0usize;
+    for (idx, item) in frame.items.iter().enumerate() {
+        if idx % 4096 == 0 {
+            cancel.check()?;
+        }
+        let d = dist3(item.position_cube, query_pos);
+        if d < CELL_OCCUPIED_RADIUS_CUBE {
+            cell_item_count += 1;
+        }
+        dists_3d.push((d, idx));
+    }
+    dists_3d.sort_by(|a, b| {
+        a.0.total_cmp(&b.0)
+            .then_with(|| frame.items[a.1].item_id.cmp(&frame.items[b.1].item_id))
+    });
+
+    // 2. Choose nullspace prior (`LocalKnn` within 2.5 * scale cubes, else `CohortMean`).
+    let prior_radius = (LOCAL_KNN_PRIOR_RADIUS_FACTOR * frame.controls_scale as f32).max(0.5);
+    let prior_k = k.max(8);
+    let (nullspace_prior_used, prior) = if params.nullspace_prior == NullspacePrior::LocalKnn
+        && dists_3d
+            .first()
+            .is_some_and(|&(d, _)| d.is_finite() && d <= prior_radius)
+    {
+        let centroid = weighted_knn_centroid(&frame.items, &dists_3d, prior_k, dim);
+        (NullspacePrior::LocalKnn, centroid)
+    } else {
+        (NullspacePrior::CohortMean, frame.cohort_mean.clone())
+    };
+
+    // 3. Solve linear constraints with exact sphere-constrained unit-vector projection!
+    // Guard against f32 overflow on `query_pos / controls_scale`: fall through to the pure f64 solver.
+    let unscaled_pca = frame.pca_frame.as_ref().and_then(|pca| {
+        if frame.projection_mode == "pca"
+            && nullspace_prior_used == NullspacePrior::CohortMean
+            && frame.controls_scale.abs() > 1e-12
+        {
+            let unscaled = [
+                (f64::from(query_pos[0]) / frame.controls_scale) as f32,
+                (f64::from(query_pos[1]) / frame.controls_scale) as f32,
+                (f64::from(query_pos[2]) / frame.controls_scale) as f32,
+            ];
+            unscaled
+                .iter()
+                .all(|v| v.is_finite())
+                .then_some((pca, unscaled))
+        } else {
+            None
+        }
+    });
+    let inv = if let Some((pca, unscaled)) = unscaled_pca {
+        pca.inverse_transform_3d(unscaled)?
+    } else {
+        let mut built: Vec<(Vec<f64>, f64)> = Vec::with_capacity(3);
+        for (spec, &coord) in frame.axis_specs.iter().zip(&query_pos) {
+            if let Some(pair) = spec.constraint(f64::from(coord)) {
+                built.push(pair);
+            }
+        }
+        let constraints: Vec<LinearConstraint<'_>> = built
+            .iter()
+            .map(|(normal, target)| LinearConstraint {
+                normal: normal.as_slice(),
+                target: *target,
+            })
+            .collect();
+        PcaFrame::solve_linear_constraints(&prior, &constraints, LINEAR_RIDGE)
+    };
+
+    // 4. Handle degenerate zero-norm fallback via normalized weighted kNN embedding sum.
+    let mut fallback_used = false;
+    let target_unit: Option<Vec<f32>> = match inv.unit {
+        Some(unit) if unit.iter().all(|v| v.is_finite()) => Some(unit),
+        _ => {
+            if !dists_3d.is_empty() && dim > 0 {
+                let centroid = weighted_knn_centroid(&frame.items, &dists_3d, prior_k, dim);
+                let normalized = normalize_f64_to_f32(&centroid);
+                if normalized.is_some() {
+                    fallback_used = true;
+                }
+                normalized
+            } else {
+                None
+            }
+        }
+    };
+
+    // 5. Measure exact reprojection error across active axes.
+    let reprojection_error_cube = match &target_unit {
+        Some(unit) => {
+            let unit_f64: Vec<f64> = unit.iter().map(|&v| f64::from(v)).collect();
+            let mut sq_err = 0.0_f64;
+            for (spec, &coord) in frame.axis_specs.iter().zip(&query_pos) {
+                if let Some(reproj) = spec.forward_coord(&unit_f64) {
+                    let diff = reproj - f64::from(coord);
+                    if diff.is_finite() {
+                        sq_err += diff * diff;
+                    }
+                }
+            }
+            sq_err.sqrt().min(f64::from(f32::MAX)) as f32
+        }
+        None => 0.0,
+    };
+
+    // 6. Compute hull bounds, feasibility, and confidence.
+    let active_pos_norm = {
+        let mut sq = 0.0_f64;
+        for (spec, &coord) in frame.axis_specs.iter().zip(&query_pos) {
+            if spec.is_active() {
+                let c = f64::from(coord);
+                sq += c * c;
+            }
+        }
+        sq.sqrt()
+    };
+    let hull_limit = if frame.uses_cube_extent_hull {
+        frame.controls_scale.abs() * CUBE_EXTENT * 1.15
+    } else {
+        let max_sq: f64 = frame
+            .axis_specs
+            .iter()
+            .filter_map(AxisInverseSpec::max_abs_coord)
+            .map(|m| m * m)
+            .sum();
+        if max_sq > 0.0 {
+            max_sq.sqrt() * 1.15
+        } else {
+            frame.controls_scale.abs() * 1.15
+        }
+    };
+    let out_of_hull = inv.infeasible_on_sphere || active_pos_norm > hull_limit;
+
+    let err_scale = (frame.controls_scale as f32 * 2.0).max(0.5);
+    let mut confidence = (-reprojection_error_cube / err_scale).exp();
+    if out_of_hull {
+        confidence *= 0.5;
+    }
+    if frame.approximate_axes {
+        confidence *= 0.85;
+    }
+    if fallback_used {
+        confidence *= 0.5;
+    }
+    if !confidence.is_finite() {
+        confidence = 0.0;
+    }
+    confidence = confidence.clamp(0.0, 1.0);
+
+    // 7. Build structured `axis_poles`.
+    let axis_poles: Vec<UnprojectAxisPole> = frame
+        .axis_poles
+        .iter()
+        .map(|pole| {
+            let coord = f64::from(query_pos[pole.axis as usize]);
+            let norm = if pole.norm_divisor.abs() > 1e-12 {
+                (coord / pole.norm_divisor).clamp(-2.0, 2.0) as f32
+            } else {
+                0.0
+            };
+            UnprojectAxisPole {
+                axis: pole.axis,
+                negative: pole.negative.clone(),
+                positive: pole.positive.clone(),
+                coord_norm: if norm.is_finite() { norm } else { 0.0 },
+            }
+        })
+        .collect();
+
+    // 8. Select and weight kNN neighbors according to `params.neighbor_metric`.
+    let neighbors = select_embedding_neighbors(
+        &frame.items,
+        &dists_3d,
+        target_unit.as_deref(),
+        k,
+        params.neighbor_metric,
+        params.include_neighbor_embeddings,
+        cancel,
+    )?;
+
+    let raw_norm = if inv.raw_norm.is_finite() {
+        inv.raw_norm.clamp(0.0, f64::from(f32::MAX)) as f32
+    } else if inv.raw_norm.is_infinite() && inv.raw_norm.is_sign_positive() {
+        f32::MAX
+    } else {
+        0.0
+    };
+    let embedding_result = UnprojectEmbeddingResult {
+        model_id: frame.space.id.clone(),
+        dim,
+        projection_mode: frame.projection_mode.clone(),
+        nullspace_prior_used,
+        target_vector: params.include_embedding.then_some(target_unit).flatten(),
+        raw_norm,
+        reprojection_error_cube: if reprojection_error_cube.is_finite() {
+            reprojection_error_cube
+        } else {
+            0.0
+        },
+        confidence,
+        out_of_hull,
+        fallback_used,
+        approximate_axes: frame.approximate_axes,
+        axis_descriptions: frame.axis_descriptions.clone(),
+        axis_poles,
+    };
+
+    Ok(LayoutUnprojectResult {
+        frame_id: frame.frame_id.clone(),
+        coord_revision: params.coord_revision,
+        layout_id: params.layout_id.clone(),
+        dimensions: None,
+        embedding: Some(embedding_result),
+        neighbors,
+        suggested_group: None,
+        coordinate_labels: coordinate_labels(query_pos.map(f64::from), &frame.axis_labels),
+        in_bounds: !out_of_hull,
+        cell_occupied: cell_item_count > 0,
+        cell_item_count,
+    })
+}
+
+fn select_embedding_neighbors(
+    items: &[ProjectedEmbeddingItem],
+    dists_3d: &[(f32, usize)],
+    target_unit: Option<&[f32]>,
+    k: usize,
+    metric: NeighborMetric,
+    include_embeddings: bool,
+    cancel: &CancelToken,
+) -> Result<Vec<UnprojectNeighbor>> {
+    if k == 0 || items.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let make_neighbor = |item: &ProjectedEmbeddingItem,
+                         dist_3d: f32,
+                         cos: Option<f32>,
+                         weight: f32|
+     -> UnprojectNeighbor {
+        let embedding = include_embeddings
+            .then(|| {
+                item.vector
+                    .values
+                    .iter()
+                    .all(|v| v.is_finite())
+                    .then(|| item.vector.values.clone())
+            })
+            .flatten();
+        UnprojectNeighbor {
+            item_id: item.item_id,
+            item_key: String::new(),
+            local_file: None,
+            position_cube: item.position_cube,
+            distance_cube: dist_3d,
+            cosine_similarity: cos.filter(|v| v.is_finite()),
+            weight: if weight.is_finite() { weight } else { 0.0 },
+            matched_axes: None,
+            embedding,
+            facets: BTreeMap::new(),
+        }
+    };
+
+    match (metric, target_unit) {
+        (NeighborMetric::EmbeddingCosine, Some(target)) => {
+            let mut scored: Vec<(f32, f32, usize)> = Vec::with_capacity(items.len());
+            for (pos, &(d, idx)) in dists_3d.iter().enumerate() {
+                if pos % 4096 == 0 {
+                    cancel.check()?;
+                }
+                let cos = items[idx].vector.cosine_slice(target).unwrap_or(-1.0);
+                scored.push((cos, d, idx));
+            }
+            scored.sort_by(|a, b| {
+                b.0.total_cmp(&a.0)
+                    .then_with(|| items[a.2].item_id.cmp(&items[b.2].item_id))
+            });
+            scored.truncate(k);
+            let max_cos = scored
+                .iter()
+                .map(|(cos, _, _)| f64::from(*cos))
+                .fold(f64::NEG_INFINITY, f64::max);
+            let exp_weights: Vec<f64> = scored
+                .iter()
+                .map(|(cos, _, _)| ((f64::from(*cos) - max_cos) / 0.1).exp())
+                .collect();
+            let sum: f64 = exp_weights.iter().sum();
+            let fallback_weight = 1.0 / scored.len() as f32;
+            Ok(scored
+                .into_iter()
+                .zip(exp_weights)
+                .map(|((cos, d, idx), w)| {
+                    let norm_w = if sum > 0.0 && sum.is_finite() {
+                        (w / sum) as f32
+                    } else {
+                        fallback_weight
+                    };
+                    make_neighbor(&items[idx], d, Some(cos), norm_w)
+                })
+                .collect())
+        }
+        (NeighborMetric::Hybrid, Some(target)) => {
+            let pool = (4 * k).max(32).min(dists_3d.len());
+            let mut scored: Vec<(f64, f32, f32, usize)> = Vec::with_capacity(pool);
+            for &(d, idx) in dists_3d.iter().take(pool) {
+                let cos = items[idx].vector.cosine_slice(target).unwrap_or(0.0);
+                let s = 0.5 / (1.0 + f64::from(d.max(0.0))) + 0.5 * ((f64::from(cos) + 1.0) * 0.5);
+                scored.push((s, d, cos, idx));
+            }
+            scored.sort_by(|a, b| {
+                b.0.total_cmp(&a.0)
+                    .then_with(|| items[a.3].item_id.cmp(&items[b.3].item_id))
+            });
+            scored.truncate(k);
+            let sum: f64 = scored.iter().map(|(s, _, _, _)| s.max(1e-6)).sum();
+            let fallback_weight = 1.0 / scored.len() as f32;
+            Ok(scored
+                .into_iter()
+                .map(|(s, d, cos, idx)| {
+                    let norm_w = if sum > 0.0 && sum.is_finite() {
+                        (s.max(1e-6) / sum) as f32
+                    } else {
+                        fallback_weight
+                    };
+                    make_neighbor(&items[idx], d, Some(cos), norm_w)
+                })
+                .collect())
+        }
+        _ => {
+            let top = &dists_3d[..k.min(dists_3d.len())];
+            let raw_weights: Vec<f64> = top
+                .iter()
+                .map(|&(d, _)| {
+                    let denom = f64::from(d) + KNN_WEIGHT_EPS;
+                    1.0 / (denom * denom)
+                })
+                .collect();
+            let sum: f64 = raw_weights.iter().sum();
+            let fallback_weight = 1.0 / top.len() as f32;
+            Ok(top
+                .iter()
+                .zip(raw_weights)
+                .map(|(&(d, idx), w)| {
+                    let item = &items[idx];
+                    let cos = target_unit.and_then(|t| item.vector.cosine_slice(t));
+                    let norm_w = if sum > 0.0 && sum.is_finite() {
+                        (w / sum) as f32
+                    } else {
+                        fallback_weight
+                    };
+                    make_neighbor(item, d, cos, norm_w)
+                })
+                .collect())
+        }
+    }
+}
+
+fn weighted_knn_centroid(
+    items: &[ProjectedEmbeddingItem],
+    dists_3d: &[(f32, usize)],
+    k: usize,
+    dim: usize,
+) -> Vec<f64> {
+    let take = k.min(dists_3d.len());
+    if take == 0 || dim == 0 {
+        return vec![0.0; dim];
+    }
+    let mut acc = vec![0.0_f64; dim];
+    let mut w_sum = 0.0_f64;
+    for &(d, idx) in &dists_3d[..take] {
+        let denom = f64::from(d) + KNN_WEIGHT_EPS;
+        let w = 1.0 / (denom * denom);
+        w_sum += w;
+        for (dst, &v) in acc.iter_mut().zip(&items[idx].vector.values) {
+            *dst += w * f64::from(v);
+        }
+    }
+    if w_sum > 0.0 {
+        for v in &mut acc {
+            *v /= w_sum;
+        }
+    }
+    acc
+}
+
+fn normalize_f64_to_f32(v: &[f64]) -> Option<Vec<f32>> {
+    let norm = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+    if !norm.is_finite() || norm <= 1e-12 {
+        return None;
+    }
+    let out: Vec<f32> = v.iter().map(|&x| (x / norm) as f32).collect();
+    out.iter().all(|x| x.is_finite()).then_some(out)
+}
+
+fn dot_f64(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b.iter()).map(|(&x, &y)| x * y).sum()
+}
+
+fn dist3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let dx = f64::from(a[0]) - f64::from(b[0]);
+    let dy = f64::from(a[1]) - f64::from(b[1]);
+    let dz = f64::from(a[2]) - f64::from(b[2]);
+    (dx * dx + dy * dy + dz * dz)
+        .sqrt()
+        .min(f64::from(f32::MAX)) as f32
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::{Duration, Instant};
@@ -1144,5 +2238,858 @@ mod tests {
             elapsed.as_secs_f64() * 1000.0
         );
         assert!(elapsed < Duration::from_secs(1));
+    }
+
+    fn make_unproject_params(
+        frame_id: &str,
+        position_cube: [f32; 3],
+        prior: NullspacePrior,
+        metric: NeighborMetric,
+        k: u32,
+    ) -> LayoutUnprojectParams {
+        LayoutUnprojectParams {
+            session: 1,
+            layout_id: "embeddings".into(),
+            frame_id: frame_id.into(),
+            projection_seq: 1,
+            coord_revision: 1,
+            position_cube,
+            hint: None,
+            k,
+            neighbor_metric: metric,
+            nullspace_prior: prior,
+            include_embedding: true,
+            include_neighbor_embeddings: false,
+        }
+    }
+
+    fn make_8d_cohort() -> (Space, Cohort, Arc<Fitted>) {
+        let space = Space {
+            id: "siglip-test".into(),
+            dim: 8,
+        };
+        let mut cohort = Vec::new();
+        for i in 0..24u64 {
+            let a = (i as f32) * 0.27;
+            let b = (i as f32) * 0.43;
+            let raw = vec![
+                a.cos(),
+                a.sin(),
+                b.cos() * 0.7,
+                b.sin() * 0.5,
+                if i < 12 { 0.8 } else { -0.8 },
+                if i % 2 == 0 { 0.3 } else { -0.3 },
+                0.15 * (i as f32 / 24.0),
+                0.25,
+            ];
+            let vec = Vector::normalized(space.clone(), raw, None).unwrap();
+            cohort.push((i + 1, Arc::new(vec)));
+        }
+        let fit = Arc::new(Fitted::fit(1, &space, &cohort).unwrap());
+        (space, cohort, fit)
+    }
+
+    #[test]
+    fn frame_id_includes_scale_search_mode_and_query() {
+        let (_space, _cohort, fit) = make_8d_cohort();
+        let mut p_base = catalog("cat-1", true);
+        p_base.projection_seq = 1;
+        let c_base = Controls::read(&p_base.control_values, Some(fit.frame.as_ref()));
+        let id_base = frame_id(&p_base, Some(&fit), &c_base);
+
+        // Changing scale MUST change frame_id.
+        p_base
+            .control_values
+            .insert("scale".into(), spatial_sdk::api::ControlValue::Number(2.0));
+        let c_scale = Controls::read(&p_base.control_values, Some(fit.frame.as_ref()));
+        let id_scale = frame_id(&p_base, Some(&fit), &c_scale);
+        assert_ne!(id_base, id_scale);
+
+        // Highlight mode preserves frame_id (colors only, coordinates unchanged).
+        let mut p_highlight = catalog("cat-1", true);
+        p_highlight.projection_seq = 1;
+        p_highlight.control_values.insert(
+            "query".into(),
+            spatial_sdk::api::ControlValue::Text("sunset".into()),
+        );
+        let c_highlight = Controls::read(&p_highlight.control_values, Some(fit.frame.as_ref()));
+        assert_eq!(id_base, frame_id(&p_highlight, Some(&fit), &c_highlight));
+
+        // Sequenced Place / Filter mode with non-empty query MUST change frame_id.
+        let mut p_place = catalog("cat-1", true);
+        p_place.projection_seq = 1;
+        p_place.control_values.insert(
+            "search_mode".into(),
+            spatial_sdk::api::ControlValue::Text("place".into()),
+        );
+        p_place.control_values.insert(
+            "query".into(),
+            spatial_sdk::api::ControlValue::Text("sunset".into()),
+        );
+        let c_place = Controls::read(&p_place.control_values, Some(fit.frame.as_ref()));
+        let id_place = frame_id(&p_place, Some(&fit), &c_place);
+        assert_ne!(id_base, id_place);
+
+        p_place.control_values.insert(
+            "query".into(),
+            spatial_sdk::api::ControlValue::Text("forest".into()),
+        );
+        let c_place2 = Controls::read(&p_place.control_values, Some(fit.frame.as_ref()));
+        assert_ne!(id_place, frame_id(&p_place, Some(&fit), &c_place2));
+    }
+
+    #[test]
+    fn unproject_pca_round_trip_and_cache_error_codes() {
+        let (space, cohort, fit) = make_8d_cohort();
+        let mut params = catalog("pca-cat", true);
+        params.session = 3;
+        params.projection_seq = 5;
+        params
+            .control_values
+            .insert("scale".into(), spatial_sdk::api::ControlValue::Number(1.5));
+        let controls = Controls::read(&params.control_values, Some(fit.frame.as_ref()));
+        let fid = frame_id(&params, Some(&fit), &controls);
+        let empty_lookup = |_t: &str| -> Option<&Vector> { None };
+        let axes = ProjectionAxes::new(
+            &controls,
+            Some(fit.frame.as_ref()),
+            &empty_lookup,
+            false,
+            None,
+        );
+        let extent = [0.0; 3];
+        let mut projected = Vec::new();
+        let mut all_points = Vec::new();
+        for (id, vec) in &cohort {
+            let pos = axes.position(vec, extent, None).unwrap().map(|v| v as f32);
+            projected.push(ProjectedEmbeddingItem {
+                item_id: *id,
+                position_cube: pos,
+                vector: Arc::clone(vec),
+            });
+            all_points.push(LayoutPointOutput {
+                item_id: *id,
+                position: pos,
+                group: None,
+                coordinate_labels: [None, None, None],
+                mutable_position: false,
+            });
+        }
+        let cached = build_cached_embedding_frame(
+            3,
+            fid.clone(),
+            5,
+            space,
+            &controls,
+            Some(Arc::clone(&fit.frame)),
+            &axes,
+            extent,
+            &BTreeMap::new(),
+            false,
+            false,
+            &axes.labels,
+            &axes.poles,
+            projected.clone(),
+            all_points,
+        );
+
+        let mut state = LayoutState::default();
+        // Missing frame -> FRAME_NOT_CACHED (-32015).
+        let miss = state.lookup_frame(3, &fid, 5).err().unwrap();
+        assert_eq!(
+            miss.downcast_ref::<spatial_sdk::RpcFailure>()
+                .map(|e| e.code),
+            Some(RpcError::FRAME_NOT_CACHED)
+        );
+        state.insert_frame(cached);
+        // Stale projection_seq -> STALE_COORD_REVISION (-32010).
+        let stale = state.lookup_frame(3, &fid, 99).err().unwrap();
+        assert_eq!(
+            stale
+                .downcast_ref::<spatial_sdk::RpcFailure>()
+                .map(|e| e.code),
+            Some(RpcError::STALE_COORD_REVISION)
+        );
+
+        let frame = state.lookup_frame(3, &fid, 5).unwrap();
+        let query_pos = projected[4].position_cube;
+        let mut req = make_unproject_params(
+            &fid,
+            query_pos,
+            NullspacePrior::CohortMean,
+            NeighborMetric::Cube3d,
+            6,
+        );
+        req.session = 3;
+        req.projection_seq = 5;
+        req.include_neighbor_embeddings = true;
+        let res = unproject_cached_frame(&frame, &req, &CancelToken::default()).unwrap();
+        let emb = res.embedding.as_ref().unwrap();
+        assert_eq!(emb.projection_mode, "pca");
+        assert_eq!(emb.nullspace_prior_used, NullspacePrior::CohortMean);
+        assert!(!emb.out_of_hull);
+        assert!(res.in_bounds);
+        assert!(res.cell_occupied);
+        // Exact sphere-constrained projection achieves near-zero reprojection error!
+        assert!(
+            emb.reprojection_error_cube < 1e-3,
+            "reprojection error too large: {}",
+            emb.reprojection_error_cube
+        );
+        let tv = emb.target_vector.as_ref().unwrap();
+        let norm = tv.iter().map(|v| v * v).sum::<f32>().sqrt();
+        assert!((norm - 1.0).abs() < 1e-5);
+        assert_eq!(res.neighbors.len(), 6);
+        assert!(res.neighbors.iter().all(|n| n.embedding.is_some()));
+        let w_sum: f32 = res.neighbors.iter().map(|n| n.weight).sum();
+        assert!((w_sum - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn unproject_text_dual_pole_and_single_pole_active_even_without_pca_fit() {
+        let space = Space {
+            id: "text-space".into(),
+            dim: 6,
+        };
+        let e_bright = Arc::new(
+            Vector::normalized(space.clone(), vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0], None).unwrap(),
+        );
+        let e_dark = Arc::new(
+            Vector::normalized(space.clone(), vec![0.0, 1.0, 0.0, 0.0, 0.0, 0.0], None).unwrap(),
+        );
+        let e_warm = Arc::new(
+            Vector::normalized(space.clone(), vec![0.0, 0.0, 1.0, 0.0, 0.0, 0.0], None).unwrap(),
+        );
+        let e_sharp = Arc::new(
+            Vector::normalized(space.clone(), vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0], None).unwrap(),
+        );
+
+        let embeddings = BTreeMap::from([
+            ("bright".to_owned(), Arc::clone(&e_bright)),
+            ("dark".to_owned(), Arc::clone(&e_dark)),
+            ("warm".to_owned(), Arc::clone(&e_warm)),
+            ("sharp".to_owned(), Arc::clone(&e_sharp)),
+        ]);
+        let lookup = |text: &str| embeddings.get(text).map(Arc::as_ref);
+
+        let mut params = catalog("text-only", false);
+        params.control_values.insert(
+            "mode".into(),
+            spatial_sdk::api::ControlValue::Text("text_axes".into()),
+        );
+        params.control_values.insert(
+            "text_axis_x_neg".into(),
+            spatial_sdk::api::ControlValue::Text("dark".into()),
+        );
+        params.control_values.insert(
+            "text_axis_x_pos".into(),
+            spatial_sdk::api::ControlValue::Text("bright".into()),
+        );
+        params.control_values.insert(
+            "text_axis_y_pos".into(),
+            spatial_sdk::api::ControlValue::Text("warm".into()),
+        );
+        params.control_values.insert(
+            "text_axis_z_pos".into(),
+            spatial_sdk::api::ControlValue::Text("sharp".into()),
+        );
+        let controls = Controls::read(&params.control_values, None);
+
+        // Case A: fit.is_none() (`extent = [0.0; 3]`), non-native dual-pole X + single-pole Y/Z!
+        let axes = ProjectionAxes::new(&controls, None, &lookup, false, None);
+        let sample = Arc::new(
+            Vector::normalized(space.clone(), vec![0.5, 0.1, 0.4, 0.3, 0.5, 0.45], None).unwrap(),
+        );
+        let sample_pos = axes
+            .position(&sample, [0.0; 3], None)
+            .unwrap()
+            .map(|v| v as f32);
+        let frame = build_cached_embedding_frame(
+            1,
+            "text-fit-none".into(),
+            1,
+            space.clone(),
+            &controls,
+            None, // fit.is_none()!
+            &axes,
+            [0.0; 3],
+            &embeddings,
+            false,
+            false,
+            &axes.labels,
+            &axes.poles,
+            vec![ProjectedEmbeddingItem {
+                item_id: 10,
+                position_cube: sample_pos,
+                vector: Arc::clone(&sample),
+            }],
+            Vec::new(),
+        );
+        let res = unproject_cached_frame(
+            &frame,
+            &make_unproject_params(
+                "text-fit-none",
+                sample_pos,
+                NullspacePrior::CohortMean,
+                NeighborMetric::Cube3d,
+                4,
+            ),
+            &CancelToken::default(),
+        )
+        .unwrap();
+        let emb = res.embedding.as_ref().unwrap();
+        assert_eq!(emb.projection_mode, "text");
+        assert!(!emb.approximate_axes);
+        assert!(
+            emb.reprojection_error_cube < 1e-3,
+            "fit.is_none() text axes must remain active and invert accurately, got err={}",
+            emb.reprojection_error_cube
+        );
+        assert_eq!(emb.axis_poles.len(), 3);
+        assert_eq!(emb.axis_poles[0].negative, "dark");
+        assert_eq!(emb.axis_poles[0].positive, "bright");
+        assert!((emb.axis_poles[0].coord_norm - sample_pos[0]).abs() < 1e-5);
+
+        // Case B: Native single-pole formula `(e^T v + 1) / 2` on Y and Z (`approximate_axes = true`).
+        let single_poles = vec!["warm".to_owned(), "sharp".to_owned()];
+        let native_axes = ProjectionAxes::new(
+            &controls,
+            None,
+            &lookup,
+            false,
+            Some(single_poles.as_slice()),
+        );
+        let native_pos = native_axes
+            .position(&sample, [0.0; 3], None)
+            .unwrap()
+            .map(|v| v as f32);
+        let native_frame = build_cached_embedding_frame(
+            1,
+            "text-native".into(),
+            1,
+            space,
+            &controls,
+            None,
+            &native_axes,
+            [0.0; 3],
+            &embeddings,
+            false,
+            false,
+            &native_axes.labels,
+            &native_axes.poles,
+            vec![ProjectedEmbeddingItem {
+                item_id: 10,
+                position_cube: native_pos,
+                vector: sample,
+            }],
+            Vec::new(),
+        );
+        let native_res = unproject_cached_frame(
+            &native_frame,
+            &make_unproject_params(
+                "text-native",
+                native_pos,
+                NullspacePrior::CohortMean,
+                NeighborMetric::Cube3d,
+                4,
+            ),
+            &CancelToken::default(),
+        )
+        .unwrap();
+        let native_emb = native_res.embedding.as_ref().unwrap();
+        assert!(native_emb.approximate_axes);
+        assert!(
+            native_emb.reprojection_error_cube < 1e-3,
+            "native single-pole cosine inversion should match forward formula, got err={}",
+            native_emb.reprojection_error_cube
+        );
+    }
+
+    #[test]
+    fn unproject_local_knn_prior_preserves_orthogonal_cluster_over_cohort_mean() {
+        let space = Space {
+            id: "cluster-space".into(),
+            dim: 6,
+        };
+        // Two orthogonal nullspace clusters along dims 3..6 while sharing PC1..3 plane!
+        let mut cohort = Vec::new();
+        for i in 0..8u64 {
+            let x = (i as f32 - 3.5) * 0.1;
+            let raw = vec![0.6 + x, 0.2, 0.1, 0.75, 0.0, 0.0];
+            cohort.push((
+                i + 1,
+                Arc::new(Vector::normalized(space.clone(), raw, None).unwrap()),
+            ));
+        }
+        for i in 0..8u64 {
+            let x = (i as f32 - 3.5) * 0.1;
+            let raw = vec![-0.6 + x, -0.2, -0.1, 0.0, 0.75, 0.0];
+            cohort.push((
+                i + 100,
+                Arc::new(Vector::normalized(space.clone(), raw, None).unwrap()),
+            ));
+        }
+        // Build explicit text-linear axes on dims 0, 1, 2 so dims 3..6 are pure nullspace!
+        let e0 = Arc::new(
+            Vector::normalized(space.clone(), vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0], None).unwrap(),
+        );
+        let e1 = Arc::new(
+            Vector::normalized(space.clone(), vec![0.0, 1.0, 0.0, 0.0, 0.0, 0.0], None).unwrap(),
+        );
+        let e2 = Arc::new(
+            Vector::normalized(space.clone(), vec![0.0, 0.0, 1.0, 0.0, 0.0, 0.0], None).unwrap(),
+        );
+        let embeddings = BTreeMap::from([
+            ("a0".to_owned(), e0),
+            ("a1".to_owned(), e1),
+            ("a2".to_owned(), e2),
+        ]);
+        let lookup = |t: &str| embeddings.get(t).map(Arc::as_ref);
+        let mut params = catalog("clusters", true);
+        params.control_values.insert(
+            "mode".into(),
+            spatial_sdk::api::ControlValue::Text("text_axes".into()),
+        );
+        params.control_values.insert(
+            "text_axis_x_pos".into(),
+            spatial_sdk::api::ControlValue::Text("a0".into()),
+        );
+        params.control_values.insert(
+            "text_axis_y_pos".into(),
+            spatial_sdk::api::ControlValue::Text("a1".into()),
+        );
+        params.control_values.insert(
+            "text_axis_z_pos".into(),
+            spatial_sdk::api::ControlValue::Text("a2".into()),
+        );
+        let controls = Controls::read(&params.control_values, None);
+        let axes = ProjectionAxes::new(&controls, None, &lookup, false, None);
+        let projected: Vec<ProjectedEmbeddingItem> = cohort
+            .iter()
+            .map(|(id, vec)| ProjectedEmbeddingItem {
+                item_id: *id,
+                position_cube: axes
+                    .position(vec, [0.0; 3], None)
+                    .unwrap()
+                    .map(|v| v as f32),
+                vector: Arc::clone(vec),
+            })
+            .collect();
+        let frame = build_cached_embedding_frame(
+            1,
+            "clusters".into(),
+            1,
+            space,
+            &controls,
+            None,
+            &axes,
+            [0.0; 3],
+            &embeddings,
+            false,
+            false,
+            &axes.labels,
+            &axes.poles,
+            projected.clone(),
+            Vec::new(),
+        );
+
+        let cluster_a_pos = projected[3].position_cube;
+        let cluster_a_vec = &projected[3].vector;
+
+        let local_res = unproject_cached_frame(
+            &frame,
+            &make_unproject_params(
+                "clusters",
+                cluster_a_pos,
+                NullspacePrior::LocalKnn,
+                NeighborMetric::Cube3d,
+                4,
+            ),
+            &CancelToken::default(),
+        )
+        .unwrap();
+        let mean_res = unproject_cached_frame(
+            &frame,
+            &make_unproject_params(
+                "clusters",
+                cluster_a_pos,
+                NullspacePrior::CohortMean,
+                NeighborMetric::Cube3d,
+                4,
+            ),
+            &CancelToken::default(),
+        )
+        .unwrap();
+
+        let local_emb = local_res.embedding.as_ref().unwrap();
+        let mean_emb = mean_res.embedding.as_ref().unwrap();
+        assert_eq!(local_emb.nullspace_prior_used, NullspacePrior::LocalKnn);
+        assert_eq!(mean_emb.nullspace_prior_used, NullspacePrior::CohortMean);
+        assert!(local_emb.reprojection_error_cube < 1e-3);
+        assert!(mean_emb.reprojection_error_cube < 1e-3);
+
+        let cos_local = cluster_a_vec
+            .cosine_slice(local_emb.target_vector.as_ref().unwrap())
+            .unwrap();
+        let cos_mean = cluster_a_vec
+            .cosine_slice(mean_emb.target_vector.as_ref().unwrap())
+            .unwrap();
+        assert!(
+            cos_local > cos_mean + 0.05,
+            "LocalKnn prior ({cos_local}) must stay closer to local nullspace cluster than CohortMean ({cos_mean})"
+        );
+    }
+
+    #[test]
+    fn unproject_flags_out_of_hull_infeasibility_and_weights_all_knn_metrics() {
+        let (space, cohort, fit) = make_8d_cohort();
+        let params = catalog("hull", true);
+        let controls = Controls::read(&params.control_values, Some(fit.frame.as_ref()));
+        let empty_lookup = |_t: &str| -> Option<&Vector> { None };
+        let axes = ProjectionAxes::new(
+            &controls,
+            Some(fit.frame.as_ref()),
+            &empty_lookup,
+            false,
+            None,
+        );
+        let projected: Vec<ProjectedEmbeddingItem> = cohort
+            .iter()
+            .map(|(id, vec)| ProjectedEmbeddingItem {
+                item_id: *id,
+                position_cube: axes
+                    .position(vec, [0.0; 3], None)
+                    .unwrap()
+                    .map(|v| v as f32),
+                vector: Arc::clone(vec),
+            })
+            .collect();
+        let frame = build_cached_embedding_frame(
+            1,
+            "hull".into(),
+            1,
+            space,
+            &controls,
+            Some(Arc::clone(&fit.frame)),
+            &axes,
+            [0.0; 3],
+            &BTreeMap::new(),
+            false,
+            false,
+            &axes.labels,
+            &axes.poles,
+            projected.clone(),
+            Vec::new(),
+        );
+
+        // Far outside sphere & hull -> infeasible_on_sphere + out_of_hull == true!
+        let far = unproject_cached_frame(
+            &frame,
+            &make_unproject_params(
+                "hull",
+                [80.0, 80.0, 80.0],
+                NullspacePrior::LocalKnn, // automatically falls back to CohortMean when far!
+                NeighborMetric::Cube3d,
+                100, // clamped to <= 64 (and cohort len 24)
+            ),
+            &CancelToken::default(),
+        )
+        .unwrap();
+        let far_emb = far.embedding.as_ref().unwrap();
+        assert!(far_emb.out_of_hull);
+        assert!(!far.in_bounds);
+        assert_eq!(far_emb.nullspace_prior_used, NullspacePrior::CohortMean);
+        assert!(far_emb.confidence < 0.5);
+        let tv = far_emb.target_vector.as_ref().unwrap();
+        assert!(tv.iter().all(|v| v.is_finite()));
+        assert!((tv.iter().map(|v| v * v).sum::<f32>().sqrt() - 1.0).abs() < 1e-5);
+        assert!(far.neighbors.len() <= MAX_UNPROJECT_K as usize);
+
+        // All three kNN metrics produce normalized weights summing to 1.0 and honor include_embedding=false.
+        for metric in [
+            NeighborMetric::Cube3d,
+            NeighborMetric::EmbeddingCosine,
+            NeighborMetric::Hybrid,
+        ] {
+            let mut req = make_unproject_params(
+                "hull",
+                projected[0].position_cube,
+                NullspacePrior::CohortMean,
+                metric,
+                5,
+            );
+            req.include_embedding = false;
+            let res = unproject_cached_frame(&frame, &req, &CancelToken::default()).unwrap();
+            assert!(res.embedding.as_ref().unwrap().target_vector.is_none());
+            assert_eq!(res.neighbors.len(), 5);
+            assert!(res.neighbors.iter().all(|n| n.embedding.is_none()));
+            let sum: f32 = res.neighbors.iter().map(|n| n.weight).sum();
+            assert!(
+                (sum - 1.0).abs() < 1e-4,
+                "metric {metric:?} weight sum={sum}"
+            );
+        }
+    }
+
+    #[test]
+    fn unproject_text_dual_pole_hull_and_extreme_f64_numerical_robustness() {
+        // 1. Antipodal dual-pole text axis without PCA fit: valid coord up to 2.0 * scale
+        //    must NOT be falsely flagged out_of_hull (#15b).
+        let space = Space {
+            id: "antipodal".into(),
+            dim: 4,
+        };
+        let e_pos =
+            Arc::new(Vector::normalized(space.clone(), vec![1.0, 0.0, 0.0, 0.0], None).unwrap());
+        let e_neg =
+            Arc::new(Vector::normalized(space.clone(), vec![-1.0, 0.0, 0.0, 0.0], None).unwrap());
+        let embeddings = BTreeMap::from([
+            ("pos".to_owned(), Arc::clone(&e_pos)),
+            ("neg".to_owned(), Arc::clone(&e_neg)),
+        ]);
+        let lookup = |t: &str| embeddings.get(t).map(Arc::as_ref);
+        let mut params = catalog("dual-hull", false);
+        params.control_values.insert(
+            "mode".into(),
+            spatial_sdk::api::ControlValue::Text("text_axes".into()),
+        );
+        params.control_values.insert(
+            "text_axis_x_neg".into(),
+            spatial_sdk::api::ControlValue::Text("neg".into()),
+        );
+        params.control_values.insert(
+            "text_axis_x_pos".into(),
+            spatial_sdk::api::ControlValue::Text("pos".into()),
+        );
+        let controls = Controls::read(&params.control_values, None);
+        let axes = ProjectionAxes::new(&controls, None, &lookup, false, None);
+        let sample = Arc::new(
+            Vector::normalized(space.clone(), vec![0.9, 0.43589, 0.0, 0.0], None).unwrap(),
+        );
+        let sample_pos = axes
+            .position(&sample, [0.0; 3], None)
+            .unwrap()
+            .map(|v| v as f32);
+        // (e_pos - e_neg) . sample = 2.0 * 0.9 = 1.8 * scale!
+        let expected_x = (1.8 * controls.scale) as f32;
+        assert!((sample_pos[0] - expected_x).abs() < 1e-3);
+
+        let text_frame = build_cached_embedding_frame(
+            1,
+            "dual-hull".into(),
+            1,
+            space,
+            &controls,
+            None,
+            &axes,
+            [0.0; 3],
+            &embeddings,
+            false,
+            false,
+            &axes.labels,
+            &axes.poles,
+            vec![ProjectedEmbeddingItem {
+                item_id: 1,
+                position_cube: sample_pos,
+                vector: sample,
+            }],
+            Vec::new(),
+        );
+        let valid_res = unproject_cached_frame(
+            &text_frame,
+            &make_unproject_params(
+                "dual-hull",
+                sample_pos,
+                NullspacePrior::CohortMean,
+                NeighborMetric::Cube3d,
+                4,
+            ),
+            &CancelToken::default(),
+        )
+        .unwrap();
+        let valid_emb = valid_res.embedding.as_ref().unwrap();
+        assert!(
+            !valid_emb.out_of_hull,
+            "valid dual-pole coord 1.8*scale must stay inside hull"
+        );
+        assert!(valid_emb.reprojection_error_cube < 1e-3);
+
+        // Infeasible coord 2.5 * scale MUST be flagged out_of_hull!
+        let bad_res = unproject_cached_frame(
+            &text_frame,
+            &make_unproject_params(
+                "dual-hull",
+                [(2.5 * controls.scale) as f32, 0.0, 0.0],
+                NullspacePrior::CohortMean,
+                NeighborMetric::Cube3d,
+                4,
+            ),
+            &CancelToken::default(),
+        )
+        .unwrap();
+        assert!(bad_res.embedding.as_ref().unwrap().out_of_hull);
+
+        // 2. Huge query_pos / small scale where (query_pos / scale) as f32 overflows:
+        //    must fall back to f64 solver, keep distance_cube finite, and normalize weights even when k > cohort.len().
+        let (pca_space, cohort, fit) = make_8d_cohort();
+        let mut pca_params = catalog("extreme", true);
+        pca_params
+            .control_values
+            .insert("scale".into(), spatial_sdk::api::ControlValue::Number(0.05));
+        let pca_controls = Controls::read(&pca_params.control_values, Some(fit.frame.as_ref()));
+        let empty = |_t: &str| -> Option<&Vector> { None };
+        let pca_axes =
+            ProjectionAxes::new(&pca_controls, Some(fit.frame.as_ref()), &empty, false, None);
+        let projected: Vec<ProjectedEmbeddingItem> = cohort
+            .iter()
+            .take(3)
+            .map(|(id, vec)| ProjectedEmbeddingItem {
+                item_id: *id,
+                position_cube: pca_axes
+                    .position(vec, [0.0; 3], None)
+                    .unwrap()
+                    .map(|v| v as f32),
+                vector: Arc::clone(vec),
+            })
+            .collect();
+        let pca_frame = build_cached_embedding_frame(
+            1,
+            "extreme".into(),
+            1,
+            pca_space,
+            &pca_controls,
+            Some(Arc::clone(&fit.frame)),
+            &pca_axes,
+            [0.0; 3],
+            &BTreeMap::new(),
+            false,
+            false,
+            &pca_axes.labels,
+            &pca_axes.poles,
+            projected,
+            Vec::new(),
+        );
+        for metric in [
+            NeighborMetric::Cube3d,
+            NeighborMetric::EmbeddingCosine,
+            NeighborMetric::Hybrid,
+        ] {
+            let res = unproject_cached_frame(
+                &pca_frame,
+                &make_unproject_params(
+                    "extreme",
+                    [f32::MAX * 0.5, 0.0, 0.0],
+                    NullspacePrior::CohortMean,
+                    metric,
+                    32, // > cohort.len() == 3
+                ),
+                &CancelToken::default(),
+            )
+            .unwrap();
+            let emb = res.embedding.as_ref().unwrap();
+            assert!(emb.out_of_hull);
+            assert!(
+                emb.raw_norm.is_finite(),
+                "metric {metric:?} raw_norm must remain finite under extreme query_pos, got {}",
+                emb.raw_norm
+            );
+            assert!(emb.reprojection_error_cube.is_finite());
+            if let Some(tv) = &emb.target_vector {
+                assert!(tv.iter().all(|v| v.is_finite()));
+            }
+            assert_eq!(res.neighbors.len(), 3);
+            assert!(res.neighbors.iter().all(|n| n.distance_cube.is_finite()));
+            let w_sum: f32 = res.neighbors.iter().map(|n| n.weight).sum();
+            assert!(
+                (w_sum - 1.0).abs() < 1e-4,
+                "metric {metric:?} weights with k > len must sum to 1.0, got {w_sum}"
+            );
+            let encoded = serde_json::to_string(&res).expect("result must serialize cleanly");
+            let decoded: LayoutUnprojectResult =
+                serde_json::from_str(&encoded).expect("result must deserialize cleanly");
+            assert!(decoded.embedding.as_ref().unwrap().raw_norm.is_finite());
+        }
+
+        // Also verify extreme coords on PCA ([f32::MAX, f32::MAX, f32::MAX] -> raw_norm ≈ 1.41 * f32::MAX)
+        // and Mode::Text with small scale (scale = 0.1 -> raw_norm = 5.0 * f32::MAX) genuinely exceed
+        // f32::MAX in f64 and clamp raw_norm to f32::MAX rather than overflowing to f32::INFINITY.
+        let extreme_pca_res = unproject_cached_frame(
+            &pca_frame,
+            &make_unproject_params(
+                "extreme",
+                [f32::MAX, f32::MAX, f32::MAX],
+                NullspacePrior::CohortMean,
+                NeighborMetric::Cube3d,
+                4,
+            ),
+            &CancelToken::default(),
+        )
+        .unwrap();
+        let extreme_pca_emb = extreme_pca_res.embedding.as_ref().unwrap();
+        assert!(extreme_pca_emb.out_of_hull);
+        assert_eq!(extreme_pca_emb.raw_norm, f32::MAX);
+        assert!(extreme_pca_emb.reprojection_error_cube.is_finite());
+        let encoded_pca =
+            serde_json::to_string(&extreme_pca_res).expect("pca result must serialize cleanly");
+        let decoded_pca: LayoutUnprojectResult =
+            serde_json::from_str(&encoded_pca).expect("pca result must deserialize cleanly");
+        assert_eq!(decoded_pca.embedding.as_ref().unwrap().raw_norm, f32::MAX);
+
+        let mut small_text_params = catalog("dual-hull-small", false);
+        small_text_params.control_values.insert(
+            "mode".into(),
+            spatial_sdk::api::ControlValue::Text("text_axes".into()),
+        );
+        small_text_params
+            .control_values
+            .insert("scale".into(), spatial_sdk::api::ControlValue::Number(0.1));
+        small_text_params.control_values.insert(
+            "text_axis_x_neg".into(),
+            spatial_sdk::api::ControlValue::Text("neg".into()),
+        );
+        small_text_params.control_values.insert(
+            "text_axis_x_pos".into(),
+            spatial_sdk::api::ControlValue::Text("pos".into()),
+        );
+        let small_text_controls = Controls::read(&small_text_params.control_values, None);
+        let small_text_axes = ProjectionAxes::new(&small_text_controls, None, &lookup, false, None);
+        let small_scale_text_frame = build_cached_embedding_frame(
+            2,
+            "dual-hull-small".into(),
+            1,
+            text_frame.space.clone(),
+            &small_text_controls,
+            None,
+            &small_text_axes,
+            [0.0; 3],
+            &embeddings,
+            false,
+            false,
+            &small_text_axes.labels,
+            &small_text_axes.poles,
+            text_frame.items.clone(),
+            Vec::new(),
+        );
+        let extreme_text_res = unproject_cached_frame(
+            &small_scale_text_frame,
+            &make_unproject_params(
+                "dual-hull-small",
+                [f32::MAX, 0.0, 0.0],
+                NullspacePrior::CohortMean,
+                NeighborMetric::Cube3d,
+                4,
+            ),
+            &CancelToken::default(),
+        )
+        .unwrap();
+        let extreme_text_emb = extreme_text_res.embedding.as_ref().unwrap();
+        assert!(extreme_text_emb.out_of_hull);
+        assert_eq!(extreme_text_emb.raw_norm, f32::MAX);
+        assert!(extreme_text_emb.reprojection_error_cube.is_finite());
+        let encoded_text =
+            serde_json::to_string(&extreme_text_res).expect("text result must serialize cleanly");
+        let decoded_text: LayoutUnprojectResult =
+            serde_json::from_str(&encoded_text).expect("text result must deserialize cleanly");
+        assert_eq!(decoded_text.embedding.as_ref().unwrap().raw_norm, f32::MAX);
     }
 }

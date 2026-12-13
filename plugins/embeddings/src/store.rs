@@ -51,10 +51,18 @@ impl Vector {
     pub fn cosine(&self, other: &Self) -> Option<f32> {
         (self.space == other.space).then(|| dot(&self.values, &other.values))
     }
+
+    pub fn cosine_slice(&self, other: &[f32]) -> Option<f32> {
+        (self.values.len() == other.len()).then(|| dot(&self.values, other))
+    }
+
+    pub fn to_f64(&self) -> Vec<f64> {
+        self.values.iter().map(|&value| f64::from(value)).collect()
+    }
 }
 
 // Independent accumulators allow the compiler to vectorize the dot product.
-fn dot(left: &[f32], right: &[f32]) -> f32 {
+pub(crate) fn dot(left: &[f32], right: &[f32]) -> f32 {
     let mut sums = [0.0; 8];
     let (left_chunks, left_rem) = left.as_chunks::<8>();
     let (right_chunks, right_rem) = right.as_chunks::<8>();
@@ -189,6 +197,11 @@ mod tests {
         let zero = Vector::normalized(space.clone(), vec![0.0, 0.0], None).unwrap();
         assert_eq!(zero.values, [0.0, 0.0]);
         assert_eq!(zero.cosine(&zero), Some(0.0));
-        assert!(Vector::normalized(space, vec![0.0, f32::NAN], None).is_err());
+        assert!(Vector::normalized(space.clone(), vec![0.0, f32::NAN], None).is_err());
+
+        let unit = Vector::normalized(space, vec![3.0, 4.0], None).unwrap();
+        assert!((unit.cosine_slice(&[0.6, 0.8]).unwrap() - 1.0).abs() < 1e-6);
+        assert_eq!(unit.cosine_slice(&[1.0]), None);
+        assert_eq!(unit.to_f64().len(), 2);
     }
 }
