@@ -14,6 +14,34 @@ http_routes = [
     { prefix = "/proxy", methods = ["GET", "POST"] },
 ]
 
+[[viewer_modules]]
+id = "catalog-lens"
+label = "Catalog Lens"
+description = "Live catalog summary metrics and media-type distribution histogram."
+path = "viewer/catalog-lens.wasm"
+sha256 = "f664819066f2d49d8d909641977bf255c9741f712496751ac7c4416db61db088"
+wit_world = "spatial:viewer/plugin@1.0.0"
+surfaces = ["ui", "pixel_buffer"]
+default_visible = true
+
+[viewer_modules.limits]
+max_memory_mib = 16
+max_fuel_per_frame = 2000000
+max_init_fuel = 50000000
+max_ui_nodes = 128
+max_scene_primitives = 0
+max_pixel_buffers = 1
+max_pixel_width = 256
+max_pixel_height = 128
+max_pixel_bytes_total = 262144
+max_tick_hz = 15
+
 [permissions]
 catalog_read = true
 network = ["*"]
+viewer_ui = true
+viewer_pixel_buffer = true
+viewer_scene_read = true
+viewer_plugin_http = [
+    { prefix = "/catalog/summary", methods = ["GET"] },
+]

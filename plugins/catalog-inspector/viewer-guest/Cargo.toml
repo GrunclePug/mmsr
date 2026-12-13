@@ -1,0 +1,22 @@
+[workspace]
+
+[package]
+name = "catalog_lens_guest"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+rust-version = "1.89"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+spatial_viewer_sdk = { path = "../../../crates/spatial_viewer_sdk", features = ["json"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

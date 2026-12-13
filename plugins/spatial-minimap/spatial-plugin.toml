@@ -1,0 +1,38 @@
+schema_version = 1
+id = "spatial-minimap"
+name = "Spatial Minimap"
+description = "Interactive 2D spatial density radar, camera breadcrumb trail, and 3D landmark pins."
+version = "0.1.0"
+host_api = "^1"
+runtime = "wasm"
+default_enabled = false
+update_source = "github.com/poipoi300/Mixed-Media-Spatial-Renderer//plugins/spatial-minimap"
+
+[[viewer_modules]]
+id = "minimap"
+label = "Spatial Minimap"
+description = "Top-down radar canvas, scene bounds frame, camera trail, and clickable 3D landmark pins."
+path = "viewer/spatial-minimap.wasm"
+sha256 = "853d6d676d7c3a61fec73064f4b7a18e502b33516c0b3bc1390f90a0e06d4cbf"
+wit_world = "spatial:viewer/plugin@1.0.0"
+surfaces = ["ui", "scene_3d", "pixel_buffer"]
+default_visible = true
+
+[viewer_modules.limits]
+max_memory_mib = 16
+max_fuel_per_frame = 2000000
+max_init_fuel = 50000000
+max_ui_nodes = 128
+max_scene_primitives = 256
+max_pixel_buffers = 1
+max_pixel_width = 256
+max_pixel_height = 256
+max_pixel_bytes_total = 1048576
+max_tick_hz = 30
+
+[permissions]
+viewer_ui = true
+viewer_scene_3d = true
+viewer_pixel_buffer = true
+viewer_scene_read = true
+viewer_input = true
