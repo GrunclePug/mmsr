@@ -19,27 +19,27 @@ use bevy::ecs::system::SystemParam;
 use std::collections::HashMap;
 
 use bevy::input::keyboard::{Key, KeyboardFocusLost, KeyboardInput, NativeKey};
-use bevy::input::mouse::MouseButtonInput;
+use bevy::input::mouse::{MouseButtonInput, MouseMotion, MouseScrollUnit, MouseWheel};
 use bevy::input::ButtonState;
 use bevy::prelude::*;
 use bevy::window::{CursorOptions, PrimaryWindow, RawHandleWrapper};
 use desktop_windows::{
-    FrameProjection, Passthrough, PassthroughAim, PassthroughEvent, PointerButton, ScanCode,
-    WindowId,
+    Foreground, FrameProjection, Passthrough, PassthroughAim, PassthroughEvent, PointerButton,
+    ScanCode, WindowId,
 };
 use spatial_viewer_ui::{
-    Action, ContextMenu, ControlInput, PauseMenuState, RenderResolutionSettings, UiInputCapture,
-    ViewerNotices,
+    Action, ContextMenu, ControlInput, PauseMenuState, RenderResolutionSettings, TextEntry,
+    UiInputCapture, ViewerNotices,
 };
 
 use super::menu::{window_menu_model, LiveWindowMenuCommand, LiveWindowMenuTarget};
-use super::scan_codes::key_code;
+use super::scan_codes::{key_code, scan_code};
 use super::{LiveScreen, LiveWindow, LiveWindowBar, LiveWindowContent};
 use crate::billboard_menu::WorldRightClick;
 use crate::image_loading::MediaBillboard;
 use crate::manual_spacing::{nearest_billboard_hit, SelectionState};
 use crate::video_controls::ray_rect_hit;
-use crate::{cursor_to_render_target_position, ExplorerScene, FlyCamera};
+use crate::{cursor_to_render_target_position, ExplorerScene, FlyCamera, RightDragCursorState};
 
 /// Every part quad is a unit square scaled to size.
 const UNIT_HALF_EXTENTS: Vec2 = Vec2::splat(0.5);
@@ -144,6 +144,7 @@ pub(super) fn start_passthrough(
 pub(super) struct PointerRay<'w, 's> {
     render_resolution: Res<'w, RenderResolutionSettings>,
     passthrough: Res<'w, LivePassthrough>,
+    right_drag: Res<'w, RightDragCursorState>,
     window: Query<'w, 's, (&'static Window, &'static CursorOptions), With<PrimaryWindow>>,
     camera: Query<
         'w,
@@ -160,9 +161,14 @@ pub(super) struct PointerRay<'w, 's> {
 impl PointerRay<'_, '_> {
     /// The pointer over the view, in logical window coordinates. While the
     /// view lets the pointer through, its window gets no pointer events, so
-    /// the system's pointer is read instead.
+    /// the system's pointer is read instead. While look-dragging, the
+    /// crosshair sits at the view center even on compositors (Wayland) where
+    /// the window cannot warp the cursor to center itself.
     fn cursor(&self) -> Option<Vec2> {
         let (window, cursor_options) = self.window.single().ok()?;
+        if self.right_drag.look_dragging() {
+            return Some(window.size() * 0.5);
+        }
         if cursor_options.hit_test {
             return window.cursor_position();
         }
@@ -253,6 +259,26 @@ pub(super) fn track_live_window_pointer(
     mut capture: ResMut<UiInputCapture>,
 ) {
     view_pointer.0 = ray.cursor();
+    if let (Some(session), Ok((window, cursor_options))) =
+        (ray.passthrough.session(), ray.window.single())
+    {
+        let size = window.resolution.physical_size();
+        let physical_pos = if ray.right_drag.look_dragging() {
+            Some([f64::from(size.x) * 0.5, f64::from(size.y) * 0.5])
+        } else {
+            cursor_options
+                .hit_test
+                .then(|| window.physical_cursor_position())
+                .flatten()
+                .map(|p| [f64::from(p.x), f64::from(p.y)])
+        };
+        session.set_host_hit_test(cursor_options.hit_test);
+        session.notify_host_pointer(
+            physical_pos,
+            [size.x, size.y],
+            f64::from(window.scale_factor()),
+        );
+    }
     // The interface finds what is under the pointer from the window's
     // pointer events, which stop while the view lets the pointer through.
     if !capture.pointer_over_ui {
@@ -356,18 +382,24 @@ pub(super) fn route_live_window_right_clicks(
 /// (which happens as a click mid-look reaches a window), after reading that
 /// frame's key events. So on such a frame the reported keys wait, and the
 /// next frame presses again every reported key still held.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn deliver_passthrough_input(
     passthrough: Res<LivePassthrough>,
     host: Query<Entity, With<PrimaryWindow>>,
     mut selection: ResMut<SelectionState>,
     mut buttons: MessageWriter<MouseButtonInput>,
+    mut motion: MessageWriter<MouseMotion>,
     mut keys: MessageWriter<KeyboardInput>,
     mut focus_lost: MessageReader<KeyboardFocusLost>,
+    mut notices: ResMut<ViewerNotices>,
     mut reported: Local<ReportedKeys>,
 ) {
     let Some(session) = passthrough.session() else {
         return;
     };
+    if let Some(notice) = session.take_outer_input_notice() {
+        notices.post(notice);
+    }
     let Ok(window) = host.single() else {
         return;
     };
@@ -378,15 +410,21 @@ pub(super) fn deliver_passthrough_input(
             ButtonState::Released
         }
     };
-    let key_event = |key_code: KeyCode, key: ScanCode, pressed: bool| KeyboardInput {
-        key_code,
-        // The character a key types depends on the application's keyboard
-        // layout, which the viewer cannot read; its controls go by key code.
-        logical_key: Key::Unidentified(NativeKey::Windows(key.0 as u16)),
-        state: state(pressed),
-        text: None,
-        repeat: false,
-        window,
+    let key_event = |key_code: KeyCode, key: ScanCode, pressed: bool| {
+        #[cfg(target_os = "linux")]
+        let logical_key = Key::Unidentified(NativeKey::Xkb(key.0 + 8));
+        #[cfg(not(target_os = "linux"))]
+        let logical_key = Key::Unidentified(NativeKey::Windows(key.0 as u16));
+        KeyboardInput {
+            key_code,
+            // The character a key types depends on the application's keyboard
+            // layout, which the viewer cannot read; its controls go by key code.
+            logical_key,
+            state: state(pressed),
+            text: None,
+            repeat: false,
+            window,
+        }
     };
     let reported = &mut *reported;
     let mut key_events = Vec::new();
@@ -423,6 +461,11 @@ pub(super) fn deliver_passthrough_input(
                 }
                 key_events.push(key_event(key_code, key, pressed));
             }
+            PassthroughEvent::PointerMotion { dx, dy } => {
+                motion.write(MouseMotion {
+                    delta: Vec2::new(dx, dy),
+                });
+            }
         }
     }
     if focus_lost.read().count() > 0 {
@@ -430,6 +473,127 @@ pub(super) fn deliver_passthrough_input(
         reported.press_held_again = true;
     } else {
         keys.write_batch(key_events);
+    }
+}
+
+/// Forwards host pointer buttons, wheel, and keyboard input directly to
+/// built-in Wayland session windows when the host keeps pointer hit-testing.
+/// On Windows (and for outer click-through windows) the backend ignores these
+/// calls.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn forward_host_input_to_session(
+    mut passthrough: ResMut<LivePassthrough>,
+    pointer: Res<LiveWindowPointer>,
+    pause_menu: Res<PauseMenuState>,
+    capture: Res<UiInputCapture>,
+    text_entry: Res<TextEntry>,
+    windows: AimWindows,
+    contents: Query<&GlobalTransform, With<LiveWindowContent>>,
+    camera: Query<(&Camera, &GlobalTransform), With<FlyCamera>>,
+    host: Query<&Window, With<PrimaryWindow>>,
+    mut button_events: MessageReader<MouseButtonInput>,
+    mut wheel_events: MessageReader<MouseWheel>,
+    mut key_events: MessageReader<KeyboardInput>,
+    mut focus_lost: MessageReader<KeyboardFocusLost>,
+) {
+    let passthrough = &mut *passthrough;
+    let Some(session) = passthrough.session.as_ref() else {
+        button_events.clear();
+        wheel_events.clear();
+        key_events.clear();
+        focus_lost.clear();
+        return;
+    };
+    if focus_lost.read().count() > 0 {
+        session.release_host_input();
+    }
+    let menus_open = pause_menu.paused || capture.menu_open || capture.context_menu_open;
+
+    // Ensure embedded aim is up to date on the very first frame the pointer
+    // enters a session window so fast clicks land immediately.
+    if !menus_open && !capture.pointer_over_ui && !session.window_holds_pointer() {
+        if let Some(hovered) = pointer.content_hovered() {
+            if passthrough.aimed != Some(hovered) {
+                if let (Ok((_, live)), Ok(content), Ok((camera, camera_pose)), Ok(host_window)) = (
+                    windows.get(hovered),
+                    contents.get(
+                        windows
+                            .get(hovered)
+                            .map(|(_, w)| w.content)
+                            .unwrap_or(Entity::PLACEHOLDER),
+                    ),
+                    camera.single(),
+                    host.single(),
+                ) {
+                    if live.id.is_embedded() {
+                        session.aim(Some(PassthroughAim {
+                            window: live.id,
+                            projection: frame_projection(
+                                camera.clip_from_view(),
+                                camera_pose,
+                                content,
+                                host_window.resolution.physical_size(),
+                            ),
+                        }));
+                        passthrough.aimed = Some(hovered);
+                    }
+                }
+            }
+        }
+    }
+
+    for event in button_events.read() {
+        let Some(button) = pointer_button(event.button) else {
+            continue;
+        };
+        let pressed = event.state.is_pressed();
+        if pressed && (menus_open || capture.pointer_over_ui) {
+            if matches!(session.foreground(), Foreground::Window(id) if id.is_embedded()) {
+                session.take_foreground();
+            }
+            continue;
+        }
+        session.forward_host_button(button, pressed);
+    }
+
+    if menus_open || capture.pointer_over_ui {
+        wheel_events.clear();
+    } else {
+        for wheel in wheel_events.read() {
+            let discrete = matches!(wheel.unit, MouseScrollUnit::Line);
+            // Bevy/winit positive Y scrolls up; Wayland positive vertical axis
+            // scrolls down.
+            session.forward_host_wheel(-f64::from(wheel.x), -f64::from(wheel.y), discrete);
+        }
+    }
+
+    let suppress_presses = pause_menu.paused || text_entry.is_active();
+    for key in key_events.read() {
+        // Wayland clients handle key repeat themselves; forwarding Bevy's
+        // host repeat events would double-repeat held keys.
+        if key.repeat {
+            continue;
+        }
+        let pressed = key.state.is_pressed();
+        // Always let releases through so keys never stick if a menu or text
+        // field opened while a key was held.
+        if pressed && suppress_presses {
+            continue;
+        }
+        if let Some(code) = scan_code(key.key_code) {
+            session.forward_host_key(code, pressed);
+        }
+    }
+}
+
+fn pointer_button(button: MouseButton) -> Option<PointerButton> {
+    match button {
+        MouseButton::Left => Some(PointerButton::Primary),
+        MouseButton::Right => Some(PointerButton::Secondary),
+        MouseButton::Middle => Some(PointerButton::Middle),
+        MouseButton::Back => Some(PointerButton::Back),
+        MouseButton::Forward => Some(PointerButton::Forward),
+        MouseButton::Other(_) => None,
     }
 }
 
@@ -529,8 +693,9 @@ pub(super) fn aim_live_window_pointer(
         })
     });
     passthrough.aimed = aim.as_ref().and(target);
-    let hit_test = !(through && aim.is_some());
+    let has_aim = aim.is_some();
     session.aim(aim);
+    let hit_test = !(through && has_aim && session.wants_host_click_through());
     if cursor_options.hit_test != hit_test {
         cursor_options.hit_test = hit_test;
     }

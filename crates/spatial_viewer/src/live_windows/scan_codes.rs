@@ -1,13 +1,15 @@
-//! Windows scan codes of Bevy's key codes and back, for keys the viewer must
-//! see while another application has the keyboard. Taken from winit's own
-//! table (`physicalkey_to_scancode`), which makes the key codes Bevy
-//! reports, so a key maps back to the code that produced it; Bevy's key
-//! codes carry winit's names. The two keys whose code depends on the
-//! keyboard layout (`Lang1`, `Lang2`) are left out.
+//! Platform scan codes of Bevy's key codes and back, for keys the viewer must
+//! see while another application has the keyboard.
+//!
+//! - On Windows: set-1 make codes with `0xE000` added for extended keys (from
+//!   winit's `physicalkey_to_scancode`).
+//! - On Linux: evdev keycodes (`linux/input-event-codes.h`, matching both
+//!   `/dev/input/event*` and `wl_keyboard::key`).
 
 use bevy::input::keyboard::KeyCode;
 use desktop_windows::ScanCode;
 
+#[cfg(not(target_os = "linux"))]
 pub(super) fn scan_code(key: KeyCode) -> Option<ScanCode> {
     let code = match key {
         KeyCode::Backquote => 0x0029,
@@ -158,7 +160,7 @@ pub(super) fn scan_code(key: KeyCode) -> Option<ScanCode> {
     Some(ScanCode(code))
 }
 
-/// The key code of a scan code, the inverse of [`scan_code`].
+#[cfg(not(target_os = "linux"))]
 pub(super) fn key_code(scan_code: ScanCode) -> Option<KeyCode> {
     Some(match scan_code.0 {
         0x0029 => KeyCode::Backquote,
@@ -308,23 +310,339 @@ pub(super) fn key_code(scan_code: ScanCode) -> Option<KeyCode> {
     })
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn scan_code(key: KeyCode) -> Option<ScanCode> {
+    let code = match key {
+        KeyCode::Escape => 1,
+        KeyCode::Digit1 => 2,
+        KeyCode::Digit2 => 3,
+        KeyCode::Digit3 => 4,
+        KeyCode::Digit4 => 5,
+        KeyCode::Digit5 => 6,
+        KeyCode::Digit6 => 7,
+        KeyCode::Digit7 => 8,
+        KeyCode::Digit8 => 9,
+        KeyCode::Digit9 => 10,
+        KeyCode::Digit0 => 11,
+        KeyCode::Minus => 12,
+        KeyCode::Equal => 13,
+        KeyCode::Backspace => 14,
+        KeyCode::Tab => 15,
+        KeyCode::KeyQ => 16,
+        KeyCode::KeyW => 17,
+        KeyCode::KeyE => 18,
+        KeyCode::KeyR => 19,
+        KeyCode::KeyT => 20,
+        KeyCode::KeyY => 21,
+        KeyCode::KeyU => 22,
+        KeyCode::KeyI => 23,
+        KeyCode::KeyO => 24,
+        KeyCode::KeyP => 25,
+        KeyCode::BracketLeft => 26,
+        KeyCode::BracketRight => 27,
+        KeyCode::Enter => 28,
+        KeyCode::ControlLeft => 29,
+        KeyCode::KeyA => 30,
+        KeyCode::KeyS => 31,
+        KeyCode::KeyD => 32,
+        KeyCode::KeyF => 33,
+        KeyCode::KeyG => 34,
+        KeyCode::KeyH => 35,
+        KeyCode::KeyJ => 36,
+        KeyCode::KeyK => 37,
+        KeyCode::KeyL => 38,
+        KeyCode::Semicolon => 39,
+        KeyCode::Quote => 40,
+        KeyCode::Backquote => 41,
+        KeyCode::ShiftLeft => 42,
+        KeyCode::Backslash => 43,
+        KeyCode::KeyZ => 44,
+        KeyCode::KeyX => 45,
+        KeyCode::KeyC => 46,
+        KeyCode::KeyV => 47,
+        KeyCode::KeyB => 48,
+        KeyCode::KeyN => 49,
+        KeyCode::KeyM => 50,
+        KeyCode::Comma => 51,
+        KeyCode::Period => 52,
+        KeyCode::Slash => 53,
+        KeyCode::ShiftRight => 54,
+        KeyCode::NumpadMultiply => 55,
+        KeyCode::AltLeft => 56,
+        KeyCode::Space => 57,
+        KeyCode::CapsLock => 58,
+        KeyCode::F1 => 59,
+        KeyCode::F2 => 60,
+        KeyCode::F3 => 61,
+        KeyCode::F4 => 62,
+        KeyCode::F5 => 63,
+        KeyCode::F6 => 64,
+        KeyCode::F7 => 65,
+        KeyCode::F8 => 66,
+        KeyCode::F9 => 67,
+        KeyCode::F10 => 68,
+        KeyCode::NumLock => 69,
+        KeyCode::ScrollLock => 70,
+        KeyCode::Numpad7 => 71,
+        KeyCode::Numpad8 => 72,
+        KeyCode::Numpad9 => 73,
+        KeyCode::NumpadSubtract => 74,
+        KeyCode::Numpad4 => 75,
+        KeyCode::Numpad5 => 76,
+        KeyCode::Numpad6 => 77,
+        KeyCode::NumpadAdd => 78,
+        KeyCode::Numpad1 => 79,
+        KeyCode::Numpad2 => 80,
+        KeyCode::Numpad3 => 81,
+        KeyCode::Numpad0 => 82,
+        KeyCode::NumpadDecimal => 83,
+        KeyCode::IntlBackslash => 86,
+        KeyCode::F11 => 87,
+        KeyCode::F12 => 88,
+        KeyCode::IntlRo => 89,
+        KeyCode::Convert => 92,
+        KeyCode::KanaMode => 93,
+        KeyCode::NonConvert => 94,
+        KeyCode::NumpadEnter => 96,
+        KeyCode::ControlRight => 97,
+        KeyCode::NumpadDivide => 98,
+        KeyCode::PrintScreen => 99,
+        KeyCode::AltRight => 100,
+        KeyCode::Home => 102,
+        KeyCode::ArrowUp => 103,
+        KeyCode::PageUp => 104,
+        KeyCode::ArrowLeft => 105,
+        KeyCode::ArrowRight => 106,
+        KeyCode::End => 107,
+        KeyCode::ArrowDown => 108,
+        KeyCode::PageDown => 109,
+        KeyCode::Insert => 110,
+        KeyCode::Delete => 111,
+        KeyCode::AudioVolumeMute => 113,
+        KeyCode::AudioVolumeDown => 114,
+        KeyCode::AudioVolumeUp => 115,
+        KeyCode::Power => 116,
+        KeyCode::NumpadEqual => 117,
+        KeyCode::Pause => 119,
+        KeyCode::NumpadComma => 121,
+        KeyCode::IntlYen => 124,
+        KeyCode::SuperLeft => 125,
+        KeyCode::SuperRight => 126,
+        KeyCode::ContextMenu => 127,
+        KeyCode::BrowserStop => 128,
+        KeyCode::LaunchApp2 => 140,
+        KeyCode::LaunchApp1 => 144,
+        KeyCode::LaunchMail => 155,
+        KeyCode::BrowserFavorites => 156,
+        KeyCode::BrowserBack => 158,
+        KeyCode::BrowserForward => 159,
+        KeyCode::MediaTrackNext => 163,
+        KeyCode::MediaPlayPause => 164,
+        KeyCode::MediaTrackPrevious => 165,
+        KeyCode::MediaStop => 166,
+        KeyCode::BrowserHome => 172,
+        KeyCode::BrowserRefresh => 173,
+        KeyCode::F13 => 183,
+        KeyCode::F14 => 184,
+        KeyCode::F15 => 185,
+        KeyCode::F16 => 186,
+        KeyCode::F17 => 187,
+        KeyCode::F18 => 188,
+        KeyCode::F19 => 189,
+        KeyCode::F20 => 190,
+        KeyCode::F21 => 191,
+        KeyCode::F22 => 192,
+        KeyCode::F23 => 193,
+        KeyCode::F24 => 194,
+        KeyCode::BrowserSearch => 217,
+        KeyCode::MediaSelect => 226,
+        _ => return None,
+    };
+    Some(ScanCode(code))
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn key_code(scan_code: ScanCode) -> Option<KeyCode> {
+    Some(match scan_code.0 {
+        1 => KeyCode::Escape,
+        2 => KeyCode::Digit1,
+        3 => KeyCode::Digit2,
+        4 => KeyCode::Digit3,
+        5 => KeyCode::Digit4,
+        6 => KeyCode::Digit5,
+        7 => KeyCode::Digit6,
+        8 => KeyCode::Digit7,
+        9 => KeyCode::Digit8,
+        10 => KeyCode::Digit9,
+        11 => KeyCode::Digit0,
+        12 => KeyCode::Minus,
+        13 => KeyCode::Equal,
+        14 => KeyCode::Backspace,
+        15 => KeyCode::Tab,
+        16 => KeyCode::KeyQ,
+        17 => KeyCode::KeyW,
+        18 => KeyCode::KeyE,
+        19 => KeyCode::KeyR,
+        20 => KeyCode::KeyT,
+        21 => KeyCode::KeyY,
+        22 => KeyCode::KeyU,
+        23 => KeyCode::KeyI,
+        24 => KeyCode::KeyO,
+        25 => KeyCode::KeyP,
+        26 => KeyCode::BracketLeft,
+        27 => KeyCode::BracketRight,
+        28 => KeyCode::Enter,
+        29 => KeyCode::ControlLeft,
+        30 => KeyCode::KeyA,
+        31 => KeyCode::KeyS,
+        32 => KeyCode::KeyD,
+        33 => KeyCode::KeyF,
+        34 => KeyCode::KeyG,
+        35 => KeyCode::KeyH,
+        36 => KeyCode::KeyJ,
+        37 => KeyCode::KeyK,
+        38 => KeyCode::KeyL,
+        39 => KeyCode::Semicolon,
+        40 => KeyCode::Quote,
+        41 => KeyCode::Backquote,
+        42 => KeyCode::ShiftLeft,
+        43 => KeyCode::Backslash,
+        44 => KeyCode::KeyZ,
+        45 => KeyCode::KeyX,
+        46 => KeyCode::KeyC,
+        47 => KeyCode::KeyV,
+        48 => KeyCode::KeyB,
+        49 => KeyCode::KeyN,
+        50 => KeyCode::KeyM,
+        51 => KeyCode::Comma,
+        52 => KeyCode::Period,
+        53 => KeyCode::Slash,
+        54 => KeyCode::ShiftRight,
+        55 => KeyCode::NumpadMultiply,
+        56 => KeyCode::AltLeft,
+        57 => KeyCode::Space,
+        58 => KeyCode::CapsLock,
+        59 => KeyCode::F1,
+        60 => KeyCode::F2,
+        61 => KeyCode::F3,
+        62 => KeyCode::F4,
+        63 => KeyCode::F5,
+        64 => KeyCode::F6,
+        65 => KeyCode::F7,
+        66 => KeyCode::F8,
+        67 => KeyCode::F9,
+        68 => KeyCode::F10,
+        69 => KeyCode::NumLock,
+        70 => KeyCode::ScrollLock,
+        71 => KeyCode::Numpad7,
+        72 => KeyCode::Numpad8,
+        73 => KeyCode::Numpad9,
+        74 => KeyCode::NumpadSubtract,
+        75 => KeyCode::Numpad4,
+        76 => KeyCode::Numpad5,
+        77 => KeyCode::Numpad6,
+        78 => KeyCode::NumpadAdd,
+        79 => KeyCode::Numpad1,
+        80 => KeyCode::Numpad2,
+        81 => KeyCode::Numpad3,
+        82 => KeyCode::Numpad0,
+        83 => KeyCode::NumpadDecimal,
+        86 => KeyCode::IntlBackslash,
+        87 => KeyCode::F11,
+        88 => KeyCode::F12,
+        89 => KeyCode::IntlRo,
+        92 => KeyCode::Convert,
+        93 => KeyCode::KanaMode,
+        94 => KeyCode::NonConvert,
+        96 => KeyCode::NumpadEnter,
+        97 => KeyCode::ControlRight,
+        98 => KeyCode::NumpadDivide,
+        99 => KeyCode::PrintScreen,
+        100 => KeyCode::AltRight,
+        102 => KeyCode::Home,
+        103 => KeyCode::ArrowUp,
+        104 => KeyCode::PageUp,
+        105 => KeyCode::ArrowLeft,
+        106 => KeyCode::ArrowRight,
+        107 => KeyCode::End,
+        108 => KeyCode::ArrowDown,
+        109 => KeyCode::PageDown,
+        110 => KeyCode::Insert,
+        111 => KeyCode::Delete,
+        113 => KeyCode::AudioVolumeMute,
+        114 => KeyCode::AudioVolumeDown,
+        115 => KeyCode::AudioVolumeUp,
+        116 => KeyCode::Power,
+        117 => KeyCode::NumpadEqual,
+        119 => KeyCode::Pause,
+        121 => KeyCode::NumpadComma,
+        124 => KeyCode::IntlYen,
+        125 => KeyCode::SuperLeft,
+        126 => KeyCode::SuperRight,
+        127 => KeyCode::ContextMenu,
+        128 => KeyCode::BrowserStop,
+        140 => KeyCode::LaunchApp2,
+        144 => KeyCode::LaunchApp1,
+        155 => KeyCode::LaunchMail,
+        156 => KeyCode::BrowserFavorites,
+        158 => KeyCode::BrowserBack,
+        159 => KeyCode::BrowserForward,
+        163 => KeyCode::MediaTrackNext,
+        164 => KeyCode::MediaPlayPause,
+        165 => KeyCode::MediaTrackPrevious,
+        166 => KeyCode::MediaStop,
+        172 => KeyCode::BrowserHome,
+        173 => KeyCode::BrowserRefresh,
+        183 => KeyCode::F13,
+        184 => KeyCode::F14,
+        185 => KeyCode::F15,
+        186 => KeyCode::F16,
+        187 => KeyCode::F17,
+        188 => KeyCode::F18,
+        189 => KeyCode::F19,
+        190 => KeyCode::F20,
+        191 => KeyCode::F21,
+        192 => KeyCode::F22,
+        193 => KeyCode::F23,
+        194 => KeyCode::F24,
+        217 => KeyCode::BrowserSearch,
+        226 => KeyCode::MediaSelect,
+        _ => return None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn extended_keys_carry_their_prefix() {
-        assert_eq!(scan_code(KeyCode::ControlRight), Some(ScanCode(0xe01d)));
-        assert_eq!(scan_code(KeyCode::ControlLeft), Some(ScanCode(0x001d)));
-        assert_eq!(scan_code(KeyCode::KeyW), Some(ScanCode(0x0011)));
+    fn key_codes_map_to_expected_platform_scan_codes() {
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert_eq!(scan_code(KeyCode::ControlRight), Some(ScanCode(0xe01d)));
+            assert_eq!(scan_code(KeyCode::ControlLeft), Some(ScanCode(0x001d)));
+            assert_eq!(scan_code(KeyCode::KeyW), Some(ScanCode(0x0011)));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(scan_code(KeyCode::ControlRight), Some(ScanCode(97)));
+            assert_eq!(scan_code(KeyCode::ControlLeft), Some(ScanCode(29)));
+            assert_eq!(scan_code(KeyCode::KeyW), Some(ScanCode(17)));
+            assert_eq!(scan_code(KeyCode::Escape), Some(ScanCode(1)));
+        }
     }
 
     /// The two tables are each other's inverse over every scan code, and
-    /// cover every key code winit's table names (143 of them).
+    /// cover all 143 keys.
     #[test]
     fn the_tables_are_each_others_inverse() {
         let mut keys = 0;
-        for code in 0..=0xE0FF {
+        let max_code = if cfg!(target_os = "linux") {
+            0x02FF
+        } else {
+            0xE0FF
+        };
+        for code in 0..=max_code {
             if let Some(key) = key_code(ScanCode(code)) {
                 assert_eq!(scan_code(key), Some(ScanCode(code)), "{key:?}");
                 keys += 1;

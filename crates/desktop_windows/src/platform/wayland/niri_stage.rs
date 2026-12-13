@@ -1,0 +1,700 @@
+//! Manages outer desktop windows on niri for passthrough on a worker thread.
+//!
+//! When outer niri guest windows are active, this creates a dedicated off-screen
+//! virtual output (`CreateVirtualOutput`, supported on niri DRM sessions) and
+//! parks each guest floating at `(0, 0)` there so clicking or focusing a guest
+//! never covers the viewer on the user's monitor. Removing a guest or dropping
+//! the stage moves every window back to its original output, workspace, and
+//! floating/tiling state and removes the virtual output.
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+use super::niri::{Niri, WorkspaceReference};
+use super::RawWindowId;
+use crate::{Foreground, WindowId};
+
+const STAGE_OUTPUT_NAME: &str = "desktop-windows-stage";
+const STAGE_MIN_WIDTH: u16 = 3840;
+const STAGE_MIN_HEIGHT: u16 = 2160;
+const STAGE_REFRESH_HZ: u32 = 60;
+const POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Logical geometry of a staged outer guest window on its output.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct GuestRect {
+    pub(super) x: f64,
+    pub(super) y: f64,
+    pub(super) width: f64,
+    pub(super) height: f64,
+}
+
+/// Logical geometry of the host viewer window on its physical output.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct HostOutputInfo {
+    pub(super) output_name: String,
+    pub(super) output_width: u32,
+    pub(super) output_height: u32,
+    pub(super) output_scale: f64,
+    /// Exact top-left logical coordinates of the host window on its output,
+    /// when known (floating or fullscreen). `None` when tiled non-fullscreen.
+    pub(super) known_origin: Option<[f64; 2]>,
+    pub(super) window_width: f64,
+    pub(super) window_height: f64,
+}
+
+/// Immutable snapshot shared between the niri stage worker and the evdev thread.
+#[derive(Clone, Debug)]
+pub(super) struct StageSnapshot {
+    pub(super) compositor_pid: u32,
+    pub(super) host_window_id: Option<u64>,
+    pub(super) host_output: Option<HostOutputInfo>,
+    pub(super) stage_output_name: Option<String>,
+    pub(super) stage_output_size: (u32, u32),
+    pub(super) stage_failed: bool,
+    pub(super) active_stage_window: Option<u64>,
+    pub(super) guest_rects: HashMap<u64, GuestRect>,
+    pub(super) foreground: Foreground,
+    pub(super) stage_notice: Option<String>,
+}
+
+impl Default for StageSnapshot {
+    fn default() -> Self {
+        Self {
+            compositor_pid: 0,
+            host_window_id: None,
+            host_output: None,
+            stage_output_name: None,
+            stage_output_size: (0, 0),
+            stage_failed: false,
+            active_stage_window: None,
+            guest_rects: HashMap::new(),
+            foreground: Foreground::None,
+            stage_notice: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct SavedPlacement {
+    output: Option<String>,
+    workspace_id: Option<u64>,
+    workspace_idx: Option<u8>,
+    was_floating: bool,
+    floating_pos: Option<(f64, f64)>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct StageRecoveryFile {
+    owner_pid: i32,
+    staged: HashMap<u64, SavedPlacement>,
+}
+
+#[derive(Default)]
+struct StageControl {
+    desired_guests: HashSet<u64>,
+    desired_aim: Option<u64>,
+    focus_request: Option<u64>,
+    dirty: bool,
+    stopping: bool,
+}
+
+pub(super) struct NiriStage {
+    control: Arc<(Mutex<StageControl>, Condvar)>,
+    snapshot: Arc<Mutex<StageSnapshot>>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl NiriStage {
+    pub(super) fn start(niri: Niri) -> Self {
+        let control = Arc::new((Mutex::new(StageControl::default()), Condvar::new()));
+        let snapshot = Arc::new(Mutex::new(StageSnapshot {
+            compositor_pid: niri.pid,
+            ..StageSnapshot::default()
+        }));
+        let worker_control = Arc::clone(&control);
+        let worker_snapshot = Arc::clone(&snapshot);
+        let worker = thread::Builder::new()
+            .name("desktop_windows niri stage".into())
+            .spawn(move || run_stage(niri, worker_control, worker_snapshot))
+            .ok();
+        Self {
+            control,
+            snapshot,
+            worker,
+        }
+    }
+
+    pub(super) fn set_outer_guests(&self, guests: HashSet<u64>) {
+        let mut ctrl = self.control.0.lock().unwrap_or_else(|p| p.into_inner());
+        if ctrl.desired_guests != guests {
+            ctrl.desired_guests = guests;
+            ctrl.dirty = true;
+            self.control.1.notify_one();
+        }
+    }
+
+    pub(super) fn set_aimed_guest(&self, aimed: Option<u64>) {
+        let mut ctrl = self.control.0.lock().unwrap_or_else(|p| p.into_inner());
+        if ctrl.desired_aim != aimed {
+            ctrl.desired_aim = aimed;
+            ctrl.dirty = true;
+            self.control.1.notify_one();
+        }
+    }
+
+    pub(super) fn request_focus_host(&self) {
+        let host_id = self
+            .snapshot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .host_window_id;
+        if let Some(id) = host_id {
+            let mut ctrl = self.control.0.lock().unwrap_or_else(|p| p.into_inner());
+            ctrl.focus_request = Some(id);
+            ctrl.dirty = true;
+            self.control.1.notify_one();
+        }
+    }
+
+    pub(super) fn snapshot(&self) -> StageSnapshot {
+        self.snapshot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    pub(super) fn take_notice(&self) -> Option<String> {
+        self.snapshot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .stage_notice
+            .take()
+    }
+}
+
+impl Drop for NiriStage {
+    fn drop(&mut self) {
+        {
+            let mut ctrl = self.control.0.lock().unwrap_or_else(|p| p.into_inner());
+            ctrl.desired_guests.clear();
+            ctrl.stopping = true;
+            ctrl.dirty = true;
+            self.control.1.notify_one();
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+struct WorkerState {
+    niri: Niri,
+    own_pid: i32,
+    host_window_id: Option<u64>,
+    stage_output: Option<String>,
+    stage_size: (u32, u32),
+    virtual_output_failed: bool,
+    staged: HashMap<u64, SavedPlacement>,
+    active_stage_window: Option<u64>,
+    pending_notice: Option<String>,
+}
+
+impl WorkerState {
+    fn new(niri: Niri) -> Self {
+        Self {
+            niri,
+            own_pid: std::process::id() as i32,
+            host_window_id: None,
+            stage_output: None,
+            stage_size: (0, 0),
+            virtual_output_failed: false,
+            staged: HashMap::new(),
+            active_stage_window: None,
+            pending_notice: None,
+        }
+    }
+
+    fn sync(
+        &mut self,
+        desired_guests: &HashSet<u64>,
+        desired_aim: Option<u64>,
+        focus_request: Option<u64>,
+        snapshot: &Arc<Mutex<StageSnapshot>>,
+    ) {
+        if let Some(id) = focus_request {
+            let _ = self.niri.focus_unchecked(id);
+        }
+
+        let Ok(windows) = self.niri.all_windows() else {
+            return;
+        };
+        let workspaces = self.niri.all_workspaces().unwrap_or_default();
+        let outputs = self.niri.all_outputs().unwrap_or_default();
+
+        // Discover our own viewer window id.
+        if self
+            .host_window_id
+            .is_none_or(|id| !windows.iter().any(|w| w.id == id))
+        {
+            self.host_window_id = windows
+                .iter()
+                .find(|w| w.pid == Some(self.own_pid))
+                .map(|w| w.id);
+        }
+
+        let ws_by_id: HashMap<u64, (Option<String>, u8)> = workspaces
+            .iter()
+            .map(|ws| (ws.id, (ws.output.clone(), ws.idx)))
+            .collect();
+
+        let mut staged_changed = false;
+        // Restore any guest that left the viewer or closed.
+        let to_restore: Vec<u64> = self
+            .staged
+            .keys()
+            .copied()
+            .filter(|id| !desired_guests.contains(id) || !windows.iter().any(|w| w.id == *id))
+            .collect();
+        for id in to_restore {
+            if let Some(saved) = self.staged.remove(&id) {
+                staged_changed = true;
+                if windows.iter().any(|w| w.id == id) {
+                    self.restore_window(id, &saved);
+                }
+            }
+            if self.active_stage_window == Some(id) {
+                self.active_stage_window = None;
+            }
+        }
+
+        // Tear down virtual output once no outer guests remain.
+        if desired_guests.is_empty() {
+            self.teardown_stage_output();
+            self.virtual_output_failed = false;
+        } else {
+            // Stage newly added outer guests onto the virtual output if supported.
+            let new_guests: Vec<u64> = desired_guests
+                .iter()
+                .copied()
+                .filter(|id| !self.staged.contains_key(id))
+                .filter(|id| windows.iter().any(|w| w.id == *id))
+                .collect();
+            if !new_guests.is_empty() {
+                if self.stage_output.is_none() && !self.virtual_output_failed {
+                    self.ensure_stage_output();
+                }
+                if let Some(stage_output) = self.stage_output.clone() {
+                    let host_was_focused = self
+                        .host_window_id
+                        .is_some_and(|hid| windows.iter().any(|w| w.id == hid && w.is_focused));
+                    for id in new_guests {
+                        if let Some(win) = windows.iter().find(|w| w.id == id) {
+                            let (orig_output, orig_idx) = win
+                                .workspace_id
+                                .and_then(|ws| ws_by_id.get(&ws))
+                                .cloned()
+                                .unwrap_or((None, 1));
+                            let saved = SavedPlacement {
+                                output: orig_output,
+                                workspace_id: win.workspace_id,
+                                workspace_idx: Some(orig_idx),
+                                was_floating: win.is_floating,
+                                floating_pos: win
+                                    .layout
+                                    .as_ref()
+                                    .and_then(|l| l.tile_pos_in_workspace_view),
+                            };
+                            if self.stage_window(id, &stage_output) {
+                                self.staged.insert(id, saved);
+                                staged_changed = true;
+                            }
+                        }
+                    }
+                    if staged_changed {
+                        // Force parking recomputation so newly staged guests
+                        // never remain stacked on top of the aimed guest at (0, 0).
+                        self.active_stage_window = None;
+                    }
+                    // Keep keyboard focus on the viewer after parking new guests.
+                    if host_was_focused {
+                        if let Some(hid) = self.host_window_id {
+                            let _ = self.niri.focus_unchecked(hid);
+                        }
+                    }
+                }
+            }
+
+            // If multiple guests are staged on the virtual output, move the aimed
+            // guest to (0, 0) and push other staged guests aside so they never
+            // overlap under the aimed window's virtual pointer coordinates.
+            if self.stage_output.is_some() {
+                if let Some(aimed) = desired_aim.filter(|id| self.staged.contains_key(id)) {
+                    if self.active_stage_window != Some(aimed) || staged_changed {
+                        let (park_x, park_y) = windows
+                            .iter()
+                            .find(|w| w.id == aimed)
+                            .and_then(|w| w.layout.as_ref())
+                            .map_or((2560.0, 1440.0), |l| {
+                                (
+                                    f64::from(l.window_size.0.max(0)) + 64.0,
+                                    f64::from(l.window_size.1.max(0)) + 64.0,
+                                )
+                            });
+                        for &other in self.staged.keys() {
+                            if other != aimed {
+                                let _ = self.niri.move_floating_window(other, park_x, park_y);
+                            }
+                        }
+                        let _ = self.niri.move_floating_window(aimed, 0.0, 0.0);
+                        self.active_stage_window = Some(aimed);
+                    }
+                }
+            }
+        }
+        if staged_changed {
+            self.persist_recovery_state();
+        }
+
+        // Refresh geometry & focus snapshot after any moves.
+        let fresh_windows = self.niri.all_windows().unwrap_or(windows);
+        let fresh_workspaces = self.niri.all_workspaces().unwrap_or(workspaces);
+        let fresh_outputs = self.niri.all_outputs().unwrap_or(outputs);
+        let fresh_ws_by_id: HashMap<u64, (Option<String>, u8)> = fresh_workspaces
+            .iter()
+            .map(|ws| (ws.id, (ws.output.clone(), ws.idx)))
+            .collect();
+
+        if let Some(stage_name) = &self.stage_output {
+            if let Some(logical) = fresh_outputs.get(stage_name).and_then(|o| o.logical) {
+                self.stage_size = (logical.width, logical.height);
+            }
+        }
+
+        let host_output = self.host_window_id.and_then(|hid| {
+            let host = fresh_windows.iter().find(|w| w.id == hid)?;
+            let output_name = host
+                .workspace_id
+                .and_then(|ws| fresh_ws_by_id.get(&ws))
+                .and_then(|(out, _)| out.clone())?;
+            let logical = fresh_outputs.get(&output_name)?.logical?;
+            let (win_w, win_h) = host.layout.as_ref().map_or((0.0, 0.0), |l| {
+                (f64::from(l.window_size.0), f64::from(l.window_size.1))
+            });
+            let known_origin = if host.is_floating {
+                host.layout.as_ref().and_then(|l| {
+                    let (tx, ty) = l.tile_pos_in_workspace_view?;
+                    Some([
+                        tx + l.window_offset_in_tile.0,
+                        ty + l.window_offset_in_tile.1,
+                    ])
+                })
+            } else if (win_w - f64::from(logical.width)).abs() <= 2.0
+                && (win_h - f64::from(logical.height)).abs() <= 2.0
+            {
+                Some([0.0, 0.0])
+            } else {
+                None
+            };
+            Some(HostOutputInfo {
+                output_name,
+                output_width: logical.width,
+                output_height: logical.height,
+                output_scale: logical.scale,
+                known_origin,
+                window_width: win_w,
+                window_height: win_h,
+            })
+        });
+
+        // Publish rects ONLY for windows confirmed staged onto the virtual
+        // staging output so the router can never fall back onto the user's real
+        // monitor if staging failed.
+        let mut guest_rects = HashMap::new();
+        if let Some(stage_name) = &self.stage_output {
+            for win in &fresh_windows {
+                if !self.staged.contains_key(&win.id) {
+                    continue;
+                }
+                let on_stage_output = win
+                    .workspace_id
+                    .and_then(|ws| fresh_ws_by_id.get(&ws))
+                    .and_then(|(out, _)| out.as_deref())
+                    == Some(stage_name.as_str());
+                if !on_stage_output {
+                    continue;
+                }
+                let Some(layout) = &win.layout else {
+                    continue;
+                };
+                let (tx, ty) = layout.tile_pos_in_workspace_view.unwrap_or((0.0, 0.0));
+                let x = tx + layout.window_offset_in_tile.0;
+                let y = ty + layout.window_offset_in_tile.1;
+                let width = f64::from(layout.window_size.0.max(1));
+                let height = f64::from(layout.window_size.1.max(1));
+                guest_rects.insert(
+                    win.id,
+                    GuestRect {
+                        x,
+                        y,
+                        width,
+                        height,
+                    },
+                );
+            }
+        }
+
+        let focused = fresh_windows.iter().find(|w| w.is_focused).map(|w| w.id);
+        let foreground = match (focused, self.host_window_id) {
+            (Some(id), Some(host)) if id == host => Foreground::Host,
+            (Some(id), _) => Foreground::Window(WindowId(RawWindowId::Niri {
+                compositor: self.niri.pid,
+                id,
+            })),
+            (None, _) => Foreground::None,
+        };
+
+        let mut guard = snapshot.lock().unwrap_or_else(|p| p.into_inner());
+        guard.host_window_id = self.host_window_id;
+        guard.host_output = host_output;
+        guard.stage_output_name = self.stage_output.clone();
+        guard.stage_output_size = self.stage_size;
+        guard.stage_failed = self.virtual_output_failed;
+        guard.active_stage_window = self.active_stage_window;
+        guard.guest_rects = guest_rects;
+        guard.foreground = foreground;
+        if let Some(notice) = self.pending_notice.take() {
+            guard.stage_notice = Some(notice);
+        }
+    }
+
+    fn ensure_stage_output(&mut self) {
+        match self.niri.create_virtual_output(
+            STAGE_OUTPUT_NAME,
+            STAGE_MIN_WIDTH,
+            STAGE_MIN_HEIGHT,
+            STAGE_REFRESH_HZ,
+        ) {
+            Ok(name) => {
+                log::info!("created niri virtual staging output {name:?}");
+                self.stage_output = Some(name);
+                self.stage_size = (u32::from(STAGE_MIN_WIDTH), u32::from(STAGE_MIN_HEIGHT));
+            }
+            Err(error) => {
+                log::warn!("niri virtual staging output unavailable: {error}");
+                self.virtual_output_failed = true;
+                self.pending_notice = Some(
+                    "Outer niri windows cannot use an off-screen virtual output here; \
+                     use built-in session windows or a niri DRM session with virtual outputs."
+                        .to_owned(),
+                );
+            }
+        }
+    }
+
+    fn stage_window(&self, id: u64, stage_output: &str) -> bool {
+        if let Err(error) = self.niri.move_window_to_monitor(id, stage_output) {
+            log::warn!("could not move outer guest {id} to staging output: {error}");
+            return false;
+        }
+        let _ = self.niri.move_window_to_floating(id);
+        let _ = self.niri.move_floating_window(id, 0.0, 0.0);
+        true
+    }
+
+    fn restore_window(&self, id: u64, saved: &SavedPlacement) {
+        if let Some(output) = &saved.output {
+            let _ = self.niri.move_window_to_monitor(id, output);
+        }
+        if let Some(ws_id) = saved.workspace_id {
+            if self
+                .niri
+                .move_window_to_workspace(id, WorkspaceReference::Id(ws_id), false)
+                .is_err()
+            {
+                if let Some(idx) = saved.workspace_idx {
+                    let _ = self.niri.move_window_to_workspace(
+                        id,
+                        WorkspaceReference::Index(idx),
+                        false,
+                    );
+                }
+            }
+        }
+        if saved.was_floating {
+            let _ = self.niri.move_window_to_floating(id);
+            if let Some((x, y)) = saved.floating_pos {
+                let _ = self.niri.move_floating_window(id, x, y);
+            }
+        } else {
+            let _ = self.niri.move_window_to_tiling(id);
+        }
+    }
+
+    fn teardown_stage_output(&mut self) {
+        let owned = !self.staged.is_empty() || self.stage_output.is_some();
+        let all: Vec<(u64, SavedPlacement)> = self.staged.drain().collect();
+        for (id, saved) in all {
+            self.restore_window(id, &saved);
+        }
+        self.active_stage_window = None;
+        if let Some(name) = self.stage_output.take() {
+            if let Err(error) = self.niri.remove_virtual_output(&name) {
+                log::debug!("removing niri virtual staging output {name:?}: {error}");
+            }
+        }
+        if owned {
+            self.clear_recovery_state();
+        }
+    }
+
+    fn recovery_path(&self) -> Option<PathBuf> {
+        let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())?;
+        Some(runtime.join(format!("desktop-windows-stage-{}.json", self.niri.pid)))
+    }
+
+    fn persist_recovery_state(&self) {
+        let Some(path) = self.recovery_path() else {
+            return;
+        };
+        if self.staged.is_empty() {
+            self.clear_recovery_state();
+            return;
+        }
+        let payload = StageRecoveryFile {
+            owner_pid: self.own_pid,
+            staged: self.staged.clone(),
+        };
+        if let Ok(json) = serde_json::to_vec(&payload) {
+            let tmp = path.with_extension(format!("json.{}.tmp", self.own_pid));
+            if std::fs::write(&tmp, json).is_ok() {
+                let _ = std::fs::rename(&tmp, &path);
+            }
+        }
+    }
+
+    fn clear_recovery_state(&self) {
+        let Some(path) = self.recovery_path() else {
+            return;
+        };
+        // Only remove the recovery file if it belongs to this process (or is
+        // unreadable/corrupt), so an idle second viewer never deletes an active
+        // viewer's recovery state.
+        let remove = match std::fs::read(&path) {
+            Ok(bytes) => match serde_json::from_slice::<StageRecoveryFile>(&bytes) {
+                Ok(file) => file.owner_pid == self.own_pid,
+                Err(_) => true,
+            },
+            Err(_) => false,
+        };
+        if remove {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    /// Recovers any windows left behind on an orphaned `desktop-windows-stage`
+    /// virtual output after an unclean exit (e.g. `SIGKILL` or crash). If
+    /// another live viewer process currently owns the stage, leaves it alone.
+    fn recover_orphaned_stage(&mut self) {
+        let Ok(outputs) = self.niri.all_outputs() else {
+            return;
+        };
+        let orphaned_stage: Option<String> = outputs
+            .keys()
+            .find(|name| name.contains(STAGE_OUTPUT_NAME))
+            .cloned();
+        let saved_file = self
+            .recovery_path()
+            .and_then(|path| std::fs::read(path).ok())
+            .and_then(|bytes| serde_json::from_slice::<StageRecoveryFile>(&bytes).ok());
+
+        if let Some(ref file) = saved_file {
+            if file.owner_pid != self.own_pid && process_is_alive(file.owner_pid) {
+                return;
+            }
+        }
+
+        let Some(stage_name) = orphaned_stage else {
+            if saved_file.is_some() {
+                if let Some(path) = self.recovery_path() {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+            return;
+        };
+        let fallback_output = outputs.keys().find(|name| *name != &stage_name).cloned();
+        let saved_map = saved_file.map(|f| f.staged).unwrap_or_default();
+
+        if let (Ok(windows), Ok(workspaces)) = (self.niri.all_windows(), self.niri.all_workspaces())
+        {
+            let ws_output: HashMap<u64, Option<String>> = workspaces
+                .into_iter()
+                .map(|ws| (ws.id, ws.output))
+                .collect();
+            for win in windows {
+                let on_stage = win
+                    .workspace_id
+                    .and_then(|ws| ws_output.get(&ws))
+                    .and_then(|o| o.as_deref())
+                    == Some(stage_name.as_str());
+                if !on_stage {
+                    continue;
+                }
+                if let Some(saved) = saved_map.get(&win.id) {
+                    self.restore_window(win.id, saved);
+                } else if let Some(ref fallback) = fallback_output {
+                    let _ = self.niri.move_window_to_monitor(win.id, fallback);
+                    let _ = self.niri.move_window_to_tiling(win.id);
+                }
+            }
+        }
+        let _ = self.niri.remove_virtual_output(&stage_name);
+        if let Some(path) = self.recovery_path() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn process_is_alive(pid: i32) -> bool {
+    pid > 0 && std::path::Path::new(&format!("/proc/{pid}")).exists()
+}
+
+fn run_stage(
+    niri: Niri,
+    control: Arc<(Mutex<StageControl>, Condvar)>,
+    snapshot: Arc<Mutex<StageSnapshot>>,
+) {
+    let mut worker = WorkerState::new(niri);
+    worker.recover_orphaned_stage();
+    loop {
+        let (desired_guests, desired_aim, focus_request, stopping) = {
+            let mut ctrl = control.0.lock().unwrap_or_else(|p| p.into_inner());
+            if !ctrl.dirty && !ctrl.stopping {
+                let (next, _) = control
+                    .1
+                    .wait_timeout(ctrl, POLL_INTERVAL)
+                    .unwrap_or_else(|p| p.into_inner());
+                ctrl = next;
+            }
+            ctrl.dirty = false;
+            (
+                ctrl.desired_guests.clone(),
+                ctrl.desired_aim,
+                ctrl.focus_request.take(),
+                ctrl.stopping,
+            )
+        };
+        if stopping {
+            worker.teardown_stage_output();
+            return;
+        }
+        worker.sync(&desired_guests, desired_aim, focus_request, &snapshot);
+    }
+}

@@ -911,6 +911,12 @@ pub enum ViewerUiButton {
     SourceAdd,
     RefreshWindowList,
     PlaceWindow(usize, WindowPlacement),
+    /// The viewer-session command input box on the Windows screen.
+    SessionCommandEdit,
+    /// Launches the typed command in the built-in Wayland session.
+    LaunchSessionApp(WindowPlacement),
+    /// Starts the built-in Wayland session without launching a command yet.
+    StartWindowSession,
     PluginsRefresh,
     PluginsPage(Step),
     PluginEnable(usize),
@@ -1014,6 +1020,8 @@ pub enum ViewerUiText {
     SourceFieldOption(usize, usize),
     SourceFormStatus,
     WindowListStatus,
+    WindowSessionStatus,
+    WindowSessionCommandValue,
     WindowRowTitle(usize),
     WindowRowExecutable(usize),
     WindowKeyboardHint,
@@ -1093,6 +1101,7 @@ pub enum ViewerUiPanel {
     /// A part of a source field's controls.
     SourceFieldPart(usize, FieldPart),
     PauseWindows,
+    WindowSessionBar,
     WindowRow(usize),
     WindowKeyboardHint,
     PausePlugins,

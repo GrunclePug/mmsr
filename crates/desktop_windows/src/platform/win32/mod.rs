@@ -18,10 +18,24 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, InternalGetWindowText};
 
-use crate::{Error, WindowId, WindowInfo};
+use crate::{EmbeddedSessionInfo, Error, WindowId, WindowInfo};
 
 pub(crate) use capture::CaptureSession;
 pub(crate) use passthrough::PassthroughSession;
+
+pub(crate) fn start_embedded_session() -> Result<EmbeddedSessionInfo, Error> {
+    Err(Error::UnsupportedPlatform)
+}
+
+pub(crate) fn embedded_session_info() -> Option<EmbeddedSessionInfo> {
+    None
+}
+
+pub(crate) fn launch_in_embedded_session(_command: &str) -> Result<u32, Error> {
+    Err(Error::UnsupportedPlatform)
+}
+
+pub(crate) fn maybe_run_input_helper_from_args() {}
 
 /// An `HWND`'s value. Kept as an integer so ids are `Send` and hashable;
 /// turned back into an `HWND` only where a call needs one.

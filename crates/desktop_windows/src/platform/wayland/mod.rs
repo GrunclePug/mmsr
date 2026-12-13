@@ -1,41 +1,92 @@
-//! Niri IPC for window identity and focus, PipeWire for niri frames, and
-//! the foreign-toplevel protocol for enumeration on other compositors.
+//! Wayland backend:
+//! - Built-in unprivileged Smithay Wayland session (`embedded.rs`) for
+//!   applications launched directly inside the viewer;
+//! - Niri IPC + PipeWire ScreenCast for capturing outer desktop windows;
+//! - Lazy-elevated evdev + uinput + niri virtual-output staging +
+//!   `zwlr_virtual_pointer_v1` for outer desktop window passthrough;
+//! - `ext-foreign-toplevel-list-v1` enumeration on other compositors.
 
 mod capture;
+mod embedded;
 mod foreign_toplevel;
+mod input_helper;
 mod niri;
+mod niri_stage;
+mod passthrough;
 mod pipewire;
 mod screen_cast;
+mod virtual_pointer;
 
 use std::os::unix::net::UnixStream;
 
 use rustix::net::sockopt::socket_peercred;
 use wayland_client::Connection;
 
-use crate::{Error, WindowId, WindowInfo};
+use crate::{EmbeddedSessionInfo, Error, WindowId, WindowInfo};
 
 pub(crate) use capture::CaptureSession;
+pub(crate) use passthrough::PassthroughSession;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) enum RawWindowId {
+    Embedded(u64),
     Niri { compositor: u32, id: u64 },
     ForeignToplevel(u64),
     Synthetic(u32),
 }
 
+pub(crate) fn start_embedded_session() -> Result<EmbeddedSessionInfo, Error> {
+    embedded::start()
+}
+
+pub(crate) fn embedded_session_info() -> Option<EmbeddedSessionInfo> {
+    embedded::info()
+}
+
+pub(crate) fn launch_in_embedded_session(command: &str) -> Result<u32, Error> {
+    embedded::launch(command)
+}
+
+pub(crate) fn maybe_run_input_helper_from_args() {
+    input_helper::maybe_run_from_args();
+}
+
 pub(crate) fn list_windows() -> Result<Vec<WindowInfo>, Error> {
-    let session = connect()?;
-    if let Some(niri) = niri::Niri::for_connection(&session)? {
-        return niri.list_windows();
+    let mut windows = embedded::list_windows();
+    match connect() {
+        Ok(session) => {
+            if let Some(niri) = niri::Niri::for_connection(&session)? {
+                windows.extend(niri.list_windows()?);
+            } else if let Ok(foreign) = foreign_toplevel::list_windows(session) {
+                windows.extend(foreign);
+            } else if windows.is_empty() {
+                return Err(Error::UnsupportedPlatform);
+            }
+        }
+        Err(error) => {
+            if windows.is_empty() {
+                return Err(error);
+            }
+        }
     }
-    foreign_toplevel::list_windows(session)
+    Ok(windows)
 }
 
 pub(crate) fn focused_window() -> Result<Option<WindowId>, Error> {
+    if let Some(id) = embedded::focused_window() {
+        return Ok(Some(WindowId(RawWindowId::Embedded(id))));
+    }
     niri::Niri::current()?.focused()
 }
 
 pub(crate) fn focus_window(window: RawWindowId) -> Result<(), Error> {
+    if let RawWindowId::Embedded(id) = window {
+        if embedded::window_size(id).is_none() {
+            return Err(Error::WindowClosed);
+        }
+        embedded::focus_window(Some(id));
+        return Ok(());
+    }
     let (niri, id) = niri::Niri::for_window(window)?;
     niri.focus(id)
 }

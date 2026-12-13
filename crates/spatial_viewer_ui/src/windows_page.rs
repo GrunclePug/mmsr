@@ -13,8 +13,8 @@ use crate::menu_style::{
 };
 use crate::{
     set_button_color, Action, ButtonInteractionQuery, ControlBindings, PauseMenuState, PauseScreen,
-    UiButtonColorQuery, UiPanelQuery, UiTextQuery, ViewerUiButton, ViewerUiPanel, ViewerUiText,
-    WindowKeyboardFocus,
+    TextEntry, TextEntryBox, TextEntryTarget, UiButtonColorQuery, UiPanelQuery, UiTextQuery,
+    ViewerUiButton, ViewerUiPanel, ViewerUiText, WindowKeyboardFocus,
 };
 
 /// Rows the screen has room for; the rest are counted below them.
@@ -43,6 +43,11 @@ pub struct WindowPicker {
     status: String,
     list_requested: bool,
     placement_requested: Option<(usize, WindowPlacement)>,
+    session_supported: bool,
+    session_status: String,
+    session_command: String,
+    start_session_requested: bool,
+    launch_requested: Option<(String, WindowPlacement)>,
 }
 
 impl WindowPicker {
@@ -57,6 +62,13 @@ impl WindowPicker {
         self.status = status;
     }
 
+    /// Configures whether the built-in unprivileged Wayland session bar is
+    /// shown and its status line (for example its `WAYLAND_DISPLAY` socket).
+    pub fn set_session_state(&mut self, supported: bool, status: String) {
+        self.session_supported = supported;
+        self.session_status = status;
+    }
+
     /// The screen opened or asked for a fresh list.
     pub fn take_list_request(&mut self) -> bool {
         std::mem::take(&mut self.list_requested)
@@ -66,6 +78,17 @@ impl WindowPicker {
     pub fn take_placement_request(&mut self) -> Option<(usize, WindowPlacement)> {
         self.placement_requested.take()
     }
+
+    /// User clicked "Start session" to expose a socket without launching yet.
+    pub fn take_start_session_request(&mut self) -> bool {
+        std::mem::take(&mut self.start_session_requested)
+    }
+
+    /// User launched a command in the built-in session, and where its first
+    /// window should be placed.
+    pub fn take_launch_request(&mut self) -> Option<(String, WindowPlacement)> {
+        self.launch_requested.take()
+    }
 }
 
 pub(crate) fn spawn_windows_screen(overlay: &mut ChildSpawnerCommands) {
@@ -74,6 +97,7 @@ pub(crate) fn spawn_windows_screen(overlay: &mut ChildSpawnerCommands) {
         .with_children(|screen| {
             spawn_menu_head(screen, "Windows", &[]);
             spawn_menu_body(screen, PauseScreen::Windows, |body| {
+                spawn_session_bar(body);
                 spawn_menu_text(body, ViewerUiText::WindowListStatus, MenuInk::SECONDARY);
                 body.spawn(Node {
                     flex_direction: FlexDirection::Column,
@@ -94,6 +118,80 @@ pub(crate) fn spawn_windows_screen(overlay: &mut ChildSpawnerCommands) {
                 ],
                 KeyRow::Raised,
             );
+        });
+}
+
+fn spawn_session_bar(parent: &mut ChildSpawnerCommands) {
+    parent
+        .spawn((
+            Node {
+                display: Display::None,
+                width: Val::Percent(100.0),
+                padding: UiRect::all(Val::Px(10.0)),
+                flex_direction: FlexDirection::Column,
+                row_gap: Val::Px(6.0),
+                ..default()
+            },
+            Chassis::tray(),
+            ViewerUiPanel::WindowSessionBar,
+        ))
+        .with_children(|bar| {
+            bar.spawn((
+                Text::default(),
+                MenuText::new(TextRole::Mono, MenuInk::SECONDARY),
+                ViewerUiText::WindowSessionStatus,
+            ));
+            bar.spawn((
+                Button,
+                Node {
+                    width: Val::Percent(100.0),
+                    min_height: Val::Px(SMALL_KEY_HEIGHT),
+                    padding: UiRect::horizontal(Val::Px(10.0)),
+                    align_items: AlignItems::Center,
+                    overflow: Overflow::clip(),
+                    ..default()
+                },
+                Chassis::well(),
+                ViewerUiButton::SessionCommandEdit,
+                TextEntryBox(TextEntryTarget::SessionCommand),
+            ))
+            .with_child((
+                Text::default(),
+                MenuText::new(TextRole::Mono, MenuInk::PRIMARY),
+                ViewerUiText::WindowSessionCommandValue,
+            ));
+            bar.spawn(Node {
+                flex_wrap: FlexWrap::Wrap,
+                column_gap: Val::Px(6.0),
+                row_gap: Val::Px(6.0),
+                ..default()
+            })
+            .with_children(|keys| {
+                for (button, label) in [
+                    (
+                        ViewerUiButton::LaunchSessionApp(WindowPlacement::PinAhead),
+                        "Launch ahead",
+                    ),
+                    (
+                        ViewerUiButton::LaunchSessionApp(WindowPlacement::AddToScreen),
+                        "Launch on screen",
+                    ),
+                    (ViewerUiButton::StartWindowSession, "Start session"),
+                ] {
+                    spawn_key(
+                        keys,
+                        HudKey::raised(),
+                        Node {
+                            min_width: Val::Px(112.0),
+                            height: Val::Px(SMALL_KEY_HEIGHT),
+                            flex_shrink: 0.0,
+                            ..key_node()
+                        },
+                        button,
+                        Text::new(label),
+                    );
+                }
+            });
         });
 }
 
@@ -171,8 +269,20 @@ pub(crate) fn spawn_window_keyboard_hint(parent: &mut ChildSpawnerCommands) {
 pub fn handle_window_picker_buttons(
     mut pause_menu: ResMut<PauseMenuState>,
     mut picker: ResMut<WindowPicker>,
+    mut text_entry: ResMut<TextEntry>,
     interaction_query: ButtonInteractionQuery,
 ) {
+    if let Some(typed) = text_entry.text(TextEntryTarget::SessionCommand) {
+        picker.session_command = typed.to_owned();
+    }
+    if let Some(submitted) = text_entry.take_submitted(TextEntryTarget::SessionCommand) {
+        let trimmed = submitted.trim().to_owned();
+        picker.session_command = trimmed.clone();
+        if !trimmed.is_empty() {
+            picker.launch_requested = Some((trimmed, WindowPlacement::PinAhead));
+            pause_menu.resume();
+        }
+    }
     for (interaction, button) in &interaction_query {
         if *interaction != Interaction::Pressed {
             continue;
@@ -189,6 +299,26 @@ pub fn handle_window_picker_buttons(
                 picker.placement_requested = Some((row_index, placement));
                 pause_menu.resume();
             }
+            ViewerUiButton::SessionCommandEdit => {
+                let current = picker.session_command.clone();
+                text_entry.begin(TextEntryTarget::SessionCommand, &current);
+            }
+            ViewerUiButton::LaunchSessionApp(placement) => {
+                if text_entry.editing() == Some(TextEntryTarget::SessionCommand) {
+                    if let Some(typed) = text_entry.text(TextEntryTarget::SessionCommand) {
+                        picker.session_command = typed.to_owned();
+                    }
+                    text_entry.cancel();
+                }
+                let command = picker.session_command.trim().to_owned();
+                if !command.is_empty() {
+                    picker.launch_requested = Some((command, placement));
+                    pause_menu.resume();
+                }
+            }
+            ViewerUiButton::StartWindowSession => {
+                picker.start_session_requested = true;
+            }
             _ => {}
         }
     }
@@ -196,10 +326,12 @@ pub fn handle_window_picker_buttons(
 
 pub fn update_window_picker_text(
     picker: Res<WindowPicker>,
+    text_entry: Res<TextEntry>,
     window_focus: Res<WindowKeyboardFocus>,
     bindings: Res<ControlBindings>,
     mut text_query: UiTextQuery,
 ) {
+    let editing_command = text_entry.text(TextEntryTarget::SessionCommand);
     for (mut text, text_kind) in &mut text_query {
         match *text_kind {
             ViewerUiText::WindowListStatus => {
@@ -208,6 +340,18 @@ pub fn update_window_picker_text(
                     format!("{} (+{hidden} more not shown)", picker.status)
                 } else {
                     picker.status.clone()
+                };
+            }
+            ViewerUiText::WindowSessionStatus => {
+                **text = picker.session_status.clone();
+            }
+            ViewerUiText::WindowSessionCommandValue => {
+                **text = if let Some(editing) = editing_command {
+                    format!("{editing}|")
+                } else if picker.session_command.is_empty() {
+                    "Click to type a command (e.g. foot, firefox, krita)…".to_owned()
+                } else {
+                    picker.session_command.clone()
                 };
             }
             ViewerUiText::WindowRowTitle(row_index) => {
@@ -251,6 +395,9 @@ pub fn update_window_picker_panels(
                     pause_menu.paused && pause_menu.screen == PauseScreen::Windows,
                 );
             }
+            ViewerUiPanel::WindowSessionBar => {
+                node.display = crate::display_if(picker.session_supported);
+            }
             ViewerUiPanel::WindowRow(row_index) => {
                 node.display = crate::display_if(row_index < picker.entries.len());
             }
@@ -269,6 +416,8 @@ pub fn update_window_picker_button_colors(mut button_query: UiButtonColorQuery) 
             ViewerUiButton::PauseWindows
                 | ViewerUiButton::RefreshWindowList
                 | ViewerUiButton::PlaceWindow(..)
+                | ViewerUiButton::LaunchSessionApp(..)
+                | ViewerUiButton::StartWindowSession
         ) {
             set_button_color(color, false, interaction);
         }
@@ -308,5 +457,44 @@ mod tests {
             Some((2, WindowPlacement::PinAhead))
         );
         assert_eq!(picker.take_placement_request(), None);
+
+        picker.start_session_requested = true;
+        picker.launch_requested = Some(("foot".to_owned(), WindowPlacement::AddToScreen));
+        assert!(picker.take_start_session_request());
+        assert!(!picker.take_start_session_request());
+        assert_eq!(
+            picker.take_launch_request(),
+            Some(("foot".to_owned(), WindowPlacement::AddToScreen))
+        );
+        assert_eq!(picker.take_launch_request(), None);
+    }
+
+    #[test]
+    fn session_launch_button_trims_command_cancels_edit_and_resumes_pause_menu() {
+        let mut app = App::new();
+        app.insert_resource(PauseMenuState {
+            paused: true,
+            screen: PauseScreen::Windows,
+        });
+        app.init_resource::<WindowPicker>();
+        let mut entry = TextEntry::default();
+        entry.begin(TextEntryTarget::SessionCommand, "  foot -a demo  ");
+        app.insert_resource(entry);
+        app.world_mut().spawn((
+            Button,
+            Interaction::Pressed,
+            ViewerUiButton::LaunchSessionApp(WindowPlacement::PinAhead),
+        ));
+        app.add_systems(Update, handle_window_picker_buttons);
+
+        app.update();
+
+        let mut picker = app.world_mut().resource_mut::<WindowPicker>();
+        assert_eq!(
+            picker.take_launch_request(),
+            Some(("foot -a demo".to_owned(), WindowPlacement::PinAhead))
+        );
+        assert!(!app.world().resource::<PauseMenuState>().paused);
+        assert!(!app.world().resource::<TextEntry>().is_active());
     }
 }

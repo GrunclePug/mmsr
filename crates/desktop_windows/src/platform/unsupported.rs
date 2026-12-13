@@ -1,25 +1,31 @@
 //! Fallbacks for unsupported capture or input capabilities.
 
-#[cfg(target_os = "linux")]
-use super::RawWindowId;
-use crate::Error;
-#[cfg(not(target_os = "linux"))]
-use crate::{capture::FrameMailbox, CaptureOptions, WindowInfo};
-#[cfg(not(target_os = "linux"))]
 use std::sync::Arc;
 
-#[cfg(not(target_os = "linux"))]
+use crate::{capture::FrameMailbox, CaptureOptions, EmbeddedSessionInfo, Error, WindowInfo};
+
 pub(crate) type RawWindowId = u64;
 
-#[cfg(not(target_os = "linux"))]
 pub(crate) fn list_windows() -> Result<Vec<WindowInfo>, Error> {
     Err(Error::UnsupportedPlatform)
 }
 
-#[cfg(not(target_os = "linux"))]
+pub(crate) fn start_embedded_session() -> Result<EmbeddedSessionInfo, Error> {
+    Err(Error::UnsupportedPlatform)
+}
+
+pub(crate) fn embedded_session_info() -> Option<EmbeddedSessionInfo> {
+    None
+}
+
+pub(crate) fn launch_in_embedded_session(_command: &str) -> Result<u32, Error> {
+    Err(Error::UnsupportedPlatform)
+}
+
+pub(crate) fn maybe_run_input_helper_from_args() {}
+
 pub(crate) struct CaptureSession;
 
-#[cfg(not(target_os = "linux"))]
 impl CaptureSession {
     pub(crate) fn start(
         _window: RawWindowId,
@@ -35,15 +41,7 @@ impl CaptureSession {
 pub(crate) struct PassthroughSession;
 
 impl PassthroughSession {
-    pub(crate) fn start(host: raw_window_handle::RawWindowHandle) -> Result<Self, Error> {
-        // Niri exposes focus through IPC. Its RemoteDesktop portal advertises
-        // no devices, and virtual input does not provide the interception or
-        // release-key handling that a passthrough session promises.
-        #[cfg(target_os = "linux")]
-        if matches!(host, raw_window_handle::RawWindowHandle::Wayland(_)) {
-            return Err(Error::UnsupportedFeature("Wayland input passthrough"));
-        }
-        let _ = host;
+    pub(crate) fn start(_host: raw_window_handle::RawWindowHandle) -> Result<Self, Error> {
         Err(Error::UnsupportedPlatform)
     }
 
@@ -84,4 +82,40 @@ impl PassthroughSession {
     pub(crate) fn take_foreground(&self) {}
 
     pub(crate) fn click(&self, _button: crate::PointerButton) {}
+
+    pub(crate) fn wants_host_click_through(&self) -> bool {
+        false
+    }
+
+    pub(crate) fn notify_host_pointer(
+        &self,
+        _physical_pos: Option<[f64; 2]>,
+        _physical_size: [u32; 2],
+        _scale_factor: f64,
+    ) {
+    }
+
+    pub(crate) fn forward_host_button(
+        &self,
+        _button: crate::PointerButton,
+        _pressed: bool,
+    ) -> bool {
+        false
+    }
+
+    pub(crate) fn forward_host_wheel(&self, _dx: f64, _dy: f64, _discrete: bool) -> bool {
+        false
+    }
+
+    pub(crate) fn forward_host_key(&self, _key: crate::ScanCode, _pressed: bool) -> bool {
+        false
+    }
+
+    pub(crate) fn set_host_hit_test(&self, _hit_test: bool) {}
+
+    pub(crate) fn release_host_input(&self) {}
+
+    pub(crate) fn take_outer_input_notice(&self) -> Option<String> {
+        None
+    }
 }

@@ -2,14 +2,18 @@
 //! front of the view or on the screen, laying the screen out, and taking
 //! windows off and onto the screen as the selection moves them.
 
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
+
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 use desktop_windows::{
-    list_windows, CaptureIndicator, CaptureOptions, Error, FramePacing, WindowCapture, WindowId,
-    WindowInfo,
+    embedded_session_info, launch_in_embedded_session, list_windows, start_embedded_session,
+    CaptureIndicator, CaptureOptions, EmbeddedSessionInfo, Error, FramePacing, WindowCapture,
+    WindowId, WindowInfo,
 };
-use spatial_viewer_ui::{WindowPicker, WindowPickerEntry, WindowPlacement};
+use spatial_viewer_ui::{ViewerNotices, WindowPicker, WindowPickerEntry, WindowPlacement};
 
 use super::input::PointerRay;
 use super::{
@@ -41,6 +45,28 @@ const PANEL_DEPTH: f32 = OUTLINE_DEPTH * 2.0;
 #[derive(Resource, Default)]
 pub(super) struct ListedWindows(Vec<WindowInfo>);
 
+/// Apps launched from the Windows pause screen whose first window is awaited
+/// so it can be placed automatically once it maps.
+#[derive(Resource, Default)]
+pub(super) struct PendingSessionLaunches {
+    launches: Vec<PendingLaunch>,
+    last_poll: Option<Instant>,
+}
+
+struct PendingLaunch {
+    command: String,
+    pid: u32,
+    placement: WindowPlacement,
+    known_ids: HashSet<WindowId>,
+    started_at: Instant,
+}
+
+const LAUNCH_WAIT_LIMIT: Duration = Duration::from_secs(15);
+const LAUNCH_POLL_INTERVAL: Duration = Duration::from_millis(120);
+/// Grace window before falling back from exact process-lineage matching (for
+/// apps that daemonize or hand off to an already-running process).
+const LAUNCH_FALLBACK_DELAY: Duration = Duration::from_millis(600);
+
 /// A window whose capture is running, not yet in the world.
 pub(super) struct StartedWindow {
     pub(super) id: WindowId,
@@ -51,8 +77,12 @@ pub(super) struct StartedWindow {
 }
 
 pub(super) fn start_window(info: &WindowInfo) -> Result<StartedWindow, Error> {
+    // On Linux outer desktop windows, the compositor cursor moves onto the
+    // off-screen staging output while hovered, so embedding the cursor keeps
+    // the application's real pointer visible on the 3D surface.
+    let include_pointer = cfg!(target_os = "linux") && !info.id.is_embedded();
     let options = |indicator| CaptureOptions {
-        include_pointer: false,
+        include_pointer,
         indicator,
         pacing: STARTING_PACING,
     };
@@ -125,33 +155,85 @@ impl ViewPose<'_, '_> {
     }
 }
 
-/// Lists the windows when the picker asks, and places the one picked.
+/// Lists the windows when the picker asks, handles viewer-session launches,
+/// and places picked or newly launched windows.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn list_and_place_picked_windows(
     mut commands: Commands,
     mut picker: ResMut<WindowPicker>,
     mut listed: ResMut<ListedWindows>,
+    mut pending: ResMut<PendingSessionLaunches>,
+    mut notices: ResMut<ViewerNotices>,
     live: Query<&LiveWindow>,
     assets: Res<LiveWindowAssets>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     view: ViewPose,
     mut screens: Query<&mut LiveScreen>,
 ) {
+    if picker.take_start_session_request() {
+        match start_embedded_session() {
+            Ok(info) => {
+                picker.set_session_state(true, format_session_status(Some(&info)));
+            }
+            Err(error) => {
+                picker.set_status(format!("Could not start viewer session: {error}"));
+            }
+        }
+    }
+
+    if let Some((command, placement)) = picker.take_launch_request() {
+        let known_ids: HashSet<WindowId> = list_windows()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|w| w.id.is_embedded())
+            .map(|w| w.id)
+            .collect();
+        match launch_in_embedded_session(&command) {
+            Ok(pid) => {
+                let info = embedded_session_info();
+                picker.set_session_state(true, format_session_status(info.as_ref()));
+                pending.launches.push(PendingLaunch {
+                    command: command.clone(),
+                    pid,
+                    placement,
+                    known_ids,
+                    started_at: Instant::now(),
+                });
+                notices.post(format!("Launching {command} in viewer session…"));
+            }
+            Err(error) => {
+                warn!("cannot launch {:?} in viewer session: {error}", command);
+                notices.post(format!("Could not launch {command}: {error}"));
+            }
+        }
+    }
+
     if picker.take_list_request() {
+        picker.set_session_state(
+            cfg!(target_os = "linux"),
+            format_session_status(embedded_session_info().as_ref()),
+        );
         match list_windows() {
             Ok(windows) => {
                 let own_process = std::process::id();
                 listed.0 = windows
                     .into_iter()
-                    .filter(|info| info.process_id != own_process)
+                    .filter(|info| info.id.is_embedded() || info.process_id != own_process)
                     .filter(|info| live.iter().all(|window| window.id != info.id))
                     .collect();
                 let entries = listed
                     .0
                     .iter()
-                    .map(|info| WindowPickerEntry {
-                        title: info.title.clone(),
-                        executable: info.executable_name.clone(),
+                    .map(|info| {
+                        let executable = match (info.id.is_embedded(), &info.executable_name) {
+                            (true, Some(name)) => Some(format!("session · {name}")),
+                            (true, None) => Some("session".to_owned()),
+                            (false, other) => other.clone(),
+                        };
+                        WindowPickerEntry {
+                            title: info.title.clone(),
+                            executable,
+                        }
                     })
                     .collect();
                 let status = match listed.0.len() {
@@ -167,6 +249,67 @@ pub(super) fn list_and_place_picked_windows(
             }
         }
     }
+
+    if !pending.launches.is_empty()
+        && pending
+            .last_poll
+            .is_none_or(|last| last.elapsed() >= LAUNCH_POLL_INTERVAL)
+    {
+        pending.last_poll = Some(Instant::now());
+        if let (Ok(windows), Some(view_geo)) = (list_windows(), view.geometry()) {
+            let embedded_open: Vec<&WindowInfo> = windows
+                .iter()
+                .filter(|info| info.id.is_embedded())
+                .filter(|info| live.iter().all(|w| w.id != info.id))
+                .collect();
+            let mut claimed: HashSet<WindowId> = HashSet::new();
+            let mut remaining = Vec::new();
+            for launch in pending.launches.drain(..) {
+                let exact_match = embedded_open.iter().find(|info| {
+                    !launch.known_ids.contains(&info.id)
+                        && !claimed.contains(&info.id)
+                        && is_descendant_pid(info.process_id, launch.pid)
+                });
+                let fallback_match = if exact_match.is_none()
+                    && launch.started_at.elapsed() >= LAUNCH_FALLBACK_DELAY
+                {
+                    embedded_open.iter().find(|info| {
+                        !launch.known_ids.contains(&info.id) && !claimed.contains(&info.id)
+                    })
+                } else {
+                    None
+                };
+                if let Some(found) = exact_match.or(fallback_match) {
+                    match start_window(found) {
+                        Ok(started) => {
+                            claimed.insert(found.id);
+                            place_started_window(
+                                started,
+                                launch.placement,
+                                &view_geo,
+                                &mut commands,
+                                &assets,
+                                &mut materials,
+                                &mut screens,
+                            );
+                        }
+                        Err(error) => {
+                            notices.post(format!("Could not capture {}: {error}", found.title));
+                        }
+                    }
+                } else if launch.started_at.elapsed() < LAUNCH_WAIT_LIMIT {
+                    remaining.push(launch);
+                } else {
+                    notices.post(format!(
+                        "Timed out waiting for a window from {}",
+                        launch.command
+                    ));
+                }
+            }
+            pending.launches = remaining;
+        }
+    }
+
     let Some((index, placement)) = picker.take_placement_request() else {
         return;
     };
@@ -181,20 +324,82 @@ pub(super) fn list_and_place_picked_windows(
             return;
         }
     };
+    place_started_window(
+        started,
+        placement,
+        &view,
+        &mut commands,
+        &assets,
+        &mut materials,
+        &mut screens,
+    );
+}
+
+fn place_started_window(
+    started: StartedWindow,
+    placement: WindowPlacement,
+    view: &ViewGeometry,
+    commands: &mut Commands,
+    assets: &LiveWindowAssets,
+    materials: &mut Assets<StandardMaterial>,
+    screens: &mut Query<&mut LiveScreen>,
+) {
     let geometry = window_geometry(started.frame_size);
     // A docked window moves into its slot when the screen is next laid out.
     let ahead = geometry.pose_with_middle_at(view.ahead(geometry.footprint));
-    let window = spawn_live_window(&mut commands, &assets, &mut materials, started, ahead);
+    let window = spawn_live_window(commands, assets, materials, started, ahead);
     if placement == WindowPlacement::AddToScreen {
-        dock(
-            window,
-            None,
-            &geometry,
-            &view,
-            &mut screens,
-            &mut commands,
-            &assets,
-        );
+        dock(window, None, &geometry, view, screens, commands, assets);
+    }
+}
+
+fn is_descendant_pid(candidate: u32, ancestor: u32) -> bool {
+    if candidate == 0 || ancestor == 0 {
+        return false;
+    }
+    if candidate == ancestor {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut current = candidate;
+        for _ in 0..32 {
+            let Some(parent) = linux_parent_pid(current) else {
+                break;
+            };
+            if parent == ancestor {
+                return true;
+            }
+            if parent <= 1 || parent == current {
+                break;
+            }
+            current = parent;
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn linux_parent_pid(pid: u32) -> Option<u32> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let after_comm = stat.rsplit_once(')')?.1;
+    // Fields after `(comm)`: state, ppid, ...
+    after_comm.split_whitespace().nth(1)?.parse().ok()
+}
+
+fn format_session_status(info: Option<&EmbeddedSessionInfo>) -> String {
+    match info {
+        Some(info) => match &info.x11_display {
+            Some(x11) => format!(
+                "Viewer session (no password): WAYLAND_DISPLAY={}  DISPLAY={}",
+                info.wayland_display, x11
+            ),
+            None => format!(
+                "Viewer session (no password): WAYLAND_DISPLAY={}",
+                info.wayland_display
+            ),
+        },
+        None => "Viewer session (unprivileged — launch apps directly inside the viewer)".to_owned(),
     }
 }
 

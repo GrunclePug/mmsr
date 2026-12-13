@@ -47,10 +47,17 @@ fn captures_and_focuses_niri_windows() {
     wait_for(|| (focused_window().unwrap() == Some(second_info.id)).then_some(()));
 
     let raw = RawWindowHandle::Wayland(WaylandWindowHandle::new(std::ptr::NonNull::dangling()));
-    assert!(matches!(
-        Passthrough::start(raw),
-        Err(Error::UnsupportedFeature(_))
-    ));
+    let passthrough = Passthrough::start(raw).expect("Wayland passthrough starts unprivileged");
+    // Both fixture windows belong to this test process, so niri stage treats
+    // one of them as the host window and the other as a distinct window.
+    wait_for(|| {
+        matches!(
+            passthrough.foreground(),
+            desktop_windows::Foreground::Host | desktop_windows::Foreground::Window(_)
+        )
+        .then_some(())
+    });
+    drop(passthrough);
 
     let capture = WindowCapture::start(
         first_info.id,

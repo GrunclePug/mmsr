@@ -16,13 +16,24 @@ log = "0.4"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 async-io = "2"
+drm = "0.14"
+evdev = "0.13"
 futures-lite = "2"
+libc = "0.2"
 pipewire = "0.10"
-rustix = { version = "1", features = ["net"] }
+rustix = { version = "1", features = ["fs", "net", "process"] }
 serde.workspace = true
 serde_json.workspace = true
+smithay = { version = "0.7", default-features = false, features = [
+    "backend_egl",
+    "backend_gbm",
+    "desktop",
+    "renderer_gl",
+    "wayland_frontend",
+] }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 zbus = "6"
 
 [target.'cfg(windows)'.dependencies]

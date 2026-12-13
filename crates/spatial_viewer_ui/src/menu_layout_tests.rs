@@ -169,6 +169,7 @@ fn show(app: &mut App, screen: ViewerUiPanel) {
             ViewerUiPanel::PauseOverlay => true,
             ViewerUiPanel::StartOverlay => same(&screen, &ViewerUiPanel::StartOverlay),
             ViewerUiPanel::WindowRow(_)
+            | ViewerUiPanel::WindowSessionBar
             | ViewerUiPanel::PluginRow(_)
             | ViewerUiPanel::PluginConfirm(_)
             | ViewerUiPanel::PluginDetail

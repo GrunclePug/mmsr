@@ -3,6 +3,7 @@ use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use super::embedded::{self, EmbeddedCapture};
 use super::niri::Niri;
 use super::pipewire::VideoStream;
 use super::screen_cast::ScreenCast;
@@ -28,9 +29,14 @@ impl CaptureState {
     }
 }
 
-pub(crate) struct CaptureSession {
-    state: Arc<CaptureState>,
-    worker: Option<JoinHandle<()>>,
+pub(crate) struct CaptureSession(CaptureBackend);
+
+enum CaptureBackend {
+    Niri {
+        state: Arc<CaptureState>,
+        worker: Option<JoinHandle<()>>,
+    },
+    Embedded(EmbeddedCapture),
 }
 
 impl CaptureSession {
@@ -39,6 +45,11 @@ impl CaptureSession {
         options: &CaptureOptions,
         mailbox: Arc<FrameMailbox>,
     ) -> Result<Self, Error> {
+        if let RawWindowId::Embedded(id) = window {
+            return embedded::attach_capture(id, mailbox)
+                .map(CaptureBackend::Embedded)
+                .map(Self);
+        }
         let (niri, id) = Niri::for_window(window)?;
         if options.indicator == CaptureIndicator::Hidden {
             return Err(Error::UnsupportedFeature(
@@ -72,10 +83,10 @@ impl CaptureSession {
                 }
             })
             .map_err(|error| platform_error("starting the Wayland capture thread", error))?;
-        let session = Self {
+        let session = Self(CaptureBackend::Niri {
             state,
             worker: Some(worker),
-        };
+        });
         startup.recv().map_err(|error| {
             platform_error("Wayland capture thread exited during startup", error)
         })??;
@@ -83,19 +94,27 @@ impl CaptureSession {
     }
 
     pub(crate) fn request_fresh_frame(&self) {
-        self.state.refresh.store(true, Ordering::Release);
+        match &self.0 {
+            CaptureBackend::Niri { state, .. } => state.refresh.store(true, Ordering::Release),
+            CaptureBackend::Embedded(capture) => capture.request_fresh_frame(),
+        }
     }
 
     pub(crate) fn is_focused(&self) -> bool {
-        self.state.focused.load(Ordering::Acquire)
+        match &self.0 {
+            CaptureBackend::Niri { state, .. } => state.focused.load(Ordering::Acquire),
+            CaptureBackend::Embedded(capture) => capture.is_focused(),
+        }
     }
 }
 
 impl Drop for CaptureSession {
     fn drop(&mut self) {
-        self.state.stop.store(true, Ordering::Release);
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
+        if let CaptureBackend::Niri { state, worker } = &mut self.0 {
+            state.stop.store(true, Ordering::Release);
+            if let Some(worker) = worker.take() {
+                let _ = worker.join();
+            }
         }
     }
 }

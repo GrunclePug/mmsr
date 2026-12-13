@@ -512,6 +512,38 @@ impl PassthroughSession {
         }
         let _ = unsafe { PostThreadMessageW(self.helper_thread, WM_SERVICE, WPARAM(0), LPARAM(0)) };
     }
+
+    pub(crate) fn wants_host_click_through(&self) -> bool {
+        true
+    }
+
+    pub(crate) fn notify_host_pointer(
+        &self,
+        _physical_pos: Option<[f64; 2]>,
+        _physical_size: [u32; 2],
+        _scale_factor: f64,
+    ) {
+    }
+
+    pub(crate) fn forward_host_button(&self, _button: PointerButton, _pressed: bool) -> bool {
+        false
+    }
+
+    pub(crate) fn forward_host_wheel(&self, _dx: f64, _dy: f64, _discrete: bool) -> bool {
+        false
+    }
+
+    pub(crate) fn forward_host_key(&self, _key: ScanCode, _pressed: bool) -> bool {
+        false
+    }
+
+    pub(crate) fn set_host_hit_test(&self, _hit_test: bool) {}
+
+    pub(crate) fn release_host_input(&self) {}
+
+    pub(crate) fn take_outer_input_notice(&self) -> Option<String> {
+        None
+    }
 }
 
 impl Drop for PassthroughSession {

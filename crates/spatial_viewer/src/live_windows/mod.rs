@@ -60,6 +60,7 @@ impl Plugin for LiveWindowsPlugin {
         app.init_resource::<WindowPicker>()
             .init_resource::<WindowKeyboardFocus>()
             .init_resource::<placement::ListedWindows>()
+            .init_resource::<placement::PendingSessionLaunches>()
             .init_resource::<input::LiveWindowPointer>()
             .init_resource::<input::LivePassthrough>()
             .init_resource::<ViewPointer>()
@@ -72,7 +73,11 @@ impl Plugin for LiveWindowsPlugin {
             // After the UI's own pointer snapshot, which this adds to.
             .add_systems(
                 PreUpdate,
-                (input::start_passthrough, input::track_live_window_pointer)
+                (
+                    input::start_passthrough,
+                    input::track_live_window_pointer,
+                    input::forward_host_input_to_session,
+                )
                     .chain()
                     .after(update_ui_input_capture),
             )
@@ -552,6 +557,7 @@ pub(crate) fn initialize_systems_for_test(world: &mut World) {
     }
     initialize(world, input::start_passthrough);
     initialize(world, input::track_live_window_pointer);
+    initialize(world, input::forward_host_input_to_session);
     initialize(world, placement::list_and_place_picked_windows);
     initialize(world, arrangement::restore_window_arrangement);
     initialize(world, show_live_window_frames);

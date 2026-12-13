@@ -381,6 +381,7 @@ fn startup_sources(
 }
 
 fn main() -> Result<()> {
+    desktop_windows::maybe_run_input_helper_from_args();
     let args = ViewerArgs::parse()?;
     let client = match &args.api_token {
         Some(token) => SpatialApiClient::new(&args.api).with_token(token),

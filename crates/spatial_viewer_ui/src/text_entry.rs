@@ -47,6 +47,9 @@ pub enum TextEntryTarget {
     /// A text input rendered inside a sandboxed plugin Surface A HUD panel.
     /// The owning `(module_key, node_id)` lives in [`ActivePluginTextInput`].
     PluginSurface,
+    /// A command to launch inside the built-in Wayland session on the Windows
+    /// pause screen. Enter submits and launches it.
+    SessionCommand,
 }
 
 /// Which sandboxed plugin module and node currently own
@@ -70,7 +73,8 @@ impl TextEntryTarget {
             | Self::SourceField
             | Self::PluginField
             | Self::PluginSpec
-            | Self::PluginSurface => true,
+            | Self::PluginSurface
+            | Self::SessionCommand => true,
             Self::Search => false,
         }
     }
@@ -83,14 +87,15 @@ impl TextEntryTarget {
             | Self::SourceField
             | Self::PluginField
             | Self::PluginSpec
-            | Self::PluginSurface => true,
+            | Self::PluginSurface
+            | Self::SessionCommand => true,
             Self::ControlsFilter => false,
         }
     }
 
     fn max_chars(self) -> usize {
         match self {
-            Self::PluginSpec => MAX_LONG_CHARS,
+            Self::PluginSpec | Self::SessionCommand => MAX_LONG_CHARS,
             Self::PluginField | Self::SourceField => MAX_PLUGIN_CHARS,
             Self::PluginSurface => MAX_PLUGIN_SURFACE_CHARS,
             Self::FolderName | Self::Search | Self::ControlsFilter => MAX_CHARS,

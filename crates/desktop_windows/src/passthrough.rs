@@ -122,11 +122,12 @@ pub enum Foreground {
 
 /// A key by its position on the keyboard, in the platform's own scan code:
 /// on Windows the set-1 make code, with `0xE000` added for extended keys
-/// (Right Ctrl is `0xE01D`), as winit's `PhysicalKeyExtScancode` reads it.
+/// (Right Ctrl is `0xE01D`), as winit's `PhysicalKeyExtScancode` reads it;
+/// on Linux the evdev keycode (Right Ctrl is `97`, `KEY_RIGHTCTRL`).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct ScanCode(pub u32);
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub enum PassthroughEvent {
     /// A release key ([`Passthrough::set_release_keys`]) was pressed while a
     /// guest window had the keyboard. The key did not reach the window.
@@ -146,6 +147,10 @@ pub enum PassthroughEvent {
     /// A key pressed or released while the host holds the input and another
     /// window has the keyboard. It did not reach that window.
     Key { key: ScanCode, pressed: bool },
+    /// Raw relative pointer motion while the host holds the input and another
+    /// window has the keyboard, on platforms where the host window does not
+    /// receive background raw mouse motion on its own.
+    PointerMotion { dx: f32, dy: f32 },
 }
 
 /// Passthrough for one host window. Only one can run at a time: the platform
@@ -252,6 +257,68 @@ impl Passthrough {
     /// happen soon.
     pub fn click(&self, button: PointerButton) {
         self.session.click(button);
+    }
+
+    /// Whether the host window should stop taking pointer hit-tests while
+    /// aiming at the current target (on Bevy/winit, `cursor_options.hit_test = false`).
+    /// True on Windows and for outer desktop windows on Wayland; false when
+    /// aiming at a built-in Wayland session window, which receives input
+    /// forwarded directly from the host.
+    pub fn wants_host_click_through(&self) -> bool {
+        self.session.wants_host_click_through()
+    }
+
+    /// Updates passthrough with the host window's cursor position in physical
+    /// pixels (when the host receives pointer events), physical viewport size,
+    /// and DPI scale factor.
+    pub fn notify_host_pointer(
+        &self,
+        physical_pos: Option<[f64; 2]>,
+        physical_size: [u32; 2],
+        scale_factor: f64,
+    ) {
+        self.session
+            .notify_host_pointer(physical_pos, physical_size, scale_factor);
+    }
+
+    /// Forwards a host pointer button event when the host keeps pointer
+    /// hit-testing (built-in Wayland session windows). Returns `true` if the
+    /// event was consumed by a guest window.
+    pub fn forward_host_button(&self, button: PointerButton, pressed: bool) -> bool {
+        self.session.forward_host_button(button, pressed)
+    }
+
+    /// Forwards a host scroll wheel event when the host keeps pointer
+    /// hit-testing. `dx`/`dy` are positive right/down in pixels or wheel
+    /// lines when `discrete` is `true`. Returns `true` if consumed.
+    pub fn forward_host_wheel(&self, dx: f64, dy: f64, discrete: bool) -> bool {
+        self.session.forward_host_wheel(dx, dy, discrete)
+    }
+
+    /// Forwards a host key press or release when a built-in session window
+    /// holds keyboard focus. Intercepts configured release keys and returns
+    /// `true` if the key was consumed.
+    pub fn forward_host_key(&self, key: ScanCode, pressed: bool) -> bool {
+        self.session.forward_host_key(key, pressed)
+    }
+
+    /// Tells passthrough whether the host window currently accepts pointer
+    /// hit-tests (so held-back clicks are only replayed once the host input
+    /// region is active again).
+    pub fn set_host_hit_test(&self, hit_test: bool) {
+        self.session.set_host_hit_test(hit_test);
+    }
+
+    /// Releases any keys and buttons forwarded from the host into a built-in
+    /// session window (for example when the host window loses OS focus).
+    pub fn release_host_input(&self) {
+        self.session.release_host_input();
+    }
+
+    /// Takes a one-shot status or error notice about outer desktop window
+    /// input (for example if privilege elevation was cancelled or failed).
+    pub fn take_outer_input_notice(&self) -> Option<String> {
+        self.session.take_outer_input_notice()
     }
 }
 

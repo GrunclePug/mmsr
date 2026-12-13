@@ -14,12 +14,13 @@
 //! used; closing the mirror puts it back.
 
 use bevy::asset::RenderAssetUsages;
+use bevy::input::mouse::{MouseButtonInput, MouseScrollUnit, MouseWheel};
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use bevy::window::{CursorOptions, PrimaryWindow, RawHandleWrapper};
 use desktop_windows::{
-    list_windows, CaptureOptions, FrameProjection, Passthrough, PassthroughAim, WindowCapture,
-    WindowId,
+    list_windows, maybe_run_input_helper_from_args, CaptureOptions, FrameProjection, Passthrough,
+    PassthroughAim, PointerButton, WindowCapture, WindowId,
 };
 
 #[derive(Resource)]
@@ -38,6 +39,7 @@ struct MirrorPassthrough(Option<Passthrough>);
 struct MirrorSprite;
 
 fn main() {
+    maybe_run_input_helper_from_args();
     let windows: Vec<_> = list_windows()
         .expect("windows can be listed")
         .into_iter()
@@ -169,13 +171,28 @@ fn pass_the_pointer_through(
     mirror: Res<Mirror>,
     passthrough: Res<MirrorPassthrough>,
     buttons: Res<ButtonInput<MouseButton>>,
+    mut button_events: MessageReader<MouseButtonInput>,
+    mut wheel_events: MessageReader<MouseWheel>,
     window: Single<(&Window, &mut CursorOptions), With<PrimaryWindow>>,
     sprite: Single<&Sprite, With<MirrorSprite>>,
 ) {
     let (window, mut cursor_options) = window.into_inner();
     let Some(session) = passthrough.0.as_ref() else {
+        button_events.clear();
+        wheel_events.clear();
         return;
     };
+    let phys_size = window.resolution.physical_size();
+    session.set_host_hit_test(cursor_options.hit_test);
+    session.notify_host_pointer(
+        cursor_options
+            .hit_test
+            .then(|| window.physical_cursor_position())
+            .flatten()
+            .map(|p| [f64::from(p.x), f64::from(p.y)]),
+        [phys_size.x, phys_size.y],
+        f64::from(window.scale_factor()),
+    );
     let pointer = if cursor_options.hit_test {
         window.physical_cursor_position()
     } else {
@@ -201,8 +218,27 @@ fn pass_the_pointer_through(
             ],
         },
     });
-    let hit_test = aim.is_none();
+    let has_aim = aim.is_some();
     session.aim(aim);
+    for event in button_events.read() {
+        let button = match event.button {
+            MouseButton::Left => PointerButton::Primary,
+            MouseButton::Right => PointerButton::Secondary,
+            MouseButton::Middle => PointerButton::Middle,
+            MouseButton::Back => PointerButton::Back,
+            MouseButton::Forward => PointerButton::Forward,
+            MouseButton::Other(_) => continue,
+        };
+        session.forward_host_button(button, event.state.is_pressed());
+    }
+    for wheel in wheel_events.read() {
+        session.forward_host_wheel(
+            -f64::from(wheel.x),
+            -f64::from(wheel.y),
+            matches!(wheel.unit, MouseScrollUnit::Line),
+        );
+    }
+    let hit_test = !(has_aim && session.wants_host_click_through());
     if cursor_options.hit_test != hit_test {
         cursor_options.hit_test = hit_test;
     }
