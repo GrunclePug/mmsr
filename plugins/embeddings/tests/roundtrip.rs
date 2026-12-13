@@ -20,6 +20,9 @@ use spatial_plugin_protocol::*;
 use spatial_sdk::api::{ControlPanel, ControlPersist, ControlSection, ControlValues};
 use spatial_sdk::{PluginIdentity, Result};
 
+#[path = "roundtrip/layouts.rs"]
+mod layouts;
+
 const WAIT: Duration = Duration::from_secs(3);
 const DIM: usize = 4;
 
