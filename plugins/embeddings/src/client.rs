@@ -12,8 +12,13 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
-use spatial_plugin_protocol::{PluginActivityNotice, TaskProgressDetail};
-use spatial_sdk::{CancelToken, PluginContext};
+use spatial_plugin_protocol::{
+    PluginActivityNotice, ResourceAcquireParams, ResourceDemand, ResourceDevice,
+    ResourcePauseParams, ResourcePauseResult, ResourcePriority, ResourceQueryParams,
+    ResourceReclaimParams, ResourceReclaimResult, ResourceResumeParams, TaskProgressDetail,
+    ViewerYieldPolicy, DEFAULT_RESOURCE_PAUSE_DEADLINE_MS, DEFAULT_RESOURCE_TTL_MS,
+};
+use spatial_sdk::{CancelToken, PluginContext, ResourceAcquireError, ResourceLeaseGuard};
 
 use crate::store::{lock_cancellable, SearchPath, Space, Vector};
 use crate::Config;
@@ -38,6 +43,10 @@ const EXPLICIT_PATH_LIMIT: usize = 128;
 pub(crate) const HYBRID_SEMANTIC_WEIGHT: f32 = 0.85;
 const MIB: u64 = 1024 * 1024;
 const DAEMON_GPU_HEADROOM_MIB: u64 = 2048;
+/// Host capability advertising the resource-aware lease scheduler.
+pub(crate) const HOST_CAP_RESOURCE_SCHEDULER: &str = "resource_scheduler_v1";
+const DEFAULT_EMBEDDINGS_VRAM_MIB: u32 = 2048;
+const DEFAULT_EMBEDDINGS_RAM_MIB: u32 = 1024;
 
 #[derive(Clone)]
 pub(crate) struct Scope<'a> {
@@ -332,6 +341,7 @@ struct GpuBurst {
     running: usize,
     borrowers: usize,
     background_borrowed: bool,
+    scheduled_active: bool,
     last_notice: PluginActivityNotice,
     idle_notice: PluginActivityNotice,
 }
@@ -489,6 +499,49 @@ impl GpuGate {
         Ok(())
     }
 
+    pub(crate) fn report_scheduled_progress(
+        &self,
+        ctx: &PluginContext,
+        progress: Option<(u64, u64)>,
+        telemetry: Option<&RunTelemetry>,
+    ) {
+        let mut burst = self.0.lock().unwrap();
+        burst.scheduled_active = true;
+        let notice = PluginActivityNotice {
+            busy_local_gpu: true,
+            local_gpu_shared: false,
+            evict_to_mib: None,
+            yield_request: None,
+            active_jobs: 1,
+            message: Some("Embedding media".into()),
+            progress,
+            eta_seconds: telemetry.and_then(|t| t.eta_seconds),
+            details: telemetry.map(|t| t.details.clone()).unwrap_or_default(),
+            resource_demand: None,
+        };
+        if burst.last_notice != notice && ctx.send_activity(notice.clone()).is_ok() {
+            burst.last_notice = notice;
+        }
+    }
+
+    /// Clears `busy_local_gpu` previously published via [`Self::report_scheduled_progress`]
+    /// when a scheduled lease pauses, releases, or completes.
+    pub(crate) fn clear_scheduled_progress(&self, ctx: &PluginContext) {
+        let mut burst = self.0.lock().unwrap();
+        if !burst.scheduled_active {
+            return;
+        }
+        burst.scheduled_active = false;
+        if burst.request.is_none() {
+            let notice = PluginActivityNotice {
+                busy_local_gpu: burst.running != 0,
+                ..Default::default()
+            };
+            let _ = ctx.send_activity(notice.clone());
+            burst.last_notice = notice;
+        }
+    }
+
     pub(crate) fn update_background_borrow(
         &self,
         ctx: &PluginContext,
@@ -611,10 +664,36 @@ struct GpuStatus {
     gpu_resident: bool,
     driver_vram_free_bytes: Option<u64>,
     peak_vram_mib: u64,
+    #[serde(default)]
+    resident_vram_mib: Option<u64>,
     active_leases: Vec<Value>,
 }
 
 impl GpuStatus {
+    fn effective_peak_vram_mib(&self) -> u32 {
+        let peak = u32::try_from(self.peak_vram_mib).unwrap_or(u32::MAX);
+        if peak > 0 {
+            peak
+        } else {
+            DEFAULT_EMBEDDINGS_VRAM_MIB
+        }
+    }
+
+    /// Honestly reports GPU memory still retained in VRAM (`0` only when weights
+    /// are confirmed not resident; otherwise `resident_vram_mib.unwrap_or(peak_vram_mib)`).
+    fn honest_retained_vram_mib(&self, fallback_mib: u32) -> u32 {
+        if !self.gpu_resident {
+            return 0;
+        }
+        let raw = self.resident_vram_mib.unwrap_or(self.peak_vram_mib);
+        let mib = u32::try_from(raw).unwrap_or(u32::MAX);
+        if mib > 0 {
+            mib
+        } else {
+            fallback_mib
+        }
+    }
+
     fn gpu_blocker(&self) -> Option<&'static str> {
         if !self.supports_gpu {
             return Some("media-index backend does not support GPU inference");
@@ -739,6 +818,205 @@ impl Drop for EnrichCallGuard {
     }
 }
 
+const MAX_RELEASED_LEASE_HISTORY: usize = 64;
+
+#[derive(Default)]
+struct PauseGateState {
+    paused: bool,
+    in_flight_gpu_start: usize,
+    paused_by_scheduler: bool,
+    last_seq: u64,
+    last_lease_vram_mib: u32,
+    last_resident_vram_mib: u32,
+    released_leases: VecDeque<String>,
+}
+
+/// Lock-free (with respect to `runtime.bulk` and `daemon.bulk`) cooperative
+/// preemption gate parked on a `Condvar` and checked between embedding batches.
+#[derive(Default)]
+pub(crate) struct PauseGate {
+    state: Mutex<PauseGateState>,
+    changed: Condvar,
+}
+
+pub(crate) struct GpuStartGuard {
+    gate: Arc<PauseGate>,
+}
+
+impl Drop for GpuStartGuard {
+    fn drop(&mut self) {
+        let mut state = self.gate.state.lock().unwrap();
+        state.in_flight_gpu_start = state.in_flight_gpu_start.saturating_sub(1);
+        if state.in_flight_gpu_start == 0 {
+            self.gate.changed.notify_all();
+        }
+    }
+}
+
+enum PauseEnter {
+    Stale,
+    AlreadyReleased { fallback_vram_mib: u32 },
+    Entered { fallback_vram_mib: u32 },
+}
+
+impl PauseGate {
+    pub(crate) fn is_paused(&self) -> bool {
+        self.state.lock().unwrap().paused
+    }
+
+    pub(crate) fn take_scheduler_paused(&self) -> bool {
+        let mut state = self.state.lock().unwrap();
+        std::mem::take(&mut state.paused_by_scheduler)
+    }
+
+    pub(crate) fn record_lease_vram(&self, vram_mib: u32) {
+        self.state.lock().unwrap().last_lease_vram_mib = vram_mib;
+    }
+
+    pub(crate) fn record_resident_vram(&self, vram_mib: u32) {
+        self.state.lock().unwrap().last_resident_vram_mib = vram_mib;
+    }
+
+    pub(crate) fn last_resident_vram_mib(&self) -> u32 {
+        self.state.lock().unwrap().last_resident_vram_mib
+    }
+
+    pub(crate) fn last_lease_vram_mib(&self) -> u32 {
+        let vram = self.state.lock().unwrap().last_lease_vram_mib;
+        if vram > 0 {
+            vram
+        } else {
+            DEFAULT_EMBEDDINGS_VRAM_MIB
+        }
+    }
+
+    /// Marks the start of a GPU RPC launch; rejects immediately if paused so
+    /// `on_resource_pause` cannot race a new `index_folders` / `resume` call.
+    pub(crate) fn begin_gpu_start(self: &Arc<Self>) -> Result<GpuStartGuard> {
+        let mut state = self.state.lock().unwrap();
+        if state.paused {
+            return Err(GpuBlocked("Paused by resource scheduler".into()).into());
+        }
+        state.in_flight_gpu_start += 1;
+        Ok(GpuStartGuard {
+            gate: Arc::clone(self),
+        })
+    }
+
+    /// Parks cleanly on the `Condvar` while paused up to `max_wait`, waking
+    /// immediately on resume or cancellation. Returns `Ok(true)` if resumed.
+    #[allow(dead_code)]
+    pub(crate) fn wait_while_paused(&self, scope: &Scope<'_>, max_wait: Duration) -> Result<bool> {
+        let deadline = Instant::now() + max_wait;
+        let mut state = self.state.lock().unwrap();
+        while state.paused {
+            drop(state);
+            scope.check()?;
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Ok(false);
+            }
+            let locked = self.state.lock().unwrap();
+            if !locked.paused {
+                return Ok(true);
+            }
+            let (next, _) = self.changed.wait_timeout(locked, rem.min(POLL)).unwrap();
+            state = next;
+        }
+        Ok(true)
+    }
+
+    fn enter_pause(&self, seq: u64, lease_ids: &[String], wait_deadline: Instant) -> PauseEnter {
+        let mut state = self.state.lock().unwrap();
+        if seq > 0 && seq < state.last_seq {
+            return PauseEnter::Stale;
+        }
+        state.last_seq = state.last_seq.max(seq);
+        let fallback = if state.last_lease_vram_mib > 0 {
+            state.last_lease_vram_mib
+        } else {
+            DEFAULT_EMBEDDINGS_VRAM_MIB
+        };
+        if !lease_ids.is_empty()
+            && lease_ids
+                .iter()
+                .all(|id| state.released_leases.iter().any(|released| released == id))
+        {
+            return PauseEnter::AlreadyReleased {
+                fallback_vram_mib: fallback,
+            };
+        }
+        state.paused = true;
+        state.paused_by_scheduler = true;
+        self.changed.notify_all();
+        while state.in_flight_gpu_start > 0 {
+            let rem = wait_deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            let (next, _) = self.changed.wait_timeout(state, rem.min(POLL)).unwrap();
+            state = next;
+        }
+        PauseEnter::Entered {
+            fallback_vram_mib: fallback,
+        }
+    }
+
+    fn leave_pause(&self, seq: u64) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if seq > 0 && seq < state.last_seq {
+            return false;
+        }
+        state.last_seq = state.last_seq.max(seq);
+        state.paused = false;
+        self.changed.notify_all();
+        true
+    }
+
+    /// Reverts a failed pause (`paused == false`) so `PauseGate` does not stay wedged
+    /// while the host keeps the lease active. Returns `true` only if `seq` was still current.
+    fn abort_pause(&self, seq: u64) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if state.last_seq == seq {
+            state.paused = false;
+            state.paused_by_scheduler = false;
+            self.changed.notify_all();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Clears `paused` when the plugin explicitly releases its background lease (preserving
+    /// monotonic `last_seq`), and records `lease_id` so an in-flight `plugin.resource_pause`
+    /// targeting that already-released lease cannot re-wedge `PauseGate` afterwards.
+    fn clear_on_lease_release(&self, lease_id: &str) {
+        let mut state = self.state.lock().unwrap();
+        if !lease_id.is_empty()
+            && !state
+                .released_leases
+                .iter()
+                .any(|released| released == lease_id)
+        {
+            if state.released_leases.len() >= MAX_RELEASED_LEASE_HISTORY {
+                state.released_leases.pop_front();
+            }
+            state.released_leases.push_back(lease_id.to_owned());
+        }
+        if state.paused || state.paused_by_scheduler {
+            state.paused = false;
+            state.paused_by_scheduler = false;
+            self.changed.notify_all();
+        }
+    }
+}
+
+enum SideControlOpen {
+    Connected(Connection),
+    DaemonAbsent,
+    Failed(String),
+}
+
 pub(crate) struct Daemon {
     config: Config,
     pub gpu: Arc<GpuGate>,
@@ -746,6 +1024,8 @@ pub(crate) struct Daemon {
     query: Mutex<QueryConnection>,
     startup: Mutex<Startup>,
     watchdog: Arc<BorrowWatchdog>,
+    pause_gate: Arc<PauseGate>,
+    resource_lease: Mutex<Option<ResourceLeaseGuard>>,
 }
 
 impl Drop for Daemon {
@@ -921,7 +1201,379 @@ impl Daemon {
             query: Mutex::default(),
             startup: Mutex::default(),
             watchdog: Arc::default(),
+            pause_gate: Arc::default(),
+            resource_lease: Mutex::default(),
         }
+    }
+
+    pub fn is_resource_paused(&self) -> bool {
+        self.pause_gate.is_paused()
+    }
+
+    pub fn take_scheduler_paused(&self) -> bool {
+        self.pause_gate.take_scheduler_paused()
+    }
+
+    pub fn begin_gpu_start(&self) -> Result<GpuStartGuard> {
+        self.pause_gate.begin_gpu_start()
+    }
+
+    #[allow(dead_code)]
+    pub fn wait_while_paused(&self, scope: &Scope<'_>, max_wait: Duration) -> Result<bool> {
+        self.pause_gate.wait_while_paused(scope, max_wait)
+    }
+
+    pub fn has_active_resource_lease(&self) -> bool {
+        self.resource_lease.lock().unwrap().is_some() && !self.pause_gate.is_paused()
+    }
+
+    pub fn release_background_resource_lease(&self, retained_vram_mib: u32) {
+        let guard = self.resource_lease.lock().unwrap().take();
+        if let Some(guard) = guard {
+            self.pause_gate.clear_on_lease_release(guard.lease_id());
+            let _ = guard.release_with_retained(retained_vram_mib, 0);
+        }
+    }
+
+    /// Releases any active background resource lease using honest retained VRAM from
+    /// `wire` (when connected and healthy) or the cached resident VRAM / side-control query.
+    pub fn release_background_resource_lease_with_wire(
+        &self,
+        wire: Option<&mut Wire<'_, '_>>,
+        ctx: Option<&PluginContext>,
+    ) {
+        let guard = self.resource_lease.lock().unwrap().take();
+        if let Some(ctx) = ctx {
+            self.gpu.clear_scheduled_progress(ctx);
+        }
+        let Some(guard) = guard else {
+            return;
+        };
+        self.pause_gate.clear_on_lease_release(guard.lease_id());
+        let retained = self.resolve_release_retained_vram(wire);
+        let _ = guard.release_with_retained(retained, 0);
+    }
+
+    fn resolve_release_retained_vram(&self, wire: Option<&mut Wire<'_, '_>>) -> u32 {
+        let fallback = self
+            .pause_gate
+            .last_resident_vram_mib()
+            .max(self.pause_gate.last_lease_vram_mib());
+        if let Some(wire) = wire.filter(|wire| !wire.is_desynced()) {
+            match wire.gpu_status() {
+                Ok(Some(status)) => {
+                    let mib = status.honest_retained_vram_mib(fallback);
+                    self.pause_gate.record_resident_vram(mib);
+                    mib
+                }
+                Ok(None) => {
+                    self.pause_gate.record_resident_vram(0);
+                    0
+                }
+                Err(_) => fallback,
+            }
+        } else {
+            self.query_side_retained_vram(Instant::now() + Duration::from_millis(500), fallback)
+        }
+    }
+
+    fn query_side_retained_vram(&self, deadline: Instant, fallback_vram_mib: u32) -> u32 {
+        let cancel = CancelToken::default();
+        let scope = Scope {
+            cancel: &cancel,
+            superseded: None,
+        };
+        match self.open_side_control(&scope, deadline) {
+            SideControlOpen::DaemonAbsent => {
+                self.pause_gate.record_resident_vram(0);
+                0
+            }
+            SideControlOpen::Failed(_) => fallback_vram_mib,
+            SideControlOpen::Connected(mut connection) => {
+                let mut wire = connection.wire(&scope);
+                wire.deadline = deadline;
+                match wire.gpu_status() {
+                    Ok(Some(status)) => {
+                        let mib = status.honest_retained_vram_mib(fallback_vram_mib);
+                        self.pause_gate.record_resident_vram(mib);
+                        mib
+                    }
+                    Ok(None) => {
+                        self.pause_gate.record_resident_vram(0);
+                        0
+                    }
+                    Err(_) => fallback_vram_mib,
+                }
+            }
+        }
+    }
+
+    fn set_resource_lease_paused(&self, paused: bool) {
+        if let Some(guard) = self.resource_lease.lock().unwrap().as_ref() {
+            guard.set_paused(paused);
+        }
+    }
+
+    /// Cooperative `plugin.resource_pause` handler: never locks `runtime.bulk` or `daemon.bulk`,
+    /// drains in-flight GPU starts, pauses + attempts `unload` via a dedicated side control
+    /// socket, and reports honest `retained_vram_mib`.
+    #[allow(dead_code)]
+    pub fn handle_resource_pause(
+        &self,
+        ctx: &PluginContext,
+        params: ResourcePauseParams,
+    ) -> Result<ResourcePauseResult> {
+        let deadline_ms = if params.deadline_ms == 0 {
+            DEFAULT_RESOURCE_PAUSE_DEADLINE_MS
+        } else {
+            params.deadline_ms.min(DEFAULT_RESOURCE_PAUSE_DEADLINE_MS)
+        };
+        let deadline = Instant::now() + Duration::from_millis(deadline_ms);
+        let start_wait_deadline = deadline.min(Instant::now() + Duration::from_secs(2));
+        let (fallback_vram_mib, already_released) =
+            match self
+                .pause_gate
+                .enter_pause(params.seq, &params.lease_ids, start_wait_deadline)
+            {
+                PauseEnter::Stale => {
+                    return Ok(ResourcePauseResult {
+                        paused: self.pause_gate.is_paused(),
+                        retained_vram_mib: self.pause_gate.last_lease_vram_mib(),
+                        retained_ram_mib: 0,
+                        message: Some("Ignored out-of-order resource pause".into()),
+                    });
+                }
+                PauseEnter::AlreadyReleased { fallback_vram_mib } => (fallback_vram_mib, true),
+                PauseEnter::Entered { fallback_vram_mib } => (fallback_vram_mib, false),
+            };
+        if already_released {
+            // Every targeted lease was already released by this plugin: never leave `PauseGate`
+            // wedged in `paused = true` (the host deleted the lease and will never send resume).
+            // Only issue a best-effort side pause/unload when no newer lease is currently active.
+            if self.has_active_resource_lease() {
+                return Ok(ResourcePauseResult {
+                    paused: false,
+                    retained_vram_mib: fallback_vram_mib,
+                    retained_ram_mib: 0,
+                    message: Some("Targeted lease already released".into()),
+                });
+            }
+            self.disarm_background_watchdog();
+            self.gpu.clear_scheduled_progress(ctx);
+            self.gpu.release_background_borrow(ctx);
+            let (paused, retained_vram_mib, message) =
+                self.side_pause_and_query(params.target_vram_mib, deadline, fallback_vram_mib);
+            return Ok(ResourcePauseResult {
+                paused,
+                retained_vram_mib,
+                retained_ram_mib: 0,
+                message,
+            });
+        }
+        self.set_resource_lease_paused(true);
+        self.disarm_background_watchdog();
+        self.gpu.clear_scheduled_progress(ctx);
+        self.gpu.release_background_borrow(ctx);
+        let (paused, retained_vram_mib, message) =
+            self.side_pause_and_query(params.target_vram_mib, deadline, fallback_vram_mib);
+        if !paused {
+            // Host keeps lease active on `{ paused: false }`; clear PauseGate and re-enable
+            // lease renewal only if no newer pause/resume superseded `params.seq`.
+            if self.pause_gate.abort_pause(params.seq) {
+                self.set_resource_lease_paused(false);
+            }
+        } else if let Some(guard) = self.resource_lease.lock().unwrap().as_ref() {
+            guard.set_retained_on_release(retained_vram_mib, 0);
+        }
+        Ok(ResourcePauseResult {
+            paused,
+            retained_vram_mib,
+            retained_ram_mib: 0,
+            message,
+        })
+    }
+
+    /// Cooperative `plugin.resource_resume` handler: ignores stale sequence numbers and wakes
+    /// any batch parked on [`PauseGate`].
+    #[allow(dead_code)]
+    pub fn handle_resource_resume(&self, _ctx: &PluginContext, params: ResourceResumeParams) {
+        if self.pause_gate.leave_pause(params.seq) {
+            self.set_resource_lease_paused(false);
+        }
+    }
+
+    /// Cooperative `plugin.resource_reclaim` handler for unloading idle cached model weights.
+    #[allow(dead_code)]
+    pub fn handle_resource_reclaim(
+        &self,
+        _ctx: &PluginContext,
+        params: ResourceReclaimParams,
+    ) -> Result<ResourceReclaimResult> {
+        let fallback_vram_mib = self.pause_gate.last_lease_vram_mib();
+        if self.has_active_resource_lease() {
+            return Ok(ResourceReclaimResult {
+                released_vram_mib: 0,
+                retained_vram_mib: fallback_vram_mib,
+                retained_ram_mib: 0,
+                retry_after_ms: Some(5_000),
+                message: Some("Embedding indexing job is active".into()),
+            });
+        }
+        let deadline_ms = if params.deadline_ms == 0 {
+            DEFAULT_RESOURCE_PAUSE_DEADLINE_MS
+        } else {
+            params.deadline_ms.min(DEFAULT_RESOURCE_PAUSE_DEADLINE_MS)
+        };
+        let deadline = Instant::now() + Duration::from_millis(deadline_ms);
+        let (released_vram_mib, retained_vram_mib, message) =
+            self.side_reclaim_and_query(params.target_vram_mib, deadline, fallback_vram_mib);
+        Ok(ResourceReclaimResult {
+            released_vram_mib,
+            retained_vram_mib,
+            retained_ram_mib: 0,
+            retry_after_ms: None,
+            message,
+        })
+    }
+
+    fn open_side_control(&self, scope: &Scope<'_>, deadline: Instant) -> SideControlOpen {
+        let Some(path) = self.config.socket_path.as_ref() else {
+            return SideControlOpen::DaemonAbsent;
+        };
+        let socket = match UnixStream::connect(path) {
+            Ok(socket) => socket,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                return SideControlOpen::DaemonAbsent;
+            }
+            Err(err) => return SideControlOpen::Failed(err.to_string()),
+        };
+        match Connection::negotiate_until(socket, scope, deadline) {
+            Ok(conn) => SideControlOpen::Connected(conn),
+            Err(err) => SideControlOpen::Failed(format!("{err:#}")),
+        }
+    }
+
+    fn side_pause_and_query(
+        &self,
+        target_vram_mib: u32,
+        deadline: Instant,
+        fallback_vram_mib: u32,
+    ) -> (bool, u32, Option<String>) {
+        let cancel = CancelToken::default();
+        let scope = Scope {
+            cancel: &cancel,
+            superseded: None,
+        };
+        let mut connection = match self.open_side_control(&scope, deadline) {
+            SideControlOpen::Connected(conn) => conn,
+            SideControlOpen::DaemonAbsent => {
+                self.pause_gate.record_resident_vram(0);
+                return (true, 0, Some("Embedding daemon is not running".into()));
+            }
+            SideControlOpen::Failed(err) => {
+                return (
+                    false,
+                    fallback_vram_mib,
+                    Some(format!("Failed to reach embedding daemon: {err}")),
+                );
+            }
+        };
+        let mut wire = connection.wire(&scope);
+        wire.deadline = deadline;
+        let (drained, mut framing_ok) = match wire.pause_and_wait_quiet_until(deadline) {
+            Ok(drained) => (drained, true),
+            Err(_) => (false, false),
+        };
+        if framing_ok && drained && target_vram_mib == 0 && Instant::now() < deadline {
+            framing_ok = wire.try_unload_gpu_until(deadline);
+        }
+        wire.deadline = deadline;
+        let retained_vram_mib = if framing_ok {
+            match wire.gpu_status() {
+                Ok(Some(status)) => status.honest_retained_vram_mib(fallback_vram_mib),
+                Ok(None) => 0,
+                Err(_) => fallback_vram_mib,
+            }
+        } else {
+            fallback_vram_mib
+        };
+        self.pause_gate.record_resident_vram(retained_vram_mib);
+        let message = if drained {
+            Some("Paused indexing and drained active GPU batch".into())
+        } else {
+            Some("Requested pause; GPU batch drain exceeded deadline".into())
+        };
+        (drained, retained_vram_mib, message)
+    }
+
+    fn side_reclaim_and_query(
+        &self,
+        target_vram_mib: u32,
+        deadline: Instant,
+        fallback_vram_mib: u32,
+    ) -> (u32, u32, Option<String>) {
+        let cancel = CancelToken::default();
+        let scope = Scope {
+            cancel: &cancel,
+            superseded: None,
+        };
+        let mut connection = match self.open_side_control(&scope, deadline) {
+            SideControlOpen::Connected(conn) => conn,
+            SideControlOpen::DaemonAbsent => {
+                self.pause_gate.record_resident_vram(0);
+                return (0, 0, Some("Embedding daemon is not running".into()));
+            }
+            SideControlOpen::Failed(err) => {
+                return (
+                    0,
+                    fallback_vram_mib,
+                    Some(format!("Failed to reach embedding daemon: {err}")),
+                );
+            }
+        };
+        let mut wire = connection.wire(&scope);
+        wire.deadline = deadline;
+        let before = match wire.gpu_status() {
+            Ok(Some(status)) => status.honest_retained_vram_mib(fallback_vram_mib),
+            Ok(None) => {
+                self.pause_gate.record_resident_vram(0);
+                return (0, 0, None);
+            }
+            Err(_) => {
+                return (
+                    0,
+                    fallback_vram_mib,
+                    Some("Failed to query daemon GPU status".into()),
+                );
+            }
+        };
+        let mut framing_ok = true;
+        if before > target_vram_mib && Instant::now() < deadline {
+            framing_ok = wire.try_unload_gpu_until(deadline);
+        }
+        wire.deadline = deadline;
+        let after = if framing_ok {
+            match wire.gpu_status() {
+                Ok(Some(status)) => status.honest_retained_vram_mib(fallback_vram_mib),
+                Ok(None) => 0,
+                Err(_) => before,
+            }
+        } else {
+            before
+        };
+        self.pause_gate.record_resident_vram(after);
+        let released = before.saturating_sub(after);
+        let message = if released > 0 {
+            Some(format!("Released {released} MiB idle GPU memory"))
+        } else {
+            Some("No idle GPU memory released".into())
+        };
+        (released, after, message)
     }
 
     pub fn enter_enrich(&self) -> EnrichCallGuard {
@@ -964,6 +1616,7 @@ impl Daemon {
         };
         if closing {
             self.pause_background_best_effort();
+            self.release_background_resource_lease_with_wire(None, Some(ctx));
             self.gpu.release_background_borrow(ctx);
             return;
         }
@@ -998,6 +1651,7 @@ impl Daemon {
                         drop(state);
                         if let Some(daemon) = weak.upgrade() {
                             daemon.pause_background_best_effort();
+                            daemon.release_background_resource_lease_with_wire(None, ctx.as_ref());
                             if let Some(ctx) = ctx.as_ref() {
                                 daemon.gpu.release_background_borrow(ctx);
                             }
@@ -1051,6 +1705,7 @@ impl Daemon {
         };
         if pause_now {
             self.pause_background_best_effort();
+            self.release_background_resource_lease_with_wire(None, Some(ctx));
             self.gpu.release_background_borrow(ctx);
         }
     }
@@ -1069,7 +1724,9 @@ impl Daemon {
         if let Ok(mut slot) = self.bulk.try_lock() {
             if let Ok(mut connection) = self.connection(&mut slot, &scope) {
                 let result = connection.wire(&scope).pause_and_wait_quiet();
-                if result.is_ok() || result.as_ref().is_err_and(can_reuse_connection) {
+                if !connection.desynced
+                    && (result.is_ok() || result.as_ref().is_err_and(can_reuse_connection))
+                {
                     *slot = Some(connection);
                 }
                 return;
@@ -1101,7 +1758,9 @@ impl Daemon {
         let mut slot = lock_cancellable(&self.bulk, || scope.check())?;
         let mut connection = self.connection(&mut slot, scope)?;
         let result = call(&mut connection.wire(scope));
-        if result.is_ok() || result.as_ref().is_err_and(can_reuse_connection) {
+        if !connection.desynced
+            && (result.is_ok() || result.as_ref().is_err_and(can_reuse_connection))
+        {
             *slot = Some(connection);
         }
         result
@@ -1140,7 +1799,9 @@ impl Daemon {
                 wire.with_timeout(TEXT_TIMEOUT, |wire| wire.embed_text(&missing, device))
             })
         };
-        if result.is_ok() || result.as_ref().is_err_and(can_reuse_connection) {
+        if !connection.desynced
+            && (result.is_ok() || result.as_ref().is_err_and(can_reuse_connection))
+        {
             query.connection = Some(connection);
         }
         let new = result?;
@@ -1188,7 +1849,9 @@ impl Daemon {
             return Ok(Some(scores));
         }
         let result = self.score_texts_with_wire(&mut connection.wire(scope), ctx, &key);
-        if result.is_ok() || result.as_ref().is_err_and(can_reuse_connection) {
+        if !connection.desynced
+            && (result.is_ok() || result.as_ref().is_err_and(can_reuse_connection))
+        {
             query.connection = Some(connection);
         }
         let Some(scores) = result? else {
@@ -1295,7 +1958,9 @@ impl Daemon {
                 let result = connection.wire(scope).with_timeout(QUERY_TIMEOUT, |wire| {
                     self.search_with_wire(wire, ctx, text, paths, &mut native)
                 });
-                if result.is_ok() || result.as_ref().is_err_and(can_reuse_connection) {
+                if !connection.desynced
+                    && (result.is_ok() || result.as_ref().is_err_and(can_reuse_connection))
+                {
                     query.connection = Some(connection);
                 }
                 result
@@ -1427,19 +2092,166 @@ impl Daemon {
         self.gpu.idle_activity(ctx, None, progress, telemetry);
     }
 
-    /// Acquires a persistent background GPU borrow and verifies the daemon can
-    /// run GPU inference for a continuous `wait=false` indexing job.
+    fn compute_acquire_wait_timeout_ms(
+        &self,
+        ctx: &PluginContext,
+        demand: &ResourceDemand,
+        priority: ResourcePriority,
+        lend_gpu: bool,
+    ) -> u64 {
+        let cap_ms = (self.config.yield_timeout.as_millis() as u64).min(5_000);
+        let cap_ms = if cap_ms == 0 { 5_000 } else { cap_ms };
+        if lend_gpu {
+            return cap_ms;
+        }
+        if let Ok(query) = ctx.query_resources(ResourceQueryParams {
+            demand: demand.clone(),
+            priority,
+        }) {
+            if !query.admit_now && query.admit_with_reclaim {
+                return cap_ms;
+            }
+        }
+        0
+    }
+
+    fn acquire_background_resource_lease(
+        &self,
+        ctx: &PluginContext,
+        session: u64,
+        status: Option<&GpuStatus>,
+        lend_gpu: bool,
+    ) -> Result<bool> {
+        if !ctx.host_supports(HOST_CAP_RESOURCE_SCHEDULER) {
+            return Ok(false);
+        }
+        if self.pause_gate.is_paused() {
+            return Err(GpuBlocked("Paused by resource scheduler".into()).into());
+        }
+        {
+            let guard_slot = self.resource_lease.lock().unwrap();
+            if let Some(guard) = guard_slot.as_ref() {
+                guard.set_paused(false);
+                return Ok(true);
+            }
+        }
+        let vram_mib = status.map_or(
+            DEFAULT_EMBEDDINGS_VRAM_MIB,
+            GpuStatus::effective_peak_vram_mib,
+        );
+        let already_resident = status
+            .map_or(0, |s| s.honest_retained_vram_mib(vram_mib))
+            .min(vram_mib);
+        self.pause_gate.record_lease_vram(vram_mib);
+        self.pause_gate.record_resident_vram(already_resident);
+        let task_id = (!ctx.alias().is_empty()).then(|| format!("{}:embeddings", ctx.alias()));
+        let demand = ResourceDemand {
+            vram_mib,
+            already_resident_vram_mib: already_resident,
+            ram_mib: DEFAULT_EMBEDDINGS_RAM_MIB,
+            cpu_slots: 1,
+            gpu_exclusive: false,
+            gpu_index: 0,
+            device: ResourceDevice::LocalGpu,
+        };
+        let wait_timeout_ms = self.compute_acquire_wait_timeout_ms(
+            ctx,
+            &demand,
+            ResourcePriority::Background,
+            lend_gpu,
+        );
+        let params = ResourceAcquireParams {
+            demand,
+            priority: ResourcePriority::Background,
+            yieldable: true,
+            label: Some("Embedding media".into()),
+            task_id,
+            session_id: None,
+            session: (session != 0).then_some(session),
+            wait_timeout_ms,
+            ttl_ms: DEFAULT_RESOURCE_TTL_MS,
+            viewer_yield: if lend_gpu {
+                ViewerYieldPolicy::IfNeeded
+            } else {
+                ViewerYieldPolicy::Never
+            },
+        };
+        match ctx.acquire_resource_guard(params) {
+            Ok(guard) => {
+                guard.set_retained_on_release(already_resident, 0);
+                *self.resource_lease.lock().unwrap() = Some(guard);
+                if self.pause_gate.is_paused() {
+                    self.set_resource_lease_paused(true);
+                    return Err(GpuBlocked("Paused by resource scheduler".into()).into());
+                }
+                Ok(true)
+            }
+            Err(error) => {
+                if let Some(acquire_err) = error.downcast_ref::<ResourceAcquireError>() {
+                    let reason = acquire_err
+                        .reason
+                        .clone()
+                        .unwrap_or_else(|| "Waiting for GPU memory".into());
+                    return Err(GpuBlocked(reason).into());
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Acquires a persistent background GPU lease (on resource-scheduler hosts) or legacy
+    /// viewer GPU borrow and verifies the daemon can run GPU inference for `wait=false` indexing.
+    #[allow(clippy::too_many_arguments)]
     pub fn prepare_background_gpu(
         &self,
         wire: &mut Wire<'_, '_>,
         ctx: &PluginContext,
+        session: u64,
         progress: Option<(u64, u64)>,
         telemetry: Option<&RunTelemetry>,
+        lend_gpu: bool,
     ) -> Result<()> {
         let explicit_gpu = self.config.device == "gpu";
         let status = wire.gpu_status()?;
+        if let Some(status) = status.as_ref() {
+            let vram = status.effective_peak_vram_mib();
+            self.pause_gate.record_lease_vram(vram);
+            self.pause_gate
+                .record_resident_vram(status.honest_retained_vram_mib(vram));
+        }
         if let Some(reason) = status.as_ref().and_then(GpuStatus::gpu_blocker) {
+            self.release_background_resource_lease_with_wire(Some(wire), Some(ctx));
             self.gpu.release_background_borrow(ctx);
+            self.gpu
+                .idle_activity(ctx, Some(reason), progress, telemetry);
+            return Err(GpuBlocked(reason.into()).into());
+        }
+        if ctx.host_supports(HOST_CAP_RESOURCE_SCHEDULER) {
+            self.acquire_background_resource_lease(ctx, session, status.as_ref(), lend_gpu)?;
+            let post_status = wire.gpu_status()?;
+            if let Some(post) = post_status.as_ref() {
+                self.pause_gate.record_resident_vram(
+                    post.honest_retained_vram_mib(self.pause_gate.last_lease_vram_mib()),
+                );
+            }
+            let admitted = match post_status.as_ref() {
+                None => true,
+                Some(status) if explicit_gpu => status.gpu_blocker().is_none(),
+                Some(status) => status.admits_auto(),
+            };
+            if admitted {
+                self.gpu.report_scheduled_progress(ctx, progress, telemetry);
+                return Ok(());
+            }
+            let retained = post_status.as_ref().map_or(0, |s| {
+                s.honest_retained_vram_mib(self.pause_gate.last_lease_vram_mib())
+            });
+            self.gpu.clear_scheduled_progress(ctx);
+            self.release_background_resource_lease(retained);
+            let reason = post_status
+                .as_ref()
+                .and_then(GpuStatus::gpu_blocker)
+                .unwrap_or("Waiting for GPU memory");
             self.gpu
                 .idle_activity(ctx, Some(reason), progress, telemetry);
             return Err(GpuBlocked(reason.into()).into());
@@ -1500,6 +2312,145 @@ impl Daemon {
                 lend_gpu,
             } => (progress, telemetry, lend_gpu),
         };
+        if ctx.host_supports(HOST_CAP_RESOURCE_SCHEDULER) {
+            if matches!(inference, Inference::Background { .. }) && self.pause_gate.is_paused() {
+                return Err(GpuBlocked("Paused by resource scheduler".into()).into());
+            }
+            let vram_mib = status.as_ref().map_or(
+                DEFAULT_EMBEDDINGS_VRAM_MIB,
+                GpuStatus::effective_peak_vram_mib,
+            );
+            let already_resident = status
+                .as_ref()
+                .map_or(0, |s| s.honest_retained_vram_mib(vram_mib))
+                .min(vram_mib);
+            self.pause_gate.record_lease_vram(vram_mib);
+            self.pause_gate.record_resident_vram(already_resident);
+            // Reuse active (non-paused) background lease when already held to prevent self-blocking.
+            let temp_guard = if self.has_active_resource_lease() {
+                None
+            } else {
+                let (priority, viewer_yield, label, allow_wait_lend) = match inference {
+                    Inference::Interactive => (
+                        ResourcePriority::Interactive,
+                        ViewerYieldPolicy::Never,
+                        "Embedding query",
+                        false,
+                    ),
+                    Inference::Background { .. } => (
+                        ResourcePriority::Background,
+                        if viewer_lending {
+                            ViewerYieldPolicy::IfNeeded
+                        } else {
+                            ViewerYieldPolicy::Never
+                        },
+                        "Embedding media",
+                        viewer_lending,
+                    ),
+                };
+                let demand = ResourceDemand {
+                    vram_mib,
+                    already_resident_vram_mib: already_resident,
+                    ram_mib: DEFAULT_EMBEDDINGS_RAM_MIB,
+                    cpu_slots: 1,
+                    gpu_exclusive: false,
+                    gpu_index: 0,
+                    device: ResourceDevice::LocalGpu,
+                };
+                let wait_timeout_ms =
+                    self.compute_acquire_wait_timeout_ms(ctx, &demand, priority, allow_wait_lend);
+                match ctx.acquire_resource_guard(ResourceAcquireParams {
+                    demand,
+                    priority,
+                    yieldable: false,
+                    label: Some(label.into()),
+                    task_id: None,
+                    session_id: None,
+                    session: None,
+                    wait_timeout_ms,
+                    ttl_ms: DEFAULT_RESOURCE_TTL_MS,
+                    viewer_yield,
+                }) {
+                    Ok(guard) => {
+                        guard.set_retained_on_release(already_resident, 0);
+                        Some(guard)
+                    }
+                    Err(error) if error.downcast_ref::<ResourceAcquireError>().is_some() => {
+                        if matches!(inference, Inference::Interactive)
+                            || self.config.gpu_contention == "cpu"
+                        {
+                            return call(wire, "cpu");
+                        }
+                        let reason = error
+                            .downcast_ref::<ResourceAcquireError>()
+                            .and_then(|e| e.reason.clone())
+                            .unwrap_or_else(|| "Waiting for GPU memory".into());
+                        self.gpu
+                            .idle_activity(ctx, Some(&reason), progress, telemetry);
+                        return Err(GpuBlocked(reason).into());
+                    }
+                    Err(error) => return Err(error),
+                }
+            };
+            let mut gpu_ok = status.as_ref().is_some_and(|status| {
+                if explicit_gpu {
+                    status.gpu_blocker().is_none()
+                } else {
+                    status.admits_auto()
+                }
+            });
+            if !gpu_ok && temp_guard.is_some() {
+                if let Ok(Some(post_status)) = wire.gpu_status() {
+                    let post_retained = post_status.honest_retained_vram_mib(vram_mib);
+                    self.pause_gate.record_resident_vram(post_retained);
+                    if let Some(guard) = temp_guard.as_ref() {
+                        guard.set_retained_on_release(post_retained, 0);
+                    }
+                    gpu_ok = if explicit_gpu {
+                        post_status.gpu_blocker().is_none()
+                    } else {
+                        post_status.admits_auto()
+                    };
+                }
+            }
+            if gpu_ok {
+                let _start_guard = if matches!(inference, Inference::Background { .. }) {
+                    Some(self.pause_gate.begin_gpu_start()?)
+                } else {
+                    None
+                };
+                if let Some(guard) = temp_guard.as_ref() {
+                    // Conservative pre-call retained VRAM in case GPU inference loads weights and errors.
+                    guard.set_retained_on_release(already_resident.max(vram_mib), 0);
+                }
+                self.gpu.report_scheduled_progress(ctx, progress, telemetry);
+                let result = call(wire, "gpu");
+                if let Some(guard) = temp_guard.as_ref() {
+                    let retained = match wire.gpu_status() {
+                        Ok(Some(post)) => post.honest_retained_vram_mib(vram_mib),
+                        Ok(None) => 0,
+                        Err(_) => already_resident.max(vram_mib),
+                    };
+                    self.pause_gate.record_resident_vram(retained);
+                    guard.set_retained_on_release(retained, 0);
+                    self.gpu.clear_scheduled_progress(ctx);
+                }
+                if !gpu_contention(&result) {
+                    return result;
+                }
+            }
+            if temp_guard.is_some() {
+                self.gpu.clear_scheduled_progress(ctx);
+            }
+            drop(temp_guard);
+            if matches!(inference, Inference::Interactive) || self.config.gpu_contention == "cpu" {
+                return call(wire, "cpu");
+            }
+            let reason = "Waiting for GPU memory";
+            self.gpu
+                .idle_activity(ctx, Some(reason), progress, telemetry);
+            return Err(GpuBlocked(reason.into()).into());
+        }
         if status.as_ref().is_some_and(|status| {
             if explicit_gpu {
                 status.gpu_blocker().is_none()
@@ -1658,6 +2609,7 @@ struct Connection {
     root_search: bool,
     path_search: bool,
     incremental_vectors: bool,
+    desynced: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1685,6 +2637,10 @@ struct AdvertisedSpace {
 
 impl Connection {
     fn negotiate(socket: UnixStream, scope: &Scope<'_>) -> Result<Self> {
+        Self::negotiate_until(socket, scope, Instant::now() + QUERY_TIMEOUT)
+    }
+
+    fn negotiate_until(socket: UnixStream, scope: &Scope<'_>, deadline: Instant) -> Result<Self> {
         socket.set_read_timeout(Some(POLL))?;
         socket.set_write_timeout(Some(POLL))?;
         let mut connection = Self {
@@ -1694,9 +2650,11 @@ impl Connection {
             root_search: true,
             path_search: true,
             incremental_vectors: true,
+            desynced: false,
         };
         let mut wire = connection.wire(scope);
-        let header = wire.with_timeout(QUERY_TIMEOUT, |wire| {
+        let timeout = QUERY_TIMEOUT.min(deadline.saturating_duration_since(Instant::now()));
+        let header = wire.with_timeout(timeout, |wire| {
             wire.request(json!({"cmd": "hello", "client": "spatial-renderer", "protocol_version": 2, "pool": "mean"}))
         })?;
         match header.status() {
@@ -1767,7 +2725,18 @@ impl Wire<'_, '_> {
         Ok(())
     }
 
+    pub fn is_desynced(&self) -> bool {
+        self.connection.desynced
+    }
+
     fn request(&mut self, request: Value) -> Result<Header> {
+        if self.connection.desynced {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "media-index connection framing is desynchronized",
+            )
+            .into());
+        }
         let mut bytes = serde_json::to_vec(&request)?;
         ensure!(
             bytes.len() < MAX_REQUEST,
@@ -1775,42 +2744,62 @@ impl Wire<'_, '_> {
         );
         bytes.push(b'\n');
         let mut pending = bytes.as_slice();
+        let mut wrote_any = false;
         while !pending.is_empty() {
-            self.check()?;
+            if let Err(err) = self.check() {
+                if wrote_any {
+                    self.connection.desynced = true;
+                }
+                return Err(err);
+            }
             match self.connection.socket.get_mut().write(pending) {
                 Ok(0) => {
+                    self.connection.desynced = true;
                     return Err(io::Error::new(
                         io::ErrorKind::WriteZero,
                         "media-index socket closed during write",
                     )
-                    .into())
+                    .into());
                 }
-                Ok(count) => pending = &pending[count..],
+                Ok(count) => {
+                    wrote_any = true;
+                    pending = &pending[count..];
+                }
                 Err(error) if retry(&error) => {}
-                Err(error) => return Err(error).context("write media-index request"),
+                Err(error) => {
+                    self.connection.desynced = true;
+                    return Err(error).context("write media-index request");
+                }
             }
         }
         let mut line = Vec::new();
         loop {
-            self.check()?;
+            if let Err(err) = self.check() {
+                self.connection.desynced = true;
+                return Err(err);
+            }
             let available = match self.connection.socket.fill_buf() {
                 Ok([]) => {
+                    self.connection.desynced = true;
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
                         "media-index closed before sending a response",
                     )
-                    .into())
+                    .into());
                 }
                 Ok(bytes) => bytes,
                 Err(error) if retry(&error) => continue,
-                Err(error) => return Err(error).context("read media-index response"),
+                Err(error) => {
+                    self.connection.desynced = true;
+                    return Err(error).context("read media-index response");
+                }
             };
             let newline = available.iter().position(|&byte| byte == b'\n');
             let count = newline.map_or(available.len(), |index| index + 1);
-            ensure!(
-                line.len() + count <= MAX_HEADER + 1,
-                "media-index response header exceeds 256 MiB"
-            );
+            if line.len() + count > MAX_HEADER + 1 {
+                self.connection.desynced = true;
+                bail!("media-index response header exceeds 256 MiB");
+            }
             line.extend_from_slice(&available[..count]);
             self.connection.socket.consume(count);
             if newline.is_some() {
@@ -1822,18 +2811,25 @@ impl Wire<'_, '_> {
 
     fn read_binary_exact(&mut self, mut bytes: &mut [u8]) -> Result<()> {
         while !bytes.is_empty() {
-            self.check()?;
+            if let Err(err) = self.check() {
+                self.connection.desynced = true;
+                return Err(err);
+            }
             match self.connection.socket.read(bytes) {
                 Ok(0) => {
+                    self.connection.desynced = true;
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
                         "Truncated media-index binary payload",
                     )
-                    .into())
+                    .into());
                 }
                 Ok(count) => bytes = &mut bytes[count..],
                 Err(error) if retry(&error) => {}
-                Err(error) => return Err(error).context("read media-index binary payload"),
+                Err(error) => {
+                    self.connection.desynced = true;
+                    return Err(error).context("read media-index binary payload");
+                }
             }
         }
         Ok(())
@@ -2139,6 +3135,13 @@ impl Wire<'_, '_> {
     /// briefly waits until any in-flight GPU batch finishes draining so the
     /// viewer does not immediately reclaim VRAM on top of an active forward pass.
     pub fn pause_and_wait_quiet(&mut self) -> Result<()> {
+        let _ = self.pause_and_wait_quiet_until(Instant::now() + PAUSE_QUIET_TIMEOUT)?;
+        Ok(())
+    }
+
+    /// Sends `pause` and polls `status` until `active_gpu_rpcs == 0 && indexing.state != "running"`
+    /// within `quiet_deadline`. Returns `Ok(true)` if quiet drain was confirmed.
+    pub fn pause_and_wait_quiet_until(&mut self, quiet_deadline: Instant) -> Result<bool> {
         let cancel = CancelToken::default();
         let scope = Scope {
             cancel: &cancel,
@@ -2147,19 +3150,14 @@ impl Wire<'_, '_> {
         let mut control_wire = Wire {
             connection: self.connection,
             scope: &scope,
-            deadline: Instant::now() + CONTROL_RPC_TIMEOUT,
+            deadline: quiet_deadline.min(Instant::now() + CONTROL_RPC_TIMEOUT),
         };
         let header = control_wire.request(json!({"cmd": "pause"}))?;
         header.status()?;
-        // Wait up to PAUSE_QUIET_TIMEOUT for an in-flight GPU batch to finish
-        // draining; bounded so a wedged or dead daemon cannot trap the viewer
-        // at the 256 MiB VRAM cap indefinitely.
-        let quiet_deadline = Instant::now() + PAUSE_QUIET_TIMEOUT;
+        let mut drained = false;
         while Instant::now() < quiet_deadline {
             control_wire.deadline = quiet_deadline.min(Instant::now() + CONTROL_RPC_TIMEOUT);
-            let Ok(status_hdr) = control_wire.request(json!({"cmd": "status"})) else {
-                break;
-            };
+            let status_hdr = control_wire.request(json!({"cmd": "status"}))?;
             if status_hdr.status().is_err() {
                 break;
             }
@@ -2169,6 +3167,7 @@ impl Wire<'_, '_> {
             let active_gpu = val["gpu"]["active_gpu_rpcs"].as_u64().unwrap_or(0);
             let running = val["indexing"]["state"].as_str() == Some("running");
             if active_gpu == 0 && !running {
+                drained = true;
                 break;
             }
             let rem = quiet_deadline.saturating_duration_since(Instant::now());
@@ -2177,7 +3176,30 @@ impl Wire<'_, '_> {
             }
             thread::sleep(rem.min(Duration::from_millis(80)));
         }
-        Ok(())
+        Ok(drained)
+    }
+
+    /// Best-effort sends `{"cmd": "unload"}` to release resident model weights,
+    /// gracefully ignoring `unknown_command` on daemons that do not implement it.
+    /// Returns `true` if wire framing remained synchronized (a full reply line was read).
+    pub fn try_unload_gpu_until(&mut self, deadline: Instant) -> bool {
+        let cancel = CancelToken::default();
+        let scope = Scope {
+            cancel: &cancel,
+            superseded: None,
+        };
+        let mut control_wire = Wire {
+            connection: self.connection,
+            scope: &scope,
+            deadline: deadline.min(Instant::now() + CONTROL_RPC_TIMEOUT),
+        };
+        match control_wire.request(json!({"cmd": "unload"})) {
+            Ok(header) => {
+                let _ = header.status();
+                true
+            }
+            Err(_) => false,
+        }
     }
 
     pub fn resume_indexing_background(&mut self) -> Result<BackgroundIndexStart> {
@@ -2811,6 +3833,7 @@ mod tests {
             root_search: true,
             path_search: true,
             incremental_vectors: true,
+            desynced: false,
         };
         let cancel = CancelToken::default();
         let scope = Scope {
@@ -2877,6 +3900,7 @@ mod tests {
             root_search: true,
             path_search: true,
             incremental_vectors: true,
+            desynced: false,
         };
         let cancel = CancelToken::default();
         let scope = Scope {
@@ -3195,6 +4219,7 @@ mod tests {
             root_search: true,
             path_search: true,
             incremental_vectors: true,
+            desynced: false,
         };
         let cancel = CancelToken::default();
         let scope = Scope {
@@ -3211,5 +4236,554 @@ mod tests {
         let fallback = wire.vectors_since("/root", Some(100.5)).unwrap();
         assert!(!fallback.incremental);
         assert!(!wire.connection.incremental_vectors);
+    }
+
+    #[test]
+    fn pause_gate_blocks_launches_honors_monotonic_seq_and_wakes_on_resume() {
+        let gate = Arc::new(PauseGate::default());
+        let start_guard = gate.begin_gpu_start().expect("unpaused launch succeeds");
+        let gate_for_pause = Arc::clone(&gate);
+        let pause_thread = thread::spawn(move || {
+            gate_for_pause.enter_pause(2, &[], Instant::now() + Duration::from_secs(2))
+        });
+        thread::sleep(Duration::from_millis(30));
+        assert!(gate.is_paused());
+        assert!(
+            gate.begin_gpu_start().is_err(),
+            "new GPU starts must be blocked while paused"
+        );
+        drop(start_guard);
+        assert!(matches!(
+            pause_thread.join().unwrap(),
+            PauseEnter::Entered { .. }
+        ));
+        assert!(gate.take_scheduler_paused());
+        assert!(!gate.take_scheduler_paused());
+
+        // Stale out-of-order resume (seq 1 < seq 2) is ignored.
+        assert!(!gate.leave_pause(1));
+        assert!(gate.is_paused());
+
+        // Waiter parked on Condvar wakes immediately on monotonic resume (seq 3).
+        let gate_for_wait = Arc::clone(&gate);
+        let waiter = thread::spawn(move || {
+            let cancel = CancelToken::default();
+            let scope = Scope {
+                cancel: &cancel,
+                superseded: None,
+            };
+            gate_for_wait
+                .wait_while_paused(&scope, Duration::from_secs(2))
+                .unwrap()
+        });
+        thread::sleep(Duration::from_millis(20));
+        assert!(gate.leave_pause(3));
+        assert!(waiter.join().unwrap());
+        assert!(!gate.is_paused());
+    }
+
+    #[test]
+    fn honest_retained_vram_never_reports_zero_when_gpu_resident() {
+        let unloaded = GpuStatus {
+            supports_gpu: true,
+            gpu_resident: false,
+            driver_vram_free_bytes: Some(12_000 * MIB),
+            peak_vram_mib: 2048,
+            resident_vram_mib: Some(2048),
+            active_leases: Vec::new(),
+        };
+        assert_eq!(unloaded.honest_retained_vram_mib(2048), 0);
+
+        let resident_with_explicit = GpuStatus {
+            gpu_resident: true,
+            resident_vram_mib: Some(1536),
+            ..unloaded
+        };
+        assert_eq!(resident_with_explicit.honest_retained_vram_mib(2048), 1536);
+
+        let resident_without_field = GpuStatus {
+            supports_gpu: true,
+            gpu_resident: true,
+            driver_vram_free_bytes: Some(8_000 * MIB),
+            peak_vram_mib: 3072,
+            resident_vram_mib: None,
+            active_leases: Vec::new(),
+        };
+        assert_eq!(resident_without_field.honest_retained_vram_mib(2048), 3072);
+    }
+
+    #[test]
+    fn side_control_socket_pauses_and_unloads_without_locking_bulk() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket_path = dir.path().join("media-index.sock");
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        let commands = Arc::new(Mutex::new(Vec::<String>::new()));
+        let recorded = Arc::clone(&commands);
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut writer = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut unloaded = false;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let cmd = req["cmd"].as_str().unwrap_or_default().to_owned();
+                recorded.lock().unwrap().push(cmd.clone());
+                let reply = match cmd.as_str() {
+                    "hello" => json!({
+                        "protocol_version": 2,
+                        "ok": true,
+                        "embedding_spaces": {}
+                    }),
+                    "pause" => json!({"protocol_version": 2, "ok": true}),
+                    "unload" => {
+                        unloaded = true;
+                        json!({"protocol_version": 2, "ok": true})
+                    }
+                    "status" => json!({
+                        "protocol_version": 2,
+                        "ok": true,
+                        "indexing": {"state": "paused"},
+                        "gpu": {
+                            "supports_gpu": true,
+                            "gpu_resident": !unloaded,
+                            "driver_vram_free_bytes": 16_384 * MIB,
+                            "peak_vram_mib": 2048,
+                            "active_gpu_rpcs": 0,
+                            "active_leases": []
+                        }
+                    }),
+                    _ => json!({
+                        "protocol_version": 2,
+                        "ok": false,
+                        "error": {"code": "unknown_command", "message": "unknown"}
+                    }),
+                };
+                writeln!(writer, "{reply}").unwrap();
+            }
+        });
+
+        let config = Config {
+            socket_path: Some(socket_path),
+            daemon_command: String::new(),
+            device: "auto".into(),
+            gpu_contention: "wait".into(),
+            auto_index: "idle".into(),
+            roots: Vec::new(),
+            batch_time: Duration::from_secs(2),
+            yield_timeout: Duration::from_secs(5),
+        };
+        let daemon = Daemon::new(config, Arc::default());
+        // Hold `daemon.bulk` locked to prove side control pause NEVER deadlocks behind `bulk`!
+        let _bulk_held = daemon.bulk.lock().unwrap();
+        let (paused, retained, _) =
+            daemon.side_pause_and_query(0, Instant::now() + Duration::from_secs(3), 2048);
+        assert!(paused);
+        assert_eq!(retained, 0);
+        drop(_bulk_held);
+        server.join().unwrap();
+        let cmds = commands.lock().unwrap();
+        assert!(cmds.iter().any(|c| c == "pause"));
+        assert!(cmds.iter().any(|c| c == "unload"));
+        assert!(cmds.iter().any(|c| c == "status"));
+    }
+
+    #[test]
+    fn side_control_timeout_reports_failure_honestly_and_non_zero_reclaim_target_unloads() {
+        use std::os::unix::net::UnixListener;
+
+        // 1. Stalled daemon during `hello` negotiation must bound within deadline and return
+        //    `(false, fallback_vram_mib)` on pause and `(0, fallback_vram_mib)` on reclaim
+        //    (NEVER falsely claiming VRAM is free!).
+        let dir = tempfile::tempdir().unwrap();
+        let stall_sock = dir.path().join("stalled.sock");
+        let stall_listener = UnixListener::bind(&stall_sock).unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let stall_server = thread::spawn(move || {
+            let mut held = Vec::new();
+            for _ in 0..2 {
+                if let Ok((stream, _)) = stall_listener.accept() {
+                    held.push(stream);
+                }
+            }
+            let _ = done_rx.recv_timeout(Duration::from_secs(5));
+        });
+
+        let stall_cfg = Config {
+            socket_path: Some(stall_sock),
+            daemon_command: String::new(),
+            device: "auto".into(),
+            gpu_contention: "wait".into(),
+            auto_index: "idle".into(),
+            roots: Vec::new(),
+            batch_time: Duration::from_secs(2),
+            yield_timeout: Duration::from_secs(5),
+        };
+        let stall_daemon = Daemon::new(stall_cfg, Arc::default());
+        let start = Instant::now();
+        let (paused, retained, _) =
+            stall_daemon.side_pause_and_query(0, Instant::now() + Duration::from_millis(200), 2048);
+        assert!(!paused, "stalled hello must NOT report paused=true");
+        assert_eq!(retained, 2048, "stalled hello must preserve fallback VRAM");
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "side_pause_and_query must respect tight deadline"
+        );
+
+        let (released, retained, _) = stall_daemon.side_reclaim_and_query(
+            0,
+            Instant::now() + Duration::from_millis(200),
+            2048,
+        );
+        assert_eq!(released, 0);
+        assert_eq!(retained, 2048);
+        let _ = done_tx.send(());
+        stall_server.join().unwrap();
+
+        // 2. Non-zero target_vram_mib < before triggers unload in side_reclaim_and_query (Nit 4).
+        let reclaim_sock = dir.path().join("reclaim.sock");
+        let reclaim_listener = UnixListener::bind(&reclaim_sock).unwrap();
+        let reclaim_server = thread::spawn(move || {
+            let (stream, _) = reclaim_listener.accept().unwrap();
+            let mut writer = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut unloaded = false;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let cmd = req["cmd"].as_str().unwrap_or_default();
+                let reply = match cmd {
+                    "hello" => json!({"protocol_version": 2, "ok": true, "embedding_spaces": {}}),
+                    "unload" => {
+                        unloaded = true;
+                        json!({"protocol_version": 2, "ok": true})
+                    }
+                    "status" => json!({
+                        "protocol_version": 2,
+                        "ok": true,
+                        "gpu": {
+                            "supports_gpu": true,
+                            "gpu_resident": !unloaded,
+                            "driver_vram_free_bytes": 12_000 * MIB,
+                            "peak_vram_mib": 2048,
+                            "resident_vram_mib": if unloaded { 0 } else { 2048 },
+                            "active_leases": []
+                        }
+                    }),
+                    _ => json!({"protocol_version": 2, "ok": false}),
+                };
+                writeln!(writer, "{reply}").unwrap();
+            }
+        });
+        let reclaim_cfg = Config {
+            socket_path: Some(reclaim_sock),
+            daemon_command: String::new(),
+            device: "auto".into(),
+            gpu_contention: "wait".into(),
+            auto_index: "idle".into(),
+            roots: Vec::new(),
+            batch_time: Duration::from_secs(2),
+            yield_timeout: Duration::from_secs(5),
+        };
+        let reclaim_daemon = Daemon::new(reclaim_cfg, Arc::default());
+        let (released, retained, _) = reclaim_daemon.side_reclaim_and_query(
+            1024,
+            Instant::now() + Duration::from_secs(3),
+            2048,
+        );
+        assert_eq!(released, 2048);
+        assert_eq!(retained, 0);
+        reclaim_server.join().unwrap();
+
+        // 3. abort_pause returns true only for current seq and clears PauseGate cleanly.
+        let gate = Arc::new(PauseGate::default());
+        let _ = gate.enter_pause(5, &[], Instant::now() + Duration::from_millis(50));
+        assert!(gate.is_paused());
+        assert!(!gate.abort_pause(4), "stale seq must not abort newer pause");
+        assert!(gate.is_paused());
+        assert!(gate.abort_pause(5));
+        assert!(!gate.is_paused());
+        assert!(!gate.take_scheduler_paused());
+
+        // 4. clear_on_lease_release un-wedges PauseGate while preserving monotonic last_seq.
+        let _ = gate.enter_pause(
+            7,
+            &["rlease-0".into()],
+            Instant::now() + Duration::from_millis(50),
+        );
+        assert!(gate.is_paused());
+        gate.clear_on_lease_release("rlease-0");
+        assert!(!gate.is_paused());
+        assert!(
+            matches!(
+                gate.enter_pause(
+                    6,
+                    &["rlease-0".into()],
+                    Instant::now() + Duration::from_millis(50)
+                ),
+                PauseEnter::Stale
+            ),
+            "monotonic last_seq must remain intact after clear_on_lease_release"
+        );
+    }
+
+    #[test]
+    fn unload_timeout_desync_never_misreads_delayed_reply_as_zero_retained_vram() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("slow-unload.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut writer = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(stream);
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let cmd = req["cmd"].as_str().unwrap_or_default();
+                let reply = match cmd {
+                    "hello" => json!({"protocol_version": 2, "ok": true, "embedding_spaces": {}}),
+                    "pause" => json!({"protocol_version": 2, "ok": true}),
+                    "status" => json!({
+                        "protocol_version": 2,
+                        "ok": true,
+                        "indexing": {"state": "paused"},
+                        "gpu": {
+                            "supports_gpu": true,
+                            "gpu_resident": true,
+                            "driver_vram_free_bytes": 12_000 * MIB,
+                            "peak_vram_mib": 2048,
+                            "resident_vram_mib": 2048,
+                            "active_gpu_rpcs": 0,
+                            "active_leases": []
+                        }
+                    }),
+                    "unload" => {
+                        // Delay past the tight deadline, then send a reply with NO `gpu` field!
+                        thread::sleep(Duration::from_millis(350));
+                        json!({"protocol_version": 2, "ok": true})
+                    }
+                    _ => json!({"protocol_version": 2, "ok": false}),
+                };
+                if writeln!(writer, "{reply}").is_err() {
+                    break;
+                }
+            }
+        });
+
+        let cfg = Config {
+            socket_path: Some(sock),
+            daemon_command: String::new(),
+            device: "auto".into(),
+            gpu_contention: "wait".into(),
+            auto_index: "idle".into(),
+            roots: Vec::new(),
+            batch_time: Duration::from_secs(2),
+            yield_timeout: Duration::from_secs(5),
+        };
+        let daemon = Daemon::new(cfg, Arc::default());
+        // Tight deadline expires during `unload`: side_reclaim_and_query must skip `gpu_status()`
+        // and conservatively return `(0, 2048)` instead of reading the delayed `unload` reply as `0`!
+        let (released, retained, _) =
+            daemon.side_reclaim_and_query(0, Instant::now() + Duration::from_millis(180), 2048);
+        assert_eq!(released, 0);
+        assert_eq!(retained, 2048);
+        server.join().unwrap();
+
+        // When side control fails (socket absent vs unreachable fallback):
+        let unreachable_cfg = Config {
+            socket_path: Some(dir.path().join("missing.sock")),
+            daemon_command: String::new(),
+            device: "auto".into(),
+            gpu_contention: "wait".into(),
+            auto_index: "idle".into(),
+            roots: Vec::new(),
+            batch_time: Duration::from_secs(2),
+            yield_timeout: Duration::from_secs(5),
+        };
+        let absent_daemon = Daemon::new(unreachable_cfg, Arc::default());
+        assert_eq!(
+            absent_daemon
+                .query_side_retained_vram(Instant::now() + Duration::from_millis(200), 2048),
+            0,
+            "absent daemon socket reports 0 retained VRAM"
+        );
+        // Pause gate reports paused cleanly while has_active_resource_lease is false.
+        let _ = absent_daemon.pause_gate.enter_pause(
+            2,
+            &[],
+            Instant::now() + Duration::from_millis(50),
+        );
+        assert!(absent_daemon.is_resource_paused());
+        assert!(!absent_daemon.has_active_resource_lease());
+    }
+
+    #[test]
+    fn release_before_pause_interleaving_never_wedges_pause_gate() {
+        let gate = Arc::new(PauseGate::default());
+        gate.record_lease_vram(2048);
+
+        // Plugin takes lease `rlease-1` and starts releasing it before an in-flight
+        // `plugin.resource_pause` for `rlease-1` arrives on the control thread.
+        gate.clear_on_lease_release("rlease-1");
+        let entered = gate.enter_pause(
+            8,
+            &["rlease-1".to_owned()],
+            Instant::now() + Duration::from_millis(50),
+        );
+        assert!(
+            matches!(
+                entered,
+                PauseEnter::AlreadyReleased {
+                    fallback_vram_mib: 2048
+                }
+            ),
+            "pause targeting an already-released lease must return AlreadyReleased"
+        );
+        assert!(
+            !gate.is_paused(),
+            "release-before-pause interleaving must NEVER leave PauseGate wedged paused"
+        );
+        assert!(
+            !gate.take_scheduler_paused(),
+            "already-released pause must not mark scheduler_paused"
+        );
+        // Monotonic seq still advanced to 8 so stale seq 7 is rejected.
+        assert!(matches!(
+            gate.enter_pause(
+                7,
+                &["rlease-2".to_owned()],
+                Instant::now() + Duration::from_millis(50)
+            ),
+            PauseEnter::Stale
+        ));
+        // A freshly acquired lease `rlease-2` (not in released history) still pauses normally,
+        // preserving acquire-vs-pause protection!
+        assert!(matches!(
+            gate.enter_pause(
+                9,
+                &["rlease-2".to_owned()],
+                Instant::now() + Duration::from_millis(50)
+            ),
+            PauseEnter::Entered {
+                fallback_vram_mib: 2048
+            }
+        ));
+        assert!(gate.is_paused());
+        assert!(gate.leave_pause(10));
+        assert!(!gate.is_paused());
+    }
+
+    #[test]
+    fn timed_out_pause_and_wait_quiet_marks_wire_desynced_and_preserves_fallback_vram() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("slow-pause.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            // Connection 1 (bulk): answers hello cleanly, delays `pause` past deadline then
+            // writes `{"ok": true}` with NO `gpu` field so a desynced `gpu_status()` would
+            // misread it as `Ok(None)` -> 0 MiB if not guarded.
+            let mut held_streams = Vec::new();
+            if let Ok((stream, _)) = listener.accept() {
+                let mut writer = stream.try_clone().unwrap();
+                let mut reader = BufReader::new(stream);
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let req: Value = serde_json::from_str(&line).unwrap();
+                    let cmd = req["cmd"].as_str().unwrap_or_default();
+                    let reply = match cmd {
+                        "hello" => {
+                            json!({"protocol_version": 2, "ok": true, "embedding_spaces": {}})
+                        }
+                        "pause" => {
+                            thread::sleep(Duration::from_millis(220));
+                            json!({"protocol_version": 2, "ok": true})
+                        }
+                        _ => json!({"protocol_version": 2, "ok": false}),
+                    };
+                    if writeln!(writer, "{reply}").is_err() || cmd == "pause" {
+                        break;
+                    }
+                }
+                held_streams.push(writer);
+            }
+            // Connection 2 (side-control fallback): stalls on hello so fallback must stay conservative.
+            if let Ok((stalled, _)) = listener.accept() {
+                held_streams.push(stalled);
+            }
+            let _ = done_rx.recv_timeout(Duration::from_secs(5));
+            drop(held_streams);
+        });
+
+        let cfg = Config {
+            socket_path: Some(sock.clone()),
+            daemon_command: String::new(),
+            device: "auto".into(),
+            gpu_contention: "wait".into(),
+            auto_index: "idle".into(),
+            roots: Vec::new(),
+            batch_time: Duration::from_secs(2),
+            yield_timeout: Duration::from_secs(5),
+        };
+        let daemon = Daemon::new(cfg, Arc::default());
+        daemon.pause_gate.record_lease_vram(2048);
+        daemon.pause_gate.record_resident_vram(2048);
+
+        let cancel = CancelToken::default();
+        let scope = Scope {
+            cancel: &cancel,
+            superseded: None,
+        };
+        // Drive pause_and_wait_quiet_until through `with_bulk` and intentionally return `Ok`
+        // to prove BOTH:
+        //  1) `wire.is_desynced()` becomes true and `resolve_release_retained_vram` refuses to
+        //     read the delayed `{"ok": true}` reply as 0 MiB (returns conservative 2048 MiB).
+        //  2) `with_bulk` drops the desynchronized connection instead of caching it in `self.bulk`.
+        let retained = daemon
+            .with_bulk(&scope, |wire| {
+                let err =
+                    wire.pause_and_wait_quiet_until(Instant::now() + Duration::from_millis(80));
+                assert!(err.is_err(), "delayed pause must time out");
+                assert!(
+                    wire.is_desynced(),
+                    "timed-out pause_and_wait_quiet must mark wire desynchronized"
+                );
+                // Wait for the delayed `{"ok": true}` reply to arrive on the socket buffer!
+                thread::sleep(Duration::from_millis(200));
+                assert!(
+                    wire.gpu_status().is_err(),
+                    "desynced wire must refuse subsequent gpu_status reads"
+                );
+                Ok(daemon.resolve_release_retained_vram(Some(wire)))
+            })
+            .unwrap();
+        assert_eq!(
+            retained, 2048,
+            "timed-out pause_and_wait_quiet must fall back to conservative 2048 MiB, never 0"
+        );
+        assert!(
+            daemon.bulk.lock().unwrap().is_none(),
+            "desynchronized connection must NOT be returned to self.bulk"
+        );
+        let _ = done_tx.send(());
+        server.join().unwrap();
     }
 }

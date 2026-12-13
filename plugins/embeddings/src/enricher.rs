@@ -1,9 +1,70 @@
-use spatial_plugin_protocol::{EnrichBatchParams, EnrichBatchResult, EnricherItemState};
+use spatial_plugin_protocol::{
+    EnrichBatchParams, EnrichBatchResult, EnricherItemState, ResourcePauseParams,
+    ResourcePauseResult, ResourceReclaimParams, ResourceReclaimResult, ResourceResumeParams,
+};
 use spatial_sdk::{
     item_result, CancelToken, EnrichItemOutputExt, EnricherHandler, PluginContext, Result,
 };
 
-use crate::Embeddings;
+use crate::{Embeddings, Runtime};
+
+/// Cooperative `plugin.resource_pause` entrypoint for the embeddings lifecycle.
+#[allow(dead_code)]
+pub(crate) fn on_resource_pause(
+    runtime: &Runtime,
+    ctx: &PluginContext,
+    params: ResourcePauseParams,
+) -> Result<ResourcePauseResult> {
+    #[cfg(unix)]
+    {
+        runtime.daemon.handle_resource_pause(ctx, params)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (runtime, ctx, params);
+        Ok(ResourcePauseResult {
+            paused: true,
+            retained_vram_mib: 0,
+            retained_ram_mib: 0,
+            message: None,
+        })
+    }
+}
+
+/// Cooperative `plugin.resource_resume` entrypoint for the embeddings lifecycle.
+#[allow(dead_code)]
+pub(crate) fn on_resource_resume(
+    runtime: &Runtime,
+    ctx: &PluginContext,
+    params: ResourceResumeParams,
+) {
+    #[cfg(unix)]
+    {
+        runtime.daemon.handle_resource_resume(ctx, params);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (runtime, ctx, params);
+    }
+}
+
+/// Cooperative `plugin.resource_reclaim` entrypoint for the embeddings lifecycle.
+#[allow(dead_code)]
+pub(crate) fn on_resource_reclaim(
+    runtime: &Runtime,
+    ctx: &PluginContext,
+    params: ResourceReclaimParams,
+) -> Result<ResourceReclaimResult> {
+    #[cfg(unix)]
+    {
+        runtime.daemon.handle_resource_reclaim(ctx, params)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (runtime, ctx, params);
+        Ok(ResourceReclaimResult::default())
+    }
+}
 
 #[cfg(any(not(unix), test))]
 pub(crate) const UNIX_ONLY: &str = "media-index is Unix-only";
@@ -67,6 +128,7 @@ mod unix {
     use crate::client::{
         can_reuse_connection, is_cuda_oom, is_retryable, DaemonIdentity, EstimateTotals,
         GpuBlocked, RemoteError, RootPending, Row, Rows, RunTelemetry, Scope, Wire,
+        HOST_CAP_RESOURCE_SCHEDULER,
     };
     use crate::store::{
         distinct_space, lock_cancellable, similarity, SearchPath, StoredItem, Vector,
@@ -342,7 +404,7 @@ mod unix {
         gpu_blocked: bool,
     }
 
-    #[derive(Default, PartialEq, Eq)]
+    #[derive(Debug, Default, PartialEq, Eq)]
     enum IndexPhase {
         #[default]
         Indexing,
@@ -443,7 +505,7 @@ mod unix {
     ) -> Result<()> {
         let _enrich_guard = runtime.daemon.enter_enrich();
         let mut bulk = lock_cancellable(&runtime.bulk, || scope.check())?;
-        if runtime.daemon.take_watchdog_paused() {
+        if runtime.daemon.take_watchdog_paused() || runtime.daemon.take_scheduler_paused() {
             for snapshot in bulk.indexed.values_mut() {
                 if snapshot.started_background_job {
                     snapshot.started_background_job = false;
@@ -456,13 +518,16 @@ mod unix {
         let result = runtime.daemon.with_bulk(scope, |wire| {
             if bulk.identity.as_ref() != Some(wire.identity()) {
                 runtime.daemon.disarm_background_watchdog();
+                runtime
+                    .daemon
+                    .release_background_resource_lease_with_wire(Some(wire), Some(ctx));
                 runtime.daemon.gpu.release_background_borrow(ctx);
                 *bulk = BulkState {
                     identity: Some(wire.identity().clone()),
                     ..BulkState::default()
                 };
             }
-            if !params.lend_gpu {
+            if !params.lend_gpu && !runtime.daemon.has_active_resource_lease() {
                 let mut had_background = false;
                 for snapshot in bulk.indexed.values_mut() {
                     if snapshot.started_background_job {
@@ -473,9 +538,25 @@ mod unix {
                     }
                 }
                 if had_background {
-                    let _ = wire.pause_and_wait_quiet();
-                    runtime.daemon.disarm_background_watchdog();
-                    runtime.daemon.gpu.release_background_borrow(ctx);
+                    if runtime.daemon.is_resource_paused() {
+                        runtime.daemon.disarm_background_watchdog();
+                        runtime.daemon.gpu.clear_scheduled_progress(ctx);
+                        runtime.daemon.gpu.release_background_borrow(ctx);
+                    } else {
+                        let pause_result = wire.pause_and_wait_quiet();
+                        let wire_synced = pause_result.is_ok();
+                        runtime.daemon.disarm_background_watchdog();
+                        runtime.daemon.release_background_resource_lease_with_wire(
+                            wire_synced.then_some(&mut *wire),
+                            Some(ctx),
+                        );
+                        runtime.daemon.gpu.release_background_borrow(ctx);
+                        if let Err(error) = pause_result {
+                            if !can_reuse_connection(&error) {
+                                return Err(error);
+                            }
+                        }
+                    }
                 }
             }
             let roots = if inputs.iter().any(|input| input.local_primary) {
@@ -667,6 +748,7 @@ mod unix {
                         scope,
                         runtime,
                         ctx,
+                        params.session,
                         root,
                         items,
                         params.lend_gpu,
@@ -810,6 +892,14 @@ mod unix {
             }
         }
 
+        fn on_root_paused(&mut self, daemon_resource_paused: bool) {
+            self.started_background_job = false;
+            self.phase = IndexPhase::Paused;
+            if daemon_resource_paused {
+                self.paused_by_us = true;
+            }
+        }
+
         fn refresh_vectors(
             &mut self,
             wire: &mut Wire<'_, '_>,
@@ -924,6 +1014,7 @@ mod unix {
             scope: &Scope<'_>,
             runtime: &Runtime,
             ctx: &PluginContext,
+            session: u64,
             root: &Path,
             inputs: &[&Input],
             lend_gpu: bool,
@@ -969,15 +1060,20 @@ mod unix {
                 Ok(check) => check,
                 Err(error) => {
                     if self.started_background_job {
-                        if can_reuse_connection(&error) {
-                            let _ = wire.pause_and_wait_quiet();
+                        let wire_synced = if can_reuse_connection(&error) {
+                            wire.pause_and_wait_quiet().is_ok()
                         } else {
                             runtime.daemon.pause_background_best_effort();
-                        }
+                            false
+                        };
                         self.started_background_job = false;
                         self.paused_by_us = true;
                         self.phase = IndexPhase::Paused;
                         runtime.daemon.disarm_background_watchdog();
+                        let release_wire = wire_synced.then_some(&mut *wire);
+                        runtime
+                            .daemon
+                            .release_background_resource_lease_with_wire(release_wire, Some(ctx));
                         runtime.daemon.gpu.release_background_borrow(ctx);
                     }
                     return Err(error);
@@ -999,12 +1095,14 @@ mod unix {
             if !check.failed_paths.is_empty() {
                 self.failures.extend(check.failed_paths);
             }
+            let host_scheduled = ctx.host_supports(HOST_CAP_RESOURCE_SCHEDULER);
             let next_phase = match check.pending {
                 RootPending::Paused => {
                     if self.paused_by_us
-                        && lend_gpu
+                        && (lend_gpu || host_scheduled)
                         && !other_owns_background
                         && !runtime.daemon.is_closing()
+                        && !runtime.daemon.is_resource_paused()
                         && wire.is_v2()
                         && runtime.config.device != "cpu"
                     {
@@ -1012,10 +1110,19 @@ mod unix {
                         runtime.daemon.prepare_background_gpu(
                             wire,
                             ctx,
+                            session,
                             combine(self.progress()),
                             telemetry.as_ref(),
+                            lend_gpu,
                         )?;
-                        match wire.resume_indexing_background() {
+                        let resume_result = match runtime.daemon.begin_gpu_start() {
+                            Ok(_start_guard) => wire.resume_indexing_background(),
+                            Err(err) => {
+                                runtime.daemon.gpu.clear_scheduled_progress(ctx);
+                                return Err(err);
+                            }
+                        };
+                        match resume_result {
                             Ok(start) => {
                                 self.paused_by_us = false;
                                 if let Some(req) = start.request {
@@ -1038,38 +1145,68 @@ mod unix {
                                     );
                                 }
                                 runtime.daemon.disarm_background_watchdog();
+                                runtime.daemon.release_background_resource_lease_with_wire(
+                                    Some(wire),
+                                    Some(ctx),
+                                );
                                 runtime.daemon.gpu.release_background_borrow(ctx);
                                 self.refresh_needed = true;
                                 IndexPhase::Indexing
                             }
                             Err(error) => {
-                                if !can_reuse_connection(&error) {
+                                let wire_synced = if !can_reuse_connection(&error) {
                                     runtime.daemon.pause_background_best_effort();
+                                    false
                                 } else {
-                                    let _ = wire.pause_and_wait_quiet();
-                                }
+                                    wire.pause_and_wait_quiet().is_ok()
+                                };
                                 runtime.daemon.disarm_background_watchdog();
+                                let release_wire = wire_synced.then_some(&mut *wire);
+                                runtime.daemon.release_background_resource_lease_with_wire(
+                                    release_wire,
+                                    Some(ctx),
+                                );
                                 runtime.daemon.gpu.release_background_borrow(ctx);
                                 return Err(error);
                             }
                         }
                     } else {
                         if self.started_background_job {
-                            self.started_background_job = false;
+                            let resource_paused = runtime.daemon.is_resource_paused();
+                            self.on_root_paused(resource_paused);
                             runtime.daemon.disarm_background_watchdog();
+                            if !resource_paused {
+                                runtime.daemon.release_background_resource_lease_with_wire(
+                                    Some(wire),
+                                    Some(ctx),
+                                );
+                            } else {
+                                runtime.daemon.gpu.clear_scheduled_progress(ctx);
+                            }
                             runtime.daemon.gpu.release_background_borrow(ctx);
                         }
                         IndexPhase::Paused
                     }
                 }
                 RootPending::Running => {
-                    if self.started_background_job && lend_gpu {
+                    if self.started_background_job
+                        && (lend_gpu || host_scheduled)
+                        && !runtime.daemon.is_resource_paused()
+                    {
                         let telemetry = self.combined_telemetry(other_telemetry);
-                        runtime.daemon.gpu.update_background_borrow(
-                            ctx,
-                            combine(self.progress()),
-                            telemetry.as_ref(),
-                        );
+                        if runtime.daemon.has_active_resource_lease() {
+                            runtime.daemon.gpu.report_scheduled_progress(
+                                ctx,
+                                combine(self.progress()),
+                                telemetry.as_ref(),
+                            );
+                        } else {
+                            runtime.daemon.gpu.update_background_borrow(
+                                ctx,
+                                combine(self.progress()),
+                                telemetry.as_ref(),
+                            );
+                        }
                         runtime.daemon.arm_background_watchdog(ctx);
                         return self.poll_background_job(
                             wire,
@@ -1089,8 +1226,14 @@ mod unix {
                         self.started_background_job = false;
                         self.background_request_id = None;
                         runtime.daemon.disarm_background_watchdog();
+                        runtime
+                            .daemon
+                            .release_background_resource_lease_with_wire(Some(wire), Some(ctx));
                         runtime.daemon.gpu.release_background_borrow(ctx);
-                        if is_oom_message(&reason) && self.background_batch_size > 1 && lend_gpu {
+                        if is_oom_message(&reason)
+                            && self.background_batch_size > 1
+                            && (lend_gpu || host_scheduled)
+                        {
                             self.background_batch_size = (self.background_batch_size / 2).max(1);
                             self.retry = None;
                             self.phase = IndexPhase::Indexing;
@@ -1105,6 +1248,9 @@ mod unix {
                         self.background_request_id = None;
                         self.paused_by_us = false;
                         runtime.daemon.disarm_background_watchdog();
+                        runtime
+                            .daemon
+                            .release_background_resource_lease_with_wire(Some(wire), Some(ctx));
                         runtime.daemon.gpu.release_background_borrow(ctx);
                         self.refresh_needed = true;
                     }
@@ -1153,9 +1299,10 @@ mod unix {
                         );
                         return Ok(());
                     }
-                    let use_background = lend_gpu
+                    let use_background = (lend_gpu || host_scheduled)
                         && !other_owns_background
                         && !runtime.daemon.is_closing()
+                        && !runtime.daemon.is_resource_paused()
                         && wire.is_v2()
                         && runtime.config.device != "cpu"
                         && remaining.is_some_and(|count| count > BACKGROUND_INDEX_THRESHOLD);
@@ -1164,15 +1311,30 @@ mod unix {
                         runtime.daemon.prepare_background_gpu(
                             wire,
                             ctx,
+                            session,
                             combine(self.progress()),
                             telemetry.as_ref(),
+                            lend_gpu,
                         )?;
-                        match wire.start_background_index(root, self.background_batch_size, "gpu") {
+                        let start_result = match runtime.daemon.begin_gpu_start() {
+                            Ok(_start_guard) => {
+                                wire.start_background_index(root, self.background_batch_size, "gpu")
+                            }
+                            Err(err) => {
+                                runtime.daemon.gpu.clear_scheduled_progress(ctx);
+                                return Err(err);
+                            }
+                        };
+                        match start_result {
                             Ok(start) => {
                                 if matches!(start.state.as_str(), "idle" | "completed" | "done")
                                     || start.remaining == Some(0)
                                 {
                                     runtime.daemon.disarm_background_watchdog();
+                                    runtime.daemon.release_background_resource_lease_with_wire(
+                                        Some(wire),
+                                        Some(ctx),
+                                    );
                                     runtime.daemon.gpu.release_background_borrow(ctx);
                                     self.refresh_vectors(wire, root, false)?;
                                     self.apply_failures();
@@ -1216,6 +1378,12 @@ mod unix {
                                     self.paused_by_us = true;
                                 }
                                 runtime.daemon.disarm_background_watchdog();
+                                let release_wire =
+                                    can_reuse_connection(&error).then_some(&mut *wire);
+                                runtime.daemon.release_background_resource_lease_with_wire(
+                                    release_wire,
+                                    Some(ctx),
+                                );
                                 runtime.daemon.gpu.release_background_borrow(ctx);
                                 if is_cuda_oom(&error)
                                     && self.background_batch_size > 1
@@ -1354,12 +1522,25 @@ mod unix {
             loop {
                 let sleep_until = Instant::now() + BACKGROUND_POLL_INTERVAL;
                 while Instant::now() < sleep_until {
-                    if let Err(cancel_err) = scope.check() {
-                        let _ = wire.pause_and_wait_quiet();
+                    if runtime.daemon.is_resource_paused() {
                         self.started_background_job = false;
                         self.paused_by_us = true;
                         self.phase = IndexPhase::Paused;
                         runtime.daemon.disarm_background_watchdog();
+                        runtime.daemon.gpu.clear_scheduled_progress(ctx);
+                        runtime.daemon.gpu.release_background_borrow(ctx);
+                        return Ok(());
+                    }
+                    if let Err(cancel_err) = scope.check() {
+                        let wire_synced = wire.pause_and_wait_quiet().is_ok();
+                        self.started_background_job = false;
+                        self.paused_by_us = true;
+                        self.phase = IndexPhase::Paused;
+                        runtime.daemon.disarm_background_watchdog();
+                        runtime.daemon.release_background_resource_lease_with_wire(
+                            wire_synced.then_some(&mut *wire),
+                            Some(ctx),
+                        );
                         runtime.daemon.gpu.release_background_borrow(ctx);
                         return Err(cancel_err);
                     }
@@ -1378,15 +1559,20 @@ mod unix {
                 ) {
                     Ok(check) => check,
                     Err(error) => {
-                        if can_reuse_connection(&error) {
-                            let _ = wire.pause_and_wait_quiet();
+                        let wire_synced = if can_reuse_connection(&error) {
+                            wire.pause_and_wait_quiet().is_ok()
                         } else {
                             runtime.daemon.pause_background_best_effort();
-                        }
+                            false
+                        };
                         self.started_background_job = false;
                         self.paused_by_us = true;
                         self.phase = IndexPhase::Paused;
                         runtime.daemon.disarm_background_watchdog();
+                        let release_wire = wire_synced.then_some(&mut *wire);
+                        runtime
+                            .daemon
+                            .release_background_resource_lease_with_wire(release_wire, Some(ctx));
                         runtime.daemon.gpu.release_background_borrow(ctx);
                         return Err(error);
                     }
@@ -1405,15 +1591,20 @@ mod unix {
                     self.failures.extend(check.failed_paths);
                 }
                 if let Err(error) = self.refresh_vectors(wire, root, false) {
-                    if can_reuse_connection(&error) {
-                        let _ = wire.pause_and_wait_quiet();
+                    let wire_synced = if can_reuse_connection(&error) {
+                        wire.pause_and_wait_quiet().is_ok()
                     } else {
                         runtime.daemon.pause_background_best_effort();
-                    }
+                        false
+                    };
                     self.started_background_job = false;
                     self.paused_by_us = true;
                     self.phase = IndexPhase::Paused;
                     runtime.daemon.disarm_background_watchdog();
+                    let release_wire = wire_synced.then_some(&mut *wire);
+                    runtime
+                        .daemon
+                        .release_background_resource_lease_with_wire(release_wire, Some(ctx));
                     runtime.daemon.gpu.release_background_borrow(ctx);
                     return Err(error);
                 }
@@ -1422,11 +1613,19 @@ mod unix {
                     RootPending::Running => {
                         self.phase = IndexPhase::Running;
                         let telemetry = self.combined_telemetry(other_telemetry);
-                        runtime.daemon.gpu.update_background_borrow(
-                            ctx,
-                            combine(self.progress()),
-                            telemetry.as_ref(),
-                        );
+                        if runtime.daemon.has_active_resource_lease() {
+                            runtime.daemon.gpu.report_scheduled_progress(
+                                ctx,
+                                combine(self.progress()),
+                                telemetry.as_ref(),
+                            );
+                        } else {
+                            runtime.daemon.gpu.update_background_borrow(
+                                ctx,
+                                combine(self.progress()),
+                                telemetry.as_ref(),
+                            );
+                        }
                         if self.has_undelivered_rows(inputs)
                             || budget_start.elapsed() >= BACKGROUND_POLL_BUDGET
                         {
@@ -1434,9 +1633,16 @@ mod unix {
                         }
                     }
                     RootPending::Paused => {
-                        self.started_background_job = false;
-                        self.phase = IndexPhase::Paused;
+                        let resource_paused = runtime.daemon.is_resource_paused();
+                        self.on_root_paused(resource_paused);
                         runtime.daemon.disarm_background_watchdog();
+                        if !resource_paused {
+                            runtime
+                                .daemon
+                                .release_background_resource_lease_with_wire(Some(wire), Some(ctx));
+                        } else {
+                            runtime.daemon.gpu.clear_scheduled_progress(ctx);
+                        }
                         runtime.daemon.gpu.release_background_borrow(ctx);
                         let telemetry = self
                             .combined_telemetry(other_telemetry)
@@ -1452,6 +1658,9 @@ mod unix {
                         self.started_background_job = false;
                         self.background_request_id = None;
                         runtime.daemon.disarm_background_watchdog();
+                        runtime
+                            .daemon
+                            .release_background_resource_lease_with_wire(Some(wire), Some(ctx));
                         runtime.daemon.gpu.release_background_borrow(ctx);
                         if is_oom_message(&reason) && self.background_batch_size > 1 {
                             self.background_batch_size = (self.background_batch_size / 2).max(1);
@@ -1476,6 +1685,9 @@ mod unix {
                         self.paused_by_us = false;
                         self.remaining = Some(rem);
                         runtime.daemon.disarm_background_watchdog();
+                        runtime
+                            .daemon
+                            .release_background_resource_lease_with_wire(Some(wire), Some(ctx));
                         runtime.daemon.gpu.release_background_borrow(ctx);
                         if rem == 0 {
                             self.phase = IndexPhase::Complete;
@@ -1498,6 +1710,9 @@ mod unix {
                         self.background_request_id = None;
                         self.paused_by_us = false;
                         runtime.daemon.disarm_background_watchdog();
+                        runtime
+                            .daemon
+                            .release_background_resource_lease_with_wire(Some(wire), Some(ctx));
                         runtime.daemon.gpu.release_background_borrow(ctx);
                         let all_present = !inputs.is_empty()
                             && inputs
@@ -1629,6 +1844,9 @@ mod unix {
         let budget_start = Instant::now();
         let mut completed_any = false;
         while batches.peek().is_some() {
+            if runtime.daemon.is_resource_paused() {
+                break;
+            }
             if completed_any && budget_start.elapsed() >= EPHEMERAL_BATCH_BUDGET {
                 break;
             }
@@ -1790,6 +2008,36 @@ mod unix {
         fn observe(&mut self, elapsed: Duration, target: Duration, max: usize) {
             let ratio = (target.as_secs_f64() / elapsed.as_secs_f64()).clamp(0.25, 2.0);
             self.count = ((self.count as f64 * ratio).round() as usize).clamp(1, max);
+        }
+    }
+
+    #[cfg(test)]
+    mod unix_tests {
+        use super::*;
+
+        #[test]
+        fn scheduler_paused_root_sets_paused_by_us_while_external_pause_does_not() {
+            let mut snap = IndexSnapshot::new();
+            snap.started_background_job = true;
+            snap.paused_by_us = false;
+            snap.phase = IndexPhase::Running;
+
+            // Scheduler-initiated preemption marks `paused_by_us = true` so `step()` resumes
+            // once `plugin.resource_resume` clears `daemon.is_resource_paused()`.
+            snap.on_root_paused(true);
+            assert!(!snap.started_background_job);
+            assert_eq!(snap.phase, IndexPhase::Paused);
+            assert!(snap.paused_by_us);
+
+            // External daemon pause (not resource-paused) leaves `paused_by_us` untouched.
+            let mut ext = IndexSnapshot::new();
+            ext.started_background_job = true;
+            ext.paused_by_us = false;
+            ext.phase = IndexPhase::Running;
+            ext.on_root_paused(false);
+            assert!(!ext.started_background_job);
+            assert_eq!(ext.phase, IndexPhase::Paused);
+            assert!(!ext.paused_by_us);
         }
     }
 }

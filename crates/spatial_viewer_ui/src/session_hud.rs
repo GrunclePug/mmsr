@@ -12,7 +12,9 @@ use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
 use bevy::ui::{RelativeCursorPosition, UiGlobalTransform};
 use bevy::window::PrimaryWindow;
 use bevy::{prelude::*, ui::FocusPolicy};
-use spatial_api::{TaskControlAction, TaskEntry, TaskProgressDetail, TaskState, TaskSummary};
+use spatial_api::{
+    ResourceSummary, TaskControlAction, TaskEntry, TaskProgressDetail, TaskState, TaskSummary,
+};
 
 use crate::control_panel::PanelFill;
 use crate::hud_chrome::HudInk;
@@ -120,24 +122,162 @@ pub enum TaskKey {
 
 const TASK_KEYS: [TaskKey; 3] = [TaskKey::PauseResume, TaskKey::Run, TaskKey::Cancel];
 
+/// Whether `entry` is paused strictly due to scheduler preemption for another owner.
+pub fn is_preempted(entry: &TaskEntry) -> bool {
+    entry
+        .paused_for
+        .as_deref()
+        .is_some_and(|owner| !owner.trim().is_empty())
+}
+
 /// What `key` asks of the host for `entry`, or `None` when the task does
 /// not offer it.
 pub fn task_action(entry: &TaskEntry, key: TaskKey) -> Option<TaskControlAction> {
     match key {
-        TaskKey::PauseResume if entry.can_pause => Some(if entry.state == TaskState::Paused {
-            TaskControlAction::Resume
-        } else {
-            TaskControlAction::Pause
-        }),
+        TaskKey::PauseResume if entry.can_pause => {
+            if entry.state == TaskState::Paused {
+                if is_preempted(entry) {
+                    None
+                } else {
+                    Some(TaskControlAction::Resume)
+                }
+            } else {
+                Some(TaskControlAction::Pause)
+            }
+        }
         TaskKey::Run
-            if entry.state == TaskState::Waiting
-                || (entry.state == TaskState::Paused && entry.lane.eq_ignore_ascii_case("gpu")) =>
+            if (entry.can_pause || entry.can_cancel)
+                && (entry.state == TaskState::Waiting
+                    || (entry.state == TaskState::Paused
+                        && entry.lane.eq_ignore_ascii_case("gpu"))) =>
         {
             Some(TaskControlAction::RunNow)
         }
         TaskKey::Cancel if entry.can_cancel => Some(TaskControlAction::Cancel),
         _ => None,
     }
+}
+
+/// Effective reason line shown beneath a task row, distinguishing preemption from
+/// user pause and surfacing parallel GPU execution.
+pub fn task_reason_text(entry: &TaskEntry, summary: Option<&TaskSummary>) -> Option<String> {
+    if let Some(owner) = entry
+        .paused_for
+        .as_deref()
+        .map(str::trim)
+        .filter(|owner| !owner.is_empty())
+    {
+        return Some(format!("Paused for {owner}"));
+    }
+    if let Some(reason) = entry
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|reason| !reason.is_empty())
+    {
+        return Some(reason.to_owned());
+    }
+    if entry.state == TaskState::Running
+        && entry.lane.eq_ignore_ascii_case("gpu")
+        && summary
+            .and_then(|summary| summary.resources.as_ref())
+            .is_some_and(|resources| resources.parallel_gpu_tasks >= 2)
+    {
+        return Some("Running in parallel".to_owned());
+    }
+    None
+}
+
+/// Formats a MiB memory value compactly (`512 MiB`, `2.0 GiB`).
+pub fn format_mib(mib: u32) -> String {
+    if mib >= 1024 {
+        format!("{:.1} GiB", mib as f64 / 1024.0)
+    } else {
+        format!("{mib} MiB")
+    }
+}
+
+/// Formats the deterministic VRAM/RAM resource header strip inside the Tasks popover,
+/// splitting secondary parallel-GPU and RAM metrics onto a second line so narrow popovers never clip.
+pub fn format_resource_header(resources: &ResourceSummary) -> String {
+    let mut primary = Vec::with_capacity(3);
+    let mut secondary = Vec::with_capacity(2);
+    if let Some(total) = resources.gpu_vram_total_mib {
+        let used = resources
+            .viewer_vram_mib
+            .saturating_add(resources.plugins_vram_mib);
+        primary.push(format!("VRAM {} / {}", format_mib(used), format_mib(total)));
+        primary.push(format!("Viewer {}", format_mib(resources.viewer_vram_mib)));
+        primary.push(format!(
+            "Plugins {}",
+            format_mib(resources.plugins_vram_mib)
+        ));
+        if resources.parallel_gpu_tasks >= 2 {
+            secondary.push(format!("{} GPU parallel", resources.parallel_gpu_tasks));
+        }
+    } else {
+        primary.push("VRAM unknown \u{00b7} serial GPU mode".to_owned());
+    }
+    if resources.plugins_ram_mib > 0 {
+        if let Some(ram_total) = resources.ram_total_mib {
+            secondary.push(format!(
+                "RAM {} / {}",
+                format_mib(resources.plugins_ram_mib),
+                format_mib(ram_total)
+            ));
+        } else {
+            secondary.push(format!("RAM {}", format_mib(resources.plugins_ram_mib)));
+        }
+    }
+    let first = primary.join(" \u{00b7} ");
+    if secondary.is_empty() {
+        first
+    } else {
+        format!("{first}\n{}", secondary.join(" \u{00b7} "))
+    }
+}
+
+/// Fill fraction (`0.0..=1.0`) for the popover's deterministic VRAM budget bar.
+pub fn resource_vram_fraction(resources: &ResourceSummary) -> Option<f32> {
+    let total = resources.gpu_vram_total_mib?;
+    let usable = total.saturating_sub(resources.gpu_headroom_mib);
+    let used =
+        u64::from(resources.viewer_vram_mib).saturating_add(u64::from(resources.plugins_vram_mib));
+    if usable == 0 {
+        return Some(if used > 0 { 1.0 } else { 0.0 });
+    }
+    Some((used as f64 / usable as f64).clamp(0.0, 1.0) as f32)
+}
+
+/// Formats the compact per-task resource chip (`vram_mib`, `gpu_exclusive`, `priority`).
+pub fn task_resource_chip(entry: &TaskEntry) -> Option<String> {
+    let mut parts = Vec::with_capacity(3);
+    if let Some(vram) = entry.vram_mib.filter(|&v| v > 0) {
+        parts.push(format_mib(vram));
+    }
+    if entry.gpu_exclusive {
+        parts.push("EXCL".to_owned());
+    }
+    if parts.is_empty() {
+        if let Some(ram) = entry.ram_mib.filter(|&r| r > 0) {
+            parts.push(format!("RAM {}", format_mib(ram)));
+        }
+    }
+    if let Some(priority) = entry
+        .priority
+        .as_deref()
+        .map(str::trim)
+        .filter(|priority| !priority.is_empty())
+    {
+        let tag = match priority.to_ascii_lowercase().as_str() {
+            "background" => "BG".to_owned(),
+            "active" => "ACTIVE".to_owned(),
+            "interactive" => "INTERACTIVE".to_owned(),
+            other => other.to_uppercase(),
+        };
+        parts.push(tag);
+    }
+    (!parts.is_empty()).then(|| parts.join(" \u{00b7} "))
 }
 
 /// The caption of `key` for `entry`.
@@ -395,11 +535,15 @@ pub enum SessionPart {
     Bar,
     BarFill,
     Popover,
+    ResourceStrip,
+    ResourceBar,
+    ResourceBarFill,
     Row(usize),
     Reason(usize),
     RowBar(usize),
     RowBarFill(usize),
     Badge(usize),
+    ResourceChip(usize),
     Key(usize, TaskKey),
     DetailRow(usize, usize),
     More,
@@ -409,10 +553,12 @@ pub enum SessionPart {
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)]
 pub enum SessionText {
+    ResourceHeader,
     Label(usize),
     Count(usize),
     Reason(usize),
     Badge(usize),
+    ResourceChip(usize),
     Key(usize, TaskKey),
     DetailLabel(usize, usize),
     DetailStats(usize, usize),
@@ -548,6 +694,53 @@ fn spawn_popover(anchor: &mut ChildSpawnerCommands) {
             popover
                 .spawn((
                     Node {
+                        display: Display::None,
+                        width: Val::Percent(100.0),
+                        flex_direction: FlexDirection::Column,
+                        row_gap: Val::Px(4.0),
+                        flex_shrink: 0.0,
+                        overflow: Overflow::clip(),
+                        ..default()
+                    },
+                    SessionPart::ResourceStrip,
+                ))
+                .with_children(|strip| {
+                    strip.spawn((
+                        hud_text(TextRole::Mono, LabelInk::Secondary),
+                        TextLayout::new_with_linebreak(LineBreak::WordOrCharacter),
+                        Node {
+                            width: Val::Percent(100.0),
+                            ..default()
+                        },
+                        SessionText::ResourceHeader,
+                    ));
+                    strip
+                        .spawn((
+                            Node {
+                                display: Display::None,
+                                width: Val::Percent(100.0),
+                                height: Val::Px(ROW_BAR_HEIGHT),
+                                overflow: Overflow::clip(),
+                                ..default()
+                            },
+                            BackgroundColor(Color::NONE),
+                            PanelFill::Track,
+                            SessionPart::ResourceBar,
+                        ))
+                        .with_child((
+                            Node {
+                                width: Val::Percent(0.0),
+                                height: Val::Percent(100.0),
+                                ..default()
+                            },
+                            BackgroundColor(Color::NONE),
+                            PanelFill::Progress,
+                            SessionPart::ResourceBarFill,
+                        ));
+                });
+            popover
+                .spawn((
+                    Node {
                         width: Val::Percent(100.0),
                         flex_direction: FlexDirection::Column,
                         row_gap: Val::Px(6.0),
@@ -669,6 +862,21 @@ fn spawn_task_row(popover: &mut ChildSpawnerCommands, row: usize) {
                 .with_child((
                     hud_text(TextRole::Mono, LabelInk::Muted),
                     SessionText::Badge(row),
+                ));
+                line.spawn((
+                    Node {
+                        display: Display::None,
+                        padding: UiRect::horizontal(Val::Px(6.0)),
+                        flex_shrink: 0.0,
+                        ..default()
+                    },
+                    Chassis::raised().with_radius(6.0),
+                    SessionPart::ResourceChip(row),
+                ))
+                .with_child((
+                    hud_text(TextRole::Mono, LabelInk::Secondary),
+                    TextLayout::new_with_no_wrap(),
+                    SessionText::ResourceChip(row),
                 ));
                 line.spawn((
                     hud_text(TextRole::Mono, LabelInk::Secondary),
@@ -927,6 +1135,36 @@ pub fn update_session_hud(
             SessionPart::Popover => {
                 set_field(&mut node, |node| &mut node.display, display_if(popover))
             }
+            SessionPart::ResourceStrip => {
+                let shown = state
+                    .tasks
+                    .as_ref()
+                    .and_then(|summary| summary.resources.as_ref())
+                    .is_some();
+                set_field(&mut node, |node| &mut node.display, display_if(shown));
+            }
+            SessionPart::ResourceBar => {
+                let shown = state
+                    .tasks
+                    .as_ref()
+                    .and_then(|summary| summary.resources.as_ref())
+                    .and_then(resource_vram_fraction)
+                    .is_some();
+                set_field(&mut node, |node| &mut node.display, display_if(shown));
+            }
+            SessionPart::ResourceBarFill => {
+                let fraction = state
+                    .tasks
+                    .as_ref()
+                    .and_then(|summary| summary.resources.as_ref())
+                    .and_then(resource_vram_fraction)
+                    .unwrap_or(0.0);
+                set_field(
+                    &mut node,
+                    |node| &mut node.width,
+                    Val::Percent(fraction * 100.0),
+                );
+            }
             SessionPart::Row(row) => {
                 set_field(
                     &mut node,
@@ -937,8 +1175,8 @@ pub fn update_session_hud(
             SessionPart::Reason(row) => {
                 let shown = tasks
                     .get(row)
-                    .and_then(|task| task.reason.as_deref())
-                    .is_some_and(|reason| !reason.trim().is_empty());
+                    .and_then(|task| task_reason_text(task, state.tasks.as_ref()))
+                    .is_some();
                 set_field(&mut node, |node| &mut node.display, display_if(shown));
             }
             SessionPart::RowBar(row) => {
@@ -957,6 +1195,10 @@ pub fn update_session_hud(
                 let shown = tasks
                     .get(row)
                     .is_some_and(|task| !task.lane.trim().is_empty());
+                set_field(&mut node, |node| &mut node.display, display_if(shown));
+            }
+            SessionPart::ResourceChip(row) => {
+                let shown = tasks.get(row).and_then(task_resource_chip).is_some();
                 set_field(&mut node, |node| &mut node.display, display_if(shown));
             }
             SessionPart::Key(row, key) => {
@@ -984,6 +1226,12 @@ pub fn update_session_hud(
     for (kind, mut text, ink) in &mut texts {
         let mut detail_ink = None;
         let value = match *kind {
+            SessionText::ResourceHeader => state
+                .tasks
+                .as_ref()
+                .and_then(|summary| summary.resources.as_ref())
+                .map(format_resource_header)
+                .unwrap_or_default(),
             SessionText::Label(row) => tasks
                 .get(row)
                 .map(|task| crate::truncate_ui_label(&task.label, TASK_LABEL_CHARS))
@@ -991,12 +1239,16 @@ pub fn update_session_hud(
             SessionText::Count(row) => tasks.get(row).map(task_count_text).unwrap_or_default(),
             SessionText::Reason(row) => tasks
                 .get(row)
-                .and_then(|task| task.reason.as_deref())
-                .map(|reason| crate::truncate_ui_label(reason.trim(), TASK_REASON_CHARS))
+                .and_then(|task| task_reason_text(task, state.tasks.as_ref()))
+                .map(|reason| crate::truncate_ui_label(&reason, TASK_REASON_CHARS))
                 .unwrap_or_default(),
             SessionText::Badge(row) => tasks
                 .get(row)
                 .map(|task| lane_badge(&task.lane))
+                .unwrap_or_default(),
+            SessionText::ResourceChip(row) => tasks
+                .get(row)
+                .and_then(task_resource_chip)
                 .unwrap_or_default(),
             SessionText::Key(row, key) => tasks
                 .get(row)
@@ -2021,6 +2273,204 @@ mod tests {
         assert_eq!(
             ink_of(&mut app, SessionText::DetailStats(0, 1)),
             HudInk::new(TextRole::Label, LabelInk::Secondary)
+        );
+    }
+
+    #[test]
+    fn resource_strip_formatting_chips_and_backward_compat_when_none() {
+        let mut app = hud_app();
+        // When `resources` is None, the strip stays hidden and existing rows work unchanged.
+        open_with_tasks(
+            &mut app,
+            vec![entry("scan", TaskState::Running, 1, 4, "cpu")],
+        );
+        assert_eq!(
+            part_node(&mut app, SessionPart::ResourceStrip).display,
+            Display::None
+        );
+        assert_eq!(
+            part_node(&mut app, SessionPart::ResourceChip(0)).display,
+            Display::None
+        );
+
+        let known = ResourceSummary {
+            gpu_vram_total_mib: Some(24576),
+            gpu_vram_source: "nvml".into(),
+            gpu_headroom_mib: 2048,
+            viewer_vram_mib: 6144,
+            plugins_vram_mib: 2048,
+            available_vram_mib: 14336,
+            parallel_gpu_tasks: 2,
+            ram_total_mib: Some(65536),
+            plugins_ram_mib: 1024,
+        };
+        assert_eq!(
+            format_resource_header(&known),
+            "VRAM 8.0 GiB / 24.0 GiB \u{00b7} Viewer 6.0 GiB \u{00b7} Plugins 2.0 GiB\n2 GPU parallel \u{00b7} RAM 1.0 GiB / 64.0 GiB"
+        );
+        {
+            let world = app.world_mut();
+            let mut layouts = world.query::<(&SessionText, &TextLayout)>();
+            let header_layout = layouts
+                .iter(world)
+                .find(|(kind, _)| **kind == SessionText::ResourceHeader)
+                .map(|(_, layout)| layout.linebreak)
+                .expect("ResourceHeader layout");
+            assert_eq!(header_layout, LineBreak::WordOrCharacter);
+        }
+        let frac = resource_vram_fraction(&known).unwrap();
+        assert!((frac - (8192.0 / 22528.0)).abs() < 1e-4);
+
+        let unknown = ResourceSummary {
+            gpu_vram_total_mib: None,
+            gpu_vram_source: "unknown".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            format_resource_header(&unknown),
+            "VRAM unknown \u{00b7} serial GPU mode"
+        );
+        assert_eq!(resource_vram_fraction(&unknown), None);
+
+        let parallel_emb = TaskEntry {
+            vram_mib: Some(2048),
+            priority: Some("background".into()),
+            ..entry("embeddings:embeddings", TaskState::Running, 10, 50, "gpu")
+        };
+        let exclusive_job = TaskEntry {
+            vram_mib: Some(10240),
+            gpu_exclusive: true,
+            priority: Some("active".into()),
+            can_pause: false,
+            can_cancel: false,
+            ..entry("runner:lease:r1", TaskState::Running, 0, 0, "gpu")
+        };
+        assert_eq!(
+            task_resource_chip(&parallel_emb).as_deref(),
+            Some("2.0 GiB \u{00b7} BG")
+        );
+        assert_eq!(
+            task_resource_chip(&exclusive_job).as_deref(),
+            Some("10.0 GiB \u{00b7} EXCL \u{00b7} ACTIVE")
+        );
+
+        let mut s = summary(2, vec![parallel_emb, exclusive_job]);
+        s.resources = Some(known);
+        app.world_mut().resource_mut::<SessionHudState>().tasks = Some(s);
+        app.update();
+
+        assert_eq!(
+            part_node(&mut app, SessionPart::ResourceStrip).display,
+            Display::Flex
+        );
+        assert_eq!(
+            part_node(&mut app, SessionPart::ResourceBar).display,
+            Display::Flex
+        );
+        assert_percent(
+            part_node(&mut app, SessionPart::ResourceBarFill).width,
+            (8192.0 / 22528.0) * 100.0,
+        );
+        assert_eq!(
+            text_of(&mut app, SessionText::ResourceChip(0)),
+            "2.0 GiB \u{00b7} BG"
+        );
+        assert_eq!(
+            text_of(&mut app, SessionText::ResourceChip(1)),
+            "10.0 GiB \u{00b7} EXCL \u{00b7} ACTIVE"
+        );
+        assert_eq!(
+            text_of(&mut app, SessionText::Reason(0)),
+            "Running in parallel"
+        );
+
+        // Unchanged revision produces zero churn on the new resource strip & chips too.
+        app.update();
+        let churn = app.world().resource::<Churn>();
+        assert_eq!(churn.texts, 0);
+        assert!(churn.nodes.is_empty(), "{:?}", churn.nodes);
+    }
+
+    #[test]
+    fn preempted_disables_manual_resume_while_user_paused_allows_it_and_synthesized_hides_controls()
+    {
+        let user_paused = TaskEntry {
+            reason: Some("Paused".into()),
+            paused_for: None,
+            ..entry("user_paused", TaskState::Paused, 10, 100, "gpu")
+        };
+        assert_eq!(
+            task_action(&user_paused, TaskKey::PauseResume),
+            Some(TaskControlAction::Resume)
+        );
+        assert_eq!(
+            task_action(&user_paused, TaskKey::Run),
+            Some(TaskControlAction::RunNow)
+        );
+
+        let preempted = TaskEntry {
+            reason: None,
+            paused_for: Some("Workflow runner".into()),
+            ..entry("preempted", TaskState::Paused, 10, 100, "gpu")
+        };
+        assert!(is_preempted(&preempted));
+        assert_eq!(
+            task_action(&preempted, TaskKey::PauseResume),
+            None,
+            "manual Resume must be disabled while only preempted"
+        );
+        assert_eq!(
+            task_action(&preempted, TaskKey::Run),
+            Some(TaskControlAction::RunNow)
+        );
+        assert_eq!(
+            task_action(&preempted, TaskKey::Cancel),
+            Some(TaskControlAction::Cancel)
+        );
+        assert_eq!(
+            task_reason_text(&preempted, None).as_deref(),
+            Some("Paused for Workflow runner")
+        );
+
+        let synthesized = TaskEntry {
+            can_pause: false,
+            can_cancel: false,
+            vram_mib: Some(8192),
+            ..entry("runner:lease:1", TaskState::Waiting, 0, 0, "gpu")
+        };
+        assert_eq!(task_action(&synthesized, TaskKey::PauseResume), None);
+        assert_eq!(task_action(&synthesized, TaskKey::Run), None);
+        assert_eq!(task_action(&synthesized, TaskKey::Cancel), None);
+
+        let mut app = hud_app();
+        open_with_tasks(&mut app, vec![preempted, user_paused, synthesized]);
+        assert_eq!(
+            text_of(&mut app, SessionText::Reason(0)),
+            "Paused for Workflow runner"
+        );
+        assert_eq!(
+            part_node(&mut app, SessionPart::Key(0, TaskKey::PauseResume)).display,
+            Display::None
+        );
+        assert_eq!(
+            part_node(&mut app, SessionPart::Key(0, TaskKey::Run)).display,
+            Display::Flex
+        );
+        assert_eq!(
+            part_node(&mut app, SessionPart::Key(1, TaskKey::PauseResume)).display,
+            Display::Flex
+        );
+        assert_eq!(
+            part_node(&mut app, SessionPart::Key(2, TaskKey::PauseResume)).display,
+            Display::None
+        );
+        assert_eq!(
+            part_node(&mut app, SessionPart::Key(2, TaskKey::Run)).display,
+            Display::None
+        );
+        assert_eq!(
+            part_node(&mut app, SessionPart::Key(2, TaskKey::Cancel)).display,
+            Display::None
         );
     }
 }

@@ -5,11 +5,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
+use spatial_host::resources::HostConfig;
 use spatial_host::server::Host;
 
 const HELP: &str = "Usage: spatial_host [--host HOST] [--port PORT] [--state-dir DIR]
                     [--plugins-dir DIR] [--path-plugin DIR]...
-                    [--token TOKEN | --token-file FILE] [--write-token-file FILE]";
+                    [--token TOKEN | --token-file FILE] [--write-token-file FILE]
+                    [--gpu-vram-mib MIB] [--gpu-headroom-mib MIB]
+                    [--ram-mib MIB] [--ram-headroom-mib MIB] [--cpu-limit N]";
 
 struct Options {
     host: String,
@@ -20,6 +23,7 @@ struct Options {
     token: Option<String>,
     token_file: Option<PathBuf>,
     write_token_file: Option<PathBuf>,
+    resources: HostConfig,
 }
 
 impl Default for Options {
@@ -36,12 +40,23 @@ impl Default for Options {
             token: None,
             token_file: None,
             write_token_file: None,
+            resources: HostConfig::default(),
         }
     }
 }
 
 fn options(args: impl IntoIterator<Item = String>) -> Result<Option<Options>> {
-    let mut options = Options::default();
+    options_with_env(args, |key| std::env::var(key).ok())
+}
+
+fn options_with_env(
+    args: impl IntoIterator<Item = String>,
+    env_lookup: impl FnMut(&str) -> Option<String>,
+) -> Result<Option<Options>> {
+    let mut options = Options {
+        resources: HostConfig::from_env_lookup(env_lookup),
+        ..Options::default()
+    };
     let mut args = args.into_iter();
     while let Some(flag) = args.next() {
         if matches!(flag.as_str(), "-h" | "--help") {
@@ -64,6 +79,49 @@ fn options(args: impl IntoIterator<Item = String>) -> Result<Option<Options>> {
             "--token-file" => options.token_file = Some(args.next().with_context(value)?.into()),
             "--write-token-file" => {
                 options.write_token_file = Some(args.next().with_context(value)?.into())
+            }
+            "--gpu-vram-mib" => {
+                options.resources.gpu_vram_mib = Some(
+                    args.next()
+                        .with_context(value)?
+                        .parse()
+                        .context("Invalid --gpu-vram-mib")?,
+                );
+            }
+            "--gpu-headroom-mib" => {
+                options.resources.gpu_headroom_mib = Some(
+                    args.next()
+                        .with_context(value)?
+                        .parse()
+                        .context("Invalid --gpu-headroom-mib")?,
+                );
+            }
+            "--ram-mib" => {
+                options.resources.ram_mib = Some(
+                    args.next()
+                        .with_context(value)?
+                        .parse()
+                        .context("Invalid --ram-mib")?,
+                );
+            }
+            "--ram-headroom-mib" => {
+                options.resources.ram_headroom_mib = Some(
+                    args.next()
+                        .with_context(value)?
+                        .parse()
+                        .context("Invalid --ram-headroom-mib")?,
+                );
+            }
+            "--cpu-limit" => {
+                let limit: usize = args
+                    .next()
+                    .with_context(value)?
+                    .parse()
+                    .context("Invalid --cpu-limit")?;
+                if limit == 0 {
+                    bail!("--cpu-limit must be at least 1");
+                }
+                options.resources.cpu_limit = Some(limit);
             }
             _ => bail!("Unknown option {flag}"),
         }
@@ -111,6 +169,16 @@ fn main() -> Result<()> {
     } else {
         spatial_host::generate_token()?
     };
+    if options.resources.has_overrides() {
+        eprintln!(
+            "Spatial host resource overrides: gpu_vram_mib={:?} gpu_headroom_mib={:?} ram_mib={:?} ram_headroom_mib={:?} cpu_limit={:?}",
+            options.resources.gpu_vram_mib,
+            options.resources.gpu_headroom_mib,
+            options.resources.ram_mib,
+            options.resources.ram_headroom_mib,
+            options.resources.cpu_limit,
+        );
+    }
     let host = Arc::new(Host::new(
         token.clone(),
         &options.state_dir,
@@ -313,6 +381,75 @@ fn install_shutdown_handler(
 #[cfg(not(unix))]
 fn install_shutdown_handler(_server: Arc<tiny_http::Server>) -> Result<()> {
     Ok(())
+}
+
+#[cfg(test)]
+mod resource_option_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn parses_resource_cli_flags_and_env_precedence() {
+        let env: BTreeMap<&str, &str> = BTreeMap::from([
+            ("SPATIAL_GPU_VRAM_MIB", "16384"),
+            ("SPATIAL_GPU_HEADROOM_MIB", "1024"),
+            ("SPATIAL_RAM_MIB", "32768"),
+            ("SPATIAL_RAM_HEADROOM_MIB", "2048"),
+            ("SPATIAL_CPU_LIMIT", "6"),
+        ]);
+        let parsed = options_with_env(
+            [
+                "--gpu-vram-mib".to_owned(),
+                "24576".to_owned(),
+                "--cpu-limit".to_owned(),
+                "12".to_owned(),
+            ],
+            |key| env.get(key).map(|v| (*v).to_owned()),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(parsed.resources.gpu_vram_mib, Some(24576));
+        assert_eq!(parsed.resources.gpu_headroom_mib, Some(1024));
+        assert_eq!(parsed.resources.ram_mib, Some(32768));
+        assert_eq!(parsed.resources.ram_headroom_mib, Some(2048));
+        assert_eq!(parsed.resources.cpu_limit, Some(12));
+    }
+
+    #[test]
+    fn parses_all_resource_cli_flags_and_rejects_zero_cpu_limit() {
+        let parsed = options_with_env(
+            [
+                "--gpu-vram-mib",
+                "0",
+                "--gpu-headroom-mib",
+                "512",
+                "--ram-mib",
+                "16384",
+                "--ram-headroom-mib",
+                "1024",
+                "--cpu-limit",
+                "4",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+            |_| None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            parsed.resources,
+            HostConfig {
+                gpu_vram_mib: Some(0),
+                gpu_headroom_mib: Some(512),
+                ram_mib: Some(16384),
+                ram_headroom_mib: Some(1024),
+                cpu_limit: Some(4),
+            }
+        );
+
+        let err = options_with_env(["--cpu-limit".to_owned(), "0".to_owned()], |_| None);
+        assert!(err.is_err());
+    }
 }
 
 #[cfg(all(test, unix))]
