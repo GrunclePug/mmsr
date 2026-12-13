@@ -90,7 +90,7 @@ def fit_reference(fixture: dict) -> dict:
                 "coordinates": project_3d(new_centered),
                 "selected_coordinates": ((new_centered @ selected_pcs) * scale).tolist(),
                 "residual_energy": energy,
-                "refit_recommended": energy > baseline + 0.15,
+                "refit_recommended": 1 - baseline > 1e-6 and 1 - energy < 0.75 * (1 - baseline),
             }
     return expected
 

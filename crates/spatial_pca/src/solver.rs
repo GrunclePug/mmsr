@@ -2,16 +2,25 @@ use nalgebra::{linalg::SVD, DMatrix};
 
 use crate::{PcaError, MAX_COMPONENTS};
 
-const EXACT_COHORT_LIMIT: usize = 5000;
+/// Matrices no larger than this on either side are cheap to decompose exactly.
+const EXACT_SIDE_LIMIT: usize = 256;
 const OVERSAMPLING: usize = 10;
+const SKETCH_WIDTH: usize = MAX_COMPONENTS + OVERSAMPLING;
 const SEED: u64 = 42;
 const POWER_ITERATIONS: usize = 4;
 
+/// Returns singular values in descending order and their right singular vectors.
+///
+/// Small matrices use an exact thin SVD. Larger ones use a randomized SVD that
+/// reports at most `MAX_COMPONENTS + OVERSAMPLING` singular values, so their
+/// numerical rank is exact below `MAX_COMPONENTS` and only an estimate from there
+/// on. The number of components a frame retains is right either way.
 pub(super) fn decompose(matrix: DMatrix<f64>) -> Result<(Vec<f64>, DMatrix<f64>), PcaError> {
     if matrix.iter().all(|&value| value == 0.0) {
         return Ok((Vec::new(), DMatrix::zeros(0, matrix.ncols())));
     }
-    if matrix.nrows() <= EXACT_COHORT_LIMIT {
+    let (rows, cols) = matrix.shape();
+    if rows.max(cols) <= EXACT_SIDE_LIMIT || rows.min(cols) <= SKETCH_WIDTH {
         return thin_svd(matrix);
     }
     randomized_svd(matrix)
@@ -40,14 +49,8 @@ fn thin_svd(matrix: DMatrix<f64>) -> Result<(Vec<f64>, DMatrix<f64>), PcaError> 
 }
 
 fn randomized_svd(matrix: DMatrix<f64>) -> Result<(Vec<f64>, DMatrix<f64>), PcaError> {
-    let limit = matrix.nrows().min(matrix.ncols());
-    let width = (MAX_COMPONENTS + OVERSAMPLING).min(limit);
-    if width == limit {
-        return thin_svd(matrix);
-    }
-
-    let sketch = sketch_values().take(matrix.ncols() * width);
-    let omega = DMatrix::from_iterator(matrix.ncols(), width, sketch);
+    let sketch = sketch_values().take(matrix.ncols() * SKETCH_WIDTH);
+    let omega = DMatrix::from_iterator(matrix.ncols(), SKETCH_WIDTH, sketch);
     let mut basis = (&matrix * omega).qr().q();
     for _ in 0..POWER_ITERATIONS {
         let right_basis = matrix.tr_mul(&basis).qr().q();
@@ -56,20 +59,25 @@ fn randomized_svd(matrix: DMatrix<f64>) -> Result<(Vec<f64>, DMatrix<f64>), PcaE
     let reduced = basis.tr_mul(&matrix);
     let residual_bound = (&matrix - &basis * &reduced).norm();
     let spectrum = thin_svd(reduced)?;
-    if rank_is_resolved(&spectrum.0, residual_bound) {
+    if retained_count_is_resolved(&spectrum.0, residual_bound) {
         return Ok(spectrum);
     }
-    // Fall back directly to exact thin SVD rather than repeatedly doubling the
-    // sketch width, which is slower than exact SVD on full-rank cohorts.
+    // Only a cohort with a singular value straddling the rank threshold, and
+    // fewer than `MAX_COMPONENTS` clear of it, needs the exact spectrum.
     thin_svd(matrix)
 }
 
-fn rank_is_resolved(singular_values: &[f64], residual_bound: f64) -> bool {
+fn retained_count_is_resolved(singular_values: &[f64], residual_bound: f64) -> bool {
     // Since XᵀX = BᵀB + EᵀE, each true sigma lies between the
     // corresponding reduced sigma and hypot(reduced sigma, ||E||_F).
-    let rank = numerical_rank(singular_values);
     let leading = singular_values[0];
     let threshold_upper = rank_threshold(leading.hypot(residual_bound));
+    if singular_values[MAX_COMPONENTS - 1] > threshold_upper {
+        // Every component a frame can retain is real. Directions past the
+        // sketch, which any full-rank cohort has, cannot change that.
+        return true;
+    }
+    let rank = numerical_rank(singular_values);
     let last_retained = rank == 0 || singular_values[rank - 1] > threshold_upper;
     let next = singular_values.get(rank).copied().unwrap_or(0.0);
     last_retained && next.hypot(residual_bound) <= rank_threshold(leading)
@@ -100,17 +108,33 @@ mod tests {
         assert_eq!(numerical_rank(&[1e-9]), 0);
     }
 
+    fn space(dim: usize) -> LayoutSpaceId {
+        LayoutSpaceId {
+            model_id: "test-space".into(),
+            dim,
+        }
+    }
+
+    /// A full-rank cohort with a few strong directions over a decaying tail,
+    /// the shape of natural high-dimensional embeddings.
+    fn natural_matrix(rows: usize, dim: usize) -> DMatrix<f64> {
+        let noise = DMatrix::from_iterator(rows, dim, sketch_values().take(rows * dim));
+        DMatrix::from_fn(rows, dim, |row, col| {
+            noise[(row, col)] / (1.0 + col as f64).sqrt()
+        })
+    }
+
     #[test]
     fn randomized_svd_resolves_low_rank_from_sketch() {
-        let rows = EXACT_COHORT_LIMIT + 1;
-        let dim = MAX_COMPONENTS + OVERSAMPLING + 2;
+        let rows = EXACT_SIDE_LIMIT + 1;
+        let dim = SKETCH_WIDTH + 2;
         let mut matrix = DMatrix::zeros(rows, dim);
         matrix[(0, 0)] = 4.0;
         matrix[(1, 1)] = 2.0;
         matrix[(2, 2)] = 1.0;
 
         let (values, v_t) = decompose(matrix.clone()).unwrap();
-        assert_eq!(values.len(), MAX_COMPONENTS + OVERSAMPLING);
+        assert_eq!(values.len(), SKETCH_WIDTH);
         assert_eq!(numerical_rank(&values), 3);
         for (&actual, expected) in values.iter().zip([4.0, 2.0, 1.0]) {
             assert!((actual - expected).abs() < 1e-10);
@@ -119,29 +143,63 @@ mod tests {
     }
 
     #[test]
-    fn randomized_fit_falls_back_to_exact_when_rank_exceeds_sketch() {
-        let rows = EXACT_COHORT_LIMIT + 1;
-        let dim = MAX_COMPONENTS + OVERSAMPLING + 1;
-        let mut vectors = vec![vec![0.0; dim]; rows];
+    fn full_rank_matrices_past_the_side_limit_keep_the_sketch() {
+        // Either side past the limit selects the sketch, whose spectrum is
+        // `SKETCH_WIDTH` long. An exact thin SVD returns the full thin side.
+        for (rows, cols) in [(EXACT_SIDE_LIMIT + 1, 60), (60, EXACT_SIDE_LIMIT + 1)] {
+            let (values, v_t) = decompose(natural_matrix(rows, cols)).unwrap();
+            assert_eq!(values.len(), SKETCH_WIDTH, "{rows} x {cols}");
+            assert_eq!(v_t.shape(), (SKETCH_WIDTH, cols));
+        }
+        let (values, _) = decompose(natural_matrix(EXACT_SIDE_LIMIT, 60)).unwrap();
+        assert_eq!(values.len(), 60);
+        let (values, _) = decompose(natural_matrix(EXACT_SIDE_LIMIT + 1, SKETCH_WIDTH)).unwrap();
+        assert_eq!(values.len(), SKETCH_WIDTH);
+    }
+
+    #[test]
+    fn randomized_svd_matches_the_exact_leading_subspace() {
+        let matrix = natural_matrix(400, 300);
+        let (exact, exact_v) = thin_svd(matrix.clone()).unwrap();
+        let (sketched, sketched_v) = randomized_svd(matrix).unwrap();
+        for pc in 0..3 {
+            assert!((sketched[pc] / exact[pc] - 1.0).abs() < 1e-6, "PC{pc}");
+            let alignment = sketched_v.row(pc).dot(&exact_v.row(pc)).abs();
+            assert!(alignment > 1.0 - 1e-6, "PC{pc} alignment {alignment}");
+        }
+    }
+
+    #[test]
+    fn ambiguous_rank_falls_back_to_the_exact_spectrum() {
+        // Ten clear directions over a tail that straddles the rank threshold.
+        let dim = SKETCH_WIDTH + 8;
+        let mut matrix = DMatrix::zeros(EXACT_SIDE_LIMIT + 1, dim);
+        for pc in 0..dim {
+            matrix[(pc, pc)] = if pc < 10 { 1.0 } else { 0.9e-6 };
+        }
+        let (values, _) = decompose(matrix).unwrap();
+        assert_eq!(values.len(), dim);
+        assert_eq!(numerical_rank(&values), 10);
+    }
+
+    #[test]
+    fn full_rank_fit_retains_every_component_past_the_sketch() {
+        let dim = SKETCH_WIDTH + 1;
+        let mut vectors = vec![vec![0.0; dim]; EXACT_SIDE_LIMIT + 1];
         for pc in 0..dim {
             vectors[2 * pc][pc] = 1.0;
             vectors[2 * pc + 1][pc] = -1.0;
         }
 
-        let frame = PcaFrame::fit(
-            LayoutSpaceId {
-                model_id: "test-space".into(),
-                dim,
-            },
-            &vectors,
-        )
-        .unwrap();
-        assert_eq!(frame.rank, dim);
+        let frame = PcaFrame::fit(space(dim), &vectors).unwrap();
+        assert_eq!(frame.rank, SKETCH_WIDTH);
         assert_eq!(frame.singular_values.len(), MAX_COMPONENTS);
         assert!(frame
             .components
             .iter()
             .all(|row| row.len() == MAX_COMPONENTS));
+        // The denominator is the full cohort energy, so unsampled directions
+        // still count against every ratio.
         for ratio in frame.explained_variance_ratio {
             assert!((ratio - 1.0 / dim as f64).abs() < 1e-10);
         }

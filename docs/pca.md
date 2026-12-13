@@ -22,12 +22,13 @@ be used to avoid overflow or underflow.
 
 ## Decomposition and retained PCs
 
-For $N \le 5000$, compute the exact thin SVD $X = U\Sigma V^\mathsf{T}$
-in float64. For $N > 5000$, use a randomized thin SVD with seed 42 and
-four power iterations. In both cases, sort singular values in descending order
-with their corresponding singular vectors.
+Let the thin side be $\min(N, m)$ and the long side $\max(N, m)$. When the
+thin side is at most $32 + 10 = 42$ or the long side is at most $256$, compute
+the exact thin SVD $X = U\Sigma V^\mathsf{T}$ in float64. Otherwise, use a
+randomized thin SVD with seed 42 and four power iterations. In both cases, sort
+singular values in descending order with their corresponding singular vectors.
 
-The randomized solver starts with sketch width $\min(32 + 10, N, m)$.
+The randomized solver uses sketch width $42$.
 Fill the $m \times \text{width}$ sketch $\Omega$ in column-major order
 with SplitMix64 seeded at 42. For each output word $u$, use
 `(u >> 11) * 2^-52 - 1` to obtain a float64 value in $[-1, 1)$.
@@ -37,17 +38,18 @@ $\operatorname{qr}(X\,\operatorname{qr}(X^\mathsf{T} Q))$. Take the thin SVD
 of $B = Q^\mathsf{T} X$ to obtain approximate singular values and right
 singular vectors.
 
-If the sketch spans the full thin dimension, its spectrum determines the
-rank directly. Otherwise let $e = \lVert X - QB\rVert_F$. Each true
-singular value lies in $[b_j, \sqrt{b_j^2+e^2}]$, with unsampled $b_j$
-equal to zero. Accept the sketch rank if the last included singular value
-clears the upper bound on the rank threshold and the upper bound on the next
+Let $e = \lVert X - QB\rVert_F$. Each true singular value lies in
+$[b_j, \sqrt{b_j^2+e^2}]$, with unsampled $b_j$ equal to zero. A frame
+retains at most 32 PCs, so accept the sketch as soon as $b_{31}$ clears the
+upper bound on the rank threshold defined below. All 32 retained PCs are then
+real, whatever the unsampled tail holds. This is the usual case for natural
+embeddings, whose cohorts are full rank.
+
+With fewer clear PCs, accept the sketch rank if the last included singular
+value clears the upper bound on the threshold and the upper bound on the next
 singular value is at or below the lower bound on the threshold. A rank-zero
-sketch only needs the second check. If the bounds overlap the threshold (for
-example, on a full-rank cohort whose rank exceeds the sketch width), fall back
-directly to the exact thin SVD of $X$ rather than repeatedly doubling the
-sketch width. This keeps the rank exact even when it exceeds the number of
-retained PCs without paying repeated sketch costs.
+sketch only needs the second check. If the bounds overlap the threshold, fall
+back to the exact thin SVD of $X$.
 
 With singular values indexed from zero, define the numerical rank and number
 of retained PCs as follows.
@@ -56,6 +58,10 @@ $$
 r = \#\{j : \sigma_j > \max(10^{-6}\sigma_0, 10^{-9})\}, \qquad
 k_{\mathrm{ret}} = \min(r, 32).
 $$
+
+The randomized solver sees only the 42 sampled singular values, so $r$ is
+exact below 32 and an estimate between 32 and 42 from there on. The number of
+retained PCs does not depend on the difference.
 
 Keep the first $k_{\mathrm{ret}}$ columns of $V$, as an
 $m \times k_{\mathrm{ret}}$ matrix. The retained singular values are stored
@@ -132,8 +138,20 @@ $$
 
 Store the fitting mean $E_{\mathrm{base}} = \operatorname{mean}(e_i)$ as
 `fit_baseline_residual`. For rank zero, the projector is zero. On a new
-cohort, compute $E_{\mathrm{oos}} = \operatorname{mean}(e_i)$ and
-recommend refitting when $E_{\mathrm{oos}} > E_{\mathrm{base}} + 0.15$.
+cohort, compute $E_{\mathrm{oos}} = \operatorname{mean}(e_i)$. The default
+axes captured $C_{\mathrm{base}} = 1 - E_{\mathrm{base}}$ of the relative
+variance at fit time and capture $C_{\mathrm{oos}} = 1 - E_{\mathrm{oos}}$ of
+the new cohort. Recommend refitting when more than a quarter of it is lost.
+
+$$
+C_{\mathrm{base}} > 10^{-6} \quad\text{and}\quad
+C_{\mathrm{oos}} < 0.75\,C_{\mathrm{base}}.
+$$
+
+The test is relative because three PCs often capture less than a fifth of a
+high-dimensional cohort. With $E_{\mathrm{base}} = 0.80$, the limit is
+$E_{\mathrm{oos}} = 0.85$, while a fixed margin of $0.15$ would require the
+frame to lose three quarters of what it captured.
 
 ## Golden fixtures
 

@@ -11,6 +11,8 @@ const NORMALIZATION_FLOOR: f64 = 1e-12;
 const SIGN_TOLERANCE: f64 = 1e-6;
 const MAX_COMPONENTS: usize = 32;
 const DEFAULT_AXES: [usize; 3] = [0, 1, 2];
+const MIN_CAPTURED_VARIANCE: f64 = 1e-6;
+const REFIT_CAPTURED_FRACTION: f64 = 0.75;
 
 /// Identifies vectors that share a model and dimensionality.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -58,7 +60,9 @@ pub struct PcaFrame {
     /// Singular values in descending order, for retained components only.
     pub singular_values: Vec<f64>,
     pub explained_variance_ratio: Vec<f64>,
-    /// Numerical rank before capping the number of retained components.
+    /// Numerical rank before capping the number of retained components. Cohorts
+    /// large enough for the randomized solver only estimate a rank that reaches
+    /// the retained cap.
     pub rank: usize,
     pub scale: f64,
     pub fit_baseline_residual: f64,
@@ -287,9 +291,16 @@ impl PcaFrame {
         Ok(sum / vectors.len() as f64)
     }
 
-    /// Reports whether the out-of-sample residual exceeds the fit baseline by 0.15.
+    /// Reports whether a cohort with this residual loses more than a quarter of
+    /// the relative variance that the default axes captured at fit time.
+    ///
+    /// The comparison is relative because high-dimensional cohorts often start
+    /// at a residual above 0.8, which leaves no room for a fixed margin.
     pub fn refit_recommended(&self, out_of_sample_residual: f64) -> bool {
-        out_of_sample_residual > self.fit_baseline_residual + 0.15
+        let captured_at_fit = 1.0 - self.fit_baseline_residual;
+        let captured = 1.0 - out_of_sample_residual;
+        captured_at_fit > MIN_CAPTURED_VARIANCE
+            && captured < REFIT_CAPTURED_FRACTION * captured_at_fit
     }
 
     /// Extracts retained principal component `pc` as a unit vector in `R^d`.
@@ -779,6 +790,45 @@ mod tests {
             frame.residual_energy(&[] as &[[f64; 2]]),
             Err(PcaError::EmptyCohort)
         );
+    }
+
+    #[test]
+    fn recommends_refit_on_relative_loss_of_captured_variance() {
+        // Fifteen directions of equal weight, of which the default axes span
+        // three, give the high baseline that natural embeddings show.
+        let signed = |axes: std::ops::Range<usize>| -> Vec<Vec<f64>> {
+            axes.flat_map(|axis| {
+                [1.0, -1.0].map(|sign| {
+                    let mut row = vec![0.0; 24];
+                    row[axis] = sign;
+                    row
+                })
+            })
+            .collect()
+        };
+        let fitted = signed(0..15);
+        let frame = PcaFrame::fit(layout_space(24), &fitted).unwrap();
+        assert!((frame.fit_baseline_residual - 0.80).abs() < 1e-9);
+        assert!(!frame.refit_recommended(frame.residual_energy(&fitted).unwrap()));
+
+        let shifted = frame.residual_energy(&signed(15..24)).unwrap();
+        assert!((shifted - 1.0).abs() < 1e-9);
+        assert!(frame.refit_recommended(shifted));
+
+        // Captured variance was 0.20, so the limit is a residual of 0.85.
+        assert!(!frame.refit_recommended(0.849));
+        assert!(frame.refit_recommended(0.851));
+        // A partial shift stays well below baseline + 0.15 and still counts.
+        let mixed: Vec<_> = fitted.iter().cloned().chain(signed(15..24)).collect();
+        let mixed = frame.residual_energy(&mixed).unwrap();
+        assert!(mixed < frame.fit_baseline_residual + 0.15);
+        assert!(frame.refit_recommended(mixed));
+
+        let nothing_captured = PcaFrame {
+            fit_baseline_residual: 1.0,
+            ..frame
+        };
+        assert!(!nothing_captured.refit_recommended(1.0));
     }
 
     #[test]
