@@ -545,6 +545,14 @@ impl Resolver<'_> {
                 self.request.os
             )));
         }
+        for module in &manifest.viewer_modules {
+            if module.sha256.is_none() {
+                return Ok(Err(format!(
+                    "{name} (viewer module `{}` is missing a pinned sha256)",
+                    module.id
+                )));
+            }
+        }
         Ok(Ok(Node {
             id: id.clone(),
             version: candidate.version.clone(),
@@ -1521,5 +1529,51 @@ mod tests {
         .unwrap();
         assert_eq!(both.nodes[&a].version, Version::new(2, 0, 0));
         assert_eq!(both.nodes[&b].version, Version::new(2, 0, 0));
+    }
+
+    #[test]
+    fn remote_viewer_modules_without_pinned_sha256_are_rejected() {
+        let mut fake = Fake::default();
+        let id = gh("radar");
+        let sha1 = sha_of(&id, "1.0.0");
+        let sha2 = sha_of(&id, "2.0.0");
+        let pinned = "b".repeat(64);
+        // v2.0.0 omits sha256 -> must be skipped; v1.0.0 pins sha256 -> selected.
+        fake.manifests.insert(
+            sha2.clone(),
+            "id = \"radar\"\nversion = \"2.0.0\"\nruntime = \"wasm\"\nhost_api = \"^1\"\n\
+             [[viewer_modules]]\nid = \"main\"\npath = \"viewer/radar.wasm\"\nsurfaces = [\"ui\"]\n\
+             [permissions]\nviewer_ui = true\n"
+                .into(),
+        );
+        fake.manifests.insert(
+            sha1.clone(),
+            format!(
+                "id = \"radar\"\nversion = \"1.0.0\"\nruntime = \"wasm\"\nhost_api = \"^1\"\n\
+                 [[viewer_modules]]\nid = \"main\"\npath = \"viewer/radar.wasm\"\n\
+                 sha256 = \"{pinned}\"\nsurfaces = [\"ui\"]\n[permissions]\nviewer_ui = true\n"
+            ),
+        );
+        fake.tags.insert(
+            id.clone(),
+            vec![
+                RemoteTag {
+                    tag: "v1.0.0".into(),
+                    sha: sha1,
+                },
+                RemoteTag {
+                    tag: "v2.0.0".into(),
+                    sha: sha2,
+                },
+            ],
+        );
+        let resolution = solve(&fake, Some("o/radar"), &[], false).unwrap();
+        assert_eq!(resolution.nodes[&id].version, Version::new(1, 0, 0));
+
+        // Asking explicitly for v2.0.0 fails naming the missing sha256.
+        let err = solve(&fake, Some("o/radar@2.0.0"), &[], false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("missing a pinned sha256"), "{err}");
     }
 }

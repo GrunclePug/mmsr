@@ -263,35 +263,93 @@ impl InstallJob {
         {
             bail!("{id} no longer matches the approved plan");
         }
-        let entry = &build::executable_entry(id, &manifest)?;
-        contained_path(&dir, entry, true)?;
-        if !reused {
-            if let Some(asset) = &node.asset {
-                out.progress(Some(id), "Downloading the prebuilt release asset")?;
-                inner
-                    .fetcher
-                    .download_asset_in(&asset.url, &dir, entry, &asset.sha256)
-                    .with_context(|| format!("Download the release asset of {id}"))?;
-                out.progress(Some(id), "Release asset digest verified")?;
-            } else {
-                build::validate_packaging(manifest.runtime, &dir)?;
-                out.progress(Some(id), format!("Building: {}", node.locked.build_recipe))?;
-                let mut tick = |tick: Tick| out.tick(id, tick);
-                inner.builder.build(&mut BuildJob {
-                    id,
-                    manifest: &manifest,
-                    dir: &dir,
-                    deadline,
-                    tick: &mut tick,
-                })?;
+        if manifest.viewer_modules.len() != node.locked.viewer_module_digests.len() {
+            bail!("{id} viewer modules no longer match the approved plan");
+        }
+        if manifest.has_host_worker() {
+            let entry = &build::executable_entry(id, &manifest)?;
+            contained_path(&dir, entry, true)?;
+            if !reused {
+                if let Some(asset) = &node.asset {
+                    out.progress(Some(id), "Downloading the prebuilt release asset")?;
+                    inner
+                        .fetcher
+                        .download_asset_in(&asset.url, &dir, entry, &asset.sha256)
+                        .with_context(|| format!("Download the release asset of {id}"))?;
+                    out.progress(Some(id), "Release asset digest verified")?;
+                } else {
+                    build::validate_packaging(manifest.runtime, &dir)?;
+                    out.progress(Some(id), format!("Building: {}", node.locked.build_recipe))?;
+                    let mut tick = |tick: Tick| out.tick(id, tick);
+                    inner.builder.build(&mut BuildJob {
+                        id,
+                        manifest: &manifest,
+                        dir: &dir,
+                        deadline,
+                        tick: &mut tick,
+                    })?;
+                }
+            }
+            if !contained_path(&dir, entry, true)?.is_file() {
+                bail!(
+                    "{id} has no runnable entry `{}` after {}",
+                    entry.display(),
+                    node.locked.build_recipe
+                );
             }
         }
-        if !contained_path(&dir, entry, true)?.is_file() {
-            bail!(
-                "{id} has no runnable entry `{}` after {}",
-                entry.display(),
-                node.locked.build_recipe
-            );
+        for module in &manifest.viewer_modules {
+            let expected_sha = node
+                .locked
+                .viewer_module_digests
+                .get(&module.id)
+                .with_context(|| {
+                    format!(
+                        "{id} viewer module `{}` is missing from the approved plan",
+                        module.id
+                    )
+                })?;
+            if module.sha256.as_deref() != Some(expected_sha.as_str()) {
+                bail!(
+                    "{id} viewer module `{}` digest changed after the plan was approved",
+                    module.id
+                );
+            }
+            if !reused {
+                if let Some(url) = &module.url {
+                    out.progress(
+                        Some(id),
+                        format!("Downloading viewer module `{}`", module.id),
+                    )?;
+                    inner
+                        .fetcher
+                        .download_viewer_module_in(
+                            node.locked.fetched_from(),
+                            url,
+                            &dir,
+                            Path::new(&module.path),
+                            expected_sha,
+                        )
+                        .with_context(|| {
+                            format!("Download viewer module `{}` of {id}", module.id)
+                        })?;
+                    out.progress(
+                        Some(id),
+                        format!("Viewer module `{}` digest verified", module.id),
+                    )?;
+                }
+            }
+        }
+        if !manifest.viewer_modules.is_empty() {
+            // Unconditionally verify on-disk `.wasm` artifacts even when `reused == true`
+            // so tampered cached directories can never bypass SHA-256 or wasmparser gates.
+            crate::viewer_modules::verify_locked_viewer_modules(
+                &dir,
+                id,
+                &manifest,
+                &node.locked.viewer_module_digests,
+            )
+            .with_context(|| format!("Verify viewer modules of {id}"))?;
         }
         if !data.exists() {
             created.push(data.clone());
@@ -618,6 +676,7 @@ fn same_install(left: &LockedPlugin, right: &LockedPlugin) -> bool {
         && left.manifest_sha256 == right.manifest_sha256
         && left.alias == right.alias
         && left.commit_sha == right.commit_sha
+        && left.viewer_module_digests == right.viewer_module_digests
 }
 
 /// What the proposed package set does to the layouts and controls saved

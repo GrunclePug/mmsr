@@ -6,7 +6,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use spatial_plugin_protocol::content::methods::{
@@ -25,8 +25,17 @@ const SHUTDOWN_GRACE: Duration = Duration::from_millis(1500);
 const LOG_TAIL: usize = 6;
 
 /// Runs the candidate through the startup checks and shuts it down again.
+/// Validates all `[[viewer_modules]]` `.wasm` artifacts before starting any
+/// host worker, and returns immediately for worker-less `Wasm` plugins.
 /// The error carries the tail of the plugin's own output.
 pub fn probe(plugin: &Plugin) -> Result<()> {
+    if !plugin.manifest.viewer_modules.is_empty() {
+        crate::viewer_modules::validate_plugin(plugin)
+            .with_context(|| format!("Validate viewer modules of {}", plugin.id))?;
+    }
+    if !plugin.manifest.has_host_worker() {
+        return Ok(());
+    }
     let (send, events) = mpsc::channel::<Event>();
     let send = Mutex::new(send);
     let emit: Emit = Arc::new(move |event| {
@@ -169,5 +178,80 @@ fn call<T: DeserializeOwned>(
         }
         return serde_json::from_value(response.result.unwrap_or(Value::Null))
             .map_err(|error| anyhow!("{method} returned an unexpected answer: {error}"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::viewer_modules::test_wasm::{
+        build_component, build_core_module, sha256_hex, valid_viewer_component, ComponentSpec,
+        CoreModuleSpec,
+    };
+    use spatial_api::{ControlValues, PluginStatus};
+    use spatial_plugin_protocol::{CanonicalPluginId, PluginAlias, PluginManifest};
+    use std::fs;
+
+    fn wasm_plugin(dir: &std::path::Path, wasm_bytes: &[u8], pinned_sha: &str) -> Plugin {
+        fs::create_dir_all(dir.join("viewer")).unwrap();
+        fs::write(dir.join("viewer/mod.wasm"), wasm_bytes).unwrap();
+        let manifest = PluginManifest::parse_toml(&format!(
+            "id = \"radar\"\nversion = \"1.0.0\"\nruntime = \"wasm\"\nhost_api = \"^1\"\n\
+             [[viewer_modules]]\nid = \"main\"\npath = \"viewer/mod.wasm\"\n\
+             sha256 = \"{pinned_sha}\"\nsurfaces = [\"ui\"]\n[permissions]\nviewer_ui = true\n"
+        ))
+        .unwrap();
+        Plugin {
+            id: CanonicalPluginId::github("o", "radar", None).unwrap(),
+            alias: PluginAlias::new("radar").unwrap(),
+            dir: dir.to_path_buf(),
+            data_dir: dir.join("data"),
+            manifest,
+            enabled: true,
+            settings: ControlValues::new(),
+            config_rev: 1,
+            worker_gen: 0,
+            status: PluginStatus::Starting,
+            message: None,
+        }
+    }
+
+    #[test]
+    fn probe_validates_wasm_plugin_without_spawning_worker_and_rejects_bad_modules() {
+        let dir = tempfile::tempdir().unwrap();
+        let good = valid_viewer_component();
+        let good_sha = sha256_hex(&good);
+        let plugin = wasm_plugin(dir.path(), &good, &good_sha);
+        probe(&plugin).unwrap();
+
+        // Digest mismatch fails probe.
+        let bad_sha = wasm_plugin(dir.path(), &good, &"0".repeat(64));
+        assert!(probe(&bad_sha).is_err());
+
+        // WASI-importing component fails probe even when sha256 matches!
+        let wasi = build_component(&ComponentSpec {
+            imports: &["wasi:io/streams@0.2.0"],
+            core_modules: vec![build_core_module(&CoreModuleSpec {
+                export_init_and_on_event: true,
+                ..Default::default()
+            })],
+            nested_components: 0,
+            export_world_funcs: true,
+            export_lifecycle_instance: false,
+        });
+        let wasi_sha = sha256_hex(&wasi);
+        let wasi_plugin = wasm_plugin(dir.path(), &wasi, &wasi_sha);
+        let err = format!("{:#}", probe(&wasi_plugin).unwrap_err());
+        assert!(err.contains("WASI"), "{err}");
+
+        // Core module (non-component) fails probe even when sha256 matches!
+        let core = build_core_module(&CoreModuleSpec {
+            export_init_and_on_event: true,
+            ..Default::default()
+        });
+        let core_sha = sha256_hex(&core);
+        let core_plugin = wasm_plugin(dir.path(), &core, &core_sha);
+        let err = format!("{:#}", probe(&core_plugin).unwrap_err());
+        assert!(err.contains("Component Model"), "{err}");
     }
 }

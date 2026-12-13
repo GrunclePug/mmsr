@@ -20,6 +20,7 @@ use super::lockfile::{id_hash, MANIFEST};
 const GIT_TIMEOUT: Duration = Duration::from_secs(120);
 const ASSET_TIMEOUT: Duration = Duration::from_secs(600);
 const MAX_ASSET_BYTES: u64 = 1024 * 1024 * 1024;
+const MAX_VIEWER_MODULE_BYTES: u64 = crate::viewer_modules::MAX_VIEWER_MODULE_BYTES as u64;
 
 /// A parsed install request.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -147,6 +148,19 @@ pub trait RepoFetcher: PluginSource {
         asset_path(root, entry, false)?;
         Ok(())
     }
+    /// Downloads a viewer-side `.wasm` module into `root/entry` atomically,
+    /// non-executably (`0o644`), capped at 16 MiB, allowing at most one
+    /// unauthenticated hop to GitHub's signed release CDN for repo-scoped
+    /// GitHub release URLs tied strictly to `source_id` (all other redirects
+    /// disabled).
+    fn download_viewer_module_in(
+        &self,
+        source_id: &CanonicalPluginId,
+        url: &str,
+        root: &Path,
+        entry: &Path,
+        sha256: &str,
+    ) -> Result<()>;
     /// Whether a manifest's asset URL may be used by this fetcher.
     fn accepts_asset_url(&self, url: &str) -> bool {
         url.starts_with("https://")
@@ -466,12 +480,169 @@ impl RepoFetcher for GitFetcher {
         set_executable(&file)?;
         Ok(())
     }
+
+    fn download_viewer_module_in(
+        &self,
+        source_id: &CanonicalPluginId,
+        url: &str,
+        root: &Path,
+        entry: &Path,
+        sha256: &str,
+    ) -> Result<()> {
+        if !crate::viewer_modules::is_sha256_hex(sha256) {
+            bail!("Viewer module digest must be 64 lowercase hexadecimal characters");
+        }
+        let allow_http = matches!(self.remote, Remote::Local(_));
+        if !is_allowed_viewer_module_download_url(url, allow_http) {
+            bail!("Viewer module URL is not allowed for download: {url}");
+        }
+        let dest = asset_path(root, entry, true)?;
+        let parent = dest
+            .parent()
+            .context("Viewer module destination has no parent directory")?;
+        let is_gh_release = is_github_repo_release_url(url, source_id);
+        let attempt = download_viewer_module_atomic(
+            url,
+            None,
+            is_gh_release,
+            root,
+            entry,
+            parent,
+            &dest,
+            sha256,
+        );
+        match attempt {
+            Ok(()) => Ok(()),
+            Err(Rejected::Status(code @ (401 | 403 | 404))) if is_gh_release => {
+                let token = github_token().ok_or_else(|| {
+                    anyhow!(
+                        "The viewer module asset answered {code}. For a private release, sign in \
+                         with `gh auth login` so the host can read it."
+                    )
+                })?;
+                download_viewer_module_atomic(
+                    url,
+                    Some(&token),
+                    true,
+                    root,
+                    entry,
+                    parent,
+                    &dest,
+                    sha256,
+                )
+                .map_err(|error| anyhow!("{error}"))
+            }
+            Err(error) => Err(anyhow!("{error}")),
+        }
+    }
 }
 
 fn is_github_host(url: &str) -> bool {
     ["https://github.com/", "https://api.github.com/"]
         .iter()
         .any(|prefix| url.starts_with(prefix))
+}
+
+/// Returns `true` ONLY when `url` is a GitHub release asset URL belonging to
+/// the exact `owner/repo` of `source_id` (preventing `gh` tokens from ever
+/// leaking to arbitrary hosts or unrelated repositories).
+pub(crate) fn is_github_repo_release_url(url: &str, source_id: &CanonicalPluginId) -> bool {
+    let CanonicalPluginId::GitHub { owner, repo, .. } = source_id else {
+        return false;
+    };
+    if url
+        .bytes()
+        .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace())
+        || url.contains('\\')
+        || url.contains('#')
+    {
+        return false;
+    }
+    let path_without_query = url.split('?').next().unwrap_or(url);
+    let check_segments =
+        |rest: &str, expected: &[&str], min_trailing: usize, numeric_last: bool| -> bool {
+            let segments: Vec<&str> = rest.split('/').collect();
+            if segments.len() < expected.len() + min_trailing {
+                return false;
+            }
+            if numeric_last && segments.len() != expected.len() + 1 {
+                return false;
+            }
+            if segments.iter().any(|segment| {
+                segment.is_empty() || matches!(*segment, "." | "..") || segment.contains('%')
+            }) {
+                return false;
+            }
+            if numeric_last && !segments[expected.len()].bytes().all(|b| b.is_ascii_digit()) {
+                return false;
+            }
+            segments[0].eq_ignore_ascii_case(expected[0])
+                && segments[1].eq_ignore_ascii_case(expected[1])
+                && segments[2..expected.len()] == expected[2..]
+        };
+    if let Some(rest) = path_without_query.strip_prefix("https://github.com/") {
+        return check_segments(rest, &[owner, repo, "releases", "download"], 2, false);
+    }
+    if let Some(rest) = path_without_query.strip_prefix("https://api.github.com/repos/") {
+        return check_segments(rest, &[owner, repo, "releases", "assets"], 1, true);
+    }
+    false
+}
+
+fn is_allowed_viewer_module_download_url(url: &str, allow_loopback_http: bool) -> bool {
+    if url
+        .bytes()
+        .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace())
+    {
+        return false;
+    }
+    let (is_https, rest) = if let Some(r) = url.strip_prefix("https://") {
+        (true, r)
+    } else if allow_loopback_http {
+        let Some(r) = url.strip_prefix("http://") else {
+            return false;
+        };
+        (false, r)
+    } else {
+        return false;
+    };
+    let Some((authority, path)) = rest.split_once('/') else {
+        return false;
+    };
+    if authority.is_empty()
+        || path.is_empty()
+        || authority.contains('@')
+        || authority.contains('\\')
+        || authority.contains('?')
+        || authority.contains('#')
+    {
+        return false;
+    }
+    if is_https {
+        return true;
+    }
+    let (host, port) = if let Some(after_bracket) = authority.strip_prefix("[::1]") {
+        if after_bracket.is_empty() {
+            ("[::1]", None)
+        } else if let Some(port_str) = after_bracket.strip_prefix(':') {
+            ("[::1]", Some(port_str))
+        } else {
+            return false;
+        }
+    } else if let Some((h, p)) = authority.split_once(':') {
+        (h, Some(p))
+    } else {
+        (authority, None)
+    };
+    if !matches!(host, "127.0.0.1" | "[::1]" | "localhost") {
+        return false;
+    }
+    match port {
+        None => true,
+        Some(p) => {
+            !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok()
+        }
+    }
 }
 
 /// The user's GitHub token from the `gh` CLI. It is read only to download a
@@ -484,8 +655,10 @@ fn github_token() -> Option<String> {
     (output.status.success() && !token.is_empty()).then_some(token)
 }
 
+#[derive(Debug)]
 enum Rejected {
     Status(u16),
+    Redirect(u16),
     Other(String),
 }
 
@@ -493,9 +666,163 @@ impl std::fmt::Display for Rejected {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Status(code) => write!(f, "The asset server answered {code}"),
+            Self::Redirect(code) => {
+                write!(f, "Viewer module download refused redirect (HTTP {code})")
+            }
             Self::Other(message) => f.write_str(message),
         }
     }
+}
+
+fn is_allowed_github_release_redirect_url(url: &str) -> bool {
+    if url
+        .bytes()
+        .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace())
+    {
+        return false;
+    }
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let Some((authority, path)) = rest.split_once('/') else {
+        return false;
+    };
+    if path.is_empty()
+        || authority.contains('@')
+        || authority.contains('\\')
+        || authority.contains('?')
+        || authority.contains('#')
+        || url.contains('\\')
+        || url.contains('#')
+    {
+        return false;
+    }
+    authority.eq_ignore_ascii_case("objects.githubusercontent.com")
+        || authority.eq_ignore_ascii_case("release-assets.githubusercontent.com")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn download_viewer_module_atomic(
+    url: &str,
+    token: Option<&str>,
+    allow_github_cdn_redirect: bool,
+    root: &Path,
+    entry: &Path,
+    parent: &Path,
+    dest: &Path,
+    expected_sha256: &str,
+) -> Result<(), Rejected> {
+    download_viewer_module_atomic_with_redirect_policy(
+        url,
+        token,
+        allow_github_cdn_redirect,
+        is_allowed_github_release_redirect_url,
+        root,
+        entry,
+        parent,
+        dest,
+        expected_sha256,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn download_viewer_module_atomic_with_redirect_policy(
+    url: &str,
+    token: Option<&str>,
+    allow_github_cdn_redirect: bool,
+    is_allowed_redirect: impl Fn(&str) -> bool,
+    root: &Path,
+    entry: &Path,
+    parent: &Path,
+    dest: &Path,
+    expected_sha256: &str,
+) -> Result<(), Rejected> {
+    let other =
+        |error: &dyn std::fmt::Display| Rejected::Other(format!("Download failed: {error}"));
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .max_redirects(0)
+        .timeout_global(Some(ASSET_TIMEOUT))
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let mut request = agent.get(url).header("Accept", "application/octet-stream");
+    if let Some(token) = token {
+        request = request.header("Authorization", format!("Bearer {token}"));
+    }
+    let response = request.call().map_err(|error| other(&error))?;
+    let status = response.status().as_u16();
+    let response = if allow_github_cdn_redirect && matches!(status, 302 | 303 | 307) {
+        let Some(location) = response
+            .headers()
+            .get("location")
+            .and_then(|value| value.to_str().ok())
+        else {
+            return Err(Rejected::Redirect(status));
+        };
+        if !is_allowed_redirect(location) {
+            return Err(Rejected::Redirect(status));
+        }
+        // Single unauthenticated hop to GitHub's signed release CDN with max_redirects(0)
+        // so Authorization is NEVER forwarded off github.com / api.github.com.
+        let cdn_response = agent
+            .get(location)
+            .header("Accept", "application/octet-stream")
+            .call()
+            .map_err(|error| other(&error))?;
+        let cdn_status = cdn_response.status().as_u16();
+        if (300..400).contains(&cdn_status) {
+            return Err(Rejected::Redirect(cdn_status));
+        }
+        if !(200..300).contains(&cdn_status) {
+            return Err(Rejected::Status(cdn_status));
+        }
+        cdn_response
+    } else if (300..400).contains(&status) {
+        return Err(Rejected::Redirect(status));
+    } else if !(200..300).contains(&status) {
+        return Err(Rejected::Status(status));
+    } else {
+        response
+    };
+    let mut reader = response
+        .into_body()
+        .into_reader()
+        .take(MAX_VIEWER_MODULE_BYTES + 1);
+    let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(|error| other(&error))?;
+    let mut hasher = Sha256::new();
+    let mut size = 0_u64;
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        let count = reader.read(&mut buffer).map_err(|error| other(&error))?;
+        if count == 0 {
+            break;
+        }
+        size += count as u64;
+        if size > MAX_VIEWER_MODULE_BYTES {
+            return Err(Rejected::Other(format!(
+                "Viewer module exceeds maximum size of {MAX_VIEWER_MODULE_BYTES} bytes"
+            )));
+        }
+        hasher.update(&buffer[..count]);
+        temp.write_all(&buffer[..count])
+            .map_err(|error| other(&error))?;
+    }
+    if size == 0 {
+        return Err(Rejected::Other(
+            "Viewer module download was empty".to_owned(),
+        ));
+    }
+    let actual = hex::encode(hasher.finalize());
+    if !actual.eq_ignore_ascii_case(expected_sha256) {
+        return Err(Rejected::Other(format!(
+            "Viewer module digest mismatch: expected {expected_sha256}, downloaded {actual}"
+        )));
+    }
+    set_non_executable(temp.as_file()).map_err(|error| other(&error))?;
+    temp.as_file().sync_all().map_err(|error| other(&error))?;
+    asset_path(root, entry, false).map_err(|error| other(&error))?;
+    temp.persist(dest).map_err(|error| other(&error.error))?;
+    Ok(())
 }
 
 fn download(
@@ -554,8 +881,20 @@ fn set_executable(_file: &fs::File) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+fn set_non_executable(file: &fs::File) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    file.set_permissions(fs::Permissions::from_mode(0o644))?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn set_non_executable(_file: &fs::File) -> Result<()> {
+    Ok(())
+}
+
 /// Checks each existing component, allowing build outputs to be absent before a build.
-pub(super) fn contained_path(root: &Path, relative: &Path, allow_missing: bool) -> Result<PathBuf> {
+pub(crate) fn contained_path(root: &Path, relative: &Path, allow_missing: bool) -> Result<PathBuf> {
     if relative.as_os_str().is_empty() {
         bail!("Expected a relative path inside the plugin");
     }
@@ -846,5 +1185,329 @@ mod tests {
         fs::remove_file(root.join("lib/out")).unwrap();
         std::os::unix::fs::symlink(dir.path().join("outside"), root.join("abs")).unwrap();
         assert!(verify_tree(&root).is_err());
+    }
+
+    #[test]
+    fn github_token_scoping_allows_only_exact_source_repo_release_urls() {
+        let source = CanonicalPluginId::github("Owner", "Repo", Some("plugins/radar")).unwrap();
+        for good in [
+            "https://github.com/owner/repo/releases/download/v1.0.0/radar.wasm",
+            "https://github.com/Owner/Repo/releases/download/v1.0.0/radar.wasm",
+            "https://api.github.com/repos/owner/repo/releases/assets/987654",
+            "https://api.github.com/repos/Owner/Repo/releases/assets/42?foo=bar",
+        ] {
+            assert!(
+                is_github_repo_release_url(good, &source),
+                "expected repo-scoped URL to match: {good}"
+            );
+        }
+        for bad in [
+            "https://github.com/other/repo/releases/download/v1.0.0/radar.wasm",
+            "https://github.com/owner/other/releases/download/v1.0.0/radar.wasm",
+            "https://github.com/owner/repo/archive/refs/tags/v1.0.0.tar.gz",
+            "https://github.com/owner/repo/releases/download/v1.0.0/../../other/repo/x.wasm",
+            "https://github.com/owner/repo/releases/download/v1.0.0/%2e%2e/x.wasm",
+            "https://github.com/owner/repo/releases/download/v1.0.0",
+            "https://api.github.com/repos/owner/repo/releases/assets/not-digits",
+            "https://evil.example.com/owner/repo/releases/download/v1.0.0/radar.wasm",
+            "https://github.com@evil.com/owner/repo/releases/download/v1.0.0/radar.wasm",
+            "http://github.com/owner/repo/releases/download/v1.0.0/radar.wasm",
+        ] {
+            assert!(
+                !is_github_repo_release_url(bad, &source),
+                "expected URL to be denied repo-scoped gh auth: {bad}"
+            );
+        }
+        let builtin = CanonicalPluginId::builtin("radar").unwrap();
+        assert!(!is_github_repo_release_url(
+            "https://github.com/owner/repo/releases/download/v1.0.0/radar.wasm",
+            &builtin
+        ));
+    }
+
+    #[test]
+    fn download_viewer_module_is_atomic_non_exec_capped_and_no_redirect() {
+        let dir = tempfile::tempdir().unwrap();
+        let plugin_root = dir.path().join("plugin");
+        fs::create_dir_all(&plugin_root).unwrap();
+        let plugin_root = plugin_root.canonicalize().unwrap();
+        let source = CanonicalPluginId::github("o", "radar", None).unwrap();
+
+        let payload = crate::viewer_modules::test_wasm::valid_viewer_component();
+        let payload_sha = crate::viewer_modules::test_wasm::sha256_hex(&payload);
+
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_ip().unwrap();
+        let served_payload = payload.clone();
+        let handle = thread::spawn(move || {
+            for _ in 0..4 {
+                let Ok(req) = server.recv() else {
+                    break;
+                };
+                match req.url() {
+                    "/good.wasm" => {
+                        let _ = req.respond(tiny_http::Response::from_data(served_payload.clone()));
+                    }
+                    "/redirect.wasm" => {
+                        let header =
+                            tiny_http::Header::from_bytes("Location", "/good.wasm").unwrap();
+                        let _ = req.respond(tiny_http::Response::empty(302).with_header(header));
+                    }
+                    "/oversized.wasm" => {
+                        let huge =
+                            vec![0x42_u8; crate::viewer_modules::MAX_VIEWER_MODULE_BYTES + 1];
+                        let _ = req.respond(tiny_http::Response::from_data(huge));
+                    }
+                    "/wrong.wasm" => {
+                        let _ =
+                            req.respond(tiny_http::Response::from_data(b"wrong bytes".to_vec()));
+                    }
+                    _ => {
+                        let _ = req.respond(tiny_http::Response::empty(404));
+                    }
+                }
+            }
+        });
+
+        let fetcher = GitFetcher::with_local_remotes(dir.path(), dir.path());
+
+        // 1. Valid download writes atomically with 0o644 non-executable mode.
+        fetcher
+            .download_viewer_module_in(
+                &source,
+                &format!("http://{addr}/good.wasm"),
+                &plugin_root,
+                Path::new("viewer/good.wasm"),
+                &payload_sha,
+            )
+            .unwrap();
+        let dest = plugin_root.join("viewer/good.wasm");
+        assert_eq!(fs::read(&dest).unwrap(), payload);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&dest).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o644, "downloaded .wasm must be 0o644 non-executable");
+            assert_eq!(mode & 0o111, 0);
+        }
+
+        // 2. Redirect is refused and leaves no file.
+        let err = fetcher
+            .download_viewer_module_in(
+                &source,
+                &format!("http://{addr}/redirect.wasm"),
+                &plugin_root,
+                Path::new("viewer/redirect.wasm"),
+                &payload_sha,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("redirect"), "{err}");
+        assert!(!plugin_root.join("viewer/redirect.wasm").exists());
+
+        // 3. > 16 MiB body is refused and leaves no file.
+        let err = fetcher
+            .download_viewer_module_in(
+                &source,
+                &format!("http://{addr}/oversized.wasm"),
+                &plugin_root,
+                Path::new("viewer/oversized.wasm"),
+                &payload_sha,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("maximum size"), "{err}");
+        assert!(!plugin_root.join("viewer/oversized.wasm").exists());
+
+        // 4. Digest mismatch is refused and never writes target.
+        let err = fetcher
+            .download_viewer_module_in(
+                &source,
+                &format!("http://{addr}/wrong.wasm"),
+                &plugin_root,
+                Path::new("viewer/wrong.wasm"),
+                &payload_sha,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("digest mismatch"), "{err}");
+        assert!(!plugin_root.join("viewer/wrong.wasm").exists());
+
+        handle.join().unwrap();
+
+        // 5. Production GitFetcher::github refuses loopback http:// URLs outright.
+        let prod = GitFetcher::github(dir.path());
+        assert!(prod
+            .download_viewer_module_in(
+                &source,
+                &format!("http://{addr}/good.wasm"),
+                &plugin_root,
+                Path::new("viewer/prod.wasm"),
+                &payload_sha,
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn github_release_redirect_url_allowlist_rejects_spoofs_and_downgrades() {
+        assert!(is_allowed_github_release_redirect_url(
+            "https://objects.githubusercontent.com/github-production-release-asset-2e65be/123/asset.wasm?X-Amz-Signature=deadbeef"
+        ));
+        assert!(is_allowed_github_release_redirect_url(
+            "https://release-assets.githubusercontent.com/github-production-release-asset-2e65be/123/asset.wasm?sig=abc"
+        ));
+        assert!(is_allowed_github_release_redirect_url(
+            "https://OBJECTS.GITHUBUSERCONTENT.COM/asset.wasm"
+        ));
+        // Reject HTTP downgrade, userinfo spoofs, lookalike hosts, ports, backslashes, fragments, empty paths, and control/whitespace chars.
+        for bad in [
+            "http://objects.githubusercontent.com/asset.wasm",
+            "https://objects.githubusercontent.com/",
+            "https://objects.githubusercontent.com",
+            "https://objects.githubusercontent.com:443/asset.wasm",
+            "https://objects.githubusercontent.com@evil.example/asset.wasm",
+            "https://user@objects.githubusercontent.com/asset.wasm",
+            "https://objects.githubusercontent.com.evil.example/asset.wasm",
+            "https://evil.example/objects.githubusercontent.com/asset.wasm",
+            "https://objects.githubusercontent.com/asset.wasm#frag",
+            "https://objects.githubusercontent.com/asset\\wasm",
+            "https://objects.githubusercontent.com/asset.wasm\r\nX-Inject: 1",
+            "https://objects.githubusercontent.com/asset.wasm ",
+        ] {
+            assert!(
+                !is_allowed_github_release_redirect_url(bad),
+                "redirect URL must be rejected: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn download_viewer_module_allows_single_unauthenticated_cdn_hop_and_rejects_bad_or_double_redirects(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let plugin_root = dir.path().join("plugin");
+        fs::create_dir_all(plugin_root.join("viewer")).unwrap();
+        let plugin_root = plugin_root.canonicalize().unwrap();
+        let payload = crate::viewer_modules::test_wasm::valid_viewer_component();
+        let payload_sha = crate::viewer_modules::test_wasm::sha256_hex(&payload);
+
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_ip().unwrap();
+        let served_payload = payload.clone();
+        let cdn_prefix = format!("http://{addr}/cdn/");
+        let handle = thread::spawn(move || {
+            for _ in 0..5 {
+                let Ok(req) = server.recv() else {
+                    break;
+                };
+                let has_auth = req.headers().iter().any(|h| h.field.equiv("Authorization"));
+                let auth_val = req
+                    .headers()
+                    .iter()
+                    .find(|h| h.field.equiv("Authorization"))
+                    .map(|h| h.value.as_str().to_owned());
+                match req.url() {
+                    "/release.wasm" => {
+                        assert_eq!(auth_val.as_deref(), Some("Bearer secret-gh-token"));
+                        let header = tiny_http::Header::from_bytes(
+                            "Location",
+                            format!("http://{addr}/cdn/asset.wasm"),
+                        )
+                        .unwrap();
+                        let _ = req.respond(tiny_http::Response::empty(302).with_header(header));
+                    }
+                    "/cdn/asset.wasm" => {
+                        assert!(
+                            !has_auth,
+                            "Authorization header must NEVER be forwarded on CDN redirect hop"
+                        );
+                        let _ = req.respond(tiny_http::Response::from_data(served_payload.clone()));
+                    }
+                    "/bad-location.wasm" => {
+                        let header = tiny_http::Header::from_bytes(
+                            "Location",
+                            format!("http://{addr}/evil/asset.wasm"),
+                        )
+                        .unwrap();
+                        let _ = req.respond(tiny_http::Response::empty(302).with_header(header));
+                    }
+                    "/double-hop.wasm" => {
+                        let header = tiny_http::Header::from_bytes(
+                            "Location",
+                            format!("http://{addr}/cdn/hop2.wasm"),
+                        )
+                        .unwrap();
+                        let _ = req.respond(tiny_http::Response::empty(302).with_header(header));
+                    }
+                    "/cdn/hop2.wasm" => {
+                        assert!(!has_auth);
+                        let header = tiny_http::Header::from_bytes(
+                            "Location",
+                            format!("http://{addr}/cdn/asset.wasm"),
+                        )
+                        .unwrap();
+                        let _ = req.respond(tiny_http::Response::empty(302).with_header(header));
+                    }
+                    _ => {
+                        let _ = req.respond(tiny_http::Response::empty(404));
+                    }
+                }
+            }
+        });
+
+        let allow_cdn = |loc: &str| loc.starts_with(&cdn_prefix);
+        let parent = plugin_root.join("viewer");
+
+        // 1. Single allowed 302 hop succeeds and strips Authorization on hop 2.
+        let good_dest = parent.join("hop-ok.wasm");
+        download_viewer_module_atomic_with_redirect_policy(
+            &format!("http://{addr}/release.wasm"),
+            Some("secret-gh-token"),
+            true,
+            allow_cdn,
+            &plugin_root,
+            Path::new("viewer/hop-ok.wasm"),
+            &parent,
+            &good_dest,
+            &payload_sha,
+        )
+        .unwrap();
+        assert_eq!(fs::read(&good_dest).unwrap(), payload);
+
+        // 2. Disallowed Location is refused even when allow_github_cdn_redirect == true.
+        let bad_dest = parent.join("bad-loc.wasm");
+        let err = download_viewer_module_atomic_with_redirect_policy(
+            &format!("http://{addr}/bad-location.wasm"),
+            Some("secret-gh-token"),
+            true,
+            allow_cdn,
+            &plugin_root,
+            Path::new("viewer/bad-loc.wasm"),
+            &parent,
+            &bad_dest,
+            &payload_sha,
+        )
+        .unwrap_err();
+        assert!(matches!(err, Rejected::Redirect(302)), "{err}");
+        assert!(!bad_dest.exists());
+
+        // 3. Second redirect on hop 2 is refused as Rejected::Redirect.
+        let dbl_dest = parent.join("double.wasm");
+        let err = download_viewer_module_atomic_with_redirect_policy(
+            &format!("http://{addr}/double-hop.wasm"),
+            Some("secret-gh-token"),
+            true,
+            allow_cdn,
+            &plugin_root,
+            Path::new("viewer/double.wasm"),
+            &parent,
+            &dbl_dest,
+            &payload_sha,
+        )
+        .unwrap_err();
+        assert!(matches!(err, Rejected::Redirect(302)), "{err}");
+        assert!(!dbl_dest.exists());
+
+        handle.join().unwrap();
     }
 }

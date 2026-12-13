@@ -24,7 +24,7 @@ use semver::Version;
 use sha2::{Digest, Sha256};
 use spatial_api::{
     PluginInstallPlanNode, PluginPreviewOp, PluginPreviewRequest, PluginPreviewResponse,
-    PluginResolveRequest, PluginResolveResponse, PluginsListResponse,
+    PluginResolveRequest, PluginResolveResponse, PluginsListResponse, ViewerModuleSummary,
 };
 use spatial_plugin_protocol::{
     CanonicalPluginId, LockedPlugin, PluginAlias, PluginManifest, PluginsConfig, PluginsLockfile,
@@ -214,6 +214,9 @@ fn target_matches(target: &str) -> bool {
 /// The release asset to use instead of building, when the manifest offers a
 /// raw executable for this platform.
 fn usable_asset(manifest: &PluginManifest, fetcher: &dyn RepoFetcher) -> Option<ReleaseAssetDecl> {
+    if !manifest.has_host_worker() {
+        return None;
+    }
     manifest
         .assets
         .iter()
@@ -234,12 +237,13 @@ fn field(hasher: &mut Sha256, bytes: &[u8]) {
 
 /// The digest the user's consent is bound to: the lockfile generation and,
 /// for every node in canonical order, exactly what will be fetched (from
-/// which repository) and run.
+/// which repository) and run, including every pinned viewer-module digest.
 pub(crate) fn plan_digest(
     generation: u64,
     nodes: &[PluginInstallPlanNode],
     permissions: &BTreeMap<String, String>,
     sources: &BTreeMap<String, String>,
+    viewer_module_digests: &BTreeMap<String, BTreeMap<String, String>>,
 ) -> String {
     let mut sorted: Vec<_> = nodes.iter().collect();
     sorted.sort_by(|left, right| left.id.cmp(&right.id));
@@ -270,6 +274,13 @@ pub(crate) fn plan_digest(
             &mut hasher,
             sources.get(&node.id).map_or("", String::as_str).as_bytes(),
         );
+        let empty = BTreeMap::new();
+        let digests = viewer_module_digests.get(&node.id).unwrap_or(&empty);
+        hasher.update((digests.len() as u64).to_le_bytes());
+        for (module_id, sha256) in digests {
+            field(&mut hasher, module_id.as_bytes());
+            field(&mut hasher, sha256.as_bytes());
+        }
     }
     hex::encode(hasher.finalize())
 }
@@ -486,6 +497,24 @@ impl PackageManager {
                 None
             };
             let asset = usable_asset(&node.manifest, inner.fetcher.as_ref());
+            let mut viewer_module_digests = BTreeMap::new();
+            for module in &node.manifest.viewer_modules {
+                let Some(sha) = module.sha256.as_deref() else {
+                    return Err(PkgError::BadRequest(format!(
+                        "{id} viewer module `{}` is missing a pinned sha256",
+                        module.id
+                    )));
+                };
+                if let Some(url) = &module.url {
+                    if !inner.fetcher.accepts_asset_url(url) {
+                        return Err(PkgError::BadRequest(format!(
+                            "{id} viewer module `{}` URL `{url}` is not allowed by this fetcher",
+                            module.id
+                        )));
+                    }
+                }
+                viewer_module_digests.insert(module.id.clone(), sha.to_ascii_lowercase());
+            }
             let layout = lockfile::version_path(id, &node.version, &node.sha);
             let entry = LockedPlugin {
                 id: id.clone(),
@@ -498,17 +527,13 @@ impl PackageManager {
                 asset_sha256: asset
                     .as_ref()
                     .map(|asset| asset.sha256.to_ascii_lowercase()),
-                build_recipe: build::recipe(
-                    node.manifest.runtime,
-                    &node.manifest.entry,
-                    asset.is_some(),
-                ),
+                build_recipe: build::recipe_for_manifest(&node.manifest, asset.is_some()),
                 install_dir: layout.clone(),
                 data_dir: layout,
                 dependencies,
                 root,
                 source,
-                viewer_module_digests: BTreeMap::new(),
+                viewer_module_digests,
             };
             nodes.push(PlanNode {
                 locked: entry.clone(),
@@ -539,6 +564,7 @@ impl PackageManager {
         let mut plan_nodes = Vec::new();
         let mut permission_digests = BTreeMap::new();
         let mut sources = BTreeMap::new();
+        let mut viewer_digests_by_id = BTreeMap::new();
         for node in &nodes {
             let lines = node.manifest.permissions.display_lines();
             let added = match &node.prior {
@@ -557,6 +583,25 @@ impl PackageManager {
                 node.locked.id.to_string(),
                 node.locked.permissions_digest.clone(),
             );
+            viewer_digests_by_id.insert(
+                node.locked.id.to_string(),
+                node.locked.viewer_module_digests.clone(),
+            );
+            let viewer_modules = node
+                .manifest
+                .viewer_modules
+                .iter()
+                .map(|module| ViewerModuleSummary {
+                    id: module.id.clone(),
+                    label: if module.label.trim().is_empty() {
+                        module.id.clone()
+                    } else {
+                        module.label.clone()
+                    },
+                    surfaces: module.surfaces.clone(),
+                    error: None,
+                })
+                .collect();
             plan_nodes.push(PluginInstallPlanNode {
                 id: node.locked.id.to_string(),
                 alias: node.locked.alias.to_string(),
@@ -575,7 +620,7 @@ impl PackageManager {
                 is_update: node.prior.is_some(),
                 previous_version: node.prior.as_ref().map(|prior| prior.version.to_string()),
                 viewer_module_count: node.manifest.viewer_modules.len(),
-                viewer_modules: Vec::new(),
+                viewer_modules,
             });
         }
         plan_nodes.sort_by(|left, right| left.id.cmp(&right.id));
@@ -584,6 +629,7 @@ impl PackageManager {
             &plan_nodes,
             &permission_digests,
             &sources,
+            &viewer_digests_by_id,
         );
         let plan_id = format!("{content_digest}.{}", crate::token()?);
         let disclosure = if plan_nodes.iter().any(|node| node.os_trusted) {
@@ -758,6 +804,7 @@ mod tests {
                 std::slice::from_ref(&node),
                 &BTreeMap::new(),
                 &BTreeMap::from([(node.id.clone(), source.to_owned())]),
+                &BTreeMap::new(),
             )
         };
         assert_eq!(
@@ -768,5 +815,359 @@ mod tests {
             digest("github.com/o/mono//plugins/shapes"),
             digest("github.com/o/fork//plugins/shapes")
         );
+    }
+
+    #[test]
+    fn the_consent_digest_binds_viewer_module_digests() {
+        let node = PluginInstallPlanNode {
+            id: "github.com/o/radar".into(),
+            alias: "radar".into(),
+            name: "Radar".into(),
+            version: "1.0.0".into(),
+            commit_sha: "a".repeat(40),
+            runtime: PluginRuntimeKind::Wasm,
+            manifest_sha256: "b".repeat(64),
+            asset_url: None,
+            asset_sha256: None,
+            build_recipe: "none".into(),
+            permissions: vec!["viewer:ui".into()],
+            added_permissions: Vec::new(),
+            os_trusted: false,
+            digest_verified: true,
+            is_update: false,
+            previous_version: None,
+            viewer_module_count: 1,
+            viewer_modules: Vec::new(),
+        };
+        let digest = |module_sha: &str| {
+            plan_digest(
+                1,
+                std::slice::from_ref(&node),
+                &BTreeMap::new(),
+                &BTreeMap::from([(node.id.clone(), node.id.clone())]),
+                &BTreeMap::from([(
+                    node.id.clone(),
+                    BTreeMap::from([("radar".to_owned(), module_sha.to_owned())]),
+                )]),
+            )
+        };
+        assert_eq!(digest(&"1".repeat(64)), digest(&"1".repeat(64)));
+        assert_ne!(digest(&"1".repeat(64)), digest(&"2".repeat(64)));
+    }
+
+    #[cfg(unix)]
+    mod wasm_e2e {
+        use super::*;
+        use crate::pkgmgr::build::{BuildJob, Builder};
+        use crate::viewer_modules::test_wasm::{
+            build_component, build_core_module, sha256_hex, valid_viewer_component_tagged,
+            ComponentSpec, CoreModuleSpec,
+        };
+        use spatial_api::PluginInstallEvent;
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+
+        /// Simulates an environment with `git` installed and ZERO compilers (`cargo`/`go`/`uv`).
+        struct NoCompilerBuilder;
+
+        impl Builder for NoCompilerBuilder {
+            fn has_tool(&self, name: &str) -> bool {
+                name == "git"
+            }
+
+            fn build(&self, _job: &mut BuildJob<'_>) -> anyhow::Result<()> {
+                panic!("builder must never be invoked for runtime = \"wasm\" plugins")
+            }
+        }
+
+        fn git(dir: &Path, args: &[&str]) -> String {
+            let output = Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        }
+
+        fn init_bare_repo(root: &Path, owner: &str, repo: &str) -> (PathBuf, PathBuf) {
+            let bare = root.join(owner).join(format!("{repo}.git"));
+            let work = root.join("work").join(owner).join(repo);
+            fs::create_dir_all(&bare).unwrap();
+            fs::create_dir_all(&work).unwrap();
+            git(&bare, &["init", "--bare", "--quiet"]);
+            git(&work, &["init", "--quiet"]);
+            git(&work, &["remote", "add", "origin", bare.to_str().unwrap()]);
+            (bare, work)
+        }
+
+        fn commit_tag(work: &Path, version: &str, manifest: &str, files: &[(&str, &[u8])]) {
+            // Clear previous non-.git entries so every tag has an exact tree.
+            for entry in fs::read_dir(work).unwrap() {
+                let entry = entry.unwrap();
+                if entry.file_name() == ".git" {
+                    continue;
+                }
+                let path = entry.path();
+                if path.is_dir() {
+                    fs::remove_dir_all(path).unwrap();
+                } else {
+                    fs::remove_file(path).unwrap();
+                }
+            }
+            fs::write(work.join("spatial-plugin.toml"), manifest).unwrap();
+            for (rel, bytes) in files {
+                let target = work.join(rel);
+                if let Some(parent) = target.parent() {
+                    fs::create_dir_all(parent).unwrap();
+                }
+                fs::write(target, bytes).unwrap();
+            }
+            git(work, &["add", "-A"]);
+            git(work, &["commit", "--quiet", "-m", version]);
+            let tag = format!("v{version}");
+            git(work, &["tag", &tag]);
+            git(work, &["push", "--quiet", "origin", "HEAD", &tag]);
+        }
+
+        fn run_install(packages: &PackageManager, plan_id: &str) -> Result<(), String> {
+            let job = packages
+                .begin_install(plan_id)
+                .map_err(|err| err.to_string())?;
+            let mut result = Err("install ended without terminal event".to_owned());
+            job.run(|event| {
+                match event {
+                    PluginInstallEvent::Done { .. } => result = Ok(()),
+                    PluginInstallEvent::Error { message } => result = Err(message),
+                    _ => {}
+                }
+                true
+            });
+            result
+        }
+
+        #[test]
+        fn wasm_plugin_installs_updates_rolls_back_without_compilers_and_rejects_reused_tamper() {
+            let tmp = tempfile::tempdir().unwrap();
+            let remotes = tmp.path().join("remotes");
+            let state = tmp.path().join("state");
+            fs::create_dir_all(&state).unwrap();
+
+            let v1_bytes = valid_viewer_component_tagged("v1");
+            let v1_sha = sha256_hex(&v1_bytes);
+            let v2_bytes = valid_viewer_component_tagged("v2");
+            let v2_sha = sha256_hex(&v2_bytes);
+
+            // Serve v2 .wasm over local HTTP so url+sha256 download is exercised end-to-end.
+            let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+            let addr = server.server_addr().to_ip().unwrap();
+            let v2_served = v2_bytes.clone();
+            let http_thread = std::thread::spawn(move || {
+                if let Ok(req) = server.recv() {
+                    let _ = req.respond(tiny_http::Response::from_data(v2_served));
+                }
+            });
+
+            let (_bare, work) = init_bare_repo(&remotes, "o", "radar");
+            let v1_manifest = format!(
+                "id = \"radar\"\nname = \"Radar\"\nversion = \"1.0.0\"\nruntime = \"wasm\"\n\
+                 host_api = \"^1\"\ndefault_enabled = false\n\
+                 [[viewer_modules]]\nid = \"main\"\nlabel = \"Radar\"\n\
+                 path = \"viewer/radar.wasm\"\nsha256 = \"{v1_sha}\"\nsurfaces = [\"ui\"]\n\
+                 [permissions]\nviewer_ui = true\n"
+            );
+            commit_tag(
+                &work,
+                "1.0.0",
+                &v1_manifest,
+                &[("viewer/radar.wasm", &v1_bytes)],
+            );
+
+            let v2_manifest = format!(
+                "id = \"radar\"\nname = \"Radar\"\nversion = \"2.0.0\"\nruntime = \"wasm\"\n\
+                 host_api = \"^1\"\ndefault_enabled = false\n\
+                 [[viewer_modules]]\nid = \"main\"\nlabel = \"Radar\"\n\
+                 path = \"viewer/radar.wasm\"\nsha256 = \"{v2_sha}\"\n\
+                 url = \"http://{addr}/radar-v2.wasm\"\nsurfaces = [\"ui\"]\n\
+                 [permissions]\nviewer_ui = true\n"
+            );
+            commit_tag(&work, "2.0.0", &v2_manifest, &[]);
+
+            let supervisor = Supervisor::start(&state, None, &[]).unwrap();
+            let packages = PackageManager::new(
+                &state,
+                supervisor,
+                PkgOptions {
+                    fetcher: Some(Arc::new(GitFetcher::with_local_remotes(&remotes, &state))),
+                    builder: Some(Arc::new(NoCompilerBuilder)),
+                    install_timeout: Duration::from_secs(60),
+                },
+            );
+
+            // 1. Resolve & install v1.0.0 with zero compilers on PATH.
+            let plan_v1 = packages
+                .resolve(PluginResolveRequest {
+                    spec: "o/radar@1.0.0".into(),
+                    update_all: false,
+                })
+                .unwrap();
+            assert!(
+                plan_v1.preflight_errors.is_empty(),
+                "{:?}",
+                plan_v1.preflight_errors
+            );
+            assert!(
+                plan_v1.disclosure.is_empty(),
+                "Wasm must not trigger OS-trusted disclosure"
+            );
+            assert_eq!(plan_v1.nodes.len(), 1);
+            assert!(!plan_v1.nodes[0].os_trusted);
+            assert_eq!(plan_v1.nodes[0].build_recipe, "none");
+            assert_eq!(plan_v1.nodes[0].viewer_module_count, 1);
+            assert_eq!(plan_v1.nodes[0].viewer_modules.len(), 1);
+
+            run_install(&packages, &plan_v1.plan_id).unwrap();
+            let lock_v1 = lockfile::load_current(&state).unwrap();
+            assert_eq!(lock_v1.plugins.len(), 1);
+            assert_eq!(lock_v1.plugins[0].viewer_module_digests["main"], v1_sha);
+            let v1_dir = lockfile::plugin_dir(&state, &lock_v1.plugins[0]).unwrap();
+
+            // 2. Update to v2.0.0 (downloads .wasm from url with 0o644 non-exec mode).
+            let plan_v2 = packages
+                .resolve(PluginResolveRequest {
+                    spec: "o/radar@2.0.0".into(),
+                    update_all: false,
+                })
+                .unwrap();
+            assert!(plan_v2.preflight_errors.is_empty());
+            assert!(plan_v2.disclosure.is_empty());
+            assert_eq!(plan_v2.nodes[0].build_recipe, "prebuilt-wasm-asset");
+            run_install(&packages, &plan_v2.plan_id).unwrap();
+            http_thread.join().unwrap();
+
+            let lock_v2 = lockfile::load_current(&state).unwrap();
+            assert_eq!(lock_v2.plugins[0].version, Version::new(2, 0, 0));
+            assert_eq!(lock_v2.plugins[0].viewer_module_digests["main"], v2_sha);
+            let v2_wasm = lockfile::plugin_dir(&state, &lock_v2.plugins[0])
+                .unwrap()
+                .join("viewer/radar.wasm");
+            let mode = fs::metadata(&v2_wasm).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o644);
+
+            // 3. Roll back cleanly to v1.0.0.
+            packages.rollback().unwrap();
+            let lock_rb = lockfile::load_current(&state).unwrap();
+            assert_eq!(lock_rb.plugins[0].version, Version::new(1, 0, 0));
+            assert_eq!(lock_rb.plugins[0].viewer_module_digests["main"], v1_sha);
+
+            // 4. Roll forward to v2.0.0, then tamper with v1.0.0's preserved directory on disk!
+            packages.rollback().unwrap();
+            assert_eq!(
+                lockfile::load_current(&state).unwrap().plugins[0].version,
+                Version::new(2, 0, 0)
+            );
+            fs::write(
+                v1_dir.join("viewer/radar.wasm"),
+                valid_viewer_component_tagged("tampered-v1"),
+            )
+            .unwrap();
+
+            // 4a. Rollback to tampered v1.0.0 MUST fail cleanly and keep v2.0.0 locked!
+            let rb_err = packages.rollback().unwrap_err();
+            assert_eq!(rb_err.status(), 409, "{rb_err}");
+            assert_eq!(
+                lockfile::load_current(&state).unwrap().plugins[0].version,
+                Version::new(2, 0, 0)
+            );
+
+            // 4b. Reinstalling v1.0.0 hits `reused == true` (v1_dir still exists on disk) and
+            // MUST reject the tampered .wasm BEFORE committing the lockfile!
+            let plan_reinstall_v1 = packages
+                .resolve(PluginResolveRequest {
+                    spec: "o/radar@1.0.0".into(),
+                    update_all: false,
+                })
+                .unwrap();
+            let err = run_install(&packages, &plan_reinstall_v1.plan_id).unwrap_err();
+            assert!(
+                err.contains("SHA-256 mismatch") || err.contains("Verify viewer modules"),
+                "{err}"
+            );
+            assert_eq!(
+                lockfile::load_current(&state).unwrap().plugins[0].version,
+                Version::new(2, 0, 0)
+            );
+        }
+
+        #[test]
+        fn wasm_install_rejects_wasi_component_before_lockfile_commit() {
+            let tmp = tempfile::tempdir().unwrap();
+            let remotes = tmp.path().join("remotes");
+            let state = tmp.path().join("state");
+            fs::create_dir_all(&state).unwrap();
+
+            let wasi_bytes = build_component(&ComponentSpec {
+                imports: &["wasi:cli/environment@0.2.0"],
+                core_modules: vec![build_core_module(&CoreModuleSpec {
+                    export_init_and_on_event: true,
+                    ..Default::default()
+                })],
+                nested_components: 0,
+                export_world_funcs: true,
+                export_lifecycle_instance: false,
+            });
+            let wasi_sha = sha256_hex(&wasi_bytes);
+
+            let (_bare, work) = init_bare_repo(&remotes, "o", "evil");
+            let manifest = format!(
+                "id = \"evil\"\nversion = \"1.0.0\"\nruntime = \"wasm\"\n\
+                 host_api = \"^1\"\ndefault_enabled = false\n\
+                 [[viewer_modules]]\nid = \"main\"\npath = \"viewer/evil.wasm\"\n\
+                 sha256 = \"{wasi_sha}\"\nsurfaces = [\"ui\"]\n\
+                 [permissions]\nviewer_ui = true\n"
+            );
+            commit_tag(
+                &work,
+                "1.0.0",
+                &manifest,
+                &[("viewer/evil.wasm", &wasi_bytes)],
+            );
+
+            let supervisor = Supervisor::start(&state, None, &[]).unwrap();
+            let packages = PackageManager::new(
+                &state,
+                supervisor,
+                PkgOptions {
+                    fetcher: Some(Arc::new(GitFetcher::with_local_remotes(&remotes, &state))),
+                    builder: Some(Arc::new(NoCompilerBuilder)),
+                    install_timeout: Duration::from_secs(60),
+                },
+            );
+
+            let plan = packages
+                .resolve(PluginResolveRequest {
+                    spec: "o/evil@1.0.0".into(),
+                    update_all: false,
+                })
+                .unwrap();
+            let err = run_install(&packages, &plan.plan_id).unwrap_err();
+            assert!(err.contains("WASI"), "{err}");
+
+            // Lockfile must remain completely untouched at generation 0.
+            let lock = lockfile::load_current(&state).unwrap();
+            assert_eq!(lock.generation, 0);
+            assert!(lock.plugins.is_empty());
+        }
     }
 }

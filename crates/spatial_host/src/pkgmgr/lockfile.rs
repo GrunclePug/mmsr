@@ -208,7 +208,36 @@ pub fn load_manifest(state: &Path, entry: &LockedPlugin) -> Result<PluginManifes
             entry.id
         );
     }
-    PluginManifest::parse_toml(&raw).with_context(|| format!("Parse {}", path.display()))
+    let manifest =
+        PluginManifest::parse_toml(&raw).with_context(|| format!("Parse {}", path.display()))?;
+    if entry.viewer_module_digests.len() != manifest.viewer_modules.len() {
+        bail!(
+            "Installed manifest of {} viewer modules do not match lockfile digests",
+            entry.id
+        );
+    }
+    for module in &manifest.viewer_modules {
+        let Some(manifest_sha) = module.sha256.as_deref() else {
+            bail!(
+                "Installed viewer module `{}` of {} is missing a pinned sha256",
+                module.id,
+                entry.id
+            );
+        };
+        if entry
+            .viewer_module_digests
+            .get(&module.id)
+            .map(String::as_str)
+            != Some(manifest_sha)
+        {
+            bail!(
+                "Installed viewer module `{}` of {} does not match the lockfile digest",
+                module.id,
+                entry.id
+            );
+        }
+    }
+    Ok(manifest)
 }
 
 /// Builds the runtime registration of an installed version.
@@ -218,12 +247,22 @@ pub fn plugin_from_lock(
     config: &spatial_plugin_protocol::PluginsConfig,
 ) -> Result<Plugin> {
     let manifest = load_manifest(state, entry)?;
+    let dir = verified_plugin_dir(state, entry)
+        .with_context(|| format!("Resolve installed plugin {}", entry.id))?;
+    if !manifest.viewer_modules.is_empty() || !entry.viewer_module_digests.is_empty() {
+        crate::viewer_modules::verify_locked_viewer_modules(
+            &dir,
+            &entry.id,
+            &manifest,
+            &entry.viewer_module_digests,
+        )
+        .with_context(|| format!("Verify viewer modules of {}", entry.id))?;
+    }
     let enabled = config.is_enabled(&entry.id, &manifest);
     Ok(Plugin {
         id: entry.id.clone(),
         alias: entry.alias.clone(),
-        dir: verified_plugin_dir(state, entry)
-            .with_context(|| format!("Resolve installed plugin {}", entry.id))?,
+        dir,
         data_dir: data_path(state, entry)?,
         manifest,
         enabled,
@@ -522,5 +561,55 @@ mod tests {
         let _publication = commit(state.path(), &second).unwrap();
         assert_eq!(load_current(state.path()).unwrap().generation, 2);
         assert_eq!(load_prev(state.path()).unwrap().unwrap().generation, 1);
+    }
+
+    #[test]
+    fn plugin_from_lock_verifies_viewer_modules_at_startup_and_rejects_tampering() {
+        let state = tempfile::tempdir().unwrap();
+        let id = CanonicalPluginId::github("o", "radar", None).unwrap();
+        let commit = "a".repeat(40);
+        let bytes = crate::viewer_modules::test_wasm::valid_viewer_component();
+        let sha = crate::viewer_modules::test_wasm::sha256_hex(&bytes);
+        let manifest_raw = format!(
+            "id = \"radar\"\nversion = \"1.0.0\"\nruntime = \"wasm\"\nhost_api = \"^1\"\n\
+             [[viewer_modules]]\nid = \"main\"\npath = \"viewer/radar.wasm\"\nsha256 = \"{sha}\"\n\
+             surfaces = [\"ui\"]\n[permissions]\nviewer_ui = true\n"
+        );
+        let manifest_sha = PluginManifest::sha256_of_raw(&manifest_raw);
+
+        let mut locked = entry(&id, "1.0.0", &commit);
+        locked.manifest_sha256 = manifest_sha;
+        locked
+            .viewer_module_digests
+            .insert("main".into(), sha.clone());
+
+        let dir = code_root(state.path(), &locked).unwrap();
+        fs::create_dir_all(dir.join("viewer")).unwrap();
+        fs::write(dir.join(MANIFEST), &manifest_raw).unwrap();
+        fs::write(dir.join("viewer/radar.wasm"), &bytes).unwrap();
+
+        let config = spatial_plugin_protocol::PluginsConfig::default();
+        let plugin = plugin_from_lock(state.path(), &locked, &config).unwrap();
+        assert_eq!(plugin.id, id);
+        assert!(!plugin.manifest.os_trusted());
+
+        // Mismatched lockfile digest vs manifest fails load_manifest & plugin_from_lock.
+        let mut bad_lock = locked.clone();
+        bad_lock
+            .viewer_module_digests
+            .insert("main".into(), "f".repeat(64));
+        assert!(load_manifest(state.path(), &bad_lock).is_err());
+        assert!(plugin_from_lock(state.path(), &bad_lock, &config).is_err());
+
+        // Tampering with on-disk .wasm bytes after install fails startup plugin_from_lock.
+        fs::write(
+            dir.join("viewer/radar.wasm"),
+            crate::viewer_modules::test_wasm::valid_viewer_component_tagged("tampered"),
+        )
+        .unwrap();
+        let err = plugin_from_lock(state.path(), &locked, &config)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Verify viewer modules"), "{err}");
     }
 }

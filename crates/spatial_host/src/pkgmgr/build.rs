@@ -141,6 +141,9 @@ fn is_executable(_path: &Path) -> bool {
 /// Windows never picks a different file by appending the suffix itself. Other
 /// plugins keep `entry` exactly as written, as their installs always have.
 pub fn executable_entry(id: &CanonicalPluginId, manifest: &PluginManifest) -> Result<PathBuf> {
+    if !manifest.has_host_worker() {
+        bail!("Wasm plugins run in the viewer sandbox and have no host worker executable");
+    }
     native_entry(
         id.is_builtin(),
         manifest.runtime,
@@ -186,21 +189,36 @@ pub fn recipe(runtime: PluginRuntimeKind, entry: &str, prebuilt: bool) -> String
     }
 }
 
-/// The toolchains a manifest needs on `PATH`; a verified prebuilt asset needs
-/// no compiler.
+/// The build recipe recorded in the lockfile for a manifest, distinguishing
+/// viewer-only Wasm plugins that fetch remote `.wasm` release assets.
+pub fn recipe_for_manifest(manifest: &PluginManifest, prebuilt: bool) -> String {
+    if !manifest.has_host_worker() {
+        return if manifest.viewer_modules.iter().any(|m| m.url.is_some()) {
+            "prebuilt-wasm-asset".to_owned()
+        } else {
+            "none".to_owned()
+        };
+    }
+    recipe(manifest.runtime, &manifest.entry, prebuilt)
+}
+
+/// The toolchains a manifest needs on `PATH`; a verified prebuilt asset or
+/// viewer-only Wasm plugin needs no compiler.
 pub fn required_tools(manifest: &PluginManifest, prebuilt: bool) -> Vec<String> {
     let mut tools: Vec<String> = manifest.requires.keys().cloned().collect();
-    if !prebuilt {
+    if !prebuilt && manifest.has_host_worker() {
         tools.push(
             match manifest.runtime {
                 PluginRuntimeKind::Rust => "cargo",
                 PluginRuntimeKind::Go => "go",
                 PluginRuntimeKind::Python => "uv",
-                _ => "",
+                PluginRuntimeKind::Luau | PluginRuntimeKind::Wasm | PluginRuntimeKind::Unknown => {
+                    ""
+                }
             }
             .to_owned(),
         );
-    } else {
+    } else if prebuilt {
         tools.retain(|tool| tool != "cargo" && tool != "go");
     }
     tools.retain(|tool| !tool.is_empty());
@@ -853,5 +871,49 @@ mod tests {
             assert!(status.success());
             assert_eq!(seen, ["first", "last"], "iteration {iteration}");
         }
+    }
+
+    #[test]
+    fn wasm_runtime_needs_no_compiler_and_rejects_executable_entry() {
+        let sha = "a".repeat(64);
+        let checked_in = PluginManifest::parse_toml(&format!(
+            "id = \"radar\"\nversion = \"1.0.0\"\nruntime = \"wasm\"\nhost_api = \"^1\"\n\
+             [[viewer_modules]]\nid = \"radar\"\npath = \"viewer/radar.wasm\"\nsha256 = \"{sha}\"\n\
+             surfaces = [\"ui\"]\n[permissions]\nviewer_ui = true\n"
+        ))
+        .unwrap();
+        assert!(required_tools(&checked_in, false).is_empty());
+        assert_eq!(recipe_for_manifest(&checked_in, false), "none");
+        assert!(!checked_in.os_trusted());
+        assert!(!checked_in.has_host_worker());
+
+        let remote_wasm = PluginManifest::parse_toml(&format!(
+            "id = \"radar\"\nversion = \"1.0.0\"\nruntime = \"wasm\"\nhost_api = \"^1\"\n\
+             [[viewer_modules]]\nid = \"radar\"\npath = \"viewer/radar.wasm\"\nsha256 = \"{sha}\"\n\
+             url = \"https://example.com/radar.wasm\"\nsurfaces = [\"ui\"]\n\
+             [permissions]\nviewer_ui = true\n"
+        ))
+        .unwrap();
+        assert!(required_tools(&remote_wasm, false).is_empty());
+        assert_eq!(
+            recipe_for_manifest(&remote_wasm, false),
+            "prebuilt-wasm-asset"
+        );
+
+        let id = CanonicalPluginId::github("o", "radar", None).unwrap();
+        assert!(executable_entry(&id, &checked_in).is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        validate_packaging(PluginRuntimeKind::Wasm, dir.path()).unwrap();
+        let mut tick = |_: Tick| true;
+        CommandBuilder
+            .build(&mut BuildJob {
+                id: &id,
+                manifest: &checked_in,
+                dir: dir.path(),
+                deadline: Instant::now() + Duration::from_secs(5),
+                tick: &mut tick,
+            })
+            .unwrap();
     }
 }
