@@ -1449,6 +1449,10 @@ fn native_hybrid_scores_preserve_unit_provenance_and_highlight_frame() {
                 Some([0.0, 1.0, 0.0, 0.0]),
             )]),
             "embed_text" => text(&request),
+            "search" if request["mode"] == "semantic" => ndjson(json!({"mode":"semantic", "hits":[
+                {"path":document, "kind":"pdf", "score":0.1, "page":4},
+                {"path":indexed_image, "kind":"image", "score":0.9}
+            ]})),
             "search" => ndjson(json!({"mode":"hybrid", "hits":[
                 {"path":document, "kind":"pdf", "score":0.95, "page":4, "box":[0.1,0.2,0.3,0.4], "snippet":"Exact OCR hit"},
                 {"path":document, "kind":"pdf", "score":0.81, "page":8},
@@ -1509,19 +1513,382 @@ fn native_hybrid_scores_preserve_unit_provenance_and_highlight_frame() {
     let place = session.project(
         6,
         &[1, 2, 3],
-        json!({"query":"east","search_mode":"place","top_k":1}),
+        json!({"query":"east","search_mode":"place"}),
         false,
     );
-    assert_eq!(place.points.len(), 1);
-    assert_eq!(place.points[0].item_id, 1);
-    assert!(place.points[0].position[2] > 10.0);
-    assert_eq!(daemon.calls("search")[0].body["mode"], "hybrid");
+    // The exact OCR hit leads a hybrid search and trails a semantic one. The
+    // standalone video keeps its unweighted similarity, halfway between.
+    let heights: BTreeMap<_, _> = place
+        .points
+        .iter()
+        .map(|point| (point.item_id, point.position[2]))
+        .collect();
+    assert!((heights[&1] + 12.0).abs() < 1e-4, "{heights:?}");
+    assert!((heights[&2] - 12.0).abs() < 1e-4, "{heights:?}");
+    assert!(heights[&3].abs() < 1e-4, "{heights:?}");
+    assert_eq!(place.synthetic_points[0].position[2], 12.0);
+    let modes: Vec<_> = daemon
+        .calls("search")
+        .iter()
+        .map(|call| call.body["mode"].clone())
+        .collect();
+    assert_eq!(modes, ["hybrid", "semantic"]);
+    assert_eq!(daemon.calls("search_paths").len(), 1);
     assert_eq!(daemon.calls("search")[0].body["roots"], json!([root]));
     assert_eq!(
         daemon.calls("search_paths")[0].body["paths"],
         json!([video])
     );
     assert_eq!(daemon.calls("search_paths")[0].body["persist"], false);
+    session.finish();
+}
+
+#[test]
+fn place_uses_cosine_scores_when_the_daemon_has_no_semantic_mode() {
+    for rejection in [Some("invalid_search_mode"), Some("invalid_request"), None] {
+        let folder = tempfile::tempdir().unwrap();
+        let socket = folder.path().join("media.sock");
+        let named = file(folder.path(), "east.png", b"a");
+        let similar = file(folder.path(), "other.png", b"b");
+        let daemon = Mock::start(&socket, {
+            let (named, similar) = (named.clone(), similar.clone());
+            move |request| match request["cmd"].as_str().unwrap() {
+                "hello" => hello_v2(),
+                "status" => ndjson(json!({"indexing":{"state":"idle"}})),
+                "index_folders" => ndjson(json!({"state":"idle","remaining":0})),
+                "vectors" => indexed(vec![
+                    (
+                        named.to_str().unwrap().into(),
+                        "image",
+                        "visual",
+                        None,
+                        Some([0.0, 1.0, 0.0, 0.0]),
+                    ),
+                    (
+                        similar.to_str().unwrap().into(),
+                        "image",
+                        "visual",
+                        None,
+                        Some([1.0, 0.0, 0.0, 0.0]),
+                    ),
+                ]),
+                "embed_text" => text(&request),
+                "search" if rejection.is_some() && request["mode"] == "semantic" => {
+                    remote_error(rejection.unwrap(), "unknown mode")
+                }
+                "search" => ndjson(json!({"mode":"hybrid", "hits":[
+                    {"path":named, "kind":"image", "score":1.0},
+                    {"path":similar, "kind":"image", "score":0.8}
+                ]})),
+                cmd => panic!("unexpected media-index command {cmd}"),
+            }
+        });
+        let mut session = Session::start();
+        session.configure(&socket, json!({"roots": folder.path()}));
+        let items = [
+            item(1, &named, true, RepresentationRole::Primary, "image/png"),
+            item(2, &similar, true, RepresentationRole::Primary, "image/png"),
+        ];
+        session.enrich(3, &items, json!({}));
+        let place = session.project(
+            4,
+            &[1, 2],
+            json!({"query":"east","search_mode":"place"}),
+            false,
+        );
+        let scores = place.scores.unwrap().values;
+        assert_eq!((scores[&1].score, scores[&2].score), (0.5, 1.0));
+        assert_eq!(place.points.len(), 2);
+        // An older daemon is expected, not an error to report.
+        assert!(place.stats.iter().all(|stat| stat.label != "Native search"));
+        // A hybrid search still reaches the daemon afterwards.
+        let highlight = session.project(5, &[1, 2], json!({"query":"east"}), false);
+        assert_eq!(highlight.scores.unwrap().values[&1].score, 1.0);
+        assert_eq!(daemon.calls("search").len(), 2);
+        session.finish();
+    }
+}
+
+#[test]
+fn place_keeps_the_query_marker_above_every_match() {
+    let folder = tempfile::tempdir().unwrap();
+    let socket = folder.path().join("media.sock");
+    let paths: Vec<_> = (0..20)
+        .map(|index| file(folder.path(), &format!("{index:02}.png"), b"a"))
+        .collect();
+    let daemon = Mock::start(&socket, {
+        let paths = paths.clone();
+        move |request| match request["cmd"].as_str().unwrap() {
+            "hello" => hello_v2(),
+            "status" => ndjson(json!({"indexing":{"state":"idle"}})),
+            "index_folders" => ndjson(json!({"state":"idle","remaining":0})),
+            "vectors" => indexed(
+                paths
+                    .iter()
+                    .enumerate()
+                    .map(|(index, path)| {
+                        // One close match over a list of weak ones.
+                        let east = if index == 0 { 0.9 } else { 0.01 * index as f32 };
+                        let row = [east, (1.0 - east * east).sqrt(), 0.0, 0.0];
+                        (
+                            path.to_str().unwrap().into(),
+                            "image",
+                            "visual",
+                            None,
+                            Some(row),
+                        )
+                    })
+                    .collect(),
+            ),
+            "embed_text" => text(&request),
+            "search" => unsupported(),
+            cmd => panic!("unexpected media-index command {cmd}"),
+        }
+    });
+    let mut session = Session::start();
+    session.configure(&socket, json!({"roots": folder.path()}));
+    let ids: Vec<u64> = (1..=20).collect();
+    let items: Vec<_> = paths
+        .iter()
+        .zip(&ids)
+        .map(|(path, &id)| item(id, path, true, RepresentationRole::Primary, "image/png"))
+        .collect();
+    session.enrich(3, &items, json!({}));
+    let place = session.project(
+        4,
+        &ids,
+        json!({"query":"east","search_mode":"place"}),
+        false,
+    );
+    let best = place.points[0].position[2];
+    assert_eq!((place.points.len(), place.points[0].item_id), (20, 1));
+    assert!(best > 12.0, "{best}");
+    assert!(place.points[1..].iter().all(|p| p.position[2] < best));
+    assert_eq!(place.synthetic_points[0].position[2], best);
+    assert_eq!(daemon.calls("search").len(), 1);
+
+    // A short list fills the axis by itself instead of sitting past the tail
+    // of the whole catalog. The prompt is its own pole, far from all media.
+    let short = session.project(
+        5,
+        &ids,
+        json!({"query":"east","search_mode":"place","top_k":5,
+            "mode":"text_axes","text_axis_x_neg":"west","text_axis_x_pos":"east"}),
+        false,
+    );
+    let heights: Vec<_> = short.points.iter().map(|p| p.position[2]).collect();
+    assert_eq!(heights.len(), 5);
+    assert!((heights[0] - 12.0).abs() < 1e-4, "{heights:?}");
+    assert!(heights.iter().sum::<f32>().abs() < 1e-3, "{heights:?}");
+    let marker = short.synthetic_points[0].position;
+    assert!(short.points[0].position[0] > 12.0);
+    assert_eq!(marker, [12.0, 0.0, 12.0]);
+    session.finish();
+}
+
+#[test]
+fn fitted_text_axes_hold_still_until_their_scores_change() {
+    let folder = tempfile::tempdir().unwrap();
+    let socket = folder.path().join("media.sock");
+    let paths: Vec<_> = (0..12)
+        .map(|index| file(folder.path(), &format!("{index:02}.png"), b"a"))
+        .collect();
+    let first_score = Arc::new(Mutex::new(0.40_f32));
+    let _daemon = Mock::start(&socket, {
+        let (paths, first_score) = (paths.clone(), Arc::clone(&first_score));
+        move |request| match request["cmd"].as_str().unwrap() {
+            "hello" => hello_v2(),
+            "status" => ndjson(json!({"indexing":{"state":"idle"}})),
+            "index_folders" => ndjson(json!({"state":"idle","remaining":0})),
+            "vectors" => indexed(
+                paths
+                    .iter()
+                    .enumerate()
+                    .map(|(index, path)| {
+                        let angle = index as f32 * 0.8;
+                        let row = [angle.cos(), angle.sin(), 0.0, 0.0];
+                        (
+                            path.to_str().unwrap().into(),
+                            "image",
+                            "visual",
+                            None,
+                            Some(row),
+                        )
+                    })
+                    .collect(),
+            ),
+            "score_texts" => {
+                // Eight fitted items share a narrow range. Later ones do not.
+                let scores: BTreeMap<_, _> = paths
+                    .iter()
+                    .enumerate()
+                    .map(|(index, path)| {
+                        let score = match index {
+                            0 => *first_score.lock().unwrap(),
+                            1..8 => 0.40 + 0.01 * index as f32,
+                            _ => 0.1 * (index - 7) as f32,
+                        };
+                        (path.to_str().unwrap(), [score])
+                    })
+                    .collect();
+                ndjson(json!({"layout_space_id":"visual","dim":DIM,
+                    "scoring_mode":"cosine","scores":scores}))
+            }
+            cmd => panic!("unexpected media-index command {cmd}"),
+        }
+    });
+    let mut session = Session::start();
+    session.configure(&socket, json!({"roots": folder.path()}));
+    let ids: Vec<u64> = (1..=12).collect();
+    let items: Vec<_> = paths
+        .iter()
+        .zip(&ids)
+        .map(|(path, &id)| item(id, path, true, RepresentationRole::Primary, "image/png"))
+        .collect();
+    session.enrich(3, &items, json!({}));
+    let controls = json!({"mode":"text_axes","text_axis_x_pos":"native"});
+    let heights = |result: &LayoutProjectResult| -> Vec<f32> {
+        result.points.iter().map(|p| p.position[0]).collect()
+    };
+
+    let fitted = session.project(4, &ids[..8], controls.clone(), false);
+    assert_eq!((heights(&fitted)[0], heights(&fitted)[7]), (-12.0, 12.0));
+    // More items under the same basis leave the placed ones where they are.
+    let grown = session.project(5, &ids[..11], controls.clone(), false);
+    assert_eq!(grown.frame_id, fitted.frame_id);
+    assert_eq!(grown.points[..8], fitted.points[..]);
+
+    // One fitted item is no sample to scale by, so the listed items are used.
+    let filtered = session.project(6, &ids[7..], controls.clone(), false);
+    let widest = heights(&filtered)
+        .into_iter()
+        .fold(0.0, |widest: f32, x| widest.max(x.abs()));
+    assert!((widest - 12.0).abs() < 1e-4, "{widest}");
+    assert_ne!(filtered.frame_id, fitted.frame_id);
+
+    // A refit and new scores between two slices leave the projection being
+    // read alone.
+    let mut slice = |id: u64, offset: usize| -> LayoutProjectResult {
+        session.send_request(
+            id,
+            LAYOUT_PROJECT,
+            json!({
+                "layout_id": "embeddings", "item_ids": ids[..11], "control_values": controls,
+                "session": 1, "projection_seq": 1, "offset": offset, "limit": 6,
+                "catalog_id": "fixture", "catalog_complete": true
+            }),
+        );
+        let result = session.result(id);
+        if offset == 0 {
+            *first_score.lock().unwrap() = 0.1;
+            session.enrich(id + 1, &items, json!({}));
+            let refit = session.project(id + 2, &ids, controls.clone(), true);
+            assert_ne!(refit.frame_id, fitted.frame_id);
+        }
+        result
+    };
+    let head = slice(20, 0);
+    let tail = slice(23, 6);
+    assert_eq!(tail.frame_id, head.frame_id);
+    assert_eq!([head.points, tail.points].concat(), grown.points);
+
+    // New scores move fitted points, which needs a new frame.
+    *first_score.lock().unwrap() = 0.2;
+    session.enrich(30, &items, json!({}));
+    let refitted = session.project(31, &ids, controls.clone(), false);
+    *first_score.lock().unwrap() = 0.9;
+    session.enrich(32, &items, json!({}));
+    let rescored = session.project(33, &ids, controls, false);
+    assert_ne!(rescored.points, refitted.points);
+    assert_ne!(rescored.frame_id, refitted.frame_id);
+    session.finish();
+}
+
+#[test]
+fn later_place_slices_repeat_the_decisions_of_the_first() {
+    let folder = tempfile::tempdir().unwrap();
+    let socket = folder.path().join("media.sock");
+    let paths: Vec<_> = (0..8)
+        .map(|index| file(folder.path(), &format!("{index}.png"), b"a"))
+        .collect();
+    let hit_count = Arc::new(Mutex::new(7));
+    let daemon = Mock::start(&socket, {
+        let (paths, hit_count) = (paths.clone(), Arc::clone(&hit_count));
+        move |request| match request["cmd"].as_str().unwrap() {
+            "hello" => hello_v2(),
+            "status" => ndjson(json!({"indexing":{"state":"idle"}})),
+            "index_folders" => ndjson(json!({"state":"idle","remaining":0})),
+            "vectors" => indexed(
+                paths
+                    .iter()
+                    .enumerate()
+                    .map(|(index, path)| {
+                        let angle = index as f32 * 0.8;
+                        let row = [angle.cos(), angle.sin(), 0.0, 0.0];
+                        (
+                            path.to_str().unwrap().into(),
+                            "image",
+                            "visual",
+                            None,
+                            Some(row),
+                        )
+                    })
+                    .collect(),
+            ),
+            "embed_text" => text(&request),
+            "search" => {
+                let hits: Vec<_> = paths[..*hit_count.lock().unwrap()]
+                    .iter()
+                    .enumerate()
+                    .map(|(index, path)| {
+                        json!({"path":path, "kind":"image", "score":0.9 - 0.05 * index as f64})
+                    })
+                    .collect();
+                ndjson(json!({"mode":request["mode"], "hits":hits}))
+            }
+            cmd => panic!("unexpected media-index command {cmd}"),
+        }
+    });
+    let mut session = Session::start();
+    session.configure(&socket, json!({"roots": folder.path()}));
+    let ids: Vec<u64> = (1..=8).collect();
+    let items: Vec<_> = paths
+        .iter()
+        .zip(&ids)
+        .map(|(path, &id)| item(id, path, true, RepresentationRole::Primary, "image/png"))
+        .collect();
+    session.enrich(3, &items, json!({}));
+    let mut slice = |id: u64, offset: usize| -> LayoutProjectResult {
+        session.send_request(
+            id,
+            LAYOUT_PROJECT,
+            json!({
+                "layout_id": "embeddings", "item_ids": ids, "session": 1, "projection_seq": 1,
+                "control_values": {"query":"east","search_mode":"place"},
+                "offset": offset, "limit": 4, "catalog_id": "fixture", "catalog_complete": true
+            }),
+        );
+        let result = session.result(id);
+        // Later searches return fewer matches.
+        *hit_count.lock().unwrap() = 2;
+        session.enrich(id + 1, &items, json!({}));
+        result
+    };
+    let slices = [slice(10, 0), slice(20, 4), slice(30, 8)];
+    let placed: Vec<_> = slices
+        .iter()
+        .flat_map(|slice| slice.points.iter().map(|point| point.item_id))
+        .collect();
+    assert_eq!(placed, [1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(slices[0].synthetic_points.len(), 1);
+    for later in &slices[1..] {
+        assert!(later.synthetic_points.is_empty());
+        assert_eq!(later.frame_id, slices[0].frame_id);
+        assert_eq!(later.scores, slices[0].scores);
+        assert_eq!(later.unmapped_reasons, slices[0].unmapped_reasons);
+    }
+    assert_eq!(slices[0].unmapped_reasons[&8], "Outside search matches");
+    assert_eq!(daemon.calls("search").len(), 1);
     session.finish();
 }
 
@@ -2287,12 +2654,14 @@ fn gpu_lease_blocker_keeps_root_and_ephemeral_items_pending() {
 }
 
 #[test]
-fn native_single_poles_use_unit_scores_and_fall_back_only_when_unsupported() {
+fn native_single_poles_calibrate_unit_scores_and_fall_back_only_when_unsupported() {
     let folder = tempfile::tempdir().unwrap();
     let socket = folder.path().join("scoring.sock");
     let image = file(folder.path(), "test.png", b"a");
+    let other = file(folder.path(), "other.png", b"b");
     let daemon = Mock::start(&socket, {
         let image = image.to_string_lossy().into_owned();
+        let other = other.to_string_lossy().into_owned();
         move |request| match request["cmd"].as_str().unwrap() {
             "hello" => hello_v2(),
             "status" => ndjson(json!({"indexing":{"state":"idle"}})),
@@ -2300,18 +2669,27 @@ fn native_single_poles_use_unit_scores_and_fall_back_only_when_unsupported() {
                 assert!(request.get("excludes").is_none());
                 ndjson(json!({"state":"idle","remaining":0}))
             }
-            "vectors" => indexed(vec![(
-                image.clone(),
-                "image",
-                "visual",
-                None,
-                Some([1.0, 0.0, 0.0, 0.0]),
-            )]),
+            "vectors" => indexed(vec![
+                (
+                    image.clone(),
+                    "image",
+                    "visual",
+                    None,
+                    Some([1.0, 0.0, 0.0, 0.0]),
+                ),
+                (
+                    other.clone(),
+                    "image",
+                    "visual",
+                    None,
+                    Some([0.0, 1.0, 0.0, 0.0]),
+                ),
+            ]),
             "score_texts" if request["texts"] == json!(["native"]) => {
                 assert_eq!(request["pool"], "mean");
                 assert_eq!(request["device"], "cpu");
                 ndjson(
-                    json!({"layout_space_id":"visual","dim":DIM,"scoring_mode":"cosine","scores":{image.clone():[0.25]}}),
+                    json!({"layout_space_id":"visual","dim":DIM,"scoring_mode":"cosine","scores":{image.clone():[0.5],other.clone():[0.25]}}),
                 )
             }
             "score_texts" if request["texts"] == json!(["east"]) => unsupported(),
@@ -2325,22 +2703,22 @@ fn native_single_poles_use_unit_scores_and_fall_back_only_when_unsupported() {
     session.configure(&socket, json!({"roots": folder.path()}));
     session.enrich(
         3,
-        &[item(
-            1,
-            &image,
-            true,
-            RepresentationRole::Primary,
-            "image/png",
-        )],
+        &[
+            item(1, &image, true, RepresentationRole::Primary, "image/png"),
+            item(2, &other, true, RepresentationRole::Primary, "image/png"),
+        ],
         json!({}),
     );
     let native = session.project(
         4,
-        &[1],
+        &[1, 2],
         json!({"mode":"text_axes","text_axis_x_pos":"native","text_axis_y_neg":"native"}),
         false,
     );
-    assert_eq!(native.points[0].position, [3.0, -3.0, 0.0]);
+    // Scores of 0.25 and 0.5 fill the axis, which a fixed unit range would
+    // squeeze into a quarter of one half.
+    assert_eq!(native.points[0].position, [12.0, -12.0, 0.0]);
+    assert_eq!(native.points[1].position, [-12.0, 12.0, 0.0]);
     assert_eq!(
         native.axis_labels[..2],
         [Some("native".into()), Some("not native".into())]
@@ -2348,7 +2726,7 @@ fn native_single_poles_use_unit_scores_and_fall_back_only_when_unsupported() {
     assert!(daemon.calls("embed_text").is_empty());
     let cached = session.project(
         8,
-        &[1],
+        &[1, 2],
         json!({"mode":"text_axes","text_axis_x_pos":"native","text_axis_y_neg":"native"}),
         false,
     );
@@ -2356,11 +2734,12 @@ fn native_single_poles_use_unit_scores_and_fall_back_only_when_unsupported() {
     assert_eq!(daemon.calls("score_texts").len(), 1);
     let fallback = session.project(
         5,
-        &[1],
+        &[1, 2],
         json!({"mode":"text_axes","text_axis_x_pos":"east"}),
         false,
     );
-    assert_eq!(fallback.points[0].position[0], 1.0);
+    assert_eq!(fallback.points[0].position[0], 12.0);
+    assert_eq!(fallback.points[1].position[0], -12.0);
     for (id, controls, detail) in [
         (
             6,
@@ -2373,7 +2752,7 @@ fn native_single_poles_use_unit_scores_and_fall_back_only_when_unsupported() {
             "text embedding failed",
         ),
     ] {
-        let failed = session.project(id, &[1], controls, false);
+        let failed = session.project(id, &[1, 2], controls, false);
         assert!(failed
             .error
             .as_deref()
@@ -2452,7 +2831,8 @@ fn native_single_poles_fall_back_for_individual_missing_scores() {
             .iter()
             .map(|point| point.position[0])
             .collect::<Vec<_>>(),
-        [3.0, 12.0, 12.0]
+        // Raw scores 0.25, 1 and 1 around their mean of 0.75.
+        [-12.0, 6.0, 6.0]
     );
     assert!(result
         .stats

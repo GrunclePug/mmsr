@@ -40,7 +40,7 @@ const NATIVE_CACHE_CAPACITY: usize = 4;
 const TEXT_SCORE_CACHE_CAPACITY: usize = 4;
 const NATIVE_ERROR_TTL: Duration = Duration::from_secs(3);
 const EXPLICIT_PATH_LIMIT: usize = 128;
-pub(crate) const HYBRID_SEMANTIC_WEIGHT: f32 = 0.85;
+const HYBRID_SEMANTIC_WEIGHT: f32 = 0.85;
 const MIB: u64 = 1024 * 1024;
 const DAEMON_GPU_HEADROOM_MIB: u64 = 2048;
 /// Host capability advertising the resource-aware lease scheduler.
@@ -1063,8 +1063,35 @@ struct TextScoreKey {
     revision: u64,
 }
 
+/// How the daemon scores a query.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NativeMode {
+    /// Blends filename and text matches with embedding similarity.
+    Hybrid,
+    /// Embedding similarity alone.
+    Semantic,
+}
+
+impl NativeMode {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Hybrid => "hybrid",
+            Self::Semantic => "semantic",
+        }
+    }
+
+    /// The weight the daemon gives a hit with no lexical match.
+    pub fn semantic_weight(self) -> f32 {
+        match self {
+            Self::Hybrid => HYBRID_SEMANTIC_WEIGHT,
+            Self::Semantic => 1.0,
+        }
+    }
+}
+
 struct NativeSearchCache {
     text: String,
+    mode: NativeMode,
     paths: Vec<SearchPath>,
     revision: u64,
     result: std::result::Result<Arc<NativeSearch>, String>,
@@ -1109,6 +1136,12 @@ impl NativeSearch {
             }
         }
     }
+}
+
+#[derive(Deserialize)]
+struct SearchResponse {
+    mode: Option<String>,
+    hits: Vec<SearchHit>,
 }
 
 #[derive(Deserialize)]
@@ -1938,17 +1971,19 @@ impl Daemon {
         text: &str,
         paths: &[SearchPath],
         revision: u64,
+        mode: NativeMode,
     ) -> Result<Arc<NativeSearch>> {
         let mut query = lock_cancellable(&self.query, || scope.check())?;
         let now = Instant::now();
         query
             .native
             .retain(|cache| cache.expires.is_none_or(|due| now < due));
-        if let Some(cache) = query
-            .native
-            .iter()
-            .find(|cache| cache.text == text && cache.revision == revision && cache.paths == paths)
-        {
+        if let Some(cache) = query.native.iter().find(|cache| {
+            cache.text == text
+                && cache.mode == mode
+                && cache.revision == revision
+                && cache.paths == paths
+        }) {
             return cache.result.clone().map_err(anyhow::Error::msg);
         }
         let mut native = NativeSearch::default();
@@ -1956,7 +1991,7 @@ impl Daemon {
             Ok(mut connection) => {
                 query.refresh(&mut connection);
                 let result = connection.wire(scope).with_timeout(QUERY_TIMEOUT, |wire| {
-                    self.search_with_wire(wire, ctx, text, paths, &mut native)
+                    self.search_with_wire(wire, ctx, text, paths, mode, &mut native)
                 });
                 if !connection.desynced
                     && (result.is_ok() || result.as_ref().is_err_and(can_reuse_connection))
@@ -1982,6 +2017,7 @@ impl Daemon {
         }
         query.native.push_back(NativeSearchCache {
             text: text.to_owned(),
+            mode,
             paths: paths.to_vec(),
             revision,
             result: result.clone(),
@@ -1996,6 +2032,7 @@ impl Daemon {
         ctx: &PluginContext,
         text: &str,
         paths: &[SearchPath],
+        mode: NativeMode,
         result: &mut NativeSearch,
     ) -> Result<()> {
         let roots: BTreeSet<_> = paths
@@ -2005,14 +2042,16 @@ impl Daemon {
         if !roots.is_empty() && wire.connection.root_search {
             let roots: Vec<_> = roots.into_iter().collect();
             let response = self.inference(wire, ctx, 1, true, |wire, device| {
-                wire.search_roots(text, &roots, device)
+                wire.search_roots(text, &roots, mode, device)
             });
-            if let Some(hits) = wire.search_response(response, false)? {
+            if let Some(hits) = wire.search_response(response, false)?.flatten() {
                 result.roots.extend(roots.into_iter().map(str::to_owned));
                 result.add(hits, 1.0, false);
             }
         }
-        if !wire.is_v2() || !wire.connection.path_search {
+        // search_paths always blends in lexical matches. The caller's own cosine
+        // scores cover explicit paths when it wants similarity alone.
+        if mode == NativeMode::Semantic || !wire.is_v2() || !wire.connection.path_search {
             return Ok(());
         }
         let explicit: BTreeSet<_> = paths
@@ -3210,16 +3249,38 @@ impl Wire<'_, '_> {
         header.decode()
     }
 
+    /// Returns `None` when the daemon predates semantic searches, whether it
+    /// rejects the mode or ignores it and blends the scores anyway.
     fn search_roots(
         &mut self,
         query: &str,
         roots: &[&str],
+        mode: NativeMode,
         device: &str,
-    ) -> Result<Vec<SearchHit>> {
-        self.search_hits(json!({
-            "cmd": "search", "mode": "hybrid", "query": query, "roots": roots,
+    ) -> Result<Option<Vec<SearchHit>>> {
+        let response = self.search_hits(json!({
+            "cmd": "search", "mode": mode.name(), "query": query, "roots": roots,
             "limit": NATIVE_HIT_LIMIT, "pool": "mean", "device": device
-        }))
+        }));
+        if mode == NativeMode::Hybrid {
+            return Ok(Some(response?.hits));
+        }
+        match response {
+            Ok(response) => {
+                Ok((response.mode.as_deref() == Some(mode.name())).then_some(response.hits))
+            }
+            Err(error)
+                if error.downcast_ref::<RemoteError>().is_some_and(|error| {
+                    matches!(
+                        error.code.as_str(),
+                        "invalid_search_mode" | "invalid_request"
+                    )
+                }) =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     fn search_paths(
@@ -3232,25 +3293,18 @@ impl Wire<'_, '_> {
             "cmd": "search_paths", "query": query, "paths": paths, "top_k": NATIVE_HIT_LIMIT,
             "persist": false, "pool": "mean", "device": device
         }))
+        .map(|response| response.hits)
     }
 
-    fn search_hits(&mut self, request: Value) -> Result<Vec<SearchHit>> {
-        #[derive(Deserialize)]
-        struct Response {
-            hits: Vec<SearchHit>,
-        }
+    fn search_hits(&mut self, request: Value) -> Result<SearchResponse> {
         let header = self.request(request)?;
         header.status()?;
-        Ok(header.decode::<Response>()?.hits)
+        header.decode()
     }
 
-    fn search_response(
-        &mut self,
-        response: Result<Vec<SearchHit>>,
-        path_search: bool,
-    ) -> Result<Option<Vec<SearchHit>>> {
+    fn search_response<T>(&mut self, response: Result<T>, path_search: bool) -> Result<Option<T>> {
         match response {
-            Ok(hits) => Ok(Some(hits)),
+            Ok(response) => Ok(Some(response)),
             Err(error)
                 if error
                     .downcast_ref::<RemoteError>()
