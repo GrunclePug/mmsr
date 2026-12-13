@@ -729,7 +729,7 @@ fn spawn_switch_tray(tray: &mut ChildSpawnerCommands) {
     row(tray, 10.0).with_children(|row| {
         spawn_segmented(
             row,
-            &["PCA 3D", "Pick PCs", "Text Axes"],
+            &["t-SNE 3D", "PCA 3D", "Text Axes"],
             HudSegmented {
                 selected: 2,
                 accent: HudAccent::Hardware,

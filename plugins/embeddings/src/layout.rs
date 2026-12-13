@@ -183,7 +183,6 @@ struct CachedEmbeddingFrame {
     manifold: Option<Arc<Manifold>>,
     projection_mode: String,
     controls_scale: f64,
-    pca_frame: Option<Arc<PcaFrame>>,
     cohort_mean: Vec<f64>,
     axis_specs: [AxisInverseSpec; 3],
     axis_labels: [Option<String>; 3],
@@ -214,6 +213,7 @@ struct AxisPoleSpec {
 #[derive(Clone)]
 enum AxisInverseSpec {
     Pc {
+        index: usize,
         vector: Vec<f64>,
         mean_dot: f64,
         factor: f64,
@@ -264,6 +264,7 @@ impl AxisInverseSpec {
                 vector,
                 mean_dot: offset,
                 factor,
+                ..
             }
             | Self::TextLinear {
                 vector,
@@ -929,7 +930,7 @@ fn project(
     let native_search_active = false;
 
     let native_rows = native_poles.as_ref().map(|poles| &poles.rows);
-    let mut calibration = if !matches!(controls.mode, Mode::Pick | Mode::Text) {
+    let mut calibration = if controls.mode != Mode::Text {
         [AxisCalibration::default(); 3]
     } else {
         // Points keep their place within a frame, so a fitted frame calibrates
@@ -1554,7 +1555,6 @@ fn frame_id(params: &LayoutProjectParams, fit: Option<&Fitted>, controls: &Contr
 }
 
 struct ProjectionAxes<'a> {
-    mode: Mode,
     frame: Option<&'a PcaFrame>,
     source: [ProjectionAxis<'a>; 3],
     labels: [Option<String>; 3],
@@ -1637,7 +1637,6 @@ impl<'a> ProjectionAxes<'a> {
             }
         });
         Self {
-            mode: controls.mode,
             frame,
             source,
             labels,
@@ -1665,15 +1664,11 @@ impl<'a> ProjectionAxes<'a> {
                 .any(|source| matches!(source, ProjectionAxis::Pc(_)))
         }) {
             let values = vector.to_f64();
-            components = if !matches!(self.mode, Mode::Pick | Mode::Text) {
-                frame.transform_3d(&values)?
-            } else {
-                let indices = self.source.map(|source| match source {
-                    ProjectionAxis::Pc(index) => index,
-                    _ => 0,
-                });
-                frame.transform_selected_axes(&values, indices)?
-            };
+            let indices = self.source.map(|source| match source {
+                ProjectionAxis::Pc(index) => index,
+                _ => 0,
+            });
+            components = frame.transform_selected_axes(&values, indices)?;
         }
         Ok(std::array::from_fn(|axis| match self.source[axis] {
             ProjectionAxis::Pc(_) => Some(components[axis]),
@@ -1869,6 +1864,7 @@ fn build_cached_embedding_frame(
                         let mean_dot = dot_f64(&vector, &pca.mean);
                         let factor = pca.scale * calibration[axis].gain(controls.scale);
                         return AxisInverseSpec::Pc {
+                            index: pc,
                             vector,
                             mean_dot,
                             factor,
@@ -1976,7 +1972,6 @@ fn build_cached_embedding_frame(
         "search_place"
     } else {
         match controls.mode {
-            Mode::Pick => "pick",
             Mode::Text => "text",
             mode => mode
                 .manifold_method()
@@ -1998,7 +1993,6 @@ fn build_cached_embedding_frame(
         manifold: None,
         projection_mode,
         controls_scale: controls.scale,
-        pca_frame,
         cohort_mean,
         axis_specs,
         axis_labels: labels.clone(),
@@ -2132,44 +2126,21 @@ fn unproject_cached_frame(
         (NullspacePrior::CohortMean, frame.cohort_mean.clone())
     };
 
-    // 3. Solve linear constraints with exact sphere-constrained unit-vector projection!
-    // Guard against f32 overflow on `query_pos / controls_scale`: fall through to the pure f64 solver.
-    let unscaled_pca = frame.pca_frame.as_ref().and_then(|pca| {
-        if frame.projection_mode == "pca"
-            && nullspace_prior_used == NullspacePrior::CohortMean
-            && frame.controls_scale.abs() > 1e-12
-        {
-            let unscaled = [
-                (f64::from(query_pos[0]) / frame.controls_scale) as f32,
-                (f64::from(query_pos[1]) / frame.controls_scale) as f32,
-                (f64::from(query_pos[2]) / frame.controls_scale) as f32,
-            ];
-            unscaled
-                .iter()
-                .all(|v| v.is_finite())
-                .then_some((pca, unscaled))
-        } else {
-            None
+    // 3. Solve linear constraints with exact sphere-constrained unit-vector projection.
+    let mut built: Vec<(Vec<f64>, f64)> = Vec::with_capacity(3);
+    for (spec, &coord) in frame.axis_specs.iter().zip(&query_pos) {
+        if let Some(pair) = spec.constraint(f64::from(coord)) {
+            built.push(pair);
         }
-    });
-    let inv = if let Some((pca, unscaled)) = unscaled_pca {
-        pca.inverse_transform_3d(unscaled)?
-    } else {
-        let mut built: Vec<(Vec<f64>, f64)> = Vec::with_capacity(3);
-        for (spec, &coord) in frame.axis_specs.iter().zip(&query_pos) {
-            if let Some(pair) = spec.constraint(f64::from(coord)) {
-                built.push(pair);
-            }
-        }
-        let constraints: Vec<LinearConstraint<'_>> = built
-            .iter()
-            .map(|(normal, target)| LinearConstraint {
-                normal: normal.as_slice(),
-                target: *target,
-            })
-            .collect();
-        PcaFrame::solve_linear_constraints(&prior, &constraints, LINEAR_RIDGE)
-    };
+    }
+    let constraints: Vec<LinearConstraint<'_>> = built
+        .iter()
+        .map(|(normal, target)| LinearConstraint {
+            normal: normal.as_slice(),
+            target: *target,
+        })
+        .collect();
+    let inv = PcaFrame::solve_linear_constraints(&prior, &constraints, LINEAR_RIDGE);
 
     // 4. Handle degenerate zero-norm fallback via normalized weighted kNN embedding sum.
     let mut fallback_used = false;
@@ -2217,17 +2188,37 @@ fn unproject_cached_frame(
     };
 
     // 6. Compute hull bounds, feasibility, and confidence.
-    let active_coords = frame
-        .axis_specs
-        .iter()
-        .zip(&query_pos)
-        .filter(|(spec, _)| spec.is_active() || frame.manifold.is_some())
-        .map(|(_, &coord)| f64::from(coord).abs());
     let active_pos_norm = if frame.uses_cube_extent_hull && frame.projection_mode != "pca" {
         // Axes scaled on their own fill a box, corners included.
-        active_coords.fold(0.0, f64::max)
+        frame
+            .axis_specs
+            .iter()
+            .zip(&query_pos)
+            .filter(|(spec, _)| spec.is_active() || frame.manifold.is_some())
+            .map(|(_, &coord)| f64::from(coord).abs())
+            .fold(0.0, f64::max)
     } else {
-        active_coords.map(|coord| coord * coord).sum::<f64>().sqrt()
+        // Count each distinct PC at most once when the same component is
+        // selected on multiple axes, keeping the largest magnitude for it.
+        let mut seen_pcs: Vec<(usize, f64)> = Vec::with_capacity(3);
+        let mut other_sq = 0.0_f64;
+        for (spec, &coord) in frame.axis_specs.iter().zip(&query_pos) {
+            if !spec.is_active() && frame.manifold.is_none() {
+                continue;
+            }
+            let mag = f64::from(coord).abs();
+            if let AxisInverseSpec::Pc { index, .. } = *spec {
+                if let Some((_, best)) = seen_pcs.iter_mut().find(|(pc, _)| *pc == index) {
+                    *best = best.max(mag);
+                } else {
+                    seen_pcs.push((index, mag));
+                }
+            } else {
+                other_sq += mag * mag;
+            }
+        }
+        let pc_sq: f64 = seen_pcs.iter().map(|(_, mag)| mag * mag).sum();
+        (pc_sq + other_sq).sqrt()
     };
     let hull_limit = if frame.uses_cube_extent_hull {
         frame.controls_scale.abs() * CUBE_EXTENT * 1.15

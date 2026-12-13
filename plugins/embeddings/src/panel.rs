@@ -9,12 +9,11 @@ use spatial_sdk::api::{
 use crate::manifold::Fitting;
 use crate::spaces::{SpaceMix, StoredSpace};
 
-const MODES: [(&str, &str); 6] = [
+const MODES: [(&str, &str); 5] = [
     ("tsne_3d", "t-SNE 3D"),
     ("umap_3d", "UMAP 3D"),
     ("pacmap_3d", "PaCMAP 3D"),
     ("pca_3d", "PCA 3D"),
-    ("pick_components", "Pick PCs"),
     ("text_axes", "Text Axes"),
 ];
 const SEARCH_MODES: [(&str, &str); 3] = [
@@ -35,7 +34,6 @@ pub(crate) enum Mode {
     Umap,
     Pacmap,
     Pca,
-    Pick,
     Text,
 }
 
@@ -68,7 +66,7 @@ impl Mode {
             Self::Tsne => ("tsne_perplexity", "Perplexity", 30.0, [2.0, 100.0]),
             Self::Umap => ("umap_neighbors", "Neighbors", 40.0, [2.0, 200.0]),
             Self::Pacmap => ("pacmap_neighbors", "Neighbors", 15.0, [2.0, 100.0]),
-            Self::Pca | Self::Pick | Self::Text => return None,
+            Self::Pca | Self::Text => return None,
         };
         Some(Neighborhood {
             id,
@@ -240,8 +238,7 @@ impl Controls {
             "" | "tsne_3d" => fitted(Mode::Tsne),
             "umap_3d" => fitted(Mode::Umap),
             "pacmap_3d" => fitted(Mode::Pacmap),
-            "pca_3d" => Mode::Pca,
-            "pick_components" => Mode::Pick,
+            "pca_3d" | "pick_components" => Mode::Pca,
             "text_axes" => Mode::Text,
             other => {
                 error = Some(format!("Unknown layout '{other}'."));
@@ -261,25 +258,25 @@ impl Controls {
         let axes = std::array::from_fn(|axis| {
             let (letter, name, _) = AXES[axis];
             match mode {
-                Mode::Tsne | Mode::Umap | Mode::Pacmap | Mode::Pca => {
+                Mode::Tsne | Mode::Umap | Mode::Pacmap => {
                     Axis::Pc((axis < retained).then_some(axis))
                 }
-                Mode::Pick => {
+                Mode::Pca => {
                     let selected =
                         read_legacy(values, &format!("pc_{letter}"), &format!("{letter}_pc"));
-                    let index = selected
-                        .parse::<usize>()
-                        .ok()
-                        .filter(|&index| index < retained)
-                        .unwrap_or_else(|| {
-                            if retained > 0 && !selected.is_empty() {
-                                error.get_or_insert_with(|| {
-                                    format!("Unavailable {name} component '{selected}'.")
-                                });
-                            }
-                            axis.min(retained.saturating_sub(1))
-                        });
-                    Axis::Pc((retained > 0).then_some(index))
+                    let parsed = selected.parse::<usize>().ok();
+                    if selected.is_empty() || parsed == Some(axis) {
+                        Axis::Pc((axis < retained).then_some(axis))
+                    } else if let Some(index) = parsed.filter(|&index| index < retained) {
+                        Axis::Pc(Some(index))
+                    } else {
+                        if retained > 0 {
+                            error.get_or_insert_with(|| {
+                                format!("Unavailable {name} component '{selected}'.")
+                            });
+                        }
+                        Axis::Pc((axis < retained).then_some(axis))
+                    }
                 }
                 Mode::Text => {
                     let axis_id = format!("text_axis_{letter}");
@@ -377,7 +374,7 @@ impl Controls {
             Mode::Tsne => json!({ "perplexity": self.neighborhood }),
             Mode::Umap => json!({ "n_neighbors": self.neighborhood as u32, "min_dist": 0.25 }),
             Mode::Pacmap => json!({ "n_neighbors": self.neighborhood as u32 }),
-            Mode::Pca | Mode::Pick | Mode::Text => Value::Null,
+            Mode::Pca | Mode::Text => Value::Null,
         }
     }
 
@@ -422,12 +419,15 @@ impl Controls {
                     projection.push(self.manifold_params().to_string());
                     break;
                 }
-                Mode::Pca => break,
-                Mode::Pick => projection.push(read_legacy(
-                    values,
-                    &format!("pc_{letter}"),
-                    &format!("{letter}_pc"),
-                )),
+                Mode::Pca => {
+                    for axis in &self.axes {
+                        match axis {
+                            Axis::Pc(Some(index)) => projection.push(index.to_string()),
+                            _ => projection.push(String::new()),
+                        }
+                    }
+                    break;
+                }
                 Mode::Text => {
                     let read_axis = |part| {
                         read_legacy(
@@ -539,8 +539,8 @@ impl Controls {
             };
             let axis_id = format!("text_axis_{letter}");
             let (select, mut children) = match (self.mode, axis) {
-                (Mode::Tsne | Mode::Umap | Mode::Pacmap | Mode::Pca, _) => continue,
-                (Mode::Pick, axis) => {
+                (Mode::Tsne | Mode::Umap | Mode::Pacmap, _) => continue,
+                (Mode::Pca, axis) => {
                     let current = match axis {
                         Axis::Pc(Some(index)) => index.to_string(),
                         _ => String::new(),
@@ -856,5 +856,44 @@ mod tests {
             let controls = Controls::read(&ControlValues::new(), None, &backend);
             assert_eq!(controls.space_section().is_some(), is_shown);
         }
+    }
+
+    #[test]
+    fn pca_pads_absent_unset_components_and_reports_out_of_range_selection() {
+        let vectors = [[1.0_f64, 0.0, 0.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]];
+        let frame = PcaFrame::fit(
+            spatial_pca::LayoutSpaceId {
+                model_id: "rank2".into(),
+                dim: 3,
+            },
+            &vectors,
+        )
+        .unwrap();
+        assert_eq!(frame.explained_variance_ratio.len(), 2);
+
+        let mut values = ControlValues::new();
+        values.insert("mode".into(), ControlValue::Text("pca_3d".into()));
+        let default = Controls::read(&values, Some(&frame), &Backend::default());
+        assert_eq!(default.error, None);
+        assert!(matches!(default.axes[0], Axis::Pc(Some(0))));
+        assert!(matches!(default.axes[1], Axis::Pc(Some(1))));
+        assert!(matches!(default.axes[2], Axis::Pc(None)));
+
+        values.insert("pc_x".into(), ControlValue::Text("0".into()));
+        values.insert("pc_y".into(), ControlValue::Text("1".into()));
+        values.insert("pc_z".into(), ControlValue::Text("2".into()));
+        let echoed = Controls::read(&values, Some(&frame), &Backend::default());
+        assert_eq!(echoed.error, None);
+        assert!(matches!(echoed.axes[0], Axis::Pc(Some(0))));
+        assert!(matches!(echoed.axes[1], Axis::Pc(Some(1))));
+        assert!(matches!(echoed.axes[2], Axis::Pc(None)));
+
+        values.insert("pc_z".into(), ControlValue::Text("5".into()));
+        let invalid = Controls::read(&values, Some(&frame), &Backend::default());
+        assert_eq!(
+            invalid.error.as_deref(),
+            Some("Unavailable Z component '5'.")
+        );
+        assert!(matches!(invalid.axes[2], Axis::Pc(None)));
     }
 }

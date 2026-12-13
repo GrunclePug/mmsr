@@ -82,7 +82,8 @@ semantic search results across compatible layouts.
   fit is ready. Items that arrive later are placed next to their nearest
   neighbors until the catalog has grown enough to be fitted again, or until you
   press **Refit**.
-- **PCA 3D** and **Pick PCs** show linear components.
+- **PCA 3D** shows linear principal components, with selectable X, Y, and Z
+  components (defaulting to PC1, PC2, and PC3).
 - **Text Axes** gives each axis its own source: prompts, a component, or
   **Examples**. Examples are items listed by path, file name, or ID, separated
   by commas. The axis runs from the negative examples to the positive ones, and

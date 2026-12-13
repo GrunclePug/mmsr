@@ -156,21 +156,30 @@ impl Fixture {
         self.session.result(id)
     }
 
+    fn unproject_with_prior(
+        &mut self,
+        frame: &LayoutProjectResult,
+        position: [f32; 3],
+        nullspace_prior: Option<&str>,
+    ) -> LayoutUnprojectResult {
+        let id = self.id();
+        let mut params = json!({
+            "layout_id": "embeddings", "frame_id": frame.frame_id, "coord_revision": 1,
+            "position_cube": position, "k": 4, "include_embedding": true
+        });
+        if let Some(prior) = nullspace_prior {
+            params["nullspace_prior"] = json!(prior);
+        }
+        self.session.send_request(id, LAYOUT_UNPROJECT, params);
+        self.session.result(id)
+    }
+
     fn unproject(
         &mut self,
         frame: &LayoutProjectResult,
         position: [f32; 3],
     ) -> LayoutUnprojectResult {
-        let id = self.id();
-        self.session.send_request(
-            id,
-            LAYOUT_UNPROJECT,
-            json!({
-                "layout_id": "embeddings", "frame_id": frame.frame_id, "coord_revision": 1,
-                "position_cube": position, "k": 4, "include_embedding": true
-            }),
-        );
-        self.session.result(id)
+        self.unproject_with_prior(frame, position, None)
     }
 }
 
@@ -738,7 +747,10 @@ fn an_older_daemon_keeps_pca_and_hides_what_it_lacks() {
     let default = fixture.project(ITEMS, json!({}), false);
     let mode = widget(&default, "mode").unwrap();
     assert_eq!(mode["value"], "pca_3d");
-    assert_eq!(mode["options"].as_array().unwrap().len(), 3);
+    assert_eq!(mode["options"].as_array().unwrap().len(), 2);
+    for id in ["pc_x", "pc_y", "pc_z"] {
+        assert!(widget(&default, id).is_some(), "{id}");
+    }
     for id in ["space", "tsne_perplexity", "text_instruction"] {
         assert!(widget(&default, id).is_none(), "{id}");
     }
@@ -1227,5 +1239,150 @@ fn an_instruction_reaches_the_axis_prompts_but_not_the_search() {
         let error = fixture.unproject(&searched, at).embedding.unwrap();
         assert!(error.reprojection_error_cube < 1e-2);
     }
+    fixture.session.finish();
+}
+
+#[test]
+fn pca_picks_components_without_jumping_or_per_axis_stretching() {
+    let mut fixture = Fixture::start(&ALL);
+    let default_pca = fixture.project(ITEMS, json!({"mode": "pca_3d"}), false);
+    let mode = widget(&default_pca, "mode").unwrap();
+    let mode_values: Vec<_> = mode["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|opt| opt["value"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        mode_values,
+        ["tsne_3d", "umap_3d", "pacmap_3d", "pca_3d", "text_axes"]
+    );
+    for id in ["pc_x", "pc_y", "pc_z"] {
+        assert!(widget(&default_pca, id).is_some(), "{id}");
+    }
+
+    // Explicit PC1/PC2/PC3 and the legacy "pick_components" mode ID must match
+    // default PCA 3D identically (no coordinate jump and identical frame_id).
+    let explicit_pca = fixture.project(
+        ITEMS,
+        json!({"mode": "pca_3d", "pc_x": "0", "pc_y": "1", "pc_z": "2"}),
+        false,
+    );
+    let legacy_pick = fixture.project(
+        ITEMS,
+        json!({"mode": "pick_components", "pc_x": "0", "pc_y": "1", "pc_z": "2"}),
+        false,
+    );
+    assert_eq!(explicit_pca.frame_id, default_pca.frame_id);
+    assert_eq!(explicit_pca.points, default_pca.points);
+    assert_eq!(legacy_pick.frame_id, default_pca.frame_id);
+    assert_eq!(legacy_pick.points, default_pca.points);
+    assert_eq!(widget(&legacy_pick, "mode").unwrap()["value"], "pca_3d");
+
+    // One isotropic scale applies across all selected PCs so minor components
+    // keep their true relative variance rather than stretching to +-12.
+    let max_abs = |axis: usize| {
+        default_pca
+            .points
+            .iter()
+            .map(|p| p.position[axis].abs())
+            .fold(0.0_f32, f32::max)
+    };
+    assert!(
+        max_abs(2) < 8.0 && max_abs(0) > max_abs(2) * 1.5,
+        "minor PC3 should keep its relative variance scale: max_abs = [{}, {}, {}]",
+        max_abs(0),
+        max_abs(1),
+        max_abs(2),
+    );
+
+    // Heterogeneous Text Axes still calibrate a paired PC axis to +-12.
+    let mixed = fixture.project(
+        ITEMS,
+        json!({
+            "mode": "text_axes",
+            "text_axis_x_neg": "west",
+            "text_axis_x_pos": "east",
+            "text_axis_z_source": "pc:2"
+        }),
+        false,
+    );
+    let mixed_max_z = mixed
+        .points
+        .iter()
+        .map(|p| p.position[2].abs())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        (mixed_max_z - 12.0).abs() < 1e-3,
+        "mixed Text+PC axis should still calibrate to +-12, got {mixed_max_z}"
+    );
+
+    // Swapping PC1 and PC2 swaps X and Y coordinates identically under the
+    // isotropic PCA frame scale (no per-axis stretching to +-12).
+    let swapped = fixture.project(
+        ITEMS,
+        json!({"mode": "pca_3d", "pc_x": "1", "pc_y": "0", "pc_z": "2"}),
+        false,
+    );
+    assert_ne!(swapped.frame_id, default_pca.frame_id);
+    assert!(swapped.axis_labels[0]
+        .as_deref()
+        .unwrap()
+        .starts_with("PC2"));
+    assert!(swapped.axis_labels[1]
+        .as_deref()
+        .unwrap()
+        .starts_with("PC1"));
+    assert!(swapped.axis_labels[2]
+        .as_deref()
+        .unwrap()
+        .starts_with("PC3"));
+    for (base, swap) in default_pca.points.iter().zip(&swapped.points) {
+        assert_eq!(base.item_id, swap.item_id);
+        assert_eq!(swap.position[0], base.position[1]);
+        assert_eq!(swap.position[1], base.position[0]);
+        assert_eq!(swap.position[2], base.position[2]);
+    }
+
+    // Unprojecting swapped and repeated PC layouts stays exact under both
+    // local_knn and cohort_mean priors, and repeated PCs do not inflate hull norm.
+    let repeated = fixture.project(
+        ITEMS,
+        json!({"mode": "pca_3d", "pc_x": "0", "pc_y": "0", "pc_z": "0"}),
+        false,
+    );
+    for (label, layout) in [("swapped", &swapped), ("repeated", &repeated)] {
+        for prior in ["local_knn", "cohort_mean"] {
+            for point in &layout.points {
+                let unprojected = fixture.unproject_with_prior(layout, point.position, Some(prior));
+                let embedding = unprojected.embedding.unwrap();
+                assert_eq!(embedding.projection_mode, "pca");
+                assert!(
+                    embedding.reprojection_error_cube < 1e-3,
+                    "{label}/{prior} item {} reprojection_error_cube = {}",
+                    point.item_id,
+                    embedding.reprojection_error_cube
+                );
+                assert!(
+                    !embedding.out_of_hull,
+                    "{label}/{prior} item {} at {:?} unexpectedly flagged out_of_hull",
+                    point.item_id, point.position
+                );
+            }
+        }
+    }
+
+    // Echoing the host-persisted default picker values ("0", "1", "2") back into
+    // a refit with <= 3 items (rank <= 2) must zero-pad Z instead of erroring.
+    let echoed_controls = json!({
+        "mode": widget(&default_pca, "mode").unwrap()["value"],
+        "pc_x": widget(&default_pca, "pc_x").unwrap()["value"],
+        "pc_y": widget(&default_pca, "pc_y").unwrap()["value"],
+        "pc_z": widget(&default_pca, "pc_z").unwrap()["value"],
+    });
+    let small_refit = fixture.project(3, echoed_controls, true);
+    assert_eq!(small_refit.error, None);
+    assert_eq!(small_refit.points.len(), 3);
+    assert!(small_refit.points.iter().all(|p| p.position[2] == 0.0));
     fixture.session.finish();
 }
