@@ -15,7 +15,10 @@ use std::time::Duration;
 
 #[cfg(unix)]
 use anyhow::ensure;
-use spatial_plugin_protocol::{PluginConfigureParams, PluginHealthResult};
+use spatial_plugin_protocol::{
+    PluginConfigureParams, PluginHealthResult, ResourcePauseParams, ResourcePauseResult,
+    ResourceReclaimParams, ResourceReclaimResult, ResourceResumeParams,
+};
 use spatial_sdk::api::ControlValues;
 use spatial_sdk::{PluginContext, PluginLifecycle, PluginServer, Result};
 
@@ -178,7 +181,17 @@ impl PluginLifecycle for Embeddings {
     }
 
     fn capabilities(&self) -> Vec<String> {
-        vec!["enricher".into(), "layout".into()]
+        let mut caps = vec![
+            "enricher".into(),
+            "layout".into(),
+            "layout_unproject".into(),
+        ];
+        #[cfg(unix)]
+        {
+            caps.push("resource_pause".into());
+            caps.push("resource_reclaim".into());
+        }
+        caps
     }
 
     fn cache_version(&self) -> Option<&str> {
@@ -218,6 +231,50 @@ impl PluginLifecycle for Embeddings {
         #[cfg(not(unix))]
         let message = Some(enricher::UNIX_ONLY.to_owned());
         Ok(PluginHealthResult { ok: true, message })
+    }
+
+    fn on_resource_pause(
+        &self,
+        ctx: &PluginContext,
+        params: ResourcePauseParams,
+    ) -> Result<ResourcePauseResult> {
+        #[cfg(unix)]
+        {
+            self.runtime().daemon.handle_resource_pause(ctx, params)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (ctx, params);
+            Ok(ResourcePauseResult {
+                paused: true,
+                retained_vram_mib: 0,
+                retained_ram_mib: 0,
+                message: None,
+            })
+        }
+    }
+
+    fn on_resource_resume(&self, ctx: &PluginContext, params: ResourceResumeParams) {
+        #[cfg(unix)]
+        self.runtime().daemon.handle_resource_resume(ctx, params);
+        #[cfg(not(unix))]
+        let _ = (ctx, params);
+    }
+
+    fn on_resource_reclaim(
+        &self,
+        ctx: &PluginContext,
+        params: ResourceReclaimParams,
+    ) -> Result<ResourceReclaimResult> {
+        #[cfg(unix)]
+        {
+            self.runtime().daemon.handle_resource_reclaim(ctx, params)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (ctx, params);
+            Ok(ResourceReclaimResult::default())
+        }
     }
 }
 

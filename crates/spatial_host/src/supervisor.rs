@@ -13,23 +13,36 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use spatial_api::{
-    ActionJobState, ActionJobStatus, ControlValues, PluginLogsResponse, PluginPreviewRequest,
-    PluginPreviewResponse, PluginStatus, PluginsListResponse,
+    ActionJobState, ActionJobStatus, ControlPanel, ControlValues, PluginLogsResponse,
+    PluginPreviewRequest, PluginPreviewResponse, PluginStatus, PluginsListResponse,
+    CAPABILITY_REACTIVE_SESSIONS_V1, CAPABILITY_RESOURCE_SCHEDULER_V1,
 };
 use spatial_plugin_protocol::content::{methods::*, ActionUpdate};
 use spatial_plugin_protocol::{
-    CancelParams, CatalogSnapshotParams, ContentStamp, FrameKind, HttpMethod, MemoryReservation,
-    PluginActivityNotice, PluginConfigureParams, PluginHealthResult, PluginHelloParams,
-    PluginHelloResult, PluginsConfig, PluginsLockfile, RpcError, RpcId, RpcMessage,
-    RpcNotification, RpcRequest, RpcResponse, SourceIngestParams, SourceItemsBatchParams,
-    PROTOCOL_VERSION,
+    valid_channel_name, CancelParams, CatalogSnapshotParams, ChannelEventParams,
+    ChannelPublishParams, ChannelPublishResult, ContentStamp, EnsureLocalSourceParams, FrameKind,
+    HostUnprojectParams, HttpMethod, MemoryReservation, PluginActivityNotice,
+    PluginConfigPanelParams, PluginConfigureParams, PluginHealthResult, PluginHelloParams,
+    PluginHelloResult, PluginsConfig, PluginsLockfile, ReactivePanelUpdateParams,
+    ResourceAcquireParams, ResourcePauseResult, ResourceQueryParams, ResourceReclaimResult,
+    ResourceReleaseParams, ResourceRenewParams, ResourceUpdateParams, RpcError, RpcId, RpcMessage,
+    RpcNotification, RpcRequest, RpcResponse, SessionPointsRemoveParams, SessionPointsUpsertParams,
+    SourceIngestParams, SourceItemsBatchParams, PLUGIN_CAPABILITY_CONFIG_PANEL,
+    PLUGIN_CAPABILITY_RESOURCE_PAUSE, PLUGIN_CAPABILITY_RESOURCE_RECLAIM, PROTOCOL_VERSION,
 };
 
 use crate::catalog::{approved_path, Attachments};
 use crate::registry::Registry;
+use crate::resources::{
+    AcquireCaller, AcquireOutcome, BrokerAction, HOST_SCHEDULER_ACTIVITY_ID,
+    RECLAIM_TIMEOUT_COOLDOWN,
+};
+use crate::scheduler::Scheduler;
 use crate::session::CatalogReader;
 use crate::transport::{self, Event as TransportEvent, Packet, Process};
+use crate::viewer_modules::ViewerModuleCache;
 use crate::wake::Wake;
 
 pub use crate::registry::{Plugin, PluginChange};
@@ -43,6 +56,11 @@ const MAX_LOG_LINES: usize = 500;
 const MAX_FILE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_QUEUED_CALLS: usize = 128;
 const MAX_IN_FLIGHT: usize = 64;
+const MAX_OUTBOUND_PACKETS: usize = 256;
+const MAX_CHANNEL_PAYLOAD_BYTES: usize = 64 * 1024;
+const CHANNEL_RATE_LIMIT_PER_SEC: usize = 64;
+const CHANNEL_BOUNCE_LIMIT: usize = 16;
+const CHANNEL_BOUNCE_WINDOW: Duration = Duration::from_millis(500);
 
 pub type SourceReadRoots = Arc<RwLock<BTreeMap<String, Vec<PathBuf>>>>;
 
@@ -127,6 +145,10 @@ pub enum Failure {
     Unavailable(String),
     NotEnabled(String),
     Rejected(String),
+    Protocol {
+        code: i64,
+        message: String,
+    },
     MethodNotFound(String),
     /// The plugin's reply would exceed the frame size limit.
     ResponseTooLarge(String),
@@ -141,6 +163,9 @@ impl fmt::Display for Failure {
             | Self::Unavailable(reason)
             | Self::NotEnabled(reason)
             | Self::Rejected(reason)
+            | Self::Protocol {
+                message: reason, ..
+            }
             | Self::MethodNotFound(reason)
             | Self::ResponseTooLarge(reason) => f.write_str(reason),
             Self::TimedOut => f.write_str("Plugin request timed out"),
@@ -259,8 +284,12 @@ type CommitLock = Box<
 enum Command {
     Stop,
     Plugins(mpsc::Sender<Vec<Plugin>>),
+    PluginsWithRev(mpsc::Sender<(u64, Vec<Plugin>)>),
     HttpRoute(HttpMethod, String, mpsc::Sender<Option<String>>),
     AttachCatalog(CatalogReader),
+    AttachScheduler(Scheduler),
+    AttachViewerCache(Arc<ViewerModuleCache>),
+    DrainBroker,
     Bundled(mpsc::Sender<Vec<Plugin>>),
     Subscribe(u64, SyncSender<Event>, Wake),
     Unsubscribe(u64),
@@ -271,6 +300,8 @@ enum Command {
         mpsc::Sender<Result<PublishOutcome>>,
     ),
     Call(String, Call),
+    Notify(String, String, Value),
+    HostRpcReady(String, u64, RpcResponse),
     ViewerPresence(u64, bool),
     YieldAck(u64, String, u64, u64),
     Cancel(String, u64),
@@ -334,7 +365,10 @@ enum Reply {
     User(mpsc::Sender<CallResult>, Option<Wake>),
     Hello,
     Configure,
+    ConfigPanel { config_rev: u64 },
     Health,
+    ResourceReclaim { worker_gen: u64, gpu_index: u16 },
+    ResourcePause { worker_gen: u64, seq: u64 },
 }
 
 struct InFlight {
@@ -357,6 +391,8 @@ struct Worker {
 struct Active {
     process: Process,
     writer: Option<SyncSender<Packet>>,
+    outbound_packets: VecDeque<Packet>,
+    capabilities: BTreeSet<String>,
     ready: bool,
     configured_rev: Option<u64>,
     in_flight_config_rev: Option<u64>,
@@ -393,6 +429,9 @@ impl YieldWait {
 struct Actor {
     registry: Registry,
     catalog: Option<CatalogReader>,
+    scheduler: Option<Scheduler>,
+    broker_wake: Option<Wake>,
+    viewer_cache: Option<Arc<ViewerModuleCache>>,
     workers: BTreeMap<String, Worker>,
     listeners: BTreeMap<u64, (SyncSender<Event>, Wake)>,
     sources: BTreeMap<u64, SourceListener>,
@@ -402,6 +441,8 @@ struct Actor {
     pending_activities: BTreeMap<(u64, String), PluginActivityNotice>,
     viewers: BTreeSet<u64>,
     yield_waits: BTreeMap<String, YieldWait>,
+    channel_publish_windows: BTreeMap<String, VecDeque<Instant>>,
+    channel_hop_windows: BTreeMap<(String, String), VecDeque<Instant>>,
     tx: SyncSender<Command>,
     next_id: u64,
     plugins_rev: Arc<AtomicU64>,
@@ -446,6 +487,12 @@ impl Supervisor {
         rx.recv().context("Supervisor stopped")
     }
 
+    pub(crate) fn plugins_with_rev(&self) -> Result<(u64, Vec<Plugin>)> {
+        let (tx, rx) = mpsc::channel();
+        self.send(Command::PluginsWithRev(tx))?;
+        rx.recv().context("Supervisor stopped")
+    }
+
     pub(crate) fn http_route(&self, method: HttpMethod, path: &str) -> Result<Option<String>> {
         let (tx, rx) = mpsc::channel();
         self.send(Command::HttpRoute(method, path.to_owned(), tx))?;
@@ -454,6 +501,35 @@ impl Supervisor {
 
     pub(crate) fn attach_catalog(&self, catalog: CatalogReader) -> Result<()> {
         self.send(Command::AttachCatalog(catalog))
+    }
+
+    pub(crate) fn attach_scheduler(&self, scheduler: Scheduler) -> Result<()> {
+        self.send(Command::AttachScheduler(scheduler))
+    }
+
+    pub(crate) fn attach_viewer_cache(&self, cache: Arc<ViewerModuleCache>) -> Result<()> {
+        self.send(Command::AttachViewerCache(cache))
+    }
+
+    pub(crate) fn notify(&self, plugin: &str, method: &str, params: &impl Serialize) -> Result<()> {
+        self.send(Command::Notify(
+            plugin.into(),
+            method.into(),
+            serde_json::to_value(params)?,
+        ))
+    }
+
+    pub(crate) fn send_host_rpc_reply(
+        &self,
+        plugin_id: &str,
+        worker_gen: u64,
+        response: RpcResponse,
+    ) {
+        let _ = self.send(Command::HostRpcReady(
+            plugin_id.into(),
+            worker_gen,
+            response,
+        ));
     }
 
     /// The bundled copies of the `builtin:` plugins, including those an
@@ -673,7 +749,7 @@ impl Default for CallOptions {
 
 impl Actor {
     fn new(registry: Registry, tx: SyncSender<Command>) -> Self {
-        Self {
+        let mut actor = Self {
             workers: registry
                 .plugins
                 .keys()
@@ -692,6 +768,9 @@ impl Actor {
                 .collect(),
             registry,
             catalog: None,
+            scheduler: None,
+            broker_wake: None,
+            viewer_cache: None,
             listeners: BTreeMap::new(),
             sources: BTreeMap::new(),
             action_listeners: BTreeMap::new(),
@@ -700,9 +779,82 @@ impl Actor {
             pending_activities: BTreeMap::new(),
             viewers: BTreeSet::new(),
             yield_waits: BTreeMap::new(),
+            channel_publish_windows: BTreeMap::new(),
+            channel_hop_windows: BTreeMap::new(),
             tx,
             next_id: u64::MAX,
             plugins_rev: Arc::new(AtomicU64::new(1)),
+        };
+        actor.sync_all_viewer_modules();
+        actor
+    }
+
+    fn sync_all_viewer_modules(&mut self) {
+        let ids: Vec<String> = self.registry.plugins.keys().cloned().collect();
+        for id in ids {
+            self.sync_viewer_modules_for(&id);
+        }
+    }
+
+    fn sync_viewer_modules_for(&mut self, id: &str) {
+        let Some(plugin) = self.registry.plugins.get(id).cloned() else {
+            self.registry.viewer_module_summaries.remove(id);
+            return;
+        };
+        let has_worker = plugin.manifest.has_host_worker();
+        if plugin.manifest.viewer_modules.is_empty() {
+            self.registry.viewer_module_summaries.remove(id);
+            if !has_worker {
+                let entry = self.registry.plugins.get_mut(id).expect("known plugin");
+                if !entry.enabled {
+                    entry.status = PluginStatus::Disabled;
+                    entry.message = None;
+                } else {
+                    entry.status = PluginStatus::Error;
+                    entry.message =
+                        Some("Plugin declares neither a host worker nor viewer modules".into());
+                }
+            }
+            return;
+        }
+        if !plugin.enabled {
+            self.registry.viewer_module_summaries.remove(id);
+            if !has_worker {
+                let entry = self.registry.plugins.get_mut(id).expect("known plugin");
+                entry.status = PluginStatus::Disabled;
+                entry.message = None;
+            }
+            return;
+        }
+        let report = crate::viewer_modules::validate_plugin_modules(&plugin);
+        self.registry
+            .viewer_module_summaries
+            .insert(id.to_owned(), report.summaries);
+        if !has_worker {
+            let error = if !plugin.manifest.supports_current_platform() {
+                Some("Plugin does not support this platform".to_owned())
+            } else if let Some(dep_err) = self.registry.dependency_error(&plugin) {
+                Some(dep_err)
+            } else if !report.errors.is_empty() {
+                Some(
+                    report
+                        .errors
+                        .iter()
+                        .map(|err| format!("{}: {}", err.module_id, err.message))
+                        .collect::<Vec<_>>()
+                        .join("; "),
+                )
+            } else {
+                None
+            };
+            let entry = self.registry.plugins.get_mut(id).expect("known plugin");
+            if let Some(reason) = error {
+                entry.status = PluginStatus::Error;
+                entry.message = Some(reason);
+            } else {
+                entry.status = PluginStatus::Running;
+                entry.message = None;
+            }
         }
     }
 
@@ -797,6 +949,9 @@ impl Actor {
 
     fn bump_plugins_rev(&self) {
         self.plugins_rev.fetch_add(1, Ordering::Release);
+        if let Some(cache) = &self.viewer_cache {
+            cache.invalidate();
+        }
         for (_, wake) in self.listeners.values() {
             wake.wake();
         }
@@ -832,21 +987,35 @@ impl Actor {
                     .then_some((id.clone(), wait.request))
             })
             .collect();
+        let mut host_yield_acked = false;
         for (id, request) in ready {
-            if self.send_yield_ack(&id, request) {
+            if id == HOST_SCHEDULER_ACTIVITY_ID {
+                self.yield_waits.remove(&id);
+                if let Some(scheduler) = self.scheduler.clone() {
+                    scheduler.on_host_yield_ack(request, Instant::now());
+                    host_yield_acked = true;
+                }
+            } else if self.send_yield_ack(&id, request) {
                 self.yield_waits.remove(&id);
             }
+        }
+        if host_yield_acked {
+            self.drain_broker_actions();
         }
     }
 
     fn send_yield_ack(&mut self, id: &str, seq: u64) -> bool {
-        self.packet(
+        self.enqueue_packet(
             id,
-            RpcMessage::Notification(RpcNotification::new("host.yield_ack", json!({"seq": seq}))),
-            0,
-            Vec::new(),
+            Packet {
+                message: RpcMessage::Notification(RpcNotification::new(
+                    "host.yield_ack",
+                    json!({"seq": seq}),
+                )),
+                msg_id: 0,
+                attachments: Vec::new(),
+            },
         )
-        .is_ok()
     }
 
     fn command(&mut self, command: Command) {
@@ -855,10 +1024,34 @@ impl Actor {
             Command::Plugins(reply) => {
                 let _ = reply.send(self.registry.plugins.values().cloned().collect());
             }
+            Command::PluginsWithRev(reply) => {
+                let rev = self.plugins_rev.load(Ordering::Acquire);
+                let _ = reply.send((rev, self.registry.plugins.values().cloned().collect()));
+            }
             Command::HttpRoute(method, path, reply) => {
                 let _ = reply.send(self.registry.http_route(method, &path));
             }
             Command::AttachCatalog(catalog) => self.catalog = Some(catalog),
+            Command::AttachScheduler(scheduler) => {
+                let tx = self.tx.clone();
+                let wake = Wake::new(move || {
+                    let _ = tx.try_send(Command::DrainBroker);
+                });
+                scheduler.register_broker_wake(wake.clone());
+                self.scheduler = Some(scheduler);
+                self.broker_wake = Some(wake);
+                self.drain_broker_actions();
+            }
+            Command::AttachViewerCache(cache) => {
+                cache.invalidate();
+                self.viewer_cache = Some(cache);
+            }
+            Command::DrainBroker => {
+                if let Some(wake) = &self.broker_wake {
+                    wake.clear();
+                }
+                self.drain_broker_actions();
+            }
             Command::Bundled(reply) => {
                 let _ = reply.send(self.registry.bundled().cloned().collect());
             }
@@ -883,6 +1076,7 @@ impl Actor {
                 for ingest in ingests {
                     self.release_source(ingest);
                 }
+                self.flush_activities();
             }
             Command::Admin(op, reply) => {
                 let _ = reply.send(self.admin(op));
@@ -891,6 +1085,35 @@ impl Actor {
                 let _ = reply.send(self.publish_change(change, commit));
             }
             Command::Call(id, call) => self.queue(&id, call),
+            Command::Notify(id, method, params) => {
+                if self.active(&id).is_some_and(|active| active.ready) {
+                    let _ = self.enqueue_packet(
+                        &id,
+                        Packet {
+                            message: RpcMessage::Notification(RpcNotification::new(method, params)),
+                            msg_id: 0,
+                            attachments: Vec::new(),
+                        },
+                    );
+                }
+            }
+            Command::HostRpcReady(id, generation, response) => {
+                if self
+                    .registry
+                    .plugins
+                    .get(&id)
+                    .is_some_and(|plugin| plugin.worker_gen == generation)
+                {
+                    let _ = self.enqueue_packet(
+                        &id,
+                        Packet {
+                            message: RpcMessage::Response(response),
+                            msg_id: 0,
+                            attachments: Vec::new(),
+                        },
+                    );
+                }
+            }
             Command::ListenAction(job, listener) => {
                 self.action_listeners.insert(job, listener);
             }
@@ -906,21 +1129,23 @@ impl Actor {
                 self.flush_activities();
             }
             Command::YieldAck(session, id, generation, request) => {
-                if self
-                    .registry
-                    .plugins
-                    .get(&id)
-                    .is_none_or(|plugin| plugin.worker_gen != generation)
+                if id != HOST_SCHEDULER_ACTIVITY_ID
+                    && self
+                        .registry
+                        .plugins
+                        .get(&id)
+                        .is_none_or(|plugin| plugin.worker_gen != generation)
                 {
                     return;
                 }
                 if let Some(wait) = self.yield_waits.get_mut(&id) {
                     wait.acknowledge(session, request);
                     self.flush_activities();
-                } else if self
-                    .activities
-                    .get(&id)
-                    .is_some_and(|notice| notice.yield_request.is_none())
+                } else if id != HOST_SCHEDULER_ACTIVITY_ID
+                    && self
+                        .activities
+                        .get(&id)
+                        .is_some_and(|notice| notice.yield_request.is_none())
                 {
                     let _ = self.send_yield_ack(&id, request);
                 }
@@ -973,7 +1198,14 @@ impl Actor {
                 {
                     if let Some(active) = self.active(&id) {
                         active.catalog_reads = active.catalog_reads.saturating_sub(1);
-                        let _ = self.packet(&id, RpcMessage::Response(response), 0, Vec::new());
+                        let _ = self.enqueue_packet(
+                            &id,
+                            Packet {
+                                message: RpcMessage::Response(response),
+                                msg_id: 0,
+                                attachments: Vec::new(),
+                            },
+                        );
                     }
                 }
             }
@@ -998,7 +1230,7 @@ impl Actor {
 
     fn admin(&mut self, op: Admin) -> Result<Value> {
         match op {
-            Admin::List => {}
+            Admin::List => return Ok(serde_json::to_value(self.registry.list())?),
             Admin::Preview(request, lock) => {
                 let preview = match lock {
                     Some(lock) => self.registry.preview_locked(request, &lock)?,
@@ -1020,27 +1252,38 @@ impl Actor {
                             .expect("known worker")
                             .crashes
                             .clear();
-                    } else {
+                    } else if self
+                        .registry
+                        .plugins
+                        .get(&affected)
+                        .is_some_and(|plugin| plugin.manifest.has_host_worker())
+                    {
                         self.reset(&affected, "Plugin disabled", false);
                     }
+                    self.sync_viewer_modules_for(&affected);
                 }
             }
             Admin::Restart(id) => {
-                let plugin = self
+                let (enabled, has_worker) = self
                     .registry
                     .plugins
                     .get(&id)
+                    .map(|plugin| (plugin.enabled, plugin.manifest.has_host_worker()))
                     .context("Unknown or non-removable plugin")?;
-                if !plugin.enabled {
+                if !enabled {
                     bail!("Enable the plugin before restarting it")
                 }
-                self.reset(&id, "Plugin restarted", false);
+                if has_worker {
+                    self.reset(&id, "Plugin restarted", false);
+                }
+                self.sync_viewer_modules_for(&id);
             }
             Admin::Config(id, values) => {
                 self.registry.set_config(&id, values)?;
                 if self.active(&id).is_some_and(|active| active.ready) {
                     self.configure(&id);
                 }
+                self.sync_viewer_modules_for(&id);
             }
             Admin::Apply(change) => self.apply(change)?,
             Admin::Logs(id) => {
@@ -1120,10 +1363,13 @@ impl Actor {
             }
         }
         self.registry.apply(&mut change, current)?;
-        self.bump_plugins_rev();
         for id in &change.removes {
             self.workers.remove(id);
             self.activities.remove(id);
+            self.channel_publish_windows.remove(id);
+            if let Some(catalog) = &self.catalog {
+                catalog.invalidate_plugin_approvals(id);
+            }
         }
         for plugin in &change.upserts {
             self.workers
@@ -1136,6 +1382,8 @@ impl Actor {
                     logs: VecDeque::new(),
                 });
         }
+        self.sync_all_viewer_modules();
+        self.bump_plugins_rev();
         Ok(())
     }
 
@@ -1160,9 +1408,17 @@ impl Actor {
     }
 
     fn tick(&mut self, now: Instant) {
+        if let Some(wake) = &self.broker_wake {
+            wake.clear();
+        }
+        if let Some(scheduler) = self.scheduler.clone() {
+            scheduler.expire_leases(now);
+        }
+        self.drain_broker_actions();
         self.flush_activities();
         self.flush_source_releases();
         self.flush_sources();
+        self.prune_channel_windows(now);
         let pending: Vec<_> = self
             .sources
             .iter()
@@ -1174,7 +1430,8 @@ impl Actor {
         }
         let ids: Vec<_> = self.workers.keys().cloned().collect();
         for id in ids {
-            if !self.registry.plugins[&id].enabled {
+            let plugin = &self.registry.plugins[&id];
+            if !plugin.enabled || !plugin.manifest.has_host_worker() {
                 continue;
             }
             if self.active(&id).is_none() {
@@ -1183,6 +1440,7 @@ impl Actor {
                 }
                 continue;
             }
+            self.flush_outbound_packets(&id);
             let active = self.active(&id).expect("active plugin");
             let exit = match active.process.exited() {
                 Ok(Some(status)) => Some(format!("Plugin exited with {status}")),
@@ -1196,19 +1454,70 @@ impl Actor {
                 self.reset(&id, &reason, true);
                 continue;
             }
-            let expired: Vec<_> = active
-                .in_flight
-                .iter()
-                .filter(|(_, call)| {
-                    now >= call.deadline
-                        || (!call.cancelled && call.abandoned.load(Ordering::Acquire))
-                })
-                .map(|(&id, call)| (id, call.cancelled))
-                .collect();
+            let mut pause_timeouts = Vec::new();
+            let mut reclaim_timeouts = Vec::new();
+            let mut expired = Vec::new();
+            for (&req_id, call) in &active.in_flight {
+                let due = now >= call.deadline
+                    || (!call.cancelled && call.abandoned.load(Ordering::Acquire));
+                if !due {
+                    continue;
+                }
+                match &call.reply {
+                    Reply::ResourcePause { worker_gen, seq } => {
+                        pause_timeouts.push((req_id, *worker_gen, *seq));
+                    }
+                    Reply::ResourceReclaim {
+                        worker_gen,
+                        gpu_index,
+                    } => {
+                        reclaim_timeouts.push((req_id, *worker_gen, *gpu_index));
+                    }
+                    _ => expired.push((req_id, call.cancelled)),
+                }
+            }
+            for (req_id, worker_gen, seq) in pause_timeouts {
+                if let Some(active) = self.active(&id) {
+                    active.in_flight.remove(&req_id);
+                }
+                if let Some(scheduler) = self.scheduler.clone() {
+                    scheduler.fail_pause(
+                        &id,
+                        worker_gen,
+                        seq,
+                        "Plugin failed to pause GPU resources within deadline".into(),
+                    );
+                }
+                self.drain_broker_actions();
+            }
+            for (req_id, worker_gen, gpu_index) in reclaim_timeouts {
+                if let Some(active) = self.active(&id) {
+                    active.in_flight.remove(&req_id);
+                }
+                let params = CancelParams {
+                    request_id: RpcId::Number(req_id),
+                };
+                let _ = self.enqueue_packet(
+                    &id,
+                    Packet {
+                        message: RpcMessage::Notification(RpcNotification::new(
+                            CANCEL_REQUEST,
+                            json!(params),
+                        )),
+                        msg_id: 0,
+                        attachments: Vec::new(),
+                    },
+                );
+                self.fail_reclaim(&id, worker_gen, gpu_index, "Plugin reclaim timed out");
+            }
+            if self.active(&id).is_none() {
+                continue;
+            }
             if expired.iter().any(|(_, cancelled)| *cancelled) {
                 self.reset(&id, "Plugin did not respond to cancellation", true);
                 continue;
             }
+            let active = self.active(&id).expect("active plugin");
             let check = active.ready && now >= active.next_check;
             if check {
                 active.next_check = now + HEALTH_INTERVAL;
@@ -1221,6 +1530,7 @@ impl Actor {
             }
             self.pump(&id);
         }
+        self.drain_broker_actions();
     }
 
     fn start(&mut self, id: &str) {
@@ -1254,6 +1564,8 @@ impl Actor {
                 worker.active = Some(Active {
                     process,
                     writer: None,
+                    outbound_packets: VecDeque::new(),
+                    capabilities: BTreeSet::new(),
                     ready: false,
                     configured_rev: None,
                     in_flight_config_rev: None,
@@ -1367,7 +1679,14 @@ impl Actor {
                 report(call.reply, Err(Failure::Unavailable(reason.into())));
             }
         }
+        if !self.registry.plugins[id].enabled {
+            self.registry.dynamic_config_panels.remove(id);
+        }
         self.bump_plugins_rev();
+        if let Some(scheduler) = self.scheduler.clone() {
+            scheduler.evict_plugin_resources(id, generation, now);
+        }
+        self.drain_broker_actions();
         self.broadcast(Event::Restarted {
             plugin_id: id.into(),
             generation,
@@ -1376,16 +1695,29 @@ impl Actor {
     }
 
     fn queue(&mut self, id: &str, call: Call) {
-        if !self
-            .registry
-            .plugins
-            .get(id)
-            .is_some_and(|plugin| plugin.enabled)
-        {
+        let Some(plugin) = self.registry.plugins.get(id) else {
             report(
                 call.reply,
                 Err(Failure::NotEnabled(format!(
                     "Plugin {id} is unknown or disabled"
+                ))),
+            );
+            return;
+        };
+        if !plugin.enabled {
+            report(
+                call.reply,
+                Err(Failure::NotEnabled(format!(
+                    "Plugin {id} is unknown or disabled"
+                ))),
+            );
+            return;
+        }
+        if !plugin.manifest.has_host_worker() {
+            report(
+                call.reply,
+                Err(Failure::Unavailable(format!(
+                    "Plugin {id} has no host worker"
                 ))),
             );
             return;
@@ -1403,6 +1735,7 @@ impl Actor {
     }
 
     fn pump(&mut self, id: &str) {
+        self.flush_outbound_packets(id);
         loop {
             let worker = self.workers.get_mut(id).expect("known worker");
             let Some(active) = &worker.active else { return };
@@ -1433,6 +1766,17 @@ impl Actor {
     }
 
     fn internal(&mut self, id: &str, method: &str, params: Value, reply: Reply) {
+        self.internal_with_timeout(id, method, params, GRACE, reply);
+    }
+
+    fn internal_with_timeout(
+        &mut self,
+        id: &str,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        reply: Reply,
+    ) {
         let request = self.next_id;
         self.next_id -= 1;
         let waiting = self.send_call(
@@ -1443,7 +1787,7 @@ impl Actor {
                 params,
                 attachments: Vec::new(),
                 grants: Vec::new(),
-                timeout: GRACE,
+                timeout,
                 reply,
                 abandoned: Default::default(),
             },
@@ -1524,6 +1868,56 @@ impl Actor {
         self.active(id)?.writer.as_ref()
     }
 
+    fn enqueue_packet(&mut self, id: &str, packet: Packet) -> bool {
+        self.flush_outbound_packets(id);
+        let Some(active) = self.active(id) else {
+            return false;
+        };
+        if active.outbound_packets.is_empty() {
+            if let Some(writer) = &active.writer {
+                match writer.try_send(packet) {
+                    Ok(()) => return true,
+                    Err(mpsc::TrySendError::Full(packet)) => {
+                        if active.outbound_packets.len() >= MAX_OUTBOUND_PACKETS {
+                            return false;
+                        }
+                        active.outbound_packets.push_back(packet);
+                        return true;
+                    }
+                    Err(mpsc::TrySendError::Disconnected(_)) => return false,
+                }
+            }
+            return false;
+        }
+        if active.outbound_packets.len() >= MAX_OUTBOUND_PACKETS {
+            return false;
+        }
+        active.outbound_packets.push_back(packet);
+        true
+    }
+
+    fn flush_outbound_packets(&mut self, id: &str) {
+        let Some(active) = self.active(id) else {
+            return;
+        };
+        let Some(writer) = active.writer.as_ref() else {
+            return;
+        };
+        while let Some(packet) = active.outbound_packets.pop_front() {
+            match writer.try_send(packet) {
+                Ok(()) => {}
+                Err(mpsc::TrySendError::Full(packet)) => {
+                    active.outbound_packets.push_front(packet);
+                    break;
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => {
+                    active.outbound_packets.clear();
+                    break;
+                }
+            }
+        }
+    }
+
     fn packet(
         &mut self,
         id: &str,
@@ -1590,7 +1984,10 @@ impl Actor {
                     alias: plugin.alias.to_string(),
                     data_dir: plugin.data_dir.to_string_lossy().into(),
                     token: None,
-                    host_capabilities: Vec::new(),
+                    host_capabilities: vec![
+                        CAPABILITY_RESOURCE_SCHEDULER_V1.into(),
+                        CAPABILITY_REACTIVE_SESSIONS_V1.into(),
+                    ],
                 };
                 self.internal(id, PLUGIN_HELLO, json!(params), Reply::Hello);
             }
@@ -1644,22 +2041,32 @@ impl Actor {
                         RpcError::CANCELLED => Failure::Cancelled,
                         RpcError::METHOD_NOT_FOUND => Failure::MethodNotFound(error.message),
                         RpcError::FRAME_TOO_LARGE => Failure::ResponseTooLarge(error.message),
+                        RpcError::PERMISSION_DENIED
+                        | RpcError::STALE_COORD_REVISION
+                        | RpcError::UNPROJECT_UNSUPPORTED
+                        | RpcError::INVALID_SOURCE_PATH
+                        | RpcError::APPROVAL_REQUIRED
+                        | RpcError::FRAME_NOT_CACHED => Failure::Protocol {
+                            code: error.code,
+                            message: error.message,
+                        },
                         _ => Failure::Rejected(error.message),
                     })
                 } else {
                     Ok(response.result.unwrap_or(Value::Null))
                 };
                 match call.reply {
-                    Reply::Hello => {
-                        if result
-                            .and_then(decode::<PluginHelloResult>)
-                            .is_ok_and(|hello| hello.protocol_version == PROTOCOL_VERSION)
-                        {
+                    Reply::Hello => match result.and_then(decode::<PluginHelloResult>) {
+                        Ok(hello) if hello.protocol_version == PROTOCOL_VERSION => {
+                            if let Some(active) = self.active(id) {
+                                active.capabilities = hello.capabilities.into_iter().collect();
+                            }
                             self.configure(id);
-                        } else {
+                        }
+                        _ => {
                             self.reset(id, "Plugin rejected protocol handshake", true);
                         }
-                    }
+                    },
                     Reply::Configure => {
                         let current = self.registry.plugins[id].config_rev;
                         let active = self.active(id).expect("configuring worker");
@@ -1672,12 +2079,89 @@ impl Actor {
                         } else if let Err(error) = result {
                             self.reset(id, &error.to_string(), true);
                         } else if active.configured_rev == Some(current) {
+                            let wants_config_panel =
+                                active.capabilities.contains(PLUGIN_CAPABILITY_CONFIG_PANEL);
                             active.ready = true;
-                            let plugin = self.registry.plugins.get_mut(id).expect("known plugin");
-                            plugin.status = PluginStatus::Running;
-                            plugin.message = None;
+                            let settings = {
+                                let plugin =
+                                    self.registry.plugins.get_mut(id).expect("known plugin");
+                                plugin.status = PluginStatus::Running;
+                                plugin.message = None;
+                                plugin.settings.clone()
+                            };
                             self.bump_plugins_rev();
+                            if wants_config_panel {
+                                self.internal(
+                                    id,
+                                    PLUGIN_CONFIG_PANEL,
+                                    json!(PluginConfigPanelParams { settings }),
+                                    Reply::ConfigPanel {
+                                        config_rev: current,
+                                    },
+                                );
+                            }
                         }
+                    }
+                    Reply::ConfigPanel { config_rev } => {
+                        if self
+                            .registry
+                            .plugins
+                            .get(id)
+                            .is_some_and(|plugin| plugin.config_rev == config_rev)
+                        {
+                            match result.and_then(decode::<ControlPanel>) {
+                                Ok(panel) => {
+                                    self.registry
+                                        .dynamic_config_panels
+                                        .insert(id.to_owned(), panel);
+                                    self.bump_plugins_rev();
+                                }
+                                Err(error) => {
+                                    self.log(id, format!("plugin.config_panel failed: {error}"));
+                                }
+                            }
+                        }
+                    }
+                    Reply::ResourceReclaim {
+                        worker_gen,
+                        gpu_index,
+                    } => {
+                        match result.and_then(decode::<ResourceReclaimResult>) {
+                            Ok(reclaim) => {
+                                if let Some(scheduler) = self.scheduler.clone() {
+                                    scheduler.complete_reclaim(
+                                        id,
+                                        worker_gen,
+                                        gpu_index,
+                                        reclaim,
+                                        Instant::now(),
+                                    );
+                                }
+                            }
+                            Err(error) => {
+                                self.fail_reclaim(id, worker_gen, gpu_index, &error.to_string());
+                            }
+                        }
+                        self.drain_broker_actions();
+                    }
+                    Reply::ResourcePause { worker_gen, seq } => {
+                        if let Some(scheduler) = self.scheduler.clone() {
+                            match result.and_then(decode::<ResourcePauseResult>) {
+                                Ok(paused) => {
+                                    scheduler.complete_pause(
+                                        id,
+                                        worker_gen,
+                                        seq,
+                                        paused,
+                                        Instant::now(),
+                                    );
+                                }
+                                Err(error) => {
+                                    scheduler.fail_pause(id, worker_gen, seq, error.to_string());
+                                }
+                            }
+                        }
+                        self.drain_broker_actions();
                     }
                     Reply::Health => match result.and_then(decode::<PluginHealthResult>) {
                         Ok(health) if self.active(id).is_some_and(|active| active.ready) => {
@@ -1703,22 +2187,49 @@ impl Actor {
             RpcMessage::Notification(note) if note.jsonrpc == "2.0" => {
                 self.notification(id, note, reservation)
             }
-            RpcMessage::Request(request)
-                if request.jsonrpc == "2.0" && request.method == "host.read_item" =>
-            {
-                self.read_item(id, request);
-            }
-            RpcMessage::Request(request)
-                if request.jsonrpc == "2.0" && request.method == HOST_CATALOG_SNAPSHOT =>
-            {
-                self.catalog_snapshot(id, request);
-            }
             RpcMessage::Request(request) if request.jsonrpc == "2.0" => {
-                let response = RpcResponse::err(
-                    request.id,
-                    RpcError::new(RpcError::METHOD_NOT_FOUND, "Unknown host RPC"),
-                );
-                let _ = self.packet(id, RpcMessage::Response(response), 0, Vec::new());
+                match request.method.as_str() {
+                    "host.read_item" => self.read_item(id, request),
+                    HOST_CATALOG_SNAPSHOT => self.catalog_snapshot(id, request),
+                    HOST_RESOURCE_ACQUIRE => self.host_resource_acquire(id, request),
+                    HOST_RESOURCE_UPDATE => self.host_resource_update(id, request),
+                    HOST_RESOURCE_RENEW => self.host_resource_renew(id, request),
+                    HOST_RESOURCE_RELEASE => self.host_resource_release(id, request),
+                    HOST_RESOURCE_QUERY | "host.resource_snapshot" => {
+                        self.host_resource_query(id, request)
+                    }
+                    HOST_UNPROJECT => self.host_unproject(id, request),
+                    HOST_SESSION_POINTS_UPSERT => self.host_session_points_upsert(id, request),
+                    HOST_SESSION_POINTS_REMOVE => self.host_session_points_remove(id, request),
+                    HOST_ENSURE_LOCAL_SOURCE => self.host_ensure_local_source(id, request),
+                    HOST_CHANNEL_PUBLISH => self.host_channel_publish(id, request),
+                    CANCEL_REQUEST => {
+                        let response = RpcResponse::ok(request.id.clone(), Value::Null);
+                        self.handle_plugin_cancel(id, request.params);
+                        let _ = self.enqueue_packet(
+                            id,
+                            Packet {
+                                message: RpcMessage::Response(response),
+                                msg_id: 0,
+                                attachments: Vec::new(),
+                            },
+                        );
+                    }
+                    _ => {
+                        let response = RpcResponse::err(
+                            request.id,
+                            RpcError::new(RpcError::METHOD_NOT_FOUND, "Unknown host RPC"),
+                        );
+                        let _ = self.enqueue_packet(
+                            id,
+                            Packet {
+                                message: RpcMessage::Response(response),
+                                msg_id: 0,
+                                attachments: Vec::new(),
+                            },
+                        );
+                    }
+                }
             }
             _ => {}
         }
@@ -1778,8 +2289,32 @@ impl Actor {
                 }
             }
             PLUGIN_ACTIVITY => {
-                if let Ok(notice) = serde_json::from_value::<PluginActivityNotice>(note.params) {
+                if let Ok(mut notice) = serde_json::from_value::<PluginActivityNotice>(note.params)
+                {
+                    if !self
+                        .registry
+                        .plugins
+                        .get(id)
+                        .is_some_and(|plugin| plugin.manifest.permissions.gpu)
+                    {
+                        if let Some(demand) = &mut notice.resource_demand {
+                            demand.vram_mib = 0;
+                            demand.already_resident_vram_mib = 0;
+                            demand.gpu_exclusive = false;
+                        }
+                    }
                     self.record_activity(id, notice);
+                }
+            }
+            CANCEL_REQUEST => {
+                self.handle_plugin_cancel(id, note.params);
+            }
+            HOST_REACTIVE_PANEL_UPDATE => {
+                if let Ok(params) = serde_json::from_value::<ReactivePanelUpdateParams>(note.params)
+                {
+                    if let Some(catalog) = self.catalog.clone() {
+                        catalog.reactive_panel_update(id.to_owned(), params);
+                    }
                 }
             }
             "plugin.log" => {
@@ -1791,6 +2326,827 @@ impl Actor {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn reply_host_rpc(&mut self, id: &str, response: RpcResponse) {
+        let _ = self.enqueue_packet(
+            id,
+            Packet {
+                message: RpcMessage::Response(response),
+                msg_id: 0,
+                attachments: Vec::new(),
+            },
+        );
+    }
+
+    fn drain_broker_actions(&mut self) {
+        for _ in 0..16 {
+            let Some(actions) = self
+                .scheduler
+                .as_ref()
+                .map(Scheduler::drain_broker_actions)
+                .filter(|actions| !actions.is_empty())
+            else {
+                break;
+            };
+            for action in actions {
+                match action {
+                    BrokerAction::ReplyAcquire {
+                        plugin_id,
+                        worker_gen,
+                        rpc_id,
+                        result,
+                    } => {
+                        if self
+                            .registry
+                            .plugins
+                            .get(&plugin_id)
+                            .is_some_and(|plugin| plugin.worker_gen == worker_gen)
+                        {
+                            self.reply_host_rpc(&plugin_id, RpcResponse::ok(rpc_id, json!(result)));
+                        }
+                    }
+                    BrokerAction::SendReclaim {
+                        plugin_id,
+                        worker_gen,
+                        params,
+                        timeout,
+                    } => {
+                        let can_send = self
+                            .registry
+                            .plugins
+                            .get(&plugin_id)
+                            .is_some_and(|plugin| plugin.worker_gen == worker_gen)
+                            && self.active(&plugin_id).is_some_and(|active| active.ready);
+                        if can_send {
+                            let gpu_index = params.gpu_index;
+                            self.internal_with_timeout(
+                                &plugin_id,
+                                PLUGIN_RESOURCE_RECLAIM,
+                                json!(params),
+                                timeout,
+                                Reply::ResourceReclaim {
+                                    worker_gen,
+                                    gpu_index,
+                                },
+                            );
+                        } else {
+                            self.fail_reclaim(
+                                &plugin_id,
+                                worker_gen,
+                                params.gpu_index,
+                                "Worker unavailable for reclaim",
+                            );
+                        }
+                    }
+                    BrokerAction::SendPause {
+                        plugin_id,
+                        worker_gen,
+                        params,
+                        timeout,
+                    } => {
+                        let can_send = self
+                            .registry
+                            .plugins
+                            .get(&plugin_id)
+                            .is_some_and(|plugin| plugin.worker_gen == worker_gen)
+                            && self.active(&plugin_id).is_some();
+                        if can_send {
+                            let seq = params.seq;
+                            self.internal_with_timeout(
+                                &plugin_id,
+                                PLUGIN_RESOURCE_PAUSE,
+                                json!(params),
+                                timeout,
+                                Reply::ResourcePause { worker_gen, seq },
+                            );
+                        } else if let Some(scheduler) = self.scheduler.clone() {
+                            scheduler.fail_pause(
+                                &plugin_id,
+                                worker_gen,
+                                params.seq,
+                                "Worker unavailable for pause".into(),
+                            );
+                        }
+                    }
+                    BrokerAction::SendResume {
+                        plugin_id,
+                        worker_gen,
+                        params,
+                    } => {
+                        if self
+                            .registry
+                            .plugins
+                            .get(&plugin_id)
+                            .is_some_and(|plugin| plugin.worker_gen == worker_gen)
+                            && self.active(&plugin_id).is_some()
+                        {
+                            let _ = self.enqueue_packet(
+                                &plugin_id,
+                                Packet {
+                                    message: RpcMessage::Notification(RpcNotification::new(
+                                        PLUGIN_RESOURCE_RESUME,
+                                        json!(params),
+                                    )),
+                                    msg_id: 0,
+                                    attachments: Vec::new(),
+                                },
+                            );
+                        }
+                    }
+                    BrokerAction::ResetPlugin {
+                        plugin_id,
+                        worker_gen,
+                        reason,
+                    } => {
+                        if self
+                            .registry
+                            .plugins
+                            .get(&plugin_id)
+                            .is_some_and(|plugin| plugin.worker_gen == worker_gen)
+                            && self.active(&plugin_id).is_some()
+                        {
+                            self.reset(&plugin_id, &reason, true);
+                        }
+                    }
+                    BrokerAction::SetHostYield { notice } => {
+                        self.record_activity(HOST_SCHEDULER_ACTIVITY_ID, notice);
+                    }
+                    BrokerAction::ClearHostYield => {
+                        self.record_activity(
+                            HOST_SCHEDULER_ACTIVITY_ID,
+                            PluginActivityNotice::default(),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn fail_reclaim(&mut self, plugin_id: &str, worker_gen: u64, gpu_index: u16, reason: &str) {
+        let Some(scheduler) = self.scheduler.clone() else {
+            return;
+        };
+        let snapshot = scheduler.resources_snapshot(gpu_index);
+        let (retained_vram_mib, retained_ram_mib) = snapshot
+            .retained_caches
+            .iter()
+            .find(|entry| entry.plugin_id == plugin_id && entry.gpu_index == gpu_index)
+            .map_or((0, 0), |entry| {
+                (entry.retained_vram_mib, entry.retained_ram_mib)
+            });
+        scheduler.complete_reclaim(
+            plugin_id,
+            worker_gen,
+            gpu_index,
+            ResourceReclaimResult {
+                released_vram_mib: 0,
+                retained_vram_mib,
+                retained_ram_mib,
+                retry_after_ms: Some(RECLAIM_TIMEOUT_COOLDOWN.as_millis() as u64),
+                message: Some(reason.to_owned()),
+            },
+            Instant::now(),
+        );
+    }
+
+    fn acquire_caller(&mut self, id: &str, rpc_id: RpcId) -> Option<AcquireCaller> {
+        let plugin = self.registry.plugins.get(id)?;
+        let alias = plugin.alias.to_string();
+        let worker_gen = plugin.worker_gen;
+        let can_gpu = plugin.manifest.permissions.gpu;
+        let (can_pause, can_reclaim) = self.active(id).map_or((false, false), |active| {
+            (
+                active
+                    .capabilities
+                    .contains(PLUGIN_CAPABILITY_RESOURCE_PAUSE),
+                active
+                    .capabilities
+                    .contains(PLUGIN_CAPABILITY_RESOURCE_RECLAIM),
+            )
+        });
+        Some(AcquireCaller {
+            plugin_id: id.to_owned(),
+            alias,
+            worker_gen,
+            rpc_id,
+            can_gpu,
+            can_pause,
+            can_reclaim,
+        })
+    }
+
+    fn host_resource_acquire(&mut self, id: &str, request: RpcRequest) {
+        let Some(scheduler) = self.scheduler.clone() else {
+            self.reply_host_rpc(
+                id,
+                RpcResponse::err(
+                    request.id,
+                    RpcError::new(RpcError::INTERNAL_ERROR, "Resource scheduler unavailable"),
+                ),
+            );
+            return;
+        };
+        let Ok(mut params) = serde_json::from_value::<ResourceAcquireParams>(request.params) else {
+            self.reply_host_rpc(
+                id,
+                RpcResponse::err(
+                    request.id,
+                    RpcError::new(
+                        RpcError::INVALID_PARAMS,
+                        "Invalid resource acquire parameters",
+                    ),
+                ),
+            );
+            return;
+        };
+        if params.session.is_none() {
+            if let Some(session_id) = params.session_id.as_deref() {
+                params.session = self
+                    .catalog
+                    .as_ref()
+                    .and_then(|catalog| catalog.session_numeric_id(session_id));
+            }
+        }
+        let Some(caller) = self.acquire_caller(id, request.id.clone()) else {
+            return;
+        };
+        match scheduler.acquire_resource(caller, params, Instant::now()) {
+            Ok(AcquireOutcome::Immediate(result)) => {
+                self.reply_host_rpc(id, RpcResponse::ok(request.id, json!(result)));
+            }
+            Ok(AcquireOutcome::Pending) => {}
+            Err(error) => {
+                self.reply_host_rpc(
+                    id,
+                    RpcResponse::err(request.id, RpcError::new(error.code, error.message)),
+                );
+            }
+        }
+        self.drain_broker_actions();
+    }
+
+    fn host_resource_update(&mut self, id: &str, request: RpcRequest) {
+        let Some(scheduler) = self.scheduler.clone() else {
+            self.reply_host_rpc(
+                id,
+                RpcResponse::err(
+                    request.id,
+                    RpcError::new(RpcError::INTERNAL_ERROR, "Resource scheduler unavailable"),
+                ),
+            );
+            return;
+        };
+        let Ok(params) = serde_json::from_value::<ResourceUpdateParams>(request.params) else {
+            self.reply_host_rpc(
+                id,
+                RpcResponse::err(
+                    request.id,
+                    RpcError::new(
+                        RpcError::INVALID_PARAMS,
+                        "Invalid resource update parameters",
+                    ),
+                ),
+            );
+            return;
+        };
+        let Some(caller) = self.acquire_caller(id, request.id.clone()) else {
+            return;
+        };
+        match scheduler.update_resource(caller, params, Instant::now()) {
+            Ok(AcquireOutcome::Immediate(result)) => {
+                self.reply_host_rpc(id, RpcResponse::ok(request.id, json!(result)));
+            }
+            Ok(AcquireOutcome::Pending) => {}
+            Err(error) => {
+                self.reply_host_rpc(
+                    id,
+                    RpcResponse::err(request.id, RpcError::new(error.code, error.message)),
+                );
+            }
+        }
+        self.drain_broker_actions();
+    }
+
+    fn host_resource_renew(&mut self, id: &str, request: RpcRequest) {
+        let Some(scheduler) = self.scheduler.clone() else {
+            self.reply_host_rpc(
+                id,
+                RpcResponse::err(
+                    request.id,
+                    RpcError::new(RpcError::INTERNAL_ERROR, "Resource scheduler unavailable"),
+                ),
+            );
+            return;
+        };
+        let Ok(params) = serde_json::from_value::<ResourceRenewParams>(request.params) else {
+            self.reply_host_rpc(
+                id,
+                RpcResponse::err(
+                    request.id,
+                    RpcError::new(
+                        RpcError::INVALID_PARAMS,
+                        "Invalid resource renew parameters",
+                    ),
+                ),
+            );
+            return;
+        };
+        let worker_gen = self.registry.plugins[id].worker_gen;
+        let result = scheduler.renew_resource(id, worker_gen, params, Instant::now());
+        self.reply_host_rpc(id, RpcResponse::ok(request.id, json!(result)));
+    }
+
+    fn host_resource_release(&mut self, id: &str, request: RpcRequest) {
+        let Some(scheduler) = self.scheduler.clone() else {
+            self.reply_host_rpc(
+                id,
+                RpcResponse::err(
+                    request.id,
+                    RpcError::new(RpcError::INTERNAL_ERROR, "Resource scheduler unavailable"),
+                ),
+            );
+            return;
+        };
+        let params = if request.params.is_null() {
+            Ok(ResourceReleaseParams::default())
+        } else {
+            serde_json::from_value::<ResourceReleaseParams>(request.params)
+        };
+        let Ok(params) = params else {
+            self.reply_host_rpc(
+                id,
+                RpcResponse::err(
+                    request.id,
+                    RpcError::new(
+                        RpcError::INVALID_PARAMS,
+                        "Invalid resource release parameters",
+                    ),
+                ),
+            );
+            return;
+        };
+        let plugin = &self.registry.plugins[id];
+        let alias = plugin.alias.to_string();
+        let worker_gen = plugin.worker_gen;
+        let can_reclaim = self.active(id).is_some_and(|active| {
+            active
+                .capabilities
+                .contains(PLUGIN_CAPABILITY_RESOURCE_RECLAIM)
+        });
+        let result = scheduler.release_resource_with_caps(
+            id,
+            &alias,
+            worker_gen,
+            can_reclaim,
+            params,
+            Instant::now(),
+        );
+        self.reply_host_rpc(id, RpcResponse::ok(request.id, json!(result)));
+        self.drain_broker_actions();
+    }
+
+    fn host_resource_query(&mut self, id: &str, request: RpcRequest) {
+        let Some(scheduler) = self.scheduler.clone() else {
+            self.reply_host_rpc(
+                id,
+                RpcResponse::err(
+                    request.id,
+                    RpcError::new(RpcError::INTERNAL_ERROR, "Resource scheduler unavailable"),
+                ),
+            );
+            return;
+        };
+        let params = if request.params.is_null() {
+            Ok(ResourceQueryParams::default())
+        } else {
+            serde_json::from_value::<ResourceQueryParams>(request.params)
+        };
+        let Ok(params) = params else {
+            self.reply_host_rpc(
+                id,
+                RpcResponse::err(
+                    request.id,
+                    RpcError::new(
+                        RpcError::INVALID_PARAMS,
+                        "Invalid resource query parameters",
+                    ),
+                ),
+            );
+            return;
+        };
+        match scheduler.query_resources(Some(id), params, Instant::now()) {
+            Ok(result) => self.reply_host_rpc(id, RpcResponse::ok(request.id, json!(result))),
+            Err(error) => self.reply_host_rpc(
+                id,
+                RpcResponse::err(request.id, RpcError::new(error.code, error.message)),
+            ),
+        }
+    }
+
+    fn handle_plugin_cancel(&mut self, id: &str, params: Value) {
+        let Ok(cancel) = serde_json::from_value::<CancelParams>(params) else {
+            return;
+        };
+        let Some(worker_gen) = self
+            .registry
+            .plugins
+            .get(id)
+            .map(|plugin| plugin.worker_gen)
+        else {
+            return;
+        };
+        if let Some(scheduler) = self.scheduler.clone() {
+            scheduler.cancel_waiter(id, worker_gen, &cancel.request_id, Instant::now());
+            self.drain_broker_actions();
+        }
+        if let Some(catalog) = self.catalog.clone() {
+            catalog.cancel_host_rpc(id.to_owned(), worker_gen, cancel.request_id);
+        }
+    }
+
+    fn prune_channel_windows(&mut self, now: Instant) {
+        self.channel_publish_windows.retain(|_, window| {
+            while window
+                .front()
+                .is_some_and(|t| now.saturating_duration_since(*t) >= Duration::from_secs(1))
+            {
+                window.pop_front();
+            }
+            !window.is_empty()
+        });
+        self.channel_hop_windows.retain(|_, window| {
+            while window
+                .front()
+                .is_some_and(|t| now.saturating_duration_since(*t) >= CHANNEL_BOUNCE_WINDOW)
+            {
+                window.pop_front();
+            }
+            !window.is_empty()
+        });
+    }
+
+    fn host_channel_publish(&mut self, id: &str, request: RpcRequest) {
+        let Ok(params) = serde_json::from_value::<ChannelPublishParams>(request.params) else {
+            self.reply_host_rpc(
+                id,
+                RpcResponse::err(
+                    request.id,
+                    RpcError::new(
+                        RpcError::INVALID_PARAMS,
+                        "Invalid channel publish parameters",
+                    ),
+                ),
+            );
+            return;
+        };
+        if !valid_channel_name(&params.channel)
+            || params.session_id.is_empty()
+            || params.session_id.len() > 128
+        {
+            self.reply_host_rpc(
+                id,
+                RpcResponse::err(
+                    request.id,
+                    RpcError::new(
+                        RpcError::INVALID_PARAMS,
+                        "Invalid channel name or session_id",
+                    ),
+                ),
+            );
+            return;
+        }
+        let payload_len = serde_json::to_vec(&params.payload).map_or(usize::MAX, |b| b.len());
+        if payload_len > MAX_CHANNEL_PAYLOAD_BYTES {
+            self.reply_host_rpc(
+                id,
+                RpcResponse::err(
+                    request.id,
+                    RpcError::new(
+                        RpcError::INVALID_PARAMS,
+                        "Channel payload exceeds 64 KiB limit",
+                    ),
+                ),
+            );
+            return;
+        }
+        let now = Instant::now();
+        if self.channel_hop_windows.len() > 256 || self.channel_publish_windows.len() > 256 {
+            self.prune_channel_windows(now);
+        }
+        let pub_window = self
+            .channel_publish_windows
+            .entry(id.to_owned())
+            .or_default();
+        while pub_window
+            .front()
+            .is_some_and(|t| now.saturating_duration_since(*t) >= Duration::from_secs(1))
+        {
+            pub_window.pop_front();
+        }
+        if pub_window.len() >= CHANNEL_RATE_LIMIT_PER_SEC {
+            self.reply_host_rpc(
+                id,
+                RpcResponse::err(
+                    request.id,
+                    RpcError::new(
+                        RpcError::INVALID_REQUEST,
+                        "Channel publish rate limit exceeded",
+                    ),
+                ),
+            );
+            return;
+        }
+        let hop_key = (params.session_id.clone(), params.channel.clone());
+        let hop_window = self.channel_hop_windows.entry(hop_key).or_default();
+        while hop_window
+            .front()
+            .is_some_and(|t| now.saturating_duration_since(*t) >= CHANNEL_BOUNCE_WINDOW)
+        {
+            hop_window.pop_front();
+        }
+        if hop_window.len() >= CHANNEL_BOUNCE_LIMIT {
+            self.reply_host_rpc(
+                id,
+                RpcResponse::err(
+                    request.id,
+                    RpcError::new(
+                        RpcError::INVALID_REQUEST,
+                        "Channel publish cycle limit exceeded",
+                    ),
+                ),
+            );
+            return;
+        }
+        pub_window.push_back(now);
+        hop_window.push_back(now);
+
+        let targets: Vec<String> = self
+            .registry
+            .plugins
+            .iter()
+            .filter(|(target_id, plugin)| {
+                target_id.as_str() != id
+                    && plugin.enabled
+                    && plugin.manifest.has_host_worker()
+                    && plugin
+                        .manifest
+                        .subscribe_channels
+                        .iter()
+                        .any(|ch| ch == &params.channel)
+            })
+            .map(|(target_id, _)| target_id.clone())
+            .collect();
+        let event = ChannelEventParams {
+            session_id: params.session_id,
+            channel: params.channel,
+            publisher_plugin_id: id.to_owned(),
+            payload: params.payload,
+        };
+        let event_json = json!(event);
+        let mut delivered = 0usize;
+        for target in targets {
+            if self.active(&target).is_some_and(|active| active.ready)
+                && self.enqueue_packet(
+                    &target,
+                    Packet {
+                        message: RpcMessage::Notification(RpcNotification::new(
+                            PLUGIN_CHANNEL_EVENT,
+                            event_json.clone(),
+                        )),
+                        msg_id: 0,
+                        attachments: Vec::new(),
+                    },
+                )
+            {
+                delivered += 1;
+            }
+        }
+        self.reply_host_rpc(
+            id,
+            RpcResponse::ok(request.id, json!(ChannelPublishResult { delivered })),
+        );
+    }
+
+    fn host_unproject(&mut self, id: &str, request: RpcRequest) {
+        let Ok(params) = serde_json::from_value::<HostUnprojectParams>(request.params) else {
+            self.reply_host_rpc(
+                id,
+                RpcResponse::err(
+                    request.id,
+                    RpcError::new(
+                        RpcError::INVALID_PARAMS,
+                        "Invalid host.unproject parameters",
+                    ),
+                ),
+            );
+            return;
+        };
+        let Some(catalog) = self.catalog.clone() else {
+            self.reply_host_rpc(
+                id,
+                RpcResponse::err(
+                    request.id,
+                    RpcError::new(RpcError::INVALID_PARAMS, "Unknown or expired session"),
+                ),
+            );
+            return;
+        };
+        let plugin = &self.registry.plugins[id];
+        let routed = catalog.unproject(
+            id.to_owned(),
+            plugin.worker_gen,
+            plugin.manifest.permissions.catalog_read,
+            request.id.clone(),
+            params,
+        );
+        if !routed {
+            self.reply_host_rpc(
+                id,
+                RpcResponse::err(
+                    request.id,
+                    RpcError::new(RpcError::INVALID_PARAMS, "Unknown or expired session"),
+                ),
+            );
+        }
+    }
+
+    fn host_session_points_upsert(&mut self, id: &str, request: RpcRequest) {
+        let plugin = &self.registry.plugins[id];
+        if !(plugin.enabled && plugin.manifest.permissions.session_points) {
+            self.reply_host_rpc(
+                id,
+                RpcResponse::err(
+                    request.id,
+                    RpcError::new(
+                        RpcError::PERMISSION_DENIED,
+                        "Plugin lacks `session_points` permission",
+                    ),
+                ),
+            );
+            return;
+        }
+        let Ok(params) = serde_json::from_value::<SessionPointsUpsertParams>(request.params) else {
+            self.reply_host_rpc(
+                id,
+                RpcResponse::err(
+                    request.id,
+                    RpcError::new(
+                        RpcError::INVALID_PARAMS,
+                        "Invalid host.session_points_upsert parameters",
+                    ),
+                ),
+            );
+            return;
+        };
+        let Some(catalog) = self.catalog.clone() else {
+            self.reply_host_rpc(
+                id,
+                RpcResponse::err(
+                    request.id,
+                    RpcError::new(RpcError::INVALID_PARAMS, "Unknown or expired session"),
+                ),
+            );
+            return;
+        };
+        let routed = catalog.upsert_session_points(
+            id.to_owned(),
+            plugin.alias.to_string(),
+            plugin.data_dir.clone(),
+            plugin.worker_gen,
+            request.id.clone(),
+            params,
+        );
+        if !routed {
+            self.reply_host_rpc(
+                id,
+                RpcResponse::err(
+                    request.id,
+                    RpcError::new(RpcError::INVALID_PARAMS, "Unknown or expired session"),
+                ),
+            );
+        }
+    }
+
+    fn host_session_points_remove(&mut self, id: &str, request: RpcRequest) {
+        let plugin = &self.registry.plugins[id];
+        if !(plugin.enabled && plugin.manifest.permissions.session_points) {
+            self.reply_host_rpc(
+                id,
+                RpcResponse::err(
+                    request.id,
+                    RpcError::new(
+                        RpcError::PERMISSION_DENIED,
+                        "Plugin lacks `session_points` permission",
+                    ),
+                ),
+            );
+            return;
+        }
+        let Ok(params) = serde_json::from_value::<SessionPointsRemoveParams>(request.params) else {
+            self.reply_host_rpc(
+                id,
+                RpcResponse::err(
+                    request.id,
+                    RpcError::new(
+                        RpcError::INVALID_PARAMS,
+                        "Invalid host.session_points_remove parameters",
+                    ),
+                ),
+            );
+            return;
+        };
+        let Some(catalog) = self.catalog.clone() else {
+            self.reply_host_rpc(
+                id,
+                RpcResponse::err(
+                    request.id,
+                    RpcError::new(RpcError::INVALID_PARAMS, "Unknown or expired session"),
+                ),
+            );
+            return;
+        };
+        let routed = catalog.remove_session_points(
+            id.to_owned(),
+            plugin.worker_gen,
+            request.id.clone(),
+            params,
+        );
+        if !routed {
+            self.reply_host_rpc(
+                id,
+                RpcResponse::err(
+                    request.id,
+                    RpcError::new(RpcError::INVALID_PARAMS, "Unknown or expired session"),
+                ),
+            );
+        }
+    }
+
+    fn host_ensure_local_source(&mut self, id: &str, request: RpcRequest) {
+        let plugin = &self.registry.plugins[id];
+        if !(plugin.enabled && plugin.manifest.permissions.manage_local_sources) {
+            self.reply_host_rpc(
+                id,
+                RpcResponse::err(
+                    request.id,
+                    RpcError::new(
+                        RpcError::PERMISSION_DENIED,
+                        "Plugin lacks `manage_local_sources` permission",
+                    ),
+                ),
+            );
+            return;
+        }
+        let Ok(params) = serde_json::from_value::<EnsureLocalSourceParams>(request.params) else {
+            self.reply_host_rpc(
+                id,
+                RpcResponse::err(
+                    request.id,
+                    RpcError::new(
+                        RpcError::INVALID_PARAMS,
+                        "Invalid host.ensure_local_source parameters",
+                    ),
+                ),
+            );
+            return;
+        };
+        let Some(catalog) = self.catalog.clone() else {
+            self.reply_host_rpc(
+                id,
+                RpcResponse::err(
+                    request.id,
+                    RpcError::new(RpcError::INVALID_PARAMS, "Unknown or expired session"),
+                ),
+            );
+            return;
+        };
+        let plugin_label = if plugin.manifest.name.trim().is_empty() {
+            plugin.alias.to_string()
+        } else {
+            plugin.manifest.name.clone()
+        };
+        let os_trusted = plugin.manifest.os_trusted();
+        let perms_digest = permissions_digest(&plugin.manifest.permissions);
+        let routed = catalog.ensure_local_source(
+            id.to_owned(),
+            plugin_label,
+            os_trusted,
+            perms_digest,
+            plugin.manifest.permissions.manage_local_sources,
+            plugin.worker_gen,
+            request.id.clone(),
+            params,
+        );
+        if !routed {
+            self.reply_host_rpc(
+                id,
+                RpcResponse::err(
+                    request.id,
+                    RpcError::new(RpcError::INVALID_PARAMS, "Unknown or expired session"),
+                ),
+            );
         }
     }
 
@@ -1963,12 +3319,24 @@ impl Actor {
                 request,
                 json!({"mime": mime, "size": bytes.len(), "attachment_id": 0}),
             );
-            let _ = self.packet(id, RpcMessage::Response(response), msg_id, vec![(0, bytes)]);
+            let _ = self.enqueue_packet(
+                id,
+                Packet {
+                    message: RpcMessage::Response(response),
+                    msg_id,
+                    attachments: vec![(0, bytes)],
+                },
+            );
         } else {
             let response = RpcResponse::err(request, RpcError::new(-32001, "access denied"));
-            let _ = self.packet(id, RpcMessage::Response(response), 0, Vec::new());
+            self.reply_host_rpc(id, response);
         }
     }
+}
+
+fn permissions_digest(permissions: &spatial_plugin_protocol::PluginPermissions) -> String {
+    let bytes = serde_json::to_vec(permissions).unwrap_or_default();
+    hex::encode(Sha256::digest(bytes))
 }
 
 fn report(reply: Reply, result: CallResult) {
@@ -2173,5 +3541,30 @@ mod tests {
         assert_eq!(request(packets.try_recv().unwrap()).id, RpcId::Number(4));
         assert!(packets.try_recv().is_err());
         assert_eq!(actor.workers[ID].waiting[0].id, 2);
+    }
+
+    #[test]
+    fn tick_prunes_expired_channel_publish_and_hop_windows() {
+        let (_scratch, mut actor) = actor();
+        let start = Instant::now();
+        for i in 0..32 {
+            actor
+                .channel_publish_windows
+                .entry(format!("plugin:{i}"))
+                .or_default()
+                .push_back(start);
+            actor
+                .channel_hop_windows
+                .entry((format!("sess-{i}"), format!("chan.{i}")))
+                .or_default()
+                .push_back(start);
+        }
+        assert_eq!(actor.channel_publish_windows.len(), 32);
+        assert_eq!(actor.channel_hop_windows.len(), 32);
+
+        // Advance past both 1s publish window and 500ms hop window -> tick prunes all keys.
+        actor.tick(start + Duration::from_secs(2));
+        assert!(actor.channel_publish_windows.is_empty());
+        assert!(actor.channel_hop_windows.is_empty());
     }
 }

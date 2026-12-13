@@ -24,22 +24,61 @@ pub(crate) fn squared_distance(a: [f32; 3], b: [f32; 3]) -> f32 {
 ///
 /// The result is a fixed point: selecting again from it with the same inputs
 /// returns it unchanged.
+#[cfg(test)]
 pub(crate) fn select_resident(
     resident: &BTreeSet<u64>,
     candidates: &[(u64, f32)],
     capacity: usize,
     pinned: Option<u64>,
 ) -> BTreeSet<u64> {
+    select_resident_with_protected(resident, candidates, capacity, pinned, &BTreeSet::new())
+}
+
+/// Like [`select_resident`], while additionally guaranteeing that every
+/// candidate in `protected` (e.g., active `Generating`/`Queued` placeholders)
+/// is kept or admitted onto the page up to `capacity` regardless of camera
+/// distance.
+pub(crate) fn select_resident_with_protected(
+    resident: &BTreeSet<u64>,
+    candidates: &[(u64, f32)],
+    capacity: usize,
+    pinned: Option<u64>,
+    protected: &BTreeSet<u64>,
+) -> BTreeSet<u64> {
+    if capacity == 0 {
+        return BTreeSet::new();
+    }
     let distance = |value: f32| if value.is_nan() { f32::INFINITY } else { value };
     let rank = |&(id, value): &(u64, f32)| (distance(value).to_bits(), id);
     let pinned = pinned.filter(|pinned| {
-        capacity > 0 && resident.contains(pinned) && candidates.iter().any(|(id, _)| id == pinned)
+        resident.contains(pinned) && candidates.iter().any(|(id, _)| id == pinned)
     });
-    let free = capacity - usize::from(pinned.is_some());
+    let mut mandatory = BTreeSet::new();
+    if let Some(id) = pinned {
+        mandatory.insert(id);
+    }
+    if !protected.is_empty() && mandatory.len() < capacity {
+        let mut protected_candidates: Vec<(u64, f32)> = candidates
+            .iter()
+            .copied()
+            .filter(|(id, _)| protected.contains(id) && !mandatory.contains(id))
+            .collect();
+        protected_candidates.sort_unstable_by_key(rank);
+        for (id, _) in protected_candidates
+            .into_iter()
+            .take(capacity - mandatory.len())
+        {
+            mandatory.insert(id);
+        }
+    }
+    let free = capacity.saturating_sub(mandatory.len());
+    if free == 0 {
+        return mandatory;
+    }
     let (mut kept, mut outside): (Vec<_>, Vec<_>) = candidates
         .iter()
         .copied()
-        .filter(|(id, _)| Some(*id) != pinned)
+        .filter(|(id, _)| !mandatory.contains(id))
         .partition(|(id, _)| resident.contains(id));
     kept.sort_unstable_by_key(rank);
     kept.truncate(free);
@@ -63,7 +102,10 @@ pub(crate) fn select_resident(
         }
         kept[slot] = outside.next().expect("peeked outsider");
     }
-    kept.into_iter().map(|(id, _)| id).chain(pinned).collect()
+    kept.into_iter()
+        .map(|(id, _)| id)
+        .chain(mandatory)
+        .collect()
 }
 
 #[cfg(test)]
@@ -193,5 +235,21 @@ mod tests {
             }
             assert_eq!(select_resident(&page, &candidates, capacity, pinned), page);
         }
+    }
+
+    #[test]
+    fn protected_placeholders_stay_resident_and_admit_even_when_far_from_camera() {
+        let candidates = line(0..20, 1.0);
+        let resident = set([0, 1, 2]);
+        let protected = set([18, 19]);
+        let page = select_resident_with_protected(&resident, &candidates, 3, Some(0), &protected);
+        assert_eq!(page, set([0, 18, 19]));
+        assert_eq!(
+            select_resident_with_protected(&page, &candidates, 3, Some(0), &protected),
+            page
+        );
+        // Once protection is removed, far items can be evicted on camera move.
+        let unpinned = select_resident_with_protected(&page, &candidates, 3, None, &set([]));
+        assert_eq!(unpinned, set([0, 1, 2]));
     }
 }

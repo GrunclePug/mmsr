@@ -17,12 +17,15 @@ pub const SUPPORTED_WIT_WORLD: &str = "spatial:viewer/plugin@1.0.0";
 /// Hard upper bound on a viewer-side `.wasm` artifact (16 MiB).
 pub const MAX_VIEWER_MODULE_BYTES: usize = 16 * 1024 * 1024;
 
-/// Shared Wasm feature allowlist matching the host/viewer sandbox engine.
+/// Shared Wasm feature allowlist matching the host/viewer sandbox engine
+/// (`(WASM2 | SIMD | BULK_MEMORY | COMPONENT_MODEL) - GC_TYPES`).
 /// Explicitly excludes threads, multi-memory, memory64, tail-call, relaxed SIMD,
-/// exceptions, GC, and function references.
+/// exceptions, GC, GC types, extended-const, and function references.
 pub const SANDBOX_WASM_FEATURES: WasmFeatures = WasmFeatures::WASM2
+    .union(WasmFeatures::SIMD)
+    .union(WasmFeatures::BULK_MEMORY)
     .union(WasmFeatures::COMPONENT_MODEL)
-    .union(WasmFeatures::EXTENDED_CONST);
+    .difference(WasmFeatures::GC_TYPES);
 
 /// Complexity pre-gate caps matching the sandbox DoS policy.
 pub const MAX_CORE_MODULES: usize = 4;

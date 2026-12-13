@@ -20,8 +20,8 @@ use spatial_api::{
 use spatial_plugin_protocol::manifest::SUPPORTED_VIEWER_WIT_WORLD;
 use spatial_plugin_protocol::{CanonicalPluginId, HttpMethod, PluginManifest, ViewerModuleDecl};
 use wasmparser::{
-    ComponentExternalKind, Encoding, FuncValidatorAllocations, Parser, Payload, ValidPayload,
-    Validator, WasmFeatures,
+    ComponentExternalKind, ComponentTypeRef, Encoding, FuncValidatorAllocations, Parser, Payload,
+    TypeBounds, ValidPayload, Validator, WasmFeatures,
 };
 
 use crate::pkgmgr::fetch::contained_path;
@@ -72,36 +72,22 @@ pub const ALLOWED_COMPONENT_IMPORTS: &[&str] = &[
     "spatial:viewer/host@1.0.0",
 ];
 
-/// Shared WebAssembly feature allowlist enforced by both host pre-validation and
-/// the viewer sandbox (`WASM2 | SIMD | BULK_MEMORY | COMPONENT_MODEL`).
+/// Type-equality imports emitted by `wit-component` for `use types.{init-info, viewer-event}`
+/// in `world plugin` (`spatial-viewer.wit`). These carry zero runtime authority.
+pub const ALLOWED_COMPONENT_TYPE_IMPORTS: &[&str] = &["init-info", "viewer-event"];
+
+/// Shared WebAssembly feature allowlist enforced by host pre-validation,
+/// the component packer, and the viewer sandbox:
+/// `(WASM2 | SIMD | BULK_MEMORY | COMPONENT_MODEL) - GC_TYPES`.
 ///
 /// Explicitly excludes `THREADS`, `SHARED_EVERYTHING_THREADS`, `MULTI_MEMORY`,
-/// `MEMORY64`, `TAIL_CALL`, `RELAXED_SIMD`, exceptions, GC, and async CM.
+/// `MEMORY64`, `TAIL_CALL`, `RELAXED_SIMD`, `EXTENDED_CONST`, exceptions, GC,
+/// `GC_TYPES`, and component-model async.
 pub const VIEWER_WASM_FEATURES: WasmFeatures = WasmFeatures::WASM2
     .union(WasmFeatures::SIMD)
     .union(WasmFeatures::BULK_MEMORY)
     .union(WasmFeatures::COMPONENT_MODEL)
-    .difference(WasmFeatures::THREADS)
-    .difference(WasmFeatures::SHARED_EVERYTHING_THREADS)
-    .difference(WasmFeatures::MULTI_MEMORY)
-    .difference(WasmFeatures::MEMORY64)
-    .difference(WasmFeatures::TAIL_CALL)
-    .difference(WasmFeatures::RELAXED_SIMD)
-    .difference(WasmFeatures::EXCEPTIONS)
-    .difference(WasmFeatures::LEGACY_EXCEPTIONS)
-    .difference(WasmFeatures::GC)
-    .difference(WasmFeatures::FUNCTION_REFERENCES)
-    .difference(WasmFeatures::STACK_SWITCHING)
-    .difference(WasmFeatures::CUSTOM_PAGE_SIZES)
-    .difference(WasmFeatures::WIDE_ARITHMETIC)
-    .difference(WasmFeatures::CM_ASYNC)
-    .difference(WasmFeatures::CM_ASYNC_STACKFUL)
-    .difference(WasmFeatures::CM_ASYNC_BUILTINS)
-    .difference(WasmFeatures::CM_ERROR_CONTEXT)
-    .difference(WasmFeatures::CM_VALUES)
-    .difference(WasmFeatures::CM_NESTED_NAMES)
-    .difference(WasmFeatures::CM_FIXED_SIZE_LIST)
-    .difference(WasmFeatures::CM_GC);
+    .difference(WasmFeatures::GC_TYPES);
 
 /// Structural summary produced by [`validate_wasm_component_bytes`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -451,12 +437,28 @@ pub fn validate_wasm_component_bytes(bytes: &[u8]) -> Result<ValidatedWasmCompon
                     if name.starts_with("wasi:") {
                         bail!("viewer module imports forbidden WASI interface `{name}`");
                     }
-                    if !is_allowed_component_import(name) {
-                        bail!(
-                            "viewer module imports unsupported interface `{name}` (only `spatial:viewer/*@1.0.0` imports are permitted)"
-                        );
+                    match import.ty {
+                        ComponentTypeRef::Instance(_) => {
+                            if !is_allowed_component_import(name) {
+                                bail!(
+                                    "viewer module imports unsupported interface `{name}` (only `spatial:viewer/*@1.0.0` imports are permitted)"
+                                );
+                            }
+                            imports.push(name.to_owned());
+                        }
+                        ComponentTypeRef::Type(TypeBounds::Eq(_)) => {
+                            if !ALLOWED_COMPONENT_TYPE_IMPORTS.contains(&name) {
+                                bail!(
+                                    "viewer module imports unsupported type `{name}` for `{SUPPORTED_VIEWER_WIT_WORLD}`"
+                                );
+                            }
+                        }
+                        other => {
+                            bail!(
+                                "viewer module imports unsupported item `{name}` with kind `{other:?}`"
+                            );
+                        }
                     }
-                    imports.push(name.to_owned());
                 }
             }
             Payload::ComponentExportSection(reader) if depth == 0 => {
@@ -1336,21 +1338,39 @@ impl ViewerModuleCache {
         rev: u64,
         load_plugins: impl FnOnce() -> Result<Vec<Plugin>>,
     ) -> Result<Arc<ViewerModuleCatalog>> {
+        self.snapshot_atomic(rev, || load_plugins().map(|plugins| (rev, plugins)))
+    }
+
+    /// Returns the cached catalog when `fast_rev` matches; on cache miss, calls
+    /// `load_plugins_with_rev` to obtain `(actual_rev, plugins)` atomically from
+    /// the supervisor so the ETag revision and catalog contents can never skew.
+    pub fn snapshot_atomic(
+        &self,
+        fast_rev: u64,
+        load_plugins_with_rev: impl FnOnce() -> Result<(u64, Vec<Plugin>)>,
+    ) -> Result<Arc<ViewerModuleCatalog>> {
         let captured_epoch = {
             let guard = self.cached.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(existing) = guard.catalog.as_ref().filter(|cat| cat.revision() == rev) {
+            if let Some(existing) = guard
+                .catalog
+                .as_ref()
+                .filter(|cat| cat.revision() == fast_rev)
+            {
                 return Ok(Arc::clone(existing));
             }
             guard.epoch
         };
-        let plugins = load_plugins()?;
-        let fresh = Arc::new(ViewerModuleCatalog::from_plugins(rev, plugins.iter()));
+        let (actual_rev, plugins) = load_plugins_with_rev()?;
+        let fresh = Arc::new(ViewerModuleCatalog::from_plugins(
+            actual_rev,
+            plugins.iter(),
+        ));
         let mut guard = self.cached.lock().unwrap_or_else(|e| e.into_inner());
         if guard.epoch == captured_epoch
             && guard
                 .catalog
                 .as_ref()
-                .is_none_or(|existing| existing.revision() < rev)
+                .is_none_or(|existing| existing.revision() < actual_rev)
         {
             guard.catalog = Some(Arc::clone(&fresh));
         }
@@ -1804,7 +1824,13 @@ mod tests {
 
     #[test]
     fn wasm_features_bitmask_enables_required_and_disables_forbidden_proposals() {
-        assert!(VIEWER_WASM_FEATURES.contains(WasmFeatures::WASM2));
+        let expected = (WasmFeatures::WASM2
+            | WasmFeatures::SIMD
+            | WasmFeatures::BULK_MEMORY
+            | WasmFeatures::COMPONENT_MODEL)
+            - WasmFeatures::GC_TYPES;
+        assert_eq!(VIEWER_WASM_FEATURES, expected);
+        assert!(VIEWER_WASM_FEATURES.contains(WasmFeatures::WASM2 - WasmFeatures::GC_TYPES));
         assert!(VIEWER_WASM_FEATURES.contains(WasmFeatures::SIMD));
         assert!(VIEWER_WASM_FEATURES.contains(WasmFeatures::BULK_MEMORY));
         assert!(VIEWER_WASM_FEATURES.contains(WasmFeatures::COMPONENT_MODEL));
@@ -1816,8 +1842,10 @@ mod tests {
             WasmFeatures::MEMORY64,
             WasmFeatures::TAIL_CALL,
             WasmFeatures::RELAXED_SIMD,
+            WasmFeatures::EXTENDED_CONST,
             WasmFeatures::EXCEPTIONS,
             WasmFeatures::GC,
+            WasmFeatures::GC_TYPES,
         ] {
             assert!(
                 !VIEWER_WASM_FEATURES.contains(forbidden),
@@ -2636,5 +2664,73 @@ viewer_ui = true
                 .http_status(),
             403
         );
+    }
+
+    #[test]
+    fn snapshot_atomic_uses_returned_revision_and_caches_without_skew() {
+        let dir = tempfile::tempdir().unwrap();
+        let wasm = valid_viewer_component();
+        let sha = sha256_hex(&wasm);
+        fs::create_dir_all(dir.path().join("viewer")).unwrap();
+        fs::write(dir.path().join("viewer/mod.wasm"), &wasm).unwrap();
+        let manifest = PluginManifest::parse_toml(&format!(
+            r#"schema_version = 1
+id = "radar"
+name = "Radar"
+version = "0.1.0"
+host_api = "^1"
+runtime = "wasm"
+
+[[viewer_modules]]
+id = "main"
+label = "Main"
+path = "viewer/mod.wasm"
+sha256 = "{sha}"
+wit_world = "spatial:viewer/plugin@1.0.0"
+surfaces = ["ui"]
+
+[permissions]
+viewer_ui = true
+"#
+        ))
+        .unwrap();
+        let plugin = Plugin {
+            id: CanonicalPluginId::parse("builtin:radar").unwrap(),
+            alias: PluginAlias::new("radar").unwrap(),
+            dir: dir.path().to_path_buf(),
+            data_dir: dir.path().join("data"),
+            manifest,
+            enabled: true,
+            settings: Default::default(),
+            config_rev: 1,
+            worker_gen: 1,
+            status: spatial_api::PluginStatus::Running,
+            message: None,
+        };
+
+        let cache = ViewerModuleCache::new();
+        let mut calls = 0usize;
+        // Caller passes stale fast_rev=1 while atomic snapshot returns actual_rev=5.
+        let cat = cache
+            .snapshot_atomic(1, || {
+                calls += 1;
+                Ok((5, vec![plugin.clone()]))
+            })
+            .unwrap();
+        assert_eq!(calls, 1);
+        assert_eq!(cat.revision(), 5);
+        assert_eq!(cat.etag(), "\"5\"");
+        assert_eq!(cat.list_response().rev, 5);
+        assert_eq!(cat.list_response().modules.len(), 1);
+
+        // Subsequent call with fast_rev=5 hits cache without re-invoking loader.
+        let cached = cache
+            .snapshot_atomic(5, || {
+                calls += 1;
+                Ok((5, vec![plugin.clone()]))
+            })
+            .unwrap();
+        assert_eq!(calls, 1);
+        assert!(Arc::ptr_eq(&cat, &cached));
     }
 }

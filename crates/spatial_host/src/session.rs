@@ -12,17 +12,22 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 use spatial_api::{
-    ProjectionRequest, SubmitRejection, TaskControlRequest, ViewportRequest,
-    CAPABILITY_ACTIVITY_EVENTS, CAPABILITY_GPU_YIELD_ACK, CAPABILITY_PANEL_V2,
-    CAPABILITY_SESSION_SETTLEMENT, CAPABILITY_TASK_QUEUE,
+    CatalogStreamEvent, ProjectionRequest, SourceApprovalSubmit, SubmitRejection,
+    TaskControlRequest, ViewportRequest, CAPABILITY_ACTIVITY_EVENTS, CAPABILITY_GPU_YIELD_ACK,
+    CAPABILITY_PANEL_V2, CAPABILITY_SESSION_SETTLEMENT, CAPABILITY_TASK_QUEUE,
 };
+use spatial_plugin_protocol::content::methods::REACTIVE_TASK_CONTROL;
 use spatial_plugin_protocol::{
-    CatalogSnapshot, CatalogSnapshotParams, ItemKey, PluginActivityNotice, RepresentationAccess,
+    CatalogSnapshot, CatalogSnapshotParams, EnsureLocalSourceParams, HostUnprojectParams, ItemKey,
+    PluginActivityNotice, ReactivePanelUpdateParams, ReactiveTaskControlParams,
+    ReactiveTaskControlResult, RepresentationAccess, RpcError, RpcId, RpcResponse,
+    SessionPointsRemoveParams, SessionPointsUpsertParams,
 };
 
-use crate::catalog::Identities;
+use crate::catalog::{Identities, LookupPatch};
 use crate::composer::Rejection;
 use crate::pipeline::{Pipeline, Scene};
+use crate::reactive::{ApprovalCaller, ApprovalCheck, ApprovalResolution, SourceApprovalManager};
 use crate::scheduler::{Lane, Scheduler};
 use crate::supervisor::{Event, Supervisor};
 use crate::wake::Wake;
@@ -46,6 +51,7 @@ pub struct Sessions {
 struct Manager {
     supervisor: Supervisor,
     cache: PathBuf,
+    approval_manager: Arc<Mutex<SourceApprovalManager>>,
     identities: Identities,
     scheduler: Scheduler,
     shutting_down: AtomicBool,
@@ -66,6 +72,163 @@ struct SessionHandle {
 pub(crate) struct CatalogReader(Weak<Manager>);
 
 impl CatalogReader {
+    fn streaming_handle(&self, session_id: &str) -> Option<SessionHandle> {
+        let manager = self.0.upgrade()?;
+        let sessions = manager.sessions.lock().ok()?;
+        sessions
+            .get(session_id)
+            .filter(|handle| !handle.finite)
+            .cloned()
+    }
+
+    pub(crate) fn session_numeric_id(&self, session_id: &str) -> Option<u64> {
+        self.streaming_handle(session_id)
+            .map(|handle| handle.session)
+    }
+
+    pub(crate) fn unproject(
+        &self,
+        plugin_id: String,
+        worker_gen: u64,
+        can_catalog_read: bool,
+        rpc_id: RpcId,
+        params: HostUnprojectParams,
+    ) -> bool {
+        let Some(handle) = self.streaming_handle(&params.session_id) else {
+            return false;
+        };
+        handle
+            .tx
+            .send(Command::HostUnproject {
+                plugin_id,
+                worker_gen,
+                can_catalog_read,
+                rpc_id,
+                params,
+            })
+            .is_ok()
+    }
+
+    pub(crate) fn upsert_session_points(
+        &self,
+        plugin_id: String,
+        plugin_alias: String,
+        plugin_data_dir: PathBuf,
+        worker_gen: u64,
+        rpc_id: RpcId,
+        params: SessionPointsUpsertParams,
+    ) -> bool {
+        let Some(handle) = self.streaming_handle(&params.session_id) else {
+            return false;
+        };
+        handle
+            .tx
+            .send(Command::HostSessionPointsUpsert {
+                plugin_id,
+                plugin_alias,
+                plugin_data_dir,
+                worker_gen,
+                rpc_id,
+                params,
+            })
+            .is_ok()
+    }
+
+    pub(crate) fn remove_session_points(
+        &self,
+        plugin_id: String,
+        worker_gen: u64,
+        rpc_id: RpcId,
+        params: SessionPointsRemoveParams,
+    ) -> bool {
+        let Some(handle) = self.streaming_handle(&params.session_id) else {
+            return false;
+        };
+        handle
+            .tx
+            .send(Command::HostSessionPointsRemove {
+                plugin_id,
+                worker_gen,
+                rpc_id,
+                params,
+            })
+            .is_ok()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn ensure_local_source(
+        &self,
+        plugin_id: String,
+        plugin_label: String,
+        os_trusted: bool,
+        permissions_digest: String,
+        has_perm: bool,
+        worker_gen: u64,
+        rpc_id: RpcId,
+        params: EnsureLocalSourceParams,
+    ) -> bool {
+        let Some(handle) = self.streaming_handle(&params.session_id) else {
+            return false;
+        };
+        handle
+            .tx
+            .send(Command::HostEnsureLocalSource {
+                plugin_id,
+                plugin_label,
+                os_trusted,
+                permissions_digest,
+                has_perm,
+                worker_gen,
+                rpc_id,
+                params,
+            })
+            .is_ok()
+    }
+
+    pub(crate) fn reactive_panel_update(
+        &self,
+        plugin_id: String,
+        params: ReactivePanelUpdateParams,
+    ) {
+        if let Some(handle) = self.streaming_handle(&params.session_id) {
+            let _ = handle
+                .tx
+                .send(Command::HostReactivePanelUpdate { plugin_id, params });
+        }
+    }
+
+    pub(crate) fn cancel_host_rpc(&self, plugin_id: String, worker_gen: u64, rpc_id: RpcId) {
+        let Some(manager) = self.0.upgrade() else {
+            return;
+        };
+        let txs: Vec<Sender<Command>> = manager
+            .sessions
+            .lock()
+            .map(|sessions| {
+                sessions
+                    .values()
+                    .filter(|handle| !handle.finite)
+                    .map(|handle| handle.tx.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for tx in txs {
+            let _ = tx.send(Command::CancelHostRpc {
+                plugin_id: plugin_id.clone(),
+                worker_gen,
+                rpc_id: rpc_id.clone(),
+            });
+        }
+    }
+
+    pub(crate) fn invalidate_plugin_approvals(&self, plugin_id: &str) {
+        if let Some(manager) = self.0.upgrade() {
+            if let Ok(mut approvals) = manager.approval_manager.lock() {
+                approvals.invalidate_plugin_approvals(plugin_id);
+            }
+        }
+    }
+
     pub(crate) fn snapshot(
         &self,
         params: CatalogSnapshotParams,
@@ -109,8 +272,49 @@ enum Command {
     Attach(ProjectionRequest, StreamTarget, Sender<Result<()>>),
     Submit(ProjectionRequest, Sender<Result<Option<Value>>>),
     Viewport(ViewportRequest, Sender<Result<()>>),
+    SourceApproval(SourceApprovalSubmit, Sender<Result<()>>),
     Action(Value),
     Inspect(CatalogSnapshotParams, Sender<Result<CatalogSnapshot>>),
+    HostUnproject {
+        plugin_id: String,
+        worker_gen: u64,
+        can_catalog_read: bool,
+        rpc_id: RpcId,
+        params: HostUnprojectParams,
+    },
+    HostSessionPointsUpsert {
+        plugin_id: String,
+        plugin_alias: String,
+        plugin_data_dir: PathBuf,
+        worker_gen: u64,
+        rpc_id: RpcId,
+        params: SessionPointsUpsertParams,
+    },
+    HostSessionPointsRemove {
+        plugin_id: String,
+        worker_gen: u64,
+        rpc_id: RpcId,
+        params: SessionPointsRemoveParams,
+    },
+    HostEnsureLocalSource {
+        plugin_id: String,
+        plugin_label: String,
+        os_trusted: bool,
+        permissions_digest: String,
+        has_perm: bool,
+        worker_gen: u64,
+        rpc_id: RpcId,
+        params: EnsureLocalSourceParams,
+    },
+    HostReactivePanelUpdate {
+        plugin_id: String,
+        params: ReactivePanelUpdateParams,
+    },
+    CancelHostRpc {
+        plugin_id: String,
+        worker_gen: u64,
+        rpc_id: RpcId,
+    },
     Cancel(Sender<Result<()>>),
     Stop,
 }
@@ -238,6 +442,78 @@ impl LookupIndex {
         }
         index
     }
+
+    fn apply_keys(
+        &mut self,
+        pipeline: &Pipeline,
+        keys: &std::collections::BTreeSet<ItemKey>,
+        revision: (u64, u64),
+    ) {
+        let catalog = &pipeline.catalog;
+        self.revision = Some(revision);
+        self.cap_table = catalog.caps().to_vec();
+        let caps: BTreeMap<_, _> = catalog
+            .caps()
+            .iter()
+            .enumerate()
+            .filter_map(|(i, name)| Some((name, u16::try_from(i).ok()?)))
+            .collect();
+        self.paths.retain(|_, key| !keys.contains(key));
+        for key in keys {
+            self.media.remove(key);
+            self.items.remove(key);
+            let Some(item) = catalog.by_key(key) else {
+                continue;
+            };
+            let media = item
+                .primary_path()
+                .map(|path| MediaTarget::File(path.into()))
+                .or_else(|| {
+                    let (origin, local_key, handle) = item.stream()?;
+                    Some(MediaTarget::Stream {
+                        plugin_id: origin.plugin_id.clone(),
+                        local_key: local_key.clone(),
+                        handle: handle.into(),
+                    })
+                });
+            if let Some(media) = media {
+                self.media.insert(item.key.clone(), media);
+            }
+            self.paths
+                .entry(item.key.as_str().into())
+                .or_insert_with(|| item.key.clone());
+            for (_, _, repr) in item.representations() {
+                if let RepresentationAccess::FilePath { path } = &repr.access {
+                    self.paths
+                        .entry(path.clone())
+                        .or_insert_with(|| item.key.clone());
+                }
+            }
+            if let Some(url) = item.facets().get("std.source_url") {
+                self.paths
+                    .entry(url.as_display_string())
+                    .or_insert_with(|| item.key.clone());
+            }
+            let mut origins = BTreeMap::new();
+            for (origin, origin_key) in item.origins() {
+                origins
+                    .entry(origin.plugin_id.clone())
+                    .or_insert_with(|| (origin_key.clone(), pipeline.ingest_for_origin(origin)));
+            }
+            self.items.insert(
+                item.key.clone(),
+                ItemTarget {
+                    origins,
+                    caps: item
+                        .capabilities()
+                        .iter()
+                        .filter_map(|cap| caps.get(cap).copied())
+                        .collect(),
+                    cap_table: Vec::new(),
+                },
+            );
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -289,10 +565,26 @@ impl Sessions {
         cache: PathBuf,
         scheduler: Scheduler,
     ) -> Self {
+        let state_dir = cache
+            .parent()
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or_else(|| cache.clone());
+        Self::with_scheduler_and_state_dir(supervisor, cache, state_dir, scheduler)
+    }
+
+    pub(crate) fn with_scheduler_and_state_dir(
+        supervisor: Supervisor,
+        cache: PathBuf,
+        state_dir: PathBuf,
+        scheduler: Scheduler,
+    ) -> Self {
+        let mut approval_manager = SourceApprovalManager::new(state_dir, dirs::home_dir());
+        approval_manager.load_persisted();
         Self {
             manager: Arc::new(Manager {
                 supervisor,
                 cache,
+                approval_manager: Arc::new(Mutex::new(approval_manager)),
                 identities: Identities::default(),
                 scheduler,
                 shutting_down: AtomicBool::new(false),
@@ -403,6 +695,7 @@ impl Sessions {
             startup,
             supervisor: self.manager.supervisor.clone(),
             cache: self.manager.cache.clone(),
+            approval_manager: Arc::clone(&self.manager.approval_manager),
             identities: self.manager.identities.clone(),
             scheduler: self.manager.scheduler.clone(),
             lookup: lookup.clone(),
@@ -469,6 +762,18 @@ impl Sessions {
             .send(Command::Viewport(viewport.clone(), reply))
             .map_err(|_| expiration())?;
         wait_for_command(rx, &viewport.session_id, COMMAND_TIMEOUT)
+    }
+
+    pub fn source_approval(&self, submit: SourceApprovalSubmit) -> Result<()> {
+        let session_id = submit.session_id.clone();
+        let expiration = || SessionExpired(session_id.clone());
+        let handle = self.handle(&session_id)?;
+        let (reply, rx) = mpsc::channel();
+        handle
+            .tx
+            .send(Command::SourceApproval(submit, reply))
+            .map_err(|_| expiration())?;
+        wait_for_command(rx, &session_id, COMMAND_TIMEOUT)
     }
 
     fn all(&self) -> Vec<(String, SessionHandle)> {
@@ -538,14 +843,50 @@ impl Sessions {
 
     pub(crate) fn control_task(&self, request: TaskControlRequest) -> Result<()> {
         let handle = self.handle(&request.session_id)?;
-        if !self
+        if self
             .manager
             .scheduler
             .control(handle.session, &request.task_id, request.action)
         {
-            bail!("Unknown task {}", request.task_id);
+            return Ok(());
         }
-        Ok(())
+        if !request.task_id.contains(":lease:") {
+            if let Some((alias, _)) = request.task_id.split_once(':') {
+                if let Ok(plugins) = self.manager.supervisor.plugins() {
+                    if let Some(plugin) = plugins.into_iter().find(|plugin| {
+                        plugin.enabled
+                            && plugin.manifest.reactive.is_some()
+                            && plugin.alias.as_str() == alias
+                    }) {
+                        let reply: ReactiveTaskControlResult = self
+                            .manager
+                            .supervisor
+                            .call(
+                                &plugin.id.to_string(),
+                                REACTIVE_TASK_CONTROL,
+                                &ReactiveTaskControlParams {
+                                    session_id: request.session_id,
+                                    task_id: request.task_id.clone(),
+                                    action: request.action,
+                                },
+                                Duration::from_secs(10),
+                            )?
+                            .wait(Duration::from_secs(10))?;
+                        if reply.ok {
+                            return Ok(());
+                        }
+                        bail!(
+                            "{}",
+                            reply.message.unwrap_or_else(|| format!(
+                                "Task control rejected for {}",
+                                request.task_id
+                            ))
+                        );
+                    }
+                }
+            }
+        }
+        bail!("Unknown task {}", request.task_id)
     }
 
     pub(crate) fn follow_action(
@@ -612,6 +953,7 @@ struct WorkerStart {
     startup: Startup,
     supervisor: Supervisor,
     cache: PathBuf,
+    approval_manager: Arc<Mutex<SourceApprovalManager>>,
     identities: Identities,
     scheduler: Scheduler,
     lookup: Arc<RwLock<LookupIndex>>,
@@ -649,6 +991,8 @@ struct Worker {
     settlement: bool,
     covers: VecDeque<(u64, BTreeMap<String, YieldCover>)>,
     wake: Wake,
+    approval_manager: Arc<Mutex<SourceApprovalManager>>,
+    pending_approvals: BTreeMap<String, (String, u64, RpcId)>,
 }
 
 struct Publication {
@@ -695,6 +1039,7 @@ impl WorkerStart {
             startup,
             supervisor,
             cache,
+            approval_manager,
             identities,
             scheduler,
             lookup,
@@ -706,16 +1051,21 @@ impl WorkerStart {
         let gpu_yield_ack = request.has_capability(CAPABILITY_GPU_YIELD_ACK);
         let task_events = request.has_capability(CAPABILITY_TASK_QUEUE);
         scheduler.register_wake(session, wake.clone());
+        let mut pipeline = Pipeline::with_scheduler_and_wake(
+            supervisor,
+            session,
+            cache,
+            request,
+            identities,
+            scheduler,
+            wake.clone(),
+        );
+        pipeline.set_session_str_id(id.clone());
+        if matches!(startup, Startup::Stream(_)) {
+            pipeline.enable_local_watcher();
+        }
         let worker = Worker {
-            pipeline: Pipeline::with_scheduler_and_wake(
-                supervisor,
-                session,
-                cache,
-                request,
-                identities,
-                scheduler,
-                wake.clone(),
-            ),
+            pipeline,
             stream: StreamState::new(id),
             target: None,
             last_contact: now,
@@ -739,6 +1089,8 @@ impl WorkerStart {
             settlement,
             covers: VecDeque::new(),
             wake: wake.clone(),
+            approval_manager,
+            pending_approvals: BTreeMap::new(),
         };
         (worker, startup, wake)
     }
@@ -774,6 +1126,7 @@ impl WorkerStart {
             if drained_events == 256 {
                 wake.wake();
             }
+            worker.expire_approvals(now);
             worker.pipeline.tick(now);
             worker.refresh_lookup();
             if let Some((tx, deadline)) = &finite {
@@ -875,7 +1228,83 @@ impl Worker {
                 }
             }
         }
+        if let Ok(approvals) = self.approval_manager.lock() {
+            for pending in approvals.pending_for_session(&self.stream.id) {
+                consider(pending.expires_at);
+            }
+        }
         earliest
+    }
+
+    fn expire_approvals(&mut self, now: Instant) {
+        let expired = self
+            .approval_manager
+            .lock()
+            .map(|mut approvals| approvals.expire_timeouts_for_session(&self.stream.id, now))
+            .unwrap_or_default();
+        for expired in expired {
+            if let Some((plugin_id, worker_gen, rpc_id)) =
+                self.pending_approvals.remove(&expired.request_id)
+            {
+                self.pipeline.supervisor.send_host_rpc_reply(
+                    &plugin_id,
+                    worker_gen,
+                    RpcResponse::err(
+                        rpc_id,
+                        RpcError::new(
+                            RpcError::APPROVAL_REQUIRED,
+                            "Dynamic local source approval request timed out",
+                        ),
+                    ),
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn complete_ensure_local_source(
+        &mut self,
+        plugin_id: &str,
+        worker_gen: u64,
+        rpc_id: RpcId,
+        canonical_path: PathBuf,
+        label: Option<String>,
+        recursive: bool,
+        watch: bool,
+        persist: bool,
+    ) {
+        match self
+            .pipeline
+            .add_dynamic_local_source(canonical_path, label, recursive, watch)
+        {
+            Ok(result) => {
+                if result.added {
+                    let event = CatalogStreamEvent::SourcesUpdated {
+                        session_id: self.stream.id.clone(),
+                        sources: result.sources.clone(),
+                        roots: self.pipeline.current_roots(),
+                        added_entry_id: Some(result.entry_id.clone()),
+                        persist,
+                    };
+                    self.send(json!(event));
+                }
+                self.pipeline.supervisor.send_host_rpc_reply(
+                    plugin_id,
+                    worker_gen,
+                    RpcResponse::ok(rpc_id, json!(result)),
+                );
+            }
+            Err(error) => {
+                self.pipeline.supervisor.send_host_rpc_reply(
+                    plugin_id,
+                    worker_gen,
+                    RpcResponse::err(
+                        rpc_id,
+                        RpcError::new(RpcError::INVALID_SOURCE_PATH, error.to_string()),
+                    ),
+                );
+            }
+        }
     }
 
     fn command(&mut self, command: Command) {
@@ -889,6 +1318,7 @@ impl Worker {
                     return;
                 }
                 self.stream.resync(request.stream_epoch);
+                self.pipeline.set_stream_epoch(self.stream.epoch);
                 self.settlement = request.has_capability(CAPABILITY_SESSION_SETTLEMENT);
                 self.activity_events = request.has_capability(CAPABILITY_ACTIVITY_EVENTS);
                 self.task_events = request.has_capability(CAPABILITY_TASK_QUEUE);
@@ -903,6 +1333,20 @@ impl Worker {
                 self.covers.clear();
                 self.published_activities.clear();
                 let result = self.publish(true);
+                let pending_events: Vec<Value> = self
+                    .approval_manager
+                    .lock()
+                    .map(|approvals| {
+                        approvals
+                            .pending_for_session(&self.stream.id)
+                            .into_iter()
+                            .map(|pending| json!(pending.to_stream_event()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for event in pending_events {
+                    self.send(event);
+                }
                 let _ = reply.send(result);
             }
             Command::Submit(request, reply) => {
@@ -917,10 +1361,8 @@ impl Worker {
                 let result = if viewport.stream_epoch != self.stream.epoch {
                     Err(SessionExpired(self.stream.id.clone()).into())
                 } else {
+                    let now = Instant::now();
                     self.stream.acknowledge_rejections(viewport.rejection_ack);
-                    // These acknowledgements concern the session epoch, so
-                    // a layout change can race their delivery safely.
-                    self.acknowledge(viewport.yield_ack_seq);
                     if self.target.is_some() {
                         let pose = (viewport.position_cube, viewport.forward);
                         let moved = self.viewport_pose.is_some_and(|previous| {
@@ -932,13 +1374,33 @@ impl Worker {
                                 .any(|(a, b)| (a - b).abs() > 0.001)
                         });
                         let moving = viewport.active && (viewport.speed.abs() > 0.001 || moved);
-                        self.pipeline.scheduler.viewer_load(
-                            self.pipeline.session_id(),
-                            viewport.decode_backlog,
-                            moving,
-                            viewport.lend_gpu,
-                            Instant::now(),
-                        );
+                        // Apply viewer committed VRAM & lending telemetry BEFORE acknowledging yield
+                        // so host-yield admission sees the viewer's updated VRAM budget atomically.
+                        // Legacy clients omitting VRAM telemetry preserve the conservative default budget.
+                        if viewport.effective_budget_bytes > 0
+                            || viewport.committed_vram_bytes.is_some()
+                            || viewport.yielded
+                        {
+                            self.pipeline.scheduler.viewer_load_with_vram(
+                                self.pipeline.session_id(),
+                                viewport.decode_backlog,
+                                moving,
+                                viewport.lend_gpu,
+                                viewport.effective_budget_bytes,
+                                viewport.committed_vram_bytes,
+                                viewport.yielded,
+                                now,
+                            );
+                        } else {
+                            self.pipeline.scheduler.viewer_load(
+                                self.pipeline.session_id(),
+                                viewport.decode_backlog,
+                                moving,
+                                viewport.lend_gpu,
+                                now,
+                            );
+                        }
+                        self.acknowledge(viewport.yield_ack_seq);
                         if viewport.coord_revision == self.stream.coord_revision {
                             self.viewport_pose = Some(pose);
                             self.pipeline.viewport(
@@ -947,9 +1409,101 @@ impl Worker {
                                 viewport.nearest_point_key.as_deref(),
                                 viewport.request_around_camera,
                             );
+                            self.pipeline.evaluate_viewport_dwell(&viewport, now);
                         }
+                    } else {
+                        self.acknowledge(viewport.yield_ack_seq);
                     }
                     Ok(())
+                };
+                let _ = reply.send(result);
+            }
+            Command::SourceApproval(submit, reply) => {
+                let request_id = submit.request_id.clone();
+                let outcome = match self.approval_manager.lock() {
+                    Ok(mut approvals) => approvals.resolve_approval(Instant::now(), &submit),
+                    Err(_) => {
+                        let _ = reply.send(Err(anyhow!("Source approval manager unavailable")));
+                        return;
+                    }
+                };
+                let result = match outcome {
+                    Ok(ApprovalResolution::Approved {
+                        canonical_path,
+                        label,
+                        recursive,
+                        watch,
+                        persist,
+                        ..
+                    }) => {
+                        if let Some((plugin_id, worker_gen, rpc_id)) =
+                            self.pending_approvals.remove(&request_id)
+                        {
+                            self.complete_ensure_local_source(
+                                &plugin_id,
+                                worker_gen,
+                                rpc_id,
+                                canonical_path,
+                                label,
+                                recursive,
+                                watch,
+                                persist,
+                            );
+                        }
+                        Ok(())
+                    }
+                    Ok(ApprovalResolution::Denied { .. }) => {
+                        if let Some((plugin_id, worker_gen, rpc_id)) =
+                            self.pending_approvals.remove(&request_id)
+                        {
+                            self.pipeline.supervisor.send_host_rpc_reply(
+                                &plugin_id,
+                                worker_gen,
+                                RpcResponse::err(
+                                    rpc_id,
+                                    RpcError::new(
+                                        RpcError::PERMISSION_DENIED,
+                                        "User denied dynamic local source approval",
+                                    ),
+                                ),
+                            );
+                        }
+                        Ok(())
+                    }
+                    Ok(ApprovalResolution::TimedOut { .. }) => {
+                        if let Some((plugin_id, worker_gen, rpc_id)) =
+                            self.pending_approvals.remove(&request_id)
+                        {
+                            self.pipeline.supervisor.send_host_rpc_reply(
+                                &plugin_id,
+                                worker_gen,
+                                RpcResponse::err(
+                                    rpc_id,
+                                    RpcError::new(
+                                        RpcError::APPROVAL_REQUIRED,
+                                        "Dynamic local source approval timed out",
+                                    ),
+                                ),
+                            );
+                        }
+                        Ok(())
+                    }
+                    Ok(ApprovalResolution::RejectedIdentityChanged { reason, .. }) => {
+                        if let Some((plugin_id, worker_gen, rpc_id)) =
+                            self.pending_approvals.remove(&request_id)
+                        {
+                            self.pipeline.supervisor.send_host_rpc_reply(
+                                &plugin_id,
+                                worker_gen,
+                                RpcResponse::err(
+                                    rpc_id,
+                                    RpcError::new(RpcError::INVALID_SOURCE_PATH, reason.clone()),
+                                ),
+                            );
+                        }
+                        Err(anyhow!(reason))
+                    }
+                    Err(error) => Err(anyhow!(error.message())),
                 };
                 let _ = reply.send(result);
             }
@@ -960,6 +1514,190 @@ impl Worker {
                         .catalog
                         .inspection_page(&self.stream.id, &params),
                 );
+            }
+            Command::HostUnproject {
+                plugin_id,
+                worker_gen,
+                can_catalog_read,
+                rpc_id,
+                params,
+            } => {
+                self.pipeline.handle_host_unproject(
+                    plugin_id,
+                    worker_gen,
+                    can_catalog_read,
+                    rpc_id,
+                    params,
+                );
+            }
+            Command::HostSessionPointsUpsert {
+                plugin_id,
+                plugin_alias,
+                plugin_data_dir,
+                worker_gen,
+                rpc_id,
+                params,
+            } => {
+                let response = match self.pipeline.upsert_session_points(
+                    &plugin_id,
+                    &plugin_alias,
+                    &plugin_data_dir,
+                    params,
+                ) {
+                    Ok(result) => RpcResponse::ok(rpc_id, json!(result)),
+                    Err((code, message)) => RpcResponse::err(rpc_id, RpcError::new(code, message)),
+                };
+                self.pipeline
+                    .supervisor
+                    .send_host_rpc_reply(&plugin_id, worker_gen, response);
+            }
+            Command::HostSessionPointsRemove {
+                plugin_id,
+                worker_gen,
+                rpc_id,
+                params,
+            } => {
+                let result = self.pipeline.remove_session_points(&plugin_id, params);
+                self.pipeline.supervisor.send_host_rpc_reply(
+                    &plugin_id,
+                    worker_gen,
+                    RpcResponse::ok(rpc_id, json!(result)),
+                );
+            }
+            Command::HostEnsureLocalSource {
+                plugin_id,
+                plugin_label,
+                os_trusted,
+                permissions_digest,
+                has_perm,
+                worker_gen,
+                rpc_id,
+                params,
+            } => {
+                let caller = ApprovalCaller {
+                    session_id: &self.stream.id,
+                    stream_epoch: self.stream.epoch,
+                    plugin_id: &plugin_id,
+                    plugin_label: &plugin_label,
+                    os_trusted,
+                    permissions_digest: &permissions_digest,
+                    has_manage_local_sources_perm: has_perm,
+                };
+                let existing = self.pipeline.existing_local_roots();
+                let check = match self.approval_manager.lock() {
+                    Ok(mut approvals) => {
+                        approvals.request_approval(Instant::now(), &caller, &params, &existing)
+                    }
+                    Err(_) => {
+                        self.pipeline.supervisor.send_host_rpc_reply(
+                            &plugin_id,
+                            worker_gen,
+                            RpcResponse::err(
+                                rpc_id,
+                                RpcError::new(
+                                    RpcError::INTERNAL_ERROR,
+                                    "Source approval manager unavailable",
+                                ),
+                            ),
+                        );
+                        return;
+                    }
+                };
+                match check {
+                    Ok(ApprovalCheck::AlreadyCovered { canonical_path }) => {
+                        self.complete_ensure_local_source(
+                            &plugin_id,
+                            worker_gen,
+                            rpc_id,
+                            canonical_path,
+                            params.label,
+                            params.recursive,
+                            params.watch,
+                            false,
+                        );
+                    }
+                    Ok(ApprovalCheck::PreApproved {
+                        canonical_path,
+                        recursive,
+                        watch,
+                        persist,
+                    }) => {
+                        self.complete_ensure_local_source(
+                            &plugin_id,
+                            worker_gen,
+                            rpc_id,
+                            canonical_path,
+                            params.label,
+                            recursive,
+                            watch,
+                            persist,
+                        );
+                    }
+                    Ok(ApprovalCheck::NeedsPrompt(pending)) => {
+                        if self.target.is_none() {
+                            if let Ok(mut approvals) = self.approval_manager.lock() {
+                                approvals.cancel_request(&pending.request_id);
+                            }
+                            self.pipeline.supervisor.send_host_rpc_reply(
+                                &plugin_id,
+                                worker_gen,
+                                RpcResponse::err(
+                                    rpc_id,
+                                    RpcError::new(
+                                        RpcError::APPROVAL_REQUIRED,
+                                        "No attached viewer to confirm dynamic local source",
+                                    ),
+                                ),
+                            );
+                        } else {
+                            let event = json!(pending.to_stream_event());
+                            self.pending_approvals.insert(
+                                pending.request_id.clone(),
+                                (plugin_id, worker_gen, rpc_id),
+                            );
+                            self.send(event);
+                        }
+                    }
+                    Err(error) => {
+                        self.pipeline.supervisor.send_host_rpc_reply(
+                            &plugin_id,
+                            worker_gen,
+                            RpcResponse::err(
+                                rpc_id,
+                                RpcError::new(error.rpc_code(), error.message()),
+                            ),
+                        );
+                    }
+                }
+            }
+            Command::HostReactivePanelUpdate { plugin_id, params } => {
+                self.pipeline.apply_reactive_panel_state(
+                    &plugin_id,
+                    &params.reactive_id,
+                    params.state,
+                );
+            }
+            Command::CancelHostRpc {
+                plugin_id,
+                worker_gen,
+                rpc_id,
+            } => {
+                self.pipeline
+                    .cancel_host_rpc(&plugin_id, worker_gen, &rpc_id);
+                let matching: Vec<String> = self
+                    .pending_approvals
+                    .iter()
+                    .filter(|(_, (pid, wgen, rid))| {
+                        pid == &plugin_id && *wgen == worker_gen && rid == &rpc_id
+                    })
+                    .map(|(req_id, _)| req_id.clone())
+                    .collect();
+                for req_id in matching {
+                    self.pending_approvals.remove(&req_id);
+                    if let Ok(mut approvals) = self.approval_manager.lock() {
+                        approvals.cancel_request(&req_id);
+                    }
+                }
             }
         }
     }
@@ -1038,7 +1776,19 @@ impl Worker {
             Event::Restarted {
                 plugin_id,
                 generation,
-            } => self.pipeline.restart(&plugin_id, generation),
+            } => {
+                let cancelled = self
+                    .approval_manager
+                    .lock()
+                    .map(|mut approvals| {
+                        approvals.cancel_plugin_for_session(&self.stream.id, &plugin_id)
+                    })
+                    .unwrap_or_default();
+                for pending in cancelled {
+                    self.pending_approvals.remove(&pending.request_id);
+                }
+                self.pipeline.restart(&plugin_id, generation);
+            }
         }
     }
 
@@ -1081,10 +1831,12 @@ impl Worker {
         let submit_finished = previous
             .is_some_and(|scene| scene.submit_seq != self.pipeline.published_submit())
             || self.publication.rejection != self.pipeline.rejection;
+        let reactive_dirty = self.pipeline.take_reactive_scene_dirty();
         if !handoff_pending
             && (force_baseline
                 || completion_changed
                 || submit_finished
+                || reactive_dirty
                 || self
                     .publication
                     .due(now, count, self.pipeline.ingest_active()))
@@ -1114,7 +1866,12 @@ impl Worker {
     }
 
     fn send_scenes(&mut self, scene: Arc<Scene>) {
+        let prev_rev = self.stream.coord_revision;
         let events = self.stream.publish(scene.clone());
+        if self.stream.coord_revision != prev_rev {
+            self.pipeline
+                .on_coord_revision_change(self.stream.coord_revision);
+        }
         self.pipeline
             .frame_published(&scene, self.stream.coord_revision);
         if !events.is_empty()
@@ -1127,14 +1884,28 @@ impl Worker {
         }
     }
 
-    fn refresh_lookup(&self) {
+    fn refresh_lookup(&mut self) {
         let revision = (
             self.pipeline.catalog.lookup_revision,
             self.pipeline.lookup_revision(),
         );
-        if self.lookup.read().expect("catalog lookup").revision != Some(revision) {
-            let lookup = LookupIndex::build(&self.pipeline, revision);
-            *self.lookup.write().expect("catalog lookup") = lookup;
+        let current_rev = self.lookup.read().expect("catalog lookup").revision;
+        if current_rev == Some(revision) {
+            return;
+        }
+        let patch = self.pipeline.catalog.take_dirty_lookup();
+        match (current_rev, patch) {
+            (Some((_, prev_pipe_rev)), LookupPatch::Keys(keys)) if prev_pipe_rev == revision.1 => {
+                self.lookup.write().expect("catalog lookup").apply_keys(
+                    &self.pipeline,
+                    &keys,
+                    revision,
+                );
+            }
+            _ => {
+                let lookup = LookupIndex::build(&self.pipeline, revision);
+                *self.lookup.write().expect("catalog lookup") = lookup;
+            }
         }
     }
 
@@ -1262,6 +2033,21 @@ impl Worker {
                 &id,
                 cover.generation,
                 cover.request,
+            );
+        }
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        if let Ok(mut approvals) = self.approval_manager.lock() {
+            approvals.cancel_session(&self.stream.id);
+        }
+        for (_, (plugin_id, worker_gen, rpc_id)) in std::mem::take(&mut self.pending_approvals) {
+            self.pipeline.supervisor.send_host_rpc_reply(
+                &plugin_id,
+                worker_gen,
+                RpcResponse::err(rpc_id, RpcError::new(RpcError::CANCELLED, "Session closed")),
             );
         }
     }
@@ -1578,7 +2364,14 @@ impl StreamTarget {
                 let index = queue
                     .events
                     .iter()
-                    .position(|(is_scene, _)| !is_scene)
+                    .position(|(is_scene, queued)| {
+                        !is_scene
+                            && !matches!(
+                                queued.front().and_then(|v| v["kind"].as_str()),
+                                Some("sources_updated" | "source_approval_request")
+                            )
+                    })
+                    .or_else(|| queue.events.iter().position(|(is_scene, _)| !is_scene))
                     .unwrap();
                 queue.events.remove(index);
             }
@@ -1688,6 +2481,10 @@ mod tests {
             session: supervisor.id(),
             supervisor,
             cache: scratch.path().join("cache"),
+            approval_manager: Arc::new(Mutex::new(SourceApprovalManager::new(
+                scratch.path().to_path_buf(),
+                None,
+            ))),
             identities: Identities::default(),
             scheduler: Scheduler::default(),
             lookup: Arc::default(),
@@ -1979,5 +2776,104 @@ mod tests {
         drop(stream);
         assert_eq!(woke.load(Ordering::SeqCst), 1);
         assert!(!target.connected());
+    }
+
+    #[test]
+    fn uninstall_revokes_persisted_allow_always_via_shared_approval_manager() {
+        use spatial_api::{SourceApprovalDecision, SourceApprovalSubmit};
+        use spatial_plugin_protocol::EnsureLocalSourceParams;
+
+        let state_tmp = tempfile::tempdir().unwrap();
+        let out_tmp = tempfile::tempdir().unwrap();
+        let plugin_id = "github.com/example/gen";
+        let supervisor = Supervisor::start(state_tmp.path(), None, &[]).unwrap();
+        let sessions = Sessions::with_scheduler_and_state_dir(
+            supervisor.clone(),
+            state_tmp.path().join("cache"),
+            state_tmp.path().to_path_buf(),
+            Scheduler::default(),
+        );
+        supervisor
+            .attach_catalog(sessions.catalog_reader())
+            .unwrap();
+
+        let caller = ApprovalCaller {
+            session_id: "sess-1",
+            stream_epoch: 1,
+            plugin_id,
+            plugin_label: "Gen",
+            os_trusted: true,
+            permissions_digest: "digest-v1",
+            has_manage_local_sources_perm: true,
+        };
+        let params = EnsureLocalSourceParams {
+            session_id: "sess-1".into(),
+            path: out_tmp.path().to_string_lossy().into_owned(),
+            label: None,
+            recursive: true,
+            watch: true,
+            persist: true,
+        };
+        let now = Instant::now();
+        let req_id = {
+            let mut mgr = sessions.manager.approval_manager.lock().unwrap();
+            match mgr.request_approval(now, &caller, &params, &[]).unwrap() {
+                ApprovalCheck::NeedsPrompt(pending) => pending.request_id,
+                other => panic!("expected NeedsPrompt, got {other:?}"),
+            }
+        };
+        {
+            let mut mgr = sessions.manager.approval_manager.lock().unwrap();
+            let res = mgr
+                .resolve_approval(
+                    now,
+                    &SourceApprovalSubmit {
+                        session_id: "sess-1".into(),
+                        request_id: req_id,
+                        decision: SourceApprovalDecision::AllowAlways,
+                    },
+                )
+                .unwrap();
+            assert!(matches!(res, ApprovalResolution::Approved { .. }));
+        }
+        // Before uninstall, a second session is PreApproved immediately.
+        let caller2 = ApprovalCaller {
+            session_id: "sess-2",
+            ..caller
+        };
+        {
+            let mut mgr = sessions.manager.approval_manager.lock().unwrap();
+            assert!(matches!(
+                mgr.request_approval(now, &caller2, &params, &[]).unwrap(),
+                ApprovalCheck::PreApproved { .. }
+            ));
+        }
+
+        // Uninstalling the plugin via Supervisor::apply revokes its persisted AllowAlways grant!
+        supervisor
+            .apply(crate::registry::PluginChange {
+                upserts: Vec::new(),
+                removes: vec![plugin_id.into()],
+                rollback_available: false,
+                rollback_ids: std::collections::BTreeSet::new(),
+            })
+            .unwrap();
+
+        {
+            let mut mgr = sessions.manager.approval_manager.lock().unwrap();
+            assert!(matches!(
+                mgr.request_approval(now, &caller2, &params, &[]).unwrap(),
+                ApprovalCheck::NeedsPrompt(_)
+            ));
+        }
+        // Verify on-disk persistence also dropped the revoked grant.
+        let mut reloaded = SourceApprovalManager::new(state_tmp.path().to_path_buf(), None);
+        reloaded.load_persisted();
+        assert!(matches!(
+            reloaded
+                .request_approval(now, &caller2, &params, &[])
+                .unwrap(),
+            ApprovalCheck::NeedsPrompt(_)
+        ));
     }
 }

@@ -1439,6 +1439,35 @@ impl Catalog {
         points: &[ReactivePointUpsert],
         now: Instant,
     ) -> std::result::Result<ReactiveUpsertOutcome, ReactiveCatalogError> {
+        self.upsert_reactive_points_with_origin_resolver(
+            plugin_id,
+            plugin_alias,
+            plugin_data_dir,
+            &|_| local_origin.clone(),
+            extra_extensions,
+            current_coord_revision,
+            requested_coord_revision,
+            points,
+            now,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_reactive_points_with_origin_resolver<F>(
+        &mut self,
+        plugin_id: &str,
+        plugin_alias: &str,
+        plugin_data_dir: Option<&Path>,
+        resolve_local_origin: &F,
+        extra_extensions: &BTreeSet<String>,
+        current_coord_revision: u64,
+        requested_coord_revision: Option<u64>,
+        points: &[ReactivePointUpsert],
+        now: Instant,
+    ) -> std::result::Result<ReactiveUpsertOutcome, ReactiveCatalogError>
+    where
+        F: Fn(&Path) -> Origin,
+    {
         if points.len() > MAX_REACTIVE_BATCH {
             return Err(ReactiveCatalogError::CapExceeded(format!(
                 "batch size {} exceeds maximum {}",
@@ -1467,7 +1496,7 @@ impl Catalog {
                 let receipt = self.upsert_reactive_ready_point(
                     plugin_id,
                     plugin_alias,
-                    local_origin,
+                    resolve_local_origin,
                     extra_extensions,
                     current_coord_revision,
                     placement_matches,
@@ -2018,11 +2047,11 @@ impl Catalog {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn upsert_reactive_ready_point(
+    fn upsert_reactive_ready_point<F>(
         &mut self,
         plugin_id: &str,
         plugin_alias: &str,
-        local_origin: &Origin,
+        resolve_local_origin: &F,
         extra_extensions: &BTreeSet<String>,
         current_coord_revision: u64,
         placement_matches: bool,
@@ -2031,7 +2060,10 @@ impl Catalog {
         point: &ReactivePointUpsert,
         now: Instant,
         outcome: &mut ReactiveUpsertOutcome,
-    ) -> std::result::Result<UpsertedPointReceipt, ReactiveCatalogError> {
+    ) -> std::result::Result<UpsertedPointReceipt, ReactiveCatalogError>
+    where
+        F: Fn(&Path) -> Origin,
+    {
         let raw_file = point
             .local_file
             .as_deref()
@@ -2163,7 +2195,8 @@ impl Catalog {
                         canonical_p.display()
                     ))
                 })?;
-                ((local_origin.clone(), file_key.clone()), source)
+                let local_origin = resolve_local_origin(&canonical_p);
+                ((local_origin, file_key.clone()), source)
             }
         };
 

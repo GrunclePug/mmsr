@@ -1173,7 +1173,9 @@ mod unix {
                     } else {
                         if self.started_background_job {
                             let resource_paused = runtime.daemon.is_resource_paused();
-                            self.on_root_paused(resource_paused);
+                            self.on_root_paused(
+                                resource_paused || runtime.daemon.take_scheduler_paused(),
+                            );
                             runtime.daemon.disarm_background_watchdog();
                             if !resource_paused {
                                 runtime.daemon.release_background_resource_lease_with_wire(
@@ -1634,7 +1636,9 @@ mod unix {
                     }
                     RootPending::Paused => {
                         let resource_paused = runtime.daemon.is_resource_paused();
-                        self.on_root_paused(resource_paused);
+                        self.on_root_paused(
+                            resource_paused || runtime.daemon.take_scheduler_paused(),
+                        );
                         runtime.daemon.disarm_background_watchdog();
                         if !resource_paused {
                             runtime

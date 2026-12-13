@@ -1241,6 +1241,34 @@ impl SourceApprovalManager {
         out
     }
 
+    /// Expires pending requests belonging to `session_id` whose deadline has passed.
+    pub fn expire_timeouts_for_session(
+        &mut self,
+        session_id: &str,
+        now: Instant,
+    ) -> Vec<ExpiredApproval> {
+        let expired_ids: Vec<String> = self
+            .pending
+            .iter()
+            .filter(|&(_, p)| p.session_id == session_id && now >= p.expires_at)
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut out = Vec::with_capacity(expired_ids.len());
+        for id in expired_ids {
+            if let Some(pending) = self.pending.remove(&id) {
+                let strikes = self.record_denial(&pending.plugin_id, &pending.canonical_path);
+                out.push(ExpiredApproval {
+                    request_id: pending.request_id,
+                    session_id: pending.session_id,
+                    plugin_id: pending.plugin_id,
+                    canonical_path: pending.canonical_path,
+                    strikes,
+                });
+            }
+        }
+        out
+    }
+
     /// Cancels a single pending approval (e.g. plugin cancelled RPC) without
     /// adding a user-denial strike.
     pub fn cancel_request(&mut self, request_id: &str) -> Option<PendingSourceApproval> {
@@ -1266,6 +1294,23 @@ impl SourceApprovalManager {
             .pending
             .iter()
             .filter(|&(_, p)| p.plugin_id == plugin_id)
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.into_iter()
+            .filter_map(|id| self.pending.remove(&id))
+            .collect()
+    }
+
+    /// Cancels all pending approvals belonging to `plugin_id` in `session_id`.
+    pub fn cancel_plugin_for_session(
+        &mut self,
+        session_id: &str,
+        plugin_id: &str,
+    ) -> Vec<PendingSourceApproval> {
+        let ids: Vec<String> = self
+            .pending
+            .iter()
+            .filter(|&(_, p)| p.session_id == session_id && p.plugin_id == plugin_id)
             .map(|(id, _)| id.clone())
             .collect();
         ids.into_iter()

@@ -5,8 +5,9 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use spatial_api::{
-    ControlValues, PluginPreviewOp, PluginPreviewRequest, PluginPreviewResponse, PluginRole,
-    PluginRuntimeKind, PluginStatus, PluginSummary, PluginsListResponse,
+    ControlPanel, ControlValues, PluginPreviewOp, PluginPreviewRequest, PluginPreviewResponse,
+    PluginRole, PluginRuntimeKind, PluginStatus, PluginSummary, PluginsListResponse,
+    ViewerModuleSummary,
 };
 use spatial_plugin_protocol::{
     CanonicalPluginId, HttpMethod, LockedPlugin, PluginAlias, PluginManifest, PluginsConfig,
@@ -70,6 +71,8 @@ pub struct Registry {
     config: PluginsConfig,
     path: PathBuf,
     pub view_controls: BTreeMap<String, Vec<String>>,
+    pub viewer_module_summaries: BTreeMap<String, Vec<ViewerModuleSummary>>,
+    pub dynamic_config_panels: BTreeMap<String, ControlPanel>,
     rollback_available: bool,
     rollback_ids: BTreeSet<String>,
 }
@@ -96,6 +99,8 @@ impl Registry {
             config,
             path,
             view_controls: BTreeMap::new(),
+            viewer_module_summaries: BTreeMap::new(),
+            dynamic_config_panels: BTreeMap::new(),
             rollback_available: false,
             rollback_ids: BTreeSet::new(),
         };
@@ -446,6 +451,8 @@ impl Registry {
             if let Some(plugin) = self.plugins.remove(id) {
                 self.view_controls
                     .retain(|layout, _| !layout.starts_with(&format!("{}::", plugin.alias)));
+                self.viewer_module_summaries.remove(id);
+                self.dynamic_config_panels.remove(id);
             }
         }
         for plugin in &change.upserts {
@@ -457,6 +464,8 @@ impl Registry {
                 plugin.config_rev = existing.config_rev + 1;
                 plugin.worker_gen = existing.worker_gen;
             }
+            self.viewer_module_summaries.remove(&key);
+            self.dynamic_config_panels.remove(&key);
             self.plugins.insert(key, plugin);
         }
         self.rollback_available = change.rollback_available;
@@ -625,7 +634,11 @@ impl Registry {
                     .collect(),
                 permissions: plugin.manifest.permissions.display_lines(),
                 os_trusted: plugin.manifest.os_trusted(),
-                config_panel: builtin_config_panel(id, &plugin.settings),
+                config_panel: self
+                    .dynamic_config_panels
+                    .get(id)
+                    .cloned()
+                    .or_else(|| builtin_config_panel(id, &plugin.settings)),
                 can_rollback: self.rollback_available && self.rollback_ids.contains(id),
                 updatable: match &plugin.id {
                     CanonicalPluginId::GitHub { .. } => true,
@@ -638,7 +651,11 @@ impl Registry {
                     CanonicalPluginId::LocalPath(_) => false,
                 },
                 bundled_override: self.overridden(id),
-                viewer_modules: Vec::new(),
+                viewer_modules: self
+                    .viewer_module_summaries
+                    .get(id)
+                    .cloned()
+                    .unwrap_or_else(|| default_viewer_module_summaries(plugin)),
             }
         }));
         PluginsListResponse {
@@ -736,6 +753,24 @@ impl Registry {
         }
         Ok(response)
     }
+}
+
+fn default_viewer_module_summaries(plugin: &Plugin) -> Vec<ViewerModuleSummary> {
+    plugin
+        .manifest
+        .viewer_modules
+        .iter()
+        .map(|decl| ViewerModuleSummary {
+            id: decl.id.clone(),
+            label: if decl.label.trim().is_empty() {
+                decl.id.clone()
+            } else {
+                decl.label.clone()
+            },
+            surfaces: decl.surfaces.clone(),
+            error: None,
+        })
+        .collect()
 }
 
 fn builtin_config_panel(id: &str, settings: &ControlValues) -> Option<spatial_api::ControlPanel> {

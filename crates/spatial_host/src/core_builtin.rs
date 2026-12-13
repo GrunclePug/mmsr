@@ -73,6 +73,13 @@ pub fn local_path(values: &ControlValues) -> Option<&str> {
     }
 }
 
+pub fn local_recursive(values: &ControlValues) -> bool {
+    match values.get("recursive") {
+        Some(ControlValue::Bool(recursive)) => *recursive,
+        _ => true,
+    }
+}
+
 pub fn canonical_local_root(path: &Path) -> io::Result<PathBuf> {
     let canonical = path.canonicalize()?;
     let metadata = fs::metadata(&canonical)?;
@@ -155,11 +162,23 @@ pub fn walk_local(
     cancelled: impl Fn() -> bool,
     visit: impl FnMut(SourceItem) -> bool,
 ) -> Vec<String> {
+    walk_local_recursive(root, true, extensions, excluded, cancelled, visit)
+}
+
+pub fn walk_local_recursive(
+    root: &Path,
+    recursive: bool,
+    extensions: &BTreeSet<String>,
+    excluded: &BTreeSet<PathBuf>,
+    cancelled: impl Fn() -> bool,
+    visit: impl FnMut(SourceItem) -> bool,
+) -> Vec<String> {
+    let max_depth = if recursive { LOCAL_MAX_DEPTH } else { 1 };
     walk_local_limited(
         root,
         extensions,
         excluded,
-        LOCAL_MAX_DEPTH,
+        max_depth,
         LOCAL_MAX_ITEMS,
         cancelled,
         visit,
@@ -180,12 +199,29 @@ fn walk_local_limited(
     let mut item_limited = false;
     let mut seen = BTreeSet::new();
     let root_is_file = root.is_file();
+    if !root_is_file {
+        if let Err(error) = crate::fs_watch::open_approved_dir(root) {
+            return vec![format!("Could not read local source: {error}")];
+        }
+    }
     for entry in WalkDir::new(root)
         .follow_root_links(false)
         .max_depth(max_depth + 1)
         .sort_by_file_name()
         .into_iter()
-        .filter_entry(|entry| !excluded.contains(entry.path()))
+        .filter_entry(|entry| {
+            if excluded.contains(entry.path()) {
+                return false;
+            }
+            if !root_is_file
+                && entry.file_type().is_dir()
+                && entry.depth() <= max_depth
+                && crate::fs_watch::open_approved_dir(entry.path()).is_err()
+            {
+                return false;
+            }
+            true
+        })
         .take_while(|_| !cancelled())
     {
         let entry = match entry {
@@ -796,6 +832,60 @@ mod tests {
             },
         );
         assert_eq!(paths, [photo.to_str().unwrap()]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn walk_local_recursive_enforces_strict_nofollow_on_dir_symlinks_and_root() {
+        use std::os::unix::fs::symlink;
+        let directory = tempfile::tempdir().unwrap();
+        let outside = directory.path().canonicalize().unwrap().join("outside");
+        let root = directory.path().canonicalize().unwrap().join("root");
+        let real_sub = root.join("real_sub");
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(&real_sub).unwrap();
+        fs::write(outside.join("secret.png"), b"picture").unwrap();
+        fs::write(real_sub.join("ok.png"), b"picture").unwrap();
+        // Symlinked directory inside recursive root pointing outside must never be traversed.
+        symlink(&outside, root.join("linked_dir")).unwrap();
+
+        let mut paths = Vec::new();
+        let notices = walk_local_recursive(
+            &root,
+            true,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            || false,
+            |item| {
+                paths.push(item.local_file.unwrap());
+                true
+            },
+        );
+        assert!(notices.is_empty(), "unexpected notices: {notices:?}");
+        assert_eq!(paths, [real_sub.join("ok.png").to_str().unwrap()]);
+
+        // A symlinked root itself must be rejected via O_NOFOLLOW with an unreadable notice.
+        let linked_root = directory.path().canonicalize().unwrap().join("linked_root");
+        symlink(&root, &linked_root).unwrap();
+        let mut linked_paths = Vec::new();
+        let linked_notices = walk_local_recursive(
+            &linked_root,
+            true,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            || false,
+            |item| {
+                linked_paths.push(item.local_file.unwrap());
+                true
+            },
+        );
+        assert!(linked_paths.is_empty());
+        assert!(
+            linked_notices
+                .iter()
+                .any(|n| n.contains("Could not read local source")),
+            "expected unreadable notice for symlinked root: {linked_notices:?}"
+        );
     }
 
     #[test]

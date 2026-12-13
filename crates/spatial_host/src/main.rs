@@ -179,11 +179,12 @@ fn main() -> Result<()> {
             options.resources.cpu_limit,
         );
     }
-    let host = Arc::new(Host::new(
+    let host = Arc::new(Host::with_resource_config(
         token.clone(),
         &options.state_dir,
         options.plugins_dir.as_deref(),
         &options.paths,
+        options.resources,
     )?);
     let listen: SocketAddr = (options.host.as_str(), options.port)
         .to_socket_addrs()?

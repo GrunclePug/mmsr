@@ -17,30 +17,39 @@ use spatial_api::{
     ActionJobStatus, ActionTargetScope, HealthResponse, LegacyAxesRequest, LegacyAxesResponse,
     MediaDownload, MediaDownloadRequest, MediaInput, MediaStream, MediaStreamRequest,
     PluginConfigRequest, PluginInstallEvent, PluginInstallRequest, PluginMutateRequest,
-    PluginPreviewRequest, PluginResolveRequest, ProjectionRequest, SourceSchema,
-    SourceValidateRequest, SourcesSchemasResponse, TaskControlRequest, TypedEffect,
+    PluginPreviewRequest, PluginResolveRequest, ProjectionRequest, SourceApprovalSubmit,
+    SourceSchema, SourceValidateRequest, SourcesSchemasResponse, TaskControlRequest, TypedEffect,
     ViewportRequest, AUTH_TOKEN_HEADER, CAPABILITY_ACTIVITY_EVENTS, CAPABILITY_AXIS_POLE_LABELS,
     CAPABILITY_DELTA_STREAM, CAPABILITY_DYNAMIC_SOURCES_V1, CAPABILITY_GPU_YIELD_ACK,
     CAPABILITY_ITEM_ACTIONS_V1, CAPABILITY_MEDIA_REV, CAPABILITY_PANEL_V2, CAPABILITY_PLUGINS_V1,
-    CAPABILITY_POINT_KEYS, CAPABILITY_ROOTLESS, CAPABILITY_SESSION_LOAD_CONTROL,
-    CAPABILITY_SESSION_SETTLEMENT, CAPABILITY_SESSION_VIEWPORT, CAPABILITY_SUBMIT_SEQ,
-    CAPABILITY_TASK_QUEUE, CAPABILITY_VIEW_KEY,
+    CAPABILITY_POINT_KEYS, CAPABILITY_REACTIVE_SESSIONS_V1, CAPABILITY_RESOURCE_SCHEDULER_V1,
+    CAPABILITY_ROOTLESS, CAPABILITY_SESSION_LOAD_CONTROL, CAPABILITY_SESSION_SETTLEMENT,
+    CAPABILITY_SESSION_VIEWPORT, CAPABILITY_SUBMIT_SEQ, CAPABILITY_TASK_QUEUE,
+    CAPABILITY_VIEWER_PLUGINS_V1, CAPABILITY_VIEW_KEY,
 };
 use spatial_plugin_protocol::content::methods::*;
 use spatial_plugin_protocol::{
     ActionCancelParams, ActionExecuteParams, ActionExecuteResult, ActionListResult,
     ActionStateParams, HttpBody, HttpMethod, HttpRequest, HttpResponse, ItemKey,
-    MediaDownloadParams, MediaResolveStreamParams, SourceValidateParams, SourceValidateResult,
+    MediaDownloadParams, MediaResolveStreamParams, ResourceQueryParams, SourceValidateParams,
+    SourceValidateResult,
 };
 use tiny_http::{Header, Method, Request, Response, Server};
 
 use crate::core_builtin::{self, LOCAL_FS};
 use crate::pkgmgr::{self, PackageManager, PkgError, PkgOptions};
+use crate::resources::{ResourceConfig, ResourceProbe};
 use crate::scheduler::{Lane, Scheduler};
 use crate::session::{ItemTarget, MediaTarget, SessionBusy, SessionExpired, Sessions};
 use crate::supervisor::{Failure, PendingCall, Plugin, Supervisor};
+use crate::viewer_modules::{
+    self, ViewerModuleCache, ARTIFACT_CACHE_CONTROL, ARTIFACT_SHA256_HEADER, LIST_CACHE_CONTROL,
+    VIEWER_PLUGINS_PATH, VIEWER_PROXY_PREFIX, WASM_CONTENT_TYPE,
+};
 
 const MAX_PLUGIN_HTTP_BODY: usize = 1024 * 1024;
+const MAX_VIEWER_PROXY_REQUEST_BYTES: usize = 256 * 1024;
+const MAX_VIEWER_PROXY_RESPONSE_BYTES: usize = 1024 * 1024;
 const MAX_BODY: usize = 16 * 1024 * 1024;
 const RPC_DEADLINE: Duration = Duration::from_secs(20);
 const STREAM_RESOLVE_DEADLINE: Duration = Duration::from_secs(120);
@@ -65,6 +74,9 @@ pub const CAPABILITIES: &[&str] = &[
     CAPABILITY_MEDIA_REV,
     CAPABILITY_VIEW_KEY,
     CAPABILITY_TASK_QUEUE,
+    CAPABILITY_VIEWER_PLUGINS_V1,
+    CAPABILITY_RESOURCE_SCHEDULER_V1,
+    CAPABILITY_REACTIVE_SESSIONS_V1,
 ];
 
 #[derive(Deserialize)]
@@ -73,6 +85,25 @@ struct MediaRequest<T> {
     media: T,
     source_url: Option<String>,
 }
+
+#[derive(Deserialize)]
+struct ActionRequest {
+    #[serde(flatten)]
+    action: ActionExecuteRequest,
+    #[serde(default)]
+    viewer_module_id: Option<String>,
+}
+
+#[derive(Debug)]
+struct ActionForbidden(String);
+
+impl std::fmt::Display for ActionForbidden {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ActionForbidden {}
 
 #[derive(Debug)]
 enum MediaHttpError {
@@ -139,6 +170,7 @@ pub struct Host {
     sessions: Sessions,
     scheduler: Scheduler,
     packages: PackageManager,
+    viewer_modules: Arc<ViewerModuleCache>,
 }
 
 impl Host {
@@ -151,6 +183,24 @@ impl Host {
         Self::with_options(token, state, plugins, paths, PkgOptions::default())
     }
 
+    /// Creates a production host wired with OS hardware probing and CLI/env resource overrides.
+    pub fn with_resource_config(
+        token: String,
+        state: &Path,
+        plugins: Option<&Path>,
+        paths: &[PathBuf],
+        resources: ResourceConfig,
+    ) -> Result<Self> {
+        Self::with_probe(
+            token,
+            state,
+            plugins,
+            paths,
+            PkgOptions::default(),
+            ResourceProbe::system(resources),
+        )
+    }
+
     /// Like [`Host::new`], with the package manager's fetcher and builder
     /// replaced.
     pub fn with_options(
@@ -160,6 +210,25 @@ impl Host {
         paths: &[PathBuf],
         options: PkgOptions,
     ) -> Result<Self> {
+        Self::with_probe(
+            token,
+            state,
+            plugins,
+            paths,
+            options,
+            ResourceProbe::probe_free(),
+        )
+    }
+
+    /// Creates a host backed by an explicit [`ResourceProbe`] (for CLI overrides or tests).
+    pub fn with_probe(
+        token: String,
+        state: &Path,
+        plugins: Option<&Path>,
+        paths: &[PathBuf],
+        options: PkgOptions,
+        probe: ResourceProbe,
+    ) -> Result<Self> {
         if token.is_empty() || token.bytes().any(|byte| !byte.is_ascii_graphic()) {
             bail!("Token must contain printable non-space ASCII characters");
         }
@@ -168,10 +237,20 @@ impl Host {
         let cache = state.join("cache");
         std::fs::create_dir_all(&cache)?;
         pkgmgr::startup(&state);
+        let cores = std::thread::available_parallelism().map_or(1, usize::from);
+        let default_workers = cores.saturating_sub((cores / 8).max(2)).max(1);
+        let scheduler = Scheduler::with_resources(default_workers, probe);
+        let viewer_modules = Arc::new(ViewerModuleCache::new());
         let supervisor = Supervisor::start(&state, plugins, paths)?;
+        supervisor.attach_scheduler(scheduler.clone())?;
+        supervisor.attach_viewer_cache(Arc::clone(&viewer_modules))?;
         let packages = PackageManager::new(&state, supervisor.clone(), options);
-        let scheduler = Scheduler::default();
-        let sessions = Sessions::with_scheduler(supervisor.clone(), cache, scheduler.clone());
+        let sessions = Sessions::with_scheduler_and_state_dir(
+            supervisor.clone(),
+            cache,
+            state.clone(),
+            scheduler.clone(),
+        );
         supervisor.attach_catalog(sessions.catalog_reader())?;
         Ok(Self {
             token,
@@ -179,7 +258,12 @@ impl Host {
             sessions,
             scheduler,
             packages,
+            viewer_modules,
         })
+    }
+
+    pub fn scheduler(&self) -> &Scheduler {
+        &self.scheduler
     }
 
     pub fn serve(self: Arc<Self>, server: &Server, listen: SocketAddr) {
@@ -244,6 +328,17 @@ impl Host {
         }
         if method == Method::Post && path == "/plugins/install" {
             return self.install_stream(request);
+        }
+        if method == Method::Get && path == VIEWER_PLUGINS_PATH {
+            return self.handle_viewer_plugins_list(request);
+        }
+        if method == Method::Get {
+            if let Some(sha256) = viewer_modules::parse_artifact_route(&path) {
+                return self.handle_viewer_artifact(request, sha256);
+            }
+        }
+        if path == "/viewer-plugins/proxy" || path.starts_with(VIEWER_PROXY_PREFIX) {
+            return self.handle_viewer_proxy(request, &method);
         }
         match self.route(&mut request, &method, &path) {
             Ok(response) => respond_body(request, response.status, response.body),
@@ -379,6 +474,33 @@ impl Host {
             (Method::Get, ["plugins", id, "logs"]) => {
                 json!(self.supervisor.logs(&decode_segment(id)?)?)
             }
+            (Method::Get, ["resources"]) => {
+                let gpu_index = request
+                    .url()
+                    .split_once('?')
+                    .and_then(|(_, query)| {
+                        query
+                            .split('&')
+                            .find_map(|part| part.strip_prefix("gpu_index="))
+                    })
+                    .map(|raw| raw.parse::<u16>().context("Invalid gpu_index"))
+                    .transpose()?
+                    .unwrap_or(0);
+                let mut params = ResourceQueryParams::default();
+                params.demand.gpu_index = gpu_index;
+                match self
+                    .scheduler
+                    .query_resources(None, params, std::time::Instant::now())
+                {
+                    Ok(result) => json!(result),
+                    Err(err) => return Ok((400, error(&err.message)).into()),
+                }
+            }
+            (Method::Post, ["sources", "approval"]) => {
+                self.sessions
+                    .source_approval(read_body::<SourceApprovalSubmit>(request)?)?;
+                json!({})
+            }
             (Method::Get, ["sources", "schemas"]) => json!(self.source_schemas()?),
             (Method::Post, ["sources", "validate"]) => {
                 json!(self.source_validate(read_body(request)?)?)
@@ -397,7 +519,29 @@ impl Host {
                     .transpose()?;
                 json!(self.actions(Some(&decode_segment(key)?), session.as_deref())?)
             }
-            (Method::Post, ["items", "action"]) => json!(self.action_execute(read_body(request)?)?),
+            (Method::Post, ["items", "action"]) => {
+                let module_headers = header_values(request, "X-Spatial-Viewer-Module");
+                if module_headers.len() > 1 {
+                    return Err(ActionForbidden(
+                        "Duplicate X-Spatial-Viewer-Module headers are not permitted".into(),
+                    )
+                    .into());
+                }
+                let header_module = module_headers.into_iter().next().map(str::to_owned);
+                let body: ActionRequest = read_body(request)?;
+                let viewer_module_id = match (header_module, body.viewer_module_id) {
+                    (Some(hdr), Some(body_id)) if hdr != body_id => {
+                        return Err(ActionForbidden(
+                            "X-Spatial-Viewer-Module header and viewer_module_id body field do not match"
+                                .into(),
+                        )
+                        .into());
+                    }
+                    (Some(hdr), _) => Some(hdr),
+                    (None, body_id) => body_id,
+                };
+                json!(self.action_execute(body.action, viewer_module_id.as_deref())?)
+            }
             (Method::Post, ["items", "action", job, "cancel"]) => {
                 self.action_cancel(&decode_segment(job)?)?;
                 json!({})
@@ -405,6 +549,171 @@ impl Host {
             _ => return self.plugin_http(request, method, path),
         };
         Ok((200, value).into())
+    }
+
+    fn handle_viewer_plugins_list(&self, request: Request) -> std::io::Result<()> {
+        let catalog = match self
+            .viewer_modules
+            .snapshot_atomic(self.supervisor.plugins_rev(), || {
+                self.supervisor.plugins_with_rev()
+            }) {
+            Ok(catalog) => catalog,
+            Err(failure) => return respond(request, 500, error(&failure.to_string())),
+        };
+        let headers = vec![
+            Header::from_bytes("ETag", catalog.etag()).expect("valid etag"),
+            Header::from_bytes("Cache-Control", LIST_CACHE_CONTROL).expect("valid cache control"),
+            Header::from_bytes("X-Content-Type-Options", "nosniff").expect("valid nosniff"),
+        ];
+        if catalog.matches_if_none_match(single_header(&request, "If-None-Match")) {
+            return request.respond(Response::new(
+                304.into(),
+                headers,
+                Cursor::new(Vec::new()),
+                Some(0),
+                None,
+            ));
+        }
+        let bytes = serde_json::to_vec(catalog.list_response())
+            .expect("serializable viewer modules response");
+        let length = bytes.len();
+        let mut response_headers = vec![content_type("application/json")];
+        response_headers.extend(headers);
+        request.respond(Response::new(
+            200.into(),
+            response_headers,
+            Cursor::new(bytes),
+            Some(length),
+            None,
+        ))
+    }
+
+    fn handle_viewer_artifact(&self, request: Request, sha256: &str) -> std::io::Result<()> {
+        let catalog = match self
+            .viewer_modules
+            .snapshot_atomic(self.supervisor.plugins_rev(), || {
+                self.supervisor.plugins_with_rev()
+            }) {
+            Ok(catalog) => catalog,
+            Err(failure) => return respond(request, 500, error(&failure.to_string())),
+        };
+        let bytes = match catalog.read_artifact_bytes(sha256) {
+            Ok(bytes) => bytes,
+            Err(err) => return respond(request, err.http_status(), error(&err.to_string())),
+        };
+        let etag = viewer_modules::artifact_etag(sha256);
+        let headers = vec![
+            content_type(WASM_CONTENT_TYPE),
+            Header::from_bytes(ARTIFACT_SHA256_HEADER, sha256).expect("valid sha256 header"),
+            Header::from_bytes("ETag", etag.as_str()).expect("valid etag"),
+            Header::from_bytes("Cache-Control", ARTIFACT_CACHE_CONTROL)
+                .expect("valid cache control"),
+            Header::from_bytes("X-Content-Type-Options", "nosniff").expect("valid nosniff"),
+        ];
+        if viewer_modules::etag_matches(single_header(&request, "If-None-Match"), &etag) {
+            return request.respond(Response::new(
+                304.into(),
+                headers,
+                Cursor::new(Vec::new()),
+                Some(0),
+                None,
+            ));
+        }
+        let length = bytes.len();
+        request.respond(Response::new(
+            200.into(),
+            headers,
+            Cursor::new(bytes),
+            Some(length),
+            None,
+        ))
+    }
+
+    fn handle_viewer_proxy(&self, mut request: Request, method: &Method) -> std::io::Result<()> {
+        let http_method = match method {
+            Method::Get => HttpMethod::Get,
+            Method::Post => HttpMethod::Post,
+            _ => {
+                return respond(
+                    request,
+                    405,
+                    error("Method not allowed on viewer plugin proxy"),
+                )
+            }
+        };
+        let parsed = match viewer_modules::parse_proxy_route(request.url()) {
+            Ok(Some(parsed)) => parsed,
+            Ok(None) => return respond(request, 404, error("Unknown viewer plugin proxy route")),
+            Err(err) => return respond(request, err.http_status(), error(&err.to_string())),
+        };
+        let plugins = match self.supervisor.plugins() {
+            Ok(plugins) => plugins,
+            Err(failure) => return respond(request, 500, error(&failure.to_string())),
+        };
+        let (plugin, validated) = match viewer_modules::resolve_scoped_proxy_target(
+            &plugins,
+            parsed.alias,
+            http_method,
+            parsed.path_and_query,
+        ) {
+            Ok(target) => target,
+            Err(err) => return respond(request, err.http_status(), error(&err.to_string())),
+        };
+        let body = match read_plugin_http_body_limited(&mut request, MAX_VIEWER_PROXY_REQUEST_BYTES)
+        {
+            Ok(body) => body,
+            Err(err) => return respond(request, err.http_status(), error(&err.to_string())),
+        };
+        let params = HttpRequest {
+            method: http_method,
+            path: validated.route_path,
+            query: form_urlencoded::parse(validated.query.as_deref().unwrap_or("").as_bytes())
+                .into_owned()
+                .collect(),
+            body,
+        };
+        let result = self
+            .supervisor
+            .call(&plugin.id.to_string(), HTTP_HANDLE, &params, RPC_DEADLINE)
+            .and_then(|call| call.wait::<HttpResponse>(RPC_DEADLINE));
+        let response = match result {
+            Ok(response) if (200..=599).contains(&response.status) => response,
+            Ok(_) => (502, error("Invalid plugin HTTP status")).into(),
+            Err(failure) => match failure.downcast_ref::<Failure>() {
+                Some(Failure::NotEnabled(_)) => (404, error("Plugin is disabled")).into(),
+                Some(Failure::TimedOut | Failure::Cancelled) => {
+                    (504, error(&failure.to_string())).into()
+                }
+                _ => (502, error(&failure.to_string())).into(),
+            },
+        };
+        let (mime, bytes) = match response.body {
+            HttpBody::Json(value) => (
+                "application/json",
+                serde_json::to_vec(&value).expect("serializable HTTP response"),
+            ),
+            HttpBody::Text(value) => ("text/plain; charset=utf-8", value.into_bytes()),
+        };
+        if bytes.len() > MAX_VIEWER_PROXY_RESPONSE_BYTES {
+            return respond(
+                request,
+                502,
+                error("Viewer plugin proxy response exceeds 1 MiB limit"),
+            );
+        }
+        let length = bytes.len();
+        request.respond(Response::new(
+            response.status.into(),
+            vec![
+                content_type(mime),
+                Header::from_bytes("Cache-Control", LIST_CACHE_CONTROL)
+                    .expect("valid cache control"),
+                Header::from_bytes("X-Content-Type-Options", "nosniff").expect("valid nosniff"),
+            ],
+            Cursor::new(bytes),
+            Some(length),
+            None,
+        ))
     }
 
     fn plugin_http(
@@ -760,7 +1069,11 @@ impl Host {
         })
     }
 
-    fn action_execute(&self, request: ActionExecuteRequest) -> Result<ActionExecuteResponse> {
+    fn action_execute(
+        &self,
+        request: ActionExecuteRequest,
+        viewer_module_id: Option<&str>,
+    ) -> Result<ActionExecuteResponse> {
         let (alias, action_id) = request
             .action_id
             .split_once("::")
@@ -771,6 +1084,47 @@ impl Host {
             .into_iter()
             .find(|plugin| plugin.enabled && alias == plugin.alias.as_str())
             .context("Unknown action plugin")?;
+        if let Some(qualified_module) = viewer_module_id {
+            let Some((module_alias, _module_id)) = qualified_module.split_once("::") else {
+                return Err(ActionForbidden(
+                    "viewer_module_id must be qualified as `<alias>::<module_id>`".into(),
+                )
+                .into());
+            };
+            if module_alias != plugin.alias.as_str() {
+                return Err(ActionForbidden(format!(
+                    "Viewer module `{qualified_module}` cannot dispatch actions belonging to `{alias}`"
+                ))
+                .into());
+            }
+            let catalog = self
+                .viewer_modules
+                .snapshot_atomic(self.supervisor.plugins_rev(), || {
+                    self.supervisor.plugins_with_rev()
+                })?;
+            let Some(descriptor) = catalog
+                .list_response()
+                .modules
+                .iter()
+                .find(|entry| entry.qualified_id == qualified_module)
+            else {
+                return Err(ActionForbidden(format!(
+                    "Unknown or unvalidated viewer module `{qualified_module}`"
+                ))
+                .into());
+            };
+            if !descriptor
+                .backend_actions
+                .iter()
+                .any(|allowed_action| allowed_action == &request.action_id)
+            {
+                return Err(ActionForbidden(format!(
+                    "Action `{}` is not permitted by viewer_dispatch_actions for `{qualified_module}`",
+                    request.action_id
+                ))
+                .into());
+            }
+        }
         let id = plugin.id.to_string();
         let session = request.session_id.as_deref();
         let actions = self.actions(request.point_keys.first().map(String::as_str), session)?;
@@ -1041,38 +1395,91 @@ fn read_body<T: DeserializeOwned>(request: &mut Request) -> Result<T> {
     serde_json::from_slice(&bytes).context("Invalid JSON request body")
 }
 
-fn read_body_bytes(request: &mut Request, limit: usize) -> Result<Vec<u8>> {
+#[derive(Debug)]
+enum BodyReadError {
+    TooLarge(String),
+    InvalidBody(String),
+}
+
+impl BodyReadError {
+    fn http_status(&self) -> u16 {
+        match self {
+            Self::TooLarge(_) => 413,
+            Self::InvalidBody(_) => 400,
+        }
+    }
+}
+
+impl std::fmt::Display for BodyReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TooLarge(msg) | Self::InvalidBody(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for BodyReadError {}
+
+fn read_body_bytes_typed(
+    request: &mut Request,
+    limit: usize,
+) -> std::result::Result<Vec<u8>, BodyReadError> {
     if request.body_length().is_some_and(|size| size > limit) {
-        bail!("Request body is too large");
+        return Err(BodyReadError::TooLarge("Request body is too large".into()));
     }
     let mut bytes = Vec::new();
     request
         .as_reader()
         .take(limit as u64 + 1)
-        .read_to_end(&mut bytes)?;
+        .read_to_end(&mut bytes)
+        .map_err(|err| BodyReadError::InvalidBody(format!("Could not read request body: {err}")))?;
     if bytes.len() > limit {
-        bail!("Request body is too large");
+        return Err(BodyReadError::TooLarge("Request body is too large".into()));
     }
     Ok(bytes)
 }
 
+fn read_body_bytes(request: &mut Request, limit: usize) -> Result<Vec<u8>> {
+    read_body_bytes_typed(request, limit).map_err(Into::into)
+}
+
 fn read_plugin_http_body(request: &mut Request) -> Result<Option<HttpBody>> {
+    read_plugin_http_body_limited(request, MAX_PLUGIN_HTTP_BODY).map_err(Into::into)
+}
+
+fn read_plugin_http_body_limited(
+    request: &mut Request,
+    limit: usize,
+) -> std::result::Result<Option<HttpBody>, BodyReadError> {
     let json_body = single_header(request, "Content-Type")
         .and_then(|value| value.split(';').next())
         .is_some_and(|value| {
             let mime = value.trim().to_ascii_lowercase();
             mime == "application/json" || mime.ends_with("+json")
         });
-    let bytes = read_body_bytes(request, MAX_PLUGIN_HTTP_BODY)?;
+    let bytes = read_body_bytes_typed(request, limit)?;
     if bytes.is_empty() {
         return Ok(None);
     }
     let body = if json_body {
-        HttpBody::Json(serde_json::from_slice(&bytes).context("Invalid JSON request body")?)
+        HttpBody::Json(serde_json::from_slice(&bytes).map_err(|err| {
+            BodyReadError::InvalidBody(format!("Invalid JSON request body: {err}"))
+        })?)
     } else {
-        HttpBody::Text(String::from_utf8(bytes).context("Request body must be UTF-8 text or JSON")?)
+        HttpBody::Text(String::from_utf8(bytes).map_err(|_| {
+            BodyReadError::InvalidBody("Request body must be UTF-8 text or JSON".into())
+        })?)
     };
     Ok(Some(body))
+}
+
+fn header_values<'a>(request: &'a Request, name: &'static str) -> Vec<&'a str> {
+    request
+        .headers()
+        .iter()
+        .filter(|header| header.field.equiv(name))
+        .map(|header| header.value.as_str())
+        .collect()
 }
 
 fn single_header<'a>(request: &'a Request, name: &'static str) -> Option<&'a str> {
@@ -1169,7 +1576,9 @@ fn item_action_applies(item: &ItemTarget, action: &ActionDescriptor) -> bool {
 }
 
 fn session_error(failure: &anyhow::Error) -> (u16, Value) {
-    if let Some(media) = failure.downcast_ref::<MediaHttpError>() {
+    if let Some(forbidden) = failure.downcast_ref::<ActionForbidden>() {
+        (403, error(&forbidden.0))
+    } else if let Some(media) = failure.downcast_ref::<MediaHttpError>() {
         (media.status(), error(&media.to_string()))
     } else if let Some(expired) = failure.downcast_ref::<SessionExpired>() {
         (

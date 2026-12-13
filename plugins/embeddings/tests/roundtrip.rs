@@ -46,7 +46,16 @@ impl Session {
         }));
         let hello: PluginHelloResult = session.result(1);
         assert_eq!(hello.cache_version.as_deref(), Some("1"));
-        assert_eq!(hello.capabilities, ["enricher", "layout"]);
+        assert_eq!(
+            hello.capabilities,
+            [
+                "enricher",
+                "layout",
+                "layout_unproject",
+                "resource_pause",
+                "resource_reclaim",
+            ]
+        );
         session
     }
 

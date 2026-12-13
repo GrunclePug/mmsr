@@ -13,17 +13,22 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use spatial_api::{
     ControlPersist, ControlValue, ControlValues, ControlWidget, ProjectionPage, ProjectionRequest,
-    SourceEntry, UrlCatalog, ViewKeyInput,
+    SourceEntry, StatLine, UrlCatalog, ViewKeyInput, ViewportRequest, ViewportTrigger,
 };
 use spatial_plugin_protocol::content::{methods::*, SelectorMatch};
 use spatial_plugin_protocol::panel_ast::{strip_plugin_controls, PluginSectionInput};
 use spatial_plugin_protocol::{
     CanonicalPluginId, EnrichBatchParams, EnrichBatchResult, EnrichItemOutput, EnricherDecl,
-    EnricherItemState, EnricherResource, FacetColumn, FacetSchema, ItemKey, LayoutFacetInputs,
-    LayoutProjectParams, LayoutProjectResult, MediaFetchParams, MediaFetchResult,
-    PluginActivityNotice, Representation, RepresentationAccess, ScoreAxisPolicy,
-    SourceIngestParams, SourceItem, SourceItemsBatchParams, SourceValidateParams,
-    SourceValidateResult,
+    EnricherItemState, EnricherResource, EnsureLocalSourceResult, FacetColumn, FacetSchema,
+    HostUnprojectParams, ItemKey, LayoutFacetInputs, LayoutPointOutput, LayoutProjectParams,
+    LayoutProjectResult, LayoutUnprojectParams, LayoutUnprojectResult, MediaFetchParams,
+    MediaFetchResult, NeighborMetric, NullspacePrior, PluginActivityNotice, ReactiveControlsParams,
+    ReactivePanelState, ReactiveSessionCloseParams, ReactiveSessionOpenParams, Representation,
+    RepresentationAccess, ResourceProfile, RpcError, RpcId, RpcResponse, ScoreAxisPolicy,
+    SessionPointsRemoveParams, SessionPointsRemoveResult, SessionPointsUpsertParams,
+    SessionPointsUpsertResult, SourceIngestParams, SourceItem, SourceItemsBatchParams,
+    SourceValidateParams, SourceValidateResult, UnprojectHint, ViewportEventAck,
+    ViewportEventParams, MAX_UNPROJECT_K,
 };
 
 use crate::catalog::{
@@ -33,12 +38,15 @@ use crate::catalog::{
 };
 use crate::composer::{self, Panel, PanelInput, Rejection, HIGHLIGHT, LAYOUT, PLACE, UNMAPPED};
 use crate::core_builtin::{self, GRID, LOCAL_FS};
+use crate::fs_watch::{self, FsWatchEvent, LocalWatchManager};
 use crate::probe::{ImageProbePool, ProbeOutput, ProbeResult, ProbeTask, IMAGE_PROBE_CHUNK};
+use crate::reactive::{DwellDispatch, DwellGate, ExistingLocalRoot, ReactiveDwellConfig};
+use crate::resources::HOST_SCHEDULER_ACTIVITY_ID;
 use crate::scheduler::{Lane, Permit, Scheduler};
 use crate::supervisor::{
     CallOptions, Failure, PendingCall, Plugin, ReadGrant, SourceReadRoots, Supervisor,
 };
-use crate::viewport_page::{select_resident, squared_distance};
+use crate::viewport_page::{select_resident_with_protected, squared_distance};
 use crate::wake::Wake;
 use crate::warm_cache::{CachedProjection, Envelope, WarmCache, MAX_ITEMS, MAX_LAYOUTS};
 
@@ -97,14 +105,25 @@ pub struct Pipeline {
     page: RefCell<ResidentPage>,
     page_rev: u64,
     session: u64,
+    session_str_id: String,
+    current_coord_revision: u64,
+    current_stream_epoch: u64,
+    projection_seq: u64,
+    base_entries: Vec<SourceEntry>,
+    base_roots: Vec<PathBuf>,
+    dynamic_sources: Vec<DynamicLocalSource>,
     entries: Vec<SourceEntry>,
     source_specs: BTreeMap<SourceKey, (Origin, SourceEntry)>,
     next_origin: usize,
     source_validation: BTreeMap<SourceKey, SourceValidation>,
     source_read_roots: SourceReadRoots,
+    local_watcher: Option<LocalWatchManager>,
+    watcher_enabled: bool,
+    watched_roots: BTreeMap<PathBuf, bool>,
     scan: Option<Scan>,
     cancelled: Arc<AtomicBool>,
     scan_seen: BTreeMap<Origin, BTreeSet<ItemKey>>,
+    scan_notices: BTreeMap<Origin, Vec<String>>,
     scan_due: Instant,
     scan_started: bool,
     /// True once the initial local filesystem scan for the current local
@@ -163,6 +182,58 @@ pub struct Pipeline {
     fetch_attempted: BTreeMap<(u64, usize), String>,
     known_scores: BTreeSet<String>,
     announced: BTreeSet<(String, String, u64, u64)>,
+    dwell_gate: DwellGate,
+    reactive_sessions: BTreeMap<String, ReactiveSessionState>,
+    pending_unprojects: Vec<PendingUnproject>,
+    reactive_scene_dirty: bool,
+}
+
+#[derive(Clone)]
+struct DynamicLocalSource {
+    entry: SourceEntry,
+    canonical_path: PathBuf,
+    recursive: bool,
+    watch: bool,
+}
+
+struct ReactiveSessionState {
+    worker_gen: u64,
+    reactive_id: String,
+    open_call: Option<PendingCall>,
+    opened: bool,
+    controls_call: Option<(PendingCall, Submit)>,
+    viewport_calls: Vec<PendingCall>,
+    stats: Vec<StatLine>,
+}
+
+struct PendingUnproject {
+    call: PendingCall,
+    layout_id: String,
+    coord_revision: u64,
+    include_facets: bool,
+    facet_keys: Vec<String>,
+    can_catalog_read: bool,
+    target: UnprojectTarget,
+}
+
+struct ViewportEventTarget {
+    plugin_id: String,
+    stream_epoch: u64,
+    layout_id: String,
+    dispatch: DwellDispatch,
+    speed: f32,
+    active: bool,
+    nearest_point_key: Option<String>,
+    nearest_distance_cube: Option<f32>,
+}
+
+enum UnprojectTarget {
+    HostRpc {
+        plugin_id: String,
+        worker_gen: u64,
+        rpc_id: RpcId,
+    },
+    ViewportEvent(Box<ViewportEventTarget>),
 }
 
 pub(crate) type SourceKey = (String, String, usize);
@@ -187,6 +258,7 @@ pub(crate) struct ResidentPage {
     /// Published `coord_revision` the residents belong to; a new one starts over.
     coord_revision: u64,
     ids: BTreeSet<u64>,
+    protected: BTreeSet<u64>,
     candidates: Vec<PlacedPosition>,
     capacity: usize,
 }
@@ -198,7 +270,13 @@ impl ResidentPage {
             .iter()
             .map(|(id, position)| (*id, squared_distance(*position, viewport)))
             .collect();
-        select_resident(&self.ids, &distances, self.capacity, pinned)
+        select_resident_with_protected(
+            &self.ids,
+            &distances,
+            self.capacity,
+            pinned,
+            &self.protected,
+        )
     }
 }
 
@@ -234,7 +312,7 @@ impl Drop for Scan {
 
 enum ScanEvent {
     Items(Origin, Vec<SourceItem>),
-    Notice(Origin, Option<String>),
+    Notice(Origin, Vec<String>),
     Complete,
 }
 
@@ -286,6 +364,7 @@ struct Submit {
 struct LayoutWork {
     id: String,
     catalog_id: String,
+    projection_seq: u64,
     signature: String,
     request_key: String,
     call: PendingCall,
@@ -433,6 +512,7 @@ impl LayoutSlices {
 
 struct CachedLayout {
     catalog_id: String,
+    projection_seq: u64,
     result: LayoutProjectResult,
 }
 
@@ -590,14 +670,25 @@ impl Pipeline {
             page: RefCell::default(),
             page_rev: 0,
             session,
+            session_str_id: format!("session-{session}"),
+            current_coord_revision: 1,
+            current_stream_epoch: 1,
+            projection_seq: 0,
+            base_entries: Vec::new(),
+            base_roots: Vec::new(),
+            dynamic_sources: Vec::new(),
             entries: Vec::new(),
             source_specs: BTreeMap::new(),
             next_origin: 0,
             source_validation: BTreeMap::new(),
             source_read_roots: Arc::default(),
+            local_watcher: None,
+            watcher_enabled: false,
+            watched_roots: BTreeMap::new(),
             scan: None,
             cancelled,
             scan_seen: BTreeMap::new(),
+            scan_notices: BTreeMap::new(),
             scan_due: Instant::now(),
             scan_started: false,
             initial_scan_complete: false,
@@ -644,6 +735,10 @@ impl Pipeline {
             fetch_attempted: BTreeMap::new(),
             known_scores: BTreeSet::new(),
             announced: BTreeSet::new(),
+            dwell_gate: DwellGate::new(1, 1),
+            reactive_sessions: BTreeMap::new(),
+            pending_unprojects: Vec::new(),
+            reactive_scene_dirty: false,
         };
         pipeline.refresh_plugins();
         pipeline.configure_sources();
@@ -651,8 +746,256 @@ impl Pipeline {
         pipeline
     }
 
+    pub(crate) fn set_session_str_id(&mut self, id: String) {
+        self.session_str_id = id;
+    }
+
+    pub(crate) fn enable_local_watcher(&mut self) {
+        self.watcher_enabled = true;
+        self.ensure_local_watcher();
+        self.sync_watcher_roots();
+    }
+
+    pub(crate) fn take_reactive_scene_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.reactive_scene_dirty)
+    }
+
+    pub(crate) fn current_sources(&self) -> Vec<SourceEntry> {
+        self.entries.clone()
+    }
+
+    pub(crate) fn current_roots(&self) -> Vec<String> {
+        self.catalog
+            .roots
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    pub(crate) fn existing_local_roots(&self) -> Vec<ExistingLocalRoot> {
+        self.entries
+            .iter()
+            .filter(|entry| entry.plugin_id == LOCAL_FS)
+            .filter_map(|entry| {
+                let raw = core_builtin::local_path(&entry.config)?;
+                let canonical_path = core_builtin::canonical_local_root(Path::new(raw)).ok()?;
+                Some(ExistingLocalRoot {
+                    canonical_path,
+                    recursive: core_builtin::local_recursive(&entry.config),
+                })
+            })
+            .collect()
+    }
+
+    fn base_catalog_id(&self) -> String {
+        signature(&self.base_entries)
+    }
+
+    fn ensure_local_watcher(&mut self) -> bool {
+        if self.local_watcher.is_some() {
+            return true;
+        }
+        let wake = self.wake.clone();
+        match LocalWatchManager::start(
+            self.extensions.clone(),
+            self.scan_exclusions(),
+            Some(Arc::new(move || wake.wake())),
+        ) {
+            Ok(manager) => {
+                self.local_watcher = Some(manager);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn sync_watcher_roots(&mut self) {
+        if !self.watcher_enabled && self.local_watcher.is_none() {
+            return;
+        }
+        let mut desired: BTreeMap<PathBuf, bool> = BTreeMap::new();
+        for (_, entry) in self.source_specs.values() {
+            if entry.plugin_id != LOCAL_FS {
+                continue;
+            }
+            let Some(raw) = core_builtin::local_path(&entry.config) else {
+                continue;
+            };
+            let Ok(canonical) = core_builtin::canonical_local_root(Path::new(raw)) else {
+                continue;
+            };
+            let recursive = core_builtin::local_recursive(&entry.config);
+            let want_watch = self.watcher_enabled
+                || self
+                    .dynamic_sources
+                    .iter()
+                    .any(|dyn_src| dyn_src.canonical_path == canonical && dyn_src.watch);
+            if want_watch {
+                desired
+                    .entry(canonical)
+                    .and_modify(|existing| *existing |= recursive)
+                    .or_insert(recursive);
+            }
+        }
+        if desired.is_empty() {
+            let removed: Vec<PathBuf> = self.watched_roots.keys().cloned().collect();
+            if let Some(watcher) = &self.local_watcher {
+                for root in removed {
+                    watcher.remove_root(&root);
+                }
+            }
+            self.watched_roots.clear();
+            return;
+        }
+        if !self.ensure_local_watcher() {
+            return;
+        }
+        let stale: Vec<PathBuf> = self
+            .watched_roots
+            .keys()
+            .filter(|root| !desired.contains_key(*root))
+            .cloned()
+            .collect();
+        if let Some(watcher) = &self.local_watcher {
+            for root in stale {
+                watcher.remove_root(&root);
+                self.watched_roots.remove(&root);
+            }
+            for (root, recursive) in desired {
+                if self.watched_roots.get(&root) != Some(&recursive)
+                    && watcher.add_root(root.clone(), recursive).is_ok()
+                {
+                    self.watched_roots.insert(root, recursive);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn add_dynamic_local_source(
+        &mut self,
+        canonical_path: PathBuf,
+        label: Option<String>,
+        recursive: bool,
+        watch: bool,
+    ) -> Result<EnsureLocalSourceResult> {
+        let canonical_str = canonical_path.to_string_lossy().into_owned();
+        let existing_match = self.entries.iter().find(|entry| {
+            entry.plugin_id == LOCAL_FS
+                && core_builtin::local_path(&entry.config)
+                    .and_then(|raw| core_builtin::canonical_local_root(Path::new(raw)).ok())
+                    .is_some_and(|existing| {
+                        let existing_recursive = core_builtin::local_recursive(&entry.config);
+                        if recursive {
+                            existing_recursive && canonical_path.starts_with(&existing)
+                        } else {
+                            canonical_path == existing
+                                || (existing_recursive && canonical_path.starts_with(&existing))
+                        }
+                    })
+        });
+        if let Some(existing) = existing_match {
+            let entry_id = if existing.entry_id.is_empty() {
+                canonical_str.clone()
+            } else {
+                existing.entry_id.clone()
+            };
+            let mut watching = self.watched_roots.iter().any(|(root, &rec)| {
+                canonical_path == *root || (rec && canonical_path.starts_with(root))
+            });
+            if watch && !watching && self.ensure_local_watcher() {
+                if let Some(watcher) = &self.local_watcher {
+                    if watcher.add_root(canonical_path.clone(), recursive).is_ok() {
+                        self.watched_roots.insert(canonical_path.clone(), recursive);
+                        watching = true;
+                    }
+                }
+            }
+            return Ok(EnsureLocalSourceResult {
+                entry_id,
+                canonical_path: canonical_str,
+                added: false,
+                watching,
+                sources: self.entries.clone(),
+            });
+        }
+
+        let mut config = BTreeMap::from([
+            ("path".into(), ControlValue::Text(canonical_str.clone())),
+            ("recursive".into(), ControlValue::Bool(recursive)),
+        ]);
+        if let Some(label) = label.filter(|l| !l.trim().is_empty()) {
+            config.insert("label".into(), ControlValue::Text(label));
+        }
+        let entry = SourceEntry {
+            plugin_id: LOCAL_FS.into(),
+            entry_id: canonical_str.clone(),
+            config,
+        };
+        self.dynamic_sources.push(DynamicLocalSource {
+            entry: entry.clone(),
+            canonical_path: canonical_path.clone(),
+            recursive,
+            watch,
+        });
+        let index = self.entries.len();
+        self.entries.push(entry.clone());
+        self.catalog.add_root(canonical_path.clone());
+        self.root_stamps = self.root_stamps();
+        self.root_check_due = Instant::now() + ROOT_CHECK;
+
+        let count = self
+            .source_specs
+            .keys()
+            .filter(|(pid, eid, _)| pid == LOCAL_FS && eid == &canonical_str)
+            .count();
+        let key = (LOCAL_FS.to_owned(), canonical_str.clone(), count);
+        let origin = Origin {
+            order: self.next_origin,
+            plugin_id: LOCAL_FS.into(),
+            alias: LOCAL_FS.into(),
+        };
+        self.next_origin += 1;
+        self.source_specs.insert(key, (origin, entry));
+        let mut order: BTreeMap<usize, usize> = self
+            .source_specs
+            .values()
+            .enumerate()
+            .map(|(idx, (orig, _))| (orig.order, idx))
+            .collect();
+        order.entry(self.next_origin - 1).or_insert(index);
+        self.catalog.set_origin_order(order);
+        self.lookup_rev += 1;
+
+        let mut watching = false;
+        if watch && self.ensure_local_watcher() {
+            if let Some(watcher) = &self.local_watcher {
+                if watcher.add_root(canonical_path.clone(), recursive).is_ok() {
+                    self.watched_roots.insert(canonical_path.clone(), recursive);
+                    watching = true;
+                }
+            }
+        }
+        // Cancel any in-flight scan before triggering a fresh one so a stale
+        // scan (which never walked the newly approved root) cannot reconcile
+        // the new origin against an empty `seen` set and evict watched/promoted items.
+        self.scan = None;
+        self.scan_seen.clear();
+        self.scan_notices.clear();
+        self.scan_due = Instant::now();
+        self.roots_changed = true;
+        self.reactive_scene_dirty = true;
+
+        Ok(EnsureLocalSourceResult {
+            entry_id: canonical_str.clone(),
+            canonical_path: canonical_str,
+            added: true,
+            watching,
+            sources: self.entries.clone(),
+        })
+    }
+
     fn restore_cache(&mut self) {
-        let mut warm = WarmCache::new(&self.cache, &self.entries);
+        let mut warm = WarmCache::new(&self.cache, &self.base_entries);
         if let Some(saved) = warm.load() {
             let remap = self.identities.restore(saved.identities);
             for mut item in saved.items {
@@ -733,7 +1076,8 @@ impl Pipeline {
             self.layouts.insert(
                 id,
                 CachedLayout {
-                    catalog_id: signature(&self.entries),
+                    catalog_id: self.base_catalog_id(),
+                    projection_seq: 0,
                     result: cached.result.clone(),
                 },
             );
@@ -820,9 +1164,14 @@ impl Pipeline {
                 .map_or(ScoreAxisPolicy::ZOverride, |(_, decl)| decl.score_axis)
         });
         let panel = self.panel(&layout, frame, policy)?;
-        let unchanged_sources = request.roots == self.request.roots
+        let unchanged_base_sources = request.roots == self.request.roots
             && request.sources == self.request.sources
             && request.url_catalogs == self.request.url_catalogs;
+        let echoes_effective_sources = !self.dynamic_sources.is_empty()
+            && request.sources == self.entries
+            && request.roots == self.current_roots()
+            && request.url_catalogs == self.request.url_catalogs;
+        let unchanged_sources = unchanged_base_sources || echoes_effective_sources;
         if let Some(activated) = request.activated.as_deref() {
             let Some((section, ids)) = panel.submit_scope(activated) else {
                 anyhow::bail!("Unknown control {activated}");
@@ -858,7 +1207,8 @@ impl Pipeline {
                 self.plugins.values().any(|candidate| {
                     candidate.alias.as_str() == *alias
                         && (active_alias == Some(*alias)
-                            || !candidate.manifest.enrichers.is_empty())
+                            || !candidate.manifest.enrichers.is_empty()
+                            || candidate.manifest.reactive.is_some())
                 })
             });
             if let Some(alias) = deferred {
@@ -879,11 +1229,23 @@ impl Pipeline {
             self.applied_submit = self.applied_submit.max(request.submit_seq);
         }
         self.rejection = None;
-        self.request = request;
+        if echoes_effective_sources && !unchanged_base_sources {
+            // Keep `self.request.{sources, roots}` anchored to the user's base
+            // sources so host-emitted dynamic sources echoed back on subsequent
+            // control submits never fold into `base_entries`/`base_roots` or
+            // re-key `WarmCache`/`view_key`.
+            let base_sources = std::mem::take(&mut self.request.sources);
+            let base_roots = std::mem::take(&mut self.request.roots);
+            self.request = request;
+            self.request.sources = base_sources;
+            self.request.roots = base_roots;
+        } else {
+            self.request = request;
+        }
         if !unchanged_sources {
             self.save_cache_sync(Instant::now());
             self.configure_sources();
-            self.warm = Some(WarmCache::new(&self.cache, &self.entries));
+            self.warm = Some(WarmCache::new(&self.cache, &self.base_entries));
             self.persisted_layouts.clear();
         }
         self.restore_layout();
@@ -892,7 +1254,7 @@ impl Pipeline {
 
     fn configure_sources(&mut self) {
         self.lookup_rev += 1;
-        self.entries = if self.request.sources.is_empty() {
+        let mut base_entries: Vec<SourceEntry> = if self.request.sources.is_empty() {
             self.request
                 .url_catalogs
                 .iter()
@@ -903,7 +1265,7 @@ impl Pipeline {
         };
         for configured in &self.request.roots {
             let canonical = core_builtin::canonical_local_root(Path::new(configured)).ok();
-            if self.entries.iter().any(|entry| {
+            if base_entries.iter().any(|entry| {
                 entry.plugin_id == LOCAL_FS
                     && core_builtin::local_path(&entry.config).is_some_and(|path| {
                         path == configured
@@ -918,11 +1280,39 @@ impl Pipeline {
                 .as_deref()
                 .and_then(Path::to_str)
                 .unwrap_or(configured);
-            self.entries.push(SourceEntry {
+            base_entries.push(SourceEntry {
                 plugin_id: LOCAL_FS.into(),
                 entry_id: path.to_owned(),
                 config: BTreeMap::from([("path".into(), ControlValue::Text(path.to_owned()))]),
             });
+        }
+        self.base_roots = core_builtin::canonical_roots(
+            base_entries
+                .iter()
+                .filter(|entry| entry.plugin_id == LOCAL_FS)
+                .filter_map(|entry| core_builtin::local_path(&entry.config).map(str::to_owned)),
+        );
+        self.base_entries = base_entries;
+        self.entries = self.base_entries.clone();
+        for dynamic in &self.dynamic_sources {
+            let covered = self.entries.iter().any(|entry| {
+                entry.plugin_id == LOCAL_FS
+                    && core_builtin::local_path(&entry.config)
+                        .and_then(|raw| core_builtin::canonical_local_root(Path::new(raw)).ok())
+                        .is_some_and(|existing| {
+                            let existing_rec = core_builtin::local_recursive(&entry.config);
+                            if dynamic.recursive {
+                                existing_rec && dynamic.canonical_path.starts_with(&existing)
+                            } else {
+                                dynamic.canonical_path == existing
+                                    || (existing_rec
+                                        && dynamic.canonical_path.starts_with(&existing))
+                            }
+                        })
+            });
+            if !covered {
+                self.entries.push(dynamic.entry.clone());
+            }
         }
         let roots = core_builtin::canonical_roots(
             self.entries
@@ -1010,6 +1400,7 @@ impl Pipeline {
         }
         self.catalog.set_origin_order(order);
         self.refresh_source_read_roots();
+        self.sync_watcher_roots();
         if changed_local {
             self.scan = None;
             self.scan_due = Instant::now();
@@ -1040,6 +1431,9 @@ impl Pipeline {
             .collect();
         if extensions != self.extensions {
             self.extensions = extensions;
+            if let Some(watcher) = &self.local_watcher {
+                watcher.set_extensions(self.extensions.clone());
+            }
             self.scan_due = Instant::now();
             self.scan = None;
             self.initial_scan_complete = false;
@@ -1077,6 +1471,37 @@ impl Pipeline {
             for decl in &plugin.manifest.enrichers {
                 self.catalog.withdraw(&enricher(plugin, decl));
             }
+            if !self
+                .catalog
+                .fail_plugin_placeholders(id, "Plugin disabled")
+                .is_empty()
+            {
+                self.reactive_scene_dirty = true;
+            }
+            self.dwell_gate.remove_plugin(id);
+            self.pending_unprojects.retain(|entry| {
+                !matches!(&entry.target, UnprojectTarget::ViewportEvent(t) if t.plugin_id == *id)
+            });
+            if let Some(mut state) = self.reactive_sessions.remove(id) {
+                if let Some((_, submit)) = state.controls_call.take() {
+                    cancelled.push(submit);
+                }
+                let _ = self.supervisor.notify(
+                    id,
+                    REACTIVE_SESSION_CLOSE,
+                    &ReactiveSessionCloseParams {
+                        session_id: self.session_str_id.clone(),
+                        reactive_id: state.reactive_id,
+                        reason: Some("Plugin disabled".into()),
+                    },
+                );
+            }
+            let before_sections = self.sections.len();
+            self.sections
+                .retain(|(owner, role), _| !(owner == id && role.starts_with("reactive:")));
+            if self.sections.len() != before_sections {
+                self.sections_rev += 1;
+            }
             let (rejected, retained): (VecDeque<_>, VecDeque<_>) =
                 std::mem::take(&mut self.submits)
                     .into_iter()
@@ -1100,6 +1525,9 @@ impl Pipeline {
         self.plugins_rev = rev;
         self.plugins = updated;
         self.refresh_source_read_roots();
+        if let Some(watcher) = &self.local_watcher {
+            watcher.set_exclusions(self.scan_exclusions());
+        }
     }
 
     pub fn restart(&mut self, plugin_id: &str, generation: u64) {
@@ -1110,6 +1538,22 @@ impl Pipeline {
             .is_some_and(|plugin| plugin.worker_gen > generation)
         {
             return;
+        }
+        if !self
+            .catalog
+            .fail_plugin_placeholders(plugin_id, "Plugin restarted")
+            .is_empty()
+        {
+            self.reactive_scene_dirty = true;
+        }
+        self.dwell_gate.remove_plugin(plugin_id);
+        self.pending_unprojects.retain(|entry| {
+            !matches!(&entry.target, UnprojectTarget::ViewportEvent(t) if t.plugin_id == plugin_id)
+        });
+        if let Some(mut state) = self.reactive_sessions.remove(plugin_id) {
+            if let Some((_, submit)) = state.controls_call.take() {
+                self.reject(&submit, "Plugin restarted".into(), false);
+            }
         }
         self.sources.retain(|_, work| {
             if work.origin.plugin_id != plugin_id {
@@ -1136,6 +1580,9 @@ impl Pipeline {
     }
 
     pub(crate) fn plugin_activity(&mut self, id: &str, notice: &PluginActivityNotice) {
+        if id == HOST_SCHEDULER_ACTIVITY_ID {
+            return;
+        }
         let wait = notice
             .message
             .as_deref()
@@ -1577,7 +2024,9 @@ impl Pipeline {
                         format!("Scanned {count} files"),
                     );
                 }
-                ScanEvent::Notice(origin, message) => {
+                ScanEvent::Notice(origin, notices) => {
+                    let message = (!notices.is_empty()).then(|| notices.join(". "));
+                    self.scan_notices.insert(origin.clone(), notices);
                     if let Some(message) = message {
                         source_notice(&mut self.source_notices, &origin, "warning", message);
                     } else {
@@ -1587,6 +2036,7 @@ impl Pipeline {
                 ScanEvent::Complete => {
                     self.scheduler.finished(self.session, "core:scan");
                     let mut seen = std::mem::take(&mut self.scan_seen);
+                    let notices = std::mem::take(&mut self.scan_notices);
                     for origin in self
                         .catalog
                         .origins()
@@ -1595,7 +2045,10 @@ impl Pipeline {
                         seen.entry(origin.clone()).or_default();
                     }
                     for (origin, seen) in seen {
-                        self.catalog.reconcile(&origin, &seen);
+                        let origin_notices = notices.get(&origin).map(Vec::as_slice).unwrap_or(&[]);
+                        if fs_watch::should_reconcile_after_scan(origin_notices, false) {
+                            self.catalog.reconcile(&origin, &seen);
+                        }
                     }
                     self.initial_scan_complete = true;
                     self.scan = None;
@@ -1632,12 +2085,14 @@ impl Pipeline {
         self.scan_started = true;
         self.roots_changed = false;
         self.scan_seen.clear();
+        self.scan_notices.clear();
         let mut roots = Vec::new();
         let initial_scan = self.probed.is_empty();
         for (origin, entry) in self.source_specs.values() {
             if entry.plugin_id != LOCAL_FS {
                 continue;
             }
+            let recursive = core_builtin::local_recursive(&entry.config);
             let root = core_builtin::local_path(&entry.config);
             let validated = root
                 .ok_or_else(|| "Local source requires a path".to_owned())
@@ -1665,7 +2120,7 @@ impl Pipeline {
                             format!("Scanning {}", root.display()),
                         );
                     }
-                    roots.push((origin.clone(), root));
+                    roots.push((origin.clone(), root, recursive));
                 }
                 Err(message) => source_notice(&mut self.source_notices, origin, "warning", message),
             }
@@ -1681,13 +2136,14 @@ impl Pipeline {
         });
         thread::spawn(move || {
             let mut chunk_limit = SCAN_INITIAL_CHUNK;
-            for (origin, root) in roots {
+            for (origin, root, recursive) in roots {
                 if cancelled.load(Ordering::Acquire) || permit.cancelled() {
                     return;
                 }
                 let mut batch = Vec::with_capacity(chunk_limit);
-                let notices = core_builtin::walk_local(
+                let notices = core_builtin::walk_local_recursive(
                     &root,
+                    recursive,
                     &extensions,
                     &excluded,
                     || cancelled.load(Ordering::Acquire) || permit.cancelled(),
@@ -1712,8 +2168,7 @@ impl Pipeline {
                     }
                     wake.wake();
                 }
-                let message = (!notices.is_empty()).then(|| notices.join(". "));
-                if tx.send(ScanEvent::Notice(origin, message)).is_err() {
+                if tx.send(ScanEvent::Notice(origin, notices)).is_err() {
                     return;
                 }
                 wake.wake();
@@ -1722,6 +2177,72 @@ impl Pipeline {
                 wake.wake();
             }
         });
+    }
+
+    fn local_origin_for_path(&self, canonical_path: &Path) -> Option<Origin> {
+        resolve_local_origin(&self.source_specs, canonical_path)
+    }
+
+    fn local_origin_for_root(&self, root: &Path) -> Option<Origin> {
+        self.local_origin_for_path(root)
+    }
+
+    fn poll_fs_watch(&mut self) {
+        let mut drained = 0usize;
+        while drained < 64 {
+            let event = match self.local_watcher.as_ref().map(LocalWatchManager::try_recv) {
+                Some(Ok(event)) => event,
+                _ => break,
+            };
+            drained += 1;
+            match event {
+                FsWatchEvent::Upserted { root, paths } => {
+                    let Some(origin) = self.local_origin_for_root(&root) else {
+                        continue;
+                    };
+                    let mut changed = false;
+                    for path in paths {
+                        if let Some(item) =
+                            fs_watch::source_item_in_root(&root, &path, &self.extensions)
+                        {
+                            self.catalog.upsert(&origin, item);
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        self.reactive_scene_dirty = true;
+                    }
+                }
+                FsWatchEvent::Removed { paths, .. } => {
+                    let mut changed = false;
+                    for path in paths {
+                        if !self.catalog.remove_local_file(&path).is_empty() {
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        self.reactive_scene_dirty = true;
+                    }
+                }
+                FsWatchEvent::RemovedPrefix { dir, .. } => {
+                    if !self.catalog.remove_local_prefix(&dir).is_empty() {
+                        self.reactive_scene_dirty = true;
+                    }
+                }
+                FsWatchEvent::RescanNeeded { .. } => {
+                    self.scan_due = Instant::now();
+                    self.roots_changed = true;
+                }
+                FsWatchEvent::WatcherDegraded { root, reason } => {
+                    if let Some(origin) = self.local_origin_for_root(&root) {
+                        source_notice(&mut self.source_notices, &origin, "warning", reason);
+                    }
+                }
+            }
+        }
+        if drained == 64 {
+            self.wake.wake();
+        }
     }
 
     fn scan_exclusions(&self) -> BTreeSet<PathBuf> {
@@ -2259,6 +2780,9 @@ impl Pipeline {
 
     fn needs_probe_item(&self, id: u64) -> Option<&Item> {
         let item = self.catalog.item(id)?;
+        if !item.is_ready() {
+            return None;
+        }
         if self.probed.get(&id) == Some(&item.primary_rev) {
             return None;
         }
@@ -2303,6 +2827,7 @@ impl Pipeline {
 
     pub fn tick(&mut self, now: Instant) {
         self.refresh_plugins();
+        self.poll_fs_watch();
         self.poll_scan(now);
         self.start_sources(now);
         self.poll_probe();
@@ -2310,6 +2835,7 @@ impl Pipeline {
         self.sync_lend_epoch(now);
         self.poll_enrichers();
         self.poll_layout();
+        self.poll_reactive();
         self.save_cache(now, false);
     }
 
@@ -2575,7 +3101,10 @@ impl Pipeline {
             .sections
             .iter()
             .filter(|((id, role), _)| {
-                id == &key && (role.starts_with("enrich:") || role == &self.active_layout())
+                id == &key
+                    && (role.starts_with("enrich:")
+                        || role.starts_with("reactive:")
+                        || role == &self.active_layout())
             })
             .flat_map(|(_, sections)| sections.iter().cloned())
             .collect();
@@ -2672,7 +3201,7 @@ impl Pipeline {
         let place_score_channel = bindings.axis_channel(decl.score_axis);
         let catalog_complete = !self.discovery_active() && self.fetches.is_empty();
         let cache_key = self.layout_cache_key(plugin, &id, submit, &bindings, decl.score_axis);
-        let catalog_id = signature(&self.entries);
+        let catalog_id = self.base_catalog_id();
         let request_key = signature(&(
             &catalog_id,
             &id,
@@ -2775,7 +3304,7 @@ impl Pipeline {
             self.complete_layout();
             return;
         }
-        let items = self.catalog.ordered_items();
+        let items = self.catalog.ordered_ready_items();
         let filtered = bindings.filter(&items);
         let eligible: Vec<_> = items
             .into_iter()
@@ -2832,12 +3361,13 @@ impl Pipeline {
         } else {
             self.page_limit()
         };
+        let projection_seq = self.projection_seq.saturating_add(1).max(1);
         let params = LayoutProjectParams {
             layout_id: decl.id.clone(),
             item_ids,
             catalog_id,
             session: self.session,
-            projection_seq: 0,
+            projection_seq,
             catalog_complete,
             source_warnings,
             facet_columns,
@@ -2847,6 +3377,7 @@ impl Pipeline {
             limit,
             place_score_channel,
         };
+        self.projection_seq = projection_seq;
         let slices = first_page.then(|| LayoutSlices {
             plugin_id: plugin_id.clone(),
             params: LayoutProjectParams {
@@ -2916,6 +3447,7 @@ impl Pipeline {
                 self.pending_layout = Some(LayoutWork {
                     id,
                     catalog_id: params.catalog_id,
+                    projection_seq,
                     signature,
                     request_key,
                     call,
@@ -3045,6 +3577,7 @@ impl Pipeline {
             id.into(),
             CachedLayout {
                 catalog_id: catalog_id.into(),
+                projection_seq: 0,
                 result: LayoutProjectResult {
                     stats: std::mem::take(&mut result.stats),
                     sections,
@@ -3071,6 +3604,9 @@ impl Pipeline {
             return;
         }
         self.scheduler.finished(self.session, &task_id);
+        for point in &result.points {
+            self.catalog.clear_provisional_after_layout(point.item_id);
+        }
         if let Some(submit) = &pending.submit {
             self.accept(submit);
         }
@@ -3131,6 +3667,7 @@ impl Pipeline {
             pending.id,
             CachedLayout {
                 catalog_id: pending.catalog_id,
+                projection_seq: pending.projection_seq,
                 result,
             },
         );
@@ -3348,6 +3885,25 @@ impl Pipeline {
             self.scheduler
                 .set_bypass_idle(self.session, &task_id, label, lane, always_gpu);
         }
+        let mut resolved_profile = plugin
+            .manifest
+            .resources
+            .merge(
+                decl.resource_profile
+                    .as_ref()
+                    .unwrap_or(&ResourceProfile::default()),
+            )
+            .resolve(lane == Lane::Gpu);
+        if !plugin.manifest.permissions.gpu {
+            resolved_profile.vram_mib = 0;
+            resolved_profile.gpu_exclusive = false;
+        }
+        self.scheduler.set_task_resource_profile(
+            self.session,
+            &task_id,
+            Some(plugin.id.to_string()),
+            resolved_profile,
+        );
         let catalog_rev = self.enricher_column_catalog_rev(decl);
         let probe_rev = self.enrich_probe_rev(&key, decl);
         let planning_rev = (catalog_rev, probe_rev);
@@ -3375,7 +3931,7 @@ impl Pipeline {
             .any(|(owner, target, _)| owner == &key.0 && target == &enricher);
         let column_all_settled = self.enrich_columns.get(&key).is_some_and(|column| {
             column.settled == column.total
-                && column.total == self.catalog.len() as u64
+                && column.total == self.catalog.ready_count() as u64
                 && column.cursor >= column.ids.len()
                 && !column.waited_for_probe
                 && column.key.catalog_rev == catalog_rev
@@ -3460,7 +4016,7 @@ impl Pipeline {
             let mut ids = Vec::new();
             let mut settled = 0u64;
             let mut total = 0u64;
-            for item in self.catalog.items() {
+            for item in self.catalog.ready_items() {
                 total += 1;
                 let (gen, _) = input_gens(plugin, decl, &enricher, item, &controls);
                 if item.has_generation(&enricher, &gen)
@@ -3697,7 +4253,7 @@ impl Pipeline {
             }
         }
         let defer_announce =
-            skipped_for_probe || (self.catalog.len() == 0 && self.discovery_active());
+            skipped_for_probe || (self.catalog.ready_count() == 0 && self.discovery_active());
         if batch.is_empty()
             && submit_index.is_none()
             && !run_now
@@ -3736,7 +4292,7 @@ impl Pipeline {
                 }
             }
             let updated_probe_rev = self.enrich_probe_rev(&key, decl);
-            if !(self.catalog.len() == 0 && self.discovery_active()) {
+            if !(self.catalog.ready_count() == 0 && self.discovery_active()) {
                 self.enrich_idle.insert(
                     key,
                     (
@@ -3772,7 +4328,7 @@ impl Pipeline {
         let (settled, total) = self
             .enrich_columns
             .get(&key)
-            .map_or((0, self.catalog.len() as u64), |col| {
+            .map_or((0, self.catalog.ready_count() as u64), |col| {
                 (col.settled, col.total)
             });
         self.scheduler
@@ -3895,6 +4451,9 @@ impl Pipeline {
         let Some(item) = self.catalog.item(id) else {
             return EnrichStep::Skip;
         };
+        if !item.is_ready() {
+            return EnrichStep::Skip;
+        }
         if probing
             && item.primary_file().is_some()
             && self.probed.get(&id) != Some(&item.primary_rev)
@@ -4005,6 +4564,40 @@ impl Pipeline {
                 } else {
                     Lane::Cpu
                 };
+                if let Some(hint) = &result.resource_hint {
+                    let base = plugin
+                        .manifest
+                        .resources
+                        .merge(
+                            decl.resource_profile
+                                .as_ref()
+                                .unwrap_or(&ResourceProfile::default()),
+                        )
+                        .resolve(lane == Lane::Gpu);
+                    let mut updated = base;
+                    if plugin.manifest.permissions.gpu {
+                        if hint.vram_mib > 0 {
+                            updated.vram_mib = hint.vram_mib;
+                        }
+                        updated.gpu_exclusive = hint.gpu_exclusive;
+                        updated.gpu_index = hint.gpu_index;
+                    } else {
+                        updated.vram_mib = 0;
+                        updated.gpu_exclusive = false;
+                    }
+                    if hint.ram_mib > 0 {
+                        updated.ram_mib = hint.ram_mib;
+                    }
+                    if hint.cpu_slots > 0 {
+                        updated.cpu_slots = hint.cpu_slots;
+                    }
+                    self.scheduler.set_task_resource_profile(
+                        self.session,
+                        &task_id,
+                        Some(plugin.id.to_string()),
+                        updated,
+                    );
+                }
                 let deferred = result
                     .results
                     .iter()
@@ -4180,7 +4773,7 @@ impl Pipeline {
                     && !had_pending_outputs
                     && total > 0
                     && settled == total
-                    && total == self.catalog.len() as u64
+                    && total == self.catalog.ready_count() as u64
                     && !has_pending_retry
                     && !has_splits
                     && column_complete
@@ -4225,7 +4818,13 @@ impl Pipeline {
                     self.submits.push_front(submit);
                 }
             }
-            Err(Failure::Rejected(reason) | Failure::MethodNotFound(reason)) => {
+            Err(
+                Failure::Rejected(reason)
+                | Failure::MethodNotFound(reason)
+                | Failure::Protocol {
+                    message: reason, ..
+                },
+            ) => {
                 self.enrich_columns.remove(key);
                 if let Some(plugin) = self.plugins.get(plugin_id) {
                     if let Some(decl) = plugin
@@ -4286,6 +4885,11 @@ impl Pipeline {
                 self.enrichment
                     .values()
                     .filter_map(|work| work.submit.as_ref()),
+            )
+            .chain(
+                self.reactive_sessions
+                    .values()
+                    .filter_map(|state| state.controls_call.as_ref().map(|(_, submit)| submit)),
             )
             .map(|submit| submit.seq)
             .filter(|&seq| seq != 0)
@@ -4364,7 +4968,7 @@ impl Pipeline {
             GRID.into()
         };
         let bindings = self.bindings();
-        let items = self.catalog.ordered_items();
+        let items = self.catalog.ordered_ready_items();
         let reasons = bindings.filter(&items);
         let eligible: Vec<_> = items
             .iter()
@@ -4389,18 +4993,55 @@ impl Pipeline {
         let hidden = composer::text_value(&self.values, UNMAPPED, "dock") == "hide";
         let mut dock = BTreeMap::<String, Vec<&Item>>::new();
         let mut points = Vec::new();
-        let placed: BTreeSet<_> = frame.points.iter().map(|point| point.item_id).collect();
+        let mut placed: BTreeSet<_> = frame.points.iter().map(|point| point.item_id).collect();
         let layout_scores = frame.scores.as_ref();
         let layout_excludes = |id: &u64| {
             frame.excluded_ids.contains(id)
                 || layout_scores
                     .is_some_and(|scores| scores.filters && !scores.values.contains_key(id))
         };
+        let mut reactive_overlay_points = Vec::new();
+        let mut reactive_non_ready_count = 0usize;
+        for (&id, state) in self.catalog.reactive_items() {
+            let Some(item) = self.catalog.item(id) else {
+                continue;
+            };
+            let Some(pos) = state.position_cube else {
+                continue;
+            };
+            if !pos.iter().all(|v| v.is_finite()) {
+                continue;
+            }
+            let use_overlay = !item.is_ready()
+                || state.pin_position
+                || (state.provisional_position && !placed.contains(&id));
+            if !use_overlay {
+                continue;
+            }
+            if item.is_ready() && (layout_excludes(&id) || reasons.contains_key(&id)) {
+                continue;
+            }
+            if !item.is_ready() {
+                reactive_non_ready_count += 1;
+            }
+            placed.insert(id);
+            reactive_overlay_points.push(LayoutPointOutput {
+                item_id: id,
+                position: pos,
+                group: state.group.clone(),
+                coordinate_labels: state
+                    .coordinate_labels
+                    .clone()
+                    .unwrap_or([None, None, None]),
+                mutable_position: !state.pin_position,
+            });
+        }
         let visible_eligible = eligible.iter().filter(|id| !layout_excludes(id)).count();
         let visible_total = items
             .iter()
             .filter(|item| !layout_excludes(&item.id))
-            .count();
+            .count()
+            + reactive_non_ready_count;
         let synthetic: Vec<_> = {
             let mut keys = BTreeSet::new();
             frame
@@ -4467,10 +5108,15 @@ impl Pipeline {
             }
         }
         let view_key = ViewKeyInput {
-            sources: self.entries.clone(),
+            sources: self.base_entries.clone(),
             layout_id: active.clone(),
             view_values,
         };
+        let base_roots: Vec<String> = self
+            .base_roots
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect();
         let roots: Vec<String> = self
             .catalog
             .roots
@@ -4483,7 +5129,7 @@ impl Pipeline {
             limit,
             offset,
             &view_key,
-            &roots,
+            &base_roots,
         ));
         self.built_frame.replace(coordinate_frame.clone());
         // Only a scene in the published frame may use or change the camera's
@@ -4493,12 +5139,20 @@ impl Pipeline {
             .as_ref()
             .filter(|(frame, _)| *frame == coordinate_frame)
             .map(|(_, revision)| *revision);
-        let mut positions = frame.points.iter().filter(|position| {
-            position.position.iter().all(|value| value.is_finite())
-                && !layout_excludes(&position.item_id)
-                && !reasons.contains_key(&position.item_id)
-                && self.catalog.item(position.item_id).is_some()
-        });
+        let mut positions = frame
+            .points
+            .iter()
+            .filter(|position| {
+                position.position.iter().all(|value| value.is_finite())
+                    && !layout_excludes(&position.item_id)
+                    && !reasons.contains_key(&position.item_id)
+                    && self.catalog.item(position.item_id).is_some()
+                    && !self
+                        .catalog
+                        .reactive_state(position.item_id)
+                        .is_some_and(|state| state.pin_position && state.position_cube.is_some())
+            })
+            .chain(reactive_overlay_points.iter());
         let mut represented = BTreeSet::new();
         let mut placed_items = |positions: Vec<&spatial_plugin_protocol::LayoutPointOutput>| {
             positions
@@ -4507,7 +5161,7 @@ impl Pipeline {
                 .filter_map(|position| {
                     let item = self.catalog.item(position.item_id)?;
                     let mut position = position.clone();
-                    if !layout_places {
+                    if !layout_places && item.is_ready() {
                         bindings.place(item, &mut position, score_policy);
                     }
                     Some((item, position))
@@ -4534,6 +5188,7 @@ impl Pipeline {
         };
         let visible = if offset > 0 {
             page.ids.clear();
+            page.protected.clear();
             page.candidates.clear();
             placed_items(if using_grid {
                 positions.by_ref().skip(offset).take(available).collect()
@@ -4543,6 +5198,7 @@ impl Pipeline {
         } else {
             let candidates = placed_items(positions.collect());
             page.capacity = available;
+            page.protected = self.catalog.active_placeholder_ids(available);
             page.candidates = candidates
                 .iter()
                 .map(|(_, position)| (position.item_id, position.position))
@@ -4552,12 +5208,21 @@ impl Pipeline {
             });
             page.ids = match camera {
                 Some(camera) => page.select(camera.position, camera.pinned),
-                None => page
-                    .candidates
-                    .iter()
-                    .take(available)
-                    .map(|(id, _)| *id)
-                    .collect(),
+                None => {
+                    let mut ids = BTreeSet::new();
+                    for &(id, _) in &page.candidates {
+                        if page.protected.contains(&id) && ids.len() < available {
+                            ids.insert(id);
+                        }
+                    }
+                    for &(id, _) in &page.candidates {
+                        if ids.len() >= available {
+                            break;
+                        }
+                        ids.insert(id);
+                    }
+                    ids
+                }
             };
             candidates
                 .into_iter()
@@ -4695,9 +5360,12 @@ impl Pipeline {
                 if owner != id {
                     continue;
                 }
-                if role.starts_with("enrich:") || role == active {
+                if role.starts_with("enrich:") || role.starts_with("reactive:") || role == active {
                     sections.extend(raw.iter().cloned());
                 }
+            }
+            if let Some(reactive) = self.reactive_sessions.get(id) {
+                stats.extend(reactive.stats.iter().cloned());
             }
             for (layout, last) in &self.layouts {
                 if layout != active && layout.starts_with(&format!("{}::", plugin.alias)) {
@@ -4742,10 +5410,850 @@ impl Pipeline {
             rejection: self.rejection.as_ref(),
         })?)
     }
+
+    // -----------------------------------------------------------------------
+    // Reactive Sessions, DwellGate, layout.unproject & Session Point Overlays
+    // -----------------------------------------------------------------------
+
+    pub(crate) fn on_coord_revision_change(&mut self, new_rev: u64) {
+        if self.current_coord_revision == new_rev {
+            return;
+        }
+        self.current_coord_revision = new_rev;
+        self.dwell_gate.on_coord_revision_change(new_rev);
+        if !self.catalog.on_coord_revision_change(new_rev).is_empty() {
+            self.reactive_scene_dirty = true;
+        }
+        let pending = std::mem::take(&mut self.pending_unprojects);
+        for entry in pending {
+            if entry.coord_revision == new_rev {
+                self.pending_unprojects.push(entry);
+            } else if let UnprojectTarget::HostRpc {
+                plugin_id,
+                worker_gen,
+                rpc_id,
+            } = entry.target
+            {
+                self.supervisor.send_host_rpc_reply(
+                    &plugin_id,
+                    worker_gen,
+                    RpcResponse::err(
+                        rpc_id,
+                        RpcError::new(
+                            RpcError::STALE_COORD_REVISION,
+                            "Coordinate revision changed before unprojection completed",
+                        ),
+                    ),
+                );
+            }
+        }
+    }
+
+    pub(crate) fn set_stream_epoch(&mut self, new_epoch: u64) {
+        self.current_stream_epoch = new_epoch;
+        self.dwell_gate.set_stream_epoch(new_epoch);
+    }
+
+    pub(crate) fn cancel_host_rpc(&mut self, plugin_id: &str, worker_gen: u64, rpc_id: &RpcId) {
+        self.pending_unprojects.retain(|entry| {
+            !matches!(
+                &entry.target,
+                UnprojectTarget::HostRpc {
+                    plugin_id: pid,
+                    worker_gen: wgen,
+                    rpc_id: rid,
+                } if pid == plugin_id && *wgen == worker_gen && rid == rpc_id
+            )
+        });
+    }
+
+    pub(crate) fn apply_reactive_panel_state(
+        &mut self,
+        plugin_id: &str,
+        reactive_id: &str,
+        state: ReactivePanelState,
+    ) {
+        let Some(declared_reactive_id) = self
+            .reactive_sessions
+            .get(plugin_id)
+            .map(|session| session.reactive_id.clone())
+        else {
+            return;
+        };
+        if !reactive_id.is_empty() && reactive_id != declared_reactive_id {
+            return;
+        }
+        self.dwell_gate.apply_panel_state(plugin_id, &state);
+        let key = (
+            plugin_id.to_owned(),
+            format!("reactive:{declared_reactive_id}"),
+        );
+        let has_panel = self
+            .plugins
+            .get(plugin_id)
+            .and_then(|plugin| plugin.manifest.reactive.as_ref())
+            .is_some_and(|decl| decl.has_panel);
+        let mut changed = false;
+        if has_panel && self.sections.get(&key) != Some(&state.sections) {
+            self.sections.insert(key, state.sections);
+            changed = true;
+        }
+        if let Some(session) = self.reactive_sessions.get_mut(plugin_id) {
+            if session.stats != state.stats {
+                session.stats = state.stats;
+                changed = true;
+            }
+        }
+        if changed {
+            self.sections_rev += 1;
+            self.reactive_scene_dirty = true;
+        }
+    }
+
+    pub(crate) fn handle_host_unproject(
+        &mut self,
+        plugin_id: String,
+        worker_gen: u64,
+        can_catalog_read: bool,
+        rpc_id: RpcId,
+        params: HostUnprojectParams,
+    ) {
+        if params.coord_revision != self.current_coord_revision {
+            self.supervisor.send_host_rpc_reply(
+                &plugin_id,
+                worker_gen,
+                RpcResponse::err(
+                    rpc_id,
+                    RpcError::new(
+                        RpcError::STALE_COORD_REVISION,
+                        format!(
+                            "coord_revision {} does not match active {}",
+                            params.coord_revision, self.current_coord_revision
+                        ),
+                    ),
+                ),
+            );
+            return;
+        }
+        if !params.position_cube.iter().all(|c| c.is_finite()) {
+            self.supervisor.send_host_rpc_reply(
+                &plugin_id,
+                worker_gen,
+                RpcResponse::err(
+                    rpc_id,
+                    RpcError::new(RpcError::INVALID_PARAMS, "position_cube must be finite"),
+                ),
+            );
+            return;
+        }
+        match self.dispatch_layout_unproject(
+            params.position_cube,
+            params.hint,
+            params.k,
+            params.neighbor_metric,
+            params.nullspace_prior,
+            params.include_embedding,
+            params.include_neighbor_embeddings,
+        ) {
+            Ok((layout_id, call)) => {
+                self.pending_unprojects.push(PendingUnproject {
+                    call,
+                    layout_id,
+                    coord_revision: self.current_coord_revision,
+                    include_facets: params.include_facets,
+                    facet_keys: params.facet_keys,
+                    can_catalog_read,
+                    target: UnprojectTarget::HostRpc {
+                        plugin_id,
+                        worker_gen,
+                        rpc_id,
+                    },
+                });
+            }
+            Err((code, message)) => {
+                self.supervisor.send_host_rpc_reply(
+                    &plugin_id,
+                    worker_gen,
+                    RpcResponse::err(rpc_id, RpcError::new(code, message)),
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_layout_unproject(
+        &self,
+        position_cube: [f32; 3],
+        hint: Option<UnprojectHint>,
+        k: u32,
+        neighbor_metric: NeighborMetric,
+        nullspace_prior: NullspacePrior,
+        include_embedding: bool,
+        include_neighbor_embeddings: bool,
+    ) -> std::result::Result<(String, PendingCall), (i64, String)> {
+        let active = self.active_layout();
+        if active == GRID {
+            return Err((
+                RpcError::UNPROJECT_UNSUPPORTED,
+                "Active Grid layout does not support unprojection".into(),
+            ));
+        }
+        let Some((plugin, decl)) = self
+            .layout_plugin(&active)
+            .filter(|(p, _)| p.status == spatial_api::PluginStatus::Running)
+        else {
+            return Err((
+                RpcError::UNPROJECT_UNSUPPORTED,
+                format!("Layout {active} is unavailable"),
+            ));
+        };
+        if !decl.supports_unproject {
+            return Err((
+                RpcError::UNPROJECT_UNSUPPORTED,
+                format!("Layout {active} does not support unprojection"),
+            ));
+        }
+        let Some(cached) = self.layouts.get(&active) else {
+            return Err((
+                RpcError::FRAME_NOT_CACHED,
+                format!("Layout {active} has no cached frame yet"),
+            ));
+        };
+        if cached.projection_seq == 0 {
+            return Err((
+                RpcError::FRAME_NOT_CACHED,
+                format!("Layout {active} has not projected a sequenced frame yet"),
+            ));
+        }
+        let params = LayoutUnprojectParams {
+            session: self.session,
+            layout_id: decl.id.clone(),
+            frame_id: cached.result.frame_id.clone(),
+            projection_seq: cached.projection_seq,
+            coord_revision: self.current_coord_revision,
+            position_cube,
+            hint,
+            k: k.min(MAX_UNPROJECT_K),
+            neighbor_metric,
+            nullspace_prior,
+            include_embedding,
+            include_neighbor_embeddings,
+        };
+        let call = self
+            .supervisor
+            .call_with_wake(
+                &plugin.id.to_string(),
+                LAYOUT_UNPROJECT,
+                &params,
+                CallOptions {
+                    timeout: JOB_TIMEOUT,
+                    ..Default::default()
+                },
+                Some(self.wake.clone()),
+            )
+            .map_err(|error| (RpcError::INTERNAL_ERROR, error.to_string()))?;
+        Ok((active, call))
+    }
+
+    fn enrich_unproject_result(
+        &self,
+        result: &mut LayoutUnprojectResult,
+        dispatched_layout_id: &str,
+        include_facets: bool,
+        facet_keys: &[String],
+        can_catalog_read: bool,
+    ) {
+        result.layout_id = dispatched_layout_id.to_owned();
+        let allow_facets = include_facets && can_catalog_read;
+        for neighbor in &mut result.neighbors {
+            if let Some(item) = self.catalog.item(neighbor.item_id) {
+                neighbor.item_key = item.key.to_string();
+                neighbor.local_file = item.primary_file().map(|(_, _, path)| path.to_owned());
+                if allow_facets {
+                    let facets = item.facets();
+                    if facet_keys.is_empty() {
+                        neighbor.facets = facets;
+                    } else {
+                        neighbor.facets = facets
+                            .into_iter()
+                            .filter(|(k, _)| facet_keys.iter().any(|allowed| allowed == k))
+                            .collect();
+                    }
+                } else {
+                    neighbor.facets.clear();
+                }
+            } else if !allow_facets {
+                neighbor.facets.clear();
+            }
+        }
+    }
+
+    pub(crate) fn evaluate_viewport_dwell(&mut self, request: &ViewportRequest, now: Instant) {
+        let occupied = self.catalog.reactive_occupancy_points();
+        let dispatches = self.dwell_gate.evaluate(now, request, &occupied);
+        if dispatches.is_empty() {
+            return;
+        }
+        let layout_id = self.active_layout();
+        let stream_epoch = self.current_stream_epoch;
+        let coord_revision = self.current_coord_revision;
+        for dispatch in dispatches {
+            let can_catalog_read = self
+                .plugins
+                .get(&dispatch.plugin_id)
+                .is_some_and(|p| p.manifest.permissions.catalog_read);
+            if !dispatch.attach_unproject {
+                self.send_viewport_event(
+                    &dispatch,
+                    stream_epoch,
+                    coord_revision,
+                    &layout_id,
+                    request.speed,
+                    request.active,
+                    request.nearest_point_key.clone(),
+                    request.nearest_distance_cube,
+                    None,
+                    None,
+                    false,
+                );
+                continue;
+            }
+            match self.dispatch_layout_unproject(
+                dispatch.target_cube,
+                dispatch.hint.clone(),
+                dispatch.unproject_k,
+                NeighborMetric::default(),
+                NullspacePrior::default(),
+                dispatch.include_embedding,
+                false,
+            ) {
+                Ok((dispatched_layout_id, call)) => {
+                    let plugin_id = dispatch.plugin_id.clone();
+                    self.dwell_gate.mark_dispatched(&plugin_id);
+                    self.pending_unprojects.push(PendingUnproject {
+                        call,
+                        layout_id: dispatched_layout_id.clone(),
+                        coord_revision,
+                        include_facets: dispatch.include_facets,
+                        facet_keys: Vec::new(),
+                        can_catalog_read,
+                        target: UnprojectTarget::ViewportEvent(Box::new(ViewportEventTarget {
+                            plugin_id,
+                            stream_epoch,
+                            layout_id: dispatched_layout_id,
+                            dispatch,
+                            speed: request.speed,
+                            active: request.active,
+                            nearest_point_key: request.nearest_point_key.clone(),
+                            nearest_distance_cube: request.nearest_distance_cube,
+                        })),
+                    });
+                }
+                Err((_, reason)) => {
+                    if dispatch.trigger == ViewportTrigger::Manual {
+                        self.send_viewport_event(
+                            &dispatch,
+                            stream_epoch,
+                            coord_revision,
+                            &layout_id,
+                            request.speed,
+                            request.active,
+                            request.nearest_point_key.clone(),
+                            request.nearest_distance_cube,
+                            None,
+                            Some(reason),
+                            false,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_viewport_event(
+        &mut self,
+        dispatch: &DwellDispatch,
+        stream_epoch: u64,
+        coord_revision: u64,
+        layout_id: &str,
+        speed: f32,
+        active: bool,
+        nearest_point_key: Option<String>,
+        nearest_distance_cube: Option<f32>,
+        unproject: Option<LayoutUnprojectResult>,
+        unproject_unavailable_reason: Option<String>,
+        already_tracked: bool,
+    ) -> bool {
+        let Some(state) = self.reactive_sessions.get_mut(&dispatch.plugin_id) else {
+            return false;
+        };
+        let params = ViewportEventParams {
+            session_id: self.session_str_id.clone(),
+            stream_epoch,
+            coord_revision,
+            layout_id: layout_id.to_owned(),
+            trigger: dispatch.trigger,
+            position_cube: dispatch.position_cube,
+            forward: dispatch.forward,
+            target_cube: dispatch.target_cube,
+            speed,
+            active,
+            dwell_ms: dispatch.dwell_ms,
+            nearest_point_key,
+            nearest_distance_cube,
+            unproject,
+            unproject_unavailable_reason,
+        };
+        if let Ok(call) = self.supervisor.call_with_wake(
+            &dispatch.plugin_id,
+            REACTIVE_VIEWPORT_EVENT,
+            &params,
+            CallOptions {
+                timeout: JOB_TIMEOUT,
+                ..Default::default()
+            },
+            Some(self.wake.clone()),
+        ) {
+            state.viewport_calls.push(call);
+            if !already_tracked {
+                self.dwell_gate.mark_dispatched(&dispatch.plugin_id);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    fn poll_reactive(&mut self) {
+        // 1. Open reactive sessions for enabled, running reactive plugins.
+        let candidates: Vec<(String, u64, spatial_plugin_protocol::ReactiveDecl)> = self
+            .plugins
+            .iter()
+            .filter_map(|(id, plugin)| {
+                let decl = plugin.manifest.reactive.as_ref()?;
+                (plugin.enabled && plugin.status == spatial_api::PluginStatus::Running)
+                    .then(|| (id.clone(), plugin.worker_gen, decl.clone()))
+            })
+            .collect();
+        for (id, worker_gen, decl) in candidates {
+            let needs_open = self
+                .reactive_sessions
+                .get(&id)
+                .is_none_or(|state| state.worker_gen != worker_gen);
+            if needs_open {
+                let mut config = ReactiveDwellConfig::from_decl(&decl);
+                if !self
+                    .plugins
+                    .get(&id)
+                    .is_some_and(|p| p.manifest.permissions.viewport_events)
+                {
+                    config.supports_dwell = false;
+                    config.supports_manual = false;
+                }
+                self.dwell_gate.configure_plugin(id.clone(), config);
+                let control_values = self
+                    .plugins
+                    .get(&id)
+                    .map(|plugin| self.current_plugin_controls(plugin, None))
+                    .unwrap_or_default();
+                let params = ReactiveSessionOpenParams {
+                    session_id: self.session_str_id.clone(),
+                    reactive_id: decl.id.clone(),
+                    layout_id: self.active_layout(),
+                    coord_revision: self.current_coord_revision,
+                    control_values,
+                    roots: self.current_roots(),
+                    sources: self.current_sources(),
+                };
+                let open_call = self
+                    .supervisor
+                    .call_with_wake(
+                        &id,
+                        REACTIVE_SESSION_OPEN,
+                        &params,
+                        CallOptions {
+                            timeout: JOB_TIMEOUT,
+                            ..Default::default()
+                        },
+                        Some(self.wake.clone()),
+                    )
+                    .ok();
+                self.reactive_sessions.insert(
+                    id,
+                    ReactiveSessionState {
+                        worker_gen,
+                        reactive_id: decl.id,
+                        open_call,
+                        opened: false,
+                        controls_call: None,
+                        viewport_calls: Vec::new(),
+                        stats: Vec::new(),
+                    },
+                );
+            }
+        }
+
+        // 2. Poll open_call, controls_call, and viewport_calls on active reactive sessions.
+        let mut completed_opens = Vec::new();
+        let mut completed_controls = Vec::new();
+        let mut completed_viewports = Vec::new();
+        for (id, state) in &mut self.reactive_sessions {
+            if let Some(call) = state.open_call.as_mut() {
+                if let Some(reply) = call.try_result::<ReactivePanelState>() {
+                    state.open_call = None;
+                    state.opened = true;
+                    completed_opens.push((id.clone(), state.reactive_id.clone(), reply));
+                }
+            }
+            if let Some((call, _)) = state.controls_call.as_mut() {
+                if let Some(reply) = call.try_result::<ReactivePanelState>() {
+                    let (_, submit) = state.controls_call.take().expect("controls call");
+                    completed_controls.push((id.clone(), state.reactive_id.clone(), submit, reply));
+                }
+            }
+            let mut idx = 0;
+            while idx < state.viewport_calls.len() {
+                if state.viewport_calls[idx]
+                    .try_result::<ViewportEventAck>()
+                    .is_some()
+                {
+                    state.viewport_calls.swap_remove(idx);
+                    completed_viewports.push(id.clone());
+                } else {
+                    idx += 1;
+                }
+            }
+        }
+        for (id, reactive_id, reply) in completed_opens {
+            if let Ok(panel_state) = reply {
+                self.apply_reactive_panel_state(&id, &reactive_id, panel_state);
+            }
+        }
+        for (id, reactive_id, submit, reply) in completed_controls {
+            match reply {
+                Ok(mut panel_state) => {
+                    if let Some(error) = panel_state.error.take() {
+                        let clear_drafts = panel_state.clear_drafts;
+                        self.apply_reactive_panel_state(&id, &reactive_id, panel_state);
+                        self.reject(&submit, error, clear_drafts);
+                    } else {
+                        self.accept(&submit);
+                        self.apply_reactive_panel_state(&id, &reactive_id, panel_state);
+                    }
+                }
+                Err(error) => {
+                    self.reject(&submit, error.to_string(), false);
+                }
+            }
+        }
+        for id in completed_viewports {
+            self.dwell_gate.mark_completed(&id);
+        }
+
+        // 3. Dispatch queued submits targeting reactive sections.
+        let reactive_ids: Vec<(String, String, String)> = self
+            .reactive_sessions
+            .iter()
+            .filter_map(|(id, state)| {
+                if state.controls_call.is_some() {
+                    return None;
+                }
+                let plugin = self.plugins.get(id)?;
+                Some((
+                    id.clone(),
+                    plugin.alias.to_string(),
+                    state.reactive_id.clone(),
+                ))
+            })
+            .collect();
+        for (id, alias, reactive_id) in reactive_ids {
+            let role = format!("reactive:{reactive_id}");
+            let submit_idx = self.submits.iter().position(|submit| {
+                submit.layout.is_none()
+                    && submit.alias == alias
+                    && self
+                        .sections
+                        .get(&(id.clone(), role.clone()))
+                        .is_some_and(|sections| {
+                            sections.iter().any(|section| {
+                                section["id"].as_str().is_some_and(|local| {
+                                    submit.section == format!("{alias}::{local}")
+                                })
+                            })
+                        })
+            });
+            let Some(index) = submit_idx else {
+                continue;
+            };
+            let submit = self.submits.remove(index).expect("reactive submit");
+            let Some(plugin) = self.plugins.get(&id).cloned() else {
+                self.reject(&submit, "Plugin became unavailable".into(), false);
+                continue;
+            };
+            let control_values = self.current_plugin_controls(&plugin, Some(&submit));
+            let (_, activated) =
+                strip_plugin_controls(&plugin.alias, &self.values, Some(submit.activated.as_str()));
+            let params = ReactiveControlsParams {
+                session_id: self.session_str_id.clone(),
+                reactive_id,
+                layout_id: self.active_layout(),
+                coord_revision: self.current_coord_revision,
+                control_values,
+                activated,
+                sources: self.current_sources(),
+            };
+            match self.supervisor.call_with_wake(
+                &id,
+                REACTIVE_CONTROLS,
+                &params,
+                CallOptions {
+                    timeout: JOB_TIMEOUT,
+                    ..Default::default()
+                },
+                Some(self.wake.clone()),
+            ) {
+                Ok(call) => {
+                    if let Some(state) = self.reactive_sessions.get_mut(&id) {
+                        state.controls_call = Some((call, submit));
+                    }
+                }
+                Err(error) => {
+                    self.reject(&submit, error.to_string(), false);
+                }
+            }
+        }
+
+        // 4. Poll asynchronous `layout.unproject` calls (never blocking supervisor or session!).
+        let mut completed_unprojects = Vec::new();
+        let mut idx = 0;
+        while idx < self.pending_unprojects.len() {
+            if let Some(reply) = self.pending_unprojects[idx]
+                .call
+                .try_result::<LayoutUnprojectResult>()
+            {
+                let entry = self.pending_unprojects.swap_remove(idx);
+                completed_unprojects.push((entry, reply));
+            } else {
+                idx += 1;
+            }
+        }
+        for (entry, reply) in completed_unprojects {
+            match entry.target {
+                UnprojectTarget::HostRpc {
+                    plugin_id,
+                    worker_gen,
+                    rpc_id,
+                } => {
+                    let response = match reply {
+                        Ok(mut result) => {
+                            if result.coord_revision != self.current_coord_revision {
+                                RpcResponse::err(
+                                    rpc_id,
+                                    RpcError::new(
+                                        RpcError::STALE_COORD_REVISION,
+                                        "Coordinate revision changed during unprojection",
+                                    ),
+                                )
+                            } else {
+                                self.enrich_unproject_result(
+                                    &mut result,
+                                    &entry.layout_id,
+                                    entry.include_facets,
+                                    &entry.facet_keys,
+                                    entry.can_catalog_read,
+                                );
+                                RpcResponse::ok(rpc_id, json!(result))
+                            }
+                        }
+                        Err(Failure::Protocol { code, message }) => {
+                            RpcResponse::err(rpc_id, RpcError::new(code, message))
+                        }
+                        Err(Failure::MethodNotFound(message)) => RpcResponse::err(
+                            rpc_id,
+                            RpcError::new(RpcError::UNPROJECT_UNSUPPORTED, message),
+                        ),
+                        Err(other) => RpcResponse::err(
+                            rpc_id,
+                            RpcError::new(RpcError::INTERNAL_ERROR, other.to_string()),
+                        ),
+                    };
+                    self.supervisor
+                        .send_host_rpc_reply(&plugin_id, worker_gen, response);
+                }
+                UnprojectTarget::ViewportEvent(target) => {
+                    let ViewportEventTarget {
+                        plugin_id,
+                        stream_epoch,
+                        layout_id,
+                        dispatch,
+                        speed,
+                        active,
+                        nearest_point_key,
+                        nearest_distance_cube,
+                    } = *target;
+                    match reply {
+                        Ok(mut result) => {
+                            if self.dwell_gate.should_deliver_after_unproject(
+                                &plugin_id,
+                                dispatch.trigger,
+                                stream_epoch,
+                                &result,
+                            ) {
+                                self.enrich_unproject_result(
+                                    &mut result,
+                                    &entry.layout_id,
+                                    entry.include_facets,
+                                    &entry.facet_keys,
+                                    entry.can_catalog_read,
+                                );
+                                let sent = self.send_viewport_event(
+                                    &dispatch,
+                                    stream_epoch,
+                                    result.coord_revision,
+                                    &layout_id,
+                                    speed,
+                                    active,
+                                    nearest_point_key,
+                                    nearest_distance_cube,
+                                    Some(result),
+                                    None,
+                                    true,
+                                );
+                                if !sent {
+                                    self.dwell_gate.mark_completed(&plugin_id);
+                                }
+                            } else {
+                                self.dwell_gate.mark_completed(&plugin_id);
+                            }
+                        }
+                        Err(error) => {
+                            let sent = if dispatch.trigger == ViewportTrigger::Manual
+                                && entry.coord_revision == self.current_coord_revision
+                                && stream_epoch == self.current_stream_epoch
+                            {
+                                self.send_viewport_event(
+                                    &dispatch,
+                                    stream_epoch,
+                                    entry.coord_revision,
+                                    &layout_id,
+                                    speed,
+                                    active,
+                                    nearest_point_key,
+                                    nearest_distance_cube,
+                                    None,
+                                    Some(error.to_string()),
+                                    true,
+                                )
+                            } else {
+                                false
+                            };
+                            if !sent {
+                                self.dwell_gate.mark_completed(&plugin_id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn upsert_session_points(
+        &mut self,
+        plugin_id: &str,
+        plugin_alias: &str,
+        plugin_data_dir: &Path,
+        params: SessionPointsUpsertParams,
+    ) -> std::result::Result<SessionPointsUpsertResult, (i64, String)> {
+        let fallback_origin = self
+            .source_specs
+            .values()
+            .find_map(|(origin, entry)| (entry.plugin_id == LOCAL_FS).then(|| origin.clone()))
+            .unwrap_or_else(|| Origin {
+                order: usize::MAX - 1,
+                plugin_id: LOCAL_FS.into(),
+                alias: LOCAL_FS.into(),
+            });
+        let source_specs = &self.source_specs;
+        match self.catalog.upsert_reactive_points_with_origin_resolver(
+            plugin_id,
+            plugin_alias,
+            Some(plugin_data_dir),
+            &|canonical_path| {
+                resolve_local_origin(source_specs, canonical_path)
+                    .unwrap_or_else(|| fallback_origin.clone())
+            },
+            &self.extensions,
+            self.current_coord_revision,
+            params.coord_revision,
+            &params.points,
+            Instant::now(),
+        ) {
+            Ok(outcome) => {
+                self.reactive_scene_dirty = true;
+                if !outcome.promoted_ids.is_empty() {
+                    let now = Instant::now();
+                    let changes = self
+                        .facet_layout_changes
+                        .get_or_insert_with(|| LayoutChanges {
+                            ids: BTreeSet::new(),
+                            due: now,
+                            delay: PENDING_RETRY_DELAY,
+                        });
+                    changes.due = now;
+                    changes.ids.extend(outcome.promoted_ids);
+                }
+                Ok(SessionPointsUpsertResult {
+                    accepted: outcome.accepted,
+                })
+            }
+            Err(error) => Err((error.rpc_code(), error.message().to_owned())),
+        }
+    }
+
+    pub(crate) fn remove_session_points(
+        &mut self,
+        plugin_id: &str,
+        params: SessionPointsRemoveParams,
+    ) -> SessionPointsRemoveResult {
+        let removed = self
+            .catalog
+            .remove_reactive_points(plugin_id, &params.local_ids);
+        if !removed.is_empty() {
+            self.reactive_scene_dirty = true;
+        }
+        SessionPointsRemoveResult { removed }
+    }
 }
 
 impl Drop for Pipeline {
     fn drop(&mut self) {
+        for entry in self.pending_unprojects.drain(..) {
+            if let UnprojectTarget::HostRpc {
+                plugin_id,
+                worker_gen,
+                rpc_id,
+            } = entry.target
+            {
+                self.supervisor.send_host_rpc_reply(
+                    &plugin_id,
+                    worker_gen,
+                    RpcResponse::err(rpc_id, RpcError::new(RpcError::CANCELLED, "Session closed")),
+                );
+            }
+        }
+        for (plugin_id, state) in &self.reactive_sessions {
+            let _ = self.supervisor.notify(
+                plugin_id,
+                REACTIVE_SESSION_CLOSE,
+                &ReactiveSessionCloseParams {
+                    session_id: self.session_str_id.clone(),
+                    reactive_id: state.reactive_id.clone(),
+                    reason: Some("Session closed".into()),
+                },
+            );
+        }
+        self.local_watcher = None;
         self.save_cache_sync(Instant::now());
         self.scheduler.remove_session(self.session);
         self.cancelled.store(true, Ordering::Release);
@@ -4756,6 +6264,28 @@ impl Drop for Pipeline {
         self.scan = None;
         self.supervisor.unsubscribe(self.session);
     }
+}
+
+fn resolve_local_origin(
+    source_specs: &BTreeMap<SourceKey, (Origin, SourceEntry)>,
+    canonical_path: &Path,
+) -> Option<Origin> {
+    source_specs
+        .values()
+        .filter_map(|(origin, entry)| {
+            if entry.plugin_id != LOCAL_FS {
+                return None;
+            }
+            let raw = core_builtin::local_path(&entry.config)?;
+            let canonical_root = core_builtin::canonical_local_root(Path::new(raw)).ok()?;
+            if canonical_path == canonical_root || canonical_path.starts_with(&canonical_root) {
+                Some((canonical_root.components().count(), origin.clone()))
+            } else {
+                None
+            }
+        })
+        .max_by_key(|(depth, _)| *depth)
+        .map(|(_, origin)| origin)
 }
 
 fn remap_values<T>(remap: &BTreeMap<u64, u64>, values: BTreeMap<u64, T>) -> BTreeMap<u64, T> {
@@ -4822,7 +6352,7 @@ fn enricher_progress(
 ) -> (u64, u64) {
     let mut settled = 0u64;
     let mut total = 0u64;
-    for item in catalog.items() {
+    for item in catalog.ready_items() {
         total += 1;
         let (gen, _) = input_gens(plugin, decl, enricher, item, controls);
         if item.has_generation(enricher, &gen)
@@ -5106,6 +6636,7 @@ role = "primary"
             FIXTURE_LAYOUT.into(),
             CachedLayout {
                 catalog_id: signature(&pipeline.entries),
+                projection_seq: 0,
                 result: LayoutProjectResult {
                     frame_id: "line".into(),
                     points,
@@ -5992,6 +7523,7 @@ label = "Example"
             id.into(),
             CachedLayout {
                 catalog_id: "original".into(),
+                projection_seq: 0,
                 result: frame.clone(),
             },
         );
@@ -6926,6 +8458,7 @@ label = "Example"
             "embeddings",
             "id = \"embeddings\"\nname = \"Embeddings\"\ndescription = \"test\"\nversion = \"0.1.0\"\n\
              runtime = \"rust\"\nentry = \"worker\"\nhost_api = \"^1\"\ncache_version = \"1\"\n\
+             [permissions]\ngpu = true\n\
              [[enrichers]]\nid = \"embeddings\"\nresources = \"gpu\"\n\
              [[enrichers.accepts]]\nrole = \"primary\"\nmime = [\"image/*\"]\naccess = [\"file_path\"]\n\
              [[layouts]]\nid = \"embeddings\"\nlabel = \"Embeddings\"\nfacet_inputs = []\n",
@@ -7117,5 +8650,276 @@ label = "Example"
             !pipeline.initial_scan_complete,
             "accepted extension changes must reset initial_scan_complete for the forced rescan"
         );
+    }
+
+    #[test]
+    fn unproject_fails_fast_on_zero_projection_seq_and_preserves_dispatched_layout_id() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (mut pipeline, _ids) = camera_fixture(scratch.path(), 4, 4, fixture_layout(), 1);
+        let layout_key = "demo::line";
+        pipeline
+            .values
+            .insert(LAYOUT.into(), ControlValue::Text(layout_key.into()));
+        // Seed a layout plugin declaring supports_unproject = true, but cached with projection_seq == 0.
+        let mut plugin = Plugin {
+            id: spatial_plugin_protocol::CanonicalPluginId::parse("builtin:demo").unwrap(),
+            alias: spatial_plugin_protocol::PluginAlias::new("demo").unwrap(),
+            dir: scratch.path().to_path_buf(),
+            data_dir: scratch.path().to_path_buf(),
+            manifest: spatial_plugin_protocol::PluginManifest::parse_toml(
+                r#"schema_version = 1
+id = "demo"
+version = "1.0.0"
+runtime = "rust"
+entry = "demo"
+host_api = "^1"
+[[layouts]]
+id = "line"
+label = "Line"
+supports_unproject = true
+"#,
+            )
+            .unwrap(),
+            enabled: true,
+            settings: ControlValues::new(),
+            config_rev: 1,
+            worker_gen: 1,
+            status: spatial_api::PluginStatus::Running,
+            message: None,
+        };
+        pipeline
+            .plugins
+            .insert("builtin:demo".into(), plugin.clone());
+        pipeline.layouts.insert(
+            layout_key.into(),
+            CachedLayout {
+                catalog_id: "fixture".into(),
+                projection_seq: 0,
+                result: LayoutProjectResult {
+                    frame_id: "f0".into(),
+                    ..Default::default()
+                },
+            },
+        );
+        // With projection_seq == 0, dispatch_layout_unproject must fail fast with FRAME_NOT_CACHED.
+        let err = pipeline
+            .dispatch_layout_unproject(
+                [0.0, 0.0, 0.0],
+                None,
+                4,
+                NeighborMetric::default(),
+                NullspacePrior::default(),
+                false,
+                false,
+            )
+            .err()
+            .expect("expected FRAME_NOT_CACHED");
+        assert_eq!(err.0, RpcError::FRAME_NOT_CACHED);
+
+        // When supports_unproject = false, fail fast with UNPROJECT_UNSUPPORTED.
+        plugin.manifest.layouts[0].supports_unproject = false;
+        pipeline.plugins.insert("builtin:demo".into(), plugin);
+        let err2 = pipeline
+            .dispatch_layout_unproject(
+                [0.0, 0.0, 0.0],
+                None,
+                4,
+                NeighborMetric::default(),
+                NullspacePrior::default(),
+                false,
+                false,
+            )
+            .err()
+            .expect("expected UNPROJECT_UNSUPPORTED");
+        assert_eq!(err2.0, RpcError::UNPROJECT_UNSUPPORTED);
+
+        // enrich_unproject_result stamps the dispatched layout_id even after switching active layout to Grid.
+        pipeline
+            .values
+            .insert(LAYOUT.into(), ControlValue::Text(GRID.into()));
+        let mut res = LayoutUnprojectResult {
+            layout_id: "line".into(),
+            frame_id: "f1".into(),
+            coord_revision: 1,
+            dimensions: None,
+            embedding: None,
+            neighbors: Vec::new(),
+            suggested_group: None,
+            coordinate_labels: [None, None, None],
+            in_bounds: true,
+            cell_occupied: false,
+            cell_item_count: 0,
+        };
+        pipeline.enrich_unproject_result(&mut res, layout_key, false, &[], false);
+        assert_eq!(res.layout_id, layout_key);
+    }
+
+    #[test]
+    fn sources_updated_echo_on_control_submit_preserves_base_sources_and_warm_cache() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (mut pipeline, _ids) = camera_fixture(scratch.path(), 2, 2, ControlValues::new(), 1);
+        let dyn_dir = scratch.path().join("dynamic_out");
+        std::fs::create_dir_all(&dyn_dir).unwrap();
+        let dyn_canonical = core_builtin::canonical_local_root(&dyn_dir).unwrap();
+
+        let base_entries_before = pipeline.base_entries.clone();
+        let base_roots_before = pipeline.base_roots.clone();
+        let base_catalog_before = pipeline.base_catalog_id();
+        pipeline.persisted_layouts.push_front(CachedProjection {
+            id: GRID.into(),
+            request_key: "cached-grid".into(),
+            result: LayoutProjectResult::default(),
+        });
+
+        let ensured = pipeline
+            .add_dynamic_local_source(dyn_canonical, Some("Live Output".into()), true, false)
+            .unwrap();
+        assert!(ensured.added);
+        assert_eq!(pipeline.base_entries, base_entries_before);
+        assert_eq!(pipeline.base_roots, base_roots_before);
+        assert_eq!(pipeline.base_catalog_id(), base_catalog_before);
+
+        // Simulate the viewer echoing SourcesUpdated `{ sources, roots }` back
+        // on the next control submit (e.g. toggling a reactive panel control).
+        let mut echoed_req = pipeline.request.clone();
+        echoed_req.submit_seq = pipeline.last_submit + 1;
+        echoed_req.sources = ensured.sources;
+        echoed_req.roots = pipeline.current_roots();
+        echoed_req
+            .control_values
+            .insert("demo::enabled".into(), ControlValue::Bool(true));
+
+        let rejection = pipeline.update_request(echoed_req).unwrap();
+        assert!(rejection.is_none());
+        assert_eq!(pipeline.base_entries, base_entries_before);
+        assert_eq!(pipeline.base_roots, base_roots_before);
+        assert_eq!(pipeline.base_catalog_id(), base_catalog_before);
+        assert!(
+            pipeline
+                .persisted_layouts
+                .iter()
+                .any(|entry| entry.id == GRID),
+            "control submit echoing dynamic sources must not clear persisted_layouts"
+        );
+        assert_eq!(
+            pipeline.values.get("demo::enabled"),
+            Some(&ControlValue::Bool(true))
+        );
+    }
+
+    #[test]
+    fn add_dynamic_local_source_cancels_inflight_scan_before_reconciling_new_origin() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (mut pipeline, _ids) = camera_fixture(scratch.path(), 2, 2, ControlValues::new(), 1);
+        let dyn_dir = scratch.path().join("dynamic_scan_race");
+        std::fs::create_dir_all(&dyn_dir).unwrap();
+        let dyn_canonical = core_builtin::canonical_local_root(&dyn_dir).unwrap();
+
+        // Simulate a periodic local rescan already running before dynamic root approval.
+        let (tx, rx) = mpsc::sync_channel(4);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        pipeline.scan = Some(Scan {
+            rx,
+            cancelled: cancelled.clone(),
+        });
+
+        let ensured = pipeline
+            .add_dynamic_local_source(dyn_canonical.clone(), None, true, false)
+            .unwrap();
+        assert!(ensured.added);
+        assert!(
+            cancelled.load(Ordering::Acquire),
+            "in-flight scan must be cancelled when a dynamic local root is added"
+        );
+        assert!(pipeline.scan.is_none());
+
+        // Even if the stale scan thread had sent Complete, the dropped receiver
+        // ensures poll_scan never reconciles the newly approved origin against empty.
+        assert!(tx.send(ScanEvent::Complete).is_err());
+        let file = dyn_canonical.join("promoted.png");
+        std::fs::write(&file, b"png").unwrap();
+        let upsert = pipeline
+            .upsert_session_points(
+                "path:/demo",
+                "demo",
+                scratch.path(),
+                SessionPointsUpsertParams {
+                    session_id: "s1".into(),
+                    coord_revision: Some(pipeline.current_coord_revision),
+                    points: vec![spatial_plugin_protocol::ReactivePointUpsert {
+                        local_id: "gen-1".into(),
+                        status: spatial_api::PointStatus::Ready,
+                        position_cube: Some([1.0, 2.0, 3.0]),
+                        group: None,
+                        coordinate_labels: None,
+                        face_label: Some("Promoted".into()),
+                        progress: Some(1.0),
+                        preview_file: None,
+                        local_file: None,
+                        local_files: vec![file.to_string_lossy().into_owned()],
+                        expected_prefix: None,
+                        output_dir: Some(dyn_canonical.to_string_lossy().into_owned()),
+                        facets: BTreeMap::new(),
+                        pin_position: false,
+                        error_detail: None,
+                    }],
+                },
+            )
+            .unwrap();
+        assert_eq!(upsert.accepted.len(), 1);
+        let count_before = pipeline.catalog.len();
+        pipeline.poll_scan(Instant::now());
+        assert_eq!(
+            pipeline.catalog.len(),
+            count_before,
+            "promoted item in newly approved root must survive poll_scan"
+        );
+    }
+
+    #[test]
+    fn plugin_control_defaults_retains_reactive_controls_for_hybrid_plugins() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (mut pipeline, _ids) = camera_fixture(scratch.path(), 2, 2, ControlValues::new(), 1);
+        let hybrid = test_layout_plugin(
+            scratch.path(),
+            "hybrid",
+            "id = \"hybrid\"\nname = \"Hybrid\"\ndescription = \"test\"\nversion = \"0.1.0\"\n\
+             runtime = \"rust\"\nentry = \"worker\"\nhost_api = \"^1\"\ncache_version = \"1\"\n\
+             [[enrichers]]\nid = \"meta\"\n\
+             [[enrichers.accepts]]\nrole = \"primary\"\nmime = [\"image/*\"]\naccess = [\"file_path\"]\n\
+             [reactive]\nid = \"live\"\nhas_panel = true\n",
+        );
+        let plugin_key = hybrid.id.to_string();
+        pipeline.sections.insert(
+            (plugin_key.clone(), "enrich:meta".into()),
+            vec![serde_json::json!({
+                "id": "meta_sec",
+                "label": "Metadata",
+                "children": [
+                    {"kind": "toggle", "id": "extract", "label": "Extract", "value": true}
+                ]
+            })],
+        );
+        pipeline.sections.insert(
+            (plugin_key.clone(), "reactive:live".into()),
+            vec![serde_json::json!({
+                "id": "live_sec",
+                "label": "Live",
+                "children": [
+                    {"kind": "toggle", "id": "live_enabled", "label": "Live", "value": false}
+                ]
+            })],
+        );
+        pipeline
+            .values
+            .insert("hybrid::live_enabled".into(), ControlValue::Bool(true));
+
+        let controls = pipeline.current_plugin_controls(&hybrid, None);
+        assert_eq!(
+            controls.get("live_enabled"),
+            Some(&ControlValue::Bool(true)),
+            "reactive controls on hybrid enricher+reactive plugins must not be dropped by plugin_control_defaults"
+        );
+        assert_eq!(controls.get("extract"), Some(&ControlValue::Bool(true)));
     }
 }
