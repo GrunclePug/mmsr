@@ -7240,7 +7240,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "hex",
- "sha2",
+ "sha2 0.11.1",
  "toml 0.8.23",
  "wasm-encoder 0.236.1",
  "wasmparser 0.236.1",
@@ -7256,7 +7256,7 @@ dependencies = [
  "hex",
  "serde",
  "serde_json",
- "sha2",
+ "sha2 0.11.1",
  "spatial_api",
  "spatial_theme",
  "thiserror 2.0.18",
