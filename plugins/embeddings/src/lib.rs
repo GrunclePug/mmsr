@@ -3,8 +3,16 @@
 #[cfg(unix)]
 mod client;
 mod enricher;
+#[cfg_attr(not(unix), allow(dead_code))]
+mod exemplar;
+#[cfg(unix)]
+mod fitting;
 mod layout;
+#[cfg_attr(not(unix), allow(dead_code))]
+mod manifold;
 mod panel;
+#[cfg_attr(not(unix), allow(dead_code))]
+mod spaces;
 mod store;
 
 #[cfg(unix)]
@@ -138,6 +146,8 @@ struct Runtime {
     #[cfg(unix)]
     daemon: Arc<client::Daemon>,
     #[cfg(unix)]
+    blends: Mutex<spaces::BlendCache>,
+    #[cfg(unix)]
     bulk: Mutex<enricher::BulkState>,
     #[cfg(unix)]
     enrich_query: Mutex<store::QuerySessions>,
@@ -156,6 +166,8 @@ impl Runtime {
             config,
             store: Mutex::default(),
             layout: Mutex::default(),
+            #[cfg(unix)]
+            blends: Mutex::default(),
             #[cfg(unix)]
             bulk: Mutex::default(),
             #[cfg(unix)]

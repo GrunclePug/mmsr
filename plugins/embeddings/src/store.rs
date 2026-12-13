@@ -21,7 +21,6 @@ pub(crate) struct Vector {
 }
 
 impl Vector {
-    #[cfg(any(unix, test))]
     pub fn normalized(space: Space, mut values: Vec<f32>, sha256: Option<String>) -> Result<Self> {
         anyhow::ensure!(
             !space.id.is_empty() && space.dim > 0 && space.dim == values.len(),
@@ -54,6 +53,10 @@ impl Vector {
 
     pub fn cosine_slice(&self, other: &[f32]) -> Option<f32> {
         (self.values.len() == other.len()).then(|| dot(&self.values, other))
+    }
+
+    pub fn is_zero(&self) -> bool {
+        self.values.iter().all(|&value| value == 0.0)
     }
 
     pub fn to_f64(&self) -> Vec<f64> {

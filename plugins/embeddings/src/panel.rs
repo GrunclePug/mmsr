@@ -6,7 +6,13 @@ use spatial_sdk::api::{
     structural_revision, ControlPanel, ControlValue, ControlValues, PanelLayoutHint,
 };
 
-const MODES: [(&str, &str); 3] = [
+use crate::manifold::Fitting;
+use crate::spaces::{SpaceMix, StoredSpace};
+
+const MODES: [(&str, &str); 6] = [
+    ("tsne_3d", "t-SNE 3D"),
+    ("umap_3d", "UMAP 3D"),
+    ("pacmap_3d", "PaCMAP 3D"),
     ("pca_3d", "PCA 3D"),
     ("pick_components", "Pick PCs"),
     ("text_axes", "Text Axes"),
@@ -17,12 +23,128 @@ const SEARCH_MODES: [(&str, &str); 3] = [
     ("place", "Place"),
 ];
 const AXES: [(&str, &str, &str); 3] = [("x", "X", "red"), ("y", "Y", "green"), ("z", "Z", "blue")];
+/// The `space` options beside the stored spaces themselves.
+const DEFAULT_SPACE: &str = "default";
+const MIXED_SPACES: &str = "mix";
+/// The ID of the readout of a running fit, before the number of the fit.
+pub(crate) const FITTING: &str = "fitting_";
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Mode {
+    Tsne,
+    Umap,
+    Pacmap,
     Pca,
     Pick,
     Text,
+}
+
+/// The neighborhood size of a fitted layout: its control, label, default,
+/// and range.
+struct Neighborhood {
+    id: &'static str,
+    label: &'static str,
+    default: f64,
+    range: [f64; 2],
+}
+
+impl Mode {
+    /// The daemon's name for a layout that it fits.
+    pub fn manifold_method(self) -> Option<&'static str> {
+        matches!(self, Self::Tsne | Self::Umap | Self::Pacmap).then(|| MODES[self as usize].0)
+    }
+
+    /// The smallest catalog that the daemon can lay out.
+    pub fn min_items(self) -> usize {
+        if self == Self::Pacmap {
+            8
+        } else {
+            4
+        }
+    }
+
+    fn neighborhood(self) -> Option<Neighborhood> {
+        let (id, label, default, range) = match self {
+            Self::Tsne => ("tsne_perplexity", "Perplexity", 30.0, [2.0, 100.0]),
+            Self::Umap => ("umap_neighbors", "Neighbors", 40.0, [2.0, 200.0]),
+            Self::Pacmap => ("pacmap_neighbors", "Neighbors", 15.0, [2.0, 100.0]),
+            Self::Pca | Self::Pick | Self::Text => return None,
+        };
+        Some(Neighborhood {
+            id,
+            label,
+            default,
+            range,
+        })
+    }
+}
+
+/// A line that explains the state of the layout beside its controls. The host
+/// shortens stat lines, so anything the user has to act on belongs here.
+#[derive(Clone)]
+pub(crate) struct Note {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub value: String,
+}
+
+impl Note {
+    fn widget(&self) -> Value {
+        info(self.id, self.label, &self.value)
+    }
+}
+
+/// What the daemon offers to the panel. An older daemon offers nothing here.
+#[derive(Clone, Default)]
+pub(crate) struct Backend {
+    pub fits_manifolds: bool,
+    pub takes_instructions: bool,
+    /// The stored spaces, when the daemon can mix them.
+    pub spaces: Vec<StoredSpace>,
+    /// Whether there is a space to select beside the one for new files.
+    pub has_choice: bool,
+    /// Why the stored spaces are not known.
+    pub listing_error: Option<String>,
+}
+
+impl Backend {
+    /// Reads the selected space or mix. `None` is the space that the daemon
+    /// embeds new files in.
+    fn read_mix(&self, values: &ControlValues) -> Result<Option<SpaceMix>, String> {
+        let selected = read(values, "space");
+        if !self.has_choice {
+            let is_selected = !matches!(selected.as_str(), "" | DEFAULT_SPACE);
+            let error = self.listing_error.as_ref().filter(|_| is_selected);
+            return error.map_or(Ok(None), |error| {
+                Err(format!("Cannot read the stored spaces: {error}"))
+            });
+        }
+        let weights = self.spaces.iter().map(|space| {
+            let weight = match selected.as_str() {
+                MIXED_SPACES => space_weight(values, &space.id),
+                id if id == space.id => 1.0,
+                _ => 0.0,
+            };
+            (space, weight)
+        });
+        match selected.as_str() {
+            "" | DEFAULT_SPACE => Ok(None),
+            MIXED_SPACES => SpaceMix::weighted(weights)
+                .map(Some)
+                .ok_or_else(|| "Raise the weight of at least one space to mix them.".into()),
+            id => SpaceMix::weighted(weights)
+                .map(Some)
+                .ok_or_else(|| format!("No stored embeddings in {id}.")),
+        }
+    }
+}
+
+fn space_weight_id(space: &str) -> String {
+    format!("space_weight:{space}")
+}
+
+fn space_weight(values: &ControlValues, space: &str) -> f64 {
+    number(values, &space_weight_id(space), 1.0, 0.0, 1.0)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -36,6 +158,7 @@ pub(crate) enum SearchMode {
 pub(crate) enum Axis {
     Pc(Option<usize>),
     Text { negative: String, positive: String },
+    Exemplar { negative: String, positive: String },
 }
 
 pub(crate) struct Controls {
@@ -47,6 +170,21 @@ pub(crate) struct Controls {
     pub threshold: f32,
     pub top_k: usize,
     pub error: Option<String>,
+    /// The selected spaces, unless they are the daemon's own.
+    pub mix: Option<SpaceMix>,
+    mix_error: Option<String>,
+    pub notes: Vec<Note>,
+    /// Why the examples of an axis are not used as asked.
+    pub axis_notes: [Option<String>; 3],
+    /// How the daemon should read axis prompts.
+    pub instruction: String,
+    /// Whether a fitted layout places the items. PCA stands in without one.
+    pub shows_manifold: bool,
+    pub fitting: Option<Fitting>,
+    space: String,
+    space_weights: Vec<f64>,
+    neighborhood: f64,
+    backend: Backend,
 }
 
 pub(crate) fn read(values: &ControlValues, id: &str) -> String {
@@ -89,10 +227,20 @@ pub(crate) fn number(values: &ControlValues, id: &str, default: f64, min: f64, m
 }
 
 impl Controls {
-    pub fn read(values: &ControlValues, frame: Option<&PcaFrame>) -> Self {
+    pub fn read(values: &ControlValues, frame: Option<&PcaFrame>, backend: &Backend) -> Self {
         let mut error = None;
+        let fitted = |mode| {
+            if backend.fits_manifolds {
+                mode
+            } else {
+                Mode::Pca
+            }
+        };
         let mode = match read_legacy(values, "mode", "layout").as_str() {
-            "" | "pca_3d" => Mode::Pca,
+            "" | "tsne_3d" => fitted(Mode::Tsne),
+            "umap_3d" => fitted(Mode::Umap),
+            "pacmap_3d" => fitted(Mode::Pacmap),
+            "pca_3d" => Mode::Pca,
             "pick_components" => Mode::Pick,
             "text_axes" => Mode::Text,
             other => {
@@ -113,7 +261,9 @@ impl Controls {
         let axes = std::array::from_fn(|axis| {
             let (letter, name, _) = AXES[axis];
             match mode {
-                Mode::Pca => Axis::Pc((axis < retained).then_some(axis)),
+                Mode::Tsne | Mode::Umap | Mode::Pacmap | Mode::Pca => {
+                    Axis::Pc((axis < retained).then_some(axis))
+                }
                 Mode::Pick => {
                     let selected =
                         read_legacy(values, &format!("pc_{letter}"), &format!("{letter}_pc"));
@@ -150,26 +300,24 @@ impl Controls {
                                 format!("Unavailable {name} source '{source}'.")
                             });
                         }
-                    } else if !matches!(source.as_str(), "" | "text") {
+                    } else if !matches!(source.as_str(), "" | "text" | "exemplar") {
                         error.get_or_insert_with(|| {
                             format!("Unavailable {name} source '{source}'.")
                         });
                     }
-                    Axis::Text {
-                        negative: read_legacy(
+                    let [negative, positive] = ["neg", "pos"].map(|pole| {
+                        read_legacy(
                             values,
-                            &format!("{axis_id}_neg"),
-                            &format!("{letter}_neg"),
+                            &format!("{axis_id}_{pole}"),
+                            &format!("{letter}_{pole}"),
                         )
                         .trim()
-                        .to_owned(),
-                        positive: read_legacy(
-                            values,
-                            &format!("{axis_id}_pos"),
-                            &format!("{letter}_pos"),
-                        )
-                        .trim()
-                        .to_owned(),
+                        .to_owned()
+                    });
+                    if source == "exemplar" {
+                        Axis::Exemplar { negative, positive }
+                    } else {
+                        Axis::Text { negative, positive }
                     }
                 }
             }
@@ -184,7 +332,34 @@ impl Controls {
                 error.get_or_insert_with(|| "Top matches must be a number.".to_owned());
             }
         }
+        let (mix, mix_error) = match backend.read_mix(values) {
+            Ok(mix) => (mix, None),
+            Err(error) => (None, Some(error)),
+        };
+        let instruction = if mode == Mode::Text && backend.takes_instructions {
+            read(values, "text_instruction").trim().to_owned()
+        } else {
+            String::new()
+        };
         Self {
+            mix,
+            mix_error,
+            notes: Vec::new(),
+            axis_notes: Default::default(),
+            instruction,
+            shows_manifold: false,
+            fitting: None,
+            space: read(values, "space"),
+            space_weights: backend
+                .spaces
+                .iter()
+                .map(|space| space_weight(values, &space.id))
+                .collect(),
+            neighborhood: mode.neighborhood().map_or(0.0, |size| {
+                let [min, max] = size.range;
+                number(values, size.id, size.default, min, max).round()
+            }),
+            backend: backend.clone(),
             mode,
             axes,
             scale: number(values, "scale", 1.0, 0.1, 10.0),
@@ -193,6 +368,16 @@ impl Controls {
             threshold: number(values, "threshold", 0.0, 0.0, 1.0) as f32,
             top_k: number(values, top_k_id, 25.0, 1.0, 500.0).round() as usize,
             error,
+        }
+    }
+
+    /// The parameters of a fitted layout.
+    pub fn manifold_params(&self) -> Value {
+        match self.mode {
+            Mode::Tsne => json!({ "perplexity": self.neighborhood }),
+            Mode::Umap => json!({ "n_neighbors": self.neighborhood as u32, "min_dist": 0.25 }),
+            Mode::Pacmap => json!({ "n_neighbors": self.neighborhood as u32 }),
+            Mode::Pca | Mode::Pick | Mode::Text => Value::Null,
         }
     }
 
@@ -233,6 +418,10 @@ impl Controls {
         let mut projection = Vec::new();
         for (letter, _, _) in AXES {
             match self.mode {
+                Mode::Tsne | Mode::Umap | Mode::Pacmap => {
+                    projection.push(self.manifold_params().to_string());
+                    break;
+                }
                 Mode::Pca => break,
                 Mode::Pick => projection.push(read_legacy(
                     values,
@@ -251,8 +440,13 @@ impl Controls {
                     if source.starts_with("pc:") {
                         projection.push(source);
                     } else {
+                        let source = if source == "exemplar" {
+                            source
+                        } else {
+                            "text".into()
+                        };
                         projection.extend([
-                            "text".into(),
+                            source,
                             read_axis("neg").trim().to_owned(),
                             read_axis("pos").trim().to_owned(),
                         ]);
@@ -260,10 +454,23 @@ impl Controls {
                 }
             }
         }
+        if !self.instruction.is_empty() {
+            projection.push(self.instruction.clone());
+        }
         projection
     }
 
+    /// The layout that the items are shown in.
     pub fn label(&self) -> &'static str {
+        let shown = if self.mode.manifold_method().is_some() && !self.shows_manifold {
+            Mode::Pca
+        } else {
+            self.mode
+        };
+        MODES[shown as usize].1
+    }
+
+    pub fn mode_label(&self) -> &'static str {
         MODES[self.mode as usize].1
     }
 
@@ -274,19 +481,50 @@ impl Controls {
         best_hit: Option<&str>,
     ) -> Vec<Value> {
         let pcs = frame.map_or(&[][..], |frame| frame.explained_variance_ratio.as_slice());
+        let modes = if self.backend.fits_manifolds {
+            &MODES[..]
+        } else {
+            &MODES[Mode::Pca as usize..]
+        };
+        let is_manifold = self.mode.manifold_method().is_some();
         let mut widgets = vec![json!({
             "kind": "row", "id": "mode_row", "weights": [1.0, 0.0], "persist": "none",
             "children": [
                 { "kind": "segmented", "id": "mode", "label": "Layout", "accent": "hardware",
-                  "value": MODES[self.mode as usize].0, "options": options(&MODES),
+                  "value": MODES[self.mode as usize].0, "options": options(modes),
                   "submits": true, "persist": "view" },
-                { "kind": "button", "id": "refit", "label": "Refit PCA", "variant": "ghost",
-                  "disabled": frame.is_none(), "icon": "refresh", "compact": true,
+                { "kind": "button", "id": "refit", "label": if is_manifold { "Refit" } else { "Refit PCA" }, "variant": "ghost",
+                  "disabled": frame.is_none() && !is_manifold, "icon": "refresh", "compact": true,
                   "submits": true, "persist": "none" }
             ]
         })];
+        widgets.extend(self.notes.iter().map(Note::widget));
+        if let Some(size) = self.mode.neighborhood() {
+            let [min, max] = size.range;
+            widgets.push(slider(
+                size.id,
+                size.label,
+                self.neighborhood,
+                [min, max, 1.0],
+                "view",
+            ));
+        }
+        if let Some(fitting) = self.fitting {
+            // The host projects again when the value of a control changes, so
+            // this readout also brings in the layout once it is fitted. The ID
+            // is new for every fit, which keeps a stored value from pinning it.
+            let seconds = fitting.seconds();
+            widgets.push(json!({
+                "kind": "slider", "id": format!("{FITTING}{}", fitting.id),
+                "label": format!("Fitting {}", self.mode_label()), "value": seconds,
+                "minimum": 0.0, "maximum": seconds.max(60.0).ceil(), "unit": "s",
+                "disabled": true, "submits": true, "persist": "none"
+            }));
+        }
 
-        for ((letter, name, accent), axis) in AXES.into_iter().zip(&self.axes) {
+        for (((letter, name, accent), axis), note) in
+            AXES.into_iter().zip(&self.axes).zip(&self.axis_notes)
+        {
             let component_options = |prefix: &str| -> Vec<Value> {
                 pcs.iter()
                     .enumerate()
@@ -300,8 +538,8 @@ impl Controls {
                     .collect()
             };
             let axis_id = format!("text_axis_{letter}");
-            let (select, children) = match (self.mode, axis) {
-                (Mode::Pca, _) => continue,
+            let (select, mut children) = match (self.mode, axis) {
+                (Mode::Tsne | Mode::Umap | Mode::Pacmap | Mode::Pca, _) => continue,
                 (Mode::Pick, axis) => {
                     let current = match axis {
                         Axis::Pc(Some(index)) => index.to_string(),
@@ -317,32 +555,42 @@ impl Controls {
                     )
                 }
                 (Mode::Text, axis) => {
-                    let mut sources = options(&[("text", "Text")]);
+                    let mut sources = options(&[("text", "Text"), ("exemplar", "Examples")]);
                     sources.extend(component_options("pc:"));
                     let negative_id = format!("{axis_id}_neg");
                     let positive_id = format!("{axis_id}_pos");
-                    let (value, children) = match axis {
-                        Axis::Pc(Some(index)) => (format!("pc:{index}"), Vec::new()),
+                    let (value, poles) = match axis {
+                        Axis::Pc(Some(index)) => (format!("pc:{index}"), None),
                         Axis::Text { negative, positive } => (
                             "text".into(),
-                            vec![json!({
+                            Some((negative, positive, ["Negative pole", "Positive pole"])),
+                        ),
+                        Axis::Exemplar { negative, positive } => (
+                            "exemplar".into(),
+                            Some((negative, positive, ["Paths or IDs", "Paths or IDs"])),
+                        ),
+                        Axis::Pc(None) => unreachable!("Text Axes selects a retained PC or poles"),
+                    };
+                    let children = poles
+                        .map(|(negative, positive, [negative_hint, positive_hint])| {
+                            json!({
                                 "kind": "row", "id": format!("{axis_id}_poles"),
                                 "weights": [1.0, 0.0, 1.0], "persist": "none",
                                 "children": [
                                     { "kind": "text", "id": negative_id, "label": format!("{name} negative"),
-                                      "value": negative, "placeholder": "Negative pole", "prefix": "-",
+                                      "value": negative, "placeholder": negative_hint, "prefix": "-",
                                       "submits": false, "submit_on_enter": true, "persist": "view" },
                                     { "kind": "local_action", "id": format!("{axis_id}_swap"),
                                       "label": format!("Swap {name} poles"), "icon": "swap", "persist": "none",
                                       "action": { "kind": "swap_values", "first": negative_id, "second": positive_id } },
                                     { "kind": "text", "id": positive_id, "label": format!("{name} positive"),
-                                      "value": positive, "placeholder": "Positive pole", "prefix": "+",
+                                      "value": positive, "placeholder": positive_hint, "prefix": "+",
                                       "submits": false, "submit_on_enter": true, "persist": "view" }
                                 ]
-                            })],
-                        ),
-                        Axis::Pc(None) => unreachable!("Text Axes selects a retained PC or text"),
-                    };
+                            })
+                        })
+                        .into_iter()
+                        .collect();
                     (
                         json!({
                             "kind": "select", "id": format!("{axis_id}_source"),
@@ -353,6 +601,10 @@ impl Controls {
                     )
                 }
             };
+            children.extend(
+                note.as_ref()
+                    .map(|note| info(&format!("{axis_id}_note"), "Examples", note)),
+            );
             widgets.push(json!({
                 "kind": "group", "id": format!("{letter}_axis"), "label": format!("{name} Axis"),
                 "style": "card", "accent": accent, "header_widget": select, "children": children,
@@ -363,7 +615,20 @@ impl Controls {
             && self
                 .axes
                 .iter()
-                .any(|axis| matches!(axis, Axis::Text { .. }));
+                .any(|axis| matches!(axis, Axis::Text { .. } | Axis::Exemplar { .. }));
+        if self.mode == Mode::Text
+            && self.backend.takes_instructions
+            && self
+                .axes
+                .iter()
+                .any(|axis| matches!(axis, Axis::Text { .. }))
+        {
+            widgets.push(json!({
+                "kind": "text", "id": "text_instruction", "label": "Instruction",
+                "value": self.instruction, "placeholder": "How to compare media with the prompts",
+                "clearable": true, "submits": false, "submit_on_enter": true, "persist": "view"
+            }));
+        }
         if apply_axes {
             widgets.push(button("apply_axes", "Apply axes"));
         }
@@ -374,7 +639,7 @@ impl Controls {
             [0.1, 10.0, 0.1],
             "view",
         ));
-        if !pcs.is_empty() {
+        if !pcs.is_empty() && !self.shows_manifold {
             let tones = ["primary", "secondary", "tertiary"];
             let segments: Vec<_> = pcs
                 .iter()
@@ -393,21 +658,86 @@ impl Controls {
                 "segments": segments, "style": "matrix", "persist": "none"
             }));
         }
-        vec![
+        let mut sections = vec![json!({
+            "id": "axes", "label": "Axes", "accent": "hardware",
+            "submit_action": apply_axes.then_some("apply_axes"), "children": widgets
+        })];
+        sections.extend(self.space_section());
+        let mut search = self.search_section(hits);
+        if let Some(detail) = best_hit {
+            search["children"].as_array_mut().expect("search controls").push(json!({
+                "kind": "info", "id": "search_match", "label": "Best unit match", "value": detail
+            }));
+        }
+        sections.push(search);
+        sections
+    }
+
+    /// The space selector. A catalog with one space has nothing to select.
+    fn space_section(&self) -> Option<Value> {
+        let spaces = &self.backend.spaces;
+        if !self.backend.has_choice && self.mix_error.is_none() {
+            return None;
+        }
+        let mut choices = vec![json!({
+            "value": DEFAULT_SPACE, "label": "Default", "detail": "The space new files are embedded in"
+        })];
+        choices.extend(spaces.iter().map(|space| {
+            let text = if space.supports_text {
+                ""
+            } else {
+                " · no text"
+            };
             json!({
-                "id": "axes", "label": "Axes", "accent": "hardware",
-                "submit_action": apply_axes.then_some("apply_axes"), "children": widgets
-            }),
-            {
-                let mut section = self.search_section(hits);
-                if let Some(detail) = best_hit {
-                    section["children"].as_array_mut().expect("search controls").push(json!({
-                        "kind": "info", "id": "search_match", "label": "Best unit match", "value": detail
-                    }));
-                }
-                section
-            },
-        ]
+                "value": space.id, "label": space.id,
+                "detail": format!("{} items · {}d{text}", space.count, space.dim)
+            })
+        }));
+        // A selection outlives a moment in which the spaces cannot be read.
+        let is_unknown = spaces.is_empty() && self.space != MIXED_SPACES;
+        if is_unknown {
+            choices.push(json!({ "value": self.space, "label": self.space }));
+        }
+        if spaces.len() > 1 || self.space == MIXED_SPACES {
+            choices.push(json!({
+                "value": MIXED_SPACES, "label": "Weighted mix", "detail": "Blend the similarities of several spaces"
+            }));
+        }
+        let is_listed = is_unknown
+            || self.space == MIXED_SPACES
+            || spaces.iter().any(|space| space.id == self.space);
+        let selected = if is_listed {
+            &self.space
+        } else {
+            DEFAULT_SPACE
+        };
+        let mut widgets = vec![json!({
+            "kind": "select", "id": "space", "label": "Embedding space", "value": selected,
+            "options": choices, "submits": true, "searchable": spaces.len() > 8, "persist": "view"
+        })];
+        if self.space == MIXED_SPACES {
+            widgets.extend(
+                spaces
+                    .iter()
+                    .zip(&self.space_weights)
+                    .map(|(space, weight)| {
+                        slider(
+                            &space_weight_id(&space.id),
+                            &space.id,
+                            *weight,
+                            [0.0, 1.0, 0.05],
+                            "view",
+                        )
+                    }),
+            );
+            if let Some(mix) = &self.mix {
+                widgets.push(info("space_mix", "Mix", &mix.describe()));
+            }
+        }
+        if let Some(error) = &self.mix_error {
+            widgets.push(info("space_error", "Showing the default space", error));
+        }
+        Some(json!({ "id": "spaces", "label": "Embedding Space", "children": widgets }))
     }
 
     pub fn search_section(&self, hits: usize) -> Value {
@@ -437,6 +767,10 @@ fn options(entries: &[(&str, &str)]) -> Vec<Value> {
         .iter()
         .map(|(value, label)| json!({ "value": value, "label": label }))
         .collect()
+}
+
+fn info(id: &str, label: &str, value: &str) -> Value {
+    json!({ "kind": "info", "id": id, "label": label, "value": value, "persist": "none" })
 }
 
 fn button(id: &str, label: &str) -> Value {
@@ -499,4 +833,28 @@ pub(crate) fn indexing_section(roots: &[(std::borrow::Cow<'_, str>, String)]) ->
             })).collect::<Vec<_>>()
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_stored_space_leaves_nothing_to_select() {
+        let space = |id: &str| StoredSpace {
+            id: id.into(),
+            dim: 2,
+            count: 5,
+            supports_text: true,
+        };
+        for (ids, is_shown) in [(&["a"][..], false), (&["a", "b"], true)] {
+            let backend = Backend {
+                spaces: ids.iter().map(|id| space(id)).collect(),
+                has_choice: is_shown,
+                ..Backend::default()
+            };
+            let controls = Controls::read(&ControlValues::new(), None, &backend);
+            assert_eq!(controls.space_section().is_some(), is_shown);
+        }
+    }
 }

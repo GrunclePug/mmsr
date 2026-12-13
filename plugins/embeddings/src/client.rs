@@ -20,6 +20,7 @@ use spatial_plugin_protocol::{
 };
 use spatial_sdk::{CancelToken, PluginContext, ResourceAcquireError, ResourceLeaseGuard};
 
+use crate::spaces::{SpaceMix, StoredSpace};
 use crate::store::{lock_cancellable, SearchPath, Space, Vector};
 use crate::Config;
 
@@ -27,6 +28,8 @@ const MAX_REQUEST: usize = 16 * 1024 * 1024;
 const MAX_HEADER: usize = 256 * 1024 * 1024;
 const POLL: Duration = Duration::from_millis(40);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
+/// Far above any embedding model, and small enough to allocate and add up.
+const MAX_DIM: usize = 1 << 20;
 const ROOT_RPC_TIMEOUT: Duration = Duration::from_secs(25);
 const INDEX_RPC_TIMEOUT: Duration = Duration::from_secs(90);
 const CONTROL_RPC_TIMEOUT: Duration = Duration::from_secs(3);
@@ -35,6 +38,10 @@ const WATCHDOG_IDLE_TIMEOUT: Duration = Duration::from_secs(6);
 const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 const TEXT_TIMEOUT: Duration = Duration::from_secs(30);
 const TEXT_CACHE_CAPACITY: usize = 32;
+/// A nonlinear layout of a large catalog can take minutes on a CPU.
+const MANIFOLD_TIMEOUT: Duration = Duration::from_secs(60 * 60);
+const SPACES_TTL: Duration = Duration::from_secs(30);
+const EXEMPLAR_RIDGE_LAMBDA: f64 = 0.08;
 const NATIVE_HIT_LIMIT: usize = 1000;
 const NATIVE_CACHE_CAPACITY: usize = 4;
 const TEXT_SCORE_CACHE_CAPACITY: usize = 4;
@@ -1026,6 +1033,63 @@ pub(crate) struct Daemon {
     watchdog: Arc<BorrowWatchdog>,
     pause_gate: Arc<PauseGate>,
     resource_lease: Mutex<Option<ResourceLeaseGuard>>,
+    /// What the last connected daemon offers. Outlives its connections.
+    offer: Mutex<Offer>,
+}
+
+/// Protocol v2 features beyond the base commands.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Capabilities {
+    pub manifold_project: bool,
+    pub weighted_mix: bool,
+    pub exemplar_axis: bool,
+    pub list_spaces: bool,
+}
+
+impl Capabilities {
+    fn read(names: &[String]) -> Self {
+        let has = |name: &str| names.iter().any(|advertised| advertised == name);
+        Self {
+            manifold_project: has("manifold_project"),
+            weighted_mix: has("weighted_mix"),
+            exemplar_axis: has("exemplar_axis"),
+            list_spaces: has("list_spaces"),
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct Offer {
+    /// `None` until a daemon has answered.
+    pub capabilities: Option<Capabilities>,
+    /// The space that embedded text lands in.
+    pub text_space: Option<String>,
+    pub spaces: Vec<StoredSpace>,
+    /// The daemon that answered.
+    daemon: DaemonIdentity,
+    /// When the spaces under these roots were last listed.
+    listed: Option<(Instant, BTreeSet<String>)>,
+}
+
+impl Offer {
+    /// Whether the daemon embeds new files in `space`.
+    pub fn embeds_in(&self, space: &str) -> bool {
+        let spaces = self.daemon.spaces.iter().flat_map(BTreeMap::values);
+        spaces.into_iter().any(|known| known.space_id == space)
+    }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ManifoldReply {
+    pub paths: Vec<String>,
+    pub coords: Vec<[f32; 3]>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ExemplarReply {
+    pub direction: Vec<f64>,
+    pub mean_projection: f64,
+    pub scale_p98: f64,
 }
 
 impl Drop for Daemon {
@@ -1040,9 +1104,23 @@ impl Drop for Daemon {
 #[derive(Default)]
 struct QueryConnection {
     connection: Option<Connection>,
-    cache: HashMap<String, Arc<Vector>>,
+    /// Text vectors by instruction and text.
+    cache: HashMap<(String, String), Arc<Vector>>,
     native: VecDeque<NativeSearchCache>,
     text_scores: VecDeque<(TextScoreKey, Arc<TextScores>)>,
+    /// Stored vectors by space and root. Files without a root share one entry.
+    stored: BTreeMap<(String, Option<String>), StoredVectors>,
+}
+
+#[derive(Default)]
+struct StoredVectors {
+    rows: Rows,
+    /// The files without a root that were asked for.
+    files: BTreeSet<String>,
+    cursor: Option<f64>,
+    generation: Option<u64>,
+    /// The enrichment revision of the last complete read.
+    revision: Option<u64>,
 }
 
 impl QueryConnection {
@@ -1051,6 +1129,7 @@ impl QueryConnection {
             self.cache.clear();
             self.native.retain(|cache| cache.expires.is_some());
             self.text_scores.clear();
+            self.stored.clear();
         }
     }
 }
@@ -1236,7 +1315,12 @@ impl Daemon {
             watchdog: Arc::default(),
             pause_gate: Arc::default(),
             resource_lease: Mutex::default(),
+            offer: Mutex::default(),
         }
+    }
+
+    pub fn offer(&self) -> Offer {
+        self.offer.lock().unwrap().clone()
     }
 
     pub fn is_resource_paused(&self) -> bool {
@@ -1804,7 +1888,9 @@ impl Daemon {
         ctx: &PluginContext,
         scope: &Scope<'_>,
         texts: &[String],
+        instruction: &str,
     ) -> Result<Vec<Arc<Vector>>> {
+        let key = |text: &String| (instruction.to_owned(), text.clone());
         let mut query = lock_cancellable(&self.query, || scope.check())?;
         let mut connection = match self.connection(&mut query.connection, scope) {
             Ok(connection) => connection,
@@ -1812,7 +1898,7 @@ impl Daemon {
                 scope.check()?;
                 return texts
                     .iter()
-                    .map(|text| query.cache.get(text).cloned())
+                    .map(|text| query.cache.get(&key(text)).cloned())
                     .collect::<Option<Vec<_>>>()
                     .ok_or(error);
             }
@@ -1820,7 +1906,7 @@ impl Daemon {
         query.refresh(&mut connection);
         let mut missing: Vec<String> = Vec::new();
         for text in texts {
-            if !query.cache.contains_key(text) && !missing.contains(text) {
+            if !query.cache.contains_key(&key(text)) && !missing.contains(text) {
                 missing.push(text.clone());
             }
         }
@@ -1829,7 +1915,9 @@ impl Daemon {
         } else {
             let mut wire = connection.wire(scope);
             self.inference(&mut wire, ctx, missing.len(), true, |wire, device| {
-                wire.with_timeout(TEXT_TIMEOUT, |wire| wire.embed_text(&missing, device))
+                wire.with_timeout(TEXT_TIMEOUT, |wire| {
+                    wire.embed_text(&missing, instruction, device)
+                })
             })
         };
         if !connection.desynced
@@ -1839,10 +1927,11 @@ impl Daemon {
         }
         let new = result?;
         scope.check()?;
-        let fresh: HashMap<_, _> = missing.into_iter().zip(new).collect();
+        let fresh: HashMap<_, _> = missing.iter().map(key).zip(new).collect();
         let output = texts
             .iter()
-            .map(|text| Arc::clone(fresh.get(text).unwrap_or_else(|| &query.cache[text])))
+            .map(key)
+            .map(|key| Arc::clone(fresh.get(&key).unwrap_or_else(|| &query.cache[&key])))
             .collect();
         if query.cache.len() + fresh.len() > TEXT_CACHE_CAPACITY {
             query.cache.clear();
@@ -1962,6 +2051,236 @@ impl Daemon {
             }
         }
         Ok(responses)
+    }
+
+    /// Runs `call` on the query connection and keeps the connection when its
+    /// framing is intact. Waiting for another query counts toward `timeout`.
+    fn with_query<T>(
+        &self,
+        scope: &Scope<'_>,
+        timeout: Duration,
+        call: impl FnOnce(&mut QueryConnection, &mut Wire<'_, '_>) -> Result<T>,
+    ) -> Result<T> {
+        let deadline = Instant::now() + timeout;
+        let mut query = lock_cancellable(&self.query, || {
+            scope.check()?;
+            ensure!(Instant::now() < deadline, "media-index is busy");
+            Ok(())
+        })?;
+        let mut connection = self.connection(&mut query.connection, scope)?;
+        query.refresh(&mut connection);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let result = connection
+            .wire(scope)
+            .with_timeout(remaining, |wire| call(&mut query, wire));
+        if !connection.desynced
+            && (result.is_ok() || result.as_ref().is_err_and(can_reuse_connection))
+        {
+            query.connection = Some(connection);
+        }
+        result
+    }
+
+    /// Refreshes the list of stored spaces in the daemon's offer.
+    pub fn refresh_spaces(
+        &self,
+        scope: &Scope<'_>,
+        roots: &BTreeSet<String>,
+        timeout: Duration,
+    ) -> Result<()> {
+        #[derive(Deserialize)]
+        struct Listing {
+            spaces: Vec<StoredSpace>,
+        }
+        let is_fresh = self
+            .offer()
+            .listed
+            .is_some_and(|(at, known)| at.elapsed() < SPACES_TTL && known == *roots);
+        if is_fresh {
+            return Ok(());
+        }
+        let result = self.with_query(scope, timeout, |_, wire| {
+            if !wire.connection.capabilities.list_spaces {
+                return Ok(());
+            }
+            let roots_filter = (!roots.is_empty()).then_some(roots);
+            let header = wire.request(json!({"cmd": "list_spaces", "roots": roots_filter}))?;
+            header.status()?;
+            let mut spaces = header.decode::<Listing>()?.spaces;
+            // A space re-indexed at another size lists once per dimension.
+            spaces.retain(|space| !space.id.is_empty() && (1..=MAX_DIM).contains(&space.dim));
+            spaces.sort_by(|a, b| a.id.cmp(&b.id).then(b.count.cmp(&a.count)));
+            spaces.dedup_by(|next, kept| next.id == kept.id);
+            let mut offer = self.offer.lock().unwrap();
+            offer.spaces = spaces;
+            offer.listed = Some((Instant::now(), roots.clone()));
+            Ok(())
+        });
+        if result.is_err() && scope.check().is_ok() {
+            // The last list serves meanwhile, so a daemon that does not answer
+            // is asked again after the same pause.
+            let mut offer = self.offer.lock().unwrap();
+            if !offer.spaces.is_empty() {
+                offer.listed = Some((Instant::now(), roots.clone()));
+            }
+        }
+        result
+    }
+
+    /// Reads the stored vectors of `paths` in `space`, fetching only new files
+    /// and, when `revision` moved, what changed since the last call. Spaces
+    /// outside `keep` are dropped.
+    pub fn stored_vectors(
+        &self,
+        scope: &Scope<'_>,
+        space: &str,
+        paths: &[&SearchPath],
+        revision: u64,
+        keep: &SpaceMix,
+        timeout: Duration,
+    ) -> Result<HashMap<String, Arc<Vector>>> {
+        let mut groups = BTreeMap::<Option<&str>, Vec<&str>>::new();
+        for path in paths {
+            groups
+                .entry(path.root.as_deref())
+                .or_default()
+                .push(&path.path);
+        }
+        self.with_query(scope, timeout, |query, wire| {
+            query.stored.retain(|(id, _), _| keep.contains(id));
+            let mut found = HashMap::with_capacity(paths.len());
+            for (root, files) in groups {
+                let key = (space.to_owned(), root.map(str::to_owned));
+                let stored = query.stored.entry(key).or_default();
+                if root.is_none() {
+                    // Loose files are listed one by one, and the cursor only
+                    // covers those that were listed before.
+                    let new: Vec<_> = files
+                        .iter()
+                        .copied()
+                        .filter(|file| !stored.files.contains(*file))
+                        .collect();
+                    if !new.is_empty() {
+                        let page = wire.vectors_page(&new, Some(space), None)?;
+                        if stored.files.is_empty() {
+                            stored.cursor = page.cursor;
+                            stored.generation = page.generation;
+                            stored.revision = Some(revision);
+                        } else if page.generation != stored.generation {
+                            // Another generation can have dropped older files.
+                            stored.revision = None;
+                        }
+                        stored.files.extend(new.into_iter().map(str::to_owned));
+                        stored.rows.extend(page.rows);
+                    }
+                }
+                let is_ready = |path: &&str| matches!(stored.rows.get(*path), Some(Row::Ready(_)));
+                if stored.revision != Some(revision) || !files.iter().all(is_ready) {
+                    let filter = match root {
+                        Some(root) => vec![root],
+                        None => stored.files.iter().map(String::as_str).collect(),
+                    };
+                    let mut page = wire.vectors_page(&filter, Some(space), stored.cursor)?;
+                    if page.incremental
+                        && stored.generation.is_some()
+                        && page.generation != stored.generation
+                    {
+                        page = wire.vectors_page(&filter, Some(space), None)?;
+                    }
+                    if page.incremental {
+                        stored.rows.extend(page.rows);
+                        stored.cursor = page.cursor.or(stored.cursor);
+                    } else {
+                        stored.rows = page.rows;
+                        stored.cursor = page.cursor;
+                    }
+                    stored.generation = page.generation.or(stored.generation);
+                    stored.revision = Some(revision);
+                }
+                for path in files {
+                    if let Some(Row::Ready(vector)) = stored.rows.get(path) {
+                        found.insert(path.to_owned(), Arc::clone(vector));
+                    }
+                }
+            }
+            Ok(found)
+        })
+    }
+
+    /// Fits a three-dimensional layout. This can take minutes, so it uses a
+    /// connection of its own. The daemon picks the device and keeps one layout
+    /// per requested device, which is why contention does not change it here.
+    pub fn project_manifold(
+        &self,
+        scope: &Scope<'_>,
+        paths: &[&str],
+        mix: &SpaceMix,
+        method: &str,
+        params: &Value,
+        force_refit: bool,
+    ) -> Result<ManifoldReply> {
+        let device = if self.config.device == "cpu" || self.is_resource_paused() {
+            "cpu"
+        } else {
+            "auto"
+        };
+        let mut connection = self.connection(&mut None, scope)?;
+        ensure!(
+            connection.capabilities.manifold_project,
+            "This daemon cannot fit layouts"
+        );
+        let reply: ManifoldReply =
+            connection
+                .wire(scope)
+                .with_timeout(MANIFOLD_TIMEOUT, |wire| {
+                    let header = wire.request(json!({
+                        "cmd": "project_manifold", "paths": paths, "space_weights": mix.weights(),
+                        "method": method, "params": params, "device": device,
+                        "force_refit": force_refit
+                    }))?;
+                    header.status()?;
+                    header.decode()
+                })?;
+        ensure!(
+            reply.paths.len() == reply.coords.len()
+                && reply.coords.iter().flatten().all(|value| value.is_finite()),
+            "Invalid media-index layout"
+        );
+        Ok(reply)
+    }
+
+    /// Solves for the direction that separates two sets of examples, or
+    /// returns `None` when the daemon cannot.
+    pub fn exemplar_axis(
+        &self,
+        scope: &Scope<'_>,
+        negative: &[String],
+        positive: &[String],
+        paths: &BTreeSet<&str>,
+        mix: &SpaceMix,
+        timeout: Duration,
+    ) -> Result<Option<ExemplarReply>> {
+        self.with_query(scope, timeout, |_, wire| {
+            if !wire.connection.capabilities.exemplar_axis {
+                return Ok(None);
+            }
+            let header = wire.request(json!({
+                "cmd": "exemplar_axis", "positive_paths": positive, "negative_paths": negative,
+                "paths": paths, "space_weights": mix.weights(),
+                "solver": "ridge", "ridge_lambda": EXEMPLAR_RIDGE_LAMBDA
+            }))?;
+            header.status()?;
+            let reply: ExemplarReply = header.decode()?;
+            ensure!(
+                reply.direction.len() == mix.space().dim
+                    && reply.direction.iter().all(|value| value.is_finite())
+                    && reply.mean_projection.is_finite()
+                    && reply.scale_p98.is_finite()
+                    && reply.scale_p98 > 0.0,
+                "Invalid media-index exemplar axis"
+            );
+            Ok(Some(reply))
+        })
     }
 
     pub fn search(
@@ -2582,6 +2901,25 @@ impl Daemon {
         };
         let mut connection = Connection::negotiate(socket, scope)?;
         connection.identity.socket = socket_id;
+        {
+            let mut offer = self.offer.lock().unwrap();
+            offer.capabilities = Some(connection.capabilities);
+            offer.text_space = connection
+                .identity
+                .spaces
+                .as_ref()
+                .and_then(|spaces| spaces.get("text"))
+                .map(|space| space.space_id.clone());
+            // A layout is fitted on a connection of its own, which tells
+            // nothing new about the same daemon.
+            if offer.daemon != connection.identity {
+                offer.daemon = connection.identity.clone();
+                offer.listed = None;
+            }
+            if !connection.capabilities.list_spaces {
+                offer.spaces.clear();
+            }
+        }
         self.startup.lock().unwrap().message = None;
         Ok(connection)
     }
@@ -2648,6 +2986,7 @@ struct Connection {
     root_search: bool,
     path_search: bool,
     incremental_vectors: bool,
+    capabilities: Capabilities,
     desynced: bool,
 }
 
@@ -2689,6 +3028,7 @@ impl Connection {
             root_search: true,
             path_search: true,
             incremental_vectors: true,
+            capabilities: Capabilities::default(),
             desynced: false,
         };
         let mut wire = connection.wire(scope);
@@ -2703,6 +3043,8 @@ impl Connection {
                     embedding_spaces: BTreeMap<String, AdvertisedSpace>,
                     daemon_id: Option<String>,
                     model_id: Option<String>,
+                    #[serde(default)]
+                    capabilities: Vec<String>,
                 }
                 let hello: Hello = header.decode()?;
                 for (modality, space) in &hello.embedding_spaces {
@@ -2718,6 +3060,7 @@ impl Connection {
                             "media-index advertises incompatible shared space for {modality} and {shared}");
                     }
                 }
+                connection.capabilities = Capabilities::read(&hello.capabilities);
                 connection.identity.daemon_id = hello.daemon_id;
                 connection.identity.model_id = hello.model_id;
                 connection.identity.spaces = Some(hello.embedding_spaces);
@@ -3334,34 +3677,58 @@ impl Wire<'_, '_> {
 
     #[cfg(test)]
     pub fn vectors(&mut self, root: &str) -> Result<Rows> {
-        Ok(self.vectors_since(root, None)?.rows)
+        Ok(self.vectors_since(&[root], None, None)?.rows)
     }
 
-    pub fn vectors_since(&mut self, root: &str, since: Option<f64>) -> Result<VectorPage> {
-        let effective_since = since.filter(|_| self.connection.incremental_vectors);
+    /// Reads the indexed vectors under `roots` in `space`, or in the daemon's
+    /// own layout space without one.
+    pub fn vectors_since(
+        &mut self,
+        roots: &[&str],
+        space: Option<&str>,
+        since: Option<f64>,
+    ) -> Result<VectorPage> {
         self.with_timeout(REQUEST_TIMEOUT, |wire| {
-            match wire.vectors_for_since(&[root], effective_since) {
-                Ok(page) => Ok(page),
-                Err(error)
-                    if effective_since.is_some()
-                        && error.downcast_ref::<RemoteError>().is_some_and(|remote| {
-                            matches!(remote.code.as_str(), "invalid_request" | "unknown_command")
-                        }) =>
-                {
-                    wire.connection.incremental_vectors = false;
-                    wire.vectors_for_since(&[root], None)
-                }
-                Err(error) => Err(error),
-            }
+            wire.vectors_page(roots, space, since)
         })
     }
 
-    fn vectors_for(&mut self, roots: &[&str]) -> Result<Rows> {
-        Ok(self.vectors_for_since(roots, None)?.rows)
+    /// Like [`Self::vectors_since`], within the caller's own deadline.
+    fn vectors_page(
+        &mut self,
+        roots: &[&str],
+        space: Option<&str>,
+        since: Option<f64>,
+    ) -> Result<VectorPage> {
+        let since = since.filter(|_| self.connection.incremental_vectors);
+        match self.vectors_for_since(roots, space, since) {
+            Err(error)
+                if since.is_some()
+                    && error.downcast_ref::<RemoteError>().is_some_and(|remote| {
+                        matches!(remote.code.as_str(), "invalid_request" | "unknown_command")
+                    }) =>
+            {
+                self.connection.incremental_vectors = false;
+                self.vectors_for_since(roots, space, None)
+            }
+            page => page,
+        }
     }
 
-    fn vectors_for_since(&mut self, roots: &[&str], since: Option<f64>) -> Result<VectorPage> {
+    fn vectors_for(&mut self, roots: &[&str]) -> Result<Rows> {
+        Ok(self.vectors_for_since(roots, None, None)?.rows)
+    }
+
+    fn vectors_for_since(
+        &mut self,
+        roots: &[&str],
+        space: Option<&str>,
+        since: Option<f64>,
+    ) -> Result<VectorPage> {
         let mut request = json!({"cmd": "vectors", "roots": roots, "pool": "mean"});
+        if let Some(space) = space {
+            request["layout_space_id"] = json!(space);
+        }
         if self.is_v2() {
             request["binary"] = json!(true);
         }
@@ -3400,10 +3767,18 @@ impl Wire<'_, '_> {
         })
     }
 
-    fn embed_text(&mut self, texts: &[String], device: &str) -> Result<Vec<Arc<Vector>>> {
-        let header = self.request(
-            json!({"cmd": "embed_text", "texts": texts, "pool": "mean", "device": device}),
-        )?;
+    fn embed_text(
+        &mut self,
+        texts: &[String],
+        instruction: &str,
+        device: &str,
+    ) -> Result<Vec<Arc<Vector>>> {
+        let mut request =
+            json!({"cmd": "embed_text", "texts": texts, "pool": "mean", "device": device});
+        if !instruction.is_empty() {
+            request["instruction"] = json!(instruction);
+        }
+        let header = self.request(request)?;
         header.status()?;
         let response: TextResponse = header.decode()?;
         ensure!(
@@ -3666,6 +4041,14 @@ impl RemoteError {
     }
 }
 
+/// The daemon's own words for an error, or the whole chain for any other.
+pub(crate) fn describe(error: &anyhow::Error) -> String {
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<RemoteError>())
+        .map_or_else(|| format!("{error:#}"), |error| error.message.clone())
+}
+
 pub(crate) fn is_cuda_oom(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
         cause
@@ -3887,6 +4270,7 @@ mod tests {
             root_search: true,
             path_search: true,
             incremental_vectors: true,
+            capabilities: Capabilities::default(),
             desynced: false,
         };
         let cancel = CancelToken::default();
@@ -3954,6 +4338,7 @@ mod tests {
             root_search: true,
             path_search: true,
             incremental_vectors: true,
+            capabilities: Capabilities::default(),
             desynced: false,
         };
         let cancel = CancelToken::default();
@@ -4273,6 +4658,7 @@ mod tests {
             root_search: true,
             path_search: true,
             incremental_vectors: true,
+            capabilities: Capabilities::default(),
             desynced: false,
         };
         let cancel = CancelToken::default();
@@ -4281,13 +4667,13 @@ mod tests {
             superseded: None,
         };
         let mut wire = connection.wire(&scope);
-        let first = wire.vectors_since("/root", None).unwrap();
+        let first = wire.vectors_since(&["/root"], None, None).unwrap();
         assert_eq!(first.cursor, Some(100.5));
         assert_eq!(first.generation, Some(7));
         assert!(!first.incremental);
 
         // Second call attempts `since`, receives `invalid_request`, and falls back to full.
-        let fallback = wire.vectors_since("/root", Some(100.5)).unwrap();
+        let fallback = wire.vectors_since(&["/root"], None, Some(100.5)).unwrap();
         assert!(!fallback.incremental);
         assert!(!wire.connection.incremental_vectors);
     }
@@ -4839,5 +5225,180 @@ mod tests {
         );
         let _ = done_tx.send(());
         server.join().unwrap();
+    }
+
+    #[test]
+    fn reading_stored_vectors_stays_within_its_timeout() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("slow.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let (finished, release) = std::sync::mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut writer = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let hello = json!({
+                "protocol_version": 2, "ok": true, "embedding_spaces": {},
+                "capabilities": ["weighted_mix", "list_spaces"]
+            });
+            writeln!(writer, "{hello}").unwrap();
+            line.clear();
+            reader.read_line(&mut line).unwrap();
+            assert!(line.contains("vectors"), "{line}");
+            // The reply never comes.
+            let _ = release.recv_timeout(Duration::from_secs(20));
+        });
+        let config = Config {
+            socket_path: Some(sock),
+            daemon_command: String::new(),
+            device: "cpu".into(),
+            gpu_contention: "wait".into(),
+            auto_index: "off".into(),
+            roots: Vec::new(),
+            batch_time: Duration::from_secs(2),
+            yield_timeout: Duration::from_secs(5),
+        };
+        let daemon = Daemon::new(config, Arc::default());
+        let scope = Scope {
+            cancel: &CancelToken::default(),
+            superseded: None,
+        };
+        let mix = SpaceMix::single(&Space {
+            id: "vision".into(),
+            dim: 2,
+        });
+        let path = SearchPath {
+            path: "/photos/a.png".into(),
+            root: Some("/photos".into()),
+        };
+        let started = Instant::now();
+        let timeout = Duration::from_millis(200);
+        let result = daemon.stored_vectors(&scope, "vision", &[&path], 1, &mix, timeout);
+        assert!(result.is_err());
+        assert!(started.elapsed() < Duration::from_secs(10));
+        drop(finished);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn stored_vectors_follow_the_generations_of_the_index() {
+        use std::os::unix::net::UnixListener;
+
+        const BUSY: &str = "busy";
+        /// A reply to `vectors`: its files, cursor and generation.
+        type Page = (&'static [&'static str], Option<f64>, u64);
+        let pages: [std::result::Result<Page, &str>; 8] = [
+            Ok((&["/a.png"], Some(100.0), 1)),
+            // Another generation brings a new file, and the read that tells
+            // what else changed fails once.
+            Ok((&["/b.png"], Some(20.0), 2)),
+            Err(BUSY),
+            Ok((&[], Some(20.0), 2)),
+            Ok((&["/b.png"], Some(20.0), 2)),
+            // An emptied index has no cursor, and starts over below the last.
+            Ok((&[], None, 3)),
+            Ok((&[], None, 3)),
+            Ok((&["/a.png"], Some(5.0), 3)),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("index.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut writer = stream.try_clone().unwrap();
+            let mut lines = BufReader::new(stream).lines();
+            lines.next().unwrap().unwrap();
+            let hello = json!({"protocol_version": 2, "ok": true, "embedding_spaces": {}});
+            writeln!(writer, "{hello}").unwrap();
+            let mut asked = Vec::new();
+            for (page, line) in pages.into_iter().zip(lines) {
+                let request: Value = serde_json::from_str(&line.unwrap()).unwrap();
+                asked.push(request["since"].as_f64());
+                let (files, cursor, generation) = match page {
+                    Ok(page) => page,
+                    Err(code) => {
+                        let error = json!({"code": code, "message": "Try again"});
+                        let reply = json!({"protocol_version": 2, "ok": false, "error": error});
+                        writeln!(writer, "{reply}").unwrap();
+                        continue;
+                    }
+                };
+                let items: Vec<_> = files
+                    .iter()
+                    .enumerate()
+                    .map(|(offset, path)| {
+                        json!({
+                            "path": path, "status": "ok", "modality": "image",
+                            "space_id": "vision", "dim": 1, "stream_id": "s0",
+                            "vector_offset": offset
+                        })
+                    })
+                    .collect();
+                let bytes = 4 * files.len();
+                let stream = json!({
+                    "stream_id": "s0", "modality": "image", "space_id": "vision", "dim": 1,
+                    "count": files.len(), "dtype": "float32", "endianness": "little",
+                    "byte_offset": 0, "byte_length": bytes
+                });
+                let streams = if files.is_empty() {
+                    vec![]
+                } else {
+                    vec![stream]
+                };
+                let header = json!({
+                    "protocol_version": 2, "ok": true, "layout_space_id": "vision", "dim": 1,
+                    "cursor": cursor, "generation": generation, "items": items,
+                    "binary_streams": streams, "total_binary_bytes": bytes
+                });
+                writeln!(writer, "{header}").unwrap();
+                writer
+                    .write_all(&1.0f32.to_le_bytes().repeat(files.len()))
+                    .unwrap();
+            }
+            asked
+        });
+        let config = Config {
+            socket_path: Some(sock),
+            daemon_command: String::new(),
+            device: "cpu".into(),
+            gpu_contention: "wait".into(),
+            auto_index: "off".into(),
+            roots: Vec::new(),
+            batch_time: Duration::from_secs(2),
+            yield_timeout: Duration::from_secs(5),
+        };
+        let daemon = Daemon::new(config, Arc::default());
+        let scope = Scope {
+            cancel: &CancelToken::default(),
+            superseded: None,
+        };
+        let mix = SpaceMix::single(&Space {
+            id: "vision".into(),
+            dim: 1,
+        });
+        let files = ["/a.png", "/b.png"].map(|path| SearchPath {
+            path: path.into(),
+            root: None,
+        });
+        let read = |count: usize, revision: u64| {
+            let paths: Vec<_> = files[..count].iter().collect();
+            let timeout = Duration::from_secs(5);
+            let found = daemon.stored_vectors(&scope, "vision", &paths, revision, &mix, timeout);
+            let mut found: Vec<_> = found.ok()?.into_keys().collect();
+            found.sort();
+            Some(found)
+        };
+        assert_eq!(read(1, 1).unwrap(), ["/a.png"]);
+        assert_eq!(read(2, 1), None);
+        assert_eq!(read(2, 1).unwrap(), ["/b.png"]);
+        assert_eq!(read(2, 2), Some(vec![]));
+        assert_eq!(read(2, 3).unwrap(), ["/a.png"]);
+        let asked = server.join().unwrap();
+        let (old, new) = (Some(100.0), Some(20.0));
+        assert_eq!(asked, [None, None, old, old, None, new, None, None]);
     }
 }

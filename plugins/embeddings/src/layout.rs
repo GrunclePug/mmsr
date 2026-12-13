@@ -2,6 +2,8 @@ use std::collections::{hash_map::DefaultHasher, BTreeMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+#[cfg(unix)]
+use std::time::Instant;
 
 use spatial_pca::{quantile_type7, LayoutSpaceId, LinearConstraint, PcaFrame};
 use spatial_plugin_protocol::{
@@ -13,12 +15,19 @@ use spatial_plugin_protocol::{
 use spatial_sdk::api::{PanelLayoutHint, ProjectionPoint, StatLine};
 use spatial_sdk::{rpc_failure, AttachmentMap, CancelToken, LayoutHandler, PluginContext, Result};
 
-use crate::panel::{Axis, Controls, Mode, SearchMode};
+use crate::exemplar::{summarize, ExemplarAxis};
+#[cfg(unix)]
+use crate::fitting::{self, Examples, Fitter};
+use crate::manifold::Manifold;
+#[cfg(unix)]
+use crate::manifold::Manifolds;
+use crate::panel::{Axis, Controls, Mode, Note, SearchMode};
+use crate::spaces::{retain_recent_mixes, SpaceMix};
 use crate::store::{distinct_space, lock_cancellable, similarity, Space, Vector};
 use crate::{Embeddings, Runtime};
 
 const CUBE_EXTENT: f64 = 12.0;
-const PCA_BOOTSTRAP: usize = 64;
+pub(crate) const PCA_BOOTSTRAP: usize = 64;
 /// A basis is refitted once its cohort has grown by this factor, so a catalog
 /// that streams in costs a logarithmic number of fits.
 const STREAMING_REFIT_GROWTH: f64 = 4.0;
@@ -42,13 +51,33 @@ const CELL_OCCUPIED_RADIUS_CUBE: f32 = 0.75;
 const LOCAL_KNN_PRIOR_RADIUS_FACTOR: f32 = 2.5;
 const LINEAR_RIDGE: f64 = 1e-4;
 
-type Cohort = Vec<(u64, Arc<Vector>)>;
+pub(crate) type Cohort = Vec<(u64, Arc<Vector>)>;
 
 #[derive(Default)]
 pub(crate) struct LayoutState {
     next_basis: u64,
     fits: VecDeque<Baseline>,
     frames: VecDeque<CachedEmbeddingFrame>,
+    #[cfg(unix)]
+    pub manifolds: Manifolds,
+    #[cfg(unix)]
+    pub exemplars: crate::fitting::SolvedExemplars,
+    #[cfg(unix)]
+    pub views: crate::fitting::Views,
+}
+
+/// Whether a larger cohort has left a fit behind.
+pub(crate) fn is_outgrown(
+    fitted: usize,
+    fitted_complete: bool,
+    count: usize,
+    catalog_complete: bool,
+) -> bool {
+    let growth = count as f64 / fitted as f64;
+    count > fitted
+        && ((catalog_complete && !fitted_complete)
+            || growth >= STREAMING_REFIT_GROWTH
+            || (catalog_complete && growth >= COMPLETE_REFIT_GROWTH))
 }
 
 struct Baseline {
@@ -65,30 +94,25 @@ impl Baseline {
     /// a manual fit on a filtered view once the filter is cleared.
     fn is_outgrown(&self, count: usize, catalog_complete: bool) -> bool {
         let fitted = self.fit.cohort.len();
-        let growth = count as f64 / fitted as f64;
-        let completes = catalog_complete && !self.fitted_complete;
         // Without an axis every point sits at the origin.
         let is_flat = self.fit.frame.rank == 0;
-        count > fitted
-            && (completes
-                || is_flat
-                || growth >= STREAMING_REFIT_GROWTH
-                || (catalog_complete && growth >= COMPLETE_REFIT_GROWTH))
+        is_outgrown(fitted, self.fitted_complete, count, catalog_complete)
+            || (is_flat && count > fitted)
     }
 }
 
-struct Fitted {
-    id: u64,
+pub(crate) struct Fitted {
+    pub id: u64,
     frame: Arc<PcaFrame>,
-    cohort: Cohort,
+    pub cohort: Cohort,
 }
 
 /// Centers and scales the raw values of one axis. An `extent` of zero leaves
 /// the spread alone.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct AxisCalibration {
-    mean: f64,
-    extent: f64,
+pub(crate) struct AxisCalibration {
+    pub mean: f64,
+    pub extent: f64,
 }
 
 impl AxisCalibration {
@@ -103,7 +127,7 @@ impl AxisCalibration {
     /// Centers on the mean, which removes the bias one prompt has over another
     /// across a whole catalog, and scales by a quantile that a lone outlier
     /// cannot set.
-    fn centered(values: &[f64]) -> Self {
+    pub fn centered(values: &[f64]) -> Self {
         if values.is_empty() {
             return Self::default();
         }
@@ -153,6 +177,10 @@ struct CachedEmbeddingFrame {
     frame_id: String,
     projection_seq: u64,
     space: Space,
+    /// The spaces that a text vector has to be lifted into.
+    mix: Option<SpaceMix>,
+    /// The fitted layout that placed the items, which no axis explains.
+    manifold: Option<Arc<Manifold>>,
     projection_mode: String,
     controls_scale: f64,
     pca_frame: Option<Arc<PcaFrame>>,
@@ -348,7 +376,7 @@ fn project(
     runtime: &Runtime,
     ctx: &PluginContext,
     cancel: &CancelToken,
-    params: LayoutProjectParams,
+    #[cfg_attr(not(unix), allow(unused_mut))] mut params: LayoutProjectParams,
 ) -> Result<LayoutProjectResult> {
     if let Some(reply) =
         lock_cancellable(&runtime.layout, || cancel.check())?.continued_reply(&params)
@@ -356,6 +384,8 @@ fn project(
         return Ok(reply);
     }
     let request = runtime.layout_request.fetch_add(1, Ordering::Relaxed) + 1;
+    #[cfg(unix)]
+    let deadline = Instant::now() + fitting::PROJECTION_BUDGET;
     let mut unmapped = BTreeMap::new();
     let mut groups = BTreeMap::<Space, Cohort>::new();
     #[cfg(unix)]
@@ -389,13 +419,44 @@ fn project(
         group.sort_unstable_by_key(|(id, _)| *id);
     }
 
-    let provisional = Controls::read(&params.control_values, None);
-    let place = provisional.search_mode == SearchMode::Place && !provisional.query.is_empty();
-    let [single_poles, dual_poles] = provisional.text_axis_prompts(&params.control_values, place);
+    #[cfg(unix)]
+    let backend = fitting::read_backend(runtime, cancel, &search_paths)?;
+    #[cfg(not(unix))]
+    let backend = crate::panel::Backend::default();
+    let provisional = Controls::read(&params.control_values, None, &backend);
+    let mix = provisional.mix.as_ref();
+    let mut notes = Vec::new();
+    #[cfg(unix)]
+    let text_space = runtime.daemon.offer().text_space;
+    #[cfg(not(unix))]
+    let text_space: Option<String> = None;
+    let reads_text = mix.is_none_or(|mix| {
+        text_space
+            .as_deref()
+            .is_some_and(|space| mix.contains(space))
+    });
+    let search_query = if reads_text {
+        provisional.query.clone()
+    } else {
+        String::new()
+    };
+    let place = provisional.search_mode == SearchMode::Place && !search_query.is_empty();
+    let mut prompts = provisional.text_axis_prompts(&params.control_values, place);
+    if !reads_text {
+        if !provisional.query.is_empty() || prompts.iter().any(|prompts| !prompts.is_empty()) {
+            notes.push(Note {
+                id: "text_note",
+                label: "Text",
+                value: unreadable_text(mix, text_space.as_deref()),
+            });
+        }
+        prompts = Default::default();
+    }
+    let [single_poles, dual_poles] = prompts;
     let mut texts = single_poles.clone();
     texts.extend(dual_poles.iter().cloned());
-    if !provisional.query.is_empty() {
-        texts.push(provisional.query.clone());
+    if !search_query.is_empty() {
+        texts.push(search_query.clone());
     }
     let query_token = runtime
         .layout_query
@@ -408,16 +469,61 @@ fn project(
         Ok(text_failure(&provisional, format!("{error:#}")))
     };
     #[cfg(unix)]
-    let native_poles = {
-        let scope = crate::client::Scope {
-            cancel,
-            superseded: Some(&query_token),
+    let scope = crate::client::Scope {
+        cancel,
+        superseded: Some(&query_token),
+    };
+    #[cfg(unix)]
+    let shown_axes = &provisional.axes[..if place { 2 } else { 3 }];
+    #[cfg(unix)]
+    let mut examples = Examples::find(runtime, shown_axes, &params.item_ids);
+    #[cfg(unix)]
+    if let Some(mix) = mix {
+        // A fit belongs to a catalog in one space, and so does its frame.
+        params.catalog_id.push('\u{1f}');
+        params.catalog_id.push_str(&mix.space().id);
+        let vectors = match fitting::mix_vectors(
+            runtime,
+            &scope,
+            mix,
+            &groups,
+            &search_paths,
+            &examples,
+            deadline,
+        ) {
+            Ok(vectors) => vectors,
+            Err(error) => {
+                cancel.check()?;
+                query_token.check()?;
+                return Ok(failure(
+                    &provisional,
+                    "Embedding space",
+                    format!("{error:#}"),
+                ));
+            }
         };
+        groups.clear();
+        for id in search_paths.keys() {
+            match &vectors[id] {
+                Ok(vector) => groups
+                    .entry(mix.space().clone())
+                    .or_default()
+                    .push((*id, Arc::clone(vector))),
+                Err(reason) => {
+                    unmapped.insert(*id, reason.clone());
+                }
+            }
+        }
+        examples.replace_vectors(&vectors);
+    }
+    #[cfg(unix)]
+    let native_poles = if provisional.instruction.is_empty() {
         match NativePoles::load(
             runtime,
             ctx,
             &scope,
             &groups,
+            mix,
             &search_paths,
             &single_poles,
             place,
@@ -425,6 +531,10 @@ fn project(
             Ok(scores) => scores,
             Err(error) => return checked_failure(error),
         }
+    } else {
+        // The daemon scores prompts without an instruction. With one, its
+        // scores are the cosines that the axis computes by itself.
+        None
     };
     #[cfg(not(unix))]
     let native_poles: Option<NativePoles> = None;
@@ -433,15 +543,51 @@ fn project(
         if place || poles.missing_rows > 0 {
             texts.extend(single_poles.iter().cloned());
         }
-        if !provisional.query.is_empty() {
-            texts.push(provisional.query.clone());
+        if !search_query.is_empty() {
+            texts.push(search_query.clone());
         }
     }
+    let mut batches = vec![(texts, "")];
+    if !provisional.instruction.is_empty() {
+        // An instruction describes the axes, not the search.
+        let query = batches[0]
+            .0
+            .split_off(single_poles.len() + dual_poles.len());
+        batches[0].1 = &provisional.instruction;
+        batches.push((query, ""));
+    }
     let mut embeddings = BTreeMap::new();
+    let mut query_embedding: Option<Arc<Vector>> = None;
     let mut text_error = None;
-    if !texts.is_empty() {
-        match text_embeddings(runtime, ctx, cancel, &query_token, &texts) {
-            Ok(vectors) => embeddings.extend(texts.into_iter().zip(vectors)),
+    let last = batches.len() - 1;
+    for (index, (texts, instruction)) in batches.into_iter().enumerate() {
+        if texts.is_empty() {
+            continue;
+        }
+        match text_embeddings(runtime, ctx, cancel, &query_token, &texts, instruction) {
+            Ok(vectors) => {
+                let mut vectors: Vec<_> = texts
+                    .into_iter()
+                    .zip(vectors)
+                    .map(|(text, vector)| {
+                        let vector = match mix {
+                            Some(mix) => mix.lift(&vector).map(Arc::new),
+                            None => Some(vector),
+                        };
+                        (text, vector)
+                    })
+                    .collect();
+                // The search comes last. It can repeat an axis prompt, whose
+                // vector an instruction makes a different one.
+                if index == last && !search_query.is_empty() {
+                    query_embedding = vectors.pop().and_then(|(_, vector)| vector);
+                }
+                embeddings.extend(
+                    vectors
+                        .into_iter()
+                        .filter_map(|(text, vector)| Some((text, vector?))),
+                );
+            }
             Err(error) if !single_poles.is_empty() || !dual_poles.is_empty() || place => {
                 return checked_failure(error);
             }
@@ -455,7 +601,7 @@ fn project(
     let refit = matches!(params.activated.as_deref(), Some("refit" | "refit_pca"));
     let preferred_space = native_poles.as_ref().map(|poles| &poles.space).or_else(|| {
         (provisional.search_mode != SearchMode::Highlight)
-            .then(|| embeddings.get(&provisional.query))
+            .then_some(query_embedding.as_ref())
             .flatten()
             .or_else(|| {
                 single_poles
@@ -464,27 +610,97 @@ fn project(
                     .find_map(|text| embeddings.get(text))
             })
             .map(|vector| &vector.space)
+            .or(mix.map(SpaceMix::space))
     });
-    let (selected_space, fit) = {
-        let mut layout = lock_cancellable(&runtime.layout, || {
+    let wants_manifold = provisional.mode.manifold_method().is_some();
+    let select = |preferred_space: Option<&Space>, is_spare: bool| {
+        let check = || {
             cancel.check()?;
             query_token.check()
-        })?;
-        layout.select(&params, &groups, preferred_space, refit, || {
-            cancel.check()?;
-            query_token.check()
-        })?
+        };
+        let mut layout = lock_cancellable(&runtime.layout, check)?;
+        // Refit acts on the layout that was asked for, not on its stand-in.
+        let refit = refit && !wants_manifold;
+        layout.select(&params, &groups, preferred_space, refit, is_spare, check)
     };
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let (selected_space, mut fit) = select(preferred_space, wants_manifold)?;
+    let read_controls = |fit: &Option<Arc<Fitted>>| {
+        let frame = fit.as_ref().map(|fit| fit.frame.as_ref());
+        Controls::read(&params.control_values, frame, &backend)
+    };
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut controls = read_controls(&fit);
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut manifold: Option<Arc<Manifold>> = None;
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut placements: BTreeMap<u64, [f64; 3]> = BTreeMap::new();
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut exemplars: [Option<Arc<ExemplarAxis>>; 3] = Default::default();
+    #[cfg(unix)]
+    if let Some((space, cohort)) = selected_space
+        .as_ref()
+        .and_then(|space| Some((space, groups.get(space)?)))
+    {
+        let single;
+        let mix = match mix {
+            Some(mix) => mix,
+            None => {
+                single = SpaceMix::single(space);
+                &single
+            }
+        };
+        let fitter = Fitter {
+            runtime,
+            scope: &scope,
+            params: &params,
+            mix,
+            cohort,
+            paths: &search_paths,
+            deadline,
+        };
+        if controls.mode.manifold_method().is_some() {
+            let progress = fitter.manifold(&controls, refit)?;
+            if progress.fit.is_none() {
+                fit = select(Some(space), false)?.1;
+                controls = read_controls(&fit);
+            }
+            notes.extend(fitter.manifold_note(&controls, &progress));
+            controls.fitting = progress.fitting;
+            manifold = progress.fit;
+        }
+        if let Some(manifold) = &manifold {
+            placements = fitter.place(manifold)?;
+            controls.shows_manifold = true;
+            controls.axes = [const { Axis::Pc(None) }; 3];
+        }
+        for (axis, example) in examples.0.iter().enumerate() {
+            let Some(example) = example else { continue };
+            let (solved, note) = match example {
+                Ok(example) => fitter.exemplar_axis(example, fit.as_deref())?,
+                Err(error) => (None, Some(error.clone())),
+            };
+            exemplars[axis] = solved;
+            controls.axis_notes[axis] = note;
+        }
+    }
     let frame = fit.as_ref().map(|fit| fit.frame.as_ref());
-    let controls = Controls::read(&params.control_values, frame);
+    // A fitted layout stays in place when only the basis behind it changes.
+    let basis = fit.as_deref().filter(|_| manifold.is_none());
     let mut result = LayoutProjectResult {
-        frame_id: frame_id(&params, fit.as_deref(), &controls),
+        frame_id: frame_id(&params, basis, &controls),
         projection_seq: params.projection_seq,
         score_axis: ScoreAxisPolicy::ZOverride,
         layout_hint: PanelLayoutHint::Wide,
         error: controls.error.clone(),
         ..LayoutProjectResult::default()
     };
+    if let Some(manifold) = &manifold {
+        result
+            .frame_id
+            .push_str(&format!("-fitted-{}", manifold.id));
+    }
+    controls.notes = notes;
     if let Some(error) = text_error {
         result.stats.push(StatLine {
             label: "Text embeddings".into(),
@@ -512,7 +728,9 @@ fn project(
             "Text embeddings disagree with the selected embedding space"
         ));
     }
-    let query = lookup(&controls.query);
+    let query_embedding =
+        query_embedding.filter(|vector| Some(&vector.space) == selected_space.as_ref());
+    let query = query_embedding.as_deref();
     // Placement reads a score as a visual distance, so a filename match must
     // not outrank a closer image. Highlight and Filter want those matches.
     #[cfg(unix)]
@@ -522,7 +740,7 @@ fn project(
         crate::client::NativeMode::Hybrid
     };
     #[cfg(unix)]
-    let native = if !controls.query.is_empty() && !search_paths.is_empty() {
+    let native = if !search_query.is_empty() && !search_paths.is_empty() {
         let paths: Vec<_> = search_paths
             .values()
             .map(|(path, _)| path.clone())
@@ -532,13 +750,9 @@ fn project(
             .map(|(_, rev)| *rev)
             .max()
             .unwrap_or_default();
-        let scope = crate::client::Scope {
-            cancel,
-            superseded: Some(&query_token),
-        };
         match runtime
             .daemon
-            .search(ctx, &scope, &controls.query, &paths, revision, native_mode)
+            .search(ctx, &scope, &search_query, &paths, revision, native_mode)
         {
             Ok(native) => {
                 if let Some(warning) = &native.warning {
@@ -581,12 +795,12 @@ fn project(
             if let Some(native) = &native {
                 if let Some((path, _)) = search_paths.get(&id) {
                     if let Some(hit) = native.hits.get(&path.path).filter(|hit| {
-                        hit.space_id
-                            .as_ref()
-                            .is_none_or(|space| space == &vector.space.id)
-                            && hit.sha256.as_ref().is_none_or(|sha| {
-                                vector.sha256.as_ref().is_none_or(|digest| digest == sha)
-                            })
+                        hit.space_id.as_ref().is_none_or(|space| match mix {
+                            Some(mix) => mix.contains(space),
+                            None => space == &vector.space.id,
+                        }) && hit.sha256.as_ref().is_none_or(|sha| {
+                            vector.sha256.as_ref().is_none_or(|digest| digest == sha)
+                        })
                     }) {
                         return Some(LayoutScore {
                             score: hit.score,
@@ -647,6 +861,7 @@ fn project(
         &lookup,
         placed_search,
         native_poles.as_ref().map(|_| single_poles.as_slice()),
+        &exemplars,
     );
     if let Some(poles) = &native_poles {
         result.frame_id.push_str("-native");
@@ -657,12 +872,13 @@ fn project(
             });
         }
     }
-    if let Some(frame) = frame {
+    if let Some(frame) = frame.filter(|_| manifold.is_none()) {
         if let Some(stat) = pca_diagnostic(frame, &cohort)? {
             result.stats.push(stat);
         }
     }
-    let can_project = frame.is_some() || controls.mode == Mode::Text || placed_search;
+    let is_fitted = frame.is_some() || manifold.is_some();
+    let can_project = is_fitted || controls.mode == Mode::Text || placed_search;
     let selected = if !can_project {
         let reason = if params.catalog_complete && cohort.len() == 1 {
             "PCA requires at least 2 vectors in the same embedding space"
@@ -713,7 +929,7 @@ fn project(
     let native_search_active = false;
 
     let native_rows = native_poles.as_ref().map(|poles| &poles.rows);
-    let mut calibration = if controls.mode == Mode::Pca {
+    let mut calibration = if !matches!(controls.mode, Mode::Pick | Mode::Text) {
         [AxisCalibration::default(); 3]
     } else {
         // Points keep their place within a frame, so a fitted frame calibrates
@@ -724,9 +940,14 @@ fn project(
             query_token.check()
         })?
     };
-    if fit.is_some() && axes.has_text() {
-        // Daemon scores can change under an unchanged basis.
+    if fit.is_some() && axes.has_poles() {
+        // Daemon scores and solutions can change under an unchanged basis.
         let mut hash = DefaultHasher::new();
+        for axis in exemplars.iter().flatten() {
+            for value in &axis.direction {
+                value.to_bits().hash(&mut hash);
+            }
+        }
         for axis in &calibration {
             axis.mean.to_bits().hash(&mut hash);
             axis.extent.to_bits().hash(&mut hash);
@@ -749,7 +970,10 @@ fn project(
         let row = native_rows
             .and_then(|rows| rows.get(&id))
             .map(Vec::as_slice);
-        let mut position = axes.position(vector, calibration, row)?;
+        let mut position = match placements.get(&id) {
+            Some(position) => position.map(|coordinate| coordinate * controls.scale),
+            None => axes.position(vector, calibration, row)?,
+        };
         if placed_search {
             position[2] = calibration[2].apply(f64::from(scores[&id].score), controls.scale);
         }
@@ -757,12 +981,24 @@ fn project(
     };
 
     if let Some(query) = displayed_query.filter(|_| params.offset == 0 && limit > 0) {
-        let mut position = axes.position(query, calibration, None)?;
+        let mut position = match &manifold {
+            // A lifted query finds its neighbors by the cosines in its own part.
+            Some(manifold) => manifold
+                .project(&query.values)
+                .map(|coordinate| coordinate * controls.scale),
+            None => {
+                let placed = mix.and_then(|mix| mix.place_lifted(query));
+                axes.position(placed.as_ref().unwrap_or(query), calibration, None)?
+            }
+        };
         // Prompts sit much closer to each other than to media, which would put
         // the marker far outside an axis calibrated on media.
         let edge = CUBE_EXTENT * controls.scale;
         for (coordinate, source) in position.iter_mut().zip(axes.source) {
-            if matches!(source, ProjectionAxis::Text { .. }) {
+            if matches!(
+                source,
+                ProjectionAxis::Text { .. } | ProjectionAxis::Exemplar(_)
+            ) {
                 *coordinate = coordinate.clamp(-edge, edge);
             }
         }
@@ -795,11 +1031,18 @@ fn project(
                 position: pos_f32,
                 group: None,
                 coordinate_labels: coordinate_labels(position, &labels),
-                mutable_position: placed_search || frame.is_none(),
+                mutable_position: placed_search || !is_fitted,
             });
         }
         let space = selected_space.clone().expect("checked selected_space");
-        cached_frame = Some(build_cached_embedding_frame(
+        // No axis looks an instructed prompt up by its text again.
+        let mut embeddings = embeddings.clone();
+        embeddings.extend(
+            query_embedding
+                .clone()
+                .map(|vector| (search_query.clone(), vector)),
+        );
+        let mut frame = build_cached_embedding_frame(
             params.session,
             result.frame_id.clone(),
             params.projection_seq,
@@ -814,7 +1057,9 @@ fn project(
             &labels,
             &poles,
             projected_items,
-        ));
+        );
+        frame.manifold = manifold.clone();
+        cached_frame = Some(frame);
         all_points
     } else {
         let mut points = Vec::new();
@@ -828,7 +1073,7 @@ fn project(
                 position: position.map(|coord| coord as f32),
                 group: None,
                 coordinate_labels: coordinate_labels(position, &labels),
-                mutable_position: placed_search || frame.is_none(),
+                mutable_position: placed_search || !is_fitted,
             });
         }
         points
@@ -844,7 +1089,7 @@ fn project(
         .iter()
         .find_map(|(_, score)| score.detail.as_deref());
     result.sections = controls.sections(frame, matches.len(), best_hit);
-    if !controls.query.is_empty() {
+    if !search_query.is_empty() {
         result.scores = Some(LayoutScores {
             label: format!("Similarity to «{}»", controls.query),
             values: scores,
@@ -881,18 +1126,20 @@ struct NativePoles {
 
 #[cfg(unix)]
 impl NativePoles {
+    #[allow(clippy::too_many_arguments)]
     fn load(
         runtime: &Runtime,
         ctx: &PluginContext,
         scope: &crate::client::Scope<'_>,
         groups: &BTreeMap<Space, Cohort>,
-        paths: &BTreeMap<u64, (crate::store::SearchPath, u64)>,
+        mix: Option<&SpaceMix>,
+        paths: &fitting::SearchPaths,
         prompts: &[String],
         place: bool,
     ) -> Result<Option<Self>> {
         use anyhow::{ensure, Context};
 
-        if prompts.is_empty() || paths.is_empty() {
+        if prompts.is_empty() || groups.is_empty() {
             return Ok(None);
         }
         let inputs: Vec<_> = paths.values().map(|(path, _)| path).collect();
@@ -910,9 +1157,12 @@ impl NativePoles {
         if place && response.scoring_mode != "cosine" {
             return Ok(None);
         }
-        let space = Space {
-            id: response.layout_space_id.clone(),
-            dim: response.dim,
+        let space = match mix {
+            Some(mix) if mix.contains(&response.layout_space_id) => mix.space().clone(),
+            _ => Space {
+                id: response.layout_space_id.clone(),
+                dim: response.dim,
+            },
         };
         let cohort = groups
             .get(&space)
@@ -944,11 +1194,27 @@ impl NativePoles {
     }
 }
 
+fn unreadable_text(mix: Option<&SpaceMix>, text_space: Option<&str>) -> String {
+    let selected = mix.map_or_else(String::new, |mix| {
+        mix.part_ids().collect::<Vec<_>>().join(" and ")
+    });
+    match text_space {
+        Some(space) => {
+            format!("No text encoder for {selected}. Add {space} to the mix to use text.")
+        }
+        None => format!("No text encoder for {selected}."),
+    }
+}
+
 fn text_failure(controls: &Controls, error: String) -> LayoutProjectResult {
+    failure(controls, "Text embeddings", error)
+}
+
+fn failure(controls: &Controls, label: &str, error: String) -> LayoutProjectResult {
     LayoutProjectResult {
         error: Some(error.clone()),
         stats: vec![StatLine {
-            label: "Text embeddings".into(),
+            label: label.into(),
             value: error,
         }],
         sections: controls.sections(None, 0, None),
@@ -979,6 +1245,7 @@ fn text_embeddings(
     cancel: &CancelToken,
     query: &CancelToken,
     texts: &[String],
+    instruction: &str,
 ) -> Result<Vec<Arc<Vector>>> {
     #[cfg(unix)]
     {
@@ -989,11 +1256,12 @@ fn text_embeddings(
                 superseded: Some(query),
             },
             texts,
+            instruction,
         )
     }
     #[cfg(not(unix))]
     {
-        let _ = (runtime, ctx, cancel, query, texts);
+        let _ = (runtime, ctx, cancel, query, texts, instruction);
         anyhow::bail!(crate::enricher::UNIX_ONLY);
     }
 }
@@ -1001,12 +1269,15 @@ fn text_embeddings(
 type SelectedFrame = (Option<Space>, Option<Arc<Fitted>>);
 
 impl LayoutState {
+    /// Picks the space to show and its basis, fitting one when it is due. A
+    /// basis that `is_spare` is only fitted to settle the space of a catalog.
     fn select(
         &mut self,
         params: &LayoutProjectParams,
         groups: &BTreeMap<Space, Cohort>,
         preferred_space: Option<&Space>,
         refit: bool,
+        is_spare: bool,
         check: impl Fn() -> Result<()>,
     ) -> Result<SelectedFrame> {
         let catalog = &params.catalog_id;
@@ -1042,8 +1313,10 @@ impl LayoutState {
             .iter()
             .position(|basis| basis.catalog == *catalog && basis.space == space);
         let cohort = groups.get(&space);
+        let is_settled = preferred_space.is_some() || cached_primary.is_some();
         let can_fit = cohort.is_some_and(|items| {
-            items.len() >= 2
+            !(is_spare && is_settled)
+                && items.len() >= 2
                 && (params.catalog_complete
                     || items.len() >= PCA_BOOTSTRAP
                     || (refit && index.is_some()))
@@ -1079,6 +1352,9 @@ impl LayoutState {
                 primary: is_primary,
                 fitted_complete: params.catalog_complete,
                 fit: Arc::clone(&fit),
+            });
+            retain_recent_mixes(&mut self.fits, |basis| {
+                (basis.catalog.as_str(), basis.space.id.as_str())
             });
             return Ok((Some(space), Some(fit)));
         }
@@ -1294,6 +1570,7 @@ enum ProjectionAxis<'a> {
         positive: Option<&'a Vector>,
         native: Option<(usize, f32)>,
     },
+    Exemplar(&'a ExemplarAxis),
     Unset,
 }
 
@@ -1304,6 +1581,7 @@ impl<'a> ProjectionAxes<'a> {
         lookup: &impl Fn(&str) -> Option<&'a Vector>,
         place: bool,
         single_poles: Option<&[String]>,
+        exemplars: &'a [Option<Arc<ExemplarAxis>>; 3],
     ) -> Self {
         let mut labels = [None, None, None];
         let mut poles = [None, None, None];
@@ -1320,13 +1598,6 @@ impl<'a> ProjectionAxes<'a> {
                 Axis::Text { negative, positive }
                     if !negative.is_empty() || !positive.is_empty() =>
                 {
-                    labels[index] = Some(match (negative.is_empty(), positive.is_empty()) {
-                        (false, false) => format!("{negative} ↔ {positive}"),
-                        (true, false) => positive.clone(),
-                        (false, true) => format!("not {negative}"),
-                        (true, true) => unreachable!(),
-                    });
-                    poles[index] = Some([negative.clone(), positive.clone()]);
                     let native = match (negative.is_empty(), positive.is_empty()) {
                         (false, true) => Some((negative, -1.0)),
                         (true, false) => Some((positive, 1.0)),
@@ -1336,13 +1607,33 @@ impl<'a> ProjectionAxes<'a> {
                         let index = single_poles?.iter().position(|pole| pole == text)?;
                         Some((index, sign))
                     });
+                    let [negative_vector, positive_vector] = [lookup(negative), lookup(positive)];
+                    if native.is_none() && negative_vector.is_none() && positive_vector.is_none() {
+                        return ProjectionAxis::Unset;
+                    }
+                    labels[index] = Some(match (negative.is_empty(), positive.is_empty()) {
+                        (false, false) => format!("{negative} ↔ {positive}"),
+                        (true, false) => positive.clone(),
+                        (false, true) => format!("not {negative}"),
+                        (true, true) => unreachable!(),
+                    });
+                    poles[index] = Some([negative.clone(), positive.clone()]);
                     ProjectionAxis::Text {
-                        negative: lookup(negative),
-                        positive: lookup(positive),
+                        negative: negative_vector,
+                        positive: positive_vector,
                         native,
                     }
                 }
-                _ => ProjectionAxis::Unset,
+                Axis::Exemplar { negative, positive } => match &exemplars[index] {
+                    Some(axis) => {
+                        let ends = [summarize(negative), summarize(positive)];
+                        labels[index] = Some(format!("{} ↔ {}", ends[0], ends[1]));
+                        poles[index] = Some(ends);
+                        ProjectionAxis::Exemplar(axis)
+                    }
+                    None => ProjectionAxis::Unset,
+                },
+                Axis::Pc(None) | Axis::Text { .. } => ProjectionAxis::Unset,
             }
         });
         Self {
@@ -1355,10 +1646,13 @@ impl<'a> ProjectionAxes<'a> {
         }
     }
 
-    fn has_text(&self) -> bool {
-        self.source
-            .iter()
-            .any(|source| matches!(source, ProjectionAxis::Text { .. }))
+    fn has_poles(&self) -> bool {
+        self.source.iter().any(|source| {
+            matches!(
+                source,
+                ProjectionAxis::Text { .. } | ProjectionAxis::Exemplar(_)
+            )
+        })
     }
 
     /// Reads each axis before calibration. An unset axis, or a text axis that
@@ -1371,7 +1665,7 @@ impl<'a> ProjectionAxes<'a> {
                 .any(|source| matches!(source, ProjectionAxis::Pc(_)))
         }) {
             let values = vector.to_f64();
-            components = if self.mode == Mode::Pca {
+            components = if !matches!(self.mode, Mode::Pick | Mode::Text) {
                 frame.transform_3d(&values)?
             } else {
                 let indices = self.source.map(|source| match source {
@@ -1402,6 +1696,7 @@ impl<'a> ProjectionAxes<'a> {
                     Some(f64::from(score(positive)) - f64::from(score(negative)))
                 }
             },
+            ProjectionAxis::Exemplar(axis) => Some(axis.raw(vector)),
             ProjectionAxis::Unset => None,
         }))
     }
@@ -1464,6 +1759,10 @@ impl<'a> ProjectionAxes<'a> {
             // The fitted mean already centers a component.
             ProjectionAxis::Pc(_) => AxisCalibration::widest(&values[axis]),
             ProjectionAxis::Text { .. } => AxisCalibration::centered(&values[axis]),
+            ProjectionAxis::Exemplar(axis) => AxisCalibration {
+                mean: axis.mean,
+                extent: axis.extent,
+            },
             ProjectionAxis::Unset => AxisCalibration::default(),
         }))
     }
@@ -1548,8 +1847,9 @@ fn build_cached_embedding_frame(
     let dim = space.dim;
     let lookup_arc = |text: &str| embeddings.get(text).filter(|v| v.space == space).cloned();
 
-    let mut approximate_axes = placed_search && native_search_active;
-    let mut uses_cube_extent_hull = pca_frame.is_some() || placed_search;
+    let is_manifold = controls.shows_manifold;
+    let mut approximate_axes = is_manifold || (placed_search && native_search_active);
+    let mut uses_cube_extent_hull = is_manifold || pca_frame.is_some() || placed_search;
     let mut axis_poles = Vec::new();
 
     let axis_specs = std::array::from_fn(|axis| {
@@ -1635,6 +1935,21 @@ fn build_cached_embedding_frame(
                     }
                 }
             }
+            ProjectionAxis::Exemplar(exemplar) => {
+                let [negative, positive] = poles[axis].clone().unwrap_or_default();
+                uses_cube_extent_hull |= calibration[axis].extent > 0.0;
+                axis_poles.push(AxisPoleSpec {
+                    axis: axis as u8,
+                    negative,
+                    positive,
+                    norm_divisor: calibration[axis].half_width(controls.scale),
+                });
+                AxisInverseSpec::TextLinear {
+                    vector: exemplar.direction.clone(),
+                    mean_bias: calibration[axis].mean,
+                    factor: calibration[axis].gain(controls.scale),
+                }
+            }
             ProjectionAxis::Unset => AxisInverseSpec::Unset,
         }
     });
@@ -1661,9 +1976,12 @@ fn build_cached_embedding_frame(
         "search_place"
     } else {
         match controls.mode {
-            Mode::Pca => "pca",
             Mode::Pick => "pick",
             Mode::Text => "text",
+            mode => mode
+                .manifold_method()
+                .filter(|_| is_manifold)
+                .unwrap_or("pca"),
         }
     }
     .to_owned();
@@ -1676,6 +1994,8 @@ fn build_cached_embedding_frame(
         frame_id,
         projection_seq,
         space,
+        mix: controls.mix.clone(),
+        manifold: None,
         projection_mode,
         controls_scale: controls.scale,
         pca_frame,
@@ -1726,12 +2046,18 @@ fn unproject(
                 cancel,
                 superseded: None,
             };
-            match runtime.daemon.text(ctx, &scope, &missing_prompts) {
+            match runtime.daemon.text(ctx, &scope, &missing_prompts, "") {
                 Ok(vectors) => {
                     let resolved: Vec<(String, Arc<Vector>)> = missing_prompts
                         .into_iter()
                         .zip(vectors)
-                        .filter(|(_, vec)| vec.space == frame.space)
+                        .filter_map(|(prompt, vector)| {
+                            let vector = match &frame.mix {
+                                Some(mix) => Arc::new(mix.lift(&vector)?),
+                                None => vector,
+                            };
+                            (vector.space == frame.space).then_some((prompt, vector))
+                        })
                         .collect();
                     if !resolved.is_empty() {
                         for (prompt, vec) in &resolved {
@@ -1791,12 +2117,14 @@ fn unproject_cached_frame(
     });
 
     // 2. Choose nullspace prior (`LocalKnn` within 2.5 * scale cubes, else `CohortMean`).
+    //    No axis constrains a fitted layout, so there the neighborhood is all there is.
     let prior_radius = (LOCAL_KNN_PRIOR_RADIUS_FACTOR * frame.controls_scale as f32).max(0.5);
     let prior_k = k.max(8);
-    let (nullspace_prior_used, prior) = if params.nullspace_prior == NullspacePrior::LocalKnn
-        && dists_3d
-            .first()
-            .is_some_and(|&(d, _)| d.is_finite() && d <= prior_radius)
+    let is_near = dists_3d
+        .first()
+        .is_some_and(|&(d, _)| d.is_finite() && d <= prior_radius);
+    let (nullspace_prior_used, prior) = if frame.manifold.is_some()
+        || (params.nullspace_prior == NullspacePrior::LocalKnn && is_near)
     {
         let centroid = weighted_knn_centroid(&frame.items, &dists_3d, prior_k, dim);
         (NullspacePrior::LocalKnn, centroid)
@@ -1861,13 +2189,22 @@ fn unproject_cached_frame(
         }
     };
 
-    // 5. Measure exact reprojection error across active axes.
+    // 5. Measure exact reprojection error across active axes. A fitted layout has no
+    //    axes, so its error is how far the target would land if it were a new item.
     let reprojection_error_cube = match &target_unit {
         Some(unit) => {
             let unit_f64: Vec<f64> = unit.iter().map(|&v| f64::from(v)).collect();
+            let placed = frame.manifold.as_ref().map(|manifold| {
+                manifold
+                    .project(unit)
+                    .map(|coordinate| coordinate * frame.controls_scale)
+            });
             let mut sq_err = 0.0_f64;
-            for (spec, &coord) in frame.axis_specs.iter().zip(&query_pos) {
-                if let Some(reproj) = spec.forward_coord(&unit_f64) {
+            for (axis, (spec, &coord)) in frame.axis_specs.iter().zip(&query_pos).enumerate() {
+                let forward = spec
+                    .forward_coord(&unit_f64)
+                    .or_else(|| placed.map(|position| position[axis]));
+                if let Some(reproj) = forward {
                     let diff = reproj - f64::from(coord);
                     if diff.is_finite() {
                         sq_err += diff * diff;
@@ -1884,7 +2221,7 @@ fn unproject_cached_frame(
         .axis_specs
         .iter()
         .zip(&query_pos)
-        .filter(|(spec, _)| spec.is_active())
+        .filter(|(spec, _)| spec.is_active() || frame.manifold.is_some())
         .map(|(_, &coord)| f64::from(coord).abs());
     let active_pos_norm = if frame.uses_cube_extent_hull && frame.projection_mode != "pca" {
         // Axes scaled on their own fill a box, corners included.
@@ -2188,7 +2525,9 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
+    use crate::panel::Backend;
 
+    const NO_EXEMPLARS: [Option<Arc<ExemplarAxis>>; 3] = [const { None }; 3];
     const UNCALIBRATED: [AxisCalibration; 3] = [AxisCalibration {
         mean: 0.0,
         extent: 0.0,
@@ -2245,20 +2584,20 @@ mod tests {
         let mut params = catalog("paths", false);
         let mut groups = BTreeMap::from([group("visual", 63)]);
         assert!(state
-            .select(&params, &groups, None, false, || Ok(()))
+            .select(&params, &groups, None, false, false, || Ok(()))
             .unwrap()
             .1
             .is_none());
 
         groups.extend([group("visual", 64)]);
         let frozen = state
-            .select(&params, &groups, None, false, || Ok(()))
+            .select(&params, &groups, None, false, false, || Ok(()))
             .unwrap()
             .1
             .unwrap();
         groups.extend([group("visual", 80)]);
         let grown = state
-            .select(&params, &groups, None, false, || Ok(()))
+            .select(&params, &groups, None, false, false, || Ok(()))
             .unwrap()
             .1
             .unwrap();
@@ -2268,13 +2607,13 @@ mod tests {
         params = catalog("small", true);
         groups = BTreeMap::from([group("visual", 1)]);
         assert!(state
-            .select(&params, &groups, None, false, || Ok(()))
+            .select(&params, &groups, None, false, false, || Ok(()))
             .unwrap()
             .1
             .is_none());
         groups.extend([group("visual", 3)]);
         let small = state
-            .select(&params, &groups, None, false, || Ok(()))
+            .select(&params, &groups, None, false, false, || Ok(()))
             .unwrap()
             .1
             .unwrap();
@@ -2289,7 +2628,7 @@ mod tests {
     ) -> Arc<Fitted> {
         let groups = BTreeMap::from([(cohort[0].1.space.clone(), cohort.to_vec())]);
         state
-            .select(params, &groups, None, refit, || Ok(()))
+            .select(params, &groups, None, refit, false, || Ok(()))
             .unwrap()
             .1
             .unwrap()
@@ -2395,7 +2734,7 @@ mod tests {
                 spatial_sdk::api::ControlValue::Text(value.into()),
             );
         }
-        let controls = Controls::read(&params.control_values, None);
+        let controls = Controls::read(&params.control_values, None, &Backend::default());
         let single_poles = ["warm".to_owned()];
         let fitted = cohort[..100].to_vec();
         let listed = cohort[90..].to_vec();
@@ -2412,7 +2751,14 @@ mod tests {
                     .filter(|_| text != "warm" || prompt_is_embedded)
                     .map(Arc::as_ref)
             };
-            let axes = ProjectionAxes::new(&controls, None, &lookup, false, Some(&single_poles));
+            let axes = ProjectionAxes::new(
+                &controls,
+                None,
+                &lookup,
+                false,
+                Some(&single_poles),
+                &NO_EXEMPLARS,
+            );
             let calibrate =
                 |fitted, listed, rows| axes.calibrate(fitted, listed, rows, || Ok(())).unwrap();
             let mixed = calibrate(&fitted, &listed, Some(&rows));
@@ -2544,7 +2890,7 @@ mod tests {
             .control_values
             .insert("scale".into(), spatial_sdk::api::ControlValue::Number(1.5));
         let edge = 1.5 * CUBE_EXTENT;
-        let controls = Controls::read(&params.control_values, None);
+        let controls = Controls::read(&params.control_values, None, &Backend::default());
         let fit = Fitted::fit(1, &cohort[0].1.space, &cohort).unwrap();
         let single_poles = ["warm".to_owned()];
         // Scores as a daemon would send them, which take precedence over cosines.
@@ -2566,6 +2912,7 @@ mod tests {
             &lookup,
             true,
             Some(&single_poles),
+            &NO_EXEMPLARS,
         );
         let mut calibration = axes
             .calibrate(&fit.cohort, &cohort, Some(&rows), || Ok(()))
@@ -2673,7 +3020,7 @@ mod tests {
         let audio = BTreeMap::from([group("audio", 4)]);
         let separate = |state: &mut LayoutState, id: &str, groups: &BTreeMap<Space, Cohort>| {
             state
-                .select(&catalog(id, true), groups, None, false, || Ok(()))
+                .select(&catalog(id, true), groups, None, false, false, || Ok(()))
                 .unwrap()
         };
         let (image_space, image_fit) = separate(&mut state, "images", &visual);
@@ -2683,7 +3030,7 @@ mod tests {
         let image_fit = image_fit.unwrap();
         let audio_fit = audio_fit.unwrap();
         let params = catalog("audio", true);
-        let controls = Controls::read(&params.control_values, None);
+        let controls = Controls::read(&params.control_values, None, &Backend::default());
         assert_ne!(
             frame_id(&params, Some(&image_fit), &controls),
             frame_id(&params, Some(&audio_fit), &controls)
@@ -2812,14 +3159,22 @@ mod tests {
         let (_space, _cohort, fit) = make_8d_cohort();
         let mut p_base = catalog("cat-1", true);
         p_base.projection_seq = 1;
-        let c_base = Controls::read(&p_base.control_values, Some(fit.frame.as_ref()));
+        let c_base = Controls::read(
+            &p_base.control_values,
+            Some(fit.frame.as_ref()),
+            &Backend::default(),
+        );
         let id_base = frame_id(&p_base, Some(&fit), &c_base);
 
         // Changing scale MUST change frame_id.
         p_base
             .control_values
             .insert("scale".into(), spatial_sdk::api::ControlValue::Number(2.0));
-        let c_scale = Controls::read(&p_base.control_values, Some(fit.frame.as_ref()));
+        let c_scale = Controls::read(
+            &p_base.control_values,
+            Some(fit.frame.as_ref()),
+            &Backend::default(),
+        );
         let id_scale = frame_id(&p_base, Some(&fit), &c_scale);
         assert_ne!(id_base, id_scale);
 
@@ -2830,7 +3185,11 @@ mod tests {
             "query".into(),
             spatial_sdk::api::ControlValue::Text("sunset".into()),
         );
-        let c_highlight = Controls::read(&p_highlight.control_values, Some(fit.frame.as_ref()));
+        let c_highlight = Controls::read(
+            &p_highlight.control_values,
+            Some(fit.frame.as_ref()),
+            &Backend::default(),
+        );
         assert_eq!(id_base, frame_id(&p_highlight, Some(&fit), &c_highlight));
 
         // Sequenced Place / Filter mode with non-empty query MUST change frame_id.
@@ -2844,7 +3203,11 @@ mod tests {
             "query".into(),
             spatial_sdk::api::ControlValue::Text("sunset".into()),
         );
-        let c_place = Controls::read(&p_place.control_values, Some(fit.frame.as_ref()));
+        let c_place = Controls::read(
+            &p_place.control_values,
+            Some(fit.frame.as_ref()),
+            &Backend::default(),
+        );
         let id_place = frame_id(&p_place, Some(&fit), &c_place);
         assert_ne!(id_base, id_place);
 
@@ -2852,7 +3215,11 @@ mod tests {
             "query".into(),
             spatial_sdk::api::ControlValue::Text("forest".into()),
         );
-        let c_place2 = Controls::read(&p_place.control_values, Some(fit.frame.as_ref()));
+        let c_place2 = Controls::read(
+            &p_place.control_values,
+            Some(fit.frame.as_ref()),
+            &Backend::default(),
+        );
         assert_ne!(id_place, frame_id(&p_place, Some(&fit), &c_place2));
     }
 
@@ -2865,7 +3232,11 @@ mod tests {
         params
             .control_values
             .insert("scale".into(), spatial_sdk::api::ControlValue::Number(1.5));
-        let controls = Controls::read(&params.control_values, Some(fit.frame.as_ref()));
+        let controls = Controls::read(
+            &params.control_values,
+            Some(fit.frame.as_ref()),
+            &Backend::default(),
+        );
         let fid = frame_id(&params, Some(&fit), &controls);
         let empty_lookup = |_t: &str| -> Option<&Vector> { None };
         let axes = ProjectionAxes::new(
@@ -2874,6 +3245,7 @@ mod tests {
             &empty_lookup,
             false,
             None,
+            &NO_EXEMPLARS,
         );
         let extent = UNCALIBRATED;
         let mut projected = Vec::new();
@@ -3002,10 +3374,10 @@ mod tests {
             "text_axis_z_pos".into(),
             spatial_sdk::api::ControlValue::Text("sharp".into()),
         );
-        let controls = Controls::read(&params.control_values, None);
+        let controls = Controls::read(&params.control_values, None, &Backend::default());
 
         // Case A: fit.is_none() (`extent = [0.0; 3]`), non-native dual-pole X + single-pole Y/Z!
-        let axes = ProjectionAxes::new(&controls, None, &lookup, false, None);
+        let axes = ProjectionAxes::new(&controls, None, &lookup, false, None, &NO_EXEMPLARS);
         let sample = Arc::new(
             Vector::normalized(space.clone(), vec![0.5, 0.1, 0.4, 0.3, 0.5, 0.45], None).unwrap(),
         );
@@ -3066,6 +3438,7 @@ mod tests {
             &lookup,
             false,
             Some(single_poles.as_slice()),
+            &NO_EXEMPLARS,
         );
         let calibration = [AxisCalibration {
             mean: 0.6,
@@ -3173,8 +3546,8 @@ mod tests {
             "text_axis_z_pos".into(),
             spatial_sdk::api::ControlValue::Text("a2".into()),
         );
-        let controls = Controls::read(&params.control_values, None);
-        let axes = ProjectionAxes::new(&controls, None, &lookup, false, None);
+        let controls = Controls::read(&params.control_values, None, &Backend::default());
+        let axes = ProjectionAxes::new(&controls, None, &lookup, false, None, &NO_EXEMPLARS);
         let projected: Vec<ProjectedEmbeddingItem> = cohort
             .iter()
             .map(|(id, vec)| ProjectedEmbeddingItem {
@@ -3254,7 +3627,11 @@ mod tests {
     fn unproject_flags_out_of_hull_infeasibility_and_weights_all_knn_metrics() {
         let (space, cohort, fit) = make_8d_cohort();
         let params = catalog("hull", true);
-        let controls = Controls::read(&params.control_values, Some(fit.frame.as_ref()));
+        let controls = Controls::read(
+            &params.control_values,
+            Some(fit.frame.as_ref()),
+            &Backend::default(),
+        );
         let empty_lookup = |_t: &str| -> Option<&Vector> { None };
         let axes = ProjectionAxes::new(
             &controls,
@@ -3262,6 +3639,7 @@ mod tests {
             &empty_lookup,
             false,
             None,
+            &NO_EXEMPLARS,
         );
         let projected: Vec<ProjectedEmbeddingItem> = cohort
             .iter()
@@ -3370,8 +3748,8 @@ mod tests {
             "text_axis_x_pos".into(),
             spatial_sdk::api::ControlValue::Text("pos".into()),
         );
-        let controls = Controls::read(&params.control_values, None);
-        let axes = ProjectionAxes::new(&controls, None, &lookup, false, None);
+        let controls = Controls::read(&params.control_values, None, &Backend::default());
+        let axes = ProjectionAxes::new(&controls, None, &lookup, false, None, &NO_EXEMPLARS);
         let sample = Arc::new(
             Vector::normalized(space.clone(), vec![0.9, 0.43589, 0.0, 0.0], None).unwrap(),
         );
@@ -3444,10 +3822,20 @@ mod tests {
         pca_params
             .control_values
             .insert("scale".into(), spatial_sdk::api::ControlValue::Number(0.05));
-        let pca_controls = Controls::read(&pca_params.control_values, Some(fit.frame.as_ref()));
+        let pca_controls = Controls::read(
+            &pca_params.control_values,
+            Some(fit.frame.as_ref()),
+            &Backend::default(),
+        );
         let empty = |_t: &str| -> Option<&Vector> { None };
-        let pca_axes =
-            ProjectionAxes::new(&pca_controls, Some(fit.frame.as_ref()), &empty, false, None);
+        let pca_axes = ProjectionAxes::new(
+            &pca_controls,
+            Some(fit.frame.as_ref()),
+            &empty,
+            false,
+            None,
+            &NO_EXEMPLARS,
+        );
         let projected: Vec<ProjectedEmbeddingItem> = cohort
             .iter()
             .take(3)
@@ -3558,8 +3946,16 @@ mod tests {
             "text_axis_x_pos".into(),
             spatial_sdk::api::ControlValue::Text("pos".into()),
         );
-        let small_text_controls = Controls::read(&small_text_params.control_values, None);
-        let small_text_axes = ProjectionAxes::new(&small_text_controls, None, &lookup, false, None);
+        let small_text_controls =
+            Controls::read(&small_text_params.control_values, None, &Backend::default());
+        let small_text_axes = ProjectionAxes::new(
+            &small_text_controls,
+            None,
+            &lookup,
+            false,
+            None,
+            &NO_EXEMPLARS,
+        );
         let small_scale_text_frame = build_cached_embedding_frame(
             2,
             "dual-hull-small".into(),

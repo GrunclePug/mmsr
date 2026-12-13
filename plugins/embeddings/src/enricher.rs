@@ -186,7 +186,7 @@ mod unix {
         } else {
             runtime
                 .daemon
-                .text(ctx, &query_scope, &texts)
+                .text(ctx, &query_scope, &texts, "")
                 .map(|mut vectors| vectors.pop())
         };
         query_scope.check()?;
@@ -909,12 +909,12 @@ mod unix {
             let since = (!force_full && self.last_refresh.is_some())
                 .then_some(self.vectors_cursor)
                 .flatten();
-            let mut page = wire.vectors_since(root, since)?;
+            let mut page = wire.vectors_since(&[root], None, since)?;
             if page.incremental
                 && self.vectors_generation.is_some()
                 && page.generation != self.vectors_generation
             {
-                page = wire.vectors_since(root, None)?;
+                page = wire.vectors_since(&[root], None, None)?;
             }
             if page.incremental {
                 for (path, row) in page.rows {
