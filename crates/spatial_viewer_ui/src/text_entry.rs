@@ -18,6 +18,8 @@ use crate::Modifier;
 const MAX_CHARS: usize = 80;
 const MAX_LONG_CHARS: usize = 2048;
 const MAX_PLUGIN_CHARS: usize = 4096;
+/// Hard per-field character ceiling for sandboxed plugin HUD text inputs.
+pub const MAX_PLUGIN_SURFACE_CHARS: usize = 1024;
 const PROMPT_WIDTH: f32 = 360.0;
 const PROMPT_Z_INDEX: i32 = 90;
 
@@ -42,6 +44,22 @@ pub enum TextEntryTarget {
     /// The plugin install bar's GitHub specifier or local path. Enter hands
     /// it over and ends the edit.
     PluginSpec,
+    /// A text input rendered inside a sandboxed plugin Surface A HUD panel.
+    /// The owning `(module_key, node_id)` lives in [`ActivePluginTextInput`].
+    PluginSurface,
+}
+
+/// Which sandboxed plugin module and node currently own
+/// [`TextEntryTarget::PluginSurface`], as `Some((module_key, node_id))`.
+#[derive(Resource, Default, Clone, Debug, PartialEq, Eq)]
+pub struct ActivePluginTextInput(pub Option<(String, String)>);
+
+/// Marks a specific plugin HUD text-input box so clicking from one plugin's
+/// text box into another immediately ends the previous owner's edit.
+#[derive(Component, Clone, Debug, PartialEq, Eq)]
+pub struct PluginTextEntryBox {
+    pub module_key: String,
+    pub node_id: String,
 }
 
 impl TextEntryTarget {
@@ -51,7 +69,8 @@ impl TextEntryTarget {
             | Self::ControlsFilter
             | Self::SourceField
             | Self::PluginField
-            | Self::PluginSpec => true,
+            | Self::PluginSpec
+            | Self::PluginSurface => true,
             Self::Search => false,
         }
     }
@@ -63,7 +82,8 @@ impl TextEntryTarget {
             | Self::Search
             | Self::SourceField
             | Self::PluginField
-            | Self::PluginSpec => true,
+            | Self::PluginSpec
+            | Self::PluginSurface => true,
             Self::ControlsFilter => false,
         }
     }
@@ -72,6 +92,7 @@ impl TextEntryTarget {
         match self {
             Self::PluginSpec => MAX_LONG_CHARS,
             Self::PluginField | Self::SourceField => MAX_PLUGIN_CHARS,
+            Self::PluginSurface => MAX_PLUGIN_SURFACE_CHARS,
             Self::FolderName | Self::Search | Self::ControlsFilter => MAX_CHARS,
         }
     }
@@ -86,6 +107,7 @@ pub struct TextEntryBox(pub TextEntryTarget);
 pub struct TextEntry {
     editing: Option<TextEntryTarget>,
     multiline: bool,
+    max_chars_override: Option<usize>,
     text: String,
     submitted: Option<(TextEntryTarget, String)>,
 }
@@ -95,7 +117,18 @@ impl TextEntry {
     pub fn begin(&mut self, target: TextEntryTarget, initial: &str) {
         self.editing = Some(target);
         self.multiline = false;
+        self.max_chars_override = None;
         self.text = initial.chars().take(target.max_chars()).collect();
+    }
+
+    /// Starts editing `initial` for `target` with a tighter character cap
+    /// (`max_chars` is clamped to `1..=target.max_chars()`).
+    pub fn begin_with_limit(&mut self, target: TextEntryTarget, initial: &str, max_chars: usize) {
+        let limit = max_chars.clamp(1, target.max_chars());
+        self.editing = Some(target);
+        self.multiline = false;
+        self.max_chars_override = Some(limit);
+        self.text = initial.chars().take(limit).collect();
     }
 
     /// Allows line breaks from paste or Shift+Enter; Enter commits the field.
@@ -107,6 +140,12 @@ impl TextEntry {
     /// Ends the edit without submitting it.
     pub fn cancel(&mut self) {
         self.editing = None;
+        self.max_chars_override = None;
+    }
+
+    fn active_limit(&self, target: TextEntryTarget) -> usize {
+        self.max_chars_override
+            .map_or(target.max_chars(), |limit| limit.min(target.max_chars()))
     }
 
     pub fn is_active(&self) -> bool {
@@ -138,7 +177,7 @@ impl TextEntry {
         let Some(target) = self.editing else {
             return;
         };
-        if self.text.chars().count() < target.max_chars() {
+        if self.text.chars().count() < self.active_limit(target) {
             self.text.push(character);
         }
     }
@@ -147,7 +186,9 @@ impl TextEntry {
         let Some(target) = self.editing else {
             return;
         };
-        let remaining = target.max_chars().saturating_sub(self.text.chars().count());
+        let remaining = self
+            .active_limit(target)
+            .saturating_sub(self.text.chars().count());
         let text = if self.multiline {
             text
         } else {
@@ -179,7 +220,13 @@ impl TextEntry {
         }
         if target.ends_on_submit() {
             self.editing = None;
+            self.max_chars_override = None;
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn submit_for_test(&mut self) {
+        self.submit();
     }
 }
 
@@ -189,14 +236,17 @@ impl TextEntry {
 /// Ctrl is followed through the key events themselves, as every other key
 /// here is: whether it is held is read from its presses and releases even
 /// between edits, and forgotten when the window loses the keyboard.
+#[allow(clippy::too_many_arguments)]
 pub fn handle_text_entry_keyboard(
     mut entry: ResMut<TextEntry>,
+    mut active_plugin: Option<ResMut<ActivePluginTextInput>>,
     mut keyboard_events: MessageReader<KeyboardInput>,
     mut focus_lost: MessageReader<KeyboardFocusLost>,
     mut control_held: Local<bool>,
     mouse_buttons: Res<ButtonInput<MouseButton>>,
     keys: Res<ButtonInput<KeyCode>>,
     boxes: Query<(&Interaction, &TextEntryBox)>,
+    plugin_boxes: Query<(&Interaction, &PluginTextEntryBox)>,
 ) {
     if focus_lost.read().count() > 0 {
         *control_held = false;
@@ -209,11 +259,31 @@ pub fn handle_text_entry_keyboard(
     let pressed = [MouseButton::Left, MouseButton::Right]
         .into_iter()
         .any(|button| mouse_buttons.just_pressed(button));
-    let on_box = boxes
-        .iter()
-        .any(|(interaction, text_box)| text_box.0 == editing && *interaction != Interaction::None);
+    let on_box = if editing == TextEntryTarget::PluginSurface {
+        match active_plugin.as_deref().and_then(|owner| owner.0.as_ref()) {
+            Some((module_key, node_id)) if !plugin_boxes.is_empty() => {
+                plugin_boxes.iter().any(|(interaction, plugin_box)| {
+                    plugin_box.module_key == *module_key
+                        && plugin_box.node_id == *node_id
+                        && *interaction != Interaction::None
+                })
+            }
+            _ => boxes.iter().any(|(interaction, text_box)| {
+                text_box.0 == editing && *interaction != Interaction::None
+            }),
+        }
+    } else {
+        boxes.iter().any(|(interaction, text_box)| {
+            text_box.0 == editing && *interaction != Interaction::None
+        })
+    };
     if pressed && !on_box {
         entry.cancel();
+        if editing == TextEntryTarget::PluginSurface {
+            if let Some(owner) = active_plugin.as_deref_mut() {
+                owner.0 = None;
+            }
+        }
         follow_control(&events, &mut control_held);
         return;
     }
@@ -453,5 +523,59 @@ mod tests {
                 .as_deref(),
             Some("https://example.test")
         );
+    }
+
+    #[test]
+    fn plugin_surface_respects_custom_limit_and_cancels_across_plugin_boxes() {
+        let mut entry = TextEntry::default();
+        entry.begin_with_limit(TextEntryTarget::PluginSurface, "hello world", 5);
+        assert_eq!(entry.text(TextEntryTarget::PluginSurface), Some("hello"));
+        entry.push('!');
+        assert_eq!(entry.text(TextEntryTarget::PluginSurface), Some("hello"));
+        entry.submit();
+        assert!(!entry.is_active());
+        assert_eq!(
+            entry
+                .take_submitted(TextEntryTarget::PluginSurface)
+                .as_deref(),
+            Some("hello")
+        );
+
+        // Clicking Plugin B's text box while Plugin A owns PluginSurface cancels A's edit.
+        let mut app = App::new();
+        app.add_message::<KeyboardInput>()
+            .add_message::<KeyboardFocusLost>()
+            .init_resource::<TextEntry>()
+            .init_resource::<ActivePluginTextInput>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .add_systems(Update, handle_text_entry_keyboard);
+        app.world_mut()
+            .resource_mut::<TextEntry>()
+            .begin_with_limit(TextEntryTarget::PluginSurface, "secret-a", 32);
+        app.world_mut().resource_mut::<ActivePluginTextInput>().0 =
+            Some(("plugin-a::mod".to_owned(), "input-1".to_owned()));
+        app.world_mut().spawn((
+            Interaction::None,
+            TextEntryBox(TextEntryTarget::PluginSurface),
+            PluginTextEntryBox {
+                module_key: "plugin-a::mod".to_owned(),
+                node_id: "input-1".to_owned(),
+            },
+        ));
+        app.world_mut().spawn((
+            Interaction::Pressed,
+            TextEntryBox(TextEntryTarget::PluginSurface),
+            PluginTextEntryBox {
+                module_key: "plugin-b::mod".to_owned(),
+                node_id: "input-2".to_owned(),
+            },
+        ));
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Left);
+        app.update();
+        assert!(!app.world().resource::<TextEntry>().is_active());
+        assert_eq!(app.world().resource::<ActivePluginTextInput>().0, None);
     }
 }

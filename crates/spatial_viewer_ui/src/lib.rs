@@ -25,6 +25,7 @@ mod menu_layout_tests;
 mod menu_style;
 pub use menu_style::MenuStylePlugin;
 mod notices;
+pub mod plugin_surfaces;
 mod plugins_panel;
 mod score_hud;
 mod session_hud;
@@ -73,15 +74,29 @@ pub use input_bindings::{
     capture_binding, update_control_input_state, update_typing_focus, Action, ActionCategory,
     ActionContext, BindingConflict, BindingEditor, BindingRefusal, BindingSlot, BindingSource,
     Chord, ControlBindings, ControlInput, ControlInputState, DefaultBinding, Gesture, HoldMode,
-    Input, Modifier, Modifiers, Slots, TypingFocus, WindowKeyboardFocus, SLOT_COUNT,
+    Input, Modifier, Modifiers, PluginKeyNav, PluginKeyboardFocus, Slots, TypingFocus,
+    UiPointerInput, WindowKeyboardFocus, SLOT_COUNT,
 };
 pub use look_crosshair::{spawn_look_crosshair, LookCrosshair};
+pub use plugin_surfaces::{
+    handle_plugin_ui_interactions, plugin_hud_suspended, position_plugin_hud_slots,
+    resolve_tone_color, sanitize_plugin_text, spawn_plugin_hud_layer,
+    sync_active_plugin_text_display, sync_plugin_hud_visibility, sync_plugin_ui_surfaces,
+    update_plugin_surface_pointer_capture, wcag_contrast_ratio, PluginFloatingLayer,
+    PluginHudLayer, PluginLayoutBox, PluginLeftStackSlot, PluginPanelAnchor, PluginPanelRoot,
+    PluginPixelCanvas, PluginPointerButton, PluginRightColumnHost, PluginSurfaceInteractive,
+    PluginSurfacesPlugin, PluginUiEvent, PluginUiEvents, PluginUiNode, PluginUiPanelSpec,
+    PluginUiRuntimeState, PluginUiSurfaceStyle, PluginUiSurfaces, PluginUiTextRole, PluginUiTone,
+    PluginUiWidget, MAX_PLUGIN_PANEL_HEIGHT_PX, MAX_PLUGIN_PANEL_WIDTH_PX,
+    MIN_PLUGIN_PANEL_HEIGHT_PX, MIN_PLUGIN_PANEL_WIDTH_PX,
+};
 pub use plugins_panel::{
-    badges as plugin_badges, config_fields, handle_plugins_buttons, tick_plugins_panel,
-    update_plugins_button_colors, update_plugins_panels, update_plugins_text, ConfigField,
-    FieldKind, PendingToggle, PendingUninstall, PlanReview, PluginDetail, PluginsPanel,
-    PluginsPanelPlugin, PluginsRequest, OS_TRUST_DISCLOSURE, PLAN_ROWS, PLUGIN_FIELD_ROWS,
-    PLUGIN_ROWS,
+    badges as plugin_badges, config_fields, format_viewer_permission, handle_plugins_buttons,
+    surface_badge_label, tick_plugins_panel, update_plugins_button_colors, update_plugins_panels,
+    update_plugins_text, ConfigField, FieldKind, PendingToggle, PendingUninstall, PlanReview,
+    PluginDetail, PluginPanelCommand, PluginsPanel, PluginsPanelPlugin, PluginsRequest,
+    ViewerModuleRuntimeInfo, ViewerModuleRuntimeStatus, OS_TRUST_DISCLOSURE, PLAN_ROWS,
+    PLUGIN_FIELD_ROWS, PLUGIN_ROWS, WASM_SANDBOX_DISCLOSURE,
 };
 pub use score_hud::{
     handle_score_buttons, update_score_hud, ScoreHud, ScoreHudNavigation, ScoreHudState,
@@ -99,8 +114,8 @@ pub use sources_panel::{
     SourcesRequest, LOCAL_FS_PATH_KEY, LOCAL_FS_PLUGIN_ID, SOURCE_FIELD_ROWS, SOURCE_ROWS,
 };
 pub use text_entry::{
-    handle_text_entry_keyboard, update_rename_prompt, RenamePromptPart, TextEntry, TextEntryBox,
-    TextEntryTarget,
+    handle_text_entry_keyboard, update_rename_prompt, ActivePluginTextInput, PluginTextEntryBox,
+    RenamePromptPart, TextEntry, TextEntryBox, TextEntryTarget, MAX_PLUGIN_SURFACE_CHARS,
 };
 pub use windows_page::{
     handle_window_picker_buttons, update_window_picker_button_colors, update_window_picker_panels,
@@ -175,6 +190,14 @@ const MIN_RENDER_SCALE: f32 = 0.25;
 const MAX_RENDER_SCALE: f32 = 1.5;
 const RENDER_SCALE_STEP: f32 = 0.05;
 const AUDIO_VOLUME_STEP: f32 = 0.05;
+
+/// Explicit global UI z-order layers keeping sandboxed plugin panels strictly
+/// below viewer modals, comboboxes, and context menus (`ContextMenu` = 100).
+pub const PLUGIN_HUD_Z_INDEX: i32 = 0;
+pub const PAUSE_OVERLAY_Z_INDEX: i32 = 50;
+pub const START_OVERLAY_Z_INDEX: i32 = 51;
+pub const DOCK_MENU_CAP_Z_INDEX: i32 = 52;
+pub const MENU_COMBOBOX_Z_INDEX: i32 = 60;
 
 #[derive(Resource)]
 pub struct NavigationSettings {
@@ -589,6 +612,10 @@ pub struct UiInputCapture {
     /// bar is the window's handle), but its right-click opens the window's
     /// menu. Set with `pointer_over_live_window`.
     pub pointer_over_live_window_bar: bool,
+    /// The cursor is over a sandboxed plugin surface (HUD panel, 2D canvas, or
+    /// interactive 3D primitive). Included in [`Self::pointer_taken`] and
+    /// [`Self::wants_pointer`] so world-space tools yield automatically.
+    pub pointer_over_plugin_surface: bool,
 }
 
 impl UiInputCapture {
@@ -599,9 +626,15 @@ impl UiInputCapture {
     }
 
     /// The cursor is over something that takes the pointer from the scene:
-    /// a panel, or a window in the world.
+    /// a panel, a window in the world, or a sandboxed plugin surface.
     pub fn pointer_taken(&self) -> bool {
-        self.pointer_over_ui || self.pointer_over_live_window
+        self.pointer_over_ui || self.pointer_over_live_window || self.pointer_over_plugin_surface
+    }
+
+    /// Alias of [`Self::pointer_taken`]: true when UI, a live window, or a
+    /// plugin surface wants pointer ownership this frame.
+    pub fn wants_pointer(&self) -> bool {
+        self.pointer_taken()
     }
 }
 
@@ -620,9 +653,10 @@ pub fn update_ui_input_capture(
     capture.menu_open = pause_menu.paused;
     // Each open right-click menu sets this again after this system runs.
     capture.context_menu_open = false;
-    // As is this, by whoever owns windows in the world.
+    // As are these, by whoever owns windows or plugin surfaces in the world.
     capture.pointer_over_live_window = false;
     capture.pointer_over_live_window_bar = false;
+    capture.pointer_over_plugin_surface = false;
 }
 
 #[derive(Resource)]
@@ -911,6 +945,8 @@ pub enum ViewerUiButton {
     PluginPlanPage(Step),
     PluginInstallDismiss,
     PluginUninstall(usize),
+    /// Manual reload trigger for a plugin's viewer-side Wasm module(s).
+    PluginReloadViewerModule(usize),
     /// A row of the menus' combobox, by visible row.
     MenuComboOption(usize),
 }
@@ -987,6 +1023,7 @@ pub enum ViewerUiText {
     PluginRowBadges(usize),
     PluginRowDetail(usize),
     PluginRowStatus(usize),
+    PluginRowViewerModules(usize),
     PluginConfirmText(usize),
     PluginDetailTitle,
     PluginFieldLabel(usize),
@@ -1061,6 +1098,7 @@ pub enum ViewerUiPanel {
     PausePlugins,
     PluginsPager,
     PluginRow(usize),
+    PluginRowViewerModules(usize),
     PluginConfirm(usize),
     PluginDetail,
     PluginField(usize),
@@ -1992,6 +2030,7 @@ pub fn spawn_viewer_ui(commands: &mut Commands) {
                             spawn_performance_pill(menus);
                             spawn_speed_pill(menus);
                             spawn_debug_pill(menus);
+                            plugin_surfaces::spawn_plugin_right_column_host(menus);
                         });
                     bounds
                         .spawn(Node {
@@ -2029,16 +2068,43 @@ pub fn spawn_viewer_ui(commands: &mut Commands) {
                             });
                     });
                     spawn_dock(bounds);
+                    plugin_surfaces::spawn_plugin_hud_layer(bounds);
                 });
             spawn_rename_prompt(parent);
             spawn_window_keyboard_hint(parent);
             spawn_viewer_notices(parent);
-            spawn_pause_overlay(parent);
-            spawn_start_overlay(parent);
+            spawn_pause_overlay_at(parent, Some(PAUSE_OVERLAY_Z_INDEX));
+            spawn_start_overlay_at(parent, Some(START_OVERLAY_Z_INDEX));
             // Last, above the menus: the menus' combobox and the tooltip
             // every combobox shares.
             choice_control::spawn_menu_combobox(parent);
             choice_control::spawn_combo_tip(parent);
+            // Enforce the explicit modal GlobalZIndex hierarchy above
+            // PluginHudLayer (0) and strictly below ContextMenu (100).
+            parent.commands().queue(|world: &mut World| {
+                let mut scrim_q =
+                    world.query_filtered::<&mut GlobalZIndex, With<choice_control::ComboScrim>>();
+                for mut z in scrim_q.iter_mut(world) {
+                    *z = GlobalZIndex(MENU_COMBOBOX_Z_INDEX - 1);
+                }
+                let mut combo_q = world.query::<(&ViewerUiPanel, &mut GlobalZIndex)>();
+                for (panel, mut z) in combo_q.iter_mut(world) {
+                    if matches!(panel, ViewerUiPanel::MenuCombobox) {
+                        *z = GlobalZIndex(MENU_COMBOBOX_Z_INDEX);
+                    }
+                }
+                let mut tip_q =
+                    world.query_filtered::<&mut GlobalZIndex, With<choice_control::ComboTip>>();
+                for mut z in tip_q.iter_mut(world) {
+                    *z = GlobalZIndex(MENU_COMBOBOX_Z_INDEX + 1);
+                }
+                let mut dock_menu_q = world.query::<(&DockCap, &mut GlobalZIndex)>();
+                for (cap, mut z) in dock_menu_q.iter_mut(world) {
+                    if matches!(cap, DockCap::Menu) {
+                        *z = GlobalZIndex(DOCK_MENU_CAP_Z_INDEX);
+                    }
+                }
+            });
         });
 }
 
@@ -2975,76 +3041,83 @@ fn compact_u128(value: u128) -> String {
     }
 }
 
+#[cfg(test)]
 fn spawn_pause_overlay(parent: &mut ChildSpawnerCommands) {
-    parent
-        .spawn((
-            Node {
-                display: Display::None,
-                position_type: PositionType::Absolute,
-                left: Val::Px(0.0),
-                right: Val::Px(0.0),
-                top: Val::Px(0.0),
-                bottom: Val::Px(0.0),
-                justify_content: JustifyContent::Center,
-                align_items: AlignItems::Center,
-                padding: MENU_AREA_PADDING,
-                ..default()
-            },
-            MenuScrim,
-            ViewerUiPanel::PauseOverlay,
-            // The full-screen scrim owns the pointer while the menu is open
-            // so no click leaks into the 3D scene behind it.
-            Interaction::default(),
-            FocusPolicy::Block,
-        ))
-        .with_children(|overlay| {
-            overlay
-                .spawn(menu_chassis(ViewerUiPanel::PauseMain, 300.0))
-                .with_children(|menu| {
-                    spawn_menu_head(menu, "Paused", &[]);
-                    spawn_menu_body(menu, PauseScreen::Main, |body| {
-                        spawn_tray(body, None).with_children(|keys| {
-                            for (action, label) in [
-                                (ViewerUiButton::PauseResume, "Resume"),
-                                (ViewerUiButton::PauseSettings, "Settings"),
-                                (ViewerUiButton::PauseWindows, "Windows"),
-                                (ViewerUiButton::PausePlugins, "Plugins"),
-                                (ViewerUiButton::PauseAnimations, "Animations"),
-                                (ViewerUiButton::PauseControls, "Controls"),
-                                (ViewerUiButton::PauseExperimental, "Experimental"),
-                            ] {
-                                spawn_menu_key(keys, action, label);
-                            }
-                        });
+    spawn_pause_overlay_at(parent, None);
+}
+
+fn spawn_pause_overlay_at(parent: &mut ChildSpawnerCommands, global_z: Option<i32>) {
+    let mut overlay_cmd = parent.spawn((
+        Node {
+            display: Display::None,
+            position_type: PositionType::Absolute,
+            left: Val::Px(0.0),
+            right: Val::Px(0.0),
+            top: Val::Px(0.0),
+            bottom: Val::Px(0.0),
+            justify_content: JustifyContent::Center,
+            align_items: AlignItems::Center,
+            padding: MENU_AREA_PADDING,
+            ..default()
+        },
+        MenuScrim,
+        ViewerUiPanel::PauseOverlay,
+        // The full-screen scrim owns the pointer while the menu is open
+        // so no click leaks into the 3D scene behind it.
+        Interaction::default(),
+        FocusPolicy::Block,
+    ));
+    if let Some(z) = global_z {
+        overlay_cmd.insert(GlobalZIndex(z));
+    }
+    overlay_cmd.with_children(|overlay| {
+        overlay
+            .spawn(menu_chassis(ViewerUiPanel::PauseMain, 300.0))
+            .with_children(|menu| {
+                spawn_menu_head(menu, "Paused", &[]);
+                spawn_menu_body(menu, PauseScreen::Main, |body| {
+                    spawn_tray(body, None).with_children(|keys| {
+                        for (action, label) in [
+                            (ViewerUiButton::PauseResume, "Resume"),
+                            (ViewerUiButton::PauseSettings, "Settings"),
+                            (ViewerUiButton::PauseWindows, "Windows"),
+                            (ViewerUiButton::PausePlugins, "Plugins"),
+                            (ViewerUiButton::PauseAnimations, "Animations"),
+                            (ViewerUiButton::PauseControls, "Controls"),
+                            (ViewerUiButton::PauseExperimental, "Experimental"),
+                        ] {
+                            spawn_menu_key(keys, action, label);
+                        }
                     });
-                    spawn_key(
-                        menu,
-                        HudKey::flat(),
-                        Node {
-                            width: Val::Percent(100.0),
-                            ..key_node()
-                        },
-                        ViewerUiButton::PauseQuit,
-                        Text::new("Quit"),
-                    );
                 });
-            spawn_controls_sheet(overlay);
-            spawn_animations_screen(overlay);
-            spawn_windows_screen(overlay);
-            spawn_plugins_screen(overlay);
-            spawn_experimental_screen(overlay);
-            overlay
-                .spawn(menu_chassis(ViewerUiPanel::PauseSettings, 380.0))
-                .with_children(|settings| {
-                    spawn_menu_head(settings, "Settings", &[]);
-                    spawn_menu_body(settings, PauseScreen::Settings, spawn_settings_trays);
-                    spawn_key_row(
-                        settings,
-                        &[(ViewerUiButton::PauseBack, "Back")],
-                        KeyRow::Raised,
-                    );
-                });
-        });
+                spawn_key(
+                    menu,
+                    HudKey::flat(),
+                    Node {
+                        width: Val::Percent(100.0),
+                        ..key_node()
+                    },
+                    ViewerUiButton::PauseQuit,
+                    Text::new("Quit"),
+                );
+            });
+        spawn_controls_sheet(overlay);
+        spawn_animations_screen(overlay);
+        spawn_windows_screen(overlay);
+        spawn_plugins_screen(overlay);
+        spawn_experimental_screen(overlay);
+        overlay
+            .spawn(menu_chassis(ViewerUiPanel::PauseSettings, 380.0))
+            .with_children(|settings| {
+                spawn_menu_head(settings, "Settings", &[]);
+                spawn_menu_body(settings, PauseScreen::Settings, spawn_settings_trays);
+                spawn_key_row(
+                    settings,
+                    &[(ViewerUiButton::PauseBack, "Back")],
+                    KeyRow::Raised,
+                );
+            });
+    });
 }
 
 /// The settings screen's sections.
@@ -3108,59 +3181,66 @@ pub(crate) fn spawn_settings_slider(
     menu_style::spawn_slider(parent, summary, slider, fill);
 }
 
+#[cfg(test)]
 fn spawn_start_overlay(parent: &mut ChildSpawnerCommands) {
-    parent
-        .spawn((
-            Node {
-                position_type: PositionType::Absolute,
-                left: Val::Px(0.0),
-                right: Val::Px(0.0),
-                top: Val::Px(0.0),
-                bottom: Val::Px(0.0),
-                justify_content: JustifyContent::Center,
-                align_items: AlignItems::Center,
-                padding: MENU_AREA_PADDING,
-                ..default()
-            },
-            // Transparent: this screen only ever shows nested inside the
-            // pause menu, whose own scrim (`ViewerUiPanel::PauseOverlay`)
-            // already darkens the background. A second scrim here would
-            // double-darken it.
-            BackgroundColor(Color::NONE),
-            ViewerUiPanel::StartOverlay,
-            Interaction::default(),
-            FocusPolicy::Block,
-        ))
-        .with_children(|overlay| {
-            overlay
-                .spawn(menu_chassis(ViewerUiPanel::StartOverlay, 900.0))
-                .with_children(|menu| {
-                    // Only a close key: the screen opens from the catalog
-                    // panel, so closing returns to the scene.
-                    spawn_menu_head(
-                        menu,
-                        "Mixed Media Spatial Renderer",
-                        &[(ViewerUiButton::PauseResume, "\u{00d7}")],
-                    );
-                    spawn_menu_body(menu, PauseScreen::CatalogOptions, spawn_catalog_sources);
-                    spawn_key_row(
-                        menu,
-                        &[
-                            (ViewerUiButton::StartLoadFolders, "Load selected sources"),
-                            (ViewerUiButton::StartStopLoad, "Stop loading"),
-                            (
-                                ViewerUiButton::StartUseCurrentCatalog,
-                                "Use current catalog",
-                            ),
-                            (
-                                ViewerUiButton::StartResetLayout,
-                                "Reset layout (as first opened)",
-                            ),
-                        ],
-                        KeyRow::Raised,
-                    );
-                });
-        });
+    spawn_start_overlay_at(parent, None);
+}
+
+fn spawn_start_overlay_at(parent: &mut ChildSpawnerCommands, global_z: Option<i32>) {
+    let mut overlay_cmd = parent.spawn((
+        Node {
+            position_type: PositionType::Absolute,
+            left: Val::Px(0.0),
+            right: Val::Px(0.0),
+            top: Val::Px(0.0),
+            bottom: Val::Px(0.0),
+            justify_content: JustifyContent::Center,
+            align_items: AlignItems::Center,
+            padding: MENU_AREA_PADDING,
+            ..default()
+        },
+        // Transparent: this screen only ever shows nested inside the
+        // pause menu, whose own scrim (`ViewerUiPanel::PauseOverlay`)
+        // already darkens the background. A second scrim here would
+        // double-darken it.
+        BackgroundColor(Color::NONE),
+        ViewerUiPanel::StartOverlay,
+        Interaction::default(),
+        FocusPolicy::Block,
+    ));
+    if let Some(z) = global_z {
+        overlay_cmd.insert(GlobalZIndex(z));
+    }
+    overlay_cmd.with_children(|overlay| {
+        overlay
+            .spawn(menu_chassis(ViewerUiPanel::StartOverlay, 900.0))
+            .with_children(|menu| {
+                // Only a close key: the screen opens from the catalog
+                // panel, so closing returns to the scene.
+                spawn_menu_head(
+                    menu,
+                    "Mixed Media Spatial Renderer",
+                    &[(ViewerUiButton::PauseResume, "\u{00d7}")],
+                );
+                spawn_menu_body(menu, PauseScreen::CatalogOptions, spawn_catalog_sources);
+                spawn_key_row(
+                    menu,
+                    &[
+                        (ViewerUiButton::StartLoadFolders, "Load selected sources"),
+                        (ViewerUiButton::StartStopLoad, "Stop loading"),
+                        (
+                            ViewerUiButton::StartUseCurrentCatalog,
+                            "Use current catalog",
+                        ),
+                        (
+                            ViewerUiButton::StartResetLayout,
+                            "Reset layout (as first opened)",
+                        ),
+                    ],
+                    KeyRow::Raised,
+                );
+            });
+    });
 }
 
 /// The catalog options screen's status, the ordered list of sources and the
@@ -4308,5 +4388,75 @@ mod tests {
         assert!(shortened.ends_with(".png"));
         assert!(shortened.contains("..."));
         assert_eq!(truncate_middle_label("abcdef", 3), "abc");
+    }
+
+    #[test]
+    fn modal_global_z_index_hierarchy_keeps_plugins_under_all_modals() {
+        let mut world = World::new();
+        {
+            let mut commands = world.commands();
+            spawn_viewer_ui(&mut commands);
+        }
+        world.flush();
+
+        let hud_panels = world
+            .query_filtered::<Entity, With<HudPanels>>()
+            .single(&world)
+            .expect("HudPanels exists");
+        let (plugin_layer, plugin_parent, plugin_z) = world
+            .query_filtered::<(Entity, &ChildOf, &GlobalZIndex), With<PluginHudLayer>>()
+            .single(&world)
+            .expect("PluginHudLayer exists");
+        assert_eq!(plugin_parent.parent(), hud_panels);
+        assert_eq!(plugin_z.0, PLUGIN_HUD_Z_INDEX);
+        assert_eq!(plugin_z.0, 0);
+        let _ = plugin_layer;
+
+        let mut pause_z = None;
+        let mut start_z = None;
+        let mut combo_z = None;
+        for (panel, z) in world
+            .query::<(&ViewerUiPanel, &GlobalZIndex)>()
+            .iter(&world)
+        {
+            match panel {
+                ViewerUiPanel::PauseOverlay => pause_z = Some(z.0),
+                ViewerUiPanel::StartOverlay => start_z = Some(z.0),
+                ViewerUiPanel::MenuCombobox => combo_z = Some(z.0),
+                _ => {}
+            }
+        }
+        let scrim_z = world
+            .query_filtered::<&GlobalZIndex, With<choice_control::ComboScrim>>()
+            .single(&world)
+            .expect("ComboScrim")
+            .0;
+        let tip_z = world
+            .query_filtered::<&GlobalZIndex, With<choice_control::ComboTip>>()
+            .single(&world)
+            .expect("ComboTip")
+            .0;
+        let dock_menu_cap_z = world
+            .query::<(&DockCap, &GlobalZIndex)>()
+            .iter(&world)
+            .find_map(|(cap, z)| matches!(cap, DockCap::Menu).then_some(z.0));
+        assert_eq!(pause_z, Some(50));
+        assert_eq!(start_z, Some(51));
+        assert_eq!(dock_menu_cap_z, Some(52));
+        assert_eq!(scrim_z, 59);
+        assert_eq!(combo_z, Some(60));
+        assert_eq!(tip_z, 61);
+        assert!(tip_z < 100, "strictly below ContextMenu (100)");
+    }
+
+    #[test]
+    fn ui_input_capture_honors_pointer_over_plugin_surface() {
+        let capture = UiInputCapture {
+            pointer_over_plugin_surface: true,
+            ..default()
+        };
+        assert!(capture.pointer_taken());
+        assert!(capture.wants_pointer());
+        assert!(capture.blocks_world_clicks());
     }
 }

@@ -5,7 +5,10 @@
 //! runs at a time, in the order the screen queued them; a log refresh runs
 //! alongside nothing else but never makes the screen wait on it.
 
-use std::collections::VecDeque;
+use std::{
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    time::{Duration, Instant},
+};
 
 use bevy::{
     prelude::*,
@@ -15,9 +18,17 @@ use crossbeam_channel::{unbounded, Receiver, TryRecvError};
 use spatial_api::{
     PluginInstallEvent, PluginInstallRequest, PluginPreviewOp, PluginPreviewRequest,
     PluginPreviewResponse, PluginResolveRequest, PluginResolveResponse, PluginsListResponse,
-    SpatialApiClient,
+    SourceApprovalSubmit, SpatialApiClient, ViewerModuleDescriptor, ViewerModuleLoadError,
+    ViewerModulesListResponse, MAX_VIEWER_ARTIFACT_BYTES,
 };
 use spatial_viewer_ui::{PluginsPanel, PluginsRequest, SourcesForm};
+
+/// Interval between conditional `GET /viewer-plugins` ETag polls while connected.
+pub(crate) const VIEWER_MODULE_POLL_INTERVAL: Duration = Duration::from_secs(5);
+/// Maximum total bytes held in the in-memory verified viewer-artifact cache.
+pub(crate) const VIEWER_ARTIFACT_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+/// Upper bound on concurrent background `.wasm` artifact downloads.
+const MAX_CONCURRENT_ARTIFACT_FETCHES: usize = 4;
 
 use crate::{
     arrangement_store::ArrangementStore, item_actions::ItemActions,
@@ -62,10 +73,738 @@ struct InFlight {
     quiet: bool,
 }
 
+/// Thin client helper for viewer-side plugin endpoints, verified `.wasm`
+/// artifact downloads, scoped HTTP proxy calls, and dynamic-source approvals.
+#[derive(Clone, Debug)]
+pub(crate) struct PluginsClient {
+    api: SpatialApiClient,
+}
+
+#[allow(dead_code)]
+impl PluginsClient {
+    pub(crate) fn new(api: SpatialApiClient) -> Self {
+        Self { api }
+    }
+
+    pub(crate) fn api(&self) -> &SpatialApiClient {
+        &self.api
+    }
+
+    /// Polls `GET /viewer-plugins` with optional `If-None-Match` revision ETag.
+    /// Returns `Ok(None)` when the host answers `304 Not Modified`.
+    pub(crate) fn list_viewer_modules(
+        &self,
+        if_none_match: Option<u64>,
+    ) -> Result<Option<ViewerModulesListResponse>, String> {
+        self.api.list_viewer_modules(if_none_match)
+    }
+
+    /// Downloads `GET /viewer-plugins/artifacts/<sha256>`, enforces the 16 MiB
+    /// byte ceiling, and verifies the payload's SHA-256 digest before returning
+    /// the bytes to the sandbox worker.
+    pub(crate) fn fetch_viewer_artifact(&self, expected_sha256: &str) -> Result<Vec<u8>, String> {
+        if !is_valid_sha256_hex(expected_sha256) {
+            return Err(format!(
+                "invalid viewer artifact sha256 digest: {expected_sha256:?}"
+            ));
+        }
+        let bytes = self
+            .api
+            .fetch_viewer_artifact(expected_sha256, MAX_VIEWER_ARTIFACT_BYTES)?;
+        if bytes.is_empty() {
+            return Err("viewer artifact response was empty".to_owned());
+        }
+        if bytes.len() > MAX_VIEWER_ARTIFACT_BYTES {
+            return Err(format!(
+                "viewer artifact size {} exceeds {} byte limit",
+                bytes.len(),
+                MAX_VIEWER_ARTIFACT_BYTES
+            ));
+        }
+        let actual_sha256 = sha256_hex(&bytes);
+        if actual_sha256 != expected_sha256 {
+            return Err(format!(
+                "viewer artifact SHA-256 mismatch: expected {expected_sha256}, got {actual_sha256}"
+            ));
+        }
+        Ok(bytes)
+    }
+
+    /// Calls `GET`/`POST /viewer-plugins/proxy/<plugin_alias><path>` through
+    /// the host's allowlisted backend HTTP proxy.
+    pub(crate) fn viewer_plugin_http_proxy(
+        &self,
+        plugin_alias: &str,
+        method: &str,
+        path: &str,
+        body: Option<&serde_json::Value>,
+        max_response_bytes: usize,
+    ) -> Result<(u16, String), String> {
+        self.api
+            .viewer_plugin_http_proxy(plugin_alias, method, path, body, max_response_bytes)
+    }
+
+    /// Runs [`Self::viewer_plugin_http_proxy`] on a background thread and wakes
+    /// the viewer event loop when the response arrives.
+    pub(crate) fn spawn_viewer_plugin_http_proxy(
+        &self,
+        plugin_alias: String,
+        method: String,
+        path: String,
+        body: Option<serde_json::Value>,
+        max_response_bytes: usize,
+        proxy: Option<&EventLoopProxyWrapper>,
+    ) -> Receiver<Result<(u16, String), String>> {
+        let client = self.clone();
+        let wake = proxy.map(|proxy| (**proxy).clone());
+        let (send, recv) = unbounded();
+        std::thread::spawn(move || {
+            let result = client.viewer_plugin_http_proxy(
+                &plugin_alias,
+                &method,
+                &path,
+                body.as_ref(),
+                max_response_bytes,
+            );
+            let _ = send.send(result);
+            if let Some(wake) = wake {
+                let _ = wake.send_event(WinitUserEvent::WakeUp);
+            }
+        });
+        recv
+    }
+
+    /// Submits a dynamic local source approval decision to `POST /sources/approval`.
+    pub(crate) fn submit_source_approval(
+        &self,
+        request: &SourceApprovalSubmit,
+    ) -> Result<(), String> {
+        self.api.submit_source_approval(request)
+    }
+
+    /// Runs [`Self::submit_source_approval`] on a background thread and wakes
+    /// the viewer event loop when complete.
+    pub(crate) fn spawn_submit_source_approval(
+        &self,
+        request: SourceApprovalSubmit,
+        proxy: Option<&EventLoopProxyWrapper>,
+    ) -> Receiver<Result<(), String>> {
+        let client = self.clone();
+        let wake = proxy.map(|proxy| (**proxy).clone());
+        let (send, recv) = unbounded();
+        std::thread::spawn(move || {
+            let result = client.submit_source_approval(&request);
+            let _ = send.send(result);
+            if let Some(wake) = wake {
+                let _ = wake.send_event(WinitUserEvent::WakeUp);
+            }
+        });
+        recv
+    }
+}
+
+struct InFlightViewerList {
+    generation: u64,
+    receiver: Receiver<Result<Option<ViewerModulesListResponse>, String>>,
+}
+
+struct InFlightArtifact {
+    generation: u64,
+    receiver: Receiver<Result<Vec<u8>, String>>,
+}
+
+#[derive(Default)]
+struct ViewerModulesState {
+    supported: bool,
+    generation: u64,
+    cached_rev: Option<u64>,
+    last_poll: Option<Instant>,
+    force_poll: bool,
+    in_flight_list: Option<InFlightViewerList>,
+    descriptors: Vec<ViewerModuleDescriptor>,
+    host_errors: Vec<ViewerModuleLoadError>,
+    last_poll_error: Option<String>,
+    /// Tracks `(sha256, config_rev)` already emitted into `ready_artifacts`
+    /// per `qualified_id`.
+    delivered_versions: HashMap<String, (String, u64)>,
+    /// Verified content-addressed `.wasm` bytes cached by lowercase SHA-256.
+    artifact_cache: HashMap<String, Vec<u8>>,
+    artifact_cache_order: VecDeque<String>,
+    artifact_cache_bytes: usize,
+    in_flight_artifacts: HashMap<String, InFlightArtifact>,
+    failed_artifacts: HashMap<String, String>,
+    /// Deduplicated by `qualified_id` so repeated reloads never queue duplicate
+    /// multi-megabyte `.wasm` buffers before the consumer drains them.
+    ready_artifacts: BTreeMap<String, (ViewerModuleDescriptor, Vec<u8>)>,
+}
+
+impl ViewerModulesState {
+    fn reset(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.cached_rev = None;
+        self.last_poll = None;
+        self.force_poll = false;
+        self.in_flight_list = None;
+        self.descriptors.clear();
+        self.host_errors.clear();
+        self.last_poll_error = None;
+        self.delivered_versions.clear();
+        self.in_flight_artifacts.clear();
+        self.failed_artifacts.clear();
+        self.ready_artifacts.clear();
+    }
+
+    fn invalidate(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.cached_rev = None;
+        self.force_poll = true;
+        self.in_flight_list = None;
+        self.in_flight_artifacts.clear();
+        self.failed_artifacts.clear();
+    }
+
+    fn request_reload(&mut self, plugin_id: &str, module_id: &str) {
+        let mut removed_sha256s = Vec::new();
+        for descriptor in &self.descriptors {
+            if descriptor.plugin_id == plugin_id && descriptor.module_id == module_id {
+                self.delivered_versions.remove(&descriptor.qualified_id);
+                removed_sha256s.push(descriptor.sha256.clone());
+            }
+        }
+        // Also clear by qualified_id convention `<plugin_id>/<module_id>` in
+        // case the reload was requested before the list arrived.
+        let fallback_key = format!("{plugin_id}/{module_id}");
+        self.delivered_versions.remove(&fallback_key);
+        for sha256 in removed_sha256s {
+            self.failed_artifacts.remove(&sha256);
+        }
+        self.force_poll = true;
+    }
+
+    fn poll(&mut self, client: &PluginsClient, proxy: Option<&EventLoopProxyWrapper>) {
+        self.drain_list_result();
+        self.drain_artifact_results();
+        self.schedule_missing_artifacts(client, proxy);
+
+        let due = self.force_poll
+            || self
+                .last_poll
+                .is_none_or(|last| last.elapsed() >= VIEWER_MODULE_POLL_INTERVAL);
+        if due && self.in_flight_list.is_none() {
+            self.force_poll = false;
+            let generation = self.generation;
+            let if_none_match = self.cached_rev;
+            let client = client.clone();
+            let wake = proxy.map(|proxy| (**proxy).clone());
+            let (send, receiver) = unbounded();
+            std::thread::spawn(move || {
+                let result = client.list_viewer_modules(if_none_match);
+                let _ = send.send(result);
+                if let Some(wake) = wake {
+                    let _ = wake.send_event(WinitUserEvent::WakeUp);
+                }
+            });
+            self.in_flight_list = Some(InFlightViewerList {
+                generation,
+                receiver,
+            });
+        }
+    }
+
+    fn drain_list_result(&mut self) {
+        let Some(flight) = &self.in_flight_list else {
+            return;
+        };
+        let outcome = match flight.receiver.try_recv() {
+            Ok(result) => Some(result),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => {
+                Some(Err("viewer plugin poll worker disconnected".to_owned()))
+            }
+        };
+        let Some(result) = outcome else {
+            return;
+        };
+        let generation = flight.generation;
+        self.in_flight_list = None;
+        if generation != self.generation {
+            return;
+        }
+        self.last_poll = Some(Instant::now());
+        match result {
+            Ok(Some(response)) => {
+                self.cached_rev = Some(response.rev);
+                self.last_poll_error = None;
+                self.descriptors = response.modules;
+                self.host_errors = response.errors;
+                self.failed_artifacts.clear();
+
+                let live_ids: HashSet<&str> = self
+                    .descriptors
+                    .iter()
+                    .map(|descriptor| descriptor.qualified_id.as_str())
+                    .collect();
+                self.delivered_versions
+                    .retain(|qualified_id, _| live_ids.contains(qualified_id.as_str()));
+                self.ready_artifacts
+                    .retain(|qualified_id, _| live_ids.contains(qualified_id.as_str()));
+                self.emit_cached_deliveries();
+            }
+            Ok(None) => {
+                // 304 Not Modified: keep current descriptors, and re-emit any
+                // cached modules whose delivery state was cleared by a manual reload.
+                self.last_poll_error = None;
+                self.emit_cached_deliveries();
+            }
+            Err(error) => {
+                self.last_poll_error = Some(error);
+            }
+        }
+    }
+
+    fn drain_artifact_results(&mut self) {
+        let mut completed = Vec::new();
+        for (sha256, flight) in &self.in_flight_artifacts {
+            match flight.receiver.try_recv() {
+                Ok(result) => completed.push((sha256.clone(), flight.generation, result)),
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => completed.push((
+                    sha256.clone(),
+                    flight.generation,
+                    Err("viewer artifact download worker disconnected".to_owned()),
+                )),
+            }
+        }
+        for (sha256, generation, result) in completed {
+            self.in_flight_artifacts.remove(&sha256);
+            if generation != self.generation {
+                continue;
+            }
+            match result {
+                Ok(bytes) => {
+                    self.failed_artifacts.remove(&sha256);
+                    self.cache_artifact(sha256.clone(), bytes.clone());
+                    self.emit_for_sha256(&sha256, &bytes);
+                }
+                Err(error) => {
+                    self.failed_artifacts.insert(sha256, error);
+                }
+            }
+        }
+    }
+
+    fn schedule_missing_artifacts(
+        &mut self,
+        client: &PluginsClient,
+        proxy: Option<&EventLoopProxyWrapper>,
+    ) {
+        let needed: Vec<(String, u64)> = self
+            .descriptors
+            .iter()
+            .filter(|descriptor| self.needs_delivery(descriptor))
+            .map(|descriptor| (descriptor.sha256.clone(), descriptor.byte_len))
+            .collect();
+
+        for (sha256, declared_len) in needed {
+            if self.artifact_cache.contains_key(&sha256)
+                || self.in_flight_artifacts.contains_key(&sha256)
+                || self.failed_artifacts.contains_key(&sha256)
+            {
+                continue;
+            }
+            if !is_valid_sha256_hex(&sha256) {
+                self.failed_artifacts.insert(
+                    sha256.clone(),
+                    format!("invalid viewer artifact sha256 digest: {sha256:?}"),
+                );
+                continue;
+            }
+            if declared_len > MAX_VIEWER_ARTIFACT_BYTES as u64 {
+                self.failed_artifacts.insert(
+                    sha256,
+                    format!(
+                        "viewer artifact declared size {declared_len} exceeds {} byte limit",
+                        MAX_VIEWER_ARTIFACT_BYTES
+                    ),
+                );
+                continue;
+            }
+            if self.in_flight_artifacts.len() >= MAX_CONCURRENT_ARTIFACT_FETCHES {
+                break;
+            }
+            let generation = self.generation;
+            let client = client.clone();
+            let digest = sha256.clone();
+            let wake = proxy.map(|proxy| (**proxy).clone());
+            let (send, receiver) = unbounded();
+            std::thread::spawn(move || {
+                let result = client.fetch_viewer_artifact(&digest);
+                let _ = send.send(result);
+                if let Some(wake) = wake {
+                    let _ = wake.send_event(WinitUserEvent::WakeUp);
+                }
+            });
+            self.in_flight_artifacts.insert(
+                sha256,
+                InFlightArtifact {
+                    generation,
+                    receiver,
+                },
+            );
+        }
+    }
+
+    fn needs_delivery(&self, descriptor: &ViewerModuleDescriptor) -> bool {
+        self.delivered_versions
+            .get(&descriptor.qualified_id)
+            .is_none_or(|(sha, config_rev)| {
+                *sha != descriptor.sha256 || *config_rev != descriptor.config_rev
+            })
+    }
+
+    fn emit_cached_deliveries(&mut self) {
+        let mut ready = Vec::new();
+        for descriptor in &self.descriptors {
+            if !self.needs_delivery(descriptor) {
+                continue;
+            }
+            if let Some(bytes) = self.artifact_cache.get(&descriptor.sha256) {
+                ready.push((descriptor.clone(), bytes.clone()));
+            }
+        }
+        for (descriptor, bytes) in ready {
+            self.delivered_versions.insert(
+                descriptor.qualified_id.clone(),
+                (descriptor.sha256.clone(), descriptor.config_rev),
+            );
+            self.ready_artifacts
+                .insert(descriptor.qualified_id.clone(), (descriptor, bytes));
+        }
+    }
+
+    fn emit_for_sha256(&mut self, sha256: &str, bytes: &[u8]) {
+        let matching: Vec<ViewerModuleDescriptor> = self
+            .descriptors
+            .iter()
+            .filter(|descriptor| descriptor.sha256 == sha256 && self.needs_delivery(descriptor))
+            .cloned()
+            .collect();
+        for descriptor in matching {
+            self.delivered_versions.insert(
+                descriptor.qualified_id.clone(),
+                (descriptor.sha256.clone(), descriptor.config_rev),
+            );
+            self.ready_artifacts.insert(
+                descriptor.qualified_id.clone(),
+                (descriptor, bytes.to_vec()),
+            );
+        }
+    }
+
+    fn cache_artifact(&mut self, sha256: String, bytes: Vec<u8>) {
+        if self.artifact_cache.contains_key(&sha256) {
+            return;
+        }
+        let incoming_len = bytes.len();
+        if incoming_len > VIEWER_ARTIFACT_CACHE_MAX_BYTES {
+            return;
+        }
+        let active_digests: HashSet<String> = self
+            .descriptors
+            .iter()
+            .map(|descriptor| descriptor.sha256.clone())
+            .collect();
+        // First evict oldest digests no longer referenced by active descriptors.
+        let mut scan = self.artifact_cache_order.len();
+        while self.artifact_cache_bytes.saturating_add(incoming_len)
+            > VIEWER_ARTIFACT_CACHE_MAX_BYTES
+            && scan > 0
+        {
+            scan -= 1;
+            let Some(oldest) = self.artifact_cache_order.pop_front() else {
+                break;
+            };
+            if active_digests.contains(&oldest) {
+                self.artifact_cache_order.push_back(oldest);
+            } else if let Some(removed) = self.artifact_cache.remove(&oldest) {
+                self.artifact_cache_bytes = self.artifact_cache_bytes.saturating_sub(removed.len());
+            }
+        }
+        // If still over budget, evict oldest entries unconditionally.
+        while self.artifact_cache_bytes.saturating_add(incoming_len)
+            > VIEWER_ARTIFACT_CACHE_MAX_BYTES
+        {
+            let Some(oldest) = self.artifact_cache_order.pop_front() else {
+                break;
+            };
+            if let Some(removed) = self.artifact_cache.remove(&oldest) {
+                self.artifact_cache_bytes = self.artifact_cache_bytes.saturating_sub(removed.len());
+            }
+        }
+        self.artifact_cache_bytes = self.artifact_cache_bytes.saturating_add(incoming_len);
+        self.artifact_cache.insert(sha256.clone(), bytes);
+        self.artifact_cache_order.push_back(sha256);
+    }
+
+    fn artifact_errors_by_module(&self) -> HashMap<String, String> {
+        let mut out = HashMap::new();
+        for descriptor in &self.descriptors {
+            if let Some(error) = self.failed_artifacts.get(&descriptor.sha256) {
+                out.insert(descriptor.qualified_id.clone(), error.clone());
+            }
+        }
+        out
+    }
+}
+
 #[derive(Resource, Default)]
 pub(crate) struct PluginsClientTask {
     queue: VecDeque<PluginsRequest>,
     in_flight: Option<InFlight>,
+    viewer_modules: ViewerModulesState,
+}
+
+#[allow(dead_code)]
+impl PluginsClientTask {
+    /// Enables or disables background `GET /viewer-plugins` polling.
+    pub(crate) fn set_viewer_plugins_supported(&mut self, supported: bool) {
+        if self.viewer_modules.supported == supported {
+            return;
+        }
+        self.viewer_modules.supported = supported;
+        if supported {
+            self.viewer_modules.force_poll = true;
+        } else {
+            self.viewer_modules.reset();
+        }
+    }
+
+    pub(crate) fn viewer_plugins_supported(&self) -> bool {
+        self.viewer_modules.supported
+    }
+
+    /// Forces an immediate fresh `GET /viewer-plugins` check (bypassing the
+    /// cached ETag) after plugin enable/disable/config/install changes.
+    pub(crate) fn invalidate_viewer_modules(&mut self) {
+        self.viewer_modules.invalidate();
+    }
+
+    /// Marks one viewer module for reload so its verified bytes will be
+    /// re-emitted (or re-fetched if the host serves a newer digest).
+    pub(crate) fn request_viewer_module_reload(&mut self, plugin_id: &str, module_id: &str) {
+        self.viewer_modules.request_reload(plugin_id, module_id);
+    }
+
+    /// Advances background viewer-module listing and artifact downloads.
+    pub(crate) fn poll_viewer_modules(
+        &mut self,
+        client: &PluginsClient,
+        proxy: Option<&EventLoopProxyWrapper>,
+    ) {
+        if self.viewer_modules.supported {
+            self.viewer_modules.poll(client, proxy);
+        }
+    }
+
+    /// Drains newly verified `(ViewerModuleDescriptor, wasm_bytes)` pairs ready
+    /// to be loaded into the viewer Wasm sandbox.
+    pub(crate) fn take_ready_viewer_artifacts(&mut self) -> Vec<(ViewerModuleDescriptor, Vec<u8>)> {
+        std::mem::take(&mut self.viewer_modules.ready_artifacts)
+            .into_values()
+            .collect()
+    }
+
+    /// Latest validated viewer-module descriptors advertised by the host.
+    pub(crate) fn viewer_module_descriptors(&self) -> &[ViewerModuleDescriptor] {
+        &self.viewer_modules.descriptors
+    }
+
+    /// Host-side validation failures reported alongside `GET /viewer-plugins`.
+    pub(crate) fn viewer_module_errors(&self) -> &[ViewerModuleLoadError] {
+        &self.viewer_modules.host_errors
+    }
+
+    /// Per-module artifact download or digest verification errors keyed by
+    /// `qualified_id`.
+    pub(crate) fn viewer_artifact_errors(&self) -> HashMap<String, String> {
+        self.viewer_modules.artifact_errors_by_module()
+    }
+
+    /// Latest revision returned by `GET /viewer-plugins`, if any.
+    pub(crate) fn viewer_modules_rev(&self) -> Option<u64> {
+        self.viewer_modules.cached_rev
+    }
+
+    /// Most recent `GET /viewer-plugins` transport/HTTP error, if any.
+    pub(crate) fn viewer_modules_poll_error(&self) -> Option<&str> {
+        self.viewer_modules.last_poll_error.as_deref()
+    }
+}
+
+fn is_valid_sha256_hex(raw: &str) -> bool {
+    raw.len() == 64
+        && raw
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+/// Computes the lowercase 64-character hex SHA-256 digest (FIPS 180-4) of `data`.
+pub(crate) fn sha256_hex(data: &[u8]) -> String {
+    let digest = sha256_digest(data);
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        out.push(char::from(HEX[usize::from(byte >> 4)]));
+        out.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    out
+}
+
+fn sha256_digest(data: &[u8]) -> [u8; 32] {
+    const H0: [u32; 8] = [
+        0x6a09_e667,
+        0xbb67_ae85,
+        0x3c6e_f372,
+        0xa54f_f53a,
+        0x510e_527f,
+        0x9b05_688c,
+        0x1f83_d9ab,
+        0x5be0_cd19,
+    ];
+    let mut state = H0;
+    let mut chunks = data.chunks_exact(64);
+    for chunk in chunks.by_ref() {
+        let block: &[u8; 64] = chunk.try_into().expect("exact 64-byte chunk");
+        sha256_compress(&mut state, block);
+    }
+    let remainder = chunks.remainder();
+    let mut block = [0u8; 64];
+    block[..remainder.len()].copy_from_slice(remainder);
+    block[remainder.len()] = 0x80;
+    if remainder.len() >= 56 {
+        sha256_compress(&mut state, &block);
+        block = [0u8; 64];
+    }
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    block[56..64].copy_from_slice(&bit_len.to_be_bytes());
+    sha256_compress(&mut state, &block);
+
+    let mut out = [0u8; 32];
+    for (index, word) in state.into_iter().enumerate() {
+        out[index * 4..index * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+fn sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
+    const K: [u32; 64] = [
+        0x428a_2f98,
+        0x7137_4491,
+        0xb5c0_fbcf,
+        0xe9b5_dba5,
+        0x3956_c25b,
+        0x59f1_11f1,
+        0x923f_82a4,
+        0xab1c_5ed5,
+        0xd807_aa98,
+        0x1283_5b01,
+        0x2431_85be,
+        0x550c_7dc3,
+        0x72be_5d74,
+        0x80de_b1fe,
+        0x9bdc_06a7,
+        0xc19b_f174,
+        0xe49b_69c1,
+        0xefbe_4786,
+        0x0fc1_9dc6,
+        0x240c_a1cc,
+        0x2de9_2c6f,
+        0x4a74_84aa,
+        0x5cb0_a9dc,
+        0x76f9_88da,
+        0x983e_5152,
+        0xa831_c66d,
+        0xb003_27c8,
+        0xbf59_7fc7,
+        0xc6e0_0bf3,
+        0xd5a7_9147,
+        0x06ca_6351,
+        0x1429_2967,
+        0x27b7_0a85,
+        0x2e1b_2138,
+        0x4d2c_6dfc,
+        0x5338_0d13,
+        0x650a_7354,
+        0x766a_0abb,
+        0x81c2_c92e,
+        0x9272_2c85,
+        0xa2bf_e8a1,
+        0xa81a_664b,
+        0xc24b_8b70,
+        0xc76c_51a3,
+        0xd192_e819,
+        0xd699_0624,
+        0xf40e_3585,
+        0x106a_a070,
+        0x19a4_c116,
+        0x1e37_6c08,
+        0x2748_774c,
+        0x34b0_bcb5,
+        0x391c_0cb3,
+        0x4ed8_aa4a,
+        0x5b9c_ca4f,
+        0x682e_6ff3,
+        0x748f_82ee,
+        0x78a5_636f,
+        0x84c8_7814,
+        0x8cc7_0208,
+        0x90be_fffa,
+        0xa450_6ceb,
+        0xbef9_a3f7,
+        0xc671_78f2,
+    ];
+    let mut w = [0u32; 64];
+    for (i, chunk) in block.chunks_exact(4).enumerate() {
+        w[i] = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    }
+    for i in 16..64 {
+        let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+        let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16]
+            .wrapping_add(s0)
+            .wrapping_add(w[i - 7])
+            .wrapping_add(s1);
+    }
+    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+    for i in 0..64 {
+        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+        let ch = (e & f) ^ ((!e) & g);
+        let temp1 = h
+            .wrapping_add(s1)
+            .wrapping_add(ch)
+            .wrapping_add(K[i])
+            .wrapping_add(w[i]);
+        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let temp2 = s0.wrapping_add(maj);
+
+        h = g;
+        g = f;
+        f = e;
+        e = d.wrapping_add(temp1);
+        d = c;
+        c = b;
+        b = a;
+        a = temp1.wrapping_add(temp2);
+    }
+    state[0] = state[0].wrapping_add(a);
+    state[1] = state[1].wrapping_add(b);
+    state[2] = state[2].wrapping_add(c);
+    state[3] = state[3].wrapping_add(d);
+    state[4] = state[4].wrapping_add(e);
+    state[5] = state[5].wrapping_add(f);
+    state[6] = state[6].wrapping_add(g);
+    state[7] = state[7].wrapping_add(h);
 }
 
 /// The union of the plugins a change reaches and the ones that block it.
@@ -180,6 +919,7 @@ pub(crate) fn drive_plugins(
     if !connected {
         // Nothing can answer; the screen says it is not connected.
         task.queue.clear();
+        task.viewer_modules.reset();
     } else {
         for request in requests {
             if !task.queue.contains(&request) {
@@ -218,6 +958,7 @@ pub(crate) fn drive_plugins(
     for outcome in outcomes {
         if apply_outcome(&mut panel, &arrangements, session.as_deref_mut(), outcome) {
             invalidate_catalogs(&mut sources, &mut item_actions);
+            task.invalidate_viewer_modules();
         }
     }
     if disconnected {
@@ -229,7 +970,7 @@ pub(crate) fn drive_plugins(
         if let Some(request) = task.queue.pop_front() {
             let quiet = is_quiet(&request);
             let client = scene.client.clone();
-            let wake = proxy.map(|proxy| (**proxy).clone());
+            let wake = proxy.as_deref().map(|proxy| (**proxy).clone());
             let (send, outcome) = unbounded();
             std::thread::spawn(move || {
                 let tell = |outcome| {
@@ -243,6 +984,10 @@ pub(crate) fn drive_plugins(
             });
             task.in_flight = Some(InFlight { outcome, quiet });
         }
+    }
+    if connected && task.viewer_plugins_supported() {
+        let plugins_client = PluginsClient::new(scene.client.clone());
+        task.poll_viewer_modules(&plugins_client, proxy.as_deref());
     }
     let busy = task.in_flight.as_ref().is_some_and(|flight| !flight.quiet);
     panel.set_busy(busy);
@@ -917,5 +1662,355 @@ mod tests {
         }
         assert!(panel.install().unwrap().finished());
         assert!(panel.status_line().ends_with("Plugins installed."));
+    }
+
+    #[test]
+    fn sha256_hex_matches_nist_vectors() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+        // Exercises the >= 56-byte two-block padding branch.
+        let sixty_four_a = vec![b'a'; 64];
+        assert_eq!(
+            sha256_hex(&sixty_four_a),
+            "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb"
+        );
+    }
+
+    fn read_http_request(socket: &std::net::TcpStream) -> (String, Vec<u8>) {
+        let mut reader = BufReader::new(socket.try_clone().unwrap());
+        let mut head = String::new();
+        let mut content_length = 0usize;
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                content_length = value.trim().parse().unwrap();
+            }
+            if line == "\r\n" || line.is_empty() {
+                break;
+            }
+            head.push_str(&line);
+        }
+        let mut body = vec![0u8; content_length];
+        if content_length > 0 {
+            std::io::Read::read_exact(&mut reader, &mut body).unwrap();
+        }
+        (head, body)
+    }
+
+    fn sample_viewer_module_json(sha256: &str, byte_len: usize) -> serde_json::Value {
+        serde_json::json!({
+            "plugin_id": "github.com/o/demo",
+            "plugin_alias": "demo",
+            "plugin_name": "Demo",
+            "plugin_version": "0.1.0",
+            "plugin_runtime": "wasm",
+            "module_id": "hud",
+            "qualified_id": "github.com/o/demo/hud",
+            "label": "Demo HUD",
+            "description": "Overlay",
+            "wit_world": "spatial:viewer/plugin@1.0.0",
+            "sha256": sha256,
+            "byte_len": byte_len,
+            "surfaces": ["ui", "pixel_buffer"],
+            "permissions": ["viewer:ui"],
+            "limits": {},
+            "default_visible": true,
+            "config_rev": 1,
+            "settings": {},
+            "artifact_url": format!("/viewer-plugins/artifacts/{sha256}")
+        })
+    }
+
+    #[test]
+    fn viewer_module_polling_caches_etag_verifies_sha256_and_reloads() {
+        let wasm_bytes = b"\x00asm\x01\x00\x00\x00demo-component-payload".to_vec();
+        let digest = sha256_hex(&wasm_bytes);
+        let list_body = serde_json::json!({
+            "rev": 7,
+            "modules": [sample_viewer_module_json(&digest, wasm_bytes.len())],
+            "errors": []
+        })
+        .to_string();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_wasm = wasm_bytes.clone();
+        let server_digest = digest.clone();
+        let server = std::thread::spawn(move || {
+            // 1. Initial GET /viewer-plugins (no If-None-Match) -> 200 OK
+            let (mut s1, _) = listener.accept().unwrap();
+            let (head1, _) = read_http_request(&s1);
+            assert!(head1.starts_with("GET /viewer-plugins "), "{head1}");
+            assert!(!head1.to_ascii_lowercase().contains("if-none-match:"));
+            write!(
+                s1,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nETag: \"7\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{list_body}",
+                list_body.len()
+            )
+            .unwrap();
+
+            // 2. Artifact GET /viewer-plugins/artifacts/<sha256> -> 200 OK
+            let (mut s2, _) = listener.accept().unwrap();
+            let (head2, _) = read_http_request(&s2);
+            assert!(
+                head2.starts_with(&format!("GET /viewer-plugins/artifacts/{server_digest} ")),
+                "{head2}"
+            );
+            write!(
+                s2,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/wasm\r\nX-Spatial-Sha256: {server_digest}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                server_wasm.len()
+            )
+            .unwrap();
+            s2.write_all(&server_wasm).unwrap();
+
+            // 3. Conditional re-poll after manual reload -> carries If-None-Match: "7" -> 304
+            let (mut s3, _) = listener.accept().unwrap();
+            let (head3, _) = read_http_request(&s3);
+            assert!(head3.starts_with("GET /viewer-plugins "), "{head3}");
+            assert!(
+                head3.to_ascii_lowercase().contains("if-none-match: \"7\""),
+                "{head3}"
+            );
+            write!(
+                s3,
+                "HTTP/1.1 304 Not Modified\r\nETag: \"7\"\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+        });
+
+        let client = PluginsClient::new(
+            SpatialApiClient::new(format!("http://{addr}")).with_token("launch-token"),
+        );
+        let mut task = PluginsClientTask::default();
+        task.set_viewer_plugins_supported(true);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let ready = loop {
+            task.poll_viewer_modules(&client, None);
+            let ready = task.take_ready_viewer_artifacts();
+            if !ready.is_empty() {
+                break ready;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for artifact");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].0.qualified_id, "github.com/o/demo/hud");
+        assert_eq!(ready[0].1, wasm_bytes);
+        assert_eq!(task.viewer_modules_rev(), Some(7));
+
+        // Manual reload forces a conditional poll and re-emits cached bytes on 304.
+        task.request_viewer_module_reload("github.com/o/demo", "hud");
+        let reloaded = loop {
+            task.poll_viewer_modules(&client, None);
+            let ready = task.take_ready_viewer_artifacts();
+            if !ready.is_empty() {
+                break ready;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for reload");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(reloaded.len(), 1);
+        assert_eq!(reloaded[0].1, wasm_bytes);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn fetch_viewer_artifact_rejects_corrupted_sha256_and_oversized_payloads() {
+        let good_bytes = b"\x00asm\x01\x00\x00\x00expected";
+        let tampered_bytes = b"\x00asm\x01\x00\x00\x00tampered";
+        let expected_sha = sha256_hex(good_bytes);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sha_for_server = expected_sha.clone();
+        let server = std::thread::spawn(move || {
+            // 1. Tampered payload with matching header -> caught by body SHA-256 check.
+            let (mut s1, _) = listener.accept().unwrap();
+            let _ = read_http_request(&s1);
+            write!(
+                s1,
+                "HTTP/1.1 200 OK\r\nX-Spatial-Sha256: {sha_for_server}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                tampered_bytes.len()
+            )
+            .unwrap();
+            s1.write_all(tampered_bytes).unwrap();
+
+            // 2. Declared Content-Length above 16 MiB cap -> rejected before reading body.
+            let (mut s2, _) = listener.accept().unwrap();
+            let _ = read_http_request(&s2);
+            let oversized = MAX_VIEWER_ARTIFACT_BYTES + 1;
+            let _ = write!(
+                s2,
+                "HTTP/1.1 200 OK\r\nX-Spatial-Sha256: {sha_for_server}\r\nContent-Length: {oversized}\r\nConnection: close\r\n\r\n"
+            );
+        });
+
+        let client = PluginsClient::new(SpatialApiClient::new(format!("http://{addr}")));
+        let mismatch = client
+            .fetch_viewer_artifact(&expected_sha)
+            .expect_err("tampered payload must fail SHA-256 check");
+        assert!(mismatch.contains("SHA-256 mismatch"), "{mismatch}");
+
+        let too_big = client
+            .fetch_viewer_artifact(&expected_sha)
+            .expect_err("oversized artifact must be rejected");
+        assert!(too_big.contains("exceeds maximum"), "{too_big}");
+
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn plugins_client_proxy_and_source_approval_helpers_round_trip() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            // 1. Proxy POST
+            let (mut s1, _) = listener.accept().unwrap();
+            let (head1, body1) = read_http_request(&s1);
+            assert!(
+                head1.starts_with("POST /viewer-plugins/proxy/demo/v1/query "),
+                "{head1}"
+            );
+            assert!(head1.to_ascii_lowercase().contains("x-spatial-token: tok"));
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&body1).unwrap(),
+                serde_json::json!({"q": "sky"})
+            );
+            let reply = r#"{"ok":true}"#;
+            write!(
+                s1,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len()
+            )
+            .unwrap();
+
+            // 2. Source approval POST
+            let (mut s2, _) = listener.accept().unwrap();
+            let (head2, body2) = read_http_request(&s2);
+            assert!(head2.starts_with("POST /sources/approval "), "{head2}");
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&body2).unwrap(),
+                serde_json::json!({
+                    "session_id": "sess-1",
+                    "request_id": "req-9",
+                    "decision": "allow_once"
+                })
+            );
+            write!(
+                s2,
+                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+            )
+            .unwrap();
+        });
+
+        let client =
+            PluginsClient::new(SpatialApiClient::new(format!("http://{addr}")).with_token("tok"));
+        let (status, body) = client
+            .viewer_plugin_http_proxy(
+                "demo",
+                "POST",
+                "/v1/query",
+                Some(&serde_json::json!({"q": "sky"})),
+                4096,
+            )
+            .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(body, r#"{"ok":true}"#);
+
+        client
+            .submit_source_approval(&SourceApprovalSubmit {
+                session_id: "sess-1".to_owned(),
+                request_id: "req-9".to_owned(),
+                decision: spatial_api::SourceApprovalDecision::AllowOnce,
+            })
+            .unwrap();
+
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn stale_viewer_module_poll_completions_are_discarded_after_invalidation() {
+        let mut task = PluginsClientTask::default();
+        task.set_viewer_plugins_supported(true);
+        let stale_gen = task.viewer_modules.generation;
+        let (send, receiver) = unbounded();
+        task.viewer_modules.in_flight_list = Some(InFlightViewerList {
+            generation: stale_gen,
+            receiver,
+        });
+        // Invalidate bumps generation and clears in-flight state; even if a
+        // stale receiver is manually checked, its generation won't match.
+        task.invalidate_viewer_modules();
+        assert!(task.viewer_modules.in_flight_list.is_none());
+
+        let (send2, receiver2) = unbounded();
+        task.viewer_modules.in_flight_list = Some(InFlightViewerList {
+            generation: stale_gen,
+            receiver: receiver2,
+        });
+        let _ = send.send(Ok(None));
+        send2
+            .send(Ok(Some(ViewerModulesListResponse {
+                rev: 99,
+                modules: Vec::new(),
+                errors: Vec::new(),
+            })))
+            .unwrap();
+        task.viewer_modules.drain_list_result();
+        assert_eq!(
+            task.viewer_modules_rev(),
+            None,
+            "completion from an older generation must not overwrite state"
+        );
+    }
+
+    #[test]
+    fn ready_artifacts_deduplicates_repeated_reloads_by_qualified_id() {
+        let bytes_v1 = b"\x00asm\x01\x00\x00\x00v1".to_vec();
+        let bytes_v2 = b"\x00asm\x01\x00\x00\x00v2-newer".to_vec();
+        let sha1 = sha256_hex(&bytes_v1);
+        let sha2 = sha256_hex(&bytes_v2);
+        let desc1: ViewerModuleDescriptor =
+            serde_json::from_value(sample_viewer_module_json(&sha1, bytes_v1.len())).unwrap();
+        let mut desc2: ViewerModuleDescriptor =
+            serde_json::from_value(sample_viewer_module_json(&sha2, bytes_v2.len())).unwrap();
+        desc2.config_rev = 2;
+
+        let mut task = PluginsClientTask::default();
+        task.viewer_modules.descriptors = vec![desc1];
+        task.viewer_modules
+            .cache_artifact(sha1.clone(), bytes_v1.clone());
+        task.viewer_modules.emit_cached_deliveries();
+        // Repeated reload before draining replaces the queued entry instead of appending.
+        task.request_viewer_module_reload("github.com/o/demo", "hud");
+        task.viewer_modules.emit_cached_deliveries();
+        // Updated artifact/config_rev also replaces the pending entry cleanly.
+        task.viewer_modules.descriptors = vec![desc2.clone()];
+        task.viewer_modules
+            .cache_artifact(sha2.clone(), bytes_v2.clone());
+        task.viewer_modules.emit_cached_deliveries();
+
+        let drained = task.take_ready_viewer_artifacts();
+        assert_eq!(
+            drained.len(),
+            1,
+            "ready_artifacts must keep only one entry per qualified_id"
+        );
+        assert_eq!(drained[0].0.config_rev, 2);
+        assert_eq!(drained[0].0.sha256, sha2);
+        assert_eq!(drained[0].1, bytes_v2);
     }
 }

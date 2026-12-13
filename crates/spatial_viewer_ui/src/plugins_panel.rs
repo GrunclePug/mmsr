@@ -15,7 +15,7 @@ use bevy::prelude::*;
 use spatial_api::{
     ControlOption, ControlPanel, ControlValue, ControlValues, ControlWidget, PluginInstallEvent,
     PluginInstallPlanNode, PluginPreviewOp, PluginResolveResponse, PluginRole, PluginRuntimeKind,
-    PluginStatus, PluginSummary, PluginsListResponse,
+    PluginStatus, PluginSummary, PluginsListResponse, ViewerModuleSummary, ViewerSurfaceKind,
 };
 
 use crate::choice_control::{
@@ -60,6 +60,87 @@ const PLAN_LINE_CHARS: usize = 110;
 /// Said whenever an install runs native, Python or Go code.
 pub const OS_TRUST_DISCLOSURE: &str =
     "Building and running native, Python or Go plugins executes their code with your user privileges.";
+/// Said when an install only contains sandboxed WebAssembly viewer modules.
+pub const WASM_SANDBOX_DISCLOSURE: &str =
+    "Sandboxed WebAssembly viewer plugins run with zero OS access and are not OS-trusted.";
+/// Maximum recent sandbox log lines shown inline beside a quarantined module.
+const QUARANTINE_INLINE_LOG_LINES: usize = 3;
+
+/// Live viewer-side runtime state of one `[[viewer_modules]]` module.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ViewerModuleRuntimeStatus {
+    /// Compiled, initialized, and active inside the viewer sandbox.
+    Loaded,
+    /// Trapped or violated the ABI and isolated until manually reloaded.
+    Quarantined,
+    /// Fetching or Cranelift-compiling off the main thread.
+    Compiling,
+    /// Unloaded or owning plugin is disabled.
+    #[default]
+    Disabled,
+}
+
+impl ViewerModuleRuntimeStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Loaded => "Loaded",
+            Self::Quarantined => "Quarantined",
+            Self::Compiling => "Compiling",
+            Self::Disabled => "Disabled",
+        }
+    }
+}
+
+/// Live runtime state, fault diagnostic, and recent sandbox log lines for one
+/// viewer module, reported into [`PluginsPanel`] by the viewer coordinator.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ViewerModuleRuntimeInfo {
+    pub status: ViewerModuleRuntimeStatus,
+    /// Fault reason / trap kind when quarantined or rejected by host validation.
+    pub fault_detail: Option<String>,
+    /// Recent sandbox log lines emitted by this module.
+    pub recent_logs: Vec<String>,
+}
+
+/// Local viewer-side commands emitted by [`PluginsPanel`] (handled by the
+/// viewer sandbox coordinator rather than host HTTP endpoints).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PluginPanelCommand {
+    /// User clicked **Reload module** on a plugin's viewer module.
+    ReloadViewerModule {
+        plugin_id: String,
+        module_id: String,
+    },
+}
+
+/// Human-readable surface badge label for a viewer module surface kind.
+pub fn surface_badge_label(surface: ViewerSurfaceKind) -> &'static str {
+    match surface {
+        ViewerSurfaceKind::Ui => "UI",
+        ViewerSurfaceKind::Scene3d => "3D",
+        ViewerSurfaceKind::PixelBuffer => "2D Canvas",
+        ViewerSurfaceKind::Unknown => "Unknown",
+    }
+}
+
+/// Formats a canonical permission token for approval dialogs, clarifying
+/// viewer-scoped capabilities while preserving the exact canonical token.
+pub fn format_viewer_permission(token: &str) -> String {
+    match token {
+        "viewer:ui" => "viewer:ui (HUD panel surface)".to_owned(),
+        "viewer:scene_3d" => "viewer:scene_3d (3D scene primitives)".to_owned(),
+        "viewer:pixel_buffer" => "viewer:pixel_buffer (2D pixel canvas)".to_owned(),
+        "viewer:scene_read" => "viewer:scene_read (privacy-scoped scene context)".to_owned(),
+        "viewer:input" => "viewer:input (plugin surface pointer and key input)".to_owned(),
+        other if other.starts_with("viewer:dispatch_action:") => {
+            format!("{other} (click-gated own action)")
+        }
+        other if other.starts_with("viewer:http:") || other.starts_with("viewer:plugin_http:") => {
+            format!("{other} (scoped own backend HTTP route)")
+        }
+        other => other.to_owned(),
+    }
+}
 
 /// What the viewer is asked to do for the screen. The viewer runs each in
 /// the background and answers through [`PluginsPanel`].
@@ -131,6 +212,12 @@ pub struct PendingToggle {
     pub dependents: Vec<String>,
     /// How much saved arrangement the change would strand, already worded.
     pub arrangement_loss: Option<String>,
+    /// Runtime of the toggled plugin, used to show sandboxed vs OS-trusted status.
+    pub runtime: Option<PluginRuntimeKind>,
+    /// Whether the plugin runs OS-trusted host code.
+    pub os_trusted: bool,
+    /// Viewer-scoped permission tokens declared by the plugin.
+    pub viewer_permissions: Vec<String>,
 }
 
 impl PendingToggle {
@@ -149,14 +236,34 @@ impl PendingToggle {
                 self.name,
                 self.dependents.join(", ")
             ));
-        } else {
+        } else if self.arrangement_loss.is_some()
+            || !self.enable
+            || self.viewer_permissions.is_empty()
+        {
             parts.push(format!("{verb} {} changes saved arrangements.", self.name));
+        } else {
+            parts.push(format!("Enable {}?", self.name));
         }
         if let Some(loss) = &self.arrangement_loss {
             parts.push(format!(
                 "{}. They stay saved and return when it is enabled again.",
                 capitalized(loss)
             ));
+        }
+        if self.enable {
+            if self.runtime == Some(PluginRuntimeKind::Wasm) && !self.os_trusted {
+                parts.push("Runtime: wasm (sandboxed, not OS-trusted).".to_owned());
+            } else if self.os_trusted {
+                parts.push("Runtime runs with your user privileges (OS-trusted).".to_owned());
+            }
+            if !self.viewer_permissions.is_empty() {
+                let perms: Vec<String> = self
+                    .viewer_permissions
+                    .iter()
+                    .map(|p| format_viewer_permission(p))
+                    .collect();
+                parts.push(format!("Viewer permissions: {}.", perms.join("; ")));
+            }
         }
         parts.join(" ")
     }
@@ -304,12 +411,22 @@ impl PlanReview {
         text
     }
 
-    /// The trust sentence to show: always when something runs native code.
+    /// The trust sentence to show: always when something runs native code, and
+    /// an explicit sandboxed notice when installing viewer-only Wasm plugins.
     pub fn disclosure(&self) -> String {
         if self.response.nodes.iter().any(|node| node.os_trusted) {
             OS_TRUST_DISCLOSURE.to_owned()
-        } else {
+        } else if !self.response.disclosure.is_empty() {
             self.response.disclosure.clone()
+        } else if self
+            .response
+            .nodes
+            .iter()
+            .any(|node| node.runtime == PluginRuntimeKind::Wasm)
+        {
+            WASM_SANDBOX_DISCLOSURE.to_owned()
+        } else {
+            String::new()
         }
     }
 
@@ -378,6 +495,46 @@ pub fn node_meta(node: &PluginInstallPlanNode) -> String {
     ];
     if node.os_trusted {
         parts.push("runs with your user privileges".to_owned());
+    } else if node.runtime == PluginRuntimeKind::Wasm {
+        parts.push("sandboxed Wasm (not OS-trusted)".to_owned());
+    } else if node.runtime == PluginRuntimeKind::Luau {
+        parts.push("sandboxed Luau (not OS-trusted)".to_owned());
+    }
+    if !node.viewer_modules.is_empty() {
+        let mods: Vec<String> = node
+            .viewer_modules
+            .iter()
+            .map(|module| {
+                let surfaces: Vec<&str> = module
+                    .surfaces
+                    .iter()
+                    .copied()
+                    .map(surface_badge_label)
+                    .collect();
+                let raw_name = if module.label.is_empty() {
+                    module.id.as_str()
+                } else {
+                    module.label.as_str()
+                };
+                let name = flatten_untrusted_line(raw_name, LOG_LINE_CHARS);
+                if surfaces.is_empty() {
+                    name
+                } else {
+                    format!("{name} [{}]", surfaces.join(", "))
+                }
+            })
+            .collect();
+        parts.push(format!("viewer modules: {}", mods.join("; ")));
+    } else if node.viewer_module_count > 0 {
+        parts.push(format!(
+            "{} viewer module{}",
+            node.viewer_module_count,
+            if node.viewer_module_count == 1 {
+                ""
+            } else {
+                "s"
+            }
+        ));
     }
     parts.join(" · ")
 }
@@ -389,7 +546,7 @@ fn permission_lines(heading: &str, permissions: &[String]) -> String {
     lines.extend(
         permissions
             .iter()
-            .map(|permission| format!("- {permission}")),
+            .map(|permission| format!("- {}", format_viewer_permission(permission))),
     );
     lines.join("\n")
 }
@@ -661,6 +818,10 @@ pub struct PluginsPanel {
     logs: BTreeMap<String, Vec<String>>,
     log_asked_at: Option<f64>,
     requests: VecDeque<PluginsRequest>,
+    /// Live viewer-module runtime states keyed by `(plugin_id, module_id)`.
+    viewer_module_states: BTreeMap<(String, String), ViewerModuleRuntimeInfo>,
+    /// Local viewer commands emitted by UI buttons (e.g. manual module reload).
+    commands: VecDeque<PluginPanelCommand>,
     refresh_projection: bool,
     /// The GitHub specifier or local path typed in the install bar.
     spec: String,
@@ -702,6 +863,177 @@ impl PluginsPanel {
         self.requests.drain(..).collect()
     }
 
+    /// Local viewer-side commands queued since this was last called (such as
+    /// manual **Reload module** clicks).
+    pub fn take_commands(&mut self) -> Vec<PluginPanelCommand> {
+        self.commands.drain(..).collect()
+    }
+
+    /// Records the live viewer-side runtime status, fault details, and recent
+    /// sandbox logs for one `[[viewer_modules]]` entry.
+    pub fn set_viewer_module_state(
+        &mut self,
+        plugin_id: impl Into<String>,
+        module_id: impl Into<String>,
+        info: ViewerModuleRuntimeInfo,
+    ) {
+        self.viewer_module_states
+            .insert((plugin_id.into(), module_id.into()), info);
+    }
+
+    /// Clears recorded viewer-module runtime states for `plugin_id`.
+    pub fn clear_viewer_module_states(&mut self, plugin_id: &str) {
+        self.viewer_module_states
+            .retain(|(pid, _), _| pid != plugin_id);
+    }
+
+    /// Looks up the live runtime info for `(plugin_id, module_id)`, if recorded.
+    pub fn viewer_module_info(
+        &self,
+        plugin_id: &str,
+        module_id: &str,
+    ) -> Option<&ViewerModuleRuntimeInfo> {
+        self.viewer_module_states
+            .get(&(plugin_id.to_owned(), module_id.to_owned()))
+    }
+
+    /// Effective status of a plugin's viewer module, combining host metadata
+    /// with live sandbox status.
+    pub fn viewer_module_status(
+        &self,
+        plugin: &PluginSummary,
+        module: &ViewerModuleSummary,
+    ) -> ViewerModuleRuntimeStatus {
+        if !plugin.enabled {
+            return ViewerModuleRuntimeStatus::Disabled;
+        }
+        if let Some(info) = self.viewer_module_info(&plugin.id, &module.id) {
+            return info.status;
+        }
+        if module.error.is_some() {
+            ViewerModuleRuntimeStatus::Quarantined
+        } else {
+            ViewerModuleRuntimeStatus::Disabled
+        }
+    }
+
+    /// Emits [`PluginPanelCommand::ReloadViewerModule`] for row `index`
+    /// (preferring the first quarantined module, else the first declared
+    /// viewer module).
+    pub fn reload_viewer_module(&mut self, index: usize) {
+        if !self.actionable() || self.confirm.is_some() || self.previewing.is_some() {
+            return;
+        }
+        let Some(plugin) = self
+            .plugin_at(index)
+            .filter(|plugin| plugin.enabled && !plugin.viewer_modules.is_empty())
+        else {
+            return;
+        };
+        let target_module = plugin
+            .viewer_modules
+            .iter()
+            .find(|module| {
+                self.viewer_module_status(plugin, module) == ViewerModuleRuntimeStatus::Quarantined
+            })
+            .or_else(|| plugin.viewer_modules.first());
+        let Some(module) = target_module else {
+            return;
+        };
+        let command = PluginPanelCommand::ReloadViewerModule {
+            plugin_id: plugin.id.clone(),
+            module_id: module.id.clone(),
+        };
+        if !self.commands.contains(&command) {
+            self.commands.push_back(command);
+        }
+    }
+
+    /// Emits [`PluginPanelCommand::ReloadViewerModule`] for an explicit
+    /// `(plugin_id, module_id)` pair.
+    pub fn reload_viewer_module_by_id(
+        &mut self,
+        plugin_id: impl Into<String>,
+        module_id: impl Into<String>,
+    ) {
+        let command = PluginPanelCommand::ReloadViewerModule {
+            plugin_id: plugin_id.into(),
+            module_id: module_id.into(),
+        };
+        if !self.commands.contains(&command) {
+            self.commands.push_back(command);
+        }
+    }
+
+    /// Multi-line summary of a plugin's declared `[[viewer_modules]]`:
+    /// status (`Loaded`/`Quarantined`/`Compiling`/`Disabled`), surface badges
+    /// (`UI`, `3D`, `2D Canvas`), and fault details + recent log lines when
+    /// quarantined.
+    pub fn viewer_modules_summary_text(&self, plugin: &PluginSummary) -> String {
+        if plugin.viewer_modules.is_empty() {
+            return String::new();
+        }
+        let mut lines = Vec::new();
+        for module in &plugin.viewer_modules {
+            let status = self.viewer_module_status(plugin, module);
+            let surfaces: Vec<&str> = module
+                .surfaces
+                .iter()
+                .copied()
+                .map(surface_badge_label)
+                .collect();
+            let raw_name = if module.label.is_empty() {
+                module.id.as_str()
+            } else {
+                module.label.as_str()
+            };
+            let name = flatten_untrusted_line(raw_name, LOG_LINE_CHARS);
+            let module_id = flatten_untrusted_line(&module.id, LOG_LINE_CHARS);
+            let surface_text = if surfaces.is_empty() {
+                String::new()
+            } else {
+                format!(" · [{}]", surfaces.join(", "))
+            };
+            lines.push(format!(
+                "Viewer module: {name} ({module_id}) · {}{surface_text}",
+                status.label()
+            ));
+            let info = if plugin.enabled {
+                self.viewer_module_info(&plugin.id, &module.id)
+            } else {
+                None
+            };
+            let fault =
+                info.and_then(|entry| entry.fault_detail.as_deref())
+                    .or(if plugin.enabled {
+                        module.error.as_deref()
+                    } else {
+                        None
+                    });
+            if status == ViewerModuleRuntimeStatus::Quarantined || fault.is_some() {
+                if let Some(detail) = fault {
+                    let clean_detail = flatten_untrusted_line(detail, LOG_LINE_CHARS);
+                    if !clean_detail.is_empty() {
+                        lines.push(format!("  Fault: {clean_detail}"));
+                    }
+                }
+                if let Some(entry) = info {
+                    let from = entry
+                        .recent_logs
+                        .len()
+                        .saturating_sub(QUARANTINE_INLINE_LOG_LINES);
+                    for log_line in &entry.recent_logs[from..] {
+                        let clean_log = flatten_untrusted_line(log_line, LOG_LINE_CHARS);
+                        if !clean_log.is_empty() {
+                            lines.push(format!("  Log: {clean_log}"));
+                        }
+                    }
+                }
+            }
+        }
+        lines.join("\n")
+    }
+
     /// The viewer should refresh the session after a change reached the host.
     pub fn take_projection_refresh(&mut self) -> bool {
         std::mem::take(&mut self.refresh_projection)
@@ -728,6 +1060,14 @@ impl PluginsPanel {
             .collect();
         self.drafts.retain(|id, _| known.contains(&id.as_str()));
         self.logs.retain(|id, _| known.contains(&id.as_str()));
+        let enabled_ids: Vec<&str> = self
+            .plugins
+            .iter()
+            .filter(|plugin| plugin.enabled)
+            .map(|plugin| plugin.id.as_str())
+            .collect();
+        self.viewer_module_states
+            .retain(|(id, _), _| enabled_ids.contains(&id.as_str()));
         if self
             .detail
             .as_ref()
@@ -879,7 +1219,14 @@ impl PluginsPanel {
         let Some(plugin) = self.plugins.iter().find(|plugin| plugin.id == plugin_id) else {
             return;
         };
-        if dependents.is_empty() && arrangement_loss.is_none() {
+        let viewer_permissions: Vec<String> = plugin
+            .permissions
+            .iter()
+            .filter(|perm| perm.starts_with("viewer:"))
+            .cloned()
+            .collect();
+        let needs_viewer_approval = enable && !viewer_permissions.is_empty();
+        if dependents.is_empty() && arrangement_loss.is_none() && !needs_viewer_approval {
             self.requests.push_back(if enable {
                 PluginsRequest::Enable {
                     plugin_id: plugin_id.to_owned(),
@@ -898,6 +1245,9 @@ impl PluginsPanel {
             enable,
             dependents,
             arrangement_loss,
+            runtime: Some(plugin.runtime),
+            os_trusted: plugin.os_trusted,
+            viewer_permissions,
         });
     }
 
@@ -1418,6 +1768,36 @@ fn truncated(text: &str, max_chars: usize) -> String {
     format!("{kept}…")
 }
 
+/// Flattens untrusted fault messages and sandbox logs into a single safe line
+/// by stripping Unicode BiDi overrides/isolates, collapsing `\n`/`\r`/control
+/// characters into single spaces, and clamping length.
+fn flatten_untrusted_line(text: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(text.len().min(max_chars));
+    let mut prev_space = true;
+    for ch in text.chars() {
+        if matches!(
+            ch,
+            '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{061C}'
+        ) {
+            continue;
+        }
+        if ch.is_control() || ch.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    truncated(out.trim_end(), max_chars)
+}
+
 fn runtime_label(runtime: PluginRuntimeKind) -> &'static str {
     match runtime {
         PluginRuntimeKind::Rust => "rust",
@@ -1475,10 +1855,26 @@ fn origin_label(plugin: &PluginSummary) -> Option<&'static str> {
     }
 }
 
-/// The runtime, roles and origin of a plugin as one line of badges.
+/// The runtime, roles, viewer surfaces, and origin of a plugin as one line of
+/// badges.
 pub fn badges(plugin: &PluginSummary) -> String {
-    let mut parts = vec![runtime_label(plugin.runtime).to_owned()];
+    let runtime = if plugin.runtime == PluginRuntimeKind::Wasm && !plugin.os_trusted {
+        "wasm (sandboxed)".to_owned()
+    } else {
+        runtime_label(plugin.runtime).to_owned()
+    };
+    let mut parts = vec![runtime];
     parts.extend(plugin.roles.iter().map(|role| role_label(*role).to_owned()));
+    let mut surfaces = Vec::new();
+    for module in &plugin.viewer_modules {
+        for &surface in &module.surfaces {
+            let label = surface_badge_label(surface);
+            if !surfaces.contains(&label) {
+                surfaces.push(label);
+            }
+        }
+    }
+    parts.extend(surfaces.into_iter().map(str::to_owned));
     parts.extend(origin_label(plugin).map(str::to_owned));
     parts.join(" · ")
 }
@@ -1614,6 +2010,23 @@ fn spawn_plugin_row(parent: &mut ChildSpawnerCommands, row_index: usize) {
                 },
                 ViewerUiText::PluginRowDetail(row_index),
             ));
+            card.spawn((
+                Node {
+                    display: Display::None,
+                    width: Val::Percent(100.0),
+                    flex_direction: FlexDirection::Column,
+                    padding: UiRect::all(Val::Px(6.0)),
+                    ..default()
+                },
+                Chassis::tray(),
+                ViewerUiPanel::PluginRowViewerModules(row_index),
+            ))
+            .with_child((
+                Text::default(),
+                MenuText::new(TextRole::Mono, MenuInk::SECONDARY),
+                TextLayout::new_with_linebreak(LineBreak::WordOrCharacter),
+                ViewerUiText::PluginRowViewerModules(row_index),
+            ));
             card.spawn(Node {
                 width: Val::Percent(100.0),
                 flex_wrap: FlexWrap::Wrap,
@@ -1626,6 +2039,10 @@ fn spawn_plugin_row(parent: &mut ChildSpawnerCommands, row_index: usize) {
                     (ViewerUiButton::PluginEnable(row_index), "Enable"),
                     (ViewerUiButton::PluginDisable(row_index), "Disable"),
                     (ViewerUiButton::PluginRestart(row_index), "Restart"),
+                    (
+                        ViewerUiButton::PluginReloadViewerModule(row_index),
+                        "Reload module",
+                    ),
                     (ViewerUiButton::PluginToggleConfig(row_index), "Settings"),
                     (ViewerUiButton::PluginToggleLogs(row_index), "Logs"),
                     (ViewerUiButton::PluginUninstall(row_index), "Uninstall"),
@@ -2137,6 +2554,7 @@ pub fn handle_plugins_buttons(
             ViewerUiButton::PluginPlanPage(step) => panel.step_plan_page(step),
             ViewerUiButton::PluginInstallDismiss => panel.dismiss_install(),
             ViewerUiButton::PluginUninstall(index) => panel.begin_uninstall(index),
+            ViewerUiButton::PluginReloadViewerModule(index) => panel.reload_viewer_module(index),
             _ => {}
         }
     }
@@ -2203,6 +2621,12 @@ pub fn update_plugins_text(
                     .map(|plugin| status_label(plugin.status))
                     .unwrap_or_default()
                     .to_owned();
+            }
+            ViewerUiText::PluginRowViewerModules(index) => {
+                **text = panel
+                    .plugin_at(index)
+                    .map(|plugin| panel.viewer_modules_summary_text(plugin))
+                    .unwrap_or_default();
             }
             ViewerUiText::PluginConfirmText(index) => {
                 let here = |id: &str| panel.plugin_at(index).is_some_and(|plugin| plugin.id == id);
@@ -2406,17 +2830,40 @@ fn style_plugin_status(
     }
 }
 
-/// The newest lines of the open log, or why there are none.
+/// The newest lines of the open log (merging host worker logs with any
+/// viewer-module fault diagnostics and sandbox logs), or why there are none.
 fn log_text(panel: &PluginsPanel) -> String {
     let Some((id, PluginDetail::Logs)) = &panel.detail else {
         return String::new();
     };
-    match panel.logs.get(id) {
-        None => "Loading log...".to_owned(),
-        Some(lines) if lines.is_empty() => "The log is empty.".to_owned(),
-        Some(lines) => {
-            let from = lines.len().saturating_sub(LOG_LINES_SHOWN);
-            lines[from..]
+    let mut viewer_lines = Vec::new();
+    for ((plugin_id, module_id), info) in &panel.viewer_module_states {
+        if plugin_id != id {
+            continue;
+        }
+        let clean_module_id = flatten_untrusted_line(module_id, LOG_LINE_CHARS);
+        if let Some(fault) = &info.fault_detail {
+            let clean_fault = flatten_untrusted_line(fault, LOG_LINE_CHARS);
+            viewer_lines.push(format!(
+                "[viewer:{clean_module_id}] {} — {clean_fault}",
+                info.status.label()
+            ));
+        }
+        for line in &info.recent_logs {
+            let clean_line = flatten_untrusted_line(line, LOG_LINE_CHARS);
+            viewer_lines.push(format!("[viewer:{clean_module_id}] {clean_line}"));
+        }
+    }
+    match (panel.logs.get(id), viewer_lines.is_empty()) {
+        (None, true) => "Loading log...".to_owned(),
+        (Some(lines), true) if lines.is_empty() => "The log is empty.".to_owned(),
+        (host_lines, _) => {
+            let mut combined: Vec<&str> = host_lines
+                .map(|lines| lines.iter().map(String::as_str).collect())
+                .unwrap_or_default();
+            combined.extend(viewer_lines.iter().map(String::as_str));
+            let from = combined.len().saturating_sub(LOG_LINES_SHOWN);
+            combined[from..]
                 .iter()
                 .map(|line| truncated(line, LOG_LINE_CHARS))
                 .collect::<Vec<_>>()
@@ -2441,6 +2888,13 @@ pub fn update_plugins_panels(
             }
             ViewerUiPanel::PluginRow(index) => {
                 node.display = display_if(panel.plugin_at(index).is_some());
+            }
+            ViewerUiPanel::PluginRowViewerModules(index) => {
+                node.display = display_if(
+                    panel
+                        .plugin_at(index)
+                        .is_some_and(|plugin| !plugin.viewer_modules.is_empty()),
+                );
             }
             ViewerUiPanel::PluginsPager => node.display = display_if(panel.page_count() > 1),
             ViewerUiPanel::PluginConfirm(index) => {
@@ -2545,6 +2999,15 @@ pub fn update_plugins_button_colors(
             }
             ViewerUiButton::PluginRestart(index) => {
                 if enabled_when(index, |plugin| plugin.enabled) {
+                    set_button_color(color, false, interaction);
+                } else {
+                    set_disabled_button_color(color);
+                }
+            }
+            ViewerUiButton::PluginReloadViewerModule(index) => {
+                if enabled_when(index, |plugin| {
+                    plugin.enabled && !plugin.viewer_modules.is_empty()
+                }) {
                     set_button_color(color, false, interaction);
                 } else {
                     set_disabled_button_color(color);
@@ -3722,5 +4185,306 @@ mod tests {
         panel.show_list(list(plugins[..4].to_vec()));
         assert_eq!(panel.page, 0);
         assert_eq!(panel.plugin_at(0).unwrap().id, "plugin-0");
+    }
+
+    #[test]
+    fn viewer_modules_show_status_surface_badges_faults_and_emit_reload_command() {
+        let mut wasm_plugin = plugin("builtin:spatial-minimap", true);
+        wasm_plugin.runtime = PluginRuntimeKind::Wasm;
+        wasm_plugin.os_trusted = false;
+        wasm_plugin.roles = vec![PluginRole::Viewer];
+        wasm_plugin.permissions = vec![
+            "viewer:ui".to_owned(),
+            "viewer:scene_3d".to_owned(),
+            "viewer:pixel_buffer".to_owned(),
+        ];
+        wasm_plugin.viewer_modules = vec![ViewerModuleSummary {
+            id: "minimap".to_owned(),
+            label: "Spatial Minimap".to_owned(),
+            surfaces: vec![
+                ViewerSurfaceKind::Ui,
+                ViewerSurfaceKind::Scene3d,
+                ViewerSurfaceKind::PixelBuffer,
+            ],
+            error: None,
+        }];
+
+        let badge_line = badges(&wasm_plugin);
+        assert!(badge_line.contains("wasm (sandboxed)"), "{badge_line}");
+        assert!(badge_line.contains("UI"), "{badge_line}");
+        assert!(badge_line.contains("3D"), "{badge_line}");
+        assert!(badge_line.contains("2D Canvas"), "{badge_line}");
+
+        let mut panel = ready(vec![wasm_plugin]);
+        panel.set_viewer_module_state(
+            "builtin:spatial-minimap",
+            "minimap",
+            ViewerModuleRuntimeInfo {
+                status: ViewerModuleRuntimeStatus::Compiling,
+                fault_detail: None,
+                recent_logs: Vec::new(),
+            },
+        );
+        let compiling_text = panel.viewer_modules_summary_text(&panel.plugins()[0]);
+        assert!(compiling_text.contains("Compiling"), "{compiling_text}");
+        assert!(
+            compiling_text.contains("[UI, 3D, 2D Canvas]"),
+            "{compiling_text}"
+        );
+
+        panel.set_viewer_module_state(
+            "builtin:spatial-minimap",
+            "minimap",
+            ViewerModuleRuntimeInfo {
+                status: ViewerModuleRuntimeStatus::Loaded,
+                fault_detail: None,
+                recent_logs: Vec::new(),
+            },
+        );
+        assert!(panel
+            .viewer_modules_summary_text(&panel.plugins()[0])
+            .contains("Loaded"));
+
+        // Quarantine with fault details + recent sandbox log lines.
+        panel.set_viewer_module_state(
+            "builtin:spatial-minimap",
+            "minimap",
+            ViewerModuleRuntimeInfo {
+                status: ViewerModuleRuntimeStatus::Quarantined,
+                fault_detail: Some("OutOfFuel: exceeded 2_000_000 fuel budget".to_owned()),
+                recent_logs: vec![
+                    "init ok".to_owned(),
+                    "rendering frame 42".to_owned(),
+                    "trap reached".to_owned(),
+                ],
+            },
+        );
+        let q_text = panel.viewer_modules_summary_text(&panel.plugins()[0]);
+        assert!(q_text.contains("Quarantined"), "{q_text}");
+        assert!(q_text.contains("OutOfFuel"), "{q_text}");
+        assert!(q_text.contains("trap reached"), "{q_text}");
+
+        // Manual Reload module emits PluginPanelCommand::ReloadViewerModule.
+        panel.reload_viewer_module(0);
+        assert_eq!(
+            panel.take_commands(),
+            vec![PluginPanelCommand::ReloadViewerModule {
+                plugin_id: "builtin:spatial-minimap".to_owned(),
+                module_id: "minimap".to_owned(),
+            }]
+        );
+        assert!(panel.take_commands().is_empty());
+    }
+
+    #[test]
+    fn wasm_install_and_enable_approval_show_viewer_permissions_and_sandboxed_status() {
+        let node = PluginInstallPlanNode {
+            id: "github.com/o/minimap".to_owned(),
+            alias: "minimap".to_owned(),
+            name: "Spatial Minimap".to_owned(),
+            version: "0.1.0".to_owned(),
+            commit_sha: "a".repeat(40),
+            runtime: PluginRuntimeKind::Wasm,
+            manifest_sha256: "b".repeat(64),
+            asset_url: None,
+            asset_sha256: None,
+            build_recipe: "none".to_owned(),
+            permissions: vec![
+                "viewer:ui".to_owned(),
+                "viewer:pixel_buffer".to_owned(),
+                "viewer:scene_read".to_owned(),
+            ],
+            added_permissions: vec!["viewer:scene_3d".to_owned()],
+            os_trusted: false,
+            digest_verified: true,
+            is_update: false,
+            previous_version: None,
+            viewer_module_count: 1,
+            viewer_modules: vec![ViewerModuleSummary {
+                id: "minimap".to_owned(),
+                label: "Radar".to_owned(),
+                surfaces: vec![ViewerSurfaceKind::Ui, ViewerSurfaceKind::PixelBuffer],
+                error: None,
+            }],
+        };
+
+        let meta = node_meta(&node);
+        assert!(meta.contains("sandboxed Wasm (not OS-trusted)"), "{meta}");
+        assert!(!meta.contains("runs with your user privileges"), "{meta}");
+        assert!(meta.contains("Radar [UI, 2D Canvas]"), "{meta}");
+
+        let perms = node_permissions(&node);
+        assert!(perms.contains("viewer:ui (HUD panel surface)"), "{perms}");
+        assert!(
+            perms.contains("viewer:pixel_buffer (2D pixel canvas)"),
+            "{perms}"
+        );
+        assert!(
+            perms.contains("viewer:scene_read (privacy-scoped scene context)"),
+            "{perms}"
+        );
+
+        let plan = PlanReview {
+            response: PluginResolveResponse {
+                plan_id: "p1".to_owned(),
+                lockfile_generation: 1,
+                nodes: vec![node],
+                disclosure: String::new(),
+                preflight_errors: Vec::new(),
+            },
+            arrangement_loss: None,
+            previewing: false,
+            page: 0,
+        };
+        assert_eq!(plan.disclosure(), WASM_SANDBOX_DISCLOSURE);
+
+        // Enable approval prompts when viewer-scoped permissions are declared.
+        let mut disabled_wasm = plugin("builtin:spatial-minimap", false);
+        disabled_wasm.runtime = PluginRuntimeKind::Wasm;
+        disabled_wasm.os_trusted = false;
+        disabled_wasm.permissions = vec!["viewer:ui".to_owned(), "viewer:input".to_owned()];
+        let mut panel = ready(vec![disabled_wasm]);
+        panel.begin_toggle(0, true);
+        panel.take_requests();
+        panel.resolve_preview("builtin:spatial-minimap", true, vec![], None);
+        let confirm = panel
+            .confirmation()
+            .expect("viewer permissions require enable confirmation");
+        let text = confirm.text();
+        assert!(text.contains("sandboxed, not OS-trusted"), "{text}");
+        assert!(text.contains("viewer:ui (HUD panel surface)"), "{text}");
+        assert!(text.contains("viewer:input"), "{text}");
+    }
+
+    #[test]
+    fn disabled_plugins_prune_viewer_states_reload_guards_modals_and_logs_flatten_control_chars() {
+        let mut wasm_plugin = plugin("builtin:spatial-minimap", true);
+        wasm_plugin.runtime = PluginRuntimeKind::Wasm;
+        wasm_plugin.viewer_modules = vec![ViewerModuleSummary {
+            id: "minimap".to_owned(),
+            label: "Minimap".to_owned(),
+            surfaces: vec![ViewerSurfaceKind::Ui],
+            error: None,
+        }];
+        let mut panel = ready(vec![wasm_plugin.clone()]);
+        panel.set_viewer_module_state(
+            "builtin:spatial-minimap",
+            "minimap",
+            ViewerModuleRuntimeInfo {
+                status: ViewerModuleRuntimeStatus::Quarantined,
+                fault_detail: Some("line1\r\n\u{202E}spoof\t\x07line2".to_owned()),
+                recent_logs: vec!["ok\n\u{2066}injected\r\x1b[31mred".to_owned()],
+            },
+        );
+
+        // Untrusted fault/log lines flatten newlines, control chars, and BiDi overrides
+        // in both the summary drawer and the merged Logs drawer.
+        let summary = panel.viewer_modules_summary_text(&panel.plugins()[0]);
+        assert!(summary.contains("  Fault: line1 spoof line2"), "{summary}");
+        assert!(summary.contains("  Log: ok injected [31mred"), "{summary}");
+        assert!(!summary.contains('\u{202E}'));
+        assert!(!summary.contains('\u{2066}'));
+        assert!(!summary.contains('\r'));
+        assert_eq!(summary.lines().count(), 3);
+
+        panel.detail = Some(("builtin:spatial-minimap".to_owned(), PluginDetail::Logs));
+        panel.set_viewer_module_state(
+            "builtin:spatial-minimap",
+            "mod\n\u{202E}bad",
+            ViewerModuleRuntimeInfo {
+                status: ViewerModuleRuntimeStatus::Quarantined,
+                fault_detail: Some("f1\r\n\u{2066}f2".to_owned()),
+                recent_logs: vec!["l1\n\u{202E}l2".to_owned()],
+            },
+        );
+        let merged_logs = log_text(&panel);
+        assert!(
+            merged_logs.contains("[viewer:mod bad] Quarantined — f1 f2"),
+            "{merged_logs}"
+        );
+        assert!(
+            merged_logs.contains("[viewer:mod bad] l1 l2"),
+            "{merged_logs}"
+        );
+        assert!(!merged_logs.contains('\u{202E}'));
+        assert!(!merged_logs.contains('\u{2066}'));
+        assert!(!merged_logs.contains('\r'));
+        assert_eq!(merged_logs.lines().count(), 4);
+        panel.detail = None;
+
+        // `node_meta` also flattens untrusted viewer module labels/IDs.
+        let mut dirty_node = PluginInstallPlanNode {
+            id: "github.com/o/dirty".to_owned(),
+            alias: "dirty".to_owned(),
+            name: "Dirty".to_owned(),
+            version: "0.1.0".to_owned(),
+            commit_sha: "a".repeat(40),
+            runtime: PluginRuntimeKind::Wasm,
+            manifest_sha256: "b".repeat(64),
+            asset_url: None,
+            asset_sha256: None,
+            build_recipe: "none".to_owned(),
+            permissions: vec!["viewer:ui".to_owned()],
+            added_permissions: vec![],
+            os_trusted: false,
+            digest_verified: true,
+            is_update: false,
+            previous_version: None,
+            viewer_module_count: 1,
+            viewer_modules: vec![ViewerModuleSummary {
+                id: "m1".to_owned(),
+                label: "Radar\r\n\u{202E}Spoof".to_owned(),
+                surfaces: vec![ViewerSurfaceKind::Ui],
+                error: None,
+            }],
+        };
+        let clean_meta = node_meta(&dirty_node);
+        assert!(clean_meta.contains("Radar Spoof [UI]"), "{clean_meta}");
+        assert!(!clean_meta.contains('\n'));
+        assert!(!clean_meta.contains('\u{202E}'));
+        dirty_node.viewer_modules[0].label.clear();
+        dirty_node.viewer_modules[0].id = "id\n\u{2066}x".to_owned();
+        let clean_meta_id = node_meta(&dirty_node);
+        assert!(clean_meta_id.contains("id x [UI]"), "{clean_meta_id}");
+        assert!(!clean_meta_id.contains('\u{2066}'));
+
+        // Pending preview or confirmation blocks reload_viewer_module.
+        panel.begin_toggle(0, false);
+        panel.take_requests();
+        panel.reload_viewer_module(0);
+        assert!(
+            panel.take_commands().is_empty(),
+            "previewing must block reload_viewer_module"
+        );
+        panel.resolve_preview(
+            "builtin:spatial-minimap",
+            false,
+            vec!["dependent".to_owned()],
+            None,
+        );
+        panel.reload_viewer_module(0);
+        assert!(
+            panel.take_commands().is_empty(),
+            "pending confirmation must block reload_viewer_module"
+        );
+        panel.cancel_pending();
+
+        // Disabled plugin always reports Disabled status and show_list prunes its cached state.
+        let mut disabled = wasm_plugin;
+        disabled.enabled = false;
+        assert_eq!(
+            panel.viewer_module_status(&disabled, &disabled.viewer_modules[0]),
+            ViewerModuleRuntimeStatus::Disabled
+        );
+        panel.show_list(PluginsListResponse {
+            plugins: vec![disabled],
+            rollback_available: false,
+        });
+        assert!(panel
+            .viewer_module_info("builtin:spatial-minimap", "minimap")
+            .is_none());
+        let disabled_summary = panel.viewer_modules_summary_text(&panel.plugins()[0]);
+        assert!(disabled_summary.contains("Disabled"), "{disabled_summary}");
+        assert!(!disabled_summary.contains("Fault:"), "{disabled_summary}");
     }
 }

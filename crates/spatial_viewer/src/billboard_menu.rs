@@ -156,6 +156,12 @@ fn find_point<'a>(
         .find(|point| point.image_id == image_id && point.point_key.as_deref() == key)
 }
 
+fn right_click_blocked_by_surface(ui_capture: &UiInputCapture) -> bool {
+    ui_capture.pointer_over_live_window
+        || ui_capture.pointer_over_live_window_bar
+        || ui_capture.pointer_over_plugin_surface
+}
+
 /// Opens the menu of what is under a right-click: a folder, as a left press
 /// there would find it (its cube while closed, its name, badge or close
 /// icons at any time); else a video's control strip, failing that the
@@ -181,8 +187,8 @@ pub(crate) fn open_billboard_menu(
     if right_clicks.read().count() == 0 {
         return;
     }
-    // A window in the world takes its own right clicks.
-    if ui_capture.pointer_over_live_window || ui_capture.pointer_over_live_window_bar {
+    // A window or interactive plugin surface in the world takes its own right clicks.
+    if right_click_blocked_by_surface(&ui_capture) {
         return;
     }
     let Ok(window) = window_query.single() else {
@@ -1250,5 +1256,22 @@ mod tests {
         assert_eq!(timestamp_label(754.5), "12-34.500");
         assert_eq!(timestamp_label(3723.456), "1-02-03.456");
         assert_eq!(trimmed(23.976_025, 3), "23.976");
+    }
+
+    #[test]
+    fn right_click_menu_yields_to_plugin_surfaces_and_live_windows() {
+        assert!(!right_click_blocked_by_surface(&UiInputCapture::default()));
+        assert!(right_click_blocked_by_surface(&UiInputCapture {
+            pointer_over_plugin_surface: true,
+            ..default()
+        }));
+        assert!(right_click_blocked_by_surface(&UiInputCapture {
+            pointer_over_live_window: true,
+            ..default()
+        }));
+        assert!(right_click_blocked_by_surface(&UiInputCapture {
+            pointer_over_live_window_bar: true,
+            ..default()
+        }));
     }
 }

@@ -38,10 +38,10 @@ pub type Slots = [Option<Chord>; SLOT_COUNT];
 const DOUBLE_TAP_SECONDS: f64 = 0.3;
 
 /// Whether text is being typed somewhere (into a control panel field or a
-/// [`TextEntry`]), or a binding is being captured. Refreshed by
-/// [`update_typing_focus`] once the UI has handled this frame's presses, so
-/// [`ControlInput`] need not borrow the state it is read from, which the
-/// systems that end typing change.
+/// [`TextEntry`]), a binding is being captured, or a live window / sandboxed
+/// plugin surface holds the keyboard. Refreshed by [`update_typing_focus`] once
+/// the UI has handled this frame's presses, so [`ControlInput`] need not borrow
+/// the state it is read from, which the systems that end typing change.
 #[derive(Resource, Default)]
 pub struct TypingFocus {
     typing: bool,
@@ -49,6 +49,17 @@ pub struct TypingFocus {
     /// The keyboard belongs to a window in the world: even the keys that
     /// end typing go to it, except the one that takes the keyboard back.
     window_keyboard: bool,
+    /// The keyboard belongs to a focused sandboxed plugin surface (outside
+    /// text entry): `PauseMenu` and `Step*` navigation stay readable while
+    /// camera/world shortcuts stand down.
+    plugin_keyboard: bool,
+}
+
+impl TypingFocus {
+    /// Whether a sandboxed plugin surface currently holds keyboard navigation focus.
+    pub fn plugin_keyboard(&self) -> bool {
+        self.plugin_keyboard
+    }
 }
 
 /// Which window in the world has the keyboard, if one does, named for the
@@ -58,27 +69,59 @@ pub struct WindowKeyboardFocus {
     pub holder: Option<String>,
 }
 
+/// Which sandboxed plugin surface currently holds keyboard navigation focus,
+/// if any (for example its qualified module key). Acquired only on explicit
+/// user interaction with a plugin surface and cleared on `Action::PauseMenu`
+/// or modal suspension.
+#[derive(Resource, Default, Clone, Debug, PartialEq, Eq)]
+pub struct PluginKeyboardFocus {
+    pub holder: Option<String>,
+}
+
+/// Discrete keyboard navigation actions routed to a focused sandboxed plugin
+/// surface through [`ControlInput::plugin_key_nav`], without exposing raw
+/// [`KeyCode`] reads outside `input_bindings.rs`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PluginKeyNav {
+    Confirm,
+    Cancel,
+    StepUp,
+    StepDown,
+    StepLeft,
+    StepRight,
+    Backspace,
+}
+
 pub fn update_typing_focus(
     control_panel: Res<ControlPanelState>,
     text_entry: Res<TextEntry>,
     editor: Res<BindingEditor>,
     window_focus: Res<WindowKeyboardFocus>,
+    plugin_focus: Option<Res<PluginKeyboardFocus>>,
     combo: Option<Res<crate::choice_control::MenuCombobox>>,
     mut focus: ResMut<TypingFocus>,
 ) {
     let window_keyboard = window_focus.holder.is_some();
     // An open menu combobox takes typing as its filter.
-    let filtering = combo.is_some_and(|combo| combo.is_open());
-    let typing =
-        control_panel.input_focused() || text_entry.is_active() || window_keyboard || filtering;
+    let text_typing = control_panel.input_focused()
+        || text_entry.is_active()
+        || combo.is_some_and(|combo| combo.is_open());
+    let plugin_keyboard = !window_keyboard
+        && !text_typing
+        && plugin_focus
+            .as_deref()
+            .is_some_and(|holder| holder.holder.is_some());
+    let typing = text_typing || window_keyboard || plugin_keyboard;
     let capturing = editor.holds_input();
     if focus.typing != typing
         || focus.capturing != capturing
         || focus.window_keyboard != window_keyboard
+        || focus.plugin_keyboard != plugin_keyboard
     {
         focus.typing = typing;
         focus.capturing = capturing;
         focus.window_keyboard = window_keyboard;
+        focus.plugin_keyboard = plugin_keyboard;
     }
 }
 
@@ -622,6 +665,15 @@ impl Action {
         matches!(self, Self::ReleaseWindowKeyboard)
     }
 
+    /// Answers while a sandboxed plugin surface holds keyboard focus:
+    /// `PauseMenu` (to leave focus) and directional `Step*` navigation.
+    pub fn reads_while_plugin_has_keyboard(self) -> bool {
+        matches!(
+            self,
+            Self::PauseMenu | Self::StepUp | Self::StepDown | Self::StepLeft | Self::StepRight
+        )
+    }
+
     pub fn context(self) -> ActionContext {
         match self {
             Self::PauseMenu | Self::ShowControls => ActionContext::Everywhere,
@@ -1093,6 +1145,8 @@ impl InputReading<'_> {
         }
         let reads_anyway = if self.focus.window_keyboard {
             action.reads_while_window_has_keyboard()
+        } else if self.focus.plugin_keyboard {
+            action.reads_while_plugin_has_keyboard()
         } else {
             action.reads_while_typing()
         };
@@ -1185,6 +1239,46 @@ impl ControlInput<'_> {
         self.focus.typing
     }
 
+    /// A sandboxed plugin surface holds keyboard navigation focus (not text entry).
+    pub fn plugin_keyboard(&self) -> bool {
+        self.focus.plugin_keyboard
+    }
+
+    /// Discrete navigation actions pressed this frame while a sandboxed plugin
+    /// surface holds keyboard focus. Returns empty when no plugin surface is
+    /// focused or a binding is being captured.
+    pub fn plugin_key_nav(&self) -> Vec<PluginKeyNav> {
+        if !self.focus.plugin_keyboard || self.focus.capturing {
+            return Vec::new();
+        }
+        let mut events = Vec::new();
+        if self.just_pressed(Action::PauseMenu) {
+            events.push(PluginKeyNav::Cancel);
+        }
+        if self.just_pressed(Action::StepUp) {
+            events.push(PluginKeyNav::StepUp);
+        }
+        if self.just_pressed(Action::StepDown) {
+            events.push(PluginKeyNav::StepDown);
+        }
+        if self.just_pressed(Action::StepLeft) {
+            events.push(PluginKeyNav::StepLeft);
+        }
+        if self.just_pressed(Action::StepRight) {
+            events.push(PluginKeyNav::StepRight);
+        }
+        if self
+            .keys
+            .any_just_pressed([KeyCode::Enter, KeyCode::NumpadEnter])
+        {
+            events.push(PluginKeyNav::Confirm);
+        }
+        if self.keys.just_pressed(KeyCode::Backspace) {
+            events.push(PluginKeyNav::Backspace);
+        }
+        events
+    }
+
     pub fn bindings(&self) -> &ControlBindings {
         &self.bindings
     }
@@ -1198,6 +1292,69 @@ impl ControlInput<'_> {
             focus: &self.focus,
         }
     }
+}
+
+/// Routed pointer button reader for HUD widgets and plugin canvases so no
+/// module outside [`input_bindings`](self) reads `MouseButton::*` directly.
+#[derive(SystemParam)]
+pub struct UiPointerInput<'w> {
+    mouse: Option<Res<'w, ButtonInput<MouseButton>>>,
+}
+
+impl UiPointerInput<'_> {
+    pub fn primary_pressed(&self) -> bool {
+        self.mouse
+            .as_deref()
+            .is_some_and(|mouse| mouse.pressed(MouseButton::Left))
+    }
+
+    pub fn primary_just_pressed(&self) -> bool {
+        self.mouse
+            .as_deref()
+            .is_some_and(|mouse| mouse.just_pressed(MouseButton::Left))
+    }
+
+    pub fn primary_just_released(&self) -> bool {
+        self.mouse
+            .as_deref()
+            .is_some_and(|mouse| mouse.just_released(MouseButton::Left))
+    }
+
+    pub fn secondary_just_pressed(&self) -> bool {
+        self.mouse
+            .as_deref()
+            .is_some_and(|mouse| mouse.just_pressed(MouseButton::Right))
+    }
+
+    pub fn secondary_just_released(&self) -> bool {
+        self.mouse
+            .as_deref()
+            .is_some_and(|mouse| mouse.just_released(MouseButton::Right))
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn init_test_ui_pointer(app: &mut App) {
+    app.init_resource::<ButtonInput<MouseButton>>();
+}
+
+#[cfg(test)]
+pub(crate) fn test_ui_pointer_clear(world: &mut World) {
+    world.resource_mut::<ButtonInput<MouseButton>>().clear();
+}
+
+#[cfg(test)]
+pub(crate) fn test_ui_pointer_press_primary(world: &mut World) {
+    world
+        .resource_mut::<ButtonInput<MouseButton>>()
+        .press(MouseButton::Left);
+}
+
+#[cfg(test)]
+pub(crate) fn test_ui_pointer_release_primary(world: &mut World) {
+    let mut mouse = world.resource_mut::<ButtonInput<MouseButton>>();
+    mouse.clear_just_pressed(MouseButton::Left);
+    mouse.release(MouseButton::Left);
 }
 
 #[cfg(test)]
@@ -1473,5 +1630,78 @@ mod tests {
             }
         }
         check(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"));
+    }
+
+    #[test]
+    fn plugin_keyboard_lane_allows_pause_and_steps_while_blocking_world_keys() {
+        let mut app = App::new();
+        app.init_resource::<ControlPanelState>()
+            .init_resource::<TextEntry>()
+            .init_resource::<BindingEditor>()
+            .init_resource::<WindowKeyboardFocus>()
+            .init_resource::<PluginKeyboardFocus>()
+            .init_resource::<TypingFocus>()
+            .init_resource::<ControlBindings>()
+            .init_resource::<ControlInputState>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<Time<Real>>();
+
+        #[derive(Resource, Default)]
+        struct Snapshot {
+            typing: bool,
+            plugin_keyboard: bool,
+            move_forward: bool,
+            step_up: bool,
+            pause: bool,
+            nav: Vec<PluginKeyNav>,
+        }
+
+        app.init_resource::<Snapshot>().add_systems(
+            Update,
+            (
+                update_typing_focus,
+                |input: ControlInput, mut out: ResMut<Snapshot>| {
+                    out.typing = input.typing();
+                    out.plugin_keyboard = input.plugin_keyboard();
+                    out.move_forward = input.just_pressed(Action::MoveForward);
+                    out.step_up = input.just_pressed(Action::StepUp);
+                    out.pause = input.just_pressed(Action::PauseMenu);
+                    out.nav = input.plugin_key_nav();
+                },
+            )
+                .chain(),
+        );
+
+        app.world_mut().resource_mut::<PluginKeyboardFocus>().holder =
+            Some("minimap::main".to_owned());
+        {
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.press(KeyCode::KeyW);
+            keys.press(KeyCode::ArrowUp);
+            keys.press(KeyCode::Escape);
+            keys.press(KeyCode::Enter);
+            keys.press(KeyCode::Backspace);
+        }
+        app.update();
+
+        let snap = app.world().resource::<Snapshot>();
+        assert!(snap.typing);
+        assert!(snap.plugin_keyboard);
+        assert!(!snap.move_forward, "world movement keys must stand down");
+        assert!(snap.step_up, "StepUp stays readable via ControlInput");
+        assert!(snap.pause, "PauseMenu stays readable via ControlInput");
+        assert!(snap.nav.contains(&PluginKeyNav::Cancel));
+        assert!(snap.nav.contains(&PluginKeyNav::StepUp));
+        assert!(snap.nav.contains(&PluginKeyNav::Confirm));
+        assert!(snap.nav.contains(&PluginKeyNav::Backspace));
+
+        // Window keyboard takes precedence over plugin keyboard.
+        app.world_mut().resource_mut::<WindowKeyboardFocus>().holder = Some("term".to_owned());
+        app.update();
+        let snap = app.world().resource::<Snapshot>();
+        assert!(!snap.plugin_keyboard);
+        assert!(!snap.step_up);
+        assert!(snap.nav.is_empty());
     }
 }
