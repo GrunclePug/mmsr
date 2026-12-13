@@ -154,13 +154,17 @@ impl MediaBillboard {
     }
 
     pub(crate) fn update_media(&mut self, point: &BillboardPoint) {
+        self.update_identity_metadata(point);
+        self.source_size = point.source_size;
+    }
+
+    pub(crate) fn update_identity_metadata(&mut self, point: &BillboardPoint) {
         self.point_key = point.point_key.clone();
         self.primary_rev = point.primary_rev;
         self.settings_key = point.settings_key();
         self.path = point.path.clone();
         self.is_video = point.is_video;
         self.duration_seconds = point.duration_seconds;
-        self.source_size = point.source_size;
     }
 
     pub fn remove_assets(
@@ -244,6 +248,7 @@ const BILLBOARD_UNKNOWN_SOURCE_SIDE: u32 = 2048;
 
 impl BillboardPoint {
     pub(crate) fn update_projection_metadata(&mut self, point: &ProjectionPoint) {
+        self.point_key = point.point_key.as_deref().map(Arc::from);
         self.path = Arc::from(point.path.as_str());
         self.display_face_path = point.display_face_path().map(Arc::from);
         self.status = point.status;
@@ -265,11 +270,13 @@ impl BillboardPoint {
     pub fn is_decodable(&self) -> bool {
         !self.is_query
             && (self.tile.is_some()
-                || (self.status == PointStatus::Ready && self.display_face_path.is_some()))
+                || (matches!(self.status, PointStatus::Ready | PointStatus::Generating)
+                    && self.display_face_path.is_some()))
     }
 
     fn decodes_video_still(&self) -> bool {
-        self.is_video
+        self.status == PointStatus::Ready
+            && self.is_video
             && self.tile.is_none()
             && self.display_face_path.as_deref() == Some(self.path.as_ref())
     }
@@ -397,6 +404,10 @@ pub struct ImageLoadingState {
     in_flight: HashMap<usize, InFlightLoad>,
     loaded: HashMap<usize, LoadedBillboardRecord>,
     revised_residents: HashSet<usize>,
+    /// Resident billboards whose attached GPU texture came from a fallback or
+    /// preserved prior surface whose `source_size` intentionally differs from
+    /// `record.point.source_size` until a real replacement upload lands.
+    preserved_surface_sizes: HashSet<usize>,
     failed: HashMap<usize, BillboardVisual>,
     completed: CompletedWork<ImageLoadResult>,
     decode_workers: Arc<AtomicUsize>,
@@ -499,6 +510,14 @@ struct ImageLoadResult {
     /// step: unlike the tile grid this replaced, there is no partial state
     /// to carry across frames.
     uploaded_surface: Option<UploadedBillboardSurface>,
+    /// True when an unreadable `Generating` live preview fell back to a
+    /// procedural StatusCard instead of decoding the preview file.
+    used_fallback: bool,
+}
+
+struct DecodedBillboardOutcome {
+    image: DecodedImage,
+    used_fallback: bool,
 }
 
 struct UploadedBillboardSurface {
@@ -696,6 +715,7 @@ impl ImageLoadingState {
             in_flight: HashMap::new(),
             loaded: HashMap::new(),
             revised_residents: HashSet::new(),
+            preserved_surface_sizes: HashSet::new(),
             failed: HashMap::new(),
             completed: CompletedWork::default(),
             decode_workers: Arc::default(),
@@ -741,6 +761,7 @@ impl ImageLoadingState {
         let outgoing_in_flight = std::mem::take(&mut self.in_flight);
         let outgoing_loaded = std::mem::take(&mut self.loaded);
         self.revised_residents.clear();
+        self.preserved_surface_sizes.clear();
         // Every decode for the outgoing catalog is now pointless work.
         for load in outgoing_in_flight.values() {
             load.cancel.cancel();
@@ -831,6 +852,7 @@ impl ImageLoadingState {
                 scale: record.point.scale,
                 surface_assets: record.surface_assets.clone(),
             });
+            self.preserved_surface_sizes.remove(id);
             false
         });
         self.points_revision += 1;
@@ -876,6 +898,7 @@ impl ImageLoadingState {
             if let Some(record) = self.loaded.remove(&id) {
                 self.coverage_revision += 1;
                 self.revised_residents.remove(&id);
+                self.preserved_surface_sizes.remove(&id);
                 retired = Some(RetiredBillboard {
                     image_id: id,
                     entity: record.entity,
@@ -895,17 +918,23 @@ impl ImageLoadingState {
             }
             record.point = next.clone();
         } else if next.is_decodable() {
-            if !self.in_flight.contains_key(&id)
-                && !self.failed.contains_key(&id)
-                && !self.pending.replace_in_place(id, next.clone())
-            {
-                self.return_to_pending(next.clone());
+            if !self.in_flight.contains_key(&id) && !self.failed.contains_key(&id) {
+                let visual_changed = previous.visual() != visual || !previous.is_decodable();
+                if !self.pending.replace_in_place(id, next.clone()) {
+                    self.return_to_pending(next.clone());
+                }
+                if visual_changed {
+                    self.pending_admissible = true;
+                    self.inadmissible_passes = 0;
+                }
             }
         } else if self.pending.remove(id).is_some() {
             self.coverage_revision += 1;
         }
-        if previous.score != next.score {
+        if previous.score != next.score || previous.status != next.status {
             self.points_revision += 1;
+        }
+        if previous.score != next.score {
             match (previous.score, next.score) {
                 (None, Some(_)) => self.scored_points += 1,
                 (Some(_), None) => self.scored_points = self.scored_points.saturating_sub(1),
@@ -976,6 +1005,59 @@ impl ImageLoadingState {
     /// before their replacements were ready to take their place.
     fn committed_texture_bytes(&self) -> usize {
         self.committed_with_resident_bytes(self.resident_texture_bytes())
+    }
+
+    /// Total GPU texture bytes currently resident plus committed by active
+    /// (non-cancelled) in-flight decodes and resident promotions (net of
+    /// displaced residents), for host viewport reporting.
+    #[allow(dead_code)]
+    pub(crate) fn committed_vram_bytes(&self) -> u64 {
+        let resident = self.resident_texture_bytes();
+        if self.uploads_paused() {
+            return resident as u64;
+        }
+        let mut net_incoming = 0usize;
+        for (id, load) in &self.in_flight {
+            if load.cancel.is_cancelled() {
+                continue;
+            }
+            let next_bytes = self.point_texture_bytes(&load.point);
+            let displaced: usize = if let Some(record) = self.loaded.get(id) {
+                record.resident_bytes
+            } else {
+                load.reserved_victims
+                    .iter()
+                    .filter_map(|victim| self.loaded.get(victim))
+                    .map(|record| record.resident_bytes)
+                    .sum()
+            };
+            net_incoming = net_incoming.saturating_add(next_bytes.saturating_sub(displaced));
+        }
+        resident.saturating_add(net_incoming) as u64
+    }
+
+    /// Whether `image_id` is resident and queued for an in-place texture reload.
+    #[allow(dead_code)]
+    pub(crate) fn is_revised_resident(&self, image_id: usize) -> bool {
+        self.revised_residents.contains(&image_id)
+    }
+
+    /// Syncs a resident [`MediaBillboard`]'s metadata from `point`, preserving
+    /// `billboard.source_size` while a visual reload is pending or when the
+    /// attached texture came from a fallback/preserved surface whose aspect
+    /// differs from `point.source_size`.
+    pub(crate) fn sync_resident_billboard_metadata(
+        &self,
+        billboard: &mut MediaBillboard,
+        point: &BillboardPoint,
+    ) {
+        if self.revised_residents.contains(&point.image_id)
+            || self.preserved_surface_sizes.contains(&point.image_id)
+        {
+            billboard.update_identity_metadata(point);
+        } else {
+            billboard.update_media(point);
+        }
     }
 
     fn resident_texture_bytes(&self) -> usize {
@@ -1776,19 +1858,25 @@ pub fn receive_image_loads(
         let Some(mut completed) = state.completed.pop_front() else {
             break;
         };
-        let completed_bytes = completed
-            .uploaded_surface
-            .as_ref()
-            .map(|surface| surface.bytes)
-            .or_else(|| {
-                completed
-                    .result
-                    .as_ref()
-                    .ok()
-                    .and_then(|decoded| decoded.surface.as_ref())
-                    .map(|surface| surface.pixels.len())
-            })
-            .unwrap_or(0);
+        let keep_existing_on_fallback =
+            completed.used_fallback && state.loaded.contains_key(&completed.point.image_id);
+        let completed_bytes = if keep_existing_on_fallback {
+            0
+        } else {
+            completed
+                .uploaded_surface
+                .as_ref()
+                .map(|surface| surface.bytes)
+                .or_else(|| {
+                    completed
+                        .result
+                        .as_ref()
+                        .ok()
+                        .and_then(|decoded| decoded.surface.as_ref())
+                        .map(|surface| surface.pixels.len())
+                })
+                .unwrap_or(0)
+        };
         if !upload_fits_frame_budget(uploaded_textures, uploaded_bytes, completed_bytes) {
             state.completed.push_front(completed);
             break;
@@ -1837,33 +1925,37 @@ pub fn receive_image_loads(
 
         let point = in_flight.point.clone();
 
-        if let Ok(decoded) = &mut completed.result {
-            if let Some(surface) = decoded.surface.take() {
-                let layout = BillboardSurfaceLayout {
-                    x: surface.x,
-                    y: surface.y,
-                    width: surface.width,
-                    height: surface.height,
-                };
-                let texture_handle = images.add(billboard_surface_to_bevy_image(surface));
-                let material_handle = materials.add(StandardMaterial {
-                    base_color_texture: Some(texture_handle.clone()),
-                    alpha_mode: BILLBOARD_SURFACE_ALPHA_MODE,
-                    cull_mode: None,
-                    unlit: true,
-                    ..default()
-                });
-                completed.uploaded_surface = Some(UploadedBillboardSurface {
-                    layout,
-                    texture_handle,
-                    material_handle,
-                    bytes: completed_bytes,
-                });
-                uploaded_textures += 1;
-                uploaded_bytes += completed_bytes;
-            } else if completed.uploaded_surface.is_some() {
-                uploaded_textures += 1;
-                uploaded_bytes += completed_bytes;
+        let keep_existing_on_fallback =
+            completed.used_fallback && state.loaded.contains_key(&point.image_id);
+        if !keep_existing_on_fallback {
+            if let Ok(decoded) = &mut completed.result {
+                if let Some(surface) = decoded.surface.take() {
+                    let layout = BillboardSurfaceLayout {
+                        x: surface.x,
+                        y: surface.y,
+                        width: surface.width,
+                        height: surface.height,
+                    };
+                    let texture_handle = images.add(billboard_surface_to_bevy_image(surface));
+                    let material_handle = materials.add(StandardMaterial {
+                        base_color_texture: Some(texture_handle.clone()),
+                        alpha_mode: BILLBOARD_SURFACE_ALPHA_MODE,
+                        cull_mode: None,
+                        unlit: true,
+                        ..default()
+                    });
+                    completed.uploaded_surface = Some(UploadedBillboardSurface {
+                        layout,
+                        texture_handle,
+                        material_handle,
+                        bytes: completed_bytes,
+                    });
+                    uploaded_textures += 1;
+                    uploaded_bytes += completed_bytes;
+                } else if completed.uploaded_surface.is_some() {
+                    uploaded_textures += 1;
+                    uploaded_bytes += completed_bytes;
+                }
             }
         }
 
@@ -1889,6 +1981,32 @@ pub fn receive_image_loads(
                 }
 
                 if let Some(record) = state.loaded.get(&point.image_id) {
+                    if completed.used_fallback {
+                        // A transient read failure for a newer live preview must not
+                        // clobber an already-resident preview or rich StatusCard with
+                        // a blank fallback card.
+                        remove_uploaded_billboard_surface(
+                            &completed.uploaded_surface,
+                            &mut images,
+                            &mut materials,
+                        );
+                        let entity = record.entity;
+                        if let Ok(mut billboard) = billboard_query.get_mut(entity) {
+                            billboard.update_identity_metadata(&point);
+                        }
+                        let record = state
+                            .loaded
+                            .get_mut(&point.image_id)
+                            .expect("loaded billboard was inspected above");
+                        record.visual = point.visual();
+                        record.point = point;
+                        state.revised_residents.remove(&completed.point.image_id);
+                        state
+                            .preserved_surface_sizes
+                            .insert(completed.point.image_id);
+                        state.coverage_revision += 1;
+                        continue;
+                    }
                     let entity = record.entity;
                     let old_assets = record.surface_assets.clone();
                     let surface_assets = attach_billboard_surface(
@@ -1919,6 +2037,9 @@ pub fn receive_image_loads(
                     record.texture_limit = completed.texture_limit;
                     record.surface_assets = surface_assets;
                     state.revised_residents.remove(&completed.point.image_id);
+                    state
+                        .preserved_surface_sizes
+                        .remove(&completed.point.image_id);
                     state.coverage_revision += 1;
                     continue;
                 }
@@ -1982,6 +2103,11 @@ pub fn receive_image_loads(
                     billboard_world_size.0,
                     completed.uploaded_surface,
                 );
+                let source_size = if completed.used_fallback {
+                    Some(UVec2::splat(texture_side))
+                } else {
+                    point.source_size
+                };
                 commands.entity(entity).insert(MediaBillboard {
                     image_id: point.image_id,
                     point_key: point.point_key.clone(),
@@ -1990,7 +2116,7 @@ pub fn receive_image_loads(
                     path: point.path.clone(),
                     is_video: point.is_video,
                     duration_seconds: point.duration_seconds,
-                    source_size: point.source_size,
+                    source_size,
                     texture_side,
                     surface_assets: surface_assets.clone(),
                 });
@@ -2002,6 +2128,11 @@ pub fn receive_image_loads(
                     if into_free_room {
                         state.cache_churn.reloads_into_free_room += 1;
                     }
+                }
+                if completed.used_fallback {
+                    state.preserved_surface_sizes.insert(point.image_id);
+                } else {
+                    state.preserved_surface_sizes.remove(&point.image_id);
                 }
                 state.coverage_revision += 1;
                 state.loaded.insert(
@@ -2433,6 +2564,7 @@ fn evict_loaded_billboard(
     };
     state.coverage_revision += 1;
     state.revised_residents.remove(&image_id);
+    state.preserved_surface_sizes.remove(&image_id);
     state.pending_admissible = true;
     state.inadmissible_passes = 0;
     commands.entity(record.entity).despawn();
@@ -2473,12 +2605,13 @@ fn start_image_load(
     workers.fetch_add(1, AtomicOrdering::Relaxed);
     spawn_background(move || {
         let outcome = decode_billboard_image(&point, texture_limit, video_still_seconds, &cancel);
-        let result = match outcome {
-            Ok(decoded) if !cancel.is_cancelled() => {
-                Ok(encode_billboard_surface(&decoded, texture_format))
-            }
-            Ok(_) => Err("Decode cancelled".to_owned()),
-            Err(error) => Err(error.to_string()),
+        let (result, used_fallback) = match outcome {
+            Ok(decoded) if !cancel.is_cancelled() => (
+                Ok(encode_billboard_surface(&decoded.image, texture_format)),
+                decoded.used_fallback,
+            ),
+            Ok(_) => (Err("Decode cancelled".to_owned()), false),
+            Err(error) => (Err(error.to_string()), false),
         };
         let encode_tally = result
             .as_ref()
@@ -2492,6 +2625,7 @@ fn start_image_load(
             result,
             cancel,
             uploaded_surface: None,
+            used_fallback,
         });
         workers.fetch_sub(1, AtomicOrdering::Release);
     });
@@ -2505,12 +2639,15 @@ fn decode_billboard_image(
     texture_limit: u32,
     video_still_seconds: Option<f32>,
     cancel: &CancelToken,
-) -> anyhow::Result<DecodedImage> {
+) -> anyhow::Result<DecodedBillboardOutcome> {
     if cancel.is_cancelled() {
         anyhow::bail!("cancelled");
     }
     if let Some(face) = &point.tile {
-        return Ok(crate::kind_tile::render_tile(face));
+        return Ok(DecodedBillboardOutcome {
+            image: crate::kind_tile::render_tile(face),
+            used_fallback: false,
+        });
     }
     if let Some(still_seconds) = video_still_seconds {
         // ffmpeg runs as one uninterruptible child process, so the only
@@ -2519,20 +2656,42 @@ fn decode_billboard_image(
         if cancel.is_cancelled() {
             anyhow::bail!("cancelled");
         }
-        return Ok(frame);
+        return Ok(DecodedBillboardOutcome {
+            image: frame,
+            used_fallback: false,
+        });
     }
 
     let path = point
         .display_face_path
         .as_deref()
         .context("missing display face")?;
-    let source = open_image_file(Path::new(path))?;
-    // Fitting is the other half of the cost, and by now the camera has had
-    // the whole file read to move on.
-    if cancel.is_cancelled() {
-        anyhow::bail!("cancelled");
+    let decoded = open_image_file(Path::new(path)).and_then(|source| {
+        // Fitting is the other half of the cost, and by now the camera has had
+        // the whole file read to move on.
+        if cancel.is_cancelled() {
+            anyhow::bail!("cancelled");
+        }
+        fit_image_to_square(source, texture_limit)
+    });
+    match decoded {
+        Ok(image) => Ok(DecodedBillboardOutcome {
+            image,
+            used_fallback: false,
+        }),
+        Err(_) if cancel.is_cancelled() => anyhow::bail!("cancelled"),
+        Err(error) if point.status == PointStatus::Generating => {
+            eprintln!(
+                "Live preview for image {} unavailable ({error:#}); falling back to status card",
+                point.image_id
+            );
+            Ok(DecodedBillboardOutcome {
+                image: crate::kind_tile::render_status_card_fallback(point),
+                used_fallback: true,
+            })
+        }
+        Err(error) => Err(error),
     }
-    fit_image_to_square(source, texture_limit)
 }
 
 fn remove_uploaded_billboard_surface(
@@ -3525,6 +3684,7 @@ impl ImageLoadingState {
             result,
             cancel,
             uploaded_surface,
+            used_fallback: false,
         });
     }
 
@@ -4845,33 +5005,36 @@ mod tests {
         point.path = "".into();
         point.status = PointStatus::Failed;
         assert!(!point.is_decodable());
-        point.tile = Some(crate::kind_tile::TileFace {
-            kind: crate::kind_tile::face_for(&spatial_api::ProjectionPoint {
-                image_id: 1,
-                point_key: None,
-                path: "a.pdf".to_owned(),
-                position: [0.0; 3],
-                group: None,
-                width: None,
-                height: None,
-                media_type: "pdf".to_owned(),
-                duration_seconds: None,
-                coordinate_labels: [None, None, None],
-                web: None,
-                score: None,
-                status: PointStatus::Ready,
-                mutable_position: false,
-                media_rev: 0,
-                primary_rev: 0,
-                caps: Vec::new(),
-                face_path: None,
-                face_label: None,
-                score_detail: None,
-                progress: None,
-                position_provisional: false,
-            })
-            .expect("tile")
-            .kind,
+        let pdf_tile = crate::kind_tile::face_for(&spatial_api::ProjectionPoint {
+            image_id: 1,
+            point_key: None,
+            path: "a.pdf".to_owned(),
+            position: [0.0; 3],
+            group: None,
+            width: None,
+            height: None,
+            media_type: "pdf".to_owned(),
+            duration_seconds: None,
+            coordinate_labels: [None, None, None],
+            web: None,
+            score: None,
+            status: PointStatus::Ready,
+            mutable_position: false,
+            media_rev: 0,
+            primary_rev: 0,
+            caps: Vec::new(),
+            face_path: None,
+            face_label: None,
+            score_detail: None,
+            progress: None,
+            position_provisional: false,
+        })
+        .expect("tile");
+        let crate::kind_tile::TileFace::Kind { kind, .. } = pdf_tile else {
+            panic!("expected Kind tile");
+        };
+        point.tile = Some(crate::kind_tile::TileFace::Kind {
+            kind,
             label: "Report".into(),
         });
         assert!(point.is_decodable());
@@ -4885,6 +5048,7 @@ mod tests {
         point.point_key = Some("point".into());
         let mut state = ImageLoadingState::new(vec![point.clone()], 16, 1, 0);
         state.failed.insert(point.image_id, point.visual());
+        let saved_face_path = point.display_face_path.take();
         let mut colors = Vec::new();
         for status in [
             PointStatus::Unexplored,
@@ -4901,6 +5065,12 @@ mod tests {
             assert!(!colors.contains(&color));
             colors.push(color);
         }
+        point.display_face_path = saved_face_path;
+        point.status = PointStatus::Generating;
+        assert!(
+            point.is_decodable(),
+            "Generating with a live preview path must be decodable"
+        );
         point.status = PointStatus::Ready;
         assert!(state.update_points(vec![point]).unwrap().is_empty());
         assert!(state.failed.is_empty());
@@ -4977,6 +5147,7 @@ mod tests {
                 material_handle: staged_material,
                 bytes: 0,
             }),
+            used_fallback: false,
         });
         let single = point.texture_bytes(state.texture_format);
         state.set_session_gpu_policy(single, true);
@@ -5452,6 +5623,7 @@ mod tests {
             }),
             cancel,
             uploaded_surface: None,
+            used_fallback: false,
         });
         let mut pause_menu = PauseMenuState::default();
         pause_menu.resume();
@@ -6087,5 +6259,499 @@ mod tests {
             state.point_texture_bytes(&revised),
             revised.texture_bytes_capped(BillboardTextureFormat::Bc7, 0)
         );
+    }
+
+    fn projection_point(id: usize, status: PointStatus) -> ProjectionPoint {
+        ProjectionPoint {
+            image_id: id,
+            point_key: Some(format!("reactive:test:{id}")),
+            path: String::new(),
+            face_path: None,
+            position: [0.0, 0.0, 2.0],
+            group: None,
+            width: None,
+            height: None,
+            media_type: "image".to_owned(),
+            duration_seconds: None,
+            coordinate_labels: [None, None, None],
+            web: None,
+            score: None,
+            score_detail: None,
+            status,
+            mutable_position: false,
+            media_rev: 0,
+            primary_rev: 0,
+            caps: Vec::new(),
+            face_label: None,
+            progress: None,
+            position_provisional: true,
+        }
+    }
+
+    #[test]
+    fn generating_live_preview_reloads_via_revised_residents_and_promotes_in_place() {
+        let queued_api = projection_point(1, PointStatus::Queued);
+        let mut current = test_point(1, Vec3::Z * 2.0);
+        current.update_projection_metadata(&queued_api);
+        assert!(current.is_decodable());
+        assert!(current.tile.is_some());
+
+        let mut state = ImageLoadingState::new(Vec::new(), 64 * 1024 * 1024, 2, 0);
+        state = receive_decoded(
+            state,
+            Vec::new(),
+            current.clone(),
+            Some(UVec2::splat(crate::kind_tile::TILE_SIDE)),
+        );
+        let original_entity = state.loaded_entity(1).expect("resident queued card");
+        assert!(!state.is_revised_resident(1));
+
+        // Transition Queued -> Generating (25% progress, no preview): stays resident on the
+        // same entity and schedules an in-place StatusCard reload via `revised_residents`.
+        let mut gen_card_api = queued_api.clone();
+        gen_card_api.status = PointStatus::Generating;
+        gen_card_api.progress = Some(0.25);
+        gen_card_api.face_label = Some("Drafting".to_owned());
+        let mut next = current.clone();
+        next.update_projection_metadata(&gen_card_api);
+        assert!(next.tile.is_some());
+        assert!(state.patch_point_metadata(&current, &next).is_none());
+        assert!(state.is_revised_resident(1));
+        assert_eq!(state.loaded_entity(1), Some(original_entity));
+        state = receive_decoded(
+            state,
+            Vec::new(),
+            next.clone(),
+            Some(UVec2::splat(crate::kind_tile::TILE_SIDE)),
+        );
+        assert!(!state.is_revised_resident(1));
+        current = next;
+
+        // Quantized progress jitter within the same 5% bucket does not re-dirty the resident.
+        let mut jitter_api = gen_card_api.clone();
+        jitter_api.progress = Some(0.26);
+        let mut jitter = current.clone();
+        jitter.update_projection_metadata(&jitter_api);
+        assert!(state.patch_point_metadata(&current, &jitter).is_none());
+        assert!(
+            !state.is_revised_resident(1),
+            "progress jitter in the same bucket must not thrash revised_residents"
+        );
+
+        // Live preview rev 1 arrives: `tile` clears, `display_face_path` populates, and the
+        // resident StatusCard stays displayed until preview rev 1 finishes decoding.
+        let mut preview1_api = gen_card_api.clone();
+        preview1_api.face_path = Some("/cache/preview_1.png".to_owned());
+        preview1_api.media_rev = 1;
+        preview1_api.width = Some(512);
+        preview1_api.height = Some(512);
+        let mut preview1 = current.clone();
+        preview1.update_projection_metadata(&preview1_api);
+        assert!(preview1.tile.is_none());
+        assert!(preview1.is_decodable());
+        assert!(state.patch_point_metadata(&current, &preview1).is_none());
+        assert!(state.is_revised_resident(1));
+        // Resident visual still shows the previous StatusCard while preview 1 is decoding.
+        assert!(state.loaded[&1].visual.tile.is_some());
+
+        // Superseding preview rev 2 while rev 1 is in flight cancels rev 1 without retiring the
+        // resident StatusCard and keeps `1` queued in `revised_residents`.
+        let cancel_rev1 = CancelToken::new();
+        state.in_flight.insert(
+            1,
+            InFlightLoad {
+                point: preview1.clone(),
+                texture_limit: 0,
+                cancel: cancel_rev1.clone(),
+                reserved_victims: vec![1],
+            },
+        );
+        let mut preview2_api = preview1_api.clone();
+        preview2_api.face_path = Some("/cache/preview_2.png".to_owned());
+        preview2_api.media_rev = 2;
+        let mut preview2 = preview1.clone();
+        preview2.update_projection_metadata(&preview2_api);
+        assert!(state.patch_point_metadata(&preview1, &preview2).is_none());
+        assert!(cancel_rev1.is_cancelled());
+        assert!(state.is_revised_resident(1));
+        assert!(state.loaded[&1].visual.tile.is_some());
+
+        state = receive_decoded(state, Vec::new(), preview2.clone(), Some(UVec2::splat(512)));
+        assert!(!state.is_revised_resident(1));
+        assert_eq!(state.loaded[&1].visual.media_rev, 2);
+        assert_eq!(state.loaded[&1].visual.status, PointStatus::Generating);
+        assert!(state.loaded[&1].visual.tile.is_none());
+
+        // Final promotion to Ready at media_rev = 3 swaps texture in-place without retiring.
+        let mut ready_api = preview2_api;
+        ready_api.status = PointStatus::Ready;
+        ready_api.path = "/out/final.png".to_owned();
+        ready_api.face_path = None;
+        ready_api.media_rev = 3;
+        ready_api.width = Some(1024);
+        ready_api.height = Some(1024);
+        let mut ready = preview2.clone();
+        ready.update_projection_metadata(&ready_api);
+        assert!(state.patch_point_metadata(&preview2, &ready).is_none());
+        assert!(state.is_revised_resident(1));
+        assert_eq!(state.loaded[&1].visual.media_rev, 2);
+
+        state = receive_decoded(state, Vec::new(), ready, Some(UVec2::splat(1024)));
+        assert!(!state.is_revised_resident(1));
+        assert_eq!(state.loaded[&1].visual.status, PointStatus::Ready);
+        assert_eq!(state.loaded[&1].visual.media_rev, 3);
+        assert_eq!(state.loaded[&1].point.path.as_ref(), "/out/final.png");
+    }
+
+    #[test]
+    fn generating_preview_falls_back_to_status_card_when_unreadable_and_decodes_when_valid() {
+        let missing = std::env::temp_dir().join(format!(
+            "spatial_viewer_missing_preview_{}.png",
+            std::process::id()
+        ));
+        let mut point = test_point(7, Vec3::Z);
+        point.status = PointStatus::Generating;
+        point.path = "".into();
+        point.display_face_path = Some(missing.to_string_lossy().into_owned().into());
+        point.tile = None;
+        point.media_rev = 1;
+
+        let cancel = CancelToken::new();
+        let fallback = decode_billboard_image(&point, 512, None, &cancel)
+            .expect("unreadable Generating preview falls back to StatusCard");
+        assert!(fallback.used_fallback);
+        let expected_card = crate::kind_tile::render_status_card_fallback(&point);
+        assert_eq!(fallback.image.side, expected_card.side);
+        assert_eq!(fallback.image.rgba, expected_card.rgba);
+
+        // Generating video with a live preview image must NOT invoke ffmpeg video decoding.
+        let mut gen_video = point.clone();
+        gen_video.is_video = true;
+        gen_video.path = "/out/clip.mp4".into();
+        assert!(!gen_video.decodes_video_still());
+
+        // Once a valid preview PNG exists on disk at the next media_rev, decode reads it.
+        let preview_path = std::env::temp_dir().join(format!(
+            "spatial_viewer_valid_preview_{}.png",
+            std::process::id()
+        ));
+        let solid = image::RgbaImage::from_pixel(16, 16, image::Rgba([20, 180, 90, 255]));
+        solid.save(&preview_path).expect("write preview png");
+        point.display_face_path = Some(preview_path.to_string_lossy().into_owned().into());
+        point.media_rev = 2;
+
+        let decoded = decode_billboard_image(&point, 512, None, &cancel)
+            .expect("valid Generating preview decodes");
+        let _ = std::fs::remove_file(&preview_path);
+        assert!(!decoded.used_fallback);
+        assert_eq!(decoded.image.side, 16);
+        assert_ne!(decoded.image.rgba, expected_card.rgba);
+        assert_eq!(&decoded.image.rgba[0..4], &[20, 180, 90, 255]);
+    }
+
+    #[test]
+    fn fallback_preserves_resident_surface_and_sets_square_source_size_on_first_load() {
+        let mut first_point = test_point(10, Vec3::Z);
+        first_point.status = PointStatus::Generating;
+        first_point.display_face_path = Some("/cache/missing_preview.png".into());
+        first_point.tile = None;
+        first_point.source_size = Some(UVec2::new(1024, 512));
+        first_point.media_rev = 1;
+
+        let mut app = App::new();
+        let mut state = ImageLoadingState::new(Vec::new(), 16 * 1024 * 1024, 1, 0);
+        let side = crate::kind_tile::TILE_SIDE;
+        let fallback_surface = crate::media_decode::BillboardSurface {
+            x: 0,
+            y: 0,
+            width: side,
+            height: side,
+            pixels: vec![0; billboard_surface_bytes(UVec2::splat(side), state.texture_format)],
+            format: state.texture_format,
+        };
+        let cancel1 = CancelToken::new();
+        state.in_flight.insert(
+            10,
+            InFlightLoad {
+                point: first_point.clone(),
+                texture_limit: 0,
+                cancel: cancel1.clone(),
+                reserved_victims: Vec::new(),
+            },
+        );
+        state.completed.push(ImageLoadResult {
+            point: first_point.clone(),
+            texture_limit: 0,
+            encode_tally: SurfaceEncodeTally::default(),
+            encode_tally_counted: false,
+            result: Ok(DecodedBillboardImage {
+                side,
+                surface: Some(fallback_surface),
+                encode_tally: SurfaceEncodeTally::default(),
+            }),
+            cancel: cancel1,
+            uploaded_surface: None,
+            used_fallback: true,
+        });
+        let mut pause_menu = PauseMenuState::default();
+        pause_menu.resume();
+        app.insert_resource(state)
+            .insert_resource(pause_menu)
+            .insert_resource(BillboardMesh(Handle::default()))
+            .insert_resource(BillboardWorldSize(1.0))
+            .insert_resource(NavigationSettings::new(4.0, 10.0))
+            .insert_resource(ViewBounds::default())
+            .init_resource::<Assets<Image>>()
+            .init_resource::<Assets<StandardMaterial>>()
+            .init_resource::<PointCloud>()
+            .add_systems(Update, receive_image_loads);
+        app.update();
+
+        // First-load fallback uploads a square 256x256 card and aligns `source_size` to square.
+        let (entity, first_tex) = {
+            let state = app.world().resource::<ImageLoadingState>();
+            let record = &state.loaded[&10];
+            (
+                record.entity,
+                record
+                    .surface_assets
+                    .texture_handle
+                    .as_ref()
+                    .expect("first-load fallback texture")
+                    .id(),
+            )
+        };
+        let billboard = app.world().get::<MediaBillboard>(entity).unwrap();
+        assert_eq!(billboard.source_size, Some(UVec2::splat(side)));
+
+        // Now deliver a real 512x256 preview at media_rev = 2, followed by an unreadable rev 3
+        // fallback: rev 3 must preserve rev 2's resident texture and source_size!
+        let mut rev2 = first_point.clone();
+        rev2.display_face_path = Some("/cache/preview_2.png".into());
+        rev2.source_size = Some(UVec2::new(512, 256));
+        rev2.media_rev = 2;
+        {
+            let mut state = app.world_mut().resource_mut::<ImageLoadingState>();
+            let cancel2 = CancelToken::new();
+            state.in_flight.insert(
+                10,
+                InFlightLoad {
+                    point: rev2.clone(),
+                    texture_limit: 0,
+                    cancel: cancel2.clone(),
+                    reserved_victims: vec![10],
+                },
+            );
+            state.completed.push(ImageLoadResult {
+                point: rev2.clone(),
+                texture_limit: 0,
+                encode_tally: SurfaceEncodeTally::default(),
+                encode_tally_counted: false,
+                result: Ok(DecodedBillboardImage {
+                    side: 512,
+                    surface: Some(crate::media_decode::BillboardSurface {
+                        x: 0,
+                        y: 0,
+                        width: 512,
+                        height: 256,
+                        pixels: vec![
+                            0;
+                            billboard_surface_bytes(
+                                UVec2::new(512, 256),
+                                state.texture_format
+                            )
+                        ],
+                        format: state.texture_format,
+                    }),
+                    encode_tally: SurfaceEncodeTally::default(),
+                }),
+                cancel: cancel2,
+                uploaded_surface: None,
+                used_fallback: false,
+            });
+        }
+        app.update();
+        let rev2_tex = app.world().resource::<ImageLoadingState>().loaded[&10]
+            .surface_assets
+            .texture_handle
+            .as_ref()
+            .unwrap()
+            .id();
+        assert_ne!(rev2_tex, first_tex);
+        assert_eq!(
+            app.world()
+                .get::<MediaBillboard>(entity)
+                .unwrap()
+                .source_size,
+            Some(UVec2::new(512, 256))
+        );
+
+        let mut rev3 = rev2.clone();
+        rev3.display_face_path = Some("/cache/preview_3_partial.png".into());
+        rev3.source_size = Some(UVec2::new(1024, 1024));
+        rev3.media_rev = 3;
+        {
+            let mut state = app.world_mut().resource_mut::<ImageLoadingState>();
+            state.revised_residents.insert(10);
+            let cancel3 = CancelToken::new();
+            state.in_flight.insert(
+                10,
+                InFlightLoad {
+                    point: rev3.clone(),
+                    texture_limit: 0,
+                    cancel: cancel3.clone(),
+                    reserved_victims: vec![10],
+                },
+            );
+            state.completed.push(ImageLoadResult {
+                point: rev3.clone(),
+                texture_limit: 0,
+                encode_tally: SurfaceEncodeTally::default(),
+                encode_tally_counted: false,
+                result: Ok(DecodedBillboardImage {
+                    side,
+                    surface: Some(crate::media_decode::BillboardSurface {
+                        x: 0,
+                        y: 0,
+                        width: side,
+                        height: side,
+                        pixels: vec![
+                            0;
+                            billboard_surface_bytes(
+                                UVec2::splat(side),
+                                state.texture_format
+                            )
+                        ],
+                        format: state.texture_format,
+                    }),
+                    encode_tally: SurfaceEncodeTally::default(),
+                }),
+                cancel: cancel3,
+                uploaded_surface: None,
+                used_fallback: true,
+            });
+        }
+        app.update();
+
+        let state = app.world().resource::<ImageLoadingState>();
+        assert_eq!(
+            state.loaded[&10]
+                .surface_assets
+                .texture_handle
+                .as_ref()
+                .unwrap()
+                .id(),
+            rev2_tex,
+            "unreadable fallback must preserve already-resident preview texture"
+        );
+        assert!(!state.is_revised_resident(10));
+        assert_eq!(state.loaded[&10].visual.media_rev, 3);
+        assert_eq!(
+            app.world()
+                .get::<MediaBillboard>(entity)
+                .unwrap()
+                .source_size,
+            Some(UVec2::new(512, 256)),
+            "preserving resident surface must keep its matching source_size"
+        );
+
+        // A subsequent non-visual metadata sync must continue preserving `512x256` until a real
+        // replacement texture lands.
+        let loaded_point = app
+            .world()
+            .resource::<ImageLoadingState>()
+            .loaded_point(10)
+            .unwrap()
+            .clone();
+        app.world_mut()
+            .resource_scope(|world, state: Mut<ImageLoadingState>| {
+                let mut billboard = world.get_mut::<MediaBillboard>(entity).unwrap();
+                state.sync_resident_billboard_metadata(&mut billboard, &loaded_point);
+            });
+        assert_eq!(
+            app.world()
+                .get::<MediaBillboard>(entity)
+                .unwrap()
+                .source_size,
+            Some(UVec2::new(512, 256))
+        );
+    }
+
+    #[test]
+    fn committed_vram_bytes_tracks_resident_promotions_first_loads_and_gpu_yield() {
+        let mut world = World::new();
+
+        let mut card = test_point(1, Vec3::Z);
+        card.status = PointStatus::Queued;
+        card.tile = Some(crate::kind_tile::TileFace::StatusCard(
+            crate::kind_tile::StatusCardFace::new(
+                crate::kind_tile::StatusCardKind::Queued,
+                "",
+                None,
+            ),
+        ));
+        card.source_size = Some(UVec2::splat(crate::kind_tile::TILE_SIDE));
+
+        let entity = world.spawn_empty().id();
+        let mut state = ImageLoadingState::new(Vec::new(), 64 * 1024 * 1024, 4, 0);
+        let card_bytes = state.point_texture_bytes(&card);
+        state.loaded.insert(
+            1,
+            LoadedBillboardRecord {
+                visual: card.visual(),
+                resident_bytes: card_bytes,
+                point: card.clone(),
+                entity,
+                texture_side: crate::kind_tile::TILE_SIDE,
+                texture_limit: 0,
+                surface_assets: BillboardSurfaceAssets::default(),
+            },
+        );
+        assert_eq!(state.committed_vram_bytes(), card_bytes as u64);
+
+        // Resident promotion from 256x256 card to 1024x1024 Ready image includes net growth.
+        let mut promoted = test_point(1, Vec3::Z);
+        promoted.source_size = Some(UVec2::splat(1024));
+        let promoted_bytes = state.point_texture_bytes(&promoted);
+        assert!(promoted_bytes > card_bytes);
+        let promo_cancel = CancelToken::new();
+        state.in_flight.insert(
+            1,
+            InFlightLoad {
+                point: promoted,
+                texture_limit: 0,
+                cancel: promo_cancel.clone(),
+                reserved_victims: vec![1],
+            },
+        );
+        assert_eq!(state.committed_vram_bytes(), promoted_bytes as u64);
+
+        // Concurrent first load adds its incoming bytes cleanly.
+        let mut first = test_point(2, Vec3::Z * 2.0);
+        first.source_size = Some(UVec2::splat(512));
+        let first_bytes = state.point_texture_bytes(&first);
+        let first_cancel = CancelToken::new();
+        state.in_flight.insert(
+            2,
+            InFlightLoad {
+                point: first,
+                texture_limit: 0,
+                cancel: first_cancel.clone(),
+                reserved_victims: Vec::new(),
+            },
+        );
+        assert_eq!(
+            state.committed_vram_bytes(),
+            (promoted_bytes + first_bytes) as u64
+        );
+
+        // Cancelled in-flight load is excluded immediately.
+        first_cancel.cancel();
+        assert_eq!(state.committed_vram_bytes(), promoted_bytes as u64);
+
+        // GPU yield pauses uploads and reports only actually resident texture bytes.
+        state.set_session_gpu_policy(card_bytes, true);
+        assert!(promo_cancel.is_cancelled());
+        assert_eq!(state.committed_vram_bytes(), card_bytes as u64);
     }
 }

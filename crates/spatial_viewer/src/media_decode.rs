@@ -1,5 +1,7 @@
 use std::{
     ffi::OsString,
+    fs::{File, OpenOptions},
+    io::{Cursor, Read},
     path::{Path, PathBuf},
     process::Command,
     sync::Arc,
@@ -13,7 +15,7 @@ use bevy::{
     prelude::*,
     render::render_resource::{Extent3d, TextureDimension, TextureFormat},
 };
-use image::{imageops::FilterType, Rgba, RgbaImage};
+use image::{imageops::FilterType, io::Reader as ImageReader, ImageFormat, Rgba, RgbaImage};
 use intel_tex_2::{bc7, RgbaSurface};
 use spatial_api::MediaInput;
 
@@ -177,7 +179,7 @@ enum SurfaceAlpha {
 /// would be cheaper still, but would silently erase the transparency of any
 /// source image that carries its own — 6.8% of this catalog's PNGs.
 fn classify_surface_alpha(rgba: &[u8]) -> SurfaceAlpha {
-    if rgba.chunks_exact(4).all(|pixel| pixel[3] == 255) {
+    if rgba.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 255) {
         SurfaceAlpha::Opaque
     } else {
         SurfaceAlpha::Mixed
@@ -269,12 +271,251 @@ impl VideoTiming {
     }
 }
 
+/// Maximum encoded image file size accepted by [`open_image_file`] (256 MiB).
+pub const MAX_IMAGE_FILE_BYTES: u64 = 256 * 1024 * 1024;
+
+#[cfg(unix)]
+const fn unix_open_flags() -> i32 {
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "m68k",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+        )
+    ))]
+    const FLAGS: i32 = 0o100_000 | 0o4_000; // O_NOFOLLOW | O_NONBLOCK
+
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "mips", target_arch = "mips64")
+    ))]
+    const FLAGS: i32 = 0o400_000 | 0o200; // O_NOFOLLOW | O_NONBLOCK
+
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "sparc", target_arch = "sparc64")
+    ))]
+    const FLAGS: i32 = 0x20000 | 0x4000; // O_NOFOLLOW | O_NONBLOCK
+
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "m68k",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_arch = "sparc",
+            target_arch = "sparc64",
+        ))
+    ))]
+    const FLAGS: i32 = 0o400_000 | 0o4_000; // O_NOFOLLOW | O_NONBLOCK
+
+    #[cfg(any(
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+    ))]
+    const FLAGS: i32 = 0x0100 | 0x0004; // O_NOFOLLOW | O_NONBLOCK
+
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+    )))]
+    compile_error!(
+        "unsupported Unix target for unix_open_flags; add explicit O_NOFOLLOW | O_NONBLOCK constants"
+    );
+
+    FLAGS
+}
+
+#[cfg(unix)]
+fn open_regular_image_file(path: &Path) -> Result<(File, std::fs::Metadata)> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(unix_open_flags())
+        .open(path)
+        .with_context(|| format!("failed to open image {}", path.display()))?;
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("failed to inspect opened image {}", path.display()))?;
+    if !metadata.is_file() {
+        bail!("refusing to open non-regular image file {}", path.display());
+    }
+    Ok((file, metadata))
+}
+
+#[cfg(any(windows, test))]
+fn is_windows_device_path_str(raw: &str) -> bool {
+    let norm = raw.replace('/', "\\").to_ascii_lowercase();
+    if norm.starts_with(r"\\.\")
+        || norm.starts_with(r"\\?\pipe\")
+        || norm.starts_with(r"\\?\global\")
+        || norm.starts_with(r"\\?\globalroot\")
+    {
+        return true;
+    }
+    for segment in norm.split('\\') {
+        if segment.is_empty()
+            || segment == "?"
+            || (segment.len() == 2
+                && segment.as_bytes()[0].is_ascii_alphabetic()
+                && segment.as_bytes()[1] == b':')
+        {
+            continue;
+        }
+        let stem = segment.split(':').next().unwrap_or(segment);
+        let stem = stem.split('.').next().unwrap_or(stem);
+        let stem = stem.trim_end_matches([' ', '.']);
+        if matches!(
+            stem,
+            "con"
+                | "prn"
+                | "aux"
+                | "nul"
+                | "conin$"
+                | "conout$"
+                | "com1"
+                | "com2"
+                | "com3"
+                | "com4"
+                | "com5"
+                | "com6"
+                | "com7"
+                | "com8"
+                | "com9"
+                | "lpt1"
+                | "lpt2"
+                | "lpt3"
+                | "lpt4"
+                | "lpt5"
+                | "lpt6"
+                | "lpt7"
+                | "lpt8"
+                | "lpt9"
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(windows)]
+fn is_windows_device_path(path: &Path) -> bool {
+    is_windows_device_path_str(&path.to_string_lossy())
+}
+
+#[cfg(windows)]
+fn open_regular_image_file(path: &Path) -> Result<(File, std::fs::Metadata)> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+    if is_windows_device_path(path) {
+        bail!("refusing to open device path {}", path.display());
+    }
+    let pre_meta = std::fs::symlink_metadata(path)
+        .with_context(|| format!("failed to inspect image {}", path.display()))?;
+    if pre_meta.file_type().is_symlink()
+        || (pre_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        || !pre_meta.is_file()
+    {
+        bail!("refusing to open non-regular image file {}", path.display());
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .with_context(|| format!("failed to open image {}", path.display()))?;
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("failed to inspect opened image {}", path.display()))?;
+    if metadata.file_type().is_symlink()
+        || (metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        || !metadata.is_file()
+    {
+        bail!("refusing to open non-regular image file {}", path.display());
+    }
+    Ok((file, metadata))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn open_regular_image_file(path: &Path) -> Result<(File, std::fs::Metadata)> {
+    let pre_meta = std::fs::symlink_metadata(path)
+        .with_context(|| format!("failed to inspect image {}", path.display()))?;
+    if pre_meta.file_type().is_symlink() || !pre_meta.is_file() {
+        bail!("refusing to open non-regular image file {}", path.display());
+    }
+    let file =
+        File::open(path).with_context(|| format!("failed to open image {}", path.display()))?;
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("failed to inspect opened image {}", path.display()))?;
+    if !metadata.is_file() {
+        bail!("refusing to open non-regular image file {}", path.display());
+    }
+    Ok((file, metadata))
+}
+
 /// Splits a decode into its two expensive halves so a caller can check for
 /// cancellation between them. Reading and parsing the file dominates for
 /// large sources; the resize dominates for large targets.
+///
+/// Opens the path without following symlinks or blocking on special files
+/// (`O_NOFOLLOW | O_NONBLOCK` on Unix, reparse-point/device guards on Windows)
+/// and enforces [`MAX_IMAGE_FILE_BYTES`] before and during the read.
 pub fn open_image_file(path: &Path) -> Result<RgbaImage> {
-    let dynamic =
-        image::open(path).with_context(|| format!("failed to open image {}", path.display()))?;
+    let (file, metadata) = open_regular_image_file(path)?;
+    let declared_len = metadata.len();
+    if declared_len == 0 {
+        bail!("image file {} is empty", path.display());
+    }
+    if declared_len > MAX_IMAGE_FILE_BYTES {
+        bail!(
+            "image file {} exceeds {} byte limit ({declared_len} bytes)",
+            path.display(),
+            MAX_IMAGE_FILE_BYTES
+        );
+    }
+    let mut bytes = Vec::with_capacity(declared_len.min(16 * 1024 * 1024) as usize);
+    file.take(MAX_IMAGE_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("failed to read image {}", path.display()))?;
+    if bytes.is_empty() {
+        bail!("image file {} is empty", path.display());
+    }
+    if bytes.len() as u64 > MAX_IMAGE_FILE_BYTES {
+        bail!(
+            "image file {} exceeded {} byte limit while reading",
+            path.display(),
+            MAX_IMAGE_FILE_BYTES
+        );
+    }
+    let mut reader = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .with_context(|| format!("failed to detect image format for {}", path.display()))?;
+    if reader.format().is_none() {
+        if let Ok(format) = ImageFormat::from_path(path) {
+            reader.set_format(format);
+        }
+    }
+    let dynamic = reader
+        .decode()
+        .with_context(|| format!("failed to decode image {}", path.display()))?;
     Ok(dynamic.to_rgba8())
 }
 
@@ -849,14 +1090,18 @@ mod tests {
         assert_eq!(decoded.rgba.len(), 8 * 8 * 4);
         let opaque = decoded
             .rgba
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .filter(|pixel| pixel[3] == 255)
             .count();
         // 8x3 image plus the 8x1 replicated alignment row.
         assert_eq!(opaque, 8 * 4, "image rows plus the block-alignment row");
         let transparent = decoded
             .rgba
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .filter(|pixel| pixel[3] == 0)
             .count();
         assert_eq!(transparent, 8 * 4, "the remaining rows stay padding");
@@ -1180,5 +1425,163 @@ mod tests {
         assert!(filters.starts_with(
             "fps=10,setpts=PTS+3.750000/TB,subtitles=filename='a.mkv':si=2,setpts=PTS-3.750000/TB,"
         ));
+    }
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(prefix: &str) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            use std::time::{SystemTime, UNIX_EPOCH};
+
+            static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+            let pid = std::process::id();
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            for _ in 0..64 {
+                let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+                let path = std::env::temp_dir().join(format!("{prefix}_{pid}_{nanos}_{seq}"));
+                match std::fs::create_dir(&path) {
+                    Ok(()) => return Self(path),
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => panic!("failed to create temp test dir: {error}"),
+                }
+            }
+            panic!("failed to allocate temp test dir");
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write_test_png(path: &Path, rgba: [u8; 4]) {
+        let image = RgbaImage::from_pixel(4, 4, Rgba(rgba));
+        image.save(path).expect("write test png");
+    }
+
+    #[test]
+    fn open_image_file_reads_regular_png_and_rejects_directories_and_oversized_files() {
+        let dir = TempDirGuard::new("spatial_viewer_open_image_regular");
+        let png_path = dir.path().join("ok.png");
+        write_test_png(&png_path, [12, 34, 56, 255]);
+
+        let decoded = open_image_file(&png_path).expect("regular PNG decodes");
+        assert_eq!(decoded.dimensions(), (4, 4));
+        assert_eq!(decoded.get_pixel(0, 0).0, [12, 34, 56, 255]);
+
+        assert!(
+            open_image_file(dir.path()).is_err(),
+            "directories must be rejected as non-regular files"
+        );
+
+        let empty_path = dir.path().join("empty.png");
+        File::create(&empty_path).expect("create empty file");
+        assert!(open_image_file(&empty_path).is_err());
+
+        let oversized_path = dir.path().join("oversized.png");
+        let oversized = File::create(&oversized_path).expect("create sparse file");
+        oversized
+            .set_len(MAX_IMAGE_FILE_BYTES + 1)
+            .expect("set sparse length");
+        drop(oversized);
+        let error = open_image_file(&oversized_path).expect_err("oversized file rejected");
+        assert!(
+            error.to_string().contains("exceeds"),
+            "unexpected error: {error:#}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_image_file_rejects_symlinks_devices_and_fifos_without_blocking() {
+        use std::os::unix::fs::symlink;
+        use std::time::Duration;
+
+        let dir = TempDirGuard::new("spatial_viewer_open_image_unix");
+        let real_png = dir.path().join("real.png");
+        write_test_png(&real_png, [200, 100, 50, 255]);
+
+        let link_png = dir.path().join("link.png");
+        symlink(&real_png, &link_png).expect("create symlink");
+        assert!(
+            open_image_file(&link_png).is_err(),
+            "symlink leaf must be rejected via O_NOFOLLOW"
+        );
+
+        // A FIFO with no writer would block forever without O_NONBLOCK.
+        let fifo_path = dir.path().join("hang.png");
+        let status = Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success(), "mkfifo failed");
+
+        let started = Instant::now();
+        let error = open_image_file(&fifo_path).expect_err("FIFO must be rejected");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "open_image_file blocked on FIFO for {:?}",
+            started.elapsed()
+        );
+        assert!(
+            error.to_string().contains("non-regular"),
+            "unexpected FIFO error: {error:#}"
+        );
+
+        // Character device must also be rejected immediately without reading.
+        let dev_started = Instant::now();
+        assert!(
+            open_image_file(Path::new("/dev/zero")).is_err(),
+            "/dev/zero must be rejected"
+        );
+        assert!(dev_started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn windows_device_path_guard_blocks_mixed_slashes_nt_global_and_dos_devices() {
+        for bad in [
+            r"\\.\PhysicalDrive0",
+            r"//./pipe/test",
+            r"\\./pipe/test",
+            r"//.\pipe\test",
+            r"\\?\pipe\foo",
+            r"//?/pipe/foo",
+            r"\\?\global\pipe\foo",
+            r"\\?\globalroot\device\harddisk0\partition0",
+            r"C:\tmp\CON.png",
+            r"C:/tmp/nul .png",
+            r"C:\tmp\AUX",
+            r"C:\tmp\PRN.jpg",
+            r"C:\tmp\COM1.webp",
+            r"C:\tmp\LPT9:stream",
+            r"C:\tmp\CONIN$.png",
+            r"C:\tmp\conout$.png",
+            r"C:\CON\image.png",
+        ] {
+            assert!(
+                is_windows_device_path_str(bad),
+                "device path must be rejected: {bad}"
+            );
+        }
+        for ok in [
+            r"C:\tmp\console.png",
+            r"C:\tmp\com10.png",
+            r"C:\tmp\lpt0.png",
+            r"C:\tmp\null_image.png",
+            r"\\?\C:\Users\demo\pic.png",
+        ] {
+            assert!(
+                !is_windows_device_path_str(ok),
+                "regular path must be accepted: {ok}"
+            );
+        }
     }
 }

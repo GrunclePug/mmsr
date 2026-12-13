@@ -20,7 +20,7 @@
 //! thread ([`CatalogLoadTask::start_relayout`]) and applies it like a
 //! snapshot, so textures survive.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Receiver, TryRecvError};
@@ -487,7 +487,7 @@ pub(crate) struct ProjectionMetadataSlots {
 }
 
 impl ProjectionMetadataSlots {
-    fn new(
+    pub(crate) fn new(
         projection: &ProjectionPage,
         billboards: &[BillboardPoint],
         folders: &FolderScene,
@@ -626,7 +626,7 @@ impl SceneReloadQueries<'_, '_> {
                 cloud.set_point_visible(id, true);
             } else if let Some(entity) = loading.loaded_entity(id) {
                 if let Ok((_, mut billboard, ..)) = self.billboard_motion.get_mut(entity) {
-                    billboard.update_media(drawn);
+                    loading.sync_resident_billboard_metadata(&mut billboard, drawn);
                 }
             }
             if previous.is_decodable() != drawn.is_decodable() {
@@ -1088,6 +1088,106 @@ pub(crate) fn poll_catalog_load_task(
     }
 }
 
+/// Whether `next` promotes a non-`Ready` placeholder with no backing primary
+/// file into a `Ready` media item in place.
+pub(crate) fn is_placeholder_promotion(previous: &ProjectionPoint, next: &ProjectionPoint) -> bool {
+    previous.path.is_empty()
+        && previous.status != PointStatus::Ready
+        && next.status == PointStatus::Ready
+        && !next.path.is_empty()
+}
+
+/// Whether `point` should freeze its streamed cube coordinate in
+/// [`StablePositions`].
+///
+/// Grouped points are positioned from their folder slot, non-`Ready`
+/// placeholders move until generated, and `mutable_position` or
+/// `position_provisional` points remain free to settle onto their final layout
+/// coordinate before pinning.
+pub(crate) fn point_pins_streamed_position(point: &ProjectionPoint) -> bool {
+    point.group.is_none()
+        && point.status == PointStatus::Ready
+        && !point.mutable_position
+        && !point.position_provisional
+}
+
+/// Effective cube position `point` will take after [`stabilize_streamed_point`]
+/// runs, without mutating `stable_positions`.
+#[allow(dead_code)]
+pub(crate) fn effective_streamed_position(
+    point: &ProjectionPoint,
+    stable_positions: &StablePositions,
+) -> [f32; 3] {
+    if point_pins_streamed_position(point) {
+        stable_positions
+            .get(&StreamPointIdentity::of(point))
+            .copied()
+            .unwrap_or(point.position)
+    } else {
+        point.position
+    }
+}
+
+/// Whether updating `previous` to `next` preserves the scene layout and can
+/// take the O(1) in-place metadata-patch path without rebuilding the scene or
+/// moving the camera.
+///
+/// Permits placeholder status/progress/preview transitions and in-place
+/// placeholder-to-`Ready` promotions (`is_placeholder_promotion`) whenever
+/// identity (`image_id`, `point_key`), effective stabilized position, group,
+/// and query kind are unchanged.
+#[allow(dead_code)]
+pub(crate) fn point_update_preserves_layout(
+    previous: &ProjectionPoint,
+    next: &ProjectionPoint,
+    stable_positions: &StablePositions,
+) -> bool {
+    if previous.image_id != next.image_id
+        || previous.point_key.is_none()
+        || previous.point_key != next.point_key
+    {
+        return false;
+    }
+    let position = effective_streamed_position(next, stable_positions);
+    previous.position == position
+        && previous.group == next.group
+        && (previous.path == next.path || is_placeholder_promotion(previous, next))
+        && (previous.media_type == "query") == (next.media_type == "query")
+}
+
+/// Whether a stream delta (`upserts`, `removals`) can patch existing points in
+/// O(delta) via [`SceneReloadQueries::patch_point_metadata`] without triggering
+/// a full scene rebuild.
+#[allow(dead_code)]
+pub(crate) fn delta_preserves_layout(
+    upserts: &[ProjectionPoint],
+    removals: &[String],
+    projection: &ProjectionPage,
+    slots: Option<&ProjectionMetadataSlots>,
+    stable_positions: &StablePositions,
+) -> bool {
+    if !removals.is_empty() {
+        return false;
+    }
+    let Some(slots) = slots else {
+        return false;
+    };
+    let mut seen = HashSet::with_capacity(upserts.len());
+    upserts.iter().all(|point| {
+        let Some((previous, key)) = slots
+            .point(projection, point.image_id)
+            .zip(point.point_key.as_deref())
+        else {
+            return false;
+        };
+        // A duplicate upsert in one batch can change position pinning for later rows.
+        if !seen.insert(key) {
+            return false;
+        }
+        point_update_preserves_layout(previous, point, stable_positions)
+    })
+}
+
 pub(crate) fn projection_preserves_billboards(
     previous: &ProjectionPage,
     next: &ProjectionPage,
@@ -1132,6 +1232,7 @@ fn projection_updates_scores(previous: &ProjectionPage, next: &ProjectionPage) -
                 && old.web == new.web
                 && old.status == new.status
                 && old.mutable_position == new.mutable_position
+                && old.position_provisional == new.position_provisional
         })
         && (previous.score_label != next.score_label
             || previous
@@ -1182,7 +1283,7 @@ pub(crate) fn stabilize_streamed_point(
     stable_positions: &mut StablePositions,
 ) {
     let identity = StreamPointIdentity::of(point);
-    if point.group.is_some() || point.status != PointStatus::Ready || point.mutable_position {
+    if !point_pins_streamed_position(point) {
         stable_positions.remove(&identity);
     } else {
         point.position = *stable_positions.entry(identity).or_insert(point.position);
@@ -1427,7 +1528,7 @@ fn follow_loaded_points(
         let Some(point) = loading_state.loaded_point(billboard.image_id) else {
             continue;
         };
-        billboard.update_media(point);
+        loading_state.sync_resident_billboard_metadata(&mut billboard, point);
         let layout_scale = transform.scale.x / growth.factor();
         if point.position == transform.translation && point.scale == layout_scale {
             continue;
@@ -2715,5 +2816,284 @@ pub(crate) mod tests {
             "No folder dialog available."
         );
         assert!(!app.world().resource::<StartMenuState>().picking_folder);
+    }
+
+    #[test]
+    fn provisional_ready_position_is_not_pinned_until_settled() {
+        let mut stable = StablePositions::default();
+        let mut point = test_snapshot(&[(1, [1.0, 2.0, 3.0])], false)
+            .projection
+            .points
+            .remove(0);
+        point.point_key = Some("reactive:p:1".to_owned());
+        point.path.clear();
+        point.status = PointStatus::Queued;
+        point.position_provisional = true;
+
+        stabilize_streamed_point(&mut point, &mut stable);
+        assert!(stable.is_empty());
+
+        // Promoted to Ready while still awaiting layout placement (`position_provisional = true`):
+        // must remain unpinned so the layout can settle it once enriched.
+        point.status = PointStatus::Ready;
+        point.path = "/out/gen_1.png".to_owned();
+        stabilize_streamed_point(&mut point, &mut stable);
+        assert!(stable.is_empty());
+
+        // Layout places it at its true settled position (`position_provisional = false`):
+        // adopts the settled position and freezes it for subsequent updates.
+        point.position = [4.5, 2.5, 3.5];
+        point.position_provisional = false;
+        stabilize_streamed_point(&mut point, &mut stable);
+        assert_eq!(point.position, [4.5, 2.5, 3.5]);
+        assert_eq!(
+            stable.get(&StreamPointIdentity::Key("reactive:p:1".to_owned())),
+            Some(&[4.5, 2.5, 3.5])
+        );
+
+        let mut drifted = point.clone();
+        drifted.position = [9.0, 9.0, 9.0];
+        stabilize_streamed_point(&mut drifted, &mut stable);
+        assert_eq!(
+            drifted.position,
+            [4.5, 2.5, 3.5],
+            "settled Ready point stays pinned after settling"
+        );
+    }
+
+    #[test]
+    fn delta_preserves_layout_allows_in_place_placeholder_promotion_and_rejects_layout_changes() {
+        let mut snapshot = test_snapshot(&[(1, [1.0, 2.0, 3.0]), (2, [5.0, 0.0, 0.0])], false);
+        snapshot.projection.points[0].point_key = Some("reactive:p:1".to_owned());
+        snapshot.projection.points[0].path.clear();
+        snapshot.projection.points[0].status = PointStatus::Queued;
+        snapshot.projection.points[0].position_provisional = true;
+        snapshot.projection.points[1].point_key = Some("file:/m/2.png".to_owned());
+
+        let input = FolderViewState::default().layout_input(
+            test_scene().billboard_world_size,
+            &FolderScene::default(),
+            &ManualArrangement::default(),
+        );
+        let prepared = PreparedProjection::new(snapshot, &input);
+        let projection = prepared.projection;
+        let slots = prepared.metadata_slots;
+        let stable = StablePositions::default();
+
+        // Queued -> Generating with live preview at identical position & group preserves layout.
+        let mut generating = projection.points[0].clone();
+        generating.status = PointStatus::Generating;
+        generating.progress = Some(0.5);
+        generating.face_path = Some("/cache/preview_1.png".to_owned());
+        generating.media_rev = 1;
+        assert!(delta_preserves_layout(
+            std::slice::from_ref(&generating),
+            &[],
+            &projection,
+            Some(&slots),
+            &stable,
+        ));
+
+        // Placeholder -> Ready promotion with new primary path at same position preserves layout.
+        let mut promoted = generating.clone();
+        promoted.status = PointStatus::Ready;
+        promoted.path = "/out/gen_1.png".to_owned();
+        promoted.face_path = None;
+        promoted.media_rev = 2;
+        assert!(is_placeholder_promotion(&projection.points[0], &promoted));
+        assert!(delta_preserves_layout(
+            std::slice::from_ref(&promoted),
+            &[],
+            &projection,
+            Some(&slots),
+            &stable,
+        ));
+
+        // Settling to a different coordinate triggers a layout update instead of fast-pathing.
+        let mut settled_moved = promoted.clone();
+        settled_moved.position = [2.0, 2.0, 3.0];
+        settled_moved.position_provisional = false;
+        assert!(!delta_preserves_layout(
+            &[settled_moved],
+            &[],
+            &projection,
+            Some(&slots),
+            &stable,
+        ));
+
+        // Duplicate key in one batch, non-empty removals, or replacing a Ready item's primary path
+        // must not fast-path.
+        assert!(!delta_preserves_layout(
+            &[promoted.clone(), promoted.clone()],
+            &[],
+            &projection,
+            Some(&slots),
+            &stable,
+        ));
+        assert!(!delta_preserves_layout(
+            std::slice::from_ref(&promoted),
+            &["file:/m/2.png".to_owned()],
+            &projection,
+            Some(&slots),
+            &stable,
+        ));
+        let mut ready_repath = projection.points[1].clone();
+        ready_repath.path = "/m/other.png".to_owned();
+        assert!(!delta_preserves_layout(
+            &[ready_repath],
+            &[],
+            &projection,
+            Some(&slots),
+            &stable,
+        ));
+    }
+
+    #[test]
+    fn in_place_promotion_metadata_patch_swaps_existing_billboard_without_rebuild_or_camera_jump() {
+        let (mut app, camera, sender) = catalog_app();
+        let mut snapshot = test_snapshot(&[(1, [1.0, 2.0, 3.0])], true);
+        snapshot.projection.points[0].point_key = Some("reactive:p:1".to_owned());
+        snapshot.projection.points[0].path.clear();
+        snapshot.projection.points[0].status = PointStatus::Queued;
+        snapshot.projection.points[0].position_provisional = true;
+        snapshot.projection.points[0].coordinate_labels =
+            [Some("style:ink".to_owned()), None, None];
+
+        let input = FolderViewState::default().layout_input(
+            test_scene().billboard_world_size,
+            &FolderScene::default(),
+            &ManualArrangement::default(),
+        );
+        assert!(prepare_loaded_catalog(
+            &sender,
+            &mut HashMap::new(),
+            snapshot,
+            &input,
+        ));
+        app.update();
+
+        // Move the camera to a user-chosen pose; O(1) promotion must not touch it.
+        let user_pose = Vec3::new(12.0, -4.0, 19.0);
+        app.world_mut()
+            .get_mut::<Transform>(camera)
+            .unwrap()
+            .translation = user_pose;
+
+        let queued_point = app.world().resource::<ExplorerScene>().image_points[0].clone();
+        assert_eq!(queued_point.status, PointStatus::Queued);
+        assert!(queued_point.is_decodable());
+        let (resident_entity, _) =
+            crate::image_loading::make_test_resident(app.world_mut(), queued_point);
+
+        // Apply O(1) in-place promotion directly on `scene.projection` + `patch_point_metadata`.
+        let mut promoted_api = app.world().resource::<ExplorerScene>().projection.points[0].clone();
+        let previous_coords = promoted_api.coordinate_labels.clone();
+        promoted_api.status = PointStatus::Ready;
+        promoted_api.path = "/out/final.png".to_owned();
+        promoted_api.media_rev = 2;
+        promoted_api.primary_rev = 2;
+        promoted_api.width = Some(1024);
+        promoted_api.height = Some(1024);
+        promoted_api.coordinate_labels = [
+            Some("style:ink".to_owned()),
+            Some("mood:calm".to_owned()),
+            None,
+        ];
+        app.world_mut()
+            .resource_mut::<ExplorerScene>()
+            .projection
+            .points[0] = promoted_api;
+
+        let mut patch_state = bevy::ecs::system::SystemState::<(
+            Commands,
+            ResMut<ExplorerScene>,
+            ResMut<ImageLoadingState>,
+            ResMut<PointCloud>,
+            ResMut<BillboardStats>,
+            SceneReloadAssets,
+            SceneReloadQueries,
+        )>::new(app.world_mut());
+        {
+            let (
+                mut commands,
+                mut scene,
+                mut loading,
+                mut cloud,
+                mut stats,
+                mut assets,
+                mut queries,
+            ) = patch_state.get_mut(app.world_mut());
+            let mut edits = HashMap::new();
+            edits.insert(1, previous_coords);
+            queries.patch_point_metadata(
+                &mut commands,
+                &mut scene,
+                &mut loading,
+                &mut cloud,
+                &mut stats,
+                &mut assets,
+                edits,
+                0.0,
+            );
+        }
+        patch_state.apply(app.world_mut());
+
+        // Existing billboard entity survived with updated metadata and queued texture reload.
+        assert_eq!(
+            app.world().resource::<ImageLoadingState>().loaded_entity(1),
+            Some(resident_entity)
+        );
+        assert!(app
+            .world()
+            .resource::<ImageLoadingState>()
+            .is_revised_resident(1));
+        let billboard = app.world().get::<MediaBillboard>(resident_entity).unwrap();
+        assert_eq!(billboard.path.as_ref(), "/out/final.png");
+        assert_eq!(billboard.point_key.as_deref(), Some("reactive:p:1"));
+        assert_eq!(billboard.primary_rev, 2);
+        // The attached surface is still the square StatusCard until `/out/final.png` finishes
+        // uploading, while `loaded_point` already tracks the target 1024x1024 metadata.
+        assert_eq!(
+            billboard.source_size,
+            Some(UVec2::splat(crate::kind_tile::TILE_SIDE))
+        );
+        assert_eq!(
+            app.world()
+                .resource::<ImageLoadingState>()
+                .loaded_point(1)
+                .unwrap()
+                .source_size,
+            Some(UVec2::new(1024, 1024))
+        );
+        assert_eq!(
+            app.world().resource::<ExplorerScene>().image_points[0].status,
+            PointStatus::Ready
+        );
+        assert_eq!(app.world().resource::<BillboardStats>().entity_count, 1);
+        assert_eq!(
+            app.world().get::<Transform>(camera).unwrap().translation,
+            user_pose
+        );
+
+        // `follow_loaded_points` during a subsequent snapshot/relayout must also preserve the
+        // attached surface's `source_size` while the replacement texture is pending.
+        let mut follow_state = bevy::ecs::system::SystemState::<(
+            Commands,
+            Res<ImageLoadingState>,
+            SceneReloadQueries,
+        )>::new(app.world_mut());
+        {
+            let (mut commands, loading, mut queries) = follow_state.get_mut(app.world_mut());
+            let folders = FolderScene::default();
+            follow_loaded_points(&mut commands, &loading, &folders, 10.0, &mut queries);
+        }
+        follow_state.apply(app.world_mut());
+        assert_eq!(
+            app.world()
+                .get::<MediaBillboard>(resident_entity)
+                .unwrap()
+                .source_size,
+            Some(UVec2::splat(crate::kind_tile::TILE_SIDE))
+        );
     }
 }
