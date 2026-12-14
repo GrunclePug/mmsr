@@ -211,6 +211,7 @@ impl BillboardSurfaceAssets {
 /// thread.
 #[derive(Clone)]
 pub struct BillboardPoint {
+    pub semantic_target_eligible: bool,
     pub image_id: usize,
     pub point_key: Option<Arc<str>>,
     pub status: PointStatus,
@@ -251,6 +252,7 @@ const BILLBOARD_UNKNOWN_SOURCE_SIDE: u32 = 2048;
 
 impl BillboardPoint {
     pub(crate) fn update_projection_metadata(&mut self, point: &ProjectionPoint) {
+        self.semantic_target_eligible = point.semantic_target_eligible;
         self.point_key = point.point_key.as_deref().map(Arc::from);
         self.path = Arc::from(point.path.as_str());
         self.display_face_path = point.display_face_path().map(Arc::from);
@@ -3973,6 +3975,7 @@ mod tests {
 
     fn test_point(image_id: usize, position: Vec3) -> BillboardPoint {
         BillboardPoint {
+            semantic_target_eligible: false,
             image_id,
             point_key: None,
             status: PointStatus::Ready,
@@ -5025,6 +5028,7 @@ mod tests {
             web: None,
             score: None,
             status: PointStatus::Ready,
+            semantic_target_eligible: false,
             mutable_position: false,
             media_rev: 0,
             primary_rev: 0,
@@ -6285,6 +6289,7 @@ mod tests {
             score: None,
             score_detail: None,
             status,
+            semantic_target_eligible: false,
             mutable_position: false,
             media_rev: 0,
             primary_rev: 0,

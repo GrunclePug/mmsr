@@ -1307,6 +1307,7 @@ mod tests {
         use crate::image_loading::{BillboardPoint, BillboardSurfaceAssets};
 
         let mut point = BillboardPoint {
+            semantic_target_eligible: false,
             image_id: VIDEO,
             path: path(),
             display_face_path: Some(path()),

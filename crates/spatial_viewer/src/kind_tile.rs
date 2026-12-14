@@ -868,6 +868,7 @@ mod tests {
             web: None,
             score: None,
             status,
+            semantic_target_eligible: false,
             mutable_position: false,
             media_rev: 0,
             primary_rev: 0,

@@ -283,6 +283,7 @@ type CommitLock = Box<
 
 enum Command {
     Stop,
+    Discovery(mpsc::Sender<crate::discovery::Providers>),
     Plugins(mpsc::Sender<Vec<Plugin>>),
     PluginsWithRev(mpsc::Sender<(u64, Vec<Plugin>)>),
     HttpRoute(HttpMethod, String, mpsc::Sender<Option<String>>),
@@ -481,6 +482,11 @@ impl Supervisor {
         self.handle.plugins_rev.load(Ordering::Acquire)
     }
 
+    pub(crate) fn discovery_providers(&self) -> Result<crate::discovery::Providers> {
+        let (tx, rx) = mpsc::channel();
+        self.send(Command::Discovery(tx))?;
+        rx.recv().context("Supervisor stopped")
+    }
     pub fn plugins(&self) -> Result<Vec<Plugin>> {
         let (tx, rx) = mpsc::channel();
         self.send(Command::Plugins(tx))?;
@@ -1021,6 +1027,37 @@ impl Actor {
     fn command(&mut self, command: Command) {
         match command {
             Command::Stop => unreachable!(),
+            Command::Discovery(reply) => {
+                let providers = self
+                    .registry
+                    .plugins
+                    .iter()
+                    .filter_map(|(id, p)| {
+                        let active = self.workers.get(id)?.active.as_ref()?;
+                        if !p.enabled
+                            || !active.ready
+                            || active.configured_rev != Some(p.config_rev)
+                        {
+                            return None;
+                        }
+                        Some((
+                            id.clone(),
+                            crate::discovery::Provider {
+                                generation: (p.worker_gen, p.config_rev),
+                                label: p.alias.to_string(),
+                                data: p.data_dir.clone(),
+                                crawler: active.capabilities.contains(
+                                    spatial_plugin_protocol::PLUGIN_CAPABILITY_IMAGE_CRAWLER,
+                                ),
+                                semantic: active.capabilities.contains(
+                                    spatial_plugin_protocol::PLUGIN_CAPABILITY_SEMANTIC_TARGET,
+                                ),
+                            },
+                        ))
+                    })
+                    .collect();
+                let _ = reply.send(providers);
+            }
             Command::Plugins(reply) => {
                 let _ = reply.send(self.registry.plugins.values().cloned().collect());
             }
@@ -1986,6 +2023,7 @@ impl Actor {
                     token: None,
                     host_capabilities: vec![
                         CAPABILITY_RESOURCE_SCHEDULER_V1.into(),
+                        spatial_api::CAPABILITY_SEMANTIC_DISCOVERY.into(),
                         CAPABILITY_REACTIVE_SESSIONS_V1.into(),
                     ],
                 };

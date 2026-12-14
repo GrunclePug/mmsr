@@ -123,6 +123,7 @@ pub struct Pipeline {
     watched_roots: BTreeMap<PathBuf, bool>,
     scan: Option<Scan>,
     cancelled: Arc<AtomicBool>,
+    scan_epoch: ScanEpoch,
     scan_seen: BTreeMap<Origin, BTreeSet<ItemKey>>,
     scan_notices: BTreeMap<Origin, Vec<String>>,
     scan_due: Instant,
@@ -133,6 +134,7 @@ pub struct Pipeline {
     /// `catalog_complete` back to false when nothing changed.
     initial_scan_complete: bool,
     root_stamps: Vec<Option<SystemTime>>,
+    discovery_dirs: BTreeMap<PathBuf, fs_watch::DirIdentity>,
     root_check_due: Instant,
     roots_changed: bool,
     extensions: BTreeSet<String>,
@@ -302,6 +304,55 @@ struct SourceWork {
     replied: Option<Instant>,
     call: Option<PendingCall>,
     permit: Option<Permit>,
+}
+
+// A scan is a snapshot taken before any of these live mutations. Prefix
+// tombstones and single-file events share one clock across overlapping roots.
+#[derive(Default)]
+struct ScanEpoch {
+    sequence: u64,
+    keys: BTreeMap<ItemKey, (u64, Option<SourceItem>)>,
+    prefixes: BTreeMap<PathBuf, u64>,
+}
+impl ScanEpoch {
+    fn key(&mut self, key: ItemKey, item: Option<SourceItem>) {
+        self.sequence += 1;
+        self.keys.insert(key, (self.sequence, item));
+    }
+    fn prefix(&mut self, path: PathBuf) {
+        self.sequence += 1;
+        self.prefixes.insert(path, self.sequence);
+    }
+    fn latest(&self, key: &ItemKey) -> Option<Option<&SourceItem>> {
+        let prefix = key
+            .as_str()
+            .strip_prefix("file:")
+            .and_then(|path| {
+                Path::new(path)
+                    .ancestors()
+                    .filter_map(|p| self.prefixes.get(p))
+                    .max()
+            })
+            .copied()
+            .unwrap_or_default();
+        match self.keys.get(key) {
+            Some((seq, item)) if *seq > prefix => Some(item.as_ref()),
+            _ if prefix != 0 => Some(None),
+            _ => None,
+        }
+    }
+    fn reconcile(&self, root: &Path, recursive: bool, seen: &mut BTreeSet<ItemKey>) {
+        seen.retain(|k| !matches!(self.latest(k), Some(None)));
+        for key in self.keys.keys() {
+            if let Some(Some(_)) = self.latest(key) {
+                if let Some(path) = key.as_str().strip_prefix("file:").map(Path::new) {
+                    if path.starts_with(root) && (recursive || path.parent() == Some(root)) {
+                        seen.insert(key.clone());
+                    }
+                }
+            }
+        }
+    }
 }
 
 struct Scan {
@@ -725,12 +776,14 @@ impl Pipeline {
             watched_roots: BTreeMap::new(),
             scan: None,
             cancelled,
+            scan_epoch: ScanEpoch::default(),
             scan_seen: BTreeMap::new(),
             scan_notices: BTreeMap::new(),
             scan_due: Instant::now(),
             scan_started: false,
             initial_scan_complete: false,
             root_stamps: Vec::new(),
+            discovery_dirs: BTreeMap::new(),
             root_check_due: Instant::now(),
             roots_changed: false,
             extensions: BTreeSet::new(),
@@ -1019,6 +1072,7 @@ impl Pipeline {
         // the new origin against an empty `seen` set and evict watched/promoted items.
         self.scan = None;
         self.scan_seen.clear();
+        self.scan_epoch = ScanEpoch::default();
         self.scan_notices.clear();
         self.scan_due = Instant::now();
         self.roots_changed = true;
@@ -1412,6 +1466,12 @@ impl Pipeline {
                 .filter_map(|entry| core_builtin::local_path(&entry.config).map(str::to_owned)),
         );
         if roots != self.catalog.roots {
+            self.discovery_dirs.retain(|root, _| roots.contains(root));
+            for root in &roots {
+                if let Ok(id) = fs_watch::dir_identity(root) {
+                    self.discovery_dirs.entry(root.clone()).or_insert(id);
+                }
+            }
             self.catalog.roots = roots;
             self.root_stamps = self.root_stamps();
             self.root_check_due = Instant::now() + ROOT_CHECK;
@@ -2102,6 +2162,12 @@ impl Pipeline {
                 ScanEvent::Items(origin, items) => {
                     let seen = self.scan_seen.entry(origin.clone()).or_default();
                     for source in items {
+                        if let Some(live) = self.scan_epoch.latest(&source.item_key) {
+                            if live.is_some() {
+                                seen.insert(source.item_key.clone());
+                            }
+                            continue;
+                        }
                         seen.insert(source.item_key.clone());
                         self.catalog.upsert(&origin, source);
                     }
@@ -2135,12 +2201,26 @@ impl Pipeline {
                     {
                         seen.entry(origin.clone()).or_default();
                     }
-                    for (origin, seen) in seen {
+                    for (origin, mut seen) in seen {
+                        if let Some((_, entry)) =
+                            self.source_specs.values().find(|(o, _)| o == &origin)
+                        {
+                            if let Some(root) = core_builtin::local_path(&entry.config)
+                                .and_then(|s| Path::new(s).canonicalize().ok())
+                            {
+                                self.scan_epoch.reconcile(
+                                    &root,
+                                    core_builtin::local_recursive(&entry.config),
+                                    &mut seen,
+                                );
+                            }
+                        }
                         let origin_notices = notices.get(&origin).map(Vec::as_slice).unwrap_or(&[]);
                         if fs_watch::should_reconcile_after_scan(origin_notices, false) {
                             self.catalog.reconcile(&origin, &seen);
                         }
                     }
+                    self.scan_epoch = ScanEpoch::default();
                     self.initial_scan_complete = true;
                     self.scan = None;
                     self.scan_due = now + LOCAL_RESCAN;
@@ -2176,6 +2256,7 @@ impl Pipeline {
         self.scan_started = true;
         self.roots_changed = false;
         self.scan_seen.clear();
+        self.scan_epoch = ScanEpoch::default();
         self.scan_notices.clear();
         let mut roots = Vec::new();
         let initial_scan = self.probed.is_empty();
@@ -2278,6 +2359,72 @@ impl Pipeline {
         self.local_origin_for_path(root)
     }
 
+    pub(crate) fn discovery_roots(&self) -> Vec<PathBuf> {
+        let excluded = self.scan_exclusions();
+        self.catalog
+            .roots
+            .iter()
+            .filter(|r| {
+                self.discovery_dirs.contains_key(*r) && !excluded.iter().any(|e| r.starts_with(e))
+            })
+            .cloned()
+            .collect()
+    }
+    pub(crate) fn index_discovery(
+        &mut self,
+        root: &Path,
+        path: &Path,
+        identity: fs_watch::DirIdentity,
+        publish: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let check = || -> Result<()> {
+            anyhow::ensure!(
+                self.catalog.roots.iter().any(|r| r == root)
+                    && self.discovery_dirs.get(root) == Some(&identity)
+                    && fs_watch::dir_identity(root)? == identity
+                    && path.starts_with(root)
+                    && !self.scan_exclusions().iter().any(|p| path.starts_with(p)),
+                "Destination no longer available"
+            );
+            Ok(())
+        };
+        check()?;
+        publish()?;
+        check()?;
+        anyhow::ensure!(self.live_file(path), "Cannot index approved image");
+        Ok(())
+    }
+    fn live_file(&mut self, path: &Path) -> bool {
+        let mut changed = false;
+        for (origin, entry) in self
+            .source_specs
+            .values()
+            .filter(|(_, e)| e.plugin_id == LOCAL_FS)
+        {
+            let Some(root) = core_builtin::local_path(&entry.config)
+                .and_then(|s| Path::new(s).canonicalize().ok())
+            else {
+                continue;
+            };
+            if !self.catalog.roots.contains(&root)
+                || !path.starts_with(&root)
+                || (!core_builtin::local_recursive(&entry.config) && path.parent() != Some(&root))
+            {
+                continue;
+            }
+            if let Some(item) = fs_watch::source_item_in_root(&root, path, &self.extensions) {
+                if self.scan.is_some() {
+                    self.scan_epoch
+                        .key(item.item_key.clone(), Some(item.clone()));
+                }
+                self.catalog.upsert(origin, item);
+                changed = true;
+            }
+        }
+        self.reactive_scene_dirty |= changed;
+        changed
+    }
+
     fn poll_fs_watch(&mut self) {
         let mut drained = 0usize;
         while drained < 64 {
@@ -2287,26 +2434,17 @@ impl Pipeline {
             };
             drained += 1;
             match event {
-                FsWatchEvent::Upserted { root, paths } => {
-                    let Some(origin) = self.local_origin_for_root(&root) else {
-                        continue;
-                    };
-                    let mut changed = false;
+                FsWatchEvent::Upserted { paths, .. } => {
                     for path in paths {
-                        if let Some(item) =
-                            fs_watch::source_item_in_root(&root, &path, &self.extensions)
-                        {
-                            self.catalog.upsert(&origin, item);
-                            changed = true;
-                        }
-                    }
-                    if changed {
-                        self.reactive_scene_dirty = true;
+                        self.live_file(&path);
                     }
                 }
                 FsWatchEvent::Removed { paths, .. } => {
                     let mut changed = false;
                     for path in paths {
+                        if self.scan.is_some() {
+                            self.scan_epoch.key(ItemKey::file(&path), None);
+                        }
                         if !self.catalog.remove_local_file(&path).is_empty() {
                             changed = true;
                         }
@@ -2316,6 +2454,9 @@ impl Pipeline {
                     }
                 }
                 FsWatchEvent::RemovedPrefix { dir, .. } => {
+                    if self.scan.is_some() {
+                        self.scan_epoch.prefix(dir.clone());
+                    }
                     if !self.catalog.remove_local_prefix(&dir).is_empty() {
                         self.reactive_scene_dirty = true;
                     }
@@ -2338,6 +2479,12 @@ impl Pipeline {
 
     fn scan_exclusions(&self) -> BTreeSet<PathBuf> {
         std::iter::once(self.cache.clone())
+            .chain(self.cache.parent().map(|p| p.join("discovery")))
+            .chain(
+                self.plugins
+                    .values()
+                    .map(|p| p.data_dir.join(spatial_api::DISCOVERY_TRANSFER)),
+            )
             .chain(
                 self.plugins
                     .values()
@@ -2357,7 +2504,7 @@ impl Pipeline {
                     }),
             )
             .chain(core_builtin::legacy_url_cache())
-            .filter_map(|path| path.canonicalize().ok())
+            .map(|path| path.canonicalize().unwrap_or(path))
             .collect()
     }
 
@@ -5224,6 +5371,7 @@ impl Pipeline {
                     .coordinate_labels
                     .clone()
                     .unwrap_or([None, None, None]),
+                semantic_target_eligible: false,
                 mutable_position: !state.pin_position,
             });
         }
@@ -6886,6 +7034,7 @@ role = "primary"
                 metric_position: None,
                 group: None,
                 coordinate_labels: [None, None, None],
+                semantic_target_eligible: false,
                 mutable_position: false,
             })
             .collect();
@@ -7301,6 +7450,7 @@ role = "primary"
             metric_position: None,
             group: None,
             coordinate_labels: [None, None, None],
+            semantic_target_eligible: false,
             mutable_position: false,
         })
         .collect()
@@ -7642,6 +7792,7 @@ label = "Example"
                         metric_position: None,
                         group: None,
                         coordinate_labels: [None, None, None],
+                        semantic_target_eligible: false,
                         mutable_position: false,
                     })
                     .collect(),
@@ -7775,6 +7926,7 @@ label = "Example"
                 metric_position: None,
                 group: None,
                 coordinate_labels: [None, None, None],
+                semantic_target_eligible: false,
                 mutable_position: false,
             }],
             ..Default::default()
@@ -8788,6 +8940,111 @@ label = "Example"
         }
     }
 
+    #[test]
+    fn discovery_queued_approval_after_removal_never_publishes() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (mut pipeline, _) = camera_fixture(scratch.path(), 0, 10, ControlValues::new(), 1);
+        let root = scratch.path().join("media");
+        let id = fs_watch::dir_identity(&root).unwrap();
+        let path = root.join("approved.png");
+        assert!(pipeline.discovery_roots().contains(&root));
+        pipeline.catalog.roots.clear();
+        assert!(pipeline
+            .index_discovery(&root, &path, id, || Ok(std::fs::write(&path, b"image")?))
+            .is_err());
+        assert!(!path.exists());
+        pipeline.catalog.roots.push(root.clone());
+        std::fs::rename(&root, scratch.path().join("old")).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        assert!(pipeline
+            .index_discovery(
+                &root,
+                &path,
+                fs_watch::dir_identity(&root).unwrap(),
+                || panic!()
+            )
+            .is_err());
+    }
+    #[test]
+    fn discovery_approval_survives_scan_and_prefix_ordering() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (mut pipeline, _) = camera_fixture(scratch.path(), 0, 10, ControlValues::new(), 1);
+        let root = scratch.path().join("media");
+        let nested = root.join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        let path = nested.join("approved.png");
+        std::fs::write(&path, b"image").unwrap();
+        let item = core_builtin::source_item(&path, &BTreeSet::new()).unwrap();
+        let key = item.item_key.clone();
+        let origin = pipeline.source_specs.values().next().unwrap().0.clone();
+        let (tx, rx) = mpsc::sync_channel(4);
+        pipeline.scan = Some(Scan {
+            rx,
+            cancelled: Arc::default(),
+        });
+        pipeline.scan_epoch.prefix(root.clone());
+        pipeline
+            .index_discovery(&root, &path, fs_watch::dir_identity(&root).unwrap(), || {
+                Ok(())
+            })
+            .unwrap();
+        for r in [&root, &nested] {
+            let mut seen = BTreeSet::new();
+            pipeline.scan_epoch.reconcile(r, true, &mut seen);
+            assert!(seen.contains(&key));
+        }
+        tx.send(ScanEvent::Complete).unwrap();
+        pipeline.poll_scan(Instant::now());
+        assert_eq!(pipeline.catalog.len(), 1);
+        let (tx, rx) = mpsc::sync_channel(4);
+        pipeline.scan = Some(Scan {
+            rx,
+            cancelled: Arc::default(),
+        });
+        pipeline
+            .index_discovery(&root, &path, fs_watch::dir_identity(&root).unwrap(), || {
+                Ok(())
+            })
+            .unwrap();
+        pipeline.scan_epoch.prefix(nested.clone());
+        pipeline.catalog.remove_local_prefix(&nested);
+        tx.send(ScanEvent::Items(origin, vec![item])).unwrap();
+        tx.send(ScanEvent::Complete).unwrap();
+        pipeline.poll_scan(Instant::now());
+        assert_eq!(pipeline.catalog.len(), 0);
+    }
+    #[test]
+    fn discovery_excludes_host_and_transfer_from_walk_and_watch() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (pipeline, _) = camera_fixture(scratch.path(), 0, 10, ControlValues::new(), 1);
+        let dirs = [
+            scratch.path().join("discovery/pending"),
+            pipeline
+                .plugins
+                .values()
+                .next()
+                .unwrap()
+                .data_dir
+                .join(spatial_api::DISCOVERY_TRANSFER),
+        ];
+        let excluded = pipeline.scan_exclusions();
+        for dir in dirs {
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("private.png");
+            std::fs::write(&path, b"image").unwrap();
+            assert!(fs_watch::is_excluded_path(scratch.path(), &path, &excluded));
+            core_builtin::walk_local(
+                scratch.path(),
+                &BTreeSet::new(),
+                &excluded,
+                || false,
+                |item| {
+                    assert_ne!(item.item_key, ItemKey::file(&path));
+                    true
+                },
+            );
+        }
+    }
     #[test]
     fn periodic_local_rescan_without_changes_does_not_retrigger_layout() {
         let scratch = tempfile::tempdir().unwrap();

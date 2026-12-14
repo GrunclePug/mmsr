@@ -65,6 +65,31 @@ pub trait HttpHandler: Send + Sync + 'static {
     fn handle(&self, ctx: &PluginContext, request: HttpRequest) -> Result<HttpResponse>;
 }
 
+pub trait CrawlerHandler: Send + Sync + 'static {
+    fn schema(&self, ctx: &PluginContext, cancel: &CancelToken) -> Result<SourceSchema>;
+    fn validate(
+        &self,
+        ctx: &PluginContext,
+        cancel: &CancelToken,
+        params: CrawlerValidateParams,
+    ) -> Result<CrawlerValidateResult>;
+    fn enumerate(
+        &self,
+        ctx: &PluginContext,
+        cancel: &CancelToken,
+        params: CrawlerEnumerateParams,
+    ) -> Result<CrawlerEnumerateResult>;
+    /// Write to the existing directory under DISCOVERY_TRANSFER named by
+    /// params.transfer_id. Return only the file name. Never recreate a
+    /// missing directory, as the host removes it when the call ends.
+    fn fetch(
+        &self,
+        ctx: &PluginContext,
+        cancel: &CancelToken,
+        params: CrawlerFetchParams,
+    ) -> Result<CrawlerFetchResult>;
+}
+
 pub trait SourceHandler: Send + Sync + 'static {
     fn schema(&self, _ctx: &PluginContext) -> Result<SourceSchema> {
         unsupported("source.schema")

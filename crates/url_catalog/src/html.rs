@@ -505,3 +505,75 @@ mod tests {
         assert_eq!(link_kind(&url("https://e.com/post/12")), LinkKind::Page);
     }
 }
+
+/// Extract originals from a bounded page without invoking catalog traversal.
+pub fn gallery_originals(html: &str, base: &Url, limit: usize) -> Vec<Url> {
+    gallery_originals_page(html, base, 0, limit.min(500))
+}
+
+/// A bounded window of unique gallery links, including one look-ahead link
+/// when requested so a crawler can resume within a large HTML document.
+pub fn gallery_originals_page(html: &str, base: &Url, offset: usize, limit: usize) -> Vec<Url> {
+    if html.len() > 4 * 1024 * 1024 {
+        return vec![];
+    }
+    let document = Html::parse_document(html);
+    let selector = Selector::parse("a[href],img,picture source").unwrap();
+    let mut seen = HashSet::new();
+    document
+        .select(&selector)
+        .filter_map(|el| {
+            let attr = |k| el.value().attr(k);
+            if el.value().name() == "a" {
+                return resolve(base, attr("href")?).filter(|u| link_kind(u) == LinkKind::Image);
+            }
+            if links_to_full_image(el, base) {
+                return None;
+            }
+            [
+                "data-original",
+                "data-full",
+                "data-original-src",
+                "data-large",
+                "data-zoom-image",
+            ]
+            .into_iter()
+            .filter_map(attr)
+            .chain(
+                ["data-srcset", "srcset"]
+                    .into_iter()
+                    .filter_map(attr)
+                    .filter_map(largest_srcset_candidate),
+            )
+            .chain(
+                ["data-lazy-src", "data-src", "data-url", "src"]
+                    .into_iter()
+                    .filter_map(attr),
+            )
+            .filter(|s| !is_vector_image(s))
+            .find_map(|s| resolve(base, s))
+        })
+        .filter(|url| url.as_str().len() <= 8192 && seen.insert(url.clone()))
+        .skip(offset)
+        .take(limit.min(501))
+        .collect()
+}
+
+#[test]
+fn discovery_gallery_prefers_originals_and_limits_output() {
+    let base = Url::parse("https://example.org/gallery/").unwrap();
+    let gallery = (0..502)
+        .map(|i| format!("<img src='/{i}.png'>"))
+        .collect::<String>();
+    let page = gallery_originals_page(&gallery, &base, 500, 501);
+    assert_eq!(page.len(), 2);
+    assert_eq!(page[0].path(), "/500.png");
+    let html = r#"<a href="full.png"><img src="thumb.png"></a>
+ <img src="thumb.jpg" data-original="/big.jpg" srcset="small.jpg 1x">
+ <img data-lazy-src="lazy.webp" src="placeholder.png">
+ <img srcset="small.png 200w, large.png 1200w"><img src="more.png">"#;
+    assert_eq!(
+        gallery_originals(html, &base, 4),
+        ["full.png", "/big.jpg", "lazy.webp", "large.png"].map(|s| base.join(s).unwrap())
+    );
+}

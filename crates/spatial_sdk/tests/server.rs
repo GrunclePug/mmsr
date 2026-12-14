@@ -152,6 +152,74 @@ mod unix {
         }
     }
 
+    struct Discovery;
+    impl CrawlerHandler for Discovery {
+        fn schema(&self, _: &PluginContext, _: &CancelToken) -> Result<api::SourceSchema> {
+            unreachable!()
+        }
+        fn validate(
+            &self,
+            _: &PluginContext,
+            _: &CancelToken,
+            p: CrawlerValidateParams,
+        ) -> Result<CrawlerValidateResult> {
+            Ok(CrawlerValidateResult {
+                valid: true,
+                normalized: p.config,
+                uses_query: false,
+                error: None,
+                summary: String::new(),
+            })
+        }
+        fn enumerate(
+            &self,
+            _: &PluginContext,
+            _: &CancelToken,
+            _: CrawlerEnumerateParams,
+        ) -> Result<CrawlerEnumerateResult> {
+            unreachable!()
+        }
+        fn fetch(
+            &self,
+            _: &PluginContext,
+            _: &CancelToken,
+            _: CrawlerFetchParams,
+        ) -> Result<CrawlerFetchResult> {
+            unreachable!()
+        }
+    }
+    #[test]
+    fn discovery_capability_only_with_handler_and_distinct_rpc() {
+        for present in [false, true] {
+            let server = PluginServer::new(Lifecycle);
+            let mut session = Session::spawn(if present {
+                server.with_crawler(Discovery)
+            } else {
+                server
+            });
+            session.request(1,PLUGIN_HELLO,json!({"protocol_version":PROTOCOL_VERSION,"host_version":"test","plugin_id":"builtin:test","alias":"test","data_dir":"/data"}));
+            let hello: PluginHelloResult = serde_json::from_value(session.ok(1)).unwrap();
+            assert_eq!(
+                hello
+                    .capabilities
+                    .iter()
+                    .any(|c| c == PLUGIN_CAPABILITY_IMAGE_CRAWLER),
+                present
+            );
+            assert!(!hello
+                .capabilities
+                .iter()
+                .any(|c| c == PLUGIN_CAPABILITY_SOURCE));
+            session.request(2, CRAWLER_VALIDATE, json!({"config":{}}));
+            if present {
+                assert_eq!(session.ok(2)["valid"], true)
+            } else {
+                assert!(session.response(2).error.is_some())
+            }
+            session.finish();
+        }
+    }
+
     struct Echo;
     impl EnricherHandler for Echo {
         fn enrich(
@@ -199,6 +267,7 @@ mod unix {
                     metric_position: None,
                     group: None,
                     coordinate_labels: [None, None, None],
+                    semantic_target_eligible: false,
                     mutable_position: false,
                 }],
                 ..LayoutProjectResult::default()

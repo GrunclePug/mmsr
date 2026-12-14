@@ -56,7 +56,7 @@ use crate::{
     ExplorerScene, FlyCamera,
 };
 
-const CAPABILITIES: [&str; 21] = [
+const CAPABILITIES: [&str; 22] = [
     CAPABILITY_SESSION_VIEWPORT,
     CAPABILITY_SESSION_LOAD_CONTROL,
     CAPABILITY_ROOTLESS,
@@ -72,6 +72,7 @@ const CAPABILITIES: [&str; 21] = [
     CAPABILITY_SESSION_SETTLEMENT,
     CAPABILITY_VIEW_KEY,
     CAPABILITY_DYNAMIC_SOURCES_V1,
+    spatial_api::CAPABILITY_SEMANTIC_DISCOVERY,
     CAPABILITY_ITEM_ACTIONS_V1,
     CAPABILITY_MEDIA_REV,
     CAPABILITY_TASK_QUEUE,
@@ -229,6 +230,7 @@ pub(crate) struct SessionStreamTask {
     action_states: Vec<ActionStateUpdate>,
     /// Host-requested local-source approvals waiting to enter `EffectEngine`'s
     /// confirmation modal.
+    pub(crate) discovery: (u64, spatial_api::DiscoveryOffer, usize),
     source_approval_requests: Vec<PendingSourceApproval>,
     /// In-flight `POST /sources/approval` background submissions.
     approval_submits: Vec<Receiver<Result<(), String>>>,
@@ -361,6 +363,7 @@ impl SessionStreamTask {
             deferred_deltas: Vec::new(),
             last_projection_rebuild: None,
             action_states: Vec::new(),
+            discovery: Default::default(),
             source_approval_requests: Vec::new(),
             approval_submits: Vec::new(),
             connected: false,
@@ -404,6 +407,12 @@ impl SessionStreamTask {
     /// Whether the host serves source schemas and validation.
     pub(crate) fn supports_dynamic_sources(&self) -> bool {
         self.capabilities.contains(CAPABILITY_DYNAMIC_SOURCES_V1)
+    }
+
+    /// Whether the host advertises decoupled discovery endpoints and stream offers.
+    pub(crate) fn supports_discovery(&self) -> bool {
+        self.capabilities
+            .contains(spatial_api::CAPABILITY_SEMANTIC_DISCOVERY)
     }
 
     /// Whether the host advertises sandboxed viewer plugin modules (`/viewer-plugins`).
@@ -521,6 +530,7 @@ impl SessionStreamTask {
         self.stopped = true;
         self.clear_activity();
         self.deferred_deltas.clear();
+        self.discovery = Default::default();
         self.source_approval_requests.clear();
         self.abandon_submissions();
         if let Some(viewport) = &self.viewport {
@@ -695,6 +705,7 @@ impl SessionStreamTask {
         self.stable_positions.clear();
         self.clear_activity();
         self.deferred_deltas.clear();
+        self.discovery = Default::default();
         self.source_approval_requests.clear();
         self.last_projection_rebuild = None;
         self.abandon_submissions();
@@ -738,6 +749,7 @@ impl SessionStreamTask {
             if let Some(submission) = self.submission.take() {
                 self.abandon(submission.seq);
             }
+            self.discovery = Default::default();
             self.clear_activity();
         }
         self.frame = Some(frame);
@@ -1147,6 +1159,20 @@ impl SessionStreamTask {
                     action_id,
                     state,
                 }),
+                CatalogStreamEvent::DiscoveryOffer {
+                    session_id,
+                    stream_epoch,
+                    revision,
+                    offer,
+                    pending_count,
+                } if self
+                    .frame
+                    .as_ref()
+                    .is_some_and(|f| f.matches(&session_id, stream_epoch))
+                    && revision > self.discovery.0 =>
+                {
+                    self.discovery = (revision, offer, pending_count);
+                }
                 CatalogStreamEvent::SourcesUpdated {
                     session_id,
                     sources,

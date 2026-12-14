@@ -98,6 +98,8 @@ mod media_decode;
 mod media_probe;
 mod media_settings;
 use media_decode::{BillboardTextureEncoding, BillboardTextureFormat};
+mod discovery_client;
+mod discovery_previews;
 mod performance;
 mod plugins_client;
 mod point_cloud;
@@ -229,6 +231,7 @@ impl ExplorerScene {
             spatial_api::CAPABILITY_THEME_SPEC.to_owned(),
             spatial_api::CAPABILITY_AXIS_POLE_LABELS.to_owned(),
             spatial_api::CAPABILITY_DYNAMIC_SOURCES_V1.to_owned(),
+            spatial_api::CAPABILITY_SEMANTIC_DISCOVERY.into(),
             spatial_api::CAPABILITY_ITEM_ACTIONS_V1.to_owned(),
             spatial_api::CAPABILITY_MEDIA_REV.to_owned(),
             spatial_api::CAPABILITY_VIEWER_PLUGINS_V1.to_owned(),
@@ -731,7 +734,26 @@ fn main() -> Result<()> {
         .add_systems(Update, plugins_client::drive_plugins)
         .add_plugins(viewer_plugins::ViewerPluginsPlugin::default())
         .init_resource::<sources_client::SourcesClientTask>()
-        .add_systems(Update, sources_client::drive_sources)
+        .init_resource::<spatial_viewer_ui::discovery_panel::Panel>()
+        .init_resource::<discovery_client::Client>()
+        .init_resource::<discovery_previews::Loader>()
+        .add_systems(
+            Update,
+            (
+                spatial_viewer_ui::discovery_panel::shortcuts,
+                discovery_client::drive,
+                discovery_previews::drive,
+                spatial_viewer_ui::discovery_panel::fit_thumbnail,
+                spatial_viewer_ui::discovery_panel::display,
+            )
+                .chain(),
+        )
+        .add_systems(
+            Update,
+            sources_client::drive_sources
+                .after(spatial_viewer_ui::discovery_panel::input)
+                .before(discovery_client::drive),
+        )
         .add_systems(Update, media_settings::adopt_saved_settings)
         .add_plugins(FolderWallPlugin)
         .add_plugins(distance_indicator::DistanceIndicatorPlugin)
@@ -834,7 +856,12 @@ fn main() -> Result<()> {
                     )
                         .chain(),
                     // Typing reaches the URL draft before the buttons read it.
-                    (apply_source_typing, handle_start_menu_buttons).chain(),
+                    (
+                        apply_source_typing,
+                        handle_start_menu_buttons,
+                        spatial_viewer_ui::discovery_panel::input,
+                    )
+                        .chain(),
                     (
                         handle_controls_sheet_buttons,
                         // After the sheet's buttons, so the click that begins
@@ -3356,6 +3383,10 @@ mod tests {
         initialize(&mut world, handle_animation_buttons);
         initialize(&mut world, handle_axis_gizmo_clicks);
         initialize(&mut world, release_slider_drag);
+        initialize(&mut world, spatial_viewer_ui::discovery_panel::input);
+        initialize(&mut world, spatial_viewer_ui::discovery_panel::display);
+        initialize(&mut world, discovery_client::drive);
+        initialize(&mut world, discovery_previews::drive);
         initialize(&mut world, handle_text_entry_keyboard);
         initialize(&mut world, handle_control_keyboard);
         initialize(&mut world, spatial_viewer_ui::handle_text_field_pointer);

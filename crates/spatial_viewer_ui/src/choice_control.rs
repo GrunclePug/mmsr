@@ -1107,7 +1107,9 @@ impl ComboOwner {
     /// Whether this owner's screen is on show.
     fn on_screen(self, pause_menu: &PauseMenuState) -> bool {
         match self {
-            Self::SourceType | Self::SourceField(_) => pause_menu.catalog_options_open(),
+            Self::SourceType | Self::SourceField(_) => {
+                pause_menu.catalog_options_open() || pause_menu.discovering()
+            }
             Self::PluginField(_) => pause_menu.paused && pause_menu.screen == PauseScreen::Plugins,
         }
     }
@@ -1521,7 +1523,9 @@ pub fn update_menu_combobox(
     let anchor = combo.owner().and_then(|owner| {
         anchors
             .iter()
-            .find(|(button, ..)| owner.opened_by(button))
+            // The shared source form has an anchor on each screen.
+            .filter(|(button, ..)| owner.opened_by(button))
+            .max_by_key(|(_, node, _)| node.size().min_element() > 0.0)
             .map(|(_, node, transform)| logical_rect(node, transform))
     });
     let widest = measures
@@ -3063,5 +3067,20 @@ mod menu_combo_tests {
             beta.selected, "v0",
             "replacement field must remain unchanged"
         );
+    }
+}
+
+#[test]
+fn discovery_combo_owners_follow_active_screen() {
+    let mut pause = PauseMenuState::default();
+    for owner in [ComboOwner::SourceType, ComboOwner::SourceField(0)] {
+        pause.open_discovery();
+        assert!(owner.on_screen(&pause));
+        assert!(!ComboOwner::PluginField(0).on_screen(&pause));
+        pause.back();
+        assert!(!pause.paused && !owner.on_screen(&pause));
+        pause.open_catalog_options_screen();
+        assert!(owner.on_screen(&pause));
+        pause.back();
     }
 }

@@ -38,6 +38,7 @@ pub enum TextEntryTarget {
     /// A text field of the source form on the catalog options screen. The
     /// text applies as it is typed; Enter hands it over and ends the edit.
     SourceField,
+    DiscoveryQuery,
     /// A text setting in a plugin's settings form. Enter hands the text
     /// over and ends the edit.
     PluginField,
@@ -69,6 +70,7 @@ impl TextEntryTarget {
     fn ends_on_submit(self) -> bool {
         match self {
             Self::FolderName
+            | Self::DiscoveryQuery
             | Self::ControlsFilter
             | Self::SourceField
             | Self::PluginField
@@ -89,7 +91,7 @@ impl TextEntryTarget {
             | Self::PluginSpec
             | Self::PluginSurface
             | Self::SessionCommand => true,
-            Self::ControlsFilter => false,
+            Self::DiscoveryQuery | Self::ControlsFilter => false,
         }
     }
 
@@ -98,6 +100,7 @@ impl TextEntryTarget {
             Self::PluginSpec | Self::SessionCommand => MAX_LONG_CHARS,
             Self::PluginField | Self::SourceField => MAX_PLUGIN_CHARS,
             Self::PluginSurface => MAX_PLUGIN_SURFACE_CHARS,
+            Self::DiscoveryQuery => 256,
             Self::FolderName | Self::Search | Self::ControlsFilter => MAX_CHARS,
         }
     }
@@ -531,4 +534,9 @@ mod tests {
         assert!(!app.world().resource::<TextEntry>().is_active());
         assert_eq!(app.world().resource::<ActivePluginTextInput>().0, None);
     }
+}
+
+#[test]
+fn discovery_query_allows_256_characters() {
+    assert_eq!(TextEntryTarget::DiscoveryQuery.max_chars(), 256);
 }

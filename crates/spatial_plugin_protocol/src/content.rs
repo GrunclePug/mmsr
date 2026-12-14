@@ -100,6 +100,13 @@ pub struct CatalogOrigin {
 pub const PROTOCOL_VERSION: u32 = 1;
 
 /// Standard plugin capability names reported in [`PluginHelloResult::capabilities`].
+pub const PLUGIN_CAPABILITY_IMAGE_CRAWLER: &str = "image_crawler";
+pub const PLUGIN_CAPABILITY_SEMANTIC_TARGET: &str = "semantic_target";
+pub use spatial_api::{
+    CrawlBudget, CrawlCandidate, CrawlUsage, CrawlerEnumerateParams, CrawlerEnumerateResult,
+    CrawlerFetchParams, CrawlerFetchResult, CrawlerValidateParams, CrawlerValidateResult,
+    FetchVariant, TemporaryArtifact,
+};
 pub const PLUGIN_CAPABILITY_SOURCE: &str = "source";
 pub const PLUGIN_CAPABILITY_ENRICHER: &str = "enricher";
 pub const PLUGIN_CAPABILITY_LAYOUT: &str = "layout";
@@ -114,6 +121,11 @@ pub const PLUGIN_CAPABILITY_CHANNELS: &str = "channels";
 
 /// Standard JSON-RPC method names.
 pub mod methods {
+    pub const CRAWLER_SCHEMA: &str = "crawler.schema";
+    pub const CRAWLER_VALIDATE: &str = "crawler.validate";
+    pub const CRAWLER_ENUMERATE: &str = "crawler.enumerate";
+    pub const CRAWLER_FETCH: &str = "crawler.fetch";
+
     pub const HTTP_HANDLE: &str = "http.handle";
     pub const HOST_CATALOG_SNAPSHOT: &str = "host.catalog_snapshot";
     pub const HOST_RESOURCE_ACQUIRE: &str = "host.resource_acquire";
@@ -732,6 +744,8 @@ pub struct LayoutPointOutput {
     pub coordinate_labels: [Option<String>; 3],
     #[serde(default)]
     pub mutable_position: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub semantic_target_eligible: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

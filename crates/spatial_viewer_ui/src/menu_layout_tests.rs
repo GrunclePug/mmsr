@@ -89,6 +89,18 @@ const SCREENS: &[Screen] = &[
         footer: &[Footer::Viewer(ViewerUiButton::PauseBack)],
     },
     Screen {
+        name: "discover",
+        panel: ViewerUiPanel::Discover,
+        footer: &[
+            Footer::Viewer(ViewerUiButton::Discover(
+                crate::discovery_panel::Action::Approve,
+            )),
+            Footer::Viewer(ViewerUiButton::Discover(
+                crate::discovery_panel::Action::Reject,
+            )),
+        ],
+    },
+    Screen {
         name: "catalog options",
         panel: ViewerUiPanel::StartOverlay,
         footer: &[
@@ -185,6 +197,7 @@ fn show(app: &mut App, screen: ViewerUiPanel) {
             | ViewerUiPanel::PauseWindows
             | ViewerUiPanel::PausePlugins
             | ViewerUiPanel::PauseControls
+            | ViewerUiPanel::Discover
             | ViewerUiPanel::PauseExperimental => false,
             _ => continue,
         };
@@ -230,7 +243,10 @@ fn footer_keys(world: &mut World, panel: Entity, footer: Footer) -> Vec<Entity> 
         Footer::Viewer(action) => world
             .query::<(Entity, &ViewerUiButton)>()
             .iter(world)
-            .filter(|(_, marker)| same(*marker, &action))
+            .filter(|(_, marker)| match (**marker, action) {
+                (ViewerUiButton::Discover(a), ViewerUiButton::Discover(b)) => a == b,
+                _ => same(*marker, &action),
+            })
             .map(|(entity, _)| entity)
             .collect(),
         Footer::Sheet(action) => world
@@ -302,6 +318,113 @@ fn footer_keys_fit_their_panels_above_the_dock_in_a_small_window() {
 #[test]
 fn footer_keys_fit_their_panels_above_the_dock_in_a_large_window() {
     check_footers(UVec2::new(1440, 900));
+}
+
+#[test]
+fn discovery_review_and_actions_stay_visible_with_thirty_urls() {
+    use crate::discovery_panel::{self as discover, Action, Label, Panel, Thumbnail};
+    for size in [UVec2::new(1920, 1080), UVec2::new(960, 540)] {
+        let mut app = layout_app(size);
+        app.init_resource::<Panel>().add_systems(
+            Update,
+            (discover::display, discover::fit_thumbnail, mark_drawn),
+        );
+        let world = app.world_mut();
+        world.resource_mut::<PauseMenuState>().open_discovery();
+        assert_eq!(
+            world.resource::<PauseMenuState>().screen,
+            crate::PauseScreen::Discover
+        );
+        let mut panel = world.resource_mut::<Panel>();
+        panel.preview = Some(spatial_api::DiscoveryPreview {
+            preview_id: "preview".into(),
+            pools: vec![spatial_api::PoolPreview {
+                pool_id: "pool".into(),
+                resolved_urls: (0..30)
+                    .map(|i| format!("https://example.org/gallery/{i}"))
+                    .collect(),
+                disabled_reason: None,
+            }],
+        });
+        panel.item = Some(spatial_api::ReviewItem {
+            digest: "a".into(),
+            plugin_id: "p".into(),
+            source_url: format!("https://example.org/{}", "w".repeat(2048)),
+            width: 800,
+            height: 600,
+            format: "jpg".into(),
+            bytes: 100,
+            score: None,
+        });
+        panel.shown = Some("a".into());
+        let image = world
+            .query_filtered::<Entity, With<Thumbnail>>()
+            .single(world)
+            .unwrap();
+        let mut node = world.get_mut::<Node>(image).unwrap();
+        node.display = Display::Flex;
+        node.aspect_ratio = Some(4. / 3.);
+        show(&mut app, ViewerUiPanel::Discover);
+        let world = app.world_mut();
+        let viewport = Rect::from_corners(
+            Vec2::ZERO,
+            Vec2::new(size.x as f32, hud_dock_rect(size.as_vec2()).min.y),
+        );
+        let frame = world.get::<ChildOf>(image).unwrap().parent();
+        let image_rect = rect(world, image);
+        assert!(
+            image_rect.height() > 64.
+                && image_rect.intersect(viewport) == image_rect
+                && image_rect.intersect(rect(world, frame)) == image_rect,
+            "{size}: {image_rect:?}, frame {:?}",
+            rect(world, frame)
+        );
+        let mut actions = 0;
+        for (entity, button) in world.query::<(Entity, &ViewerUiButton)>().iter(world) {
+            if matches!(
+                button,
+                ViewerUiButton::Discover(
+                    Action::Approve
+                        | Action::Reject
+                        | Action::Skip
+                        | Action::Undo
+                        | Action::Destination
+                )
+            ) {
+                let r = rect(world, entity);
+                assert!(
+                    r.height() >= MIN_KEY_HEIGHT
+                        && r.intersect(viewport) == r
+                        && r.min.y >= image_rect.max.y,
+                    "{size}: {r:?}"
+                );
+                actions += 1;
+            }
+        }
+        assert_eq!(actions, 5);
+        for (entity, label, text, info) in world
+            .query::<(Entity, &Label, &Text, &TextLayoutInfo)>()
+            .iter(world)
+        {
+            match label {
+                Label::Preview => {
+                    assert_eq!(text.matches("https://").count(), 5);
+                    assert!(text.ends_with("+25 more"));
+                }
+                Label::Item => {
+                    let r = rect(world, entity);
+                    assert!(
+                        r.width() > 0.
+                            && info.size.x <= r.width() + 0.5
+                            && r.intersect(viewport) == r,
+                        "{size}: {r:?}, {:?}",
+                        info.size
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 #[test]

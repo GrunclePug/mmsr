@@ -4260,9 +4260,12 @@ checksum = "85ab80394333c02fe689eaf900ab500fbd0c2213da414687ebf995a65d5a6104"
 dependencies = [
  "bytemuck",
  "byteorder-lite",
+ "image-webp",
  "moxcms",
  "num-traits",
  "png 0.18.1",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -7094,6 +7097,7 @@ dependencies = [
  "getrandom 0.4.3",
  "gif",
  "hex",
+ "image 0.25.10",
  "image-webp",
  "imagesize 0.15.0",
  "libc",
@@ -7109,11 +7113,14 @@ dependencies = [
  "spatial_api",
  "spatial_luau_worker",
  "spatial_plugin_protocol",
+ "spatial_sdk",
  "subtle",
  "tempfile",
  "tiny_http",
  "toml 0.8.23",
  "ureq",
+ "url",
+ "url_catalog",
  "walkdir",
  "wasmparser 0.236.1",
  "windows-sys 0.61.2",
@@ -10182,4 +10189,19 @@ dependencies = [
  "socket2 0.6.5",
  "tracing",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "zune-core"
+version = "0.5.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c1a65ee146f41cb456b005bc898af3ab1495ded4ee61ac3637103f40ccacac18"
+
+[[package]]
+name = "zune-jpeg"
+version = "0.5.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "27bc9d5b815bc103f142aa054f561d9187d191692ec7c2d1e2b4737f8dbd7296"
+dependencies = [
+ "zune-core",
 ]

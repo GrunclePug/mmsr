@@ -2457,6 +2457,7 @@ mod tests {
     fn image_point_index_maps_ids_to_indices() {
         let points = vec![
             BillboardPoint {
+                semantic_target_eligible: false,
                 image_id: 42,
                 point_key: None,
                 status: spatial_api::PointStatus::Ready,
@@ -2476,6 +2477,7 @@ mod tests {
                 tile: None,
             },
             BillboardPoint {
+                semantic_target_eligible: false,
                 image_id: 7,
                 point_key: None,
                 status: spatial_api::PointStatus::Ready,

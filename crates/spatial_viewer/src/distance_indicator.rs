@@ -1018,6 +1018,7 @@ mod tests {
 
     fn point(position: Vec3) -> BillboardPoint {
         BillboardPoint {
+            semantic_target_eligible: false,
             image_id: 0,
             point_key: None,
             status: spatial_api::PointStatus::Ready,

@@ -1462,6 +1462,7 @@ pub(crate) fn lay_out_points(
             let (position, scale) = placement?;
             let face = crate::kind_tile::face_for(point);
             Some(BillboardPoint {
+                semantic_target_eligible: point.semantic_target_eligible,
                 image_id: point.image_id,
                 path: Arc::from(point.path.as_str()),
                 display_face_path: point.display_face_path().map(Arc::from),
@@ -2869,6 +2870,7 @@ mod tests {
             web: None,
             score: None,
             status: Default::default(),
+            semantic_target_eligible: false,
             mutable_position: false,
             media_rev: 0,
             primary_rev: 0,

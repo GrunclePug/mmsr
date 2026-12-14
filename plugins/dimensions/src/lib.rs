@@ -508,6 +508,7 @@ fn compute_projection(
                 offset,
             }),
             coordinate_labels: cell.labels.clone(),
+            semantic_target_eligible: false,
             mutable_position: false,
         });
     }

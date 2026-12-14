@@ -210,7 +210,13 @@ fn walk_local_limited(
         .sort_by_file_name()
         .into_iter()
         .filter_entry(|entry| {
-            if excluded.contains(entry.path()) {
+            if excluded.contains(entry.path())
+                || (entry.depth() > 0
+                    && entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".discovery-"))
+            {
                 return false;
             }
             if !root_is_file
@@ -643,6 +649,7 @@ pub fn grid(ids: &[u64], values: &ControlValues, offset: usize) -> LayoutProject
                     metric_position: None,
                     group: None,
                     coordinate_labels: [None, None, None],
+                    semantic_target_eligible: false,
                     mutable_position: true,
                 }
             })

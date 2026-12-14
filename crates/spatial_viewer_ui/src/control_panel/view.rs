@@ -368,6 +368,7 @@ fn spawn_sources_key(expanded: &mut ChildSpawnerCommands) {
                 ));
                 key.spawn((Text::new("Sources"), HudKeyLabel));
             });
+            crate::discovery_panel::spawn_entry(row);
         });
 }
 

@@ -16,8 +16,8 @@ use crate::protocol::content::methods::*;
 use crate::protocol::*;
 use crate::{
     connect_from_env, rpc_failure, unsupported, ActionHandler, AttachmentMap, CancelToken,
-    EnricherHandler, HttpHandler, LayoutHandler, PluginContext, PluginIdentity, PluginLifecycle,
-    ReactiveHandler, Result, RpcFailure, SourceHandler,
+    CrawlerHandler, EnricherHandler, HttpHandler, LayoutHandler, PluginContext, PluginIdentity,
+    PluginLifecycle, ReactiveHandler, Result, RpcFailure, SourceHandler,
 };
 
 const MAX_ACTIVE_REQUESTS: usize = 64;
@@ -53,6 +53,7 @@ enum ChannelEventCmd {
 pub struct PluginServer {
     identity: PluginIdentity,
     lifecycle: Arc<dyn PluginLifecycle>,
+    crawler: Option<Arc<dyn CrawlerHandler>>,
     source: Option<Arc<dyn SourceHandler>>,
     enricher: Option<Arc<dyn EnricherHandler>>,
     layout: Option<Arc<dyn LayoutHandler>>,
@@ -66,6 +67,7 @@ impl PluginServer {
         Self {
             identity: PluginIdentity::from_env(),
             lifecycle: Arc::new(lifecycle),
+            crawler: None,
             source: None,
             enricher: None,
             layout: None,
@@ -80,6 +82,10 @@ impl PluginServer {
         self
     }
 
+    pub fn with_crawler(mut self, handler: impl CrawlerHandler) -> Self {
+        self.crawler = Some(Arc::new(handler));
+        self
+    }
     pub fn with_source(mut self, handler: impl SourceHandler) -> Self {
         self.source = Some(Arc::new(handler));
         self
@@ -355,6 +361,9 @@ impl PluginServer {
                 capabilities.push(cap.to_owned());
             }
         };
+        if self.crawler.is_some() {
+            push_cap(PLUGIN_CAPABILITY_IMAGE_CRAWLER);
+        }
         if self.source.is_some() {
             push_cap(PLUGIN_CAPABILITY_SOURCE);
         }
@@ -620,6 +629,16 @@ impl PluginServer {
             }
             PLUGIN_HEALTH => value(self.lifecycle.health(ctx)?),
             HTTP_HANDLE => value(handler(&self.http, method)?.handle(ctx, params(input)?)?),
+            CRAWLER_SCHEMA => value(handler(&self.crawler, method)?.schema(ctx, cancel)?),
+            CRAWLER_VALIDATE => {
+                value(handler(&self.crawler, method)?.validate(ctx, cancel, params(input)?)?)
+            }
+            CRAWLER_ENUMERATE => {
+                value(handler(&self.crawler, method)?.enumerate(ctx, cancel, params(input)?)?)
+            }
+            CRAWLER_FETCH => {
+                value(handler(&self.crawler, method)?.fetch(ctx, cancel, params(input)?)?)
+            }
             SOURCE_SCHEMA => value(handler(&self.source, method)?.schema(ctx)?),
             SOURCE_VALIDATE => value(handler(&self.source, method)?.validate(ctx, params(input)?)?),
             SOURCE_INGEST => {

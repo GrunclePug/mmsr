@@ -16,6 +16,8 @@
 //! itself.
 
 mod controls;
+pub mod discovery;
+pub use discovery::*;
 mod plugins;
 mod theme;
 
@@ -194,6 +196,8 @@ pub struct ProjectionPoint {
     /// The server can update this point's position within a coordinate revision.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub mutable_position: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub semantic_target_eligible: bool,
     /// Monotonically bumped whenever the item's display file changes,
     /// so viewer caches re-key on `(point_key, media_rev)`.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
@@ -584,6 +588,13 @@ pub struct SubmitRejection {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CatalogStreamEvent {
+    DiscoveryOffer {
+        session_id: String,
+        stream_epoch: u64,
+        revision: u64,
+        offer: DiscoveryOffer,
+        pending_count: usize,
+    },
     /// A full view of the records discovered so far and their control panel.
     /// A finite stream ends with a snapshot whose `complete` flag is true.
     Snapshot {

@@ -63,7 +63,7 @@ const IGNORED_SUFFIXES: &[&str] = &[
 ];
 
 /// File/directory identity pinned across TOCTOU boundaries.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct DirIdentity {
     pub dev: u64,
     pub ino: u64,

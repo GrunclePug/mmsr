@@ -18,8 +18,10 @@
 
 mod cookies;
 mod download;
+pub use html::{gallery_originals, gallery_originals_page};
 mod html;
 mod page_source;
+pub use page_source::USER_AGENT;
 mod saved;
 mod yt_dlp;
 

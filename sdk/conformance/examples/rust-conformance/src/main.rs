@@ -106,6 +106,7 @@ impl LayoutHandler for Conformance {
                     metric_position: None,
                     coordinate_labels: [Some(format!("{x:.2}")), group.map(str::to_owned), None],
                     group: None,
+                    semantic_target_eligible: false,
                     mutable_position: true,
                 }
             })

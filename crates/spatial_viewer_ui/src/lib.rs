@@ -34,6 +34,7 @@ mod plugins_panel;
 mod score_hud;
 mod session_hud;
 pub use session_hud::{handle_session_hud_buttons, update_session_hud, SessionHudState};
+pub mod discovery_panel;
 mod search_panel;
 mod selection_box;
 mod sources_panel;
@@ -116,8 +117,9 @@ pub use selection_box::{
     spawn_selection_box, update_selection_box, SelectionBox, SelectionBoxNode,
 };
 pub use sources_panel::{
-    apply_source_typing, describe_source, local_folder_entry, local_folder_path, SourcesForm,
-    SourcesRequest, LOCAL_FS_PATH_KEY, LOCAL_FS_PLUGIN_ID, SOURCE_FIELD_ROWS, SOURCE_ROWS,
+    apply_source_typing, describe_source, local_folder_entry, local_folder_path, FormKey,
+    FormPurpose, SourcesForm, SourcesRequest, ValidationTicket, LOCAL_FS_PATH_KEY,
+    LOCAL_FS_PLUGIN_ID, SOURCE_FIELD_ROWS, SOURCE_ROWS,
 };
 pub use text_edit::{TextClipboard, TextEditBuffer};
 pub use text_entry::{
@@ -588,6 +590,7 @@ pub enum PauseScreen {
     Main,
     Settings,
     CatalogOptions,
+    Discover,
     Controls,
     Animations,
     Windows,
@@ -874,6 +877,7 @@ pub enum ViewerUiButton {
     /// The Sources key of the open catalog panel: opens the catalog's
     /// sources screen.
     OpenCatalogSources,
+    Discover(discovery_panel::Action),
     PauseControls,
     PauseAnimations,
     PauseWindows,
@@ -1078,6 +1082,7 @@ pub enum ViewerUiText {
 
 #[derive(Component, Clone, Copy)]
 pub enum ViewerUiPanel {
+    Discover,
     NavigationPill,
     NavigationExpanded,
     ControlPanelPill,
@@ -1669,7 +1674,7 @@ impl PauseMenuState {
             | PauseScreen::Experimental => self.screen = PauseScreen::Main,
             // Opened from the catalog panel's Sources key, not from a menu,
             // so leaving it returns straight to the scene.
-            PauseScreen::CatalogOptions => self.resume(),
+            PauseScreen::CatalogOptions | PauseScreen::Discover => self.resume(),
         }
     }
 
@@ -1701,6 +1706,13 @@ impl PauseMenuState {
         self.screen = PauseScreen::Plugins;
     }
 
+    pub fn open_discovery(&mut self) {
+        self.paused = true;
+        self.screen = PauseScreen::Discover;
+    }
+    pub fn discovering(&self) -> bool {
+        self.paused && self.screen == PauseScreen::Discover
+    }
     /// Opens the menu on the catalog's sources screen: from the catalog
     /// panel's Sources key, or while the last session's catalog is being
     /// restored at startup.
@@ -2697,6 +2709,7 @@ pub fn update_pause_panels(
                 node.display =
                     display_if(pause_menu.paused && pause_menu.screen == PauseScreen::Main);
             }
+            ViewerUiPanel::Discover => node.display = display_if(pause_menu.discovering()),
             ViewerUiPanel::PauseSettings => {
                 node.display =
                     display_if(pause_menu.paused && pause_menu.screen == PauseScreen::Settings);
@@ -3138,6 +3151,7 @@ fn spawn_pause_overlay_at(parent: &mut ChildSpawnerCommands, global_z: Option<i3
                     Text::new("Quit"),
                 );
             });
+        discovery_panel::spawn(overlay);
         spawn_controls_sheet(overlay);
         spawn_animations_screen(overlay);
         spawn_windows_screen(overlay);

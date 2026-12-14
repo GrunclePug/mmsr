@@ -188,6 +188,7 @@ pub(crate) fn project(
                     offset,
                 }),
                 coordinate_labels: ranking[row].clone().map(Some),
+                semantic_target_eligible: false,
                 mutable_position: false,
             }
         })

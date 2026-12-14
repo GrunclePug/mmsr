@@ -71,6 +71,7 @@ pub const CAPABILITIES: &[&str] = &[
     CAPABILITY_SESSION_SETTLEMENT,
     CAPABILITY_PLUGINS_V1,
     CAPABILITY_DYNAMIC_SOURCES_V1,
+    spatial_api::CAPABILITY_SEMANTIC_DISCOVERY,
     CAPABILITY_ITEM_ACTIONS_V1,
     CAPABILITY_MEDIA_REV,
     CAPABILITY_VIEW_KEY,
@@ -299,6 +300,24 @@ impl Host {
         if let Some((code, reason)) = foreign_request(&request, listen) {
             return respond(request, code, error(reason));
         }
+        if method == Method::Get {
+            if let Some(digest) = path.strip_prefix("/discovery/preview/") {
+                let query = discovery_query(&request);
+                let session = query.get("session_id").map_or("", String::as_str);
+                return match self
+                    .sessions
+                    .discovery()
+                    .thumbnail(&self.sessions, session, digest)
+                {
+                    Ok(bytes) => request.respond(
+                        Response::from_data(bytes)
+                            .with_header(content_type("image/jpeg"))
+                            .with_header(Header::from_bytes("Cache-Control", "no-store").unwrap()),
+                    ),
+                    Err(e) => respond(request, 404, error(&e.to_string())),
+                };
+            }
+        }
         if method == Method::Post && path == "/catalog/stream" {
             let mut settlement = false;
             let stream = read_projection(&mut request).and_then(|body| {
@@ -502,6 +521,49 @@ impl Host {
                     .source_approval(read_body::<SourceApprovalSubmit>(request)?)?;
                 json!({})
             }
+            (Method::Get, ["discovery", route]) => {
+                let params = discovery_query(request);
+                let session = params.get("session_id").context("Missing session")?;
+                let discovery = self.sessions.discovery();
+                match *route {
+                    "state" => json!(discovery.state(&self.sessions, session)?),
+                    "schemas" => json!(discovery.schemas(&self.sessions, session)?),
+                    "review" => json!(discovery.review(
+                        &self.sessions,
+                        session,
+                        params.get("cursor").map_or("", String::as_str),
+                        params
+                            .get("limit")
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(20)
+                    )?),
+                    _ => bail!("Unknown discovery route"),
+                }
+            }
+            (Method::Post, ["discovery", "pools"]) => json!(self
+                .sessions
+                .discovery()
+                .save_pools(&self.sessions, read_body(request)?)?),
+            (Method::Post, ["discovery", "preview"]) => json!(self
+                .sessions
+                .discovery()
+                .preview(&self.sessions, read_body(request)?)?),
+            (Method::Post, ["discovery", "validate"]) => json!(self
+                .sessions
+                .discovery()
+                .validate(&self.sessions, read_body(request)?)?),
+            (Method::Post, ["discovery", "jobs"]) => json!(self
+                .sessions
+                .discovery()
+                .start(&self.sessions, read_body(request)?)?),
+            (Method::Post, ["discovery", "approve"]) => json!(self
+                .sessions
+                .discovery()
+                .approve(&self.sessions, read_body(request)?)?),
+            (Method::Post, ["discovery", "reject"]) => json!(self
+                .sessions
+                .discovery()
+                .reject(&self.sessions, read_body(request)?)?),
             (Method::Get, ["sources", "schemas"]) => json!(self.source_schemas()?),
             (Method::Post, ["sources", "validate"]) => {
                 json!(self.source_validate(read_body(request)?)?)
@@ -1433,6 +1495,17 @@ fn decode_segment(segment: &str) -> Result<String> {
     Ok(decoded.into_owned())
 }
 
+fn discovery_query(request: &Request) -> BTreeMap<String, String> {
+    form_urlencoded::parse(
+        request
+            .url()
+            .split_once('?')
+            .map_or("", |(_, s)| s)
+            .as_bytes(),
+    )
+    .into_owned()
+    .collect()
+}
 fn read_projection(request: &mut Request) -> Result<ProjectionRequest> {
     let mut body: Value = read_body(request)?;
     if body.get("sources").is_some() {

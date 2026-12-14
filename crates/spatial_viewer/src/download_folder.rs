@@ -161,6 +161,7 @@ mod tests {
             }),
             score: None,
             status: spatial_api::PointStatus::Ready,
+            semantic_target_eligible: false,
             mutable_position: false,
             media_rev: 0,
             primary_rev: rev,

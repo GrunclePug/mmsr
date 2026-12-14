@@ -58,6 +58,7 @@ fn layout_point(item_id: u64) -> LayoutPointOutput {
         metric_position: None,
         group: None,
         coordinate_labels: [None, None, None],
+        semantic_target_eligible: false,
         mutable_position: false,
     }
 }
@@ -489,6 +490,7 @@ fn score_modes_and_unmapped_reasons_follow_item_state() {
         metric_position: None,
         group: None,
         coordinate_labels: [None, None, None],
+        semantic_target_eligible: false,
         mutable_position: true,
     };
     let item = catalog.item(above).unwrap();

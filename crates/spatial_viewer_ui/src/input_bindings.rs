@@ -529,6 +529,7 @@ impl ActionCategory {
 /// other's way.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActionContext {
+    Discovery,
     /// In the scene, while no menu is open and nothing is being typed.
     World,
     /// While typing in a text field or filter box.
@@ -703,6 +704,7 @@ actions! {
     TrajectoryNextWaypoint,
     TrajectoryPrevWaypoint,
     TrajectoryBookmark,
+    DiscoveryApprove,DiscoveryReject,DiscoverySkip,DiscoveryUndo,
     SessionGenerateHere,
     ToggleGpuYield,
     ReleaseWindowKeyboard,
@@ -775,6 +777,10 @@ impl Action {
             | Self::TrajectoryNextWaypoint
             | Self::TrajectoryPrevWaypoint
             | Self::TrajectoryBookmark
+            | Self::DiscoveryApprove
+            | Self::DiscoveryReject
+            | Self::DiscoverySkip
+            | Self::DiscoveryUndo
             | Self::SessionGenerateHere
             | Self::ToggleGpuYield => ActionCategory::Session,
             Self::ReleaseWindowKeyboard => ActionCategory::Windows,
@@ -845,6 +851,10 @@ impl Action {
             Self::TrajectoryNextWaypoint => "Fly to the next waypoint",
             Self::TrajectoryPrevWaypoint => "Fly to the previous waypoint",
             Self::TrajectoryBookmark => "Record a waypoint",
+            Self::DiscoveryApprove => "Approve discovery image",
+            Self::DiscoveryReject => "Reject discovery image",
+            Self::DiscoverySkip => "Skip discovery image",
+            Self::DiscoveryUndo => "Undo discovery skip",
             Self::SessionGenerateHere => "Request work around the camera",
             Self::ToggleGpuYield => "Toggle manual GPU yield",
             Self::ReleaseWindowKeyboard => "Take the keyboard back from a window",
@@ -877,6 +887,10 @@ impl Action {
 
     pub fn context(self) -> ActionContext {
         match self {
+            Self::DiscoveryApprove
+            | Self::DiscoveryReject
+            | Self::DiscoverySkip
+            | Self::DiscoveryUndo => ActionContext::Discovery,
             Self::PauseMenu | Self::ShowControls => ActionContext::Everywhere,
             Self::ReleaseWindowKeyboard => ActionContext::WindowKeyboard,
             Self::TextSelectAll
@@ -1040,6 +1054,10 @@ impl Action {
             Self::TrajectoryNextWaypoint => own(Press, const { &[key(KeyCode::Period)] }),
             Self::TrajectoryPrevWaypoint => own(Press, const { &[key(KeyCode::Comma)] }),
             Self::TrajectoryBookmark => own(Press, const { &[key(KeyCode::KeyB)] }),
+            Self::DiscoveryApprove => own(Press, const { &[key(KeyCode::KeyA)] }),
+            Self::DiscoveryReject => own(Press, const { &[key(KeyCode::KeyR)] }),
+            Self::DiscoverySkip => own(Press, const { &[key(KeyCode::KeyS)] }),
+            Self::DiscoveryUndo => own(Press, const { &[key(KeyCode::KeyU)] }),
             Self::SessionGenerateHere => own(Press, const { &[key(KeyCode::KeyG)] }),
             Self::ToggleGpuYield => own(Press, const { &[key(KeyCode::KeyY)] }),
             // A key applications almost never use alone, as virtual machines

@@ -1364,6 +1364,7 @@ impl Catalog {
             score: highlight.and_then(|channel| item.score(channel)),
             score_detail: None,
             status: source.status,
+            semantic_target_eligible: layout.semantic_target_eligible,
             mutable_position: layout.mutable_position,
             media_rev: item.media_rev,
             primary_rev: item.primary_rev,
@@ -3555,6 +3556,7 @@ pub fn dock_point(id: u64, reason: &str, index: u32) -> LayoutPointOutput {
             offset: [0.0; 3],
         }),
         coordinate_labels: [Some(reason.to_owned()), None, None],
+        semantic_target_eligible: false,
         mutable_position: false,
     }
 }
@@ -3790,6 +3792,7 @@ mod reactive_tests {
             metric_position: None,
             group: None,
             coordinate_labels: [Some("X".into()), None, None],
+            semantic_target_eligible: false,
             mutable_position: true,
         };
         let point = catalog.point(item, &layout_out, None);

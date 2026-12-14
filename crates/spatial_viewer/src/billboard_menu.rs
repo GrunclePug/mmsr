@@ -56,6 +56,7 @@ pub(crate) struct WorldRightClick;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum BillboardMenuCommand {
+    Discover,
     SetLooping(bool),
     SetSpeed(f32),
     /// The sound stream at this index in the file.
@@ -145,6 +146,7 @@ impl BillboardMenuTarget {
 
 #[derive(SystemParam)]
 pub(crate) struct BillboardMenuMedia<'w> {
+    discovery: Option<Res<'w, spatial_viewer_ui::discovery_panel::Panel>>,
     probes: ResMut<'w, MediaProbes>,
     settings: Res<'w, MediaSettings>,
     actions: ResMut<'w, ItemActions>,
@@ -273,6 +275,7 @@ pub(crate) fn open_billboard_menu(
             history.can_undo(),
             history.can_redo(),
             media.actions.engine.navigator.can_go_back(),
+            media.discovery.as_ref().is_some_and(|p| p.available()),
         );
         model.sections.extend(media.actions.sections_for(
             ActionTargetScope::Space,
@@ -447,6 +450,8 @@ fn billboard_menu_model(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_billboard_menu_commands(
+    mut pause: Option<ResMut<spatial_viewer_ui::PauseMenuState>>,
+    discovery: Option<Res<spatial_viewer_ui::discovery_panel::Panel>>,
     controls: Res<VideoControlsState>,
     video_playback: Res<VideoPlaybackState>,
     probes: Res<MediaProbes>,
@@ -458,6 +463,15 @@ pub(crate) fn apply_billboard_menu_commands(
     mut folder_commands: MessageWriter<FolderCommand>,
 ) {
     for command in menu.take_activated() {
+        if command == BillboardMenuCommand::Discover {
+            if let Some(pause) = pause
+                .as_mut()
+                .filter(|_| discovery.as_ref().is_some_and(|p| p.available()))
+            {
+                pause.open_discovery()
+            }
+            continue;
+        }
         // Folder commands name what they act on themselves.
         if let BillboardMenuCommand::Folder(folder_command) = command {
             folder_commands.write(folder_command);
@@ -554,7 +568,9 @@ pub(crate) fn apply_billboard_menu_commands(
                 &mut clipboard,
             ),
             // Handled before a billboard target was required.
-            BillboardMenuCommand::Folder(_) | BillboardMenuCommand::Action(_) => {}
+            BillboardMenuCommand::Discover
+            | BillboardMenuCommand::Folder(_)
+            | BillboardMenuCommand::Action(_) => {}
         }
     }
 }
@@ -581,6 +597,7 @@ fn space_menu_model(
     can_undo: bool,
     can_redo: bool,
     can_go_back: bool,
+    discovery: bool,
 ) -> ContextMenuModel<BillboardMenuCommand> {
     let action = |label: &str, command: FolderCommand| ContextMenuItem::Action {
         label: label.to_owned(),
@@ -597,6 +614,12 @@ fn space_menu_model(
     }
     if can_redo {
         items.push(action("Redo", FolderCommand::Redo));
+    }
+    if discovery {
+        items.push(ContextMenuItem::Action {
+            label: "Discover images…".into(),
+            command: BillboardMenuCommand::Discover,
+        });
     }
     if can_go_back {
         items.push(ContextMenuItem::Action {
@@ -1280,5 +1303,25 @@ mod tests {
             pointer_over_live_window_bar: true,
             ..default()
         }));
+    }
+}
+
+#[test]
+fn discovery_space_entry_is_gated() {
+    for ready in [false, true] {
+        let menu = space_menu_model(Vec3::ZERO, false, false, false, ready);
+        assert_eq!(
+            menu.sections
+                .iter()
+                .flat_map(|s| &s.items)
+                .any(|item| matches!(
+                    item,
+                    ContextMenuItem::Action {
+                        command: BillboardMenuCommand::Discover,
+                        ..
+                    }
+                )),
+            ready
+        );
     }
 }

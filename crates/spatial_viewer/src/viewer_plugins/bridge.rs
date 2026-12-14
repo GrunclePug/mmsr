@@ -2095,6 +2095,7 @@ mod tests {
             let raw_path = format!("/private/vault/album_{i}/photo_{i}.png");
             let real_key = format!("file:{raw_path}");
             points.push(BillboardPoint {
+                semantic_target_eligible: false,
                 image_id: i + 1,
                 point_key: Some(Arc::from(real_key.as_str())),
                 status: PointStatus::Ready,
@@ -2130,6 +2131,7 @@ mod tests {
                 score: Some(0.25 + (i as f32) * 0.1),
                 score_detail: None,
                 status: PointStatus::Ready,
+                semantic_target_eligible: false,
                 mutable_position: false,
                 media_rev: 1,
                 primary_rev: 1,

@@ -17,7 +17,7 @@ use crate::cookies::BrowserCookies;
 
 /// Page requests present as a desktop browser; many sites serve bots an
 /// empty shell or nothing at all.
-pub(crate) const USER_AGENT: &str =
+pub const USER_AGENT: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a scroll waits for the content it triggers to arrive.

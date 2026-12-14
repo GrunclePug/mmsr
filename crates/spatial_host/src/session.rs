@@ -3,7 +3,6 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, Cursor, Read};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex, RwLock, Weak};
 use std::thread;
@@ -26,6 +25,7 @@ use spatial_plugin_protocol::{
 
 use crate::catalog::{Identities, LookupPatch};
 use crate::composer::Rejection;
+use crate::discovery::{ContextInfo, Discovery};
 use crate::pipeline::{Pipeline, Scene};
 use crate::reactive::{ApprovalCaller, ApprovalCheck, ApprovalResolution, SourceApprovalManager};
 use crate::scheduler::{Lane, Scheduler};
@@ -49,12 +49,13 @@ pub struct Sessions {
 }
 
 struct Manager {
+    discovery: Arc<Discovery>,
     supervisor: Supervisor,
     cache: PathBuf,
     approval_manager: Arc<Mutex<SourceApprovalManager>>,
     identities: Identities,
     scheduler: Scheduler,
-    shutting_down: AtomicBool,
+    shutting_down: RwLock<bool>,
     sessions: Mutex<BTreeMap<String, SessionHandle>>,
 }
 
@@ -268,6 +269,14 @@ impl CatalogReader {
 }
 
 enum Command {
+    DiscoveryContext(Sender<Result<ContextInfo>>),
+    IndexDiscovery(
+        PathBuf,
+        PathBuf,
+        crate::fs_watch::DirIdentity,
+        crate::discovery::Publish,
+        Sender<Result<()>>,
+    ),
     Wake,
     Attach(ProjectionRequest, StreamTarget, Sender<Result<()>>),
     Submit(ProjectionRequest, Sender<Result<Option<Value>>>),
@@ -321,11 +330,11 @@ enum Command {
 
 impl Manager {
     fn shutdown(&self) {
+        *self.shutting_down.write().unwrap() = true;
         let handles: Vec<SessionHandle> = {
             let Ok(mut sessions) = self.sessions.lock() else {
                 return;
             };
-            self.shutting_down.store(true, Ordering::Release);
             std::mem::take(&mut *sessions).into_values().collect()
         };
         for session in &handles {
@@ -596,16 +605,22 @@ impl Sessions {
         state_dir: PathBuf,
         scheduler: Scheduler,
     ) -> Self {
+        let discovery = Arc::new(Discovery::new(
+            &state_dir,
+            supervisor.clone(),
+            scheduler.clone(),
+        ));
         let mut approval_manager = SourceApprovalManager::new(state_dir, dirs::home_dir());
         approval_manager.load_persisted();
         Self {
             manager: Arc::new(Manager {
+                discovery,
                 supervisor,
                 cache,
                 approval_manager: Arc::new(Mutex::new(approval_manager)),
                 identities: Identities::default(),
                 scheduler,
-                shutting_down: AtomicBool::new(false),
+                shutting_down: RwLock::new(false),
                 sessions: Mutex::new(BTreeMap::new()),
             }),
         }
@@ -631,6 +646,46 @@ impl Sessions {
             .ok_or_else(|| SessionExpired(id.into()).into())
     }
 
+    pub(crate) fn discovery(&self) -> &Arc<Discovery> {
+        &self.manager.discovery
+    }
+    pub(crate) fn discovery_context(&self, id: &str) -> Result<ContextInfo> {
+        let handle = self.handle(id)?;
+        anyhow::ensure!(!handle.finite, "Discovery requires a live session");
+        let (tx, rx) = mpsc::channel();
+        handle
+            .tx
+            .send(Command::DiscoveryContext(tx))
+            .map_err(|_| SessionExpired(id.into()))?;
+        wait_for_command(rx, id, COMMAND_TIMEOUT)
+    }
+    pub(crate) fn index_discovery(
+        &self,
+        id: &str,
+        root: &std::path::Path,
+        path: &std::path::Path,
+        identity: crate::fs_watch::DirIdentity,
+        publish: crate::discovery::Publish,
+    ) -> Result<()> {
+        let handle = self.handle(id)?;
+        anyhow::ensure!(!handle.finite, "Discovery requires a live session");
+        // Stop and source changes are serialized on this worker. Keep the
+        // shutdown fence until it acknowledges the publish and live upsert.
+        let shutdown = self.manager.shutting_down.read().unwrap();
+        anyhow::ensure!(!*shutdown, "Spatial host is shutting down");
+        let (tx, rx) = mpsc::channel();
+        handle
+            .tx
+            .send(Command::IndexDiscovery(
+                root.into(),
+                path.into(),
+                identity,
+                publish,
+                tx,
+            ))
+            .map_err(|_| SessionExpired(id.into()))?;
+        rx.recv().map_err(|_| SessionExpired(id.into()))?
+    }
     pub fn stream(&self, request: ProjectionRequest) -> Result<Stream> {
         require_panel(&request)?;
         let (tx, stream) = Stream::channel();
@@ -682,14 +737,23 @@ impl Sessions {
             .sessions
             .lock()
             .map_err(|_| anyhow!("Session registry unavailable"))?;
-        if self.manager.shutting_down.load(Ordering::Acquire) {
+        if *self.manager.shutting_down.read().unwrap() {
             bail!("Spatial host is shutting down");
         }
         if !finite && sessions.values().filter(|handle| !handle.finite).count() >= MAX_SESSIONS {
             bail!("All catalog sessions are in use");
         }
         let handle = self.start_handle(id.clone(), finite, request, startup)?;
-        sessions.insert(id, handle.clone());
+        sessions.insert(id.clone(), handle.clone());
+        drop(sessions);
+        if !finite && self.discovery().has_intents() {
+            let sessions = self.clone();
+            thread::spawn(move || {
+                if let Err(e) = sessions.discovery().recover(&sessions, &id) {
+                    eprintln!("Discovery recovery: {e}")
+                }
+            });
+        }
         Ok(handle)
     }
 
@@ -708,6 +772,7 @@ impl Sessions {
         let lookup = Arc::new(RwLock::new(LookupIndex::default()));
         let session = self.manager.supervisor.id();
         let worker = WorkerStart {
+            discovery: self.manager.discovery.clone(),
             id: id.clone(),
             request,
             startup,
@@ -984,6 +1049,7 @@ enum Startup {
 }
 
 struct WorkerStart {
+    discovery: Arc<Discovery>,
     id: String,
     request: ProjectionRequest,
     startup: Startup,
@@ -1003,6 +1069,10 @@ struct YieldCover {
 }
 
 struct Worker {
+    discovery_enabled: bool,
+    discovery_sent: Option<(spatial_api::DiscoveryOffer, usize)>,
+    discovery_rev: u64,
+    discovery: Arc<Discovery>,
     pipeline: Pipeline,
     stream: StreamState,
     target: Option<StreamTarget>,
@@ -1071,6 +1141,7 @@ impl WorkerStart {
     fn into_worker(self, now: Instant) -> (Worker, Startup, Wake) {
         let Self {
             id,
+            discovery,
             request,
             startup,
             supervisor,
@@ -1082,6 +1153,7 @@ impl WorkerStart {
             wake,
             session,
         } = self;
+        let discovery_enabled = request.has_capability(spatial_api::CAPABILITY_SEMANTIC_DISCOVERY);
         let settlement = request.has_capability(CAPABILITY_SESSION_SETTLEMENT);
         let activity_events = request.has_capability(CAPABILITY_ACTIVITY_EVENTS);
         let gpu_yield_ack = request.has_capability(CAPABILITY_GPU_YIELD_ACK);
@@ -1101,6 +1173,10 @@ impl WorkerStart {
             pipeline.enable_local_watcher();
         }
         let worker = Worker {
+            discovery,
+            discovery_enabled,
+            discovery_sent: None,
+            discovery_rev: 0,
             pipeline,
             stream: StreamState::new(id),
             target: None,
@@ -1255,6 +1331,9 @@ impl Worker {
         } else if self.target.is_none() {
             consider(self.last_contact + IDLE_TIMEOUT);
         } else {
+            if self.discovery_enabled {
+                consider(now + Duration::from_millis(500));
+            }
             if self.publication_pending {
                 consider(self.publication.last + Duration::from_secs(1));
             }
@@ -1348,6 +1427,20 @@ impl Worker {
             self.last_contact = Instant::now();
         }
         match command {
+            Command::DiscoveryContext(reply) => {
+                let roots = self.pipeline.discovery_roots();
+                let _ = reply.send(Ok(ContextInfo {
+                    roots,
+                    sources: self.pipeline.current_sources(),
+                    session: self.pipeline.session_id(),
+                }));
+            }
+            Command::IndexDiscovery(root, path, identity, publish, reply) => {
+                let _ = reply.send(
+                    self.pipeline
+                        .index_discovery(&root, &path, identity, publish),
+                );
+            }
             Command::Stop | Command::Cancel(_) | Command::Wake => unreachable!(),
             Command::Attach(request, target, reply) => {
                 if !target.connected() {
@@ -1355,6 +1448,9 @@ impl Worker {
                 }
                 self.stream.resync(request.stream_epoch);
                 self.pipeline.set_stream_epoch(self.stream.epoch);
+                self.discovery_enabled =
+                    request.has_capability(spatial_api::CAPABILITY_SEMANTIC_DISCOVERY);
+                self.discovery_sent = None;
                 self.settlement = request.has_capability(CAPABILITY_SESSION_SETTLEMENT);
                 self.activity_events = request.has_capability(CAPABILITY_ACTIVITY_EVENTS);
                 self.task_events = request.has_capability(CAPABILITY_TASK_QUEUE);
@@ -1900,6 +1996,29 @@ impl Worker {
         if force_baseline {
             self.publish_source_notices(true);
         }
+        if self.discovery_enabled {
+            let stamp = (
+                crate::discovery::offer(
+                    &self.pipeline.supervisor.discovery_providers()?,
+                    &self.pipeline.active_layout(),
+                ),
+                self.discovery.pending_count(),
+            );
+            let changed = self.discovery_sent.as_ref() != Some(&stamp);
+            if changed {
+                self.discovery_rev += 1;
+            }
+            if force_baseline || changed {
+                self.send(serde_json::to_value(CatalogStreamEvent::DiscoveryOffer {
+                    session_id: self.stream.id.clone(),
+                    stream_epoch: self.stream.epoch,
+                    revision: self.discovery_rev,
+                    offer: stamp.0.clone(),
+                    pending_count: stamp.1,
+                })?);
+                self.discovery_sent = Some(stamp);
+            }
+        }
         self.publish_activity(now);
         Ok(())
     }
@@ -2422,7 +2541,11 @@ impl StreamTarget {
                         !is_scene
                             && !matches!(
                                 queued.front().and_then(|v| v["kind"].as_str()),
-                                Some("sources_updated" | "source_approval_request")
+                                Some(
+                                    "sources_updated"
+                                        | "source_approval_request"
+                                        | "discovery_offer"
+                                )
                             )
                     })
                     .or_else(|| queue.events.iter().position(|(is_scene, _)| !is_scene))
@@ -2524,11 +2647,68 @@ mod tests {
     use super::*;
 
     #[test]
+    fn discovery_shutdown_waits_for_publication_and_live_index() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path().join("images");
+        std::fs::create_dir(&root).unwrap();
+        let supervisor = Supervisor::start(scratch.path(), None, &[]).unwrap();
+        let sessions = Sessions::new(supervisor, scratch.path().join("cache"));
+        let (target, _stream) = Stream::channel();
+        let request = ProjectionRequest::new(10).with_roots(vec![root.display().to_string()]);
+        sessions.start(request, Startup::Stream(target)).unwrap();
+        let id = sessions
+            .manager
+            .sessions
+            .lock()
+            .unwrap()
+            .keys()
+            .next()
+            .unwrap()
+            .clone();
+        let identity = crate::fs_watch::dir_identity(&root).unwrap();
+        let path = root.join("approved.png");
+        let (publishing, entered) = mpsc::channel();
+        let (resume, blocked) = mpsc::channel();
+        thread::scope(|scope| {
+            let destination = path.clone();
+            let approve = scope.spawn(|| {
+                sessions.index_discovery(
+                    &id,
+                    &root,
+                    &path,
+                    identity,
+                    Box::new(move || {
+                        publishing.send(()).unwrap();
+                        blocked.recv_timeout(COMMAND_TIMEOUT).unwrap();
+                        std::fs::write(destination, b"image")?;
+                        Ok(())
+                    }),
+                )
+            });
+            entered.recv_timeout(COMMAND_TIMEOUT).unwrap();
+            assert!(sessions.manager.shutting_down.try_write().is_err());
+            let stop = scope.spawn(|| sessions.shutdown());
+            resume.send(()).unwrap();
+            approve.join().unwrap().unwrap();
+            stop.join().unwrap();
+        });
+        assert!(path.is_file());
+        assert!(sessions
+            .index_discovery(&id, &root, &path, identity, Box::new(|| panic!()))
+            .is_err());
+    }
+
+    #[test]
     fn inspecting_a_detached_worker_does_not_refresh_last_contact() {
         let scratch = tempfile::tempdir().unwrap();
         let supervisor = Supervisor::start(scratch.path(), None, &[]).unwrap();
         let (target, _stream) = Stream::channel();
         let start = WorkerStart {
+            discovery: Arc::new(Discovery::new(
+                scratch.path(),
+                supervisor.clone(),
+                Scheduler::default(),
+            )),
             id: "fixture".into(),
             request: ProjectionRequest::new(10),
             startup: Startup::Stream(target),

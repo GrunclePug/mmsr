@@ -141,6 +141,7 @@ impl Shapes {
                     metric_position: None,
                     coordinate_labels: position.map(|axis| Some(format!("{axis:.1}"))),
                     group: None,
+                    semantic_target_eligible: false,
                     mutable_position: false,
                 })
                 .collect()

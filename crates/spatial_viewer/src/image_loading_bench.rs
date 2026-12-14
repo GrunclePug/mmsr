@@ -337,6 +337,7 @@ fn generate_dataset(scenario: &BenchScenario) -> (Vec<GeneratedPoint>, Vec3, Vec
         let decode_secs = ((0.012 + 0.018 * megapixels) * jitter).clamp(0.008, 0.45);
 
         let point = BillboardPoint {
+            semantic_target_eligible: false,
             image_id,
             point_key: None,
             status: PointStatus::Ready,

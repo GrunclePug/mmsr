@@ -7,6 +7,7 @@ fn main() -> spatial_sdk::Result<()> {
     PluginServer::new(plugin.clone())
         .with_identity(identity)
         .with_source(plugin.clone())
+        .with_crawler(spatial_plugin_url_catalog::crawler::Crawler)
         .with_action(plugin)
         .run()
 }

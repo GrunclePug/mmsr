@@ -3298,3 +3298,622 @@ return spatial.enricher {
         "logs={matched_log}\nraw={raw}"
     );
 }
+
+// Compile the real provider in test mode so the local HTTP fixture is the
+// only exception to its public-address policy.
+#[cfg(unix)]
+use spatial_plugin_url_catalog::source_schema;
+#[cfg(unix)]
+#[path = "../../../plugins/url-catalog/src/crawler.rs"]
+mod fixture_crawler;
+#[cfg(unix)]
+mod discovery {
+    use super::*;
+    use spatial_api::*;
+    use spatial_sdk::{CancelToken, CrawlerHandler, PluginContext};
+    use std::os::unix::fs::PermissionsExt;
+    const ID: &str = "builtin:gallery";
+    struct Gallery;
+    impl spatial_sdk::PluginLifecycle for Gallery {
+        fn plugin_version(&self) -> &str {
+            "1.0.0"
+        }
+    }
+    impl CrawlerHandler for Gallery {
+        fn schema(
+            &self,
+            ctx: &PluginContext,
+            cancel: &CancelToken,
+        ) -> anyhow::Result<SourceSchema> {
+            if ctx.plugin_id().ends_with("broken-gallery") {
+                anyhow::bail!("Schema unavailable")
+            }
+            fixture_crawler::Crawler.schema(ctx, cancel)
+        }
+        fn validate(
+            &self,
+            _: &PluginContext,
+            _: &CancelToken,
+            p: CrawlerValidateParams,
+        ) -> anyhow::Result<CrawlerValidateResult> {
+            if p.config.contains_key("crash") {
+                std::process::exit(1)
+            }
+            let mut result = fixture_crawler::validate(p.config);
+            result
+                .normalized
+                .insert("opaque".into(), ControlValue::Text("provider-owned".into()));
+            Ok(result)
+        }
+        fn enumerate(
+            &self,
+            _: &PluginContext,
+            cancel: &CancelToken,
+            p: CrawlerEnumerateParams,
+        ) -> anyhow::Result<CrawlerEnumerateResult> {
+            assert_eq!(p.pool.config["opaque"].as_text(), "provider-owned");
+            if p.pool.config.contains_key("wait") && !p.preview_only {
+                while !cancel.is_cancelled() {
+                    thread::sleep(Duration::from_millis(20))
+                }
+                cancel.check()?;
+            }
+            fixture_crawler::enumerate(p, cancel)
+        }
+        fn fetch(
+            &self,
+            ctx: &PluginContext,
+            cancel: &CancelToken,
+            p: CrawlerFetchParams,
+        ) -> anyhow::Result<CrawlerFetchResult> {
+            assert_eq!(p.pool.config["opaque"].as_text(), "provider-owned");
+            let wait = p.pool.config.contains_key("wait_after_keep");
+            let reply = fixture_crawler::fetch(ctx.data_dir(), p, cancel)?;
+            if wait {
+                fs::write(ctx.data_dir().join("kept"), b"kept")?;
+                while !cancel.is_cancelled() {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                cancel.check()?;
+            }
+            Ok(reply)
+        }
+    }
+    #[test]
+    fn worker() {
+        if std::env::var_os("SPATIAL_HOST_FD").is_some() {
+            spatial_sdk::PluginServer::new(Gallery)
+                .with_crawler(Gallery)
+                .run()
+                .unwrap()
+        }
+    }
+    type Fixture = (
+        tempfile::TempDir,
+        Harness,
+        String,
+        std::sync::mpsc::Receiver<(String, bool, usize)>,
+    );
+    fn fixture() -> Fixture {
+        fixture_with(false)
+    }
+    fn fixture_with(broken: bool) -> Fixture {
+        let scratch = tempfile::tempdir().unwrap();
+        let plugins = scratch.path().join("workers");
+        manifest(&plugins, "gallery", "default_enabled = true");
+        let launcher = plugins.join("gallery/worker");
+        let exe = std::env::current_exe().unwrap();
+        fs::write(
+            &launcher,
+            format!(
+                "#!/bin/sh\nexec '{}' --exact discovery::worker --nocapture\n",
+                exe.display().to_string().replace('\'', "'\"'\"'")
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+        if broken {
+            manifest(&plugins, "broken-gallery", "default_enabled = true");
+            fs::copy(launcher, plugins.join("broken-gallery/worker")).unwrap();
+        }
+        let root = scratch.path().join("images");
+        fs::create_dir_all(&root).unwrap();
+        let harness = Harness::new(&scratch.path().join("state"), Some(&plugins));
+        let api = harness.api.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let request = projection()
+            .with_roots(vec![root.display().to_string()])
+            .with_client_capabilities(vec![
+                CAPABILITY_PANEL_V2.into(),
+                CAPABILITY_SEMANTIC_DISCOVERY.into(),
+                CAPABILITY_TASK_QUEUE.into(),
+            ]);
+        thread::spawn(move || {
+            let _ = api.stream_catalog(&request, |event| {
+                if let CatalogStreamEvent::DiscoveryOffer {
+                    session_id,
+                    offer,
+                    pending_count,
+                    ..
+                } = event
+                {
+                    assert!(!offer.semantic_target);
+                    return tx
+                        .send((session_id, !offer.crawlers.is_empty(), pending_count))
+                        .is_ok();
+                }
+                true
+            });
+        });
+        let id = wait(&rx, true, 0);
+        (scratch, harness, id, rx)
+    }
+    fn wait(
+        rx: &std::sync::mpsc::Receiver<(String, bool, usize)>,
+        ready: bool,
+        count: usize,
+    ) -> String {
+        let deadline = Instant::now() + Duration::from_secs(12);
+        loop {
+            let (id, available, n) = rx
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("live offer");
+            if available == ready && n == count {
+                return id;
+            }
+        }
+    }
+    fn pool(url: String) -> CrawlPool {
+        CrawlPool {
+            entry: SourceEntry {
+                plugin_id: ID.into(),
+                entry_id: "test".into(),
+                config: ControlValues::from([
+                    ("url".into(), ControlValue::Text(url)),
+                    ("min_short_side".into(), ControlValue::Number(8.)),
+                    ("min_megapixels".into(), ControlValue::Number(0.)),
+                ]),
+            },
+            enabled: true,
+        }
+    }
+    fn run(id: &str) -> DiscoveryRun {
+        DiscoveryRun {
+            session_id: id.into(),
+            pool_ids: vec!["test".into()],
+            query: "sea & sky".into(),
+            target: None,
+        }
+    }
+    fn job(api: &SpatialApiClient, id: &str, task: &str) -> DiscoveryJob {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let j = api
+                .discovery_state(id)
+                .unwrap()
+                .jobs
+                .into_iter()
+                .find(|j| j.task_id == task)
+                .unwrap();
+            if j.finished {
+                return j;
+            }
+            assert!(Instant::now() < deadline, "{j:?}");
+            thread::sleep(Duration::from_millis(40));
+        }
+    }
+    fn test_png(size: u32) -> Vec<u8> {
+        let mut bytes = std::io::Cursor::new(vec![]);
+        image::DynamicImage::new_rgb8(size, size)
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .unwrap();
+        bytes.into_inner()
+    }
+    #[test]
+    fn discovery_two_pools_skip_404_then_advance_past_seen_urls() {
+        let (scratch, h, id, _offers) = fixture();
+        let api = &h.api;
+        let http = Server::http("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", http.server_addr());
+        let first = pool(format!("{base}/one"));
+        let mut second = pool(format!("{base}/two"));
+        second.entry.entry_id = "two".into();
+        let mut run = run(&id);
+        run.pool_ids.push("two".into());
+        let state = api
+            .discovery_pools(&SavePools {
+                remove_id: None,
+                session_id: id.clone(),
+                revision: 0,
+                pools: vec![first.clone(), second.clone()],
+            })
+            .unwrap();
+        let server = thread::spawn(move || {
+            for (path,code,data) in [
+                ("/one",200,b"<img src='/a.png'><img src='/404.png'><img src='/b.png'>".to_vec()),
+                ("/a.png",200,test_png(11)),
+                ("/404.png",404,vec![]),
+                ("/b.png",200,test_png(12)),
+                ("/two",200,b"<img src='/c.png'>".to_vec()),
+                ("/c.png",200,test_png(13)),
+                ("/one",503,vec![]),
+                ("/two",200,b"<img src='/a.png#again'><img src='/b.png'><img src='/c.png'><img src='/d.png'>".to_vec()),
+                ("/d.png",200,test_png(14)),
+            ] {
+                let request=http.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+                assert_eq!(request.url(),path);
+                assert!(request.headers().iter().any(|h|h.field.equiv("User-Agent") && !h.value.as_str().is_empty()));
+                request.respond(tiny_http::Response::from_data(data).with_status_code(code)).unwrap();
+            }
+        });
+        let start = |request: &str| {
+            let preview = api.discovery_preview(&run).unwrap();
+            let task = api
+                .discovery_jobs(&StartDiscovery {
+                    session_id: id.clone(),
+                    preview_id: preview.preview_id,
+                    request_id: request.into(),
+                })
+                .unwrap();
+            job(api, &id, &task.task_id)
+        };
+        let done = start("first");
+        assert_eq!((done.staged, done.skipped, done.error), (3, 1, None));
+        let mut items = api.discovery_review(&id, None, 10).unwrap().items;
+        items.sort_by_key(|i| i.width);
+        assert_eq!(
+            items.iter().map(|i| i.width).collect::<Vec<_>>(),
+            [11, 12, 13]
+        );
+        api.discovery_approve(&ApproveRequest {
+            session_id: id.clone(),
+            digest: items[0].digest.clone(),
+            request_id: "approve".into(),
+            destination_id: state.destinations[0].clone(),
+        })
+        .unwrap();
+        api.discovery_reject(&RejectRequest {
+            session_id: id.clone(),
+            digest: items[1].digest.clone(),
+            request_id: "reject".into(),
+        })
+        .unwrap();
+        assert!(
+            fs::read_to_string(scratch.path().join("state/discovery/rejected.jsonl"))
+                .unwrap()
+                .contains("/b.png")
+        );
+        let done = start("second");
+        assert_eq!(done.usage.candidates, 1);
+        assert_eq!((done.staged, done.skipped, done.error), (1, 4, None));
+        server.join().unwrap();
+        let updated = api
+            .discovery_pools(&SavePools {
+                remove_id: Some("two".into()),
+                session_id: id.clone(),
+                revision: 1,
+                pools: vec![first],
+            })
+            .unwrap();
+        assert_eq!(updated.pools.len(), 1);
+        assert_eq!(api.discovery_state(&id).unwrap().pools, updated.pools);
+        api.cancel_catalog(&id).unwrap();
+    }
+
+    #[test]
+    fn discovery_cancel_after_keep_reclaims_transfer() {
+        let (scratch, h, id, _offers) = fixture();
+        let http = Server::http("127.0.0.1:0").unwrap();
+        let mut row = pool(format!("http://{}/image.png", http.server_addr()));
+        row.entry
+            .config
+            .insert("wait_after_keep".into(), ControlValue::Bool(true));
+        let api = &h.api;
+        api.discovery_pools(&SavePools {
+            remove_id: None,
+            session_id: id.clone(),
+            revision: 0,
+            pools: vec![row],
+        })
+        .unwrap();
+        let preview = api.discovery_preview(&run(&id)).unwrap();
+        let task = api
+            .discovery_jobs(&StartDiscovery {
+                session_id: id.clone(),
+                preview_id: preview.preview_id,
+                request_id: "fetch".into(),
+            })
+            .unwrap();
+        http.recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap()
+            .respond(tiny_http::Response::from_data(test_png(12)))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let data = loop {
+            if let Some(marker) = walkdir::WalkDir::new(scratch.path())
+                .into_iter()
+                .flatten()
+                .find(|p| p.file_name() == "kept")
+            {
+                break marker.path().parent().unwrap().to_owned();
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(20));
+        };
+        let transfers = data.join(DISCOVERY_TRANSFER);
+        assert_eq!(transfers.read_dir().unwrap().count(), 1);
+        api.control_task(&TaskControlRequest {
+            session_id: id.clone(),
+            task_id: task.task_id.clone(),
+            action: TaskControlAction::Cancel,
+        })
+        .unwrap();
+        assert!(job(api, &id, &task.task_id)
+            .error
+            .unwrap()
+            .contains("Cancelled"));
+        assert_eq!(transfers.read_dir().unwrap().count(), 0);
+        api.cancel_catalog(&id).unwrap();
+    }
+
+    #[test]
+    fn discovery_merged_limits_and_schema_failure_are_isolated() {
+        let (_scratch, h, id, _offers) = fixture_with(true);
+        let api = &h.api;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while api
+            .discovery_schemas(&id)
+            .unwrap()
+            .iter()
+            .all(|s| s.plugin_id != ID)
+        {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(30));
+        }
+        let mut unavailable = pool("https://example.org".into());
+        unavailable.entry.plugin_id = "unavailable".into();
+        unavailable.entry.entry_id = "retained".into();
+        unavailable
+            .entry
+            .config
+            .insert("padding".into(), ControlValue::Text("a".repeat(2048)));
+        let save = |revision, pools| {
+            api.discovery_pools(&SavePools {
+                remove_id: None,
+                session_id: id.clone(),
+                revision,
+                pools,
+            })
+        };
+        save(0, vec![unavailable]).unwrap();
+        let rows = (0..256)
+            .map(|n| {
+                let mut row = pool("https://example.org".into());
+                row.entry.entry_id = n.to_string();
+                row
+            })
+            .collect();
+        assert!(save(1, rows).is_err());
+        assert!(save(1, vec![pool("x".repeat((4 << 20) - 1024))]).is_err());
+        let state = api.discovery_state(&id).unwrap();
+        assert_eq!((state.revision, state.pools.len()), (1, 1));
+        api.cancel_catalog(&id).unwrap();
+    }
+    #[test]
+    fn standalone_http_review_approves_exact_original_and_debits_skips() {
+        let (scratch, h, id, offers) = fixture();
+        let api = &h.api;
+        assert!(api
+            .health()
+            .unwrap()
+            .capabilities
+            .contains(&CAPABILITY_SEMANTIC_DISCOVERY.into()));
+        let schemas = api.discovery_schemas(&id).unwrap();
+        assert_eq!(schemas.len(), 1);
+        assert!(schemas[0].widgets.len() <= 12);
+        let http = Server::http("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/gallery?q={{query}}", http.server_addr());
+        let state = api
+            .discovery_pools(&SavePools {
+                remove_id: None,
+                session_id: id.clone(),
+                revision: 0,
+                pools: vec![pool(url)],
+            })
+            .unwrap();
+        assert_eq!(state.revision, 1);
+        assert_eq!(state.destinations.len(), 1);
+        let mut derived = state.pools[0].pool.clone();
+        derived.entry.entry_id = "catalog:0:derived".into();
+        assert!(api
+            .discovery_pools(&SavePools {
+                remove_id: None,
+                session_id: id.clone(),
+                revision: state.revision,
+                pools: vec![derived],
+            })
+            .is_err());
+        let saved: serde_json::Value = serde_json::from_slice(
+            &fs::read(scratch.path().join("state/discovery/pools.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved["revision"], 1);
+        assert_eq!(saved["pools"], serde_json::json!([state.pools[0].pool]));
+        let mut blank = run(&id);
+        blank.query.clear();
+        assert!(api.discovery_preview(&blank).unwrap().pools[0]
+            .disabled_reason
+            .is_some());
+        let preview = api.discovery_preview(&run(&id)).unwrap();
+        assert!(preview.pools[0].resolved_urls[0].ends_with("sea%20%26%20sky"));
+        assert!(http.try_recv().unwrap().is_none());
+        let png = |size| {
+            let mut buf = std::io::Cursor::new(vec![]);
+            image::DynamicImage::new_rgb8(size, size)
+                .write_to(&mut buf, image::ImageFormat::Png)
+                .unwrap();
+            buf.into_inner()
+        };
+        let small = png(2);
+        let original = png(32);
+        let other = png(16);
+        let bad = b"not an image".to_vec();
+        let html =
+            b"<a href='/large.png'><img src='/thumb.png'></a><img src='/other.png'><img src='/bad.png'><img data-original='/tiny.png'>"
+                .to_vec();
+        let total = html.len() + small.len() + original.len() + other.len() + bad.len();
+        let large = original.clone();
+        let server = thread::spawn(move || {
+            for (path, data) in [
+                ("/gallery?q=sea%20%26%20sky", html),
+                ("/large.png", large),
+                ("/other.png", other),
+                ("/bad.png", bad),
+                ("/tiny.png", small),
+            ] {
+                let request = http.recv_timeout(Duration::from_secs(8)).unwrap().unwrap();
+                assert_eq!(request.url(), path);
+                request
+                    .respond(tiny_http::Response::from_data(data))
+                    .unwrap();
+            }
+            // Dropping the server makes a refetch impossible.
+        });
+        let start = StartDiscovery {
+            session_id: id.clone(),
+            preview_id: preview.preview_id,
+            request_id: "start".into(),
+        };
+        let task = api.discovery_jobs(&start).unwrap();
+        assert_eq!(api.discovery_jobs(&start).unwrap().task_id, task.task_id);
+        let done = job(api, &id, &task.task_id);
+        assert_eq!(done.error, None, "{done:?}");
+        server.join().unwrap();
+        assert_eq!(
+            (done.staged, done.skipped, done.usage.bytes),
+            (2, 2, total as u64)
+        );
+        assert!(done.message.contains("below"));
+        wait(&offers, true, 2);
+        let first = api.discovery_review(&id, None, 1).unwrap();
+        let second = api
+            .discovery_review(&id, Some(first.next_cursor.as_deref().unwrap()), 1)
+            .unwrap();
+        assert!(second.next_cursor.is_none());
+        let mut items = [first.items[0].clone(), second.items[0].clone()];
+        items.sort_by_key(|i| i.width);
+        let [other, item] = items;
+        let reject = RejectRequest {
+            session_id: id.clone(),
+            digest: other.digest,
+            request_id: "reject".into(),
+        };
+        let rejected = api.discovery_reject(&reject).unwrap();
+        assert_eq!(api.discovery_reject(&reject).unwrap(), rejected);
+        assert_eq!(
+            fs::read_to_string(scratch.path().join("state/discovery/rejected.jsonl"))
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+        wait(&offers, true, 1);
+        assert!(item.score.is_none());
+        let thumb = api.discovery_thumbnail(&id, &item.digest).unwrap();
+        assert_eq!(
+            image::guess_format(&thumb).unwrap(),
+            image::ImageFormat::Jpeg
+        );
+        let approve = ApproveRequest {
+            session_id: id.clone(),
+            digest: item.digest.clone(),
+            destination_id: state.destinations[0].clone(),
+            request_id: "publish".into(),
+        };
+        let decision = api.discovery_approve(&approve).unwrap();
+        assert_eq!(api.discovery_approve(&approve).unwrap(), decision);
+        assert_eq!(fs::read(decision.path.unwrap()).unwrap(), original);
+        assert!(api
+            .discovery_review(&id, None, 10)
+            .unwrap()
+            .items
+            .is_empty());
+        assert!(scratch
+            .path()
+            .join(format!("state/discovery/provenance/{}.json", item.digest))
+            .is_file());
+        wait(&offers, true, 0);
+        api.cancel_catalog(&id).unwrap();
+    }
+    #[test]
+    fn live_disable_restart_crash_and_cancel() {
+        let (_scratch, h, id, rx) = fixture();
+        let api = &h.api;
+        let mut entry = pool("https://example.org".into());
+        entry
+            .entry
+            .config
+            .insert("wait".into(), ControlValue::Bool(true));
+        api.discovery_pools(&SavePools {
+            remove_id: None,
+            session_id: id.clone(),
+            revision: 0,
+            pools: vec![entry],
+        })
+        .unwrap();
+        let preview = api.discovery_preview(&run(&id)).unwrap();
+        let request = StartDiscovery {
+            session_id: id.clone(),
+            preview_id: preview.preview_id,
+            request_id: "cancel".into(),
+        };
+        let task = api.discovery_jobs(&request).unwrap();
+        api.control_task(&TaskControlRequest {
+            session_id: id.clone(),
+            task_id: task.task_id.clone(),
+            action: TaskControlAction::Cancel,
+        })
+        .unwrap();
+        assert!(job(api, &id, &task.task_id)
+            .error
+            .unwrap()
+            .contains("Cancelled"));
+        api.disable_plugin(ID, false).unwrap();
+        wait(&rx, false, 0);
+        assert_eq!(
+            api.discovery_pools(&SavePools {
+                remove_id: None,
+                session_id: id.clone(),
+                revision: 1,
+                pools: vec![]
+            })
+            .unwrap()
+            .pools
+            .len(),
+            1
+        );
+        api.enable_plugin(ID).unwrap();
+        wait(&rx, true, 0);
+        let preview = api.discovery_preview(&run(&id)).unwrap();
+        api.restart_plugin(ID).unwrap();
+        wait(&rx, false, 0);
+        wait(&rx, true, 0);
+        assert!(api
+            .discovery_jobs(&StartDiscovery {
+                session_id: id.clone(),
+                preview_id: preview.preview_id,
+                request_id: "stale".into()
+            })
+            .is_err());
+        assert!(api
+            .discovery_validate(&ValidatePool {
+                session_id: id.clone(),
+                plugin_id: ID.into(),
+                config: ControlValues::from([("crash".into(), ControlValue::Bool(true))])
+            })
+            .is_err());
+        wait(&rx, false, 0);
+        api.cancel_catalog(&id).unwrap();
+    }
+}

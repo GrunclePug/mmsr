@@ -6,6 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+image = {version="0.25",default-features=false,features=["jpeg","png","webp"]}
 anyhow = "1"
 form_urlencoded = "1"
 getrandom = "0.4"
@@ -28,6 +29,7 @@ subtle = "2"
 tempfile = "3"
 tiny_http = { version = "0.12", default-features = false }
 toml = "0.8"
+url = "2"
 ureq = { version = "=3.5.0", default-features = false, features = ["rustls"] }
 walkdir = "2"
 wasmparser = "=0.236.1"
@@ -39,6 +41,8 @@ libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
+    "Wdk_Foundation",
+    "Wdk_Storage_FileSystem",
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Storage_FileSystem",
@@ -50,4 +54,6 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
+spatial_sdk = { path = "../spatial_sdk" }
+url_catalog = { path = "../url_catalog" }
 reqwest = { version = "0.11", default-features = false, features = ["blocking", "json"] }

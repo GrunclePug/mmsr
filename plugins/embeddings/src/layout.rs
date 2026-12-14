@@ -1468,6 +1468,7 @@ fn project(
             group: None,
             coordinate_labels: coordinate_labels(continuous, &labels),
             mutable_position,
+            semantic_target_eligible: false,
         });
     }
     let cached_frame = if cache {
@@ -2490,6 +2491,7 @@ fn marker(position: [f64; 3], labels: &[Option<String>; 3]) -> ProjectionPoint {
         web: None,
         score: Some(1.0),
         status: Default::default(),
+        semantic_target_eligible: false,
         mutable_position: true,
         media_rev: 0,
         primary_rev: 0,

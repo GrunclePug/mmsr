@@ -1,6 +1,7 @@
 //! Bundled `builtin:url-catalog` source and action plugin wrapping `url_catalog`.
 
 pub mod actions;
+pub mod crawler;
 pub mod media;
 pub mod plugin;
 pub mod schema;

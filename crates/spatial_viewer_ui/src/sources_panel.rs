@@ -85,6 +85,7 @@ pub enum SourcesRequest {
     Schemas,
     /// Whether `config` is a valid entry of `plugin_id`, and its normal form.
     Validate {
+        ticket: ValidationTicket,
         plugin_id: String,
         config: ControlValues,
     },
@@ -99,6 +100,25 @@ enum SchemaState {
     Failed,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum FormPurpose {
+    #[default]
+    Source,
+    Discovery,
+}
+#[derive(Debug, Default, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct FormKey {
+    pub purpose: FormPurpose,
+    pub plugin_id: String,
+    pub entry_id: String,
+}
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ValidationTicket {
+    pub key: FormKey,
+    pub generation: u64,
+    pub request_id: u64,
+}
+
 /// The form: schemas from the host, the draft of the one picked, and the
 /// entries the host accepted.
 #[derive(Resource, Default)]
@@ -109,24 +129,83 @@ pub struct SourcesForm {
     /// Every schema but the local folder's, which the folder key stands for.
     schemas: Vec<SourceSchema>,
     selected: usize,
+    remembered_plugin: BTreeMap<FormPurpose, String>,
     /// The editable fields of the picked schema, visible or not.
     fields: Vec<ConfigField>,
     /// Edits not added yet, by plugin: only the values that differ.
-    drafts: BTreeMap<String, ControlValues>,
+    drafts: BTreeMap<FormKey, ControlValues>,
+    pool_drafts: BTreeMap<String, String>,
+    purpose: FormPurpose,
+    generation: u64,
+    request_id: u64,
     editing_field: Option<usize>,
-    validating: Option<String>,
+    validating: Option<ValidationTicket>,
     status: String,
     requests: VecDeque<SourcesRequest>,
-    accepted: Vec<SourceEntry>,
+    accepted: Vec<(ValidationTicket, SourceEntry)>,
+}
+
+fn new_pool_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    format!("pool-{nanos}-{}", NEXT.fetch_add(1, Ordering::Relaxed))
 }
 
 impl SourcesForm {
+    pub fn purpose(&self) -> FormPurpose {
+        self.purpose
+    }
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+    pub fn switch(&mut self, purpose: FormPurpose) {
+        if self.purpose == purpose {
+            return;
+        }
+        self.reset_schema();
+        self.purpose = purpose;
+    }
+    pub fn reset_schema(&mut self) {
+        if let Some(id) = self.selected_plugin().map(str::to_owned) {
+            self.remembered_plugin.insert(self.purpose, id);
+        }
+        self.generation += 1;
+        self.requests.clear();
+        self.validating = None;
+        self.state = SchemaState::NotAsked;
+        self.schemas.clear();
+        self.selected = 0;
+        self.fields.clear();
+        self.editing_field = None;
+        self.status.clear();
+    }
+    fn key(&self, plugin: &str) -> FormKey {
+        FormKey {
+            purpose: self.purpose,
+            plugin_id: plugin.into(),
+            entry_id: match self.purpose {
+                FormPurpose::Source => String::new(), // Catalog assigns IDs when applying sources.
+                FormPurpose::Discovery => self.pool_drafts[plugin].clone(),
+            },
+        }
+    }
+    pub fn awaiting(&self, ticket: &ValidationTicket) -> bool {
+        self.validating.as_ref() == Some(ticket)
+            && ticket.key.purpose == self.purpose
+            && ticket.generation == self.generation
+    }
+
     /// Whether the viewer is talking to a host.
     pub fn set_connected(&mut self, connected: bool) {
         if self.connected != connected {
             self.connected = connected;
             if !connected {
-                self.state = SchemaState::NotAsked;
+                self.reset_schema();
             }
         }
     }
@@ -163,7 +242,10 @@ impl SourcesForm {
 
     /// The host's schemas arrived.
     pub fn show_schemas(&mut self, schemas: Vec<SourceSchema>) {
-        let picked = self.selected_plugin().map(str::to_owned);
+        let picked = self
+            .selected_plugin()
+            .map(str::to_owned)
+            .or_else(|| self.remembered_plugin.get(&self.purpose).cloned());
         self.schemas = schemas
             .into_iter()
             .filter(|schema| schema.plugin_id != LOCAL_FS_PLUGIN_ID)
@@ -175,6 +257,9 @@ impl SourcesForm {
                     .position(|schema| schema.plugin_id == id)
             })
             .unwrap_or(0);
+        if let Some(id) = self.selected_plugin().map(str::to_owned) {
+            self.remembered_plugin.insert(self.purpose, id);
+        }
         self.state = SchemaState::Loaded;
         self.error = None;
         let known: Vec<&str> = self
@@ -182,7 +267,17 @@ impl SourcesForm {
             .iter()
             .map(|schema| schema.plugin_id.as_str())
             .collect();
-        self.drafts.retain(|id, _| known.contains(&id.as_str()));
+        if self.purpose == FormPurpose::Discovery {
+            self.pool_drafts
+                .retain(|id, _| known.contains(&id.as_str()));
+            for plugin in &known {
+                self.pool_drafts
+                    .entry((*plugin).to_owned())
+                    .or_insert_with(new_pool_id);
+            }
+        }
+        self.drafts
+            .retain(|id, _| id.purpose != self.purpose || known.contains(&id.plugin_id.as_str()));
         self.editing_field = None;
         self.refresh_fields();
     }
@@ -238,6 +333,9 @@ impl SourcesForm {
             return;
         }
         self.selected = index;
+        if let Some(id) = self.selected_plugin().map(str::to_owned) {
+            self.remembered_plugin.insert(self.purpose, id);
+        }
         self.status.clear();
         self.refresh_fields();
     }
@@ -311,7 +409,12 @@ impl SourcesForm {
         };
         Some(ComboChoices {
             identity: format!(
-                "source:{}:{}",
+                "{}:{}:{}",
+                if self.purpose == FormPurpose::Discovery {
+                    "discovery"
+                } else {
+                    "source"
+                },
                 self.selected_plugin().unwrap_or_default(),
                 field.id
             ),
@@ -324,7 +427,12 @@ impl SourcesForm {
     /// The type picker's list, for its combobox.
     pub fn type_choices(&self) -> ComboChoices {
         ComboChoices {
-            identity: "source-type".to_owned(),
+            identity: if self.purpose == FormPurpose::Discovery {
+                "discovery-type"
+            } else {
+                "source-type"
+            }
+            .to_owned(),
             title: "Source type".to_owned(),
             options: self.type_options(),
             selected: self.selected_plugin().unwrap_or_default().to_owned(),
@@ -334,7 +442,7 @@ impl SourcesForm {
     /// The draft's values: each field's saved value under its edit.
     fn values(&self) -> ControlValues {
         let plugin = self.selected_plugin().unwrap_or_default();
-        let edits = self.drafts.get(plugin);
+        let edits = self.drafts.get(&self.key(plugin));
         self.fields
             .iter()
             .map(|field| {
@@ -369,7 +477,7 @@ impl SourcesForm {
     fn effective(&self, field: &ConfigField) -> ControlValue {
         let plugin = self.selected_plugin().unwrap_or_default();
         self.drafts
-            .get(plugin)
+            .get(&self.key(plugin))
             .and_then(|edits| edits.get(&field.id))
             .cloned()
             .unwrap_or_else(|| field.saved.clone())
@@ -379,6 +487,12 @@ impl SourcesForm {
         let Some(plugin) = self.selected_plugin().map(str::to_owned) else {
             return;
         };
+        if self.validating.take().is_some() {
+            self.generation += 1;
+            self.requests
+                .retain(|r| matches!(r, SourcesRequest::Schemas));
+        }
+        let plugin = self.key(&plugin);
         let edits = self.drafts.entry(plugin.clone()).or_default();
         if value == field.saved {
             edits.remove(&field.id);
@@ -456,9 +570,18 @@ impl SourcesForm {
             .map(|field| (field.id.clone(), self.effective(field)))
             .collect();
         self.status = "Checking...".to_owned();
-        self.validating = Some(plugin_id.clone());
-        self.requests
-            .push_back(SourcesRequest::Validate { plugin_id, config });
+        self.request_id += 1;
+        let ticket = ValidationTicket {
+            key: self.key(&plugin_id),
+            generation: self.generation,
+            request_id: self.request_id,
+        };
+        self.validating = Some(ticket.clone());
+        self.requests.push_back(SourcesRequest::Validate {
+            ticket,
+            plugin_id,
+            config,
+        });
     }
 
     /// The host's verdict on the draft sent for `plugin_id`, with the config
@@ -466,11 +589,11 @@ impl SourcesForm {
     /// normal form when it gave one, and clears the text fields for the next.
     pub fn validated(
         &mut self,
-        plugin_id: &str,
+        ticket: &ValidationTicket,
         sent: ControlValues,
         response: SourceValidateResponse,
     ) {
-        if self.validating.as_deref() != Some(plugin_id) {
+        if !self.awaiting(ticket) {
             return;
         }
         self.validating = None;
@@ -480,13 +603,21 @@ impl SourcesForm {
                 .unwrap_or_else(|| "The host did not accept this source.".to_owned());
             return;
         }
-        self.accepted.push(SourceEntry {
-            plugin_id: plugin_id.to_owned(),
-            entry_id: String::new(),
-            config: response.normalized.unwrap_or(sent),
-        });
-        self.status = "Source added.".to_owned();
-        if let Some(edits) = self.drafts.get_mut(plugin_id) {
+        self.accepted.push((
+            ticket.clone(),
+            SourceEntry {
+                plugin_id: ticket.key.plugin_id.clone(),
+                entry_id: ticket.key.entry_id.clone(),
+                config: response.normalized.unwrap_or(sent),
+            },
+        ));
+        self.status = if self.purpose == FormPurpose::Discovery {
+            "Pool validated."
+        } else {
+            "Source added."
+        }
+        .to_owned();
+        if let Some(edits) = self.drafts.get_mut(&ticket.key) {
             let text_ids: Vec<String> = self
                 .fields
                 .iter()
@@ -497,7 +628,14 @@ impl SourcesForm {
                 edits.remove(&id);
             }
             if edits.is_empty() {
-                self.drafts.remove(plugin_id);
+                self.drafts.remove(&ticket.key);
+            }
+        }
+        if self.purpose == FormPurpose::Discovery {
+            let plugin = &ticket.key.plugin_id;
+            self.pool_drafts.insert(plugin.clone(), new_pool_id());
+            if let Some(edits) = self.drafts.remove(&ticket.key) {
+                self.drafts.insert(self.key(plugin), edits);
             }
         }
         self.editing_field = None;
@@ -505,7 +643,19 @@ impl SourcesForm {
 
     /// Entries the host accepted since this was last called.
     pub fn take_accepted(&mut self) -> Vec<SourceEntry> {
-        std::mem::take(&mut self.accepted)
+        self.take_for(FormPurpose::Source)
+    }
+    pub fn take_for(&mut self, purpose: FormPurpose) -> Vec<SourceEntry> {
+        let mut entries = vec![];
+        self.accepted.retain(|(ticket, entry)| {
+            if ticket.key.purpose == purpose {
+                entries.push(entry.clone());
+                false
+            } else {
+                true
+            }
+        });
+        entries
     }
 
     /// The validation request out, if any.
@@ -652,6 +802,9 @@ fn spawn_source_row(parent: &mut ChildSpawnerCommands, row_index: usize) {
 
 /// The form tray: the type picker, the schema's fields and the Add key.
 pub(crate) fn spawn_source_form(parent: &mut ChildSpawnerCommands) {
+    spawn_form(parent, "Add source")
+}
+pub(crate) fn spawn_form(parent: &mut ChildSpawnerCommands, add_label: &str) {
     parent
         .spawn(Node {
             width: Val::Percent(100.0),
@@ -713,7 +866,7 @@ pub(crate) fn spawn_source_form(parent: &mut ChildSpawnerCommands) {
     spawn_menu_text(parent, ViewerUiText::SourceFormStatus, MenuInk::SECONDARY);
     spawn_key_row(
         parent,
-        &[(ViewerUiButton::SourceAdd, "Add source")],
+        &[(ViewerUiButton::SourceAdd, add_label)],
         KeyRow::Raised,
     );
 }
@@ -1513,7 +1666,10 @@ mod tests {
         form.set_text_field(0, "example.com/g".to_owned());
         form.begin_add();
         let requests = form.take_requests();
-        let [SourcesRequest::Validate { plugin_id, config }] = requests.as_slice() else {
+        let [SourcesRequest::Validate {
+            plugin_id, config, ..
+        }] = requests.as_slice()
+        else {
             panic!("one validation");
         };
         assert_eq!(plugin_id, "builtin:url-catalog");
@@ -1532,8 +1688,9 @@ mod tests {
             "url".to_owned(),
             ControlValue::Text("https://example.com/g".to_owned()),
         )]);
+        let ticket = form.validating.clone().unwrap_or_default();
         form.validated(
-            "builtin:url-catalog",
+            &ticket,
             config.clone(),
             SourceValidateResponse {
                 valid: true,
@@ -1556,8 +1713,9 @@ mod tests {
         let mut form = ready_form();
         form.begin_add();
         form.take_requests();
+        let ticket = form.validating.clone().unwrap_or_default();
         form.validated(
-            "builtin:url-catalog",
+            &ticket,
             ControlValues::new(),
             SourceValidateResponse {
                 valid: false,
@@ -1573,8 +1731,9 @@ mod tests {
     #[test]
     fn a_verdict_for_a_source_no_longer_awaited_is_ignored() {
         let mut form = ready_form();
+        let ticket = form.validating.clone().unwrap_or_default();
         form.validated(
-            "builtin:url-catalog",
+            &ticket,
             ControlValues::new(),
             SourceValidateResponse {
                 valid: true,
@@ -1585,6 +1744,44 @@ mod tests {
         assert!(form.take_accepted().is_empty());
     }
 
+    #[test]
+    fn discovery_form_separates_drafts_and_discards_late_replies() {
+        let mut form = ready_form();
+        form.set_text_field(0, "catalog".into());
+        form.begin_add();
+        let source = form.validating.clone().unwrap();
+        form.switch(FormPurpose::Discovery);
+        form.show_schemas(vec![url_schema()]);
+        assert_eq!(form.typing_preview(0).as_deref(), Some(""));
+        form.set_text_field(0, "pool".into());
+        form.begin_add();
+        let pool = form.validating.clone().unwrap();
+        let ok = SourceValidateResponse {
+            valid: true,
+            error: None,
+            normalized: None,
+        };
+        form.validated(&source, ControlValues::new(), ok.clone());
+        let mut stale = pool.clone();
+        stale.request_id += 1;
+        form.validated(&stale, ControlValues::new(), ok.clone());
+        assert!(form.awaiting(&pool));
+        assert!(form.take_for(FormPurpose::Discovery).is_empty());
+        form.validated(&pool, ControlValues::new(), ok.clone());
+        assert!(form.take_accepted().is_empty());
+        let saved = form.take_for(FormPurpose::Discovery);
+        assert_eq!(saved.len(), 1);
+        assert!(!pool.key.entry_id.is_empty());
+        assert_eq!(saved[0].entry_id, pool.key.entry_id);
+        assert_ne!(form.key(&pool.key.plugin_id), pool.key);
+        form.switch(FormPurpose::Source);
+        form.show_schemas(vec![url_schema()]);
+        assert_eq!(form.typing_preview(0).as_deref(), Some("catalog"));
+        form.begin_add();
+        form.validated(&source, ControlValues::new(), ok);
+        assert!(form.validating());
+        assert!(form.take_accepted().is_empty());
+    }
     #[test]
     fn number_fields_step_within_their_range() {
         let mut form = ready_form();
@@ -1663,5 +1860,38 @@ mod tests {
         begin_text_edit(&mut form, &mut text_entry, 0);
         text_entry.paste("/x\n");
         assert_eq!(text_entry.text(TextEntryTarget::SourceField), Some("/x"));
+    }
+
+    #[test]
+    fn sources_form_remembers_picked_type_across_reconnect_and_purpose_switch() {
+        let second = SourceSchema {
+            plugin_id: "example:second".to_owned(),
+            alias: "second".to_owned(),
+            label: "Second".to_owned(),
+            description: String::new(),
+            widgets: vec![text_widget("path", "Folder", "")],
+            visible_when: BTreeMap::new(),
+            numeric_presets: Default::default(),
+            uses_browser_cookies: false,
+        };
+        let schemas = vec![url_schema(), second];
+        let mut form = SourcesForm::default();
+        form.set_connected(true);
+        form.show_schemas(schemas.clone());
+        form.pick_type(1);
+        assert_eq!(form.selected_plugin(), Some("example:second"));
+
+        // Disconnect + reconnect preserves the picked Source plugin.
+        form.set_connected(false);
+        form.set_connected(true);
+        form.show_schemas(schemas.clone());
+        assert_eq!(form.selected_plugin(), Some("example:second"));
+
+        // Opening Discover and returning to Sources preserves the picked Source plugin.
+        form.switch(FormPurpose::Discovery);
+        form.show_schemas(vec![url_schema()]);
+        form.switch(FormPurpose::Source);
+        form.show_schemas(schemas);
+        assert_eq!(form.selected_plugin(), Some("example:second"));
     }
 }

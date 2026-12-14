@@ -208,6 +208,7 @@ mod tests {
             web: None,
             score: None,
             status: PointStatus::Ready,
+            semantic_target_eligible: false,
             mutable_position: true,
             media_rev: 0,
             primary_rev: 0,

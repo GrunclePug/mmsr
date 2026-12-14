@@ -695,7 +695,12 @@ mod live_plugin {
         let line = |index: usize| [index as f32, 0.0, 0.0];
         view.until("the bulky line layout", |view| {
             view.total == 40
-                && view.points.values().all(|point| point.position[0] < 4.0)
+                // The initial grid can have the same four names and x < 4.
+                // Only the plugin projection proves its output log is ready.
+                && view.points.values().all(|point| {
+                    let index: usize = point.path[point.path.len() - 7..][..3].parse().unwrap();
+                    point.position == line(index)
+                })
                 && view.names() == (0..4).map(name).collect()
         });
         let limits: Vec<usize> = fs::read_to_string(data_dir(&state, "bulky").join("limits"))

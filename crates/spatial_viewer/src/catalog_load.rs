@@ -850,6 +850,7 @@ pub(crate) fn handle_start_menu_requests(
             | CatalogStreamEvent::Delta { .. }
             | CatalogStreamEvent::Activity { .. }
             | CatalogStreamEvent::ActionState { .. }
+            | CatalogStreamEvent::DiscoveryOffer { .. }
             | CatalogStreamEvent::SourcesUpdated { .. }
             | CatalogStreamEvent::SourceApprovalRequest { .. }
             | CatalogStreamEvent::Unknown => true,
@@ -2134,6 +2135,7 @@ pub(crate) mod tests {
                 web: None,
                 score: None,
                 status: Default::default(),
+                semantic_target_eligible: false,
                 mutable_position: false,
                 media_rev: 0,
                 primary_rev: 0,

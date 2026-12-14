@@ -814,6 +814,7 @@ mod tests {
 
     fn splat_point(image_id: usize, x: f32) -> BillboardPoint {
         BillboardPoint {
+            semantic_target_eligible: false,
             image_id,
             point_key: None,
             status: spatial_api::PointStatus::Ready,

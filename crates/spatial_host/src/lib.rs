@@ -3,6 +3,7 @@
 pub mod catalog;
 pub mod composer;
 pub mod core_builtin;
+mod discovery;
 pub mod fs_watch;
 mod pipeline;
 pub mod pkgmgr;
