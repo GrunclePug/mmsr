@@ -150,6 +150,8 @@ pub struct ActionDecl {
     pub effects: Vec<EffectKind>,
     #[serde(default)]
     pub dynamic_state: bool,
+    #[serde(default)]
+    pub hidden: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resource_profile: Option<ResourceProfile>,
 }

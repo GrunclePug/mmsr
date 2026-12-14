@@ -882,6 +882,7 @@ impl SessionStreamTask {
             .clone()
             .with_session(&frame.id, frame.epoch)
             .with_controls(submit.values, submit.activated)
+            .with_control_patch(submit.patch)
             .with_submit_seq(if sequenced { seq } else { 0 });
         let Some(stream) = &self.stream else {
             return;

@@ -210,6 +210,10 @@ pub enum FocusOwner {
 #[derive(Debug, Clone)]
 pub struct PendingSubmit {
     pub values: ControlValues,
+    /// Targeted plugin control patch (from `PatchLayoutControls`). When
+    /// non-empty, the host merges only these keys into the active layout as a
+    /// deferred submit instead of overwriting unrelated controls.
+    pub patch: ControlValues,
     /// The control the user interacted with, which is what tells a server a
     /// button was pressed rather than a value merely changed.
     pub activated: Option<String>,
@@ -234,6 +238,9 @@ struct InFlightDraft {
     /// so only that report settles it: a later rejection or cancellation
     /// leaves it alone.
     accepted: bool,
+    /// Patched controls may not exist in the panel until the patch's layout
+    /// projection finishes; keep them in flight until settled by `seq`.
+    allow_unlisted: bool,
 }
 
 #[derive(Resource)]
@@ -501,7 +508,7 @@ impl ControlPanelState {
         }
         self.drafts = next_drafts;
         self.in_flight_drafts
-            .retain(|entry| panel.find(&entry.control_id).is_some());
+            .retain(|entry| entry.allow_unlisted || panel.find(&entry.control_id).is_some());
 
         // Every piece of state naming a control id is reconciled here, so
         // none can outlive the control it points at.
@@ -718,13 +725,18 @@ impl ControlPanelState {
 
     /// Queues `submit`, replacing the newest one when it names the same
     /// control: its values include that one's.
-    fn push_submit(&mut self, queue: &mut VecDeque<PendingSubmit>, submit: PendingSubmit) {
+    fn push_submit(&mut self, queue: &mut VecDeque<PendingSubmit>, mut submit: PendingSubmit) {
         let newer = submit.seq;
-        match queue
-            .back_mut()
-            .filter(|newest| newest.activated == submit.activated)
-        {
+        match queue.back_mut().filter(|newest| {
+            newest.activated == submit.activated
+                && newest.patch.is_empty() == submit.patch.is_empty()
+        }) {
             Some(newest) => {
+                if !newest.patch.is_empty() {
+                    let mut merged = std::mem::take(&mut newest.patch);
+                    merged.extend(submit.patch);
+                    submit.patch = merged;
+                }
                 let superseded = std::mem::replace(newest, submit).seq;
                 self.retire_superseded_submit(superseded, newer);
             }
@@ -878,6 +890,7 @@ impl ControlPanelState {
                 control_id,
                 submitted,
                 accepted: false,
+                allow_unlisted: false,
             });
         }
         let mut queue = std::mem::take(&mut self.pending_submits);
@@ -885,6 +898,7 @@ impl ControlPanelState {
             &mut queue,
             PendingSubmit {
                 values: payload,
+                patch: ControlValues::new(),
                 activated,
                 seq,
             },
@@ -998,6 +1012,53 @@ impl ControlPanelState {
         if self.control_submits(control_id) {
             self.submit(Some(control_id.to_owned()));
         }
+    }
+
+    /// Applies a plugin-emitted layout control patch when `layout_id` is active
+    /// and queues a single submission for those values.
+    pub fn patch_layout_controls(&mut self, layout_id: &str, values: &ControlValues) -> bool {
+        if values.is_empty() {
+            return false;
+        }
+        let active_layout = self
+            .values
+            .get("__layout")
+            .map(ControlValue::as_text)
+            .unwrap_or_default();
+        if active_layout != layout_id {
+            return false;
+        }
+        let seq = self.next_submit_seq;
+        self.next_submit_seq += 1;
+        let mut payload = self.baseline();
+        for (control_id, value) in values {
+            self.remove_draft_entry(control_id);
+            if self.focused_text_id() == Some(control_id.as_str()) {
+                self.clear_focus();
+            }
+            payload.insert(control_id.clone(), value.clone());
+            self.in_flight_drafts.push(InFlightDraft {
+                seq,
+                control_id: control_id.clone(),
+                submitted: value.clone(),
+                accepted: false,
+                allow_unlisted: true,
+            });
+        }
+        let mut queue = std::mem::take(&mut self.pending_submits);
+        self.push_submit(
+            &mut queue,
+            PendingSubmit {
+                values: payload,
+                patch: values.clone(),
+                activated: None,
+                seq,
+            },
+        );
+        self.pending_submits = queue;
+        self.last_error = None;
+        self.sync_effective_values();
+        true
     }
 
     pub fn value(&self, control_id: &str) -> Option<&ControlValue> {
@@ -6208,6 +6269,127 @@ mod tests {
         assert_eq!(
             swap.values.get("c"),
             Some(&ControlValue::Text("left".into()))
+        );
+    }
+
+    #[test]
+    fn patch_layout_controls_applies_only_to_active_layout_and_queues_submit() {
+        let mut state = ControlPanelState::default();
+        let panel: ControlPanel = serde_json::from_value(serde_json::json!({
+            "revision": 1,
+            "widgets": [{
+                "kind": "sections",
+                "id": "root",
+                "sections": [{
+                    "id": "__view",
+                    "label": "View",
+                    "children": [
+                        {
+                            "kind": "select",
+                            "id": "__layout",
+                            "label": "Layout",
+                            "value": "embeddings::embeddings",
+                            "options": [
+                                { "value": "core::grid", "label": "Grid" },
+                                { "value": "embeddings::embeddings", "label": "Embeddings" }
+                            ],
+                            "submits": true
+                        }
+                    ]
+                }]
+            }]
+        }))
+        .unwrap();
+        state.apply_panel(panel, 0, 0);
+
+        let mut patch = ControlValues::new();
+        patch.insert(
+            "embeddings::text_axis_x_exclude".into(),
+            ControlValue::Text("sample.png".into()),
+        );
+        assert!(!state.patch_layout_controls("core::grid", &patch));
+        assert!(state.take_pending_submit().is_none());
+
+        assert!(state.patch_layout_controls("embeddings::embeddings", &patch));
+        let submit = state.take_pending_submit().expect("patch queued submit");
+        assert!(submit.activated.is_none());
+        assert_eq!(submit.patch, patch);
+        assert_eq!(
+            submit.values.get("embeddings::text_axis_x_exclude"),
+            Some(&ControlValue::Text("sample.png".into()))
+        );
+        assert_eq!(
+            state.value("embeddings::text_axis_x_exclude"),
+            Some(&ControlValue::Text("sample.png".into()))
+        );
+
+        // An unrelated panel refresh before the patch settles keeps the unlisted
+        // patched value in flight, and a second patch merges cleanly without
+        // reverting the first.
+        let mut patch2 = ControlValues::new();
+        patch2.insert(
+            "embeddings::text_axis_y_pos".into(),
+            ControlValue::Text("old.png, new.png".into()),
+        );
+        assert!(state.patch_layout_controls("embeddings::embeddings", &patch2));
+        let submit2 = state.take_pending_submit().expect("second patch queued");
+        assert_eq!(submit2.patch, patch2);
+        assert_eq!(
+            submit2.values.get("embeddings::text_axis_x_exclude"),
+            Some(&ControlValue::Text("sample.png".into()))
+        );
+        assert_eq!(
+            submit2.values.get("embeddings::text_axis_y_pos"),
+            Some(&ControlValue::Text("old.png, new.png".into()))
+        );
+    }
+
+    #[test]
+    fn coalesced_patches_merge_distinct_keys() {
+        let mut state = ControlPanelState::default();
+        let panel: ControlPanel = serde_json::from_value(serde_json::json!({
+            "revision": 1,
+            "widgets": [{
+                "kind": "sections",
+                "id": "root",
+                "sections": [{
+                    "id": "__view",
+                    "label": "View",
+                    "children": [{
+                        "kind": "select",
+                        "id": "__layout",
+                        "label": "Layout",
+                        "value": "e::e",
+                        "options": [{ "value": "e::e", "label": "E" }],
+                        "submits": true
+                    }]
+                }]
+            }]
+        }))
+        .unwrap();
+        state.apply_panel(panel.clone(), 0, 0);
+
+        let p1 = ControlValues::from([(
+            "e::text_axis_x_exclude".to_owned(),
+            ControlValue::Text("a.png".into()),
+        )]);
+        let p2 = ControlValues::from([(
+            "e::text_axis_y_pos".to_owned(),
+            ControlValue::Text("b.png".into()),
+        )]);
+        assert!(state.patch_layout_controls("e::e", &p1));
+        // An unrelated streaming panel update must not drop an unlisted in-flight patch.
+        state.apply_panel(panel, 0, 0);
+        assert!(state.patch_layout_controls("e::e", &p2));
+        let merged = state.take_pending_submit().expect("merged patch");
+        assert!(state.take_pending_submit().is_none());
+        assert_eq!(
+            merged.patch.get("e::text_axis_x_exclude"),
+            Some(&ControlValue::Text("a.png".into()))
+        );
+        assert_eq!(
+            merged.patch.get("e::text_axis_y_pos"),
+            Some(&ControlValue::Text("b.png".into()))
         );
     }
 }

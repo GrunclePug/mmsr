@@ -260,6 +260,7 @@ impl ModalityAligner {
 /// modality using smooth shrinkage and bounded spread rescaling, matching
 /// `media-index`'s `align_modality_vectors`. Single-modality cohorts are
 /// returned unchanged.
+#[cfg(test)]
 pub(crate) fn align_modality_cohort(cohort: &Cohort, kinds: &BTreeMap<u64, MediaKind>) -> Cohort {
     ModalityAligner::fit(cohort, kinds).map_or_else(
         || cohort.clone(),

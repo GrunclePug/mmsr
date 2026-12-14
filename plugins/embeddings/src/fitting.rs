@@ -161,7 +161,7 @@ impl Examples {
         }))
     }
 
-    fn items(&self) -> impl Iterator<Item = &ExampleItem> {
+    pub fn items(&self) -> impl Iterator<Item = &ExampleItem> {
         self.0.iter().flatten().flatten().flat_map(Example::items)
     }
 
@@ -178,9 +178,10 @@ impl Examples {
     }
 }
 
-type MixedVectors = BTreeMap<u64, std::result::Result<Arc<Vector>, String>>;
+pub(crate) type MixedVectors = BTreeMap<u64, std::result::Result<Arc<Vector>, String>>;
 
-/// Gives every item and example its vector in `mix`, or the reason it has none.
+/// Gives every item, example, and excluded item its vector in `mix`, or the reason it has none.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn mix_vectors(
     runtime: &Runtime,
     scope: &Scope<'_>,
@@ -188,6 +189,7 @@ pub(crate) fn mix_vectors(
     groups: &BTreeMap<Space, Cohort>,
     paths: &SearchPaths,
     examples: &Examples,
+    extra: &[(u64, SearchPath, Arc<Vector>)],
     deadline: Instant,
 ) -> Result<MixedVectors> {
     let items = groups
@@ -197,7 +199,8 @@ pub(crate) fn mix_vectors(
     let examples = examples
         .items()
         .map(|item| (item.id, (&item.path, &item.vector)));
-    let wanted: BTreeMap<_, _> = items.chain(examples).collect();
+    let extra = extra.iter().map(|(id, path, vector)| (*id, (path, vector)));
+    let wanted: BTreeMap<_, _> = items.chain(examples).chain(extra).collect();
     let revision = paths.values().map(|(_, request)| *request).max();
     let mut stored = HashMap::new();
     for space in mix.part_ids() {

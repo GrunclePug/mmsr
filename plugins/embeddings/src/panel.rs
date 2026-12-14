@@ -173,16 +173,24 @@ pub(crate) enum SearchMode {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Axis {
     Pc(usize),
-    Text { negative: String, positive: String },
-    Exemplar { negative: String, positive: String },
+    Text {
+        negative: String,
+        positive: String,
+        exclude: String,
+    },
+    Exemplar {
+        negative: String,
+        positive: String,
+    },
 }
 
 impl Axis {
     pub fn is_blank(&self) -> bool {
         match self {
-            Self::Text { negative, positive } | Self::Exemplar { negative, positive } => {
-                negative.is_empty() && positive.is_empty()
+            Self::Text {
+                negative, positive, ..
             }
+            | Self::Exemplar { negative, positive } => negative.is_empty() && positive.is_empty(),
             Self::Pc(_) => false,
         }
     }
@@ -290,14 +298,15 @@ pub(crate) fn suppress_legacy_controls(
             .strip_prefix("text_axis_")
             .unwrap_or(key)
             .split_once('_')?;
-        (matches!(letter, "x" | "y" | "z") && matches!(part, "neg" | "pos" | "source" | "swap"))
-            .then_some((letter, part))
+        (matches!(letter, "x" | "y" | "z")
+            && matches!(part, "neg" | "pos" | "source" | "swap" | "exclude"))
+        .then_some((letter, part))
     }
 
     let hidden = hidden_legacy_axes(values);
     if hidden != 0 {
         for (key, value) in values.iter() {
-            let Some((letter, "neg" | "pos" | "source")) = axis_field(key) else {
+            let Some((letter, "neg" | "pos" | "source" | "exclude")) = axis_field(key) else {
                 continue;
             };
             if AXES[..hidden].iter().any(|&(axis, _, _)| axis == letter) {
@@ -376,6 +385,7 @@ impl Controls {
             let blank = || Axis::Text {
                 negative: String::new(),
                 positive: String::new(),
+                exclude: String::new(),
             };
             if axis >= dimensions || (legacy_plane && axis < 2) {
                 return blank();
@@ -425,7 +435,11 @@ impl Controls {
             if source == "exemplar" {
                 Axis::Exemplar { negative, positive }
             } else {
-                Axis::Text { negative, positive }
+                Axis::Text {
+                    negative,
+                    positive,
+                    exclude: field("exclude").trim().to_owned(),
+                }
             }
         });
         // A saved plane without a third source used to be flat.
@@ -576,11 +590,23 @@ impl Controls {
         let mut native = BTreeSet::new();
         let mut cosine = BTreeSet::new();
         for axis in self.active_axes() {
-            let Axis::Text { negative, positive } = axis else {
+            let Axis::Text {
+                negative,
+                positive,
+                exclude,
+            } = axis
+            else {
                 continue;
             };
+            let has_exclude = !exclude.is_empty();
             match (negative.is_empty(), positive.is_empty()) {
                 (false, false) => cosine.extend([negative.clone(), positive.clone()]),
+                (false, true) if has_exclude => {
+                    cosine.insert(negative.clone());
+                }
+                (true, false) if has_exclude => {
+                    cosine.insert(positive.clone());
+                }
                 (false, true) => {
                     native.insert(negative.clone());
                 }
@@ -662,15 +688,22 @@ impl Controls {
             }));
             let negative_id = format!("{axis_id}_neg");
             let positive_id = format!("{axis_id}_pos");
-            let (value, poles) = match axis {
-                Axis::Pc(index) => (format!("pc:{index}"), None),
-                Axis::Text { negative, positive } => (
+            let (value, poles, exclude) = match axis {
+                Axis::Pc(index) => (format!("pc:{index}"), None, None),
+                Axis::Text {
+                    negative,
+                    positive,
+                    exclude,
+                } => (
                     "text".into(),
                     Some((negative, positive, ["Negative pole", "Positive pole"])),
+                    (!exclude.is_empty() && (!negative.is_empty() || !positive.is_empty()))
+                        .then_some(exclude.as_str()),
                 ),
                 Axis::Exemplar { negative, positive } => (
                     "exemplar".into(),
                     Some((negative, positive, ["Paths or IDs", "Paths or IDs"])),
+                    None,
                 ),
             };
             let mut children = Vec::new();
@@ -691,14 +724,27 @@ impl Controls {
                     ]
                 }));
             }
+            if let Some(excluded) = exclude {
+                children.push(json!({
+                    "kind": "text", "id": format!("{axis_id}_exclude"), "label": "Exclude",
+                    "value": excluded, "placeholder": "Right-click items or enter paths/IDs",
+                    "clearable": true, "submits": true, "submit_on_enter": true,
+                    "commit_mode": self.axis_apply_mode, "persist": "view"
+                }));
+            }
             let select = json!({
                 "kind": "select", "id": format!("{axis_id}_source"),
                 "label": format!("{name} source"), "value": value, "options": sources,
                 "submits": true, "compact": true, "persist": "view"
             });
+            let note_label = if matches!(axis, Axis::Text { .. }) {
+                "Exclude"
+            } else {
+                "Examples"
+            };
             children.extend(
                 note.as_ref()
-                    .map(|note| info(&format!("{axis_id}_note"), "Examples", note)),
+                    .map(|note| info(&format!("{axis_id}_note"), note_label, note)),
             );
             widgets.push(json!({
                 "kind": "group", "id": format!("{letter}_axis"), "label": format!("{name} Axis"),

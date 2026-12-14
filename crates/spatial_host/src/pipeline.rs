@@ -172,6 +172,10 @@ pub struct Pipeline {
     layout_input_rev: Option<(String, String)>,
     submits: VecDeque<Submit>,
     last_submit: u64,
+    /// Qualified control keys submitted without an `activated` widget (for
+    /// example via `PatchLayoutControls` or view restoration) that may not yet
+    /// appear in the plugin's previously emitted panel sections.
+    unlisted_submitted_keys: BTreeSet<String>,
     sections: BTreeMap<(String, String), Vec<Value>>,
     sections_rev: u64,
     schemas: BTreeMap<String, FacetSchema>,
@@ -758,6 +762,7 @@ impl Pipeline {
             layout_input_rev: None,
             submits: VecDeque::new(),
             last_submit: 0,
+            unlisted_submitted_keys: BTreeSet::new(),
             sections: BTreeMap::new(),
             sections_rev: 0,
             schemas: BTreeMap::new(),
@@ -1262,7 +1267,52 @@ impl Pipeline {
                 self.values.extend(changes);
                 self.applied_submit = self.applied_submit.max(request.submit_seq);
             }
+        } else if !request.control_patch.is_empty() {
+            let active = self.active_layout();
+            if let Some((plugin, _)) = self.layout_plugin(&active) {
+                let prefix = format!("{}::", plugin.alias);
+                let changes: ControlValues = request
+                    .control_patch
+                    .iter()
+                    .filter(|(key, _)| key.starts_with(&prefix))
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect();
+                if !changes.is_empty() {
+                    let submit = Submit {
+                        seq: request.submit_seq,
+                        section: format!("{prefix}layout"),
+                        alias: plugin.alias.to_string(),
+                        layout: Some(active),
+                        activated: String::new(),
+                        changes,
+                        superseded: 0,
+                    };
+                    self.queue_submit(submit, true);
+                } else {
+                    self.applied_submit = self.applied_submit.max(request.submit_seq);
+                }
+            } else {
+                self.applied_submit = self.applied_submit.max(request.submit_seq);
+            }
         } else {
+            let mut listed_by_alias: BTreeMap<&str, Option<ControlValues>> = BTreeMap::new();
+            for key in request.control_values.keys() {
+                let Some((alias, local)) = key.split_once("::") else {
+                    continue;
+                };
+                let listed = listed_by_alias.entry(alias).or_insert_with(|| {
+                    self.plugins
+                        .values()
+                        .find(|plugin| plugin.alias.as_str() == alias)
+                        .and_then(|plugin| self.plugin_control_defaults(plugin))
+                });
+                if listed
+                    .as_ref()
+                    .is_some_and(|defaults| !defaults.contains_key(local))
+                {
+                    self.unlisted_submitted_keys.insert(key.clone());
+                }
+            }
             self.values.extend(request.control_values.clone());
             self.applied_submit = self.applied_submit.max(request.submit_seq);
         }
@@ -1275,10 +1325,12 @@ impl Pipeline {
             let base_sources = std::mem::take(&mut self.request.sources);
             let base_roots = std::mem::take(&mut self.request.roots);
             self.request = request;
+            self.request.control_patch.clear();
             self.request.sources = base_sources;
             self.request.roots = base_roots;
         } else {
             self.request = request;
+            self.request.control_patch.clear();
         }
         if !unchanged_sources {
             self.save_cache_sync(Instant::now());
@@ -3038,7 +3090,7 @@ impl Pipeline {
         earliest
     }
 
-    fn active_layout(&self) -> String {
+    pub(crate) fn active_layout(&self) -> String {
         let layout = composer::text_value(&self.values, LAYOUT, GRID);
         if self.layout_plugin(layout).is_some() {
             layout.into()
@@ -3103,10 +3155,14 @@ impl Pipeline {
 
     fn current_plugin_controls(&self, plugin: &Plugin, submit: Option<&Submit>) -> ControlValues {
         let (mut controls, _) = strip_plugin_controls(&plugin.alias, &self.values, None);
-        if let Some(submit) = submit {
+        let submitted_keys: BTreeSet<String> = if let Some(submit) = submit {
             let (proposed, _) = strip_plugin_controls(&plugin.alias, &submit.changes, None);
+            let keys = proposed.keys().cloned().collect();
             controls.extend(proposed);
-        }
+            keys
+        } else {
+            BTreeSet::new()
+        };
         if let Some(mut defaults) = self.plugin_control_defaults(plugin) {
             if matches!(&plugin.id, CanonicalPluginId::Builtin(name) if name == "dimensions") {
                 // Displayed automatic axes must be recalculated as facets arrive.
@@ -3138,15 +3194,58 @@ impl Pipeline {
                     }
                 }
             }
+            let prefix = format!("{}::", plugin.alias);
             for (key, value) in controls {
                 if let Some(current) = defaults.get_mut(&key) {
                     *current = value;
+                } else if submitted_keys.contains(&key)
+                    || self
+                        .unlisted_submitted_keys
+                        .contains(&format!("{prefix}{key}"))
+                {
+                    defaults.insert(key, value);
                 }
             }
             defaults
         } else {
             controls
         }
+    }
+
+    /// Current unqualified controls for `plugin`, including any in-flight or
+    /// queued submits so action queries/executions see pending edits immediately.
+    pub(crate) fn effective_plugin_controls(&self, plugin: &Plugin) -> ControlValues {
+        let mut controls = self.current_plugin_controls(plugin, None);
+        let mut overlay = |submit: &Submit| {
+            if submit.alias == plugin.alias.as_str() {
+                let (proposed, _) = strip_plugin_controls(&plugin.alias, &submit.changes, None);
+                controls.extend(proposed);
+            }
+        };
+        if let Some(submit) = self
+            .pending_layout
+            .as_ref()
+            .and_then(|work| work.submit.as_ref())
+        {
+            overlay(submit);
+        }
+        for submit in &self.submits {
+            overlay(submit);
+        }
+        controls
+    }
+
+    pub(crate) fn action_plugin_controls(&self) -> BTreeMap<String, ControlValues> {
+        self.plugins
+            .values()
+            .filter(|plugin| plugin.enabled && !plugin.manifest.actions.is_empty())
+            .map(|plugin| {
+                (
+                    plugin.id.to_string(),
+                    self.effective_plugin_controls(plugin),
+                )
+            })
+            .collect()
     }
 
     fn plugin_control_defaults(&self, plugin: &Plugin) -> Option<ControlValues> {
@@ -3671,11 +3770,13 @@ impl Pipeline {
             self.sections
                 .insert((plugin_id, pending.id.clone()), result.sections.clone());
             if let Some((plugin, _)) = self.layout_plugin(&pending.id) {
+                let prefix = format!("{}::", plugin.alias);
+                self.unlisted_submitted_keys
+                    .retain(|key| !key.starts_with(&prefix));
                 let view = self
                     .panel(&pending.id, &result, result.score_axis)
                     .ok()
                     .map(|panel| {
-                        let prefix = format!("{}::", plugin.alias);
                         panel
                             .typed
                             .walk()
@@ -9289,6 +9390,167 @@ supports_unproject = true
         assert_eq!(
             legacy_controls.get("text_plane"),
             Some(&ControlValue::Text("tsne_2d".into()))
+        );
+    }
+
+    #[test]
+    fn unlisted_submitted_controls_reach_next_layout_projection() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (mut pipeline, _ids) = camera_fixture(scratch.path(), 2, 2, ControlValues::new(), 1);
+        let mut embeddings = test_layout_plugin(
+            scratch.path(),
+            "embeddings",
+            "id = \"embeddings\"\nname = \"Embeddings\"\ndescription = \"test\"\nversion = \"0.1.0\"\n\
+             runtime = \"rust\"\nentry = \"worker\"\nhost_api = \"^1\"\ncache_version = \"1\"\n\
+             [[layouts]]\nid = \"embeddings\"\nlabel = \"Embeddings\"\n",
+        );
+        embeddings.id = CanonicalPluginId::Builtin("embeddings".into());
+        let alias = embeddings.alias.clone();
+        let plugin_key = embeddings.id.to_string();
+        pipeline
+            .plugins
+            .insert(plugin_key.clone(), embeddings.clone());
+        pipeline.values.insert(
+            composer::LAYOUT.into(),
+            ControlValue::Text(format!("{alias}::embeddings")),
+        );
+        pipeline.sections.insert(
+            (plugin_key, format!("{alias}::embeddings")),
+            vec![serde_json::json!({
+                "id": "axes",
+                "label": "Axes",
+                "children": [
+                    {"kind": "text", "id": "text_axis_x_pos", "label": "X+", "value": "forest"}
+                ]
+            })],
+        );
+
+        let mut req = pipeline.request.clone();
+        req.submit_seq = 1;
+        req.activated = None;
+        req.control_values.insert(
+            format!("{alias}::text_axis_x_exclude"),
+            ControlValue::Text("sample.png".into()),
+        );
+        pipeline.update_request(req).unwrap();
+
+        let controls = pipeline.current_plugin_controls(&embeddings, None);
+        assert_eq!(
+            controls.get("text_axis_x_exclude"),
+            Some(&ControlValue::Text("sample.png".into()))
+        );
+
+        // Clearing unlisted keys (as when the exclude widget disappears) and then
+        // re-submitting the same value must still forward it to the plugin.
+        let prefix = format!("{alias}::");
+        pipeline
+            .unlisted_submitted_keys
+            .retain(|key| !key.starts_with(&prefix));
+        assert!(!pipeline
+            .current_plugin_controls(&embeddings, None)
+            .contains_key("text_axis_x_exclude"));
+
+        let mut req2 = pipeline.request.clone();
+        req2.submit_seq = 2;
+        req2.activated = None;
+        req2.control_values = ControlValues::from([(
+            format!("{alias}::text_axis_x_exclude"),
+            ControlValue::Text("sample.png".into()),
+        )]);
+        pipeline.update_request(req2).unwrap();
+        assert_eq!(
+            pipeline
+                .current_plugin_controls(&embeddings, None)
+                .get("text_axis_x_exclude"),
+            Some(&ControlValue::Text("sample.png".into()))
+        );
+    }
+
+    #[test]
+    fn control_patches_defer_settlement_merge_keys_and_surface_in_effective_controls() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (mut pipeline, _ids) = camera_fixture(scratch.path(), 2, 2, ControlValues::new(), 1);
+        let mut embeddings = test_layout_plugin(
+            scratch.path(),
+            "embeddings",
+            "id = \"embeddings\"\nname = \"Embeddings\"\ndescription = \"test\"\nversion = \"0.1.0\"\n\
+             runtime = \"rust\"\nentry = \"worker\"\nhost_api = \"^1\"\ncache_version = \"1\"\n\
+             [[layouts]]\nid = \"embeddings\"\nlabel = \"Embeddings\"\n",
+        );
+        embeddings.id = CanonicalPluginId::Builtin("embeddings".into());
+        let alias = embeddings.alias.clone();
+        let plugin_key = embeddings.id.to_string();
+        pipeline
+            .plugins
+            .insert(plugin_key.clone(), embeddings.clone());
+        pipeline.values.insert(
+            composer::LAYOUT.into(),
+            ControlValue::Text(format!("{alias}::embeddings")),
+        );
+        pipeline.sections.insert(
+            (plugin_key, format!("{alias}::embeddings")),
+            vec![serde_json::json!({
+                "id": "axes",
+                "label": "Axes",
+                "children": [
+                    {"kind": "text", "id": "text_axis_x_pos", "label": "X+", "value": "forest"},
+                    {"kind": "text", "id": "text_axis_y_pos", "label": "Y+", "value": "old.png"}
+                ]
+            })],
+        );
+
+        // First patch updates Y+ and must NOT bump applied_submit before layout completes.
+        let mut req1 = pipeline.request.clone();
+        req1.submit_seq = 1;
+        req1.activated = None;
+        req1.control_patch = ControlValues::from([(
+            format!("{alias}::text_axis_y_pos"),
+            ControlValue::Text("old.png, new.png".into()),
+        )]);
+        pipeline.update_request(req1).unwrap();
+        assert_eq!(pipeline.published_submit(), 0);
+        assert_eq!(
+            pipeline
+                .effective_plugin_controls(&embeddings)
+                .get("text_axis_y_pos"),
+            Some(&ControlValue::Text("old.png, new.png".into()))
+        );
+
+        // Second patch sets an unlisted X exclude while sending a stale Y+ in control_values.
+        // Only control_patch merges, so Y+ is preserved and both keys appear in effective controls.
+        let mut req2 = pipeline.request.clone();
+        req2.submit_seq = 2;
+        req2.activated = None;
+        req2.control_values = ControlValues::from([(
+            format!("{alias}::text_axis_y_pos"),
+            ControlValue::Text("old.png".into()),
+        )]);
+        req2.control_patch = ControlValues::from([(
+            format!("{alias}::text_axis_x_exclude"),
+            ControlValue::Text("a.png".into()),
+        )]);
+        pipeline.update_request(req2).unwrap();
+        assert_eq!(pipeline.published_submit(), 0);
+
+        let effective = pipeline.effective_plugin_controls(&embeddings);
+        assert_eq!(
+            effective.get("text_axis_y_pos"),
+            Some(&ControlValue::Text("old.png, new.png".into()))
+        );
+        assert_eq!(
+            effective.get("text_axis_x_exclude"),
+            Some(&ControlValue::Text("a.png".into()))
+        );
+
+        let queued = pipeline.submits.front().expect("deferred patch queued");
+        let projected = pipeline.current_plugin_controls(&embeddings, Some(queued));
+        assert_eq!(
+            projected.get("text_axis_y_pos"),
+            Some(&ControlValue::Text("old.png, new.png".into()))
+        );
+        assert_eq!(
+            projected.get("text_axis_x_exclude"),
+            Some(&ControlValue::Text("a.png".into()))
         );
     }
 }

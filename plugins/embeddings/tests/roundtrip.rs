@@ -55,6 +55,7 @@ impl Session {
                 "enricher",
                 "layout",
                 "layout_unproject",
+                "action",
                 "resource_pause",
                 "resource_reclaim",
             ]

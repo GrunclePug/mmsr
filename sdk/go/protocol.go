@@ -729,6 +729,7 @@ type ActionDescriptor struct {
 	DynamicState bool           `json:"dynamic_state"`
 	Value        *string        `json:"value,omitempty"`
 	Disabled     bool           `json:"disabled"`
+	Hidden       bool           `json:"hidden,omitempty"`
 }
 
 type ActionListResult struct {
@@ -736,7 +737,11 @@ type ActionListResult struct {
 }
 
 type ActionStateParams struct {
-	ItemKey string `json:"item_key"`
+	ItemKey        string         `json:"item_key"`
+	Session        *uint64        `json:"session,omitempty"`
+	ItemID         *uint64        `json:"item_id,omitempty"`
+	ActiveLayoutID *string        `json:"active_layout_id,omitempty"`
+	ControlValues  map[string]any `json:"control_values,omitempty"`
 }
 
 type ActionJobState struct {
@@ -759,18 +764,24 @@ type TypedEffect struct {
 	IsError     bool            `json:"is_error,omitempty"`
 	JobID       string          `json:"job_id,omitempty"`
 	State       *ActionJobState `json:"state,omitempty"`
+	LayoutID    string          `json:"layout_id,omitempty"`
+	Values      map[string]any  `json:"values,omitempty"`
 }
 
 type ActionExecuteParams struct {
-	ActionID          string        `json:"action_id"`
-	JobID             string        `json:"job_id"`
-	ItemKeys          []string      `json:"item_keys"`
-	IngestIDs         []*uint64     `json:"ingest_ids,omitempty"`
-	CurrentEntries    []SourceEntry `json:"current_entries"`
-	DownloadDirectory *string       `json:"download_directory,omitempty"`
-	Value             any           `json:"value,omitempty"`
-	SessionID         *string       `json:"session_id,omitempty"`
-	SpacePosition     *[3]float32   `json:"space_position,omitempty"`
+	ActionID          string         `json:"action_id"`
+	JobID             string         `json:"job_id"`
+	ItemKeys          []string       `json:"item_keys"`
+	IngestIDs         []*uint64      `json:"ingest_ids,omitempty"`
+	CurrentEntries    []SourceEntry  `json:"current_entries"`
+	DownloadDirectory *string        `json:"download_directory,omitempty"`
+	Value             any            `json:"value,omitempty"`
+	SessionID         *string        `json:"session_id,omitempty"`
+	Session           *uint64        `json:"session,omitempty"`
+	ItemIDs           []uint64       `json:"item_ids,omitempty"`
+	ActiveLayoutID    *string        `json:"active_layout_id,omitempty"`
+	ControlValues     map[string]any `json:"control_values,omitempty"`
+	SpacePosition     *[3]float32    `json:"space_position,omitempty"`
 }
 
 type ActionExecuteResult struct {

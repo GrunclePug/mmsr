@@ -813,11 +813,24 @@ pub struct ActionUpdate {
     pub state: ActionJobState,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ActionStateParams {
     pub item_key: ItemKey,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ingest_id: Option<u64>,
+    /// Numeric session identifier matching `LayoutProjectParams::session`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<u64>,
+    /// Numeric catalog item identifier matching `LayoutProjectParams::item_ids`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_id: Option<u64>,
+    /// Active qualified layout identifier in this session, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_layout_id: Option<String>,
+    /// Current unqualified control values for this plugin in the session,
+    /// including pending layout submits.
+    #[serde(default, skip_serializing_if = "ControlValues::is_empty")]
+    pub control_values: ControlValues,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -837,6 +850,19 @@ pub struct ActionExecuteParams {
     /// Active session identifier when executed from a live session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    /// Numeric session identifier matching `LayoutProjectParams::session`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<u64>,
+    /// Numeric catalog item identifiers corresponding to `item_keys`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub item_ids: Vec<u64>,
+    /// Active qualified layout identifier in this session, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_layout_id: Option<String>,
+    /// Current unqualified control values for this plugin in the session,
+    /// including pending layout submits.
+    #[serde(default, skip_serializing_if = "ControlValues::is_empty")]
+    pub control_values: ControlValues,
     /// Optional 3D cube-space position when invoked from a space-scoped action.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub space_position: Option<[f32; 3]>,

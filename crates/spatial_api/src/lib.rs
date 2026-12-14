@@ -384,6 +384,11 @@ pub struct ProjectionRequest {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<SourceEntry>,
     pub control_values: ControlValues,
+    /// Targeted plugin control updates (e.g. from `TypedEffect::PatchLayoutControls`).
+    /// When non-empty, the host merges only these keys into the active layout as a
+    /// deferred submit instead of overwriting unrelated controls from `control_values`.
+    #[serde(default, skip_serializing_if = "ControlValues::is_empty")]
+    pub control_patch: ControlValues,
     pub activated: Option<String>,
     pub offset: usize,
     pub limit: usize,
@@ -430,6 +435,11 @@ impl ProjectionRequest {
     pub fn with_controls(mut self, values: ControlValues, activated: Option<String>) -> Self {
         self.control_values = values;
         self.activated = activated;
+        self
+    }
+
+    pub fn with_control_patch(mut self, patch: ControlValues) -> Self {
+        self.control_patch = patch;
         self
     }
 

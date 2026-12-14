@@ -2841,3 +2841,178 @@ fn unprojection_rejects_offsets_from_dropped_manifold_axes() {
     }
     fixture.session.finish();
 }
+
+#[test]
+fn right_click_axis_actions_toggle_exclusions_and_examples_over_rpc() {
+    let mut fixture = Fixture::start(&ALL);
+
+    // Static catalog advertises all 9 actions, all hidden until an active axis reveals them.
+    let list_id = fixture.id();
+    fixture
+        .session
+        .send_request(list_id, ACTION_LIST, json!({}));
+    let list: ActionListResult = fixture.session.result(list_id);
+    assert_eq!(list.actions.len(), 9);
+    assert!(list.actions.iter().all(|action| action.hidden));
+
+    let item1_key = format!("fs:{}", fixture.paths[0]);
+    let item2_key = format!("fs:{}", fixture.paths[1]);
+
+    // Default manifold layout keeps all axis actions hidden.
+    let _default_frame = fixture.project(ITEMS, json!({"sampler": "tsne"}), false);
+    let state_id = fixture.id();
+    fixture.session.send_request(
+        state_id,
+        ACTION_STATE,
+        json!({
+            "item_key": &item2_key,
+            "item_id": 2,
+            "active_layout_id": "embeddings",
+        }),
+    );
+    let state_default: ActionListResult = fixture.session.result(state_id);
+    assert!(state_default.actions.iter().all(|action| action.hidden));
+
+    // Activate X as Text ("east") and Y as Examples ("01.png").
+    let controls = json!({
+        "text_axis_x_source": "text",
+        "text_axis_x_pos": "east",
+        "text_axis_y_source": "exemplar",
+        "text_axis_y_pos": "01.png",
+        "even_grid": false,
+        "scale": 1.0,
+    });
+    let before = fixture.project(ITEMS, controls, false);
+    // Exclusion field stays hidden in the panel while empty.
+    assert!(widget(&before, "text_axis_x_exclude").is_none());
+
+    // Live state reveals only X exclusion and Y example toggles.
+    let state_id = fixture.id();
+    fixture.session.send_request(
+        state_id,
+        ACTION_STATE,
+        json!({
+            "item_key": &item2_key,
+            "item_id": 2,
+            "active_layout_id": "embeddings",
+        }),
+    );
+    let state: ActionListResult = fixture.session.result(state_id);
+    let visible: Vec<&str> = state
+        .actions
+        .iter()
+        .filter(|action| !action.hidden)
+        .map(|action| action.id.as_str())
+        .collect();
+    assert_eq!(
+        visible,
+        ["exclude_axis_x", "example_axis_y_pos", "example_axis_y_neg"]
+    );
+    let exclude_desc = state
+        .actions
+        .iter()
+        .find(|action| action.id == "exclude_axis_x")
+        .unwrap();
+    assert_eq!(exclude_desc.value.as_deref(), Some("false"));
+
+    // Execute Exclude from X on item 2 -> emits PatchLayoutControls with "01.png".
+    let exec_id = fixture.id();
+    fixture.session.send_request(
+        exec_id,
+        ACTION_EXECUTE,
+        json!({
+            "action_id": "exclude_axis_x",
+            "job_id": "job-exclude-1",
+            "item_keys": [&item2_key],
+            "item_ids": [2],
+            "active_layout_id": "embeddings",
+        }),
+    );
+    let exec_res: ActionExecuteResult = fixture.session.result(exec_id);
+    let patch_values = match &exec_res.effects[0] {
+        spatial_sdk::api::TypedEffect::PatchLayoutControls { layout_id, values } => {
+            assert_eq!(layout_id, "embeddings");
+            values.clone()
+        }
+        other => panic!("expected PatchLayoutControls, got {other:?}"),
+    };
+    assert_eq!(
+        patch_values.get("text_axis_x_exclude"),
+        Some(&spatial_sdk::api::ControlValue::Text("01.png".to_owned()))
+    );
+
+    // Apply the patch to the next layout projection -> panel reveals exclusion field
+    // and orthogonalizes X against item 2's embedding.
+    let after = fixture.project(
+        ITEMS,
+        json!({
+            "text_axis_x_source": "text",
+            "text_axis_x_pos": "east",
+            "text_axis_x_exclude": "01.png",
+            "text_axis_y_source": "exemplar",
+            "text_axis_y_pos": "01.png",
+            "even_grid": false,
+            "scale": 1.0,
+        }),
+        false,
+    );
+    assert_eq!(
+        widget(&after, "text_axis_x_exclude").unwrap()["value"],
+        "01.png"
+    );
+    assert!(
+        after.points[1].position[0] < before.points[1].position[0] - 0.1,
+        "excluding item 2 should drop its X coordinate: before={} after={}",
+        before.points[1].position[0],
+        after.points[1].position[0],
+    );
+
+    // Live state now reports exclude_axis_x as checked for item 2.
+    let state_after_id = fixture.id();
+    fixture.session.send_request(
+        state_after_id,
+        ACTION_STATE,
+        json!({
+            "item_key": &item2_key,
+            "item_id": 2,
+            "active_layout_id": "embeddings",
+        }),
+    );
+    let state_after: ActionListResult = fixture.session.result(state_after_id);
+    let exclude_after = state_after
+        .actions
+        .iter()
+        .find(|action| action.id == "exclude_axis_x")
+        .unwrap();
+    assert!(!exclude_after.hidden);
+    assert_eq!(exclude_after.value.as_deref(), Some("true"));
+
+    // Executing example_axis_y_pos on item 1 appends "00.png" to "01.png".
+    let exec_ex_id = fixture.id();
+    fixture.session.send_request(
+        exec_ex_id,
+        ACTION_EXECUTE,
+        json!({
+            "action_id": "example_axis_y_pos",
+            "job_id": "job-example-1",
+            "item_keys": [&item1_key],
+            "item_ids": [1],
+            "active_layout_id": "embeddings",
+        }),
+    );
+    let exec_ex_res: ActionExecuteResult = fixture.session.result(exec_ex_id);
+    match &exec_ex_res.effects[0] {
+        spatial_sdk::api::TypedEffect::PatchLayoutControls { layout_id, values } => {
+            assert_eq!(layout_id, "embeddings");
+            assert_eq!(
+                values.get("text_axis_y_pos"),
+                Some(&spatial_sdk::api::ControlValue::Text(
+                    "01.png, 00.png".to_owned()
+                ))
+            );
+        }
+        other => panic!("expected PatchLayoutControls, got {other:?}"),
+    }
+
+    fixture.session.finish();
+}

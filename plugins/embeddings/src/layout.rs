@@ -12,10 +12,10 @@ use spatial_plugin_protocol::{
     ScoreAxisPolicy, UnprojectAxisPole, UnprojectEmbeddingResult, UnprojectNeighbor,
     MAX_UNPROJECT_K,
 };
-use spatial_sdk::api::{PanelLayoutHint, ProjectionPoint, StatLine};
+use spatial_sdk::api::{ControlValue, ControlValues, PanelLayoutHint, ProjectionPoint, StatLine};
 use spatial_sdk::{rpc_failure, AttachmentMap, CancelToken, LayoutHandler, PluginContext, Result};
 
-use crate::exemplar::{summarize, ExemplarAxis};
+use crate::exemplar::{orthogonalize_direction, summarize, ExampleIndex, ExemplarAxis};
 #[cfg(unix)]
 use crate::fitting::{self, Examples, Fitter};
 use crate::grid;
@@ -23,7 +23,7 @@ use crate::grid;
 use crate::manifold::Manifolds;
 use crate::manifold::{world_coordinates, Manifold};
 use crate::modality::{self, KindCounts, ModalityAligner, ModalityCalibration};
-use crate::panel::{Axis, Controls, Note, SearchMode};
+use crate::panel::{suppress_legacy_controls, Axis, Backend, Controls, Note, SearchMode};
 use crate::spaces::{retain_recent_mixes, SpaceMix};
 use crate::store::{distinct_space, lock_cancellable, similarity, MediaKind, Space, Vector};
 use crate::{Embeddings, Runtime};
@@ -75,10 +75,19 @@ impl LayoutState {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SessionAxisSnapshot {
+    pub dimensions: usize,
+    pub place: bool,
+    pub axes: [Axis; 3],
+    pub view_item_ids: Vec<u64>,
+}
+
 #[derive(Clone, Default)]
 struct SessionControls {
     scale: Option<SessionScaleState>,
     suppressed_legacy_controls: BTreeMap<String, String>,
+    last_axes: Option<SessionAxisSnapshot>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -592,6 +601,64 @@ fn project(
         cancel,
         superseded: Some(&query_token),
     };
+    struct ExcludedItem {
+        id: u64,
+        kind: MediaKind,
+        #[cfg(unix)]
+        path: Option<crate::store::SearchPath>,
+        vector: Arc<Vector>,
+    }
+    let mut exclusions: [Option<std::result::Result<Vec<ExcludedItem>, String>>; 3] =
+        Default::default();
+    if provisional.active_axes().iter().any(|axis| {
+        matches!(
+            axis,
+            Axis::Text {
+                negative,
+                positive,
+                exclude,
+            } if !exclude.is_empty() && (!negative.is_empty() || !positive.is_empty())
+        )
+    }) {
+        let store = runtime.store.lock().unwrap();
+        let index = ExampleIndex::from_optional(store.items.iter().filter_map(|(id, item)| {
+            item.vector.as_ref()?;
+            #[cfg(unix)]
+            let path = item.search_path.as_ref().map(|p| p.path.as_str());
+            #[cfg(not(unix))]
+            let path = None;
+            Some((*id, path))
+        }));
+        let view: std::collections::BTreeSet<_> = params.item_ids.iter().copied().collect();
+        for (axis_idx, axis) in provisional.active_axes().iter().enumerate() {
+            let Axis::Text {
+                negative,
+                positive,
+                exclude,
+            } = axis
+            else {
+                continue;
+            };
+            if exclude.is_empty() || (negative.is_empty() && positive.is_empty()) {
+                continue;
+            }
+            exclusions[axis_idx] =
+                Some(index.resolve(exclude, |id| view.contains(&id)).map(|ids| {
+                    ids.into_iter()
+                        .filter_map(|id| {
+                            let item = store.items.get(&id)?;
+                            Some(ExcludedItem {
+                                id,
+                                kind: item.kind,
+                                #[cfg(unix)]
+                                path: item.search_path.clone(),
+                                vector: item.vector.clone()?,
+                            })
+                        })
+                        .collect()
+                }));
+        }
+    }
     #[cfg(unix)]
     let mut examples = Examples::find(runtime, provisional.active_axes(), &params.item_ids);
     #[cfg(unix)]
@@ -599,6 +666,13 @@ fn project(
         // A fit belongs to a catalog in one space, and so does its frame.
         params.catalog_id.push('\u{1f}');
         params.catalog_id.push_str(&mix.space().id);
+        let extra_exclusions: Vec<_> = exclusions
+            .iter()
+            .flatten()
+            .flatten()
+            .flat_map(|items| items.iter())
+            .filter_map(|item| Some((item.id, item.path.clone()?, Arc::clone(&item.vector))))
+            .collect();
         let vectors = match fitting::mix_vectors(
             runtime,
             &scope,
@@ -606,6 +680,7 @@ fn project(
             &groups,
             &search_paths,
             &examples,
+            &extra_exclusions,
             deadline,
         ) {
             Ok(vectors) => vectors,
@@ -632,6 +707,13 @@ fn project(
             }
         }
         examples.replace_vectors(&vectors);
+        for axis_items in exclusions.iter_mut().flatten().flatten() {
+            for item in axis_items {
+                if let Some(Ok(vector)) = vectors.get(&item.id) {
+                    item.vector = Arc::clone(vector);
+                }
+            }
+        }
     }
     #[cfg(unix)]
     let native_poles = if provisional.instruction.is_empty() {
@@ -985,17 +1067,106 @@ fn project(
     } else {
         fit.as_ref().and_then(|fit| fit.aligner.as_ref())
     };
-    let cohort: Cohort = if controls.balance_media {
-        if let Some(aligner) = active_aligner {
-            aligner.apply_cohort(&raw_cohort, &kinds)
-        } else if manifold_only || fit.is_some() {
-            raw_cohort.clone()
-        } else {
-            modality::align_modality_cohort(&raw_cohort, &kinds)
-        }
+    let fallback_aligner =
+        (controls.balance_media && active_aligner.is_none() && !manifold_only && fit.is_none())
+            .then(|| ModalityAligner::fit(&raw_cohort, &kinds))
+            .flatten();
+    let effective_aligner = if controls.balance_media {
+        active_aligner
+            .map(Arc::as_ref)
+            .or(fallback_aligner.as_ref())
     } else {
-        raw_cohort.clone()
+        None
     };
+    let cohort: Cohort = match effective_aligner {
+        Some(aligner) => aligner.apply_cohort(&raw_cohort, &kinds),
+        None => raw_cohort.clone(),
+    };
+    let mut orthogonal_axes: [Option<OrthogonalAxis>; 3] = Default::default();
+    if let Some(space) = selected_space.as_ref() {
+        for (axis_idx, exclusion) in exclusions.iter().enumerate() {
+            if axis_idx >= controls.active_axes().len() {
+                continue;
+            }
+            let Some(exclusion) = exclusion else {
+                continue;
+            };
+            let Axis::Text {
+                negative, positive, ..
+            } = &controls.axes[axis_idx]
+            else {
+                continue;
+            };
+            match exclusion {
+                Ok(items) => {
+                    let mut raw = vec![0.0_f64; space.dim];
+                    let mut has_pole = false;
+                    let mut space_mismatch = false;
+                    if let Some(pos_vec) = lookup(positive) {
+                        if pos_vec.space == *space {
+                            for (dst, &v) in raw.iter_mut().zip(&pos_vec.values) {
+                                *dst += f64::from(v);
+                            }
+                            has_pole = true;
+                        } else {
+                            space_mismatch = true;
+                        }
+                    }
+                    if let Some(neg_vec) = lookup(negative) {
+                        if neg_vec.space == *space {
+                            for (dst, &v) in raw.iter_mut().zip(&neg_vec.values) {
+                                *dst -= f64::from(v);
+                            }
+                            has_pole = true;
+                        } else {
+                            space_mismatch = true;
+                        }
+                    }
+                    if space_mismatch {
+                        controls.axis_notes[axis_idx] = Some(
+                            "Text axis uses another embedding space than the current layout."
+                                .into(),
+                        );
+                    }
+                    if !has_pole {
+                        continue;
+                    }
+                    let aligned_vecs: Vec<Arc<Vector>> = items
+                        .iter()
+                        .filter(|item| item.vector.space == *space)
+                        .map(|item| match effective_aligner {
+                            Some(aligner) => aligner.apply_vector(&item.vector, item.kind),
+                            None => Arc::clone(&item.vector),
+                        })
+                        .collect();
+                    if aligned_vecs.is_empty() {
+                        if !items.is_empty() {
+                            controls.axis_notes[axis_idx] =
+                                Some("Excluded items belong to another embedding space.".into());
+                        }
+                        continue;
+                    }
+                    let slices: Vec<&[f32]> =
+                        aligned_vecs.iter().map(|v| v.values.as_slice()).collect();
+                    match orthogonalize_direction(&raw, &slices) {
+                        Some(direction) => {
+                            orthogonal_axes[axis_idx] = Some(OrthogonalAxis {
+                                space: space.clone(),
+                                direction,
+                            });
+                        }
+                        None => {
+                            controls.axis_notes[axis_idx] =
+                                Some("Excluded items cancel out this axis.".into());
+                        }
+                    }
+                }
+                Err(error) => {
+                    controls.axis_notes[axis_idx] = Some(error.clone());
+                }
+            }
+        }
+    }
     for (space, items) in groups {
         unmapped.extend(
             items
@@ -1011,6 +1182,7 @@ fn project(
         placed_search,
         native_poles.as_ref().map(|_| single_poles.as_slice()),
         &exemplars,
+        &orthogonal_axes,
     );
     if let Some(poles) = &native_poles {
         result.frame_id.push_str("-native");
@@ -1113,6 +1285,12 @@ fn project(
         let mut hash = DefaultHasher::new();
         for axis in exemplars.iter().flatten() {
             for value in &axis.direction {
+                value.to_bits().hash(&mut hash);
+            }
+        }
+        for orth in orthogonal_axes.iter().flatten() {
+            orth.space.id.hash(&mut hash);
+            for value in &orth.direction {
                 value.to_bits().hash(&mut hash);
             }
         }
@@ -1324,6 +1502,12 @@ fn project(
         query_token.check()
     })?;
     if params.offset == 0 {
+        session.last_axes = Some(SessionAxisSnapshot {
+            dimensions: controls.dimensions,
+            place: controls.place,
+            axes: controls.axes.clone(),
+            view_item_ids: params.item_ids.clone(),
+        });
         layout.remember_controls(params.session, session);
     }
     let Some(mut cached_frame) = cached_frame else {
@@ -1663,6 +1847,99 @@ impl Fitted {
 }
 
 impl LayoutState {
+    #[cfg(test)]
+    pub(crate) fn set_session_axes_for_test(
+        &mut self,
+        session: u64,
+        snapshot: SessionAxisSnapshot,
+    ) {
+        let mut controls = self.session_controls(session);
+        controls.last_axes = Some(snapshot);
+        self.remember_controls(session, controls);
+    }
+
+    pub(crate) fn resolve_session_axes(
+        &self,
+        session: Option<u64>,
+        control_values: &ControlValues,
+    ) -> Option<SessionAxisSnapshot> {
+        let session_controls = match session {
+            Some(session) => self
+                .sessions
+                .iter()
+                .find(|(id, _)| *id == session)
+                .map(|(_, controls)| controls),
+            None => self.sessions.front().map(|(_, controls)| controls),
+        };
+        if !control_values.is_empty() {
+            let mut values = control_values.clone();
+            let mut suppressed = session_controls
+                .map(|controls| controls.suppressed_legacy_controls.clone())
+                .unwrap_or_default();
+            suppress_legacy_controls(&mut values, None, &mut suppressed);
+            let controls = Controls::read(&values, None, &Backend::default());
+            return Some(SessionAxisSnapshot {
+                dimensions: controls.dimensions,
+                place: controls.place,
+                axes: controls.axes,
+                view_item_ids: session_controls
+                    .and_then(|controls| controls.last_axes.as_ref())
+                    .map(|axes| axes.view_item_ids.clone())
+                    .unwrap_or_default(),
+            });
+        }
+        session_controls.and_then(|controls| controls.last_axes.clone())
+    }
+
+    /// Updates cached `last_axes` optimistically after an action emits a patch so
+    /// back-to-back calls without host-forwarded `control_values` compose cleanly.
+    pub(crate) fn apply_optimistic_patch(&mut self, session: Option<u64>, values: &ControlValues) {
+        let entry = match session {
+            Some(session) => self.sessions.iter_mut().find(|(id, _)| *id == session),
+            None => self.sessions.front_mut(),
+        };
+        let Some((_, controls)) = entry else {
+            return;
+        };
+        let Some(axes) = controls.last_axes.as_mut() else {
+            return;
+        };
+        for (idx, letter) in ['x', 'y', 'z'].into_iter().enumerate() {
+            let text_for = |part: &str| {
+                values
+                    .get(&format!("text_axis_{letter}_{part}"))
+                    .map(ControlValue::as_text)
+                    .map(|text| text.trim().to_owned())
+            };
+            match &mut axes.axes[idx] {
+                Axis::Text {
+                    negative,
+                    positive,
+                    exclude,
+                } => {
+                    if let Some(v) = text_for("exclude") {
+                        *exclude = v;
+                    }
+                    if let Some(v) = text_for("pos") {
+                        *positive = v;
+                    }
+                    if let Some(v) = text_for("neg") {
+                        *negative = v;
+                    }
+                }
+                Axis::Exemplar { negative, positive } => {
+                    if let Some(v) = text_for("pos") {
+                        *positive = v;
+                    }
+                    if let Some(v) = text_for("neg") {
+                        *negative = v;
+                    }
+                }
+                Axis::Pc(_) => {}
+            }
+        }
+    }
+
     fn session_controls(&self, session: u64) -> SessionControls {
         self.sessions
             .iter()
@@ -1850,6 +2127,11 @@ fn apply_manifold(position: &mut [f64; 3], coords: [f64; 3], slots: [Option<u8>;
     }
 }
 
+struct OrthogonalAxis {
+    space: Space,
+    direction: Vec<f64>,
+}
+
 struct ProjectionAxes<'a> {
     frame: Option<&'a PcaFrame>,
     source: [ProjectionAxis<'a>; 3],
@@ -1864,6 +2146,7 @@ enum ProjectionAxis<'a> {
         negative: Option<&'a Vector>,
         positive: Option<&'a Vector>,
         native: Option<(usize, f32)>,
+        orthogonal: Option<&'a OrthogonalAxis>,
     },
     Exemplar(&'a ExemplarAxis),
     Unset,
@@ -1877,6 +2160,7 @@ impl<'a> ProjectionAxes<'a> {
         place: bool,
         single_poles: Option<&[String]>,
         exemplars: &'a [Option<Arc<ExemplarAxis>>; 3],
+        orthogonal_axes: &'a [Option<OrthogonalAxis>; 3],
     ) -> Self {
         let mut labels = [None, None, None];
         let mut poles = [None, None, None];
@@ -1899,20 +2183,29 @@ impl<'a> ProjectionAxes<'a> {
                 return ProjectionAxis::Pc(pc);
             }
             match &controls.axes[index] {
-                Axis::Text { negative, positive }
-                    if !negative.is_empty() || !positive.is_empty() =>
-                {
-                    let native = match (negative.is_empty(), positive.is_empty()) {
-                        (false, true) => Some((negative, -1.0)),
-                        (true, false) => Some((positive, 1.0)),
-                        _ => None,
-                    }
-                    .and_then(|(text, sign)| {
-                        let index = single_poles?.iter().position(|pole| pole == text)?;
-                        Some((index, sign))
-                    });
+                Axis::Text {
+                    negative, positive, ..
+                } if !negative.is_empty() || !positive.is_empty() => {
+                    let orthogonal = orthogonal_axes[index].as_ref();
+                    let native = if orthogonal.is_some() {
+                        None
+                    } else {
+                        match (negative.is_empty(), positive.is_empty()) {
+                            (false, true) => Some((negative, -1.0)),
+                            (true, false) => Some((positive, 1.0)),
+                            _ => None,
+                        }
+                        .and_then(|(text, sign)| {
+                            let index = single_poles?.iter().position(|pole| pole == text)?;
+                            Some((index, sign))
+                        })
+                    };
                     let [negative_vector, positive_vector] = [lookup(negative), lookup(positive)];
-                    if native.is_none() && negative_vector.is_none() && positive_vector.is_none() {
+                    if orthogonal.is_none()
+                        && native.is_none()
+                        && negative_vector.is_none()
+                        && positive_vector.is_none()
+                    {
                         return ProjectionAxis::Unset;
                     }
                     labels[index] = Some(match (negative.is_empty(), positive.is_empty()) {
@@ -1926,6 +2219,7 @@ impl<'a> ProjectionAxes<'a> {
                         negative: negative_vector,
                         positive: positive_vector,
                         native,
+                        orthogonal,
                     }
                 }
                 Axis::Exemplar { negative, positive } => match &exemplars[index] {
@@ -1979,21 +2273,36 @@ impl<'a> ProjectionAxes<'a> {
                 negative,
                 positive,
                 native,
-            } => match native {
-                Some((index, sign)) => native_row
-                    .map(|row| row[index])
-                    .or_else(|| {
-                        let pole = positive.or(negative)?;
-                        vector.cosine(pole).map(similarity)
-                    })
-                    .map(|score| f64::from(sign * score)),
-                None => {
-                    let score = |text: Option<&Vector>| {
-                        text.and_then(|text| vector.cosine(text)).unwrap_or(0.0)
-                    };
-                    Some(f64::from(score(positive)) - f64::from(score(negative)))
+                orthogonal,
+            } => {
+                if let Some(orth) = orthogonal {
+                    if vector.space != orth.space || vector.values.len() != orth.direction.len() {
+                        return Some(0.0);
+                    }
+                    return Some(
+                        orth.direction
+                            .iter()
+                            .zip(&vector.values)
+                            .map(|(dir, &value)| dir * f64::from(value))
+                            .sum(),
+                    );
                 }
-            },
+                match native {
+                    Some((index, sign)) => native_row
+                        .map(|row| row[index])
+                        .or_else(|| {
+                            let pole = positive.or(negative)?;
+                            vector.cosine(pole).map(similarity)
+                        })
+                        .map(|score| f64::from(sign * score)),
+                    None => {
+                        let score = |text: Option<&Vector>| {
+                            text.and_then(|text| vector.cosine(text)).unwrap_or(0.0)
+                        };
+                        Some(f64::from(score(positive)) - f64::from(score(negative)))
+                    }
+                }
+            }
             ProjectionAxis::Exemplar(axis) => Some(axis.raw(vector)),
             ProjectionAxis::Unset => None,
         }))
@@ -2203,6 +2512,7 @@ fn build_cached_embedding_frame(
                 negative,
                 positive,
                 native,
+                orthogonal,
             } => {
                 let (neg_text, pos_text) = poles[axis]
                     .as_ref()
@@ -2210,7 +2520,19 @@ fn build_cached_embedding_frame(
                     .unwrap_or_default();
                 uses_cube_extent_hull |= calibration[axis].extent > 0.0;
                 let norm_divisor = calibration[axis].half_width(controls.scale);
-                if let Some((_, sign)) = native {
+                if let Some(orth) = orthogonal.filter(|orth| orth.space == space) {
+                    axis_poles.push(AxisPoleSpec {
+                        axis: axis as u8,
+                        negative: neg_text,
+                        positive: pos_text,
+                        norm_divisor,
+                    });
+                    AxisInverseSpec::TextLinear {
+                        vector: orth.direction.clone(),
+                        mean_bias: calibration[axis].mean,
+                        factor: calibration[axis].gain(controls.scale),
+                    }
+                } else if let Some((_, sign)) = native {
                     approximate_axes = true;
                     let sign_f64 = f64::from(sign);
                     let prompt = if sign > 0.0 {
@@ -3002,6 +3324,7 @@ mod tests {
     use crate::panel::Backend;
 
     const NO_EXEMPLARS: [Option<Arc<ExemplarAxis>>; 3] = [const { None }; 3];
+    const NO_ORTHOGONAL: [Option<OrthogonalAxis>; 3] = [const { None }; 3];
     const UNCALIBRATED: [AxisCalibration; 3] = [AxisCalibration {
         mean: 0.0,
         extent: 0.0,
@@ -3299,6 +3622,7 @@ mod tests {
                 false,
                 Some(&single_poles),
                 &NO_EXEMPLARS,
+                &NO_ORTHOGONAL,
             );
             let no_kinds = BTreeMap::new();
             let calibrate = |fitted, listed, rows| {
@@ -3458,6 +3782,7 @@ mod tests {
             true,
             Some(&single_poles),
             &NO_EXEMPLARS,
+            &NO_ORTHOGONAL,
         );
         let mut calibration = axes
             .calibrate(
@@ -3864,6 +4189,7 @@ mod tests {
             false,
             None,
             &NO_EXEMPLARS,
+            &NO_ORTHOGONAL,
         );
         let extent = uncalibrated_modal();
         let mut projected = Vec::new();
@@ -3994,7 +4320,15 @@ mod tests {
         let controls = Controls::read(&params.control_values, None, &Backend::default());
 
         // Case A: fit.is_none() (`extent = [0.0; 3]`), non-native dual-pole X + single-pole Y/Z!
-        let axes = ProjectionAxes::new(&controls, None, &lookup, false, None, &NO_EXEMPLARS);
+        let axes = ProjectionAxes::new(
+            &controls,
+            None,
+            &lookup,
+            false,
+            None,
+            &NO_EXEMPLARS,
+            &NO_ORTHOGONAL,
+        );
         let sample = Arc::new(
             Vector::normalized(space.clone(), vec![0.5, 0.1, 0.4, 0.3, 0.5, 0.45], None).unwrap(),
         );
@@ -4052,6 +4386,7 @@ mod tests {
             false,
             Some(single_poles.as_slice()),
             &NO_EXEMPLARS,
+            &NO_ORTHOGONAL,
         );
         let calibration = [AxisCalibration {
             mean: 0.6,
@@ -4161,7 +4496,15 @@ mod tests {
             spatial_sdk::api::ControlValue::Text("a2".into()),
         );
         let controls = Controls::read(&params.control_values, None, &Backend::default());
-        let axes = ProjectionAxes::new(&controls, None, &lookup, false, None, &NO_EXEMPLARS);
+        let axes = ProjectionAxes::new(
+            &controls,
+            None,
+            &lookup,
+            false,
+            None,
+            &NO_EXEMPLARS,
+            &NO_ORTHOGONAL,
+        );
         let projected: Vec<ProjectedEmbeddingItem> = cohort
             .iter()
             .map(|(id, vec)| {
@@ -4255,6 +4598,7 @@ mod tests {
             false,
             None,
             &NO_EXEMPLARS,
+            &NO_ORTHOGONAL,
         );
         let projected: Vec<ProjectedEmbeddingItem> = cohort
             .iter()
@@ -4365,7 +4709,15 @@ mod tests {
             spatial_sdk::api::ControlValue::Text("pos".into()),
         );
         let controls = Controls::read(&params.control_values, None, &Backend::default());
-        let axes = ProjectionAxes::new(&controls, None, &lookup, false, None, &NO_EXEMPLARS);
+        let axes = ProjectionAxes::new(
+            &controls,
+            None,
+            &lookup,
+            false,
+            None,
+            &NO_EXEMPLARS,
+            &NO_ORTHOGONAL,
+        );
         let sample = Arc::new(
             Vector::normalized(space.clone(), vec![0.9, 0.43589, 0.0, 0.0], None).unwrap(),
         );
@@ -4447,6 +4799,7 @@ mod tests {
             false,
             None,
             &NO_EXEMPLARS,
+            &NO_ORTHOGONAL,
         );
         let projected: Vec<ProjectedEmbeddingItem> = cohort
             .iter()
@@ -4569,6 +4922,7 @@ mod tests {
             false,
             None,
             &NO_EXEMPLARS,
+            &NO_ORTHOGONAL,
         );
         let small_scale_text_frame = build_cached_embedding_frame(
             2,
@@ -4607,5 +4961,144 @@ mod tests {
         let decoded_text: LayoutUnprojectResult =
             serde_json::from_str(&encoded_text).expect("text result must deserialize cleanly");
         assert_eq!(decoded_text.embedding.as_ref().unwrap().raw_norm, f32::MAX);
+    }
+
+    #[test]
+    fn orthogonal_text_axis_exclusion_zeros_false_positive_and_unprojects_exactly() {
+        let space = Space {
+            id: "visual".into(),
+            dim: 4,
+        };
+        let vec4 = |vals: [f32; 4]| {
+            Arc::new(Vector::normalized(space.clone(), vals.to_vec(), None).unwrap())
+        };
+        let target_prompt = vec4([1.0, 0.0, 0.0, 0.0]);
+        let false_positive = vec4([0.6, 0.8, 0.0, 0.0]);
+        let genuine_match = vec4([0.9, 0.0, 0.435_89, 0.0]);
+        let combined = vec4([0.8, 0.4, 0.447_213_6, 0.0]);
+        let unrelated = vec4([0.0, 0.0, 0.0, 1.0]);
+
+        let mut params = catalog("orth-excl", true);
+        params.control_values.insert(
+            "sampler".into(),
+            spatial_sdk::api::ControlValue::Text("pca".into()),
+        );
+        params.control_values.insert(
+            "text_axis_x_pos".into(),
+            spatial_sdk::api::ControlValue::Text("forest".into()),
+        );
+        params.control_values.insert(
+            "text_axis_x_exclude".into(),
+            spatial_sdk::api::ControlValue::Text("1".into()),
+        );
+        let controls = Controls::read(&params.control_values, None, &Backend::default());
+        // Single-pole axis with exclusion routes to cosine prompts (not native daemon scores).
+        let [native_prompts, cosine_prompts] = controls.text_axis_prompts();
+        assert!(native_prompts.is_empty());
+        assert_eq!(cosine_prompts, vec!["forest"]);
+
+        // Panel displays clearable Exclude field only when non-empty.
+        let sections = controls.sections(None, 0, None);
+        let serialized = serde_json::to_string(&sections).unwrap();
+        assert!(serialized.contains("text_axis_x_exclude"));
+
+        let mut embeddings = BTreeMap::new();
+        embeddings.insert("forest".into(), Arc::clone(&target_prompt));
+        let lookup = |text: &str| embeddings.get(text).map(Arc::as_ref);
+        let dir =
+            orthogonalize_direction(&target_prompt.to_f64(), &[false_positive.values.as_slice()])
+                .unwrap();
+        let orthogonal_axes = [
+            Some(OrthogonalAxis {
+                space: space.clone(),
+                direction: dir,
+            }),
+            None,
+            None,
+        ];
+        let axes = ProjectionAxes::new(
+            &controls,
+            None,
+            &lookup,
+            false,
+            None,
+            &NO_EXEMPLARS,
+            &orthogonal_axes,
+        );
+
+        let raw_fp = axes.raw(&false_positive, None).unwrap()[0].unwrap();
+        let raw_match = axes.raw(&genuine_match, None).unwrap()[0].unwrap();
+        let raw_both = axes.raw(&combined, None).unwrap()[0].unwrap();
+        let raw_unrel = axes.raw(&unrelated, None).unwrap()[0].unwrap();
+        assert!(raw_fp.abs() < 1e-6, "excluded item is neutral: {raw_fp}");
+        assert!(raw_match > raw_both && raw_both > raw_fp + 0.25);
+        assert!(raw_unrel.abs() < 1e-6);
+
+        // A vector from a different embedding space scores 0 instead of zipping across spaces.
+        let other_space = Space {
+            id: "other-space".into(),
+            dim: 4,
+        };
+        let foreign = Vector::normalized(other_space, vec![1.0, 0.0, 0.0, 0.0], None).unwrap();
+        assert_eq!(axes.raw(&foreign, None).unwrap()[0], Some(0.0));
+
+        let cohort: Cohort = vec![
+            (1, Arc::clone(&false_positive)),
+            (2, Arc::clone(&genuine_match)),
+            (3, Arc::clone(&combined)),
+            (4, Arc::clone(&unrelated)),
+        ];
+        let kinds = BTreeMap::new();
+        let cal = axes
+            .calibrate(&cohort, &cohort, None, &kinds, &kinds, false, || Ok(()))
+            .unwrap();
+        let global_cal = [cal[0].global, cal[1].global, cal[2].global];
+        let items: Vec<_> = cohort
+            .iter()
+            .map(|(id, v)| {
+                let pos = axes.unit_position(v, MediaKind::Image, &cal, None).unwrap();
+                let pos_f32 = [pos[0] as f32, pos[1] as f32, pos[2] as f32];
+                ProjectedEmbeddingItem {
+                    item_id: *id,
+                    position_cube: pos_f32,
+                    continuous_position_cube: pos_f32,
+                    layout_vector: Arc::clone(v),
+                    raw_vector: Arc::clone(v),
+                }
+            })
+            .collect();
+        let frame = build_cached_embedding_frame(
+            1,
+            "orth-excl".into(),
+            1,
+            space,
+            &controls,
+            None,
+            &axes,
+            global_cal,
+            &embeddings,
+            false,
+            false,
+            &axes.labels,
+            &axes.poles,
+            items.clone(),
+        );
+        // Unprojecting every item's cube coordinate round-trips exactly through TextLinear.
+        for item in &items {
+            let res = unproject_cached_frame(
+                &frame,
+                &make_unproject_params(
+                    "orth-excl",
+                    item.position_cube,
+                    NullspacePrior::CohortMean,
+                    NeighborMetric::Cube3d,
+                    4,
+                ),
+                &CancelToken::default(),
+            )
+            .unwrap();
+            let err = res.embedding.as_ref().unwrap().reprojection_error_cube;
+            assert!(err < 1e-5, "reprojection error too large: {err}");
+        }
     }
 }

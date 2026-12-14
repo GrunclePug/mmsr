@@ -25,17 +25,17 @@ use crossbeam_channel::{bounded, Receiver, TryRecvError};
 use spatial_api::{
     ActionCatalogResponse, ActionDescriptor, ActionEntryKind, ActionExecuteRequest,
     ActionExecuteResponse, ActionJobState, ActionJobStatus, ActionTargetScope, ControlValue,
-    EffectKind, PluginRuntimeKind, ProjectionPoint, SourceEntry, SpatialApiClient, TypedEffect,
-    UrlCatalog, WebMedia,
+    ControlValues, EffectKind, PluginRuntimeKind, ProjectionPoint, SourceEntry, SpatialApiClient,
+    TypedEffect, UrlCatalog, WebMedia,
 };
 use spatial_viewer_ui::{
-    ContextMenu, ContextMenuItem, ContextMenuModel, ContextMenuSection, DownloadSettings,
-    PluginsPanel, StartMenuState, ViewerNotices,
+    ContextMenu, ContextMenuItem, ContextMenuModel, ContextMenuSection, ControlPanelState,
+    DownloadSettings, PluginsPanel, StartMenuState, ViewerNotices,
 };
 
 use crate::billboard_menu::{
     open_in_default_app, open_url_in_browser, reveal_in_file_browser, BillboardMenuCommand,
-    ClipboardHandle,
+    BillboardMenuTarget, ClipboardHandle,
 };
 use crate::download_folder::download_directory;
 use crate::effects::{
@@ -104,6 +104,7 @@ pub(crate) fn visible_actions(
                     kind: item.kind,
                     value: item.value.clone(),
                     disabled: item.disabled,
+                    hidden: item.hidden,
                     state_authoritative: item.state_authoritative,
                     job_state: item.job_state.clone(),
                     ..action.clone()
@@ -111,6 +112,7 @@ pub(crate) fn visible_actions(
                 None => action.clone(),
             }
         })
+        .filter(|action| !action.hidden)
         .collect()
 }
 
@@ -360,6 +362,10 @@ pub(crate) struct ItemActions {
     /// Per-item questions in flight: the key, the [`Self::clock`] reading
     /// when it was asked, and where the answer arrives.
     live_fetches: Vec<(String, u64, Receiver<CatalogReply>)>,
+    /// Last committed control values observed on the active panel so layout or
+    /// axis edits drop stale cached per-item action descriptors.
+    last_committed_controls: Option<ControlValues>,
+    live_dirty: bool,
     jobs: HashMap<String, JobRecord>,
     /// Counts job updates and live questions, so an answer can tell the jobs
     /// it already knew about from the ones that began after it was asked.
@@ -370,7 +376,7 @@ pub(crate) struct ItemActions {
     /// Where a question to the user opens: where the last menu did.
     anchor: Vec2,
     asked: Option<u64>,
-    queue: Vec<SideEffect>,
+    queue: Vec<Vec<SideEffect>>,
 }
 
 impl Default for ItemActions {
@@ -383,6 +389,8 @@ impl Default for ItemActions {
             state: CatalogState::NotAsked,
             live: HashMap::new(),
             live_fetches: Vec::new(),
+            last_committed_controls: None,
+            live_dirty: false,
             jobs: HashMap::new(),
             clock: 0,
             job_stamps: HashMap::new(),
@@ -469,9 +477,34 @@ impl ItemActions {
         self.state = CatalogState::NotAsked;
         self.live.clear();
         self.live_fetches.clear();
+        self.last_committed_controls = None;
+        self.live_dirty = false;
         self.jobs.clear();
         self.job_stamps.clear();
         self.executions.clear();
+    }
+
+    pub(crate) fn mark_live_dirty(&mut self) {
+        self.live_dirty = true;
+    }
+
+    /// Invalidates cached per-item live action descriptors. When a billboard
+    /// menu is currently open, keeps its last answer on screen to avoid
+    /// flicker while immediately refetching fresh live state for that item.
+    pub(crate) fn invalidate_live(
+        &mut self,
+        open_point_key: Option<&str>,
+        client: &SpatialApiClient,
+        wake: Option<bevy::winit::EventLoopProxy<WinitUserEvent>>,
+    ) {
+        self.live_dirty = false;
+        self.live_fetches.clear();
+        if let Some(open_key) = open_point_key {
+            self.live.retain(|key, _| key == open_key);
+            self.fetch_live(client, open_key, wake);
+        } else {
+            self.live.clear();
+        }
     }
 
     /// Asks the host for its catalog again, and for the per-item answers
@@ -761,7 +794,7 @@ impl ItemActions {
     /// Answers a question put to the user.
     fn answer(&mut self, id: u64, allow: bool) {
         if let Some(effect) = self.engine.answer(id, allow) {
-            self.queue.push(effect);
+            self.queue.push(vec![effect]);
         }
         if self.asked == Some(id) {
             self.asked = None;
@@ -782,14 +815,18 @@ impl ItemActions {
             runtime,
             current_sources: sources,
         };
+        let mut batch = Vec::new();
         for effect in effects {
             match self.engine.handle(&context, effect) {
-                EffectOutcome::Run(effect) => self.queue.push(effect),
+                EffectOutcome::Run(effect) => batch.push(effect),
                 EffectOutcome::Confirm(_) => {}
                 EffectOutcome::Refused(reason) => {
                     notices.post(format!("{}: {reason}", action.label));
                 }
             }
+        }
+        if !batch.is_empty() {
+            self.queue.push(batch);
         }
     }
 }
@@ -948,7 +985,7 @@ impl ItemActionParams<'_> {
                     };
                     if let EffectOutcome::Run(effect) = self.actions.engine.handle(&context, effect)
                     {
-                        self.actions.queue.push(effect);
+                        self.actions.queue.push(vec![effect]);
                     }
                 }
             }
@@ -972,10 +1009,12 @@ pub(crate) fn drive_item_actions(
     mut session: Option<ResMut<SessionStreamTask>>,
     scene: Res<ExplorerScene>,
     mut start_menu: ResMut<StartMenuState>,
+    mut control_panel: Option<ResMut<ControlPanelState>>,
     download_settings: Res<DownloadSettings>,
     plugins: Res<PluginsPanel>,
     mut notices: ResMut<ViewerNotices>,
     mut clipboard: NonSendMut<ClipboardHandle>,
+    target: Option<Res<BillboardMenuTarget>>,
     mut menu: ResMut<ContextMenu<BillboardMenuCommand>>,
     proxy: Option<Res<EventLoopProxyWrapper>>,
 ) {
@@ -1010,6 +1049,22 @@ pub(crate) fn drive_item_actions(
         actions.session_id = session_id;
     }
     let wake = proxy.as_ref().map(|proxy| (***proxy).clone());
+    let open_point_key = menu
+        .is_open()
+        .then(|| target.as_deref().and_then(BillboardMenuTarget::point_key))
+        .flatten()
+        .map(str::to_owned);
+    let mut needs_live_invalidation = std::mem::take(&mut actions.live_dirty);
+    if let Some(panel) = control_panel.as_deref() {
+        let committed = panel.committed_values();
+        if actions.last_committed_controls.as_ref() != Some(committed) {
+            actions.last_committed_controls = Some(committed.clone());
+            needs_live_invalidation = true;
+        }
+    }
+    if needs_live_invalidation {
+        actions.invalidate_live(open_point_key.as_deref(), &scene.client, wake.clone());
+    }
 
     actions.poll_catalog(&scene.client, Instant::now(), wake.clone());
 
@@ -1146,23 +1201,44 @@ pub(crate) fn drive_item_actions(
 
     // What was decided.
     let queue = std::mem::take(&mut actions.queue);
-    for effect in queue {
-        match effect {
-            SideEffect::CopyText(text) => clipboard.copy(&text),
-            SideEffect::OpenUrl(url) => open_url_in_browser(&url),
-            SideEffect::Reveal(path) => reveal_in_file_browser(&path.to_string_lossy()),
-            SideEffect::Open(path) => open_in_default_app(&path.to_string_lossy()),
-            SideEffect::Toast { message, .. } => notices.post(message),
-            SideEffect::ApplySources(change) => {
-                apply_source_change(&mut actions, &mut start_menu, &change);
-            }
-            SideEffect::JobState { job_id, state } => {
-                let (point_key, action_id) = actions
-                    .jobs
-                    .get(&job_id)
-                    .map(|job| (job.point_key.clone(), job.action_id.clone()))
-                    .unwrap_or_default();
-                actions.upsert_job(&job_id, point_key.as_deref(), &action_id, state);
+    for batch in queue {
+        let mut patch_dropped = false;
+        for effect in batch {
+            match effect {
+                SideEffect::CopyText(text) => clipboard.copy(&text),
+                SideEffect::OpenUrl(url) => open_url_in_browser(&url),
+                SideEffect::Reveal(path) => reveal_in_file_browser(&path.to_string_lossy()),
+                SideEffect::Open(path) => open_in_default_app(&path.to_string_lossy()),
+                SideEffect::Toast { message, is_error } => {
+                    if !patch_dropped || is_error {
+                        notices.post(message);
+                    }
+                }
+                SideEffect::ApplySources(change) => {
+                    apply_source_change(&mut actions, &mut start_menu, &change);
+                }
+                SideEffect::PatchLayoutControls { layout_id, values } => {
+                    let applied = control_panel
+                        .as_deref_mut()
+                        .is_some_and(|panel| panel.patch_layout_controls(&layout_id, &values));
+                    if applied {
+                        actions.invalidate_live(
+                            open_point_key.as_deref(),
+                            &scene.client,
+                            wake.clone(),
+                        );
+                    } else {
+                        patch_dropped = true;
+                    }
+                }
+                SideEffect::JobState { job_id, state } => {
+                    let (point_key, action_id) = actions
+                        .jobs
+                        .get(&job_id)
+                        .map(|job| (job.point_key.clone(), job.action_id.clone()))
+                        .unwrap_or_default();
+                    actions.upsert_job(&job_id, point_key.as_deref(), &action_id, state);
+                }
             }
         }
     }
@@ -1210,6 +1286,7 @@ mod tests {
             dynamic_state: false,
             value: None,
             disabled: false,
+            hidden: false,
             state_authoritative: false,
             job_state: None,
         }
@@ -1854,5 +1931,108 @@ mod tests {
         settle(&mut actions, later);
         assert_eq!(ids(&actions.catalog), ["fresh"]);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn hidden_dynamic_actions_stay_hidden_until_live_state_reveals_them() {
+        let mut hidden_action = action("embeddings::exclude_axis_x", CapPredicate::Always);
+        hidden_action.dynamic_state = true;
+        hidden_action.hidden = true;
+        hidden_action.kind = ActionEntryKind::Toggle;
+        hidden_action.effects = vec![EffectKind::PatchLayoutControls, EffectKind::Toast];
+        let catalog = vec![hidden_action.clone()];
+
+        // Hidden before live state arrives.
+        let before = visible_actions(&catalog, None, ActionTargetScope::SingleBillboard, &[], &[]);
+        assert!(before.is_empty());
+
+        // Revealed once live state sets hidden = false.
+        let revealed_live = vec![ActionDescriptor {
+            label: "Exclude from X (\"forest\")".to_owned(),
+            hidden: false,
+            value: Some("true".to_owned()),
+            state_authoritative: true,
+            ..hidden_action.clone()
+        }];
+        let shown = visible_actions(
+            &catalog,
+            Some(&revealed_live),
+            ActionTargetScope::SingleBillboard,
+            &[],
+            &[],
+        );
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].label, "Exclude from X (\"forest\")");
+        assert_eq!(shown[0].value.as_deref(), Some("true"));
+
+        // Hidden again when live state sets hidden = true.
+        let rehidden_live = vec![ActionDescriptor {
+            hidden: true,
+            state_authoritative: true,
+            ..hidden_action
+        }];
+        let after = visible_actions(
+            &catalog,
+            Some(&rehidden_live),
+            ActionTargetScope::SingleBillboard,
+            &[],
+            &[],
+        );
+        assert!(after.is_empty());
+    }
+
+    #[test]
+    fn invalidate_live_keeps_open_menu_rows_and_refetches() {
+        let mut dynamic = action("embeddings::exclude_axis_x", CapPredicate::Always);
+        dynamic.dynamic_state = true;
+        dynamic.hidden = true;
+        let mut actions = ItemActions {
+            catalog: vec![dynamic.clone()],
+            state: CatalogState::Ready,
+            ..default()
+        };
+        let revealed = vec![ActionDescriptor {
+            hidden: false,
+            state_authoritative: true,
+            ..dynamic
+        }];
+        actions
+            .live
+            .insert("item-open".to_owned(), revealed.clone());
+        actions.live.insert("item-other".to_owned(), revealed);
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut reader = std::io::BufReader::new(socket.try_clone().unwrap());
+            let mut line = String::new();
+            while line != "\r\n" {
+                line.clear();
+                let _ = std::io::BufRead::read_line(&mut reader, &mut line);
+            }
+            let body = r#"{"actions":[]}"#;
+            use std::io::Write as _;
+            let _ = write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        });
+        let client = SpatialApiClient::new(format!("http://{addr}"));
+
+        // Invalidating while item-open's menu is open keeps item-open on screen,
+        // drops other items, and immediately queues a fresh fetch for item-open.
+        actions.invalidate_live(Some("item-open"), &client, None);
+        assert!(actions.live.contains_key("item-open"));
+        assert!(!actions.live.contains_key("item-other"));
+        assert_eq!(actions.live_fetches.len(), 1);
+        assert_eq!(actions.live_fetches[0].0, "item-open");
+        server.join().unwrap();
+
+        // Invalidating with no open menu clears everything.
+        actions.invalidate_live(None, &client, None);
+        assert!(actions.live.is_empty());
+        assert!(actions.live_fetches.is_empty());
     }
 }

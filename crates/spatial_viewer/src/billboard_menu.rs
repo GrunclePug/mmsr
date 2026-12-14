@@ -122,6 +122,13 @@ enum MenuTarget {
 }
 
 impl BillboardMenuTarget {
+    pub(crate) fn point_key(&self) -> Option<&str> {
+        match self.0.as_ref()? {
+            MenuTarget::Billboard { point_key, .. } => point_key.as_deref(),
+            MenuTarget::Folder(_) | MenuTarget::Space => None,
+        }
+    }
+
     /// A target as a right-click on the video would set it.
     #[cfg(test)]
     pub(crate) fn video(image_id: usize, path: &str) -> Self {

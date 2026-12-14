@@ -58,6 +58,105 @@ supports_unproject = true
 facet_inputs = []
 legacy_control_map = { layout = "mode", x_pc = "pc_x", y_pc = "pc_y", z_pc = "pc_z", x_source = "text_axis_x_source", y_source = "text_axis_y_source", z_source = "text_axis_z_source", x_neg = "text_axis_x_neg", y_neg = "text_axis_y_neg", z_neg = "text_axis_z_neg", x_pos = "text_axis_x_pos", y_pos = "text_axis_y_pos", z_pos = "text_axis_z_pos" }
 
+[[actions]]
+id = "exclude_axis_x"
+label = "Exclude from X"
+section = "Axes"
+kind = "toggle"
+scope = "single_billboard"
+when = { op = "always" }
+effects = ["patch_layout_controls", "toast"]
+dynamic_state = true
+hidden = true
+
+[[actions]]
+id = "exclude_axis_y"
+label = "Exclude from Y"
+section = "Axes"
+kind = "toggle"
+scope = "single_billboard"
+when = { op = "always" }
+effects = ["patch_layout_controls", "toast"]
+dynamic_state = true
+hidden = true
+
+[[actions]]
+id = "exclude_axis_z"
+label = "Exclude from Z"
+section = "Axes"
+kind = "toggle"
+scope = "single_billboard"
+when = { op = "always" }
+effects = ["patch_layout_controls", "toast"]
+dynamic_state = true
+hidden = true
+
+[[actions]]
+id = "example_axis_x_pos"
+label = "Use as X+ example"
+section = "Axes"
+kind = "toggle"
+scope = "single_billboard"
+when = { op = "always" }
+effects = ["patch_layout_controls", "toast"]
+dynamic_state = true
+hidden = true
+
+[[actions]]
+id = "example_axis_x_neg"
+label = "Use as X- example"
+section = "Axes"
+kind = "toggle"
+scope = "single_billboard"
+when = { op = "always" }
+effects = ["patch_layout_controls", "toast"]
+dynamic_state = true
+hidden = true
+
+[[actions]]
+id = "example_axis_y_pos"
+label = "Use as Y+ example"
+section = "Axes"
+kind = "toggle"
+scope = "single_billboard"
+when = { op = "always" }
+effects = ["patch_layout_controls", "toast"]
+dynamic_state = true
+hidden = true
+
+[[actions]]
+id = "example_axis_y_neg"
+label = "Use as Y- example"
+section = "Axes"
+kind = "toggle"
+scope = "single_billboard"
+when = { op = "always" }
+effects = ["patch_layout_controls", "toast"]
+dynamic_state = true
+hidden = true
+
+[[actions]]
+id = "example_axis_z_pos"
+label = "Use as Z+ example"
+section = "Axes"
+kind = "toggle"
+scope = "single_billboard"
+when = { op = "always" }
+effects = ["patch_layout_controls", "toast"]
+dynamic_state = true
+hidden = true
+
+[[actions]]
+id = "example_axis_z_neg"
+label = "Use as Z- example"
+section = "Axes"
+kind = "toggle"
+scope = "single_billboard"
+when = { op = "always" }
+effects = ["patch_layout_controls", "toast"]
+dynamic_state = true
+hidden = true
+
 [permissions]
 gpu = true
 filesystem = ["read"]

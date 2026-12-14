@@ -28,6 +28,7 @@ use spatial_api::{
     CAPABILITY_VIEWER_PLUGINS_V1, CAPABILITY_VIEW_KEY,
 };
 use spatial_plugin_protocol::content::methods::*;
+use spatial_plugin_protocol::panel_ast::qualify_control_values;
 use spatial_plugin_protocol::{
     ActionCancelParams, ActionExecuteParams, ActionExecuteResult, ActionListResult,
     ActionStateParams, HttpBody, HttpMethod, HttpRequest, HttpResponse, ItemKey,
@@ -1027,6 +1028,10 @@ impl Host {
                                 .map(|key| (key, None))
                         })
                         .context("Invalid item key")?;
+                    let control_values = self
+                        .sessions
+                        .plugin_controls(&id, session, Some(item.session))
+                        .unwrap_or_default();
                     let state = self.supervisor.call(
                         &id,
                         ACTION_STATE,
@@ -1037,6 +1042,11 @@ impl Host {
                             } else {
                                 None
                             },
+                            session: Some(item.session),
+                            item_id: Some(item.item_id),
+                            active_layout_id: (!item.active_layout.is_empty())
+                                .then(|| item.active_layout.clone()),
+                            control_values,
                         },
                         RPC_DEADLINE,
                     );
@@ -1054,7 +1064,9 @@ impl Host {
                     let id = qualify_id(&plugin, &update.id);
                     if let Some(action) = listed.iter_mut().find(|action| action.id == id) {
                         action.label = update.label;
+                        action.kind = update.kind;
                         action.disabled = update.disabled;
+                        action.hidden = update.hidden;
                         action.value = update.value;
                         action.job_state = update.job_state;
                         action.state_authoritative = true;
@@ -1138,6 +1150,9 @@ impl Host {
         {
             bail!("Invalid target for action");
         }
+        let mut target_session = None;
+        let mut target_active_layout = None;
+        let mut target_item_ids = Vec::with_capacity(request.point_keys.len());
         let targets = request
             .point_keys
             .iter()
@@ -1149,6 +1164,13 @@ impl Host {
                 if !item_action_applies(&item, action) {
                     bail!("Action is unavailable for {key}")
                 }
+                if target_session.is_none() {
+                    target_session = Some(item.session);
+                }
+                if target_active_layout.is_none() && !item.active_layout.is_empty() {
+                    target_active_layout = Some(item.active_layout.clone());
+                }
+                target_item_ids.push(item.item_id);
                 let target = item
                     .origins
                     .get(&id)
@@ -1161,11 +1183,12 @@ impl Host {
         if id != spatial_api::UrlCatalog::SOURCE_PLUGIN_ID {
             ingest_ids.clear();
         }
-        if action.disabled
-            && !action
-                .job_state
-                .as_ref()
-                .is_some_and(|state| state.status == ActionJobStatus::Running)
+        if action.hidden
+            || (action.disabled
+                && !action
+                    .job_state
+                    .as_ref()
+                    .is_some_and(|state| state.status == ActionJobStatus::Running))
         {
             bail!("Action is unavailable");
         }
@@ -1174,6 +1197,10 @@ impl Host {
             && action_id == spatial_plugin_url_catalog::ACTION_DOWNLOAD)
             .then(|| self.supervisor.watch_action(&id, &requested_job_id))
             .transpose()?;
+        let control_values = self
+            .sessions
+            .plugin_controls(&id, session, target_session)
+            .unwrap_or_default();
         let mut result: ActionExecuteResult = self
             .supervisor
             .call(
@@ -1188,16 +1215,39 @@ impl Host {
                     download_directory: request.download_directory,
                     value: request.value,
                     session_id: request.session_id.clone(),
+                    session: target_session,
+                    item_ids: target_item_ids,
+                    active_layout_id: target_active_layout,
+                    control_values,
                     space_position: request.space_position,
                 },
                 RPC_DEADLINE,
             )?
             .wait(RPC_DEADLINE)?;
-        for effect in &mut result.effects {
-            if let TypedEffect::SetActionState { job_id, .. } = effect {
+        result.effects.retain_mut(|effect| match effect {
+            TypedEffect::SetActionState { job_id, .. } => {
                 *job_id = qualify_job_id(&plugin, job_id);
+                true
             }
-        }
+            TypedEffect::PatchLayoutControls { layout_id, values } => {
+                let Some(decl) =
+                    plugin.manifest.layouts.iter().find(|decl| {
+                        decl.id == *layout_id || plugin.layout_id(&decl.id) == *layout_id
+                    })
+                else {
+                    return false;
+                };
+                *layout_id = plugin.layout_id(&decl.id);
+                let prefix = format!("{}::", plugin.alias);
+                let local_values = std::mem::take(values)
+                    .into_iter()
+                    .map(|(k, v)| (k.strip_prefix(&prefix).unwrap_or(&k).to_owned(), v))
+                    .collect();
+                *values = qualify_control_values(&plugin.alias, &local_values);
+                !values.is_empty()
+            }
+            _ => true,
+        });
         let job_id = match result.effects.iter().find_map(|effect| match effect {
             TypedEffect::SetActionState { job_id, state } => Some((job_id, state)),
             _ => None,
@@ -1341,6 +1391,7 @@ fn manifest_actions(plugin: &Plugin) -> Vec<ActionDescriptor> {
             dynamic_state: action.dynamic_state,
             value: None,
             disabled: false,
+            hidden: action.hidden,
             state_authoritative: false,
             job_state: None,
         })
@@ -1680,6 +1731,9 @@ mod session_error_tests {
         }))
         .unwrap();
         let mut item = ItemTarget {
+            item_id: 1,
+            session: 1,
+            active_layout: String::new(),
             origins: Default::default(),
             caps: Vec::new(),
             cap_table: Vec::new(),

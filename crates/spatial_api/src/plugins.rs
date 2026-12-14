@@ -337,6 +337,7 @@ pub enum EffectKind {
     RevealPath,
     OpenPath,
     OpenSources,
+    PatchLayoutControls,
     Toast,
     SetActionState,
     #[serde(other)]
@@ -367,6 +368,10 @@ pub struct ActionDescriptor {
     pub value: Option<String>,
     #[serde(default)]
     pub disabled: bool,
+    /// When `true`, the viewer hides this action from context menus until a live
+    /// `action.state` reply explicitly sets `hidden: false`.
+    #[serde(default)]
+    pub hidden: bool,
     /// `true` only when populated by an authoritative live `action.state` reply
     /// rather than a static catalog or error fallback.
     #[serde(default)]
@@ -421,6 +426,11 @@ pub enum TypedEffect {
         mode: OpenSourcesMode,
         #[serde(default)]
         push_history: bool,
+    },
+    PatchLayoutControls {
+        layout_id: String,
+        #[serde(default)]
+        values: ControlValues,
     },
     Toast {
         message: String,

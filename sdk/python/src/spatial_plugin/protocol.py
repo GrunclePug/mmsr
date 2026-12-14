@@ -1272,6 +1272,7 @@ class ActionDescriptor:
     dynamic_state: bool = False
     value: str | None = None
     disabled: bool = False
+    hidden: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -1288,6 +1289,8 @@ class ActionDescriptor:
         }
         if self.value is not None:
             out["value"] = self.value
+        if self.hidden:
+            out["hidden"] = True
         return out
 
 
@@ -1304,10 +1307,22 @@ class ActionListResult:
 @dataclass(slots=True)
 class ActionStateParams:
     item_key: str
+    session: int | None = None
+    item_id: int | None = None
+    active_layout_id: str | None = None
+    control_values: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> ActionStateParams:
-        return cls(item_key=str(raw["item_key"]))
+        return cls(
+            item_key=str(raw["item_key"]),
+            session=int(raw["session"]) if raw.get("session") is not None else None,
+            item_id=int(raw["item_id"]) if raw.get("item_id") is not None else None,
+            active_layout_id=(
+                str(raw["active_layout_id"]) if raw.get("active_layout_id") is not None else None
+            ),
+            control_values=dict(raw.get("control_values") or {}),
+        )
 
 
 @dataclass(slots=True)
@@ -1378,6 +1393,13 @@ class TypedEffect:
             fields={"job_id": job_id, "state": state.to_dict()},
         )
 
+    @classmethod
+    def patch_layout_controls(cls, layout_id: str, values: Mapping[str, Any]) -> TypedEffect:
+        return cls(
+            kind="patch_layout_controls",
+            fields={"layout_id": layout_id, "values": dict(values)},
+        )
+
     def to_dict(self) -> dict[str, Any]:
         return {"kind": self.kind, **self.fields}
 
@@ -1392,6 +1414,10 @@ class ActionExecuteParams:
     download_directory: str | None = None
     value: Any = None
     session_id: str | None = None
+    session: int | None = None
+    item_ids: list[int] = field(default_factory=list)
+    active_layout_id: str | None = None
+    control_values: dict[str, Any] = field(default_factory=dict)
     space_position: tuple[float, float, float] | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -1409,6 +1435,14 @@ class ActionExecuteParams:
             out["value"] = self.value
         if self.session_id is not None:
             out["session_id"] = self.session_id
+        if self.session is not None:
+            out["session"] = int(self.session)
+        if self.item_ids:
+            out["item_ids"] = [int(i) for i in self.item_ids]
+        if self.active_layout_id is not None:
+            out["active_layout_id"] = self.active_layout_id
+        if self.control_values:
+            out["control_values"] = dict(self.control_values)
         if self.space_position is not None:
             out["space_position"] = [
                 float(self.space_position[0]),
@@ -1438,6 +1472,12 @@ class ActionExecuteParams:
             ),
             value=raw.get("value"),
             session_id=str(raw["session_id"]) if raw.get("session_id") is not None else None,
+            session=int(raw["session"]) if raw.get("session") is not None else None,
+            item_ids=[int(i) for i in raw.get("item_ids", [])],
+            active_layout_id=(
+                str(raw["active_layout_id"]) if raw.get("active_layout_id") is not None else None
+            ),
+            control_values=dict(raw.get("control_values") or {}),
             space_position=space_pos,
         )
 

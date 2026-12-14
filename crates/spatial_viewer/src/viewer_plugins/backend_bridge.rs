@@ -33,7 +33,9 @@ use spatial_viewer_sandbox::{
     validate_plugin_http_request, BackendCall, CameraFocusRequest, ModuleKey, ModulePermissions,
     OpaquePointTokens, PluginEvent, ToastMessage,
 };
-use spatial_viewer_ui::{sanitize_plugin_text, DownloadSettings, StartMenuState, ViewerNotices};
+use spatial_viewer_ui::{
+    sanitize_plugin_text, ControlPanelState, DownloadSettings, StartMenuState, ViewerNotices,
+};
 
 use crate::billboard_menu::{
     open_in_default_app, open_url_in_browser, reveal_in_file_browser, ClipboardHandle,
@@ -177,6 +179,7 @@ pub(crate) fn drive_plugin_backend_bridge(
     scene: Res<ExplorerScene>,
     session: Option<Res<SessionStreamTask>>,
     mut start_menu: Option<ResMut<StartMenuState>>,
+    mut control_panel: Option<ResMut<ControlPanelState>>,
     download_settings: Option<Res<DownloadSettings>>,
     mut item_actions: Option<ResMut<ItemActions>>,
     mut notices: Option<ResMut<ViewerNotices>>,
@@ -538,7 +541,6 @@ pub(crate) fn drive_plugin_backend_bridge(
                             effect,
                         ) {
                             EffectOutcome::Run(side) => {
-                                applied += 1;
                                 to_run.push(side);
                             }
                             EffectOutcome::Confirm(_) => {
@@ -552,14 +554,19 @@ pub(crate) fn drive_plugin_backend_bridge(
                             }
                         }
                     }
+                    let mut patch_dropped = false;
                     for side in to_run {
-                        execute_viewer_module_side_effect(
+                        if execute_viewer_module_side_effect(
                             side,
                             actions,
                             start_menu.as_deref_mut(),
+                            control_panel.as_deref_mut(),
                             notices.as_deref_mut(),
                             clipboard.as_deref_mut(),
-                        );
+                            &mut patch_dropped,
+                        ) {
+                            applied += 1;
+                        }
                     }
                 }
                 let summary = serde_json::json!({
@@ -588,22 +595,38 @@ fn execute_viewer_module_side_effect(
     side: SideEffect,
     actions: &mut ItemActions,
     start_menu: Option<&mut StartMenuState>,
+    control_panel: Option<&mut ControlPanelState>,
     notices: Option<&mut ViewerNotices>,
     clipboard: Option<&mut ClipboardHandle>,
-) {
+    patch_dropped: &mut bool,
+) -> bool {
     match side {
         SideEffect::CopyText(text) => {
             if let Some(clipboard) = clipboard {
                 clipboard.copy(&text);
             }
+            true
         }
-        SideEffect::OpenUrl(url) => open_url_in_browser(&url),
-        SideEffect::Reveal(path) => reveal_in_file_browser(&path.to_string_lossy()),
-        SideEffect::Open(path) => open_in_default_app(&path.to_string_lossy()),
-        SideEffect::Toast { message, .. } => {
+        SideEffect::OpenUrl(url) => {
+            open_url_in_browser(&url);
+            true
+        }
+        SideEffect::Reveal(path) => {
+            reveal_in_file_browser(&path.to_string_lossy());
+            true
+        }
+        SideEffect::Open(path) => {
+            open_in_default_app(&path.to_string_lossy());
+            true
+        }
+        SideEffect::Toast { message, is_error } => {
+            if *patch_dropped && !is_error {
+                return false;
+            }
             if let Some(notices) = notices {
                 notices.post(sanitize_plugin_text(&message, MAX_TOAST_CHARS));
             }
+            true
         }
         SideEffect::ApplySources(change) => {
             if let Some(start_menu) = start_menu {
@@ -613,8 +636,19 @@ fn execute_viewer_module_side_effect(
                     start_menu.request_load();
                 }
             }
+            true
         }
-        SideEffect::JobState { .. } => {}
+        SideEffect::PatchLayoutControls { layout_id, values } => {
+            let applied =
+                control_panel.is_some_and(|panel| panel.patch_layout_controls(&layout_id, &values));
+            if applied {
+                actions.mark_live_dirty();
+            } else {
+                *patch_dropped = true;
+            }
+            applied
+        }
+        SideEffect::JobState { .. } => true,
     }
 }
 

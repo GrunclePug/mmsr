@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 use spatial_api::{
-    CatalogStreamEvent, ProjectionRequest, SourceApprovalSubmit, SubmitRejection,
+    CatalogStreamEvent, ControlValues, ProjectionRequest, SourceApprovalSubmit, SubmitRejection,
     TaskControlRequest, ViewportRequest, CAPABILITY_ACTIVITY_EVENTS, CAPABILITY_GPU_YIELD_ACK,
     CAPABILITY_PANEL_V2, CAPABILITY_SESSION_SETTLEMENT, CAPABILITY_TASK_QUEUE,
 };
@@ -360,6 +360,9 @@ pub enum MediaTarget {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ItemTarget {
+    pub item_id: u64,
+    pub session: u64,
+    pub active_layout: String,
     pub origins: BTreeMap<String, (ItemKey, Option<u64>)>,
     pub caps: Vec<u16>,
     pub cap_table: Vec<String>,
@@ -368,6 +371,9 @@ pub struct ItemTarget {
 #[derive(Default)]
 struct LookupIndex {
     revision: Option<(u64, u64)>,
+    session: u64,
+    active_layout: String,
+    plugin_controls: BTreeMap<String, ControlValues>,
     media: BTreeMap<ItemKey, MediaTarget>,
     paths: BTreeMap<String, ItemKey>,
     items: BTreeMap<ItemKey, ItemTarget>,
@@ -379,6 +385,9 @@ impl LookupIndex {
         let catalog = &pipeline.catalog;
         let mut index = Self {
             revision: Some(revision),
+            session: pipeline.session_id(),
+            active_layout: pipeline.active_layout(),
+            plugin_controls: pipeline.action_plugin_controls(),
             cap_table: catalog.caps().to_vec(),
             ..Self::default()
         };
@@ -430,6 +439,9 @@ impl LookupIndex {
             index.items.insert(
                 item.key.clone(),
                 ItemTarget {
+                    item_id: item.id,
+                    session: 0,
+                    active_layout: String::new(),
                     origins,
                     caps: item
                         .capabilities()
@@ -451,6 +463,9 @@ impl LookupIndex {
     ) {
         let catalog = &pipeline.catalog;
         self.revision = Some(revision);
+        self.session = pipeline.session_id();
+        self.active_layout = pipeline.active_layout();
+        self.plugin_controls = pipeline.action_plugin_controls();
         self.cap_table = catalog.caps().to_vec();
         let caps: BTreeMap<_, _> = catalog
             .caps()
@@ -503,6 +518,9 @@ impl LookupIndex {
             self.items.insert(
                 item.key.clone(),
                 ItemTarget {
+                    item_id: item.id,
+                    session: 0,
+                    active_layout: String::new(),
                     origins,
                     caps: item
                         .capabilities()
@@ -790,7 +808,7 @@ impl Sessions {
             .unwrap_or_default()
     }
 
-    fn lookup<T: Eq>(
+    fn lookup<T: PartialEq>(
         &self,
         session: Option<&str>,
         query: impl Fn(&LookupIndex) -> Option<T>,
@@ -836,9 +854,27 @@ impl Sessions {
         };
         self.lookup(session, |index| {
             let mut item = index.items.get(&key)?.clone();
+            item.session = index.session;
+            item.active_layout.clone_from(&index.active_layout);
             item.cap_table.clone_from(&index.cap_table);
             Some(item)
         })
+    }
+
+    pub fn plugin_controls(
+        &self,
+        plugin_id: &str,
+        session: Option<&str>,
+        numeric_session: Option<u64>,
+    ) -> Result<ControlValues> {
+        Ok(self
+            .lookup(session, |index| {
+                if numeric_session.is_some_and(|wanted| index.session != wanted) {
+                    return None;
+                }
+                index.plugin_controls.get(plugin_id).cloned()
+            })?
+            .unwrap_or_default())
     }
 
     pub(crate) fn control_task(&self, request: TaskControlRequest) -> Result<()> {
@@ -1726,6 +1762,9 @@ impl Worker {
                 .map(|rejection| self.rejection_wire(&rejection))
                 .transpose()
         });
+        if matches!(result, Ok(None)) {
+            self.refresh_lookup();
+        }
         // A timed-out caller retries the same sequence. Replay validation
         // failures after the pipeline has recorded that sequence.
         if seq != 0 && !matches!(result, Ok(None)) {
@@ -1889,18 +1928,33 @@ impl Worker {
             self.pipeline.catalog.lookup_revision,
             self.pipeline.lookup_revision(),
         );
-        let current_rev = self.lookup.read().expect("catalog lookup").revision;
-        if current_rev == Some(revision) {
+        let active_layout = self.pipeline.active_layout();
+        let plugin_controls = self.pipeline.action_plugin_controls();
+        let (current_rev, meta_changed) = {
+            let lookup = self.lookup.read().expect("catalog lookup");
+            (
+                lookup.revision,
+                lookup.active_layout != active_layout || lookup.plugin_controls != plugin_controls,
+            )
+        };
+        if current_rev == Some(revision) && !meta_changed {
             return;
         }
         let patch = self.pipeline.catalog.take_dirty_lookup();
         match (current_rev, patch) {
+            (Some(prev_rev), LookupPatch::Keys(keys)) if prev_rev == revision => {
+                let mut lookup = self.lookup.write().expect("catalog lookup");
+                lookup.active_layout = active_layout;
+                lookup.plugin_controls = plugin_controls;
+                if !keys.is_empty() {
+                    lookup.apply_keys(&self.pipeline, &keys, revision);
+                }
+            }
             (Some((_, prev_pipe_rev)), LookupPatch::Keys(keys)) if prev_pipe_rev == revision.1 => {
-                self.lookup.write().expect("catalog lookup").apply_keys(
-                    &self.pipeline,
-                    &keys,
-                    revision,
-                );
+                let mut lookup = self.lookup.write().expect("catalog lookup");
+                lookup.active_layout = active_layout;
+                lookup.plugin_controls = plugin_controls;
+                lookup.apply_keys(&self.pipeline, &keys, revision);
             }
             _ => {
                 let lookup = LookupIndex::build(&self.pipeline, revision);

@@ -1,5 +1,6 @@
 //! Bundled multimodal embedding, search, and layout worker.
 
+mod actions;
 #[cfg(unix)]
 mod client;
 mod enricher;
@@ -209,6 +210,7 @@ impl PluginLifecycle for Embeddings {
             "enricher".into(),
             "layout".into(),
             "layout_unproject".into(),
+            "action".into(),
         ];
         #[cfg(unix)]
         {
@@ -327,7 +329,8 @@ pub fn server() -> PluginServer {
     })));
     PluginServer::new(plugin.clone())
         .with_enricher(plugin.clone())
-        .with_layout(plugin)
+        .with_layout(plugin.clone())
+        .with_action(plugin)
 }
 
 #[cfg(all(test, unix))]

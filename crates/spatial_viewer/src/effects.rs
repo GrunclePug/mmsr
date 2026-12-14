@@ -26,8 +26,8 @@ use std::collections::{HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 
 use spatial_api::{
-    ActionJobState, ActionJobStatus, OpenSourcesMode, PluginRuntimeKind, SourceApprovalDecision,
-    SourceApprovalSubmit, SourceEntry, TypedEffect,
+    ActionJobState, ActionJobStatus, ControlValues, OpenSourcesMode, PluginRuntimeKind,
+    SourceApprovalDecision, SourceApprovalSubmit, SourceEntry, TypedEffect,
 };
 use spatial_viewer_ui::sanitize_plugin_text;
 
@@ -254,6 +254,10 @@ pub(crate) enum SideEffect {
         is_error: bool,
     },
     ApplySources(SourceChange),
+    PatchLayoutControls {
+        layout_id: String,
+        values: ControlValues,
+    },
     JobState {
         job_id: String,
         state: ActionJobState,
@@ -853,6 +857,15 @@ impl EffectEngine {
                         viewer_module_id,
                         ConfirmationKind::OpenSources { change, additions },
                     ))
+                }
+            }
+            TypedEffect::PatchLayoutControls { layout_id, values } => {
+                if layout_id.trim().is_empty() || values.is_empty() {
+                    EffectOutcome::Refused(
+                        "The layout control patch did not name a layout and values.".to_owned(),
+                    )
+                } else {
+                    EffectOutcome::Run(SideEffect::PatchLayoutControls { layout_id, values })
                 }
             }
             TypedEffect::SetActionState { job_id, mut state } => {
@@ -2110,5 +2123,43 @@ mod tests {
                 decision: SourceApprovalDecision::Deny,
             }]
         );
+    }
+
+    #[test]
+    fn patch_layout_controls_runs_when_non_empty_and_refuses_blank_patches() {
+        let mut engine = EffectEngine::default();
+        let ctx = EffectContext {
+            plugin_id: "builtin:embeddings",
+            runtime: Some(PluginRuntimeKind::Rust),
+            current_sources: &[],
+        };
+        let mut values = ControlValues::new();
+        values.insert(
+            "embeddings::text_axis_x_exclude".into(),
+            spatial_api::ControlValue::Text("item.png".into()),
+        );
+        assert_eq!(
+            engine.handle(
+                &ctx,
+                TypedEffect::PatchLayoutControls {
+                    layout_id: "embeddings::embeddings".into(),
+                    values: values.clone(),
+                },
+            ),
+            EffectOutcome::Run(SideEffect::PatchLayoutControls {
+                layout_id: "embeddings::embeddings".into(),
+                values,
+            })
+        );
+        assert!(matches!(
+            engine.handle(
+                &ctx,
+                TypedEffect::PatchLayoutControls {
+                    layout_id: String::new(),
+                    values: ControlValues::new(),
+                },
+            ),
+            EffectOutcome::Refused(_)
+        ));
     }
 }
