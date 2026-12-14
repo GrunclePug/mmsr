@@ -87,6 +87,12 @@ fn disallowed_method_allows(source: &str) -> usize {
     source.matches("clippy::disallowed_methods").count()
 }
 
+/// Raw `TextFont { ... }` struct literals that bypass [`HudFonts`] and ignore
+/// theme typography and the user's Settings > Display > Font selection.
+fn raw_text_fonts(source: &str) -> usize {
+    source.matches("TextFont {").count()
+}
+
 const RULES: &[Rule] = &[
     Rule {
         name: "a literal color",
@@ -160,6 +166,13 @@ const RULES: &[Rule] = &[
         instead: "use `menu_style::spawn_toggle_row` (`HudToggle`)",
         count: text_checkboxes,
         menus_only: false,
+        allowed: &[],
+    },
+    Rule {
+        name: "a raw `TextFont` struct literal",
+        instead: "use `MenuText`, `HudKeyLabel`, `HudInk`, `EngravedLabel`, or `HudFonts::text_font` so text follows the active theme and Settings > Display > Font",
+        count: raw_text_fonts,
+        menus_only: true,
         allowed: &[],
     },
 ];
@@ -288,6 +301,12 @@ fn audit_detectors_catch_violations_and_pass_clean_code() {
         1
     );
     assert_eq!(disallowed_method_allows("#[allow(dead_code)]"), 0);
+
+    assert_eq!(
+        raw_text_fonts("TextFont { font_size: 12.0, ..default() }"),
+        1
+    );
+    assert_eq!(raw_text_fonts("MenuText::font_only(TextRole::Body)"), 0);
 }
 
 #[test]

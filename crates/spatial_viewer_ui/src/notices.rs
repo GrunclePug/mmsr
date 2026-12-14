@@ -58,10 +58,7 @@ pub(crate) fn spawn_viewer_notices(parent: &mut ChildSpawnerCommands) {
         ))
         .with_child((
             Text::new(""),
-            TextFont {
-                font_size: 13.0,
-                ..default()
-            },
+            crate::menu_style::MenuText::font_only(crate::hud_style::TextRole::Body),
             TextColor(Color::srgb(0.98, 0.94, 0.88)),
             ViewerUiText::Notices,
         ));

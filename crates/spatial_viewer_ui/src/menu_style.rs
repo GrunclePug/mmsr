@@ -145,8 +145,9 @@ fn style_menu_text(
     fonts: Res<HudFonts>,
     mut texts: Query<(Ref<MenuText>, &mut TextFont, &mut TextColor)>,
 ) {
+    let style_changed = theme.is_changed() || fonts.is_changed();
     for (spec, mut font, mut color) in &mut texts {
-        if !theme.is_changed() && !spec.is_changed() {
+        if !style_changed && !spec.is_changed() {
             continue;
         }
         font.set_if_neq(fonts.text_font(&theme, spec.role));

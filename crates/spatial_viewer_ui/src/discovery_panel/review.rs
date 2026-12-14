@@ -21,10 +21,10 @@ use crate::choice_control::{
     MenuCombobox,
 };
 use crate::context_menu::{ContextMenu, ContextMenuItem, ContextMenuModel, ContextMenuSection};
-use crate::ellipsize::{ellipsize_for_role, measure_text_width, EllipsisMode};
+use crate::ellipsize::{ellipsize_for_fonts, measure_text_width_with_fonts, EllipsisMode};
 use crate::hover_tip::HoverTip;
 use crate::hud_style::{
-    floating_drop_shadow, ui_color, Chassis, EngravedLabel, HudAccent, HudIcon, HudKey,
+    floating_drop_shadow, ui_color, Chassis, EngravedLabel, HudAccent, HudFonts, HudIcon, HudKey,
     HudKeyLabel, HudSegmented, HudTheme, HudToggle, LabelInk, LampAnimation, LampTone, StatusLamp,
     TextRole,
 };
@@ -2209,7 +2209,12 @@ pub(crate) fn sync_tiles_b(
     }
 }
 
-fn footer_shedding(panel: &Panel, theme: &HudTheme, win_w: f32) -> (f32, bool, bool, f32, String) {
+fn footer_shedding(
+    panel: &Panel,
+    theme: &HudTheme,
+    fonts: Option<&HudFonts>,
+    win_w: f32,
+) -> (f32, bool, bool, f32, String) {
     let sem = panel.semantic_active();
     let counts = panel.review.counts(sem);
     let summary = review_summary(counts);
@@ -2224,13 +2229,15 @@ fn footer_shedding(panel: &Panel, theme: &HudTheme, win_w: f32) -> (f32, bool, b
     } else {
         "Discard all".to_owned()
     };
-    let discard_w = measure_text_width(&discard_label, TextRole::Control, theme) + 22.0;
+    let discard_w =
+        measure_text_width_with_fonts(&discard_label, TextRole::Control, theme, fonts) + 22.0;
     let summary_text = panel
         .review
         .commit_error
         .clone()
         .unwrap_or_else(|| summary.full_text());
-    let summary_w = measure_text_width(&summary_text, TextRole::Body, theme) + 12.0;
+    let summary_w =
+        measure_text_width_with_fonts(&summary_text, TextRole::Body, theme, fonts) + 12.0;
     let sel_keys_w = 136.0_f32;
     let save_to_lbl_w = 56.0_f32;
 
@@ -2266,6 +2273,7 @@ pub(crate) fn sync_footer_dest(
     panel: Res<Panel>,
     pause: Res<PauseMenuState>,
     theme: Res<HudTheme>,
+    fonts: Option<Res<HudFonts>>,
     mut combo_state: ResMut<DiscoverComboState>,
     windows: Query<&Window, With<PrimaryWindow>>,
     mut dest_q: ParamSet<(
@@ -2298,16 +2306,17 @@ pub(crate) fn sync_footer_dest(
 
     let win_w = windows.single().ok().map_or(1440.0, Window::width);
     let (picker_w, _show_sel, show_save_to, _cta_w, _disc_lbl) =
-        footer_shedding(&panel, &theme, win_w);
+        footer_shedding(&panel, &theme, fonts.as_deref(), win_w);
 
     for mut n in &mut dest_q.p1() {
         n.display = display_if(show_save_to && !dests.is_empty());
     }
-    let (ell_dest, _) = ellipsize_for_role(
+    let (ell_dest, _) = ellipsize_for_fonts(
         &selected_dest,
         (picker_w - 36.0).max(36.0),
         TextRole::Control,
         &theme,
+        fonts.as_deref(),
         EllipsisMode::Middle,
     );
     for (mut n, mut tip) in &mut dest_q.p2() {
@@ -2327,11 +2336,12 @@ pub(crate) fn sync_footer_dest(
     for (lbl, mut t) in &mut dest_q.p5() {
         if let Some(d) = dests.get(lbl.0) {
             let leaf = destination_leaf(d);
-            let (shown, _) = ellipsize_for_role(
+            let (shown, _) = ellipsize_for_fonts(
                 leaf,
                 (picker_w * 0.5).max(48.0),
                 TextRole::Control,
                 &theme,
+                fonts.as_deref(),
                 EllipsisMode::Middle,
             );
             if t.0 != shown {
@@ -2355,6 +2365,7 @@ pub(crate) fn sync_footer_summary(
     panel: Res<Panel>,
     pause: Res<PauseMenuState>,
     theme: Res<HudTheme>,
+    fonts: Option<Res<HudFonts>>,
     windows: Query<&Window, With<PrimaryWindow>>,
     mut summary_q: ParamSet<(
         Query<&mut Node, With<ReviewDestEmptyWell>>,
@@ -2372,7 +2383,7 @@ pub(crate) fn sync_footer_summary(
     let summary = review_summary(counts);
     let form = choice_form(panel.pools.destinations.len(), false);
     let win_w = windows.single().ok().map_or(1440.0, Window::width);
-    let (_, show_sel_keys, _, _, _) = footer_shedding(&panel, &theme, win_w);
+    let (_, show_sel_keys, _, _, _) = footer_shedding(&panel, &theme, fonts.as_deref(), win_w);
 
     for mut n in &mut summary_q.p0() {
         n.display = display_if(form == ChoiceForm::Unavailable);
@@ -2438,6 +2449,7 @@ pub(crate) fn sync_footer_keys(
     panel: Res<Panel>,
     pause: Res<PauseMenuState>,
     theme: Res<HudTheme>,
+    fonts: Option<Res<HudFonts>>,
     windows: Query<&Window, With<PrimaryWindow>>,
     mut keys_q: ParamSet<(
         Query<&mut HudKey, With<ReviewFooterSelectAllButton>>,
@@ -2455,7 +2467,7 @@ pub(crate) fn sync_footer_keys(
     let counts = panel.review.counts(sem);
     let dests = &panel.pools.destinations;
     let win_w = windows.single().ok().map_or(1440.0, Window::width);
-    let (_, _, _, cta_w, discard_label) = footer_shedding(&panel, &theme, win_w);
+    let (_, _, _, cta_w, discard_label) = footer_shedding(&panel, &theme, fonts.as_deref(), win_w);
 
     for mut k in &mut keys_q.p0() {
         k.disabled = counts.total == 0 || panel.review.committing;

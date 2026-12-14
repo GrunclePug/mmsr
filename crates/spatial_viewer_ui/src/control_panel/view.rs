@@ -47,7 +47,7 @@ const METER_COLUMNS: usize = 48;
 const TRAY_MIN_WIDTH: f32 = 270.0;
 /// Narrowest a weighted child of a row gets before the row wraps, so side
 /// by side fields go onto two lines instead of clipping their values.
-const ROW_SLOT_MIN_WIDTH: f32 = 124.0;
+const ROW_SLOT_MIN_WIDTH: f32 = 130.0;
 /// Gap between the children of a row.
 const ROW_GAP: f32 = 6.0;
 /// Horizontal padding inside a text well.

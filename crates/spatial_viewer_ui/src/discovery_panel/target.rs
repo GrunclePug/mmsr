@@ -26,7 +26,7 @@ use super::state::{
 use crate::choice_control::{
     logical_rect, ComboChoices, ComboOwner, DiscoverComboState, MenuCombobox,
 };
-use crate::ellipsize::{ellipsize_for_role, measure_text_width, EllipsisMode};
+use crate::ellipsize::{ellipsize_for_fonts, measure_text_width_with_fonts, EllipsisMode};
 use crate::hover_tip::{HoverTip, HoverTipAnchor};
 use crate::hud_style::{
     floating_drop_shadow, ui_color, Chassis, EngravedLabel, HudAccent, HudFonts, HudIcon, HudKey,
@@ -2876,6 +2876,7 @@ pub(crate) fn sync_bottom_and_phase(
     panel: Res<Panel>,
     pause: Res<PauseMenuState>,
     theme: Res<HudTheme>,
+    fonts: Option<Res<HudFonts>>,
     overlay_layout: Res<TargetViewportOverlayLayout>,
     mut bottom_and_phase_q: ParamSet<(
         Query<&mut Node, With<TargetHintLine>>,
@@ -2899,7 +2900,7 @@ pub(crate) fn sync_bottom_and_phase(
     }
 
     let (status_tone, status_lit, status_ink, status_text) =
-        build_status_readout(&panel.target, &theme, vp_w);
+        build_status_readout_with_fonts(&panel.target, &theme, fonts.as_deref(), vp_w);
     for (mut lamp, mut anim) in &mut bottom_and_phase_q.p1() {
         lamp.tone = status_tone;
         lamp.lit = status_lit;
@@ -2973,6 +2974,7 @@ pub(crate) fn sync_samplers(
     panel: Res<Panel>,
     pause: Res<PauseMenuState>,
     theme: Res<HudTheme>,
+    fonts: Option<Res<HudFonts>>,
     mut combo_state: ResMut<DiscoverComboState>,
     windows: Query<&Window, With<PrimaryWindow>>,
     mut sampler_q: ParamSet<(
@@ -3018,7 +3020,8 @@ pub(crate) fn sync_samplers(
     let use_segmented = (2..=MAX_SAMPLER_SEGMENTS).contains(&samplers.len())
         && (track_avail / samplers.len() as f32) >= 64.0
         && samplers.iter().all(|s| {
-            measure_text_width(&s.label, TextRole::Control, &theme) + 16.0
+            measure_text_width_with_fonts(&s.label, TextRole::Control, &theme, fonts.as_deref())
+                + 16.0
                 <= track_avail / samplers.len() as f32
         });
     let use_single = samplers.len() == 1;
@@ -3216,8 +3219,14 @@ pub(crate) fn sync_direction(
     for (title, mut text, mut tip) in &mut dir_q.p3() {
         let full = &axis_titles[title.0];
         let max_px = (ctl_w - 115.0).max(80.0);
-        let (shown, cut) =
-            ellipsize_for_role(full, max_px, TextRole::Control, &theme, EllipsisMode::End);
+        let (shown, cut) = ellipsize_for_fonts(
+            full,
+            max_px,
+            TextRole::Control,
+            &theme,
+            Some(&fonts),
+            EllipsisMode::End,
+        );
         if text.0 != shown {
             text.0 = shown;
         }
@@ -3298,6 +3307,7 @@ pub(crate) fn sync_mix_a(
     mut panel: ResMut<Panel>,
     pause: Res<PauseMenuState>,
     theme: Res<HudTheme>,
+    fonts: Option<Res<HudFonts>>,
     windows: Query<&Window, With<PrimaryWindow>>,
     mix_container_q: Query<(Entity, Option<&Children>), With<TargetMixListContainer>>,
     mut scroll_bodies: Query<(&MenuScrollBody, &mut ScrollPosition, &ComputedNode)>,
@@ -3394,8 +3404,14 @@ pub(crate) fn sync_mix_a(
             let is_live = sum.0 == panel.target.live_index;
             let full = d.summary_text(is_live, &axis_titles);
             let max_px = (ctl_w - 130.0).max(80.0);
-            let (shown, cut) =
-                ellipsize_for_role(&full, max_px, TextRole::Body, &theme, EllipsisMode::End);
+            let (shown, cut) = ellipsize_for_fonts(
+                &full,
+                max_px,
+                TextRole::Body,
+                &theme,
+                fonts.as_deref(),
+                EllipsisMode::End,
+            );
             if text.0 != shown {
                 text.0 = shown;
             }
@@ -3655,6 +3671,7 @@ pub(crate) fn sync_overlay_poles_and_badges(
     panel: Res<Panel>,
     pause: Res<PauseMenuState>,
     theme: Res<HudTheme>,
+    fonts: Option<Res<HudFonts>>,
     viewport_tex: Res<TargetViewportTexture>,
     mut layout: ResMut<TargetViewportOverlayLayout>,
     viewport_q: Query<&ComputedNode, With<TargetViewportContainer>>,
@@ -3864,14 +3881,17 @@ pub(crate) fn sync_overlay_poles_and_badges(
             };
             let q = cam.project(anchor);
             let full = pole_label_text(neg, pos, fallback, positive);
-            let (shown, _) = ellipsize_for_role(
+            let (shown, _) = ellipsize_for_fonts(
                 &full,
                 max_label_tw,
                 TextRole::Control,
                 &theme,
+                fonts.as_deref(),
                 EllipsisMode::End,
             );
-            let tw = measure_text_width(&shown, TextRole::Control, &theme) as f64;
+            let tw =
+                measure_text_width_with_fonts(&shown, TextRole::Control, &theme, fonts.as_deref())
+                    as f64;
             let back = q.z > cam.d;
             wanted.push(PoleLabelWanted {
                 x: q.x,
@@ -4218,6 +4238,15 @@ pub fn build_status_readout(
     theme: &spatial_theme::Theme,
     viewport_width: f32,
 ) -> (LampTone, bool, MenuInk, String) {
+    build_status_readout_with_fonts(target, theme, None, viewport_width)
+}
+
+fn build_status_readout_with_fonts(
+    target: &super::state::TargetUiState,
+    theme: &spatial_theme::Theme,
+    fonts: Option<&HudFonts>,
+    viewport_width: f32,
+) -> (LampTone, bool, MenuInk, String) {
     let kind = classify_target_readout(
         target.aimed_positive_count(),
         target.force,
@@ -4288,7 +4317,9 @@ pub fn build_status_readout(
             let max_text_px = (viewport_width - 16.0 - 34.0).max(60.0);
             while parts.len() > 1 {
                 let joined = parts.join("  |  ");
-                if measure_text_width(&joined, TextRole::Control, theme) <= max_text_px {
+                if measure_text_width_with_fonts(&joined, TextRole::Control, theme, fonts)
+                    <= max_text_px
+                {
                     break;
                 }
                 parts.pop();

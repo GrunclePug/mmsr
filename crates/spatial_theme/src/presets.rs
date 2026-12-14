@@ -187,8 +187,8 @@ fn basalt_tungsten() -> Theme {
             xl_px: 20.0,
         },
         typography: TypeTokens {
-            sans_family: "Geist",
-            mono_family: "Geist Mono",
+            sans_family: "Inter",
+            mono_family: "Noto Sans Mono",
             display_family: "Doto",
             body_px: 12.5,
             control_px: 11.5,

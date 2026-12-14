@@ -556,10 +556,7 @@ pub(crate) fn spawn_rename_prompt(parent: &mut ChildSpawnerCommands) {
         .with_children(|prompt| {
             prompt.spawn((
                 Text::new("Rename folder"),
-                TextFont {
-                    font_size: 15.0,
-                    ..default()
-                },
+                crate::menu_style::MenuText::font_only(crate::hud_style::TextRole::Title),
                 TextColor(Color::srgb(0.96, 0.97, 0.99)),
             ));
             prompt
@@ -583,10 +580,9 @@ pub(crate) fn spawn_rename_prompt(parent: &mut ChildSpawnerCommands) {
                         TextFieldBinding::Entry(TextEntryTarget::FolderName),
                         (
                             Text::new(""),
-                            TextFont {
-                                font_size: 13.0,
-                                ..default()
-                            },
+                            crate::menu_style::MenuText::font_only(
+                                crate::hud_style::TextRole::Body,
+                            ),
                             TextColor(Color::srgb(0.94, 0.96, 0.98)),
                             RenamePromptPart::Text,
                         ),
@@ -594,10 +590,7 @@ pub(crate) fn spawn_rename_prompt(parent: &mut ChildSpawnerCommands) {
                 });
             prompt.spawn((
                 Text::new("Enter to save, Esc to cancel. Empty restores the default name."),
-                TextFont {
-                    font_size: 11.0,
-                    ..default()
-                },
+                crate::menu_style::MenuText::font_only(crate::hud_style::TextRole::Control),
                 TextColor(Color::srgba(0.70, 0.76, 0.84, 0.85)),
             ));
         });

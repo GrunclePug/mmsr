@@ -126,7 +126,7 @@ pub fn layout_engraved_labels(
                     ));
                 }
             });
-        } else if theme.is_changed() {
+        } else if theme.is_changed() || fonts.is_changed() {
             let mut restyle = glyphs.iter_many_mut(children.into_iter().flatten());
             while let Some((mut glyph_font, mut glyph_color)) = restyle.fetch_next() {
                 glyph_font.set_if_neq(font.clone());

@@ -678,8 +678,11 @@ pub fn style_key_labels(
         else {
             continue;
         };
-        let stale =
-            theme.is_changed() || label.is_added() || key.is_changed() || state.is_changed();
+        let stale = theme.is_changed()
+            || fonts.is_changed()
+            || label.is_added()
+            || key.is_changed()
+            || state.is_changed();
         if !stale {
             continue;
         }

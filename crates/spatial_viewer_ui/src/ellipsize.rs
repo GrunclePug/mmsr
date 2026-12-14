@@ -3,11 +3,11 @@
 //! segment intact, e.g. `Pictures/…/landscapes`).
 
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use spatial_theme::Theme;
 
-use crate::hud_style::{embedded_font_bytes, TextRole};
+use crate::hud_style::{embedded_font_bytes, HudFonts, TextRole};
 
 const ELLIPSIS: &str = "…";
 
@@ -38,8 +38,9 @@ pub fn ellipsize(
 }
 
 /// Width-aware ellipsis measured against the real embedded font metrics for
-/// `role` under `theme` (Geist, Geist Mono, Doto), falling back to a proportional
-/// character-width estimate for non-embedded families.
+/// `role` under `theme` (Inter, Noto Sans Mono, Geist, Geist Mono, Doto),
+/// falling back to a proportional character-width estimate for non-embedded
+/// families.
 pub fn ellipsize_for_role(
     text: &str,
     max_px: f32,
@@ -50,12 +51,42 @@ pub fn ellipsize_for_role(
     ellipsize_with(text, max_px, mode, |s| measure_text_width(s, role, theme))
 }
 
+/// Width-aware ellipsis measured against the active [`HudFonts`] override (or
+/// `theme`'s embedded font when no override is active), falling back to a
+/// proportional character-width estimate when no `hmtx` advance table exists.
+pub fn ellipsize_for_fonts(
+    text: &str,
+    max_px: f32,
+    role: TextRole,
+    theme: &Theme,
+    fonts: Option<&HudFonts>,
+    mode: EllipsisMode,
+) -> (String, bool) {
+    ellipsize_with(text, max_px, mode, |s| {
+        measure_text_width_with_fonts(s, role, theme, fonts)
+    })
+}
+
 /// Measures single-line advance width of `text` in logical pixels for `role`
 /// under `theme` using the embedded font's TrueType `hmtx` advance table when
 /// available.
 pub fn measure_text_width(text: &str, role: TextRole, theme: &Theme) -> f32 {
+    measure_text_width_with_fonts(text, role, theme, None)
+}
+
+/// Measures single-line advance width of `text` in logical pixels for `role`
+/// using the active [`HudFonts`] advance table when a user font override is
+/// loaded, otherwise falling back to `theme`'s embedded font metrics.
+pub fn measure_text_width_with_fonts(
+    text: &str,
+    role: TextRole,
+    theme: &Theme,
+    fonts: Option<&HudFonts>,
+) -> f32 {
     let (family, size_px) = role_family_and_size(role, theme);
-    if let Some(metrics) = font_metrics(family) {
+    if let Some(metrics) = fonts.and_then(|f| f.active_advance_table(role)) {
+        metrics.measure(text, size_px)
+    } else if let Some(metrics) = font_metrics(family) {
         metrics.measure(text, size_px)
     } else {
         let ratio = match role {
@@ -200,12 +231,24 @@ fn role_family_and_size(role: TextRole, theme: &Theme) -> (&'static str, f32) {
     }
 }
 
-/// Minimal safe TrueType horizontal advance table parsed from embedded TTF data.
-struct TtfAdvanceTable {
+/// Minimal safe TrueType horizontal advance table parsed from TTF/OTF data.
+#[derive(Debug)]
+pub(crate) struct TtfAdvanceTable {
     units_per_em: f32,
     fallback_advance: u16,
     glyph_advances: Vec<u16>,
     cmap: HashMap<u32, u16>,
+}
+
+/// Parse an `hmtx` advance table from raw TTF/OTF bytes for dynamic system font
+/// measurement.
+pub(crate) fn parse_advance_table(bytes: &[u8]) -> Option<Arc<TtfAdvanceTable>> {
+    TtfAdvanceTable::parse(bytes).map(Arc::new)
+}
+
+/// Cached advance table for one of the bundled embedded font families.
+pub(crate) fn embedded_advance_table(family: &str) -> Option<Arc<TtfAdvanceTable>> {
+    font_metrics_arc(family)
 }
 
 impl TtfAdvanceTable {
@@ -394,19 +437,31 @@ fn read_u32(bytes: &[u8], offset: usize) -> Option<u32> {
     Some(u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
-fn font_metrics(family: &str) -> Option<&'static TtfAdvanceTable> {
-    static GEIST_METRICS: OnceLock<Option<TtfAdvanceTable>> = OnceLock::new();
-    static GEIST_MONO_METRICS: OnceLock<Option<TtfAdvanceTable>> = OnceLock::new();
-    static DOTO_METRICS: OnceLock<Option<TtfAdvanceTable>> = OnceLock::new();
+fn font_metrics_arc(family: &str) -> Option<Arc<TtfAdvanceTable>> {
+    static INTER_METRICS: OnceLock<Option<Arc<TtfAdvanceTable>>> = OnceLock::new();
+    static NOTO_SANS_MONO_METRICS: OnceLock<Option<Arc<TtfAdvanceTable>>> = OnceLock::new();
+    static GEIST_METRICS: OnceLock<Option<Arc<TtfAdvanceTable>>> = OnceLock::new();
+    static GEIST_MONO_METRICS: OnceLock<Option<Arc<TtfAdvanceTable>>> = OnceLock::new();
+    static DOTO_METRICS: OnceLock<Option<Arc<TtfAdvanceTable>>> = OnceLock::new();
 
     let cell = match family {
+        "Inter" => &INTER_METRICS,
+        "Noto Sans Mono" => &NOTO_SANS_MONO_METRICS,
         "Geist" => &GEIST_METRICS,
         "Geist Mono" => &GEIST_MONO_METRICS,
         "Doto" => &DOTO_METRICS,
         _ => return None,
     };
-    cell.get_or_init(|| embedded_font_bytes(family).and_then(TtfAdvanceTable::parse))
-        .as_ref()
+    cell.get_or_init(|| {
+        embedded_font_bytes(family)
+            .and_then(TtfAdvanceTable::parse)
+            .map(Arc::new)
+    })
+    .clone()
+}
+
+fn font_metrics(family: &str) -> Option<Arc<TtfAdvanceTable>> {
+    font_metrics_arc(family)
 }
 
 #[cfg(test)]
@@ -519,6 +574,49 @@ mod tests {
         assert!(
             (base - combining).abs() < 0.01,
             "combining mark should add zero advance: base={base} combining={combining}"
+        );
+    }
+
+    #[test]
+    fn measure_text_width_with_fonts_tracks_active_font_override() {
+        use bevy::prelude::*;
+
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+            .init_asset::<Font>()
+            .init_resource::<crate::hud_style::FontSettings>()
+            .add_systems(Update, crate::hud_style::sync_font_settings);
+        crate::hud_style::add_embedded_fonts(&mut app);
+
+        let theme = Theme::default();
+        app.update();
+        let default_fonts = app.world().resource::<HudFonts>().clone();
+        let prop_i =
+            measure_text_width_with_fonts("iiiiii", TextRole::Body, &theme, Some(&default_fonts));
+        let prop_w =
+            measure_text_width_with_fonts("WWWWWW", TextRole::Body, &theme, Some(&default_fonts));
+        assert!(
+            prop_w > prop_i * 2.0,
+            "default Inter should measure proportionally"
+        );
+
+        // Switching to Noto Sans Mono makes Body measure with monospace advances.
+        app.world_mut()
+            .resource_mut::<crate::hud_style::FontSettings>()
+            .family = Some("Noto Sans Mono".to_owned());
+        app.update();
+        let mono_fonts = app.world().resource::<HudFonts>().clone();
+        let mono_i =
+            measure_text_width_with_fonts("iiiiii", TextRole::Body, &theme, Some(&mono_fonts));
+        let mono_w =
+            measure_text_width_with_fonts("WWWWWW", TextRole::Body, &theme, Some(&mono_fonts));
+        assert!(
+            (mono_i - mono_w).abs() < 0.01,
+            "overridden Noto Sans Mono should measure equal width for i/W: {mono_i} vs {mono_w}"
+        );
+        assert!(
+            mono_i > prop_i * 1.5,
+            "monospaced 'iiiiii' ({mono_i}) should measure wider than proportional Inter ({prop_i})"
         );
     }
 }

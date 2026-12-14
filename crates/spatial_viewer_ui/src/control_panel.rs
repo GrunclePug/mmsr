@@ -81,7 +81,7 @@ const PILL_COLLAPSED_WIDTH: f32 = 250.0;
 const PILL_NARROW_WIDTH: f32 = 360.0;
 /// Width of the open panel when it holds section bays or the server asks
 /// for a wide layout: room for two trays side by side.
-const PILL_WIDE_WIDTH: f32 = 740.0;
+const PILL_WIDE_WIDTH: f32 = 760.0;
 
 /// What a rebuilt widget's button does when pressed. Carries the control id
 /// rather than an index, so a rebuild cannot leave a stale row pointing at a
@@ -2307,8 +2307,9 @@ pub fn update_control_text(
     let (Some(theme), Some(fonts)) = (theme, fonts) else {
         return;
     };
+    let style_changed = theme.is_changed() || fonts.is_changed();
     for (ink, mut font, mut color) in &mut inks {
-        if theme.is_changed() || ink.is_added() || ink.is_changed() {
+        if style_changed || ink.is_added() || ink.is_changed() {
             let (next_font, next_color) = ink.style(&theme, &fonts);
             font.set_if_neq(next_font);
             color.set_if_neq(next_color);
@@ -5126,7 +5127,7 @@ mod tests {
     fn ui_layout_app(size: UVec2, panel: ControlPanel, spawn: impl FnOnce(&mut World)) -> App {
         use crate::hud_frame::fit_hud_right_column;
         use crate::hud_style::{
-            layout_engraved_labels, style_key_labels, HudFonts, HudTheme, DOTO, GEIST, GEIST_MONO,
+            add_embedded_fonts, layout_engraved_labels, style_key_labels, HudTheme,
         };
         use bevy::app::{HierarchyPropagatePlugin, PropagateSet};
         use bevy::camera::{ComputedCameraValues, RenderTargetInfo, Viewport};
@@ -5144,27 +5145,14 @@ mod tests {
         app.add_plugins((MinimalPlugins, AssetPlugin::default()))
             .init_asset::<Font>()
             .add_message::<MouseWheel>();
-        let mono: &[u8] = include_bytes!("../../../assets/fonts/GeistMono-Variable.ttf");
-        let faces: [(Handle<Font>, &[u8]); 4] = [
-            (
-                GEIST,
-                include_bytes!("../../../assets/fonts/Geist-Variable.ttf"),
-            ),
-            (GEIST_MONO, mono),
-            (
-                DOTO,
-                include_bytes!("../../../assets/fonts/Doto-Variable.ttf"),
-            ),
-            // Stands in for Bevy's built-in monospaced font, which the
-            // viewer's older pills use.
-            (Handle::default(), mono),
-        ];
+        add_embedded_fonts(&mut app);
         {
-            let mut fonts = app.world_mut().resource_mut::<Assets<Font>>();
-            for (handle, data) in faces {
-                let font = Font::try_from_bytes(data.to_vec()).expect("embedded font parses");
-                fonts.insert(handle.id(), font).expect("font inserts");
-            }
+            let built_in = Font::try_from_bytes(bevy::text::DEFAULT_FONT_DATA.to_vec())
+                .expect("built-in font parses");
+            app.world_mut()
+                .resource_mut::<Assets<Font>>()
+                .insert(Handle::<Font>::default().id(), built_in)
+                .expect("built-in font inserts");
         }
         app.add_plugins((
             HierarchyPropagatePlugin::<ComputedUiTargetCamera>::new(PostUpdate),
@@ -5175,8 +5163,7 @@ mod tests {
         .init_resource::<TextPipeline>()
         .init_resource::<CosmicFontSystem>()
         .init_resource::<SwashCache>()
-        .init_resource::<HudTheme>()
-        .init_resource::<HudFonts>();
+        .init_resource::<HudTheme>();
         let mut state = ControlPanelState::default();
         state.apply_panel(panel, 0, 0);
         state.pill_expanded = true;

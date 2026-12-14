@@ -298,7 +298,7 @@ fn style_ink(
         })
     };
     for (spec, mut font, mut ink) in &mut text {
-        if spec.is_changed() || theme.is_changed() {
+        if spec.is_changed() || theme.is_changed() || fonts.is_changed() {
             let mut next_font = fonts.text_font(&theme, spec.role);
             if matches!(spec.source, Ink::Readout) {
                 next_font.font = fonts.family_or_default(theme.typography.display_family);

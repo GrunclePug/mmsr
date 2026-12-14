@@ -14,7 +14,8 @@ pub use distance_legend::{
 mod edit_panel;
 pub mod ellipsize;
 pub use ellipsize::{
-    ellipsize, ellipsize_for_role, ellipsize_with, measure_text_width, EllipsisMode,
+    ellipsize, ellipsize_for_fonts, ellipsize_for_role, ellipsize_with, measure_text_width,
+    measure_text_width_with_fonts, EllipsisMode,
 };
 mod experimental_panel;
 mod folder_panel;
@@ -29,6 +30,7 @@ pub use hud_frame::{
     fit_hud_right_column, hud_gizmo_rect, hud_right_column_max_height, hud_safe_frame,
     HudRightColumn, HUD_GIZMO_MAX, HUD_INSET, HUD_MAX_ASPECT,
 };
+pub use hud_style::FontSettings;
 mod input_bindings;
 mod look_crosshair;
 #[cfg(test)]
@@ -979,6 +981,8 @@ pub enum ViewerUiButton {
     ToggleExperimentalHdr,
     CycleExperimentalTonemapping,
     SetResolutionScaleFromSlider,
+    /// Opens the Settings > Display > Font combobox.
+    SettingsFontOpen,
     SetAudioVolumeFromSlider,
     ToggleRememberPlaybackPosition,
     ToggleRememberCamera,
@@ -1096,6 +1100,7 @@ pub enum ViewerUiText {
     PerformanceSummary,
     PerformanceDetails,
     ResolutionSummary,
+    SettingsFontValue,
     AudioVolumeSummary,
     RememberPlaybackPositionMark,
     RememberCameraMark,
@@ -2475,6 +2480,68 @@ pub fn handle_resolution_buttons(
     }
 }
 
+pub fn handle_font_settings_buttons(
+    mut font_settings: ResMut<FontSettings>,
+    hud_fonts: Res<hud_style::HudFonts>,
+    theme: Res<hud_style::HudTheme>,
+    mut combo: ResMut<MenuCombobox>,
+    interaction_query: ButtonInteractionQuery,
+) {
+    for (interaction, button) in &interaction_query {
+        if *interaction != Interaction::Pressed {
+            continue;
+        }
+        match *button {
+            ViewerUiButton::SettingsFontOpen => {
+                combo.toggle(
+                    ComboOwner::SettingsFont,
+                    hud_fonts.font_choices(&font_settings, &theme),
+                );
+            }
+            ViewerUiButton::MenuComboOption(row) => {
+                if combo.owner() != Some(ComboOwner::SettingsFont) {
+                    continue;
+                }
+                let current = hud_fonts.font_choices(&font_settings, &theme);
+                if !combo.still_offered(Some(&current)) {
+                    combo.close();
+                    continue;
+                }
+                if let Some((ComboOwner::SettingsFont, value)) = combo.pick(row) {
+                    let next = FontSettings::from_option_value(&value);
+                    if *font_settings != next {
+                        *font_settings = next;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+pub fn update_font_settings_ui(
+    font_settings: Res<FontSettings>,
+    hud_fonts: Res<hud_style::HudFonts>,
+    theme: Res<hud_style::HudTheme>,
+    combo: Res<MenuCombobox>,
+    mut text_query: UiTextQuery,
+    mut keys: Query<(&ViewerUiButton, &mut hud_style::HudKey)>,
+) {
+    let label = hud_fonts.display_label(&font_settings, &theme);
+    for (mut text, text_kind) in &mut text_query {
+        if matches!(text_kind, ViewerUiText::SettingsFontValue) && **text != label {
+            **text = label.clone();
+        }
+    }
+    let open = combo.owner() == Some(ComboOwner::SettingsFont);
+    for (button, mut key) in &mut keys {
+        if matches!(button, ViewerUiButton::SettingsFontOpen) {
+            let next = key.with_selected(open);
+            key.set_if_neq(next);
+        }
+    }
+}
+
 pub fn handle_audio_buttons(
     mut audio_settings: ResMut<AudioSettings>,
     mouse_buttons: Res<ButtonInput<MouseButton>>,
@@ -3323,13 +3390,16 @@ fn spawn_pause_overlay_at(parent: &mut ChildSpawnerCommands, global_z: Option<i3
 
 /// The settings screen's sections.
 fn spawn_settings_trays(settings: &mut ChildSpawnerCommands) {
-    spawn_tray(settings, Some("Display & sound")).with_children(|tray| {
+    spawn_tray(settings, Some("Display")).with_children(|tray| {
         spawn_settings_slider(
             tray,
             ViewerUiText::ResolutionSummary,
             ViewerUiButton::SetResolutionScaleFromSlider,
             ViewerUiPanel::ResolutionScaleFill,
         );
+        spawn_settings_font_row(tray);
+    });
+    spawn_tray(settings, Some("Sound")).with_children(|tray| {
         spawn_settings_slider(
             tray,
             ViewerUiText::AudioVolumeSummary,
@@ -3369,6 +3439,63 @@ fn spawn_settings_trays(settings: &mut ChildSpawnerCommands) {
             KeyRow::Segmented,
         );
     });
+}
+
+/// The Settings > Display > Font combobox row.
+fn spawn_settings_font_row(parent: &mut ChildSpawnerCommands) {
+    parent
+        .spawn(Node {
+            width: Val::Percent(100.0),
+            align_items: AlignItems::Center,
+            justify_content: JustifyContent::SpaceBetween,
+            column_gap: Val::Px(12.0),
+            ..default()
+        })
+        .with_children(|row| {
+            row.spawn((Text::new("Font"), MenuText::body(MenuInk::PRIMARY)));
+            row.spawn((
+                Button,
+                Node {
+                    min_width: Val::Px(180.0),
+                    max_width: Val::Px(240.0),
+                    height: Val::Px(menu_style::SMALL_KEY_HEIGHT),
+                    padding: UiRect::horizontal(Val::Px(12.0)),
+                    column_gap: Val::Px(8.0),
+                    justify_content: JustifyContent::SpaceBetween,
+                    align_items: AlignItems::Center,
+                    overflow: Overflow::clip(),
+                    flex_shrink: 0.0,
+                    ..default()
+                },
+                hud_style::HudKey::raised(),
+                ViewerUiButton::SettingsFontOpen,
+            ))
+            .with_children(|key| {
+                key.spawn(Node {
+                    flex_grow: 1.0,
+                    min_width: Val::Px(0.0),
+                    overflow: Overflow::clip(),
+                    align_items: AlignItems::Center,
+                    ..default()
+                })
+                .with_child((
+                    Text::default(),
+                    TextLayout::new_with_no_wrap(),
+                    hud_style::HudKeyLabel,
+                    ViewerUiText::SettingsFontValue,
+                ));
+                key.spawn((
+                    ImageNode::new(hud_style::HudIcon::ChevronDown.handle()),
+                    Node {
+                        width: Val::Px(12.0),
+                        height: Val::Px(12.0),
+                        flex_shrink: 0.0,
+                        ..default()
+                    },
+                    hud_style::HudKeyLabel,
+                ));
+            });
+        });
 }
 
 /// A setting's value line above a dot-matrix slider whose value follows
@@ -3961,7 +4088,7 @@ pub(crate) fn spawn_pill_button(
     parent: &mut ChildSpawnerCommands,
     action: ViewerUiButton,
     text_kind: ViewerUiText,
-    font_size: f32,
+    _font_size: f32,
 ) {
     if let Some(cap) = DockCap::drawer(action) {
         style_pill(parent, false);
@@ -4037,10 +4164,7 @@ pub(crate) fn spawn_pill_button(
         ))
         .with_child((
             Text::new(""),
-            TextFont {
-                font_size,
-                ..default()
-            },
+            MenuText::font_only(hud_style::TextRole::Control),
             TextColor(Color::srgb(0.94, 0.96, 0.98)),
             text_kind,
         ));
@@ -4072,10 +4196,7 @@ pub(crate) fn spawn_button(parent: &mut ChildSpawnerCommands, action: ViewerUiBu
         ))
         .with_child((
             Text::new(label),
-            TextFont {
-                font_size: 12.0,
-                ..default()
-            },
+            MenuText::font_only(hud_style::TextRole::Control),
             TextColor(Color::srgb(0.94, 0.96, 0.98)),
         ));
 }
@@ -4084,10 +4205,7 @@ pub(crate) fn spawn_button(parent: &mut ChildSpawnerCommands, action: ViewerUiBu
 pub(crate) fn spawn_text(parent: &mut ChildSpawnerCommands, text_kind: ViewerUiText) {
     parent.spawn((
         Text::new(""),
-        TextFont {
-            font_size: 12.0,
-            ..default()
-        },
+        MenuText::font_only(hud_style::TextRole::Body),
         TextColor(Color::srgb(0.78, 0.82, 0.88)),
         text_kind,
     ));
@@ -4809,5 +4927,88 @@ mod tests {
         assert!(capture.pointer_taken());
         assert!(capture.wants_pointer());
         assert!(capture.blocks_world_clicks());
+    }
+
+    #[test]
+    fn settings_font_combobox_opens_picks_and_restyles_text_live() {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+            .init_asset::<Font>()
+            .init_resource::<hud_style::HudTheme>()
+            .init_resource::<FontSettings>()
+            .init_resource::<MenuCombobox>()
+            .add_systems(
+                Update,
+                (
+                    handle_font_settings_buttons,
+                    hud_style::sync_font_settings,
+                    update_font_settings_ui,
+                )
+                    .chain(),
+            );
+        hud_style::add_embedded_fonts(&mut app);
+
+        let open_btn = app
+            .world_mut()
+            .spawn((
+                Button,
+                Interaction::None,
+                hud_style::HudKey::raised(),
+                ViewerUiButton::SettingsFontOpen,
+            ))
+            .id();
+        let opt_row1 = app
+            .world_mut()
+            .spawn((
+                Button,
+                Interaction::None,
+                ViewerUiButton::MenuComboOption(1),
+            ))
+            .id();
+        let value_text = app
+            .world_mut()
+            .spawn((Text::default(), ViewerUiText::SettingsFontValue))
+            .id();
+
+        app.update();
+        assert_eq!(
+            app.world().get::<Text>(value_text).unwrap().0,
+            "Default (Inter)"
+        );
+
+        // Clicking SettingsFontOpen opens the shared combobox for SettingsFont.
+        *app.world_mut().get_mut::<Interaction>(open_btn).unwrap() = Interaction::Pressed;
+        app.update();
+        *app.world_mut().get_mut::<Interaction>(open_btn).unwrap() = Interaction::None;
+        assert_eq!(
+            app.world().resource::<MenuCombobox>().owner(),
+            Some(ComboOwner::SettingsFont)
+        );
+        assert!(
+            app.world()
+                .get::<hud_style::HudKey>(open_btn)
+                .unwrap()
+                .selected
+        );
+
+        // Clicking row 1 ("Geist") applies FontSettings and updates HudFonts.
+        *app.world_mut().get_mut::<Interaction>(opt_row1).unwrap() = Interaction::Pressed;
+        app.update();
+        assert_eq!(
+            app.world().resource::<FontSettings>().family.as_deref(),
+            Some("Geist")
+        );
+        assert_eq!(app.world().resource::<MenuCombobox>().owner(), None);
+        assert_eq!(app.world().get::<Text>(value_text).unwrap().0, "Geist");
+        let theme = app.world().resource::<hud_style::HudTheme>();
+        let fonts = app.world().resource::<hud_style::HudFonts>();
+        assert_eq!(
+            fonts.text_font(theme, hud_style::TextRole::Body).font,
+            hud_style::GEIST
+        );
+        assert_eq!(
+            fonts.text_font(theme, hud_style::TextRole::Label).font,
+            hud_style::GEIST_MONO
+        );
     }
 }

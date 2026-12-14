@@ -53,8 +53,13 @@ pub use dot_matrix::{
     DotMatrixMaterial, DotMatrixUniform, MatrixFill, MatrixHead, MatrixLayout, MATRIX_PAD,
     MAX_LEVEL_COLUMNS, NEEDLE_OVERHANG_PX,
 };
+#[cfg(test)]
+pub(crate) use fonts::add_embedded_fonts;
 pub(crate) use fonts::embedded_font_bytes;
-pub use fonts::{HudFonts, TextRole, DOTO, GEIST, GEIST_MONO};
+pub use fonts::{
+    sync_font_settings, FontSettings, HudFonts, TextRole, DOTO, GEIST, GEIST_MONO, INTER,
+    NOTO_SANS_MONO,
+};
 pub use icons::HudIcon;
 pub use interaction::{sync_hud_interactions, HudInteraction};
 pub use label::{layout_engraved_labels, EngravedGlyph, EngravedLabel, LabelInk};
@@ -102,20 +107,22 @@ impl Plugin for HudStylePlugin {
         embedded_asset!(app, "shaders/control.wgsl");
         fonts::add_embedded_fonts(app);
         icons::add_embedded_icons(app);
-        app.add_plugins(HudThemePlugin {
-            user_theme_path: self.user_theme_path.clone(),
-        })
-        .add_plugins((
-            UiMaterialPlugin::<ChassisMaterial>::default(),
-            UiMaterialPlugin::<DotMatrixMaterial>::default(),
-            UiMaterialPlugin::<CapButtonMaterial>::default(),
-            UiMaterialPlugin::<ControlMaterial>::default(),
-        ))
-        .configure_sets(PreUpdate, HudStateSystems.after(UiSystems::Focus))
-        .add_systems(
-            PreUpdate,
-            (sync_hud_interactions, apply_control_presses).in_set(HudStateSystems),
-        );
+        app.init_resource::<FontSettings>()
+            .add_plugins(HudThemePlugin {
+                user_theme_path: self.user_theme_path.clone(),
+            })
+            .add_systems(Update, fonts::sync_font_settings.in_set(HudThemeSystems))
+            .add_plugins((
+                UiMaterialPlugin::<ChassisMaterial>::default(),
+                UiMaterialPlugin::<DotMatrixMaterial>::default(),
+                UiMaterialPlugin::<CapButtonMaterial>::default(),
+                UiMaterialPlugin::<ControlMaterial>::default(),
+            ))
+            .configure_sets(PreUpdate, HudStateSystems.after(UiSystems::Focus))
+            .add_systems(
+                PreUpdate,
+                (sync_hud_interactions, apply_control_presses).in_set(HudStateSystems),
+            );
         add_style_systems(app);
     }
 

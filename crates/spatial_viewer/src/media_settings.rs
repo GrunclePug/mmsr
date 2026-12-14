@@ -23,8 +23,9 @@ use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
 use spatial_viewer_ui::{
     Animation, AnimationSettings, AudioSettings, BillboardControls, DownloadDestination,
-    DownloadSettings, ExperimentalSettings, PlaybackSettings, SplatQualityMode, ViewSettings,
-    DEFAULT_TILE_CACHE_ENABLED, DEFAULT_TILE_CACHE_MIB, MAX_TILE_CACHE_MIB, MIN_TILE_CACHE_MIB,
+    DownloadSettings, ExperimentalSettings, FontSettings, PlaybackSettings, SplatQualityMode,
+    ViewSettings, DEFAULT_TILE_CACHE_ENABLED, DEFAULT_TILE_CACHE_MIB, MAX_TILE_CACHE_MIB,
+    MIN_TILE_CACHE_MIB,
 };
 
 use crate::catalog_session::user_state_directory;
@@ -210,6 +211,9 @@ struct SettingsFile {
     splat_quality: String,
     /// Where a web media download saves.
     download_destination: SavedDownloadDestination,
+    /// User-selected UI font family (`None` uses the theme default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ui_font: Option<String>,
     videos: BTreeMap<String, VideoFileSettings>,
 }
 
@@ -253,6 +257,7 @@ impl Default for SettingsFile {
             tile_cache_budget_mib: DEFAULT_TILE_CACHE_MIB,
             splat_quality: SplatQualityMode::default().label().to_owned(),
             download_destination: SavedDownloadDestination::default(),
+            ui_font: None,
             videos: BTreeMap::new(),
         }
     }
@@ -307,6 +312,7 @@ struct AppSettings {
     master_volume: f32,
     animations: SavedAnimations,
     download_destination: SavedDownloadDestination,
+    ui_font: Option<String>,
 }
 
 impl AppSettings {
@@ -316,6 +322,7 @@ impl AppSettings {
         animations: &AnimationSettings,
         view: &ViewSettings,
         downloads: &DownloadSettings,
+        font: &FontSettings,
     ) -> Self {
         Self {
             remember_playback_position: playback.remember_position,
@@ -323,6 +330,7 @@ impl AppSettings {
             master_volume: audio.volume(),
             animations: SavedAnimations::of(animations),
             download_destination: SavedDownloadDestination::of(&downloads.destination),
+            ui_font: font.family.clone(),
         }
     }
 }
@@ -335,6 +343,7 @@ pub struct LoadedSettings {
     pub animations: AnimationSettings,
     pub view: ViewSettings,
     pub downloads: DownloadSettings,
+    pub font: FontSettings,
 }
 
 #[derive(Resource)]
@@ -389,6 +398,7 @@ impl MediaSettings {
                 choose_folder_requested: false,
                 dialog_error: None,
             },
+            font: FontSettings::from_option_value(saved.ui_font.as_deref().unwrap_or("")),
             media: Self::from_file(saved, file),
         }
     }
@@ -570,6 +580,7 @@ impl MediaSettings {
             tile_cache_budget_mib: self.tile_cache_budget_mib,
             splat_quality: self.splat_quality.label().to_owned(),
             download_destination: app.download_destination,
+            ui_font: app.ui_font,
             videos: self
                 .videos
                 .iter()
@@ -729,6 +740,7 @@ pub fn save_media_settings(
     animation_settings: Res<AnimationSettings>,
     view_settings: Res<ViewSettings>,
     download_settings: Res<DownloadSettings>,
+    font_settings: Res<FontSettings>,
     billboard_controls: Res<BillboardControls>,
     experimental_settings: Option<Res<ExperimentalSettings>>,
     mut media_settings: ResMut<MediaSettings>,
@@ -744,6 +756,7 @@ pub fn save_media_settings(
         )
         || edited(view_settings.is_changed(), view_settings.is_added())
         || edited(download_settings.is_changed(), download_settings.is_added())
+        || edited(font_settings.is_changed(), font_settings.is_added())
     {
         media_settings.mark_changed();
     }
@@ -754,6 +767,7 @@ pub fn save_media_settings(
             &animation_settings,
             &view_settings,
             &download_settings,
+            &font_settings,
         )
     });
 }
@@ -768,6 +782,7 @@ pub fn save_media_settings_on_exit(
     animation_settings: Res<AnimationSettings>,
     view_settings: Res<ViewSettings>,
     download_settings: Res<DownloadSettings>,
+    font_settings: Res<FontSettings>,
     billboard_controls: Res<BillboardControls>,
     experimental_settings: Option<Res<ExperimentalSettings>>,
     mut media_settings: ResMut<MediaSettings>,
@@ -782,6 +797,7 @@ pub fn save_media_settings_on_exit(
                 &animation_settings,
                 &view_settings,
                 &download_settings,
+                &font_settings,
             ),
             true,
         );
@@ -860,6 +876,7 @@ mod tests {
             master_volume: 0.4,
             animations: SavedAnimations::of(&animations),
             download_destination: SavedDownloadDestination::Folder(PathBuf::from("E:/saved")),
+            ui_font: None,
         };
         let mut billboards = BillboardControls::new(1024, 0);
         billboards.grow_on_hover = false;
@@ -915,15 +932,25 @@ mod tests {
             &AnimationSettings::default(),
             &ViewSettings::default(),
             &DownloadSettings::default(),
+            &FontSettings::from_option_value("Geist"),
         );
         settings.save(app, true);
         assert!(settings.unsaved_since.is_none());
 
         let saved: SettingsFile =
             serde_json::from_str(&fs::read_to_string(&file).expect("written")).expect("decodes");
+        assert_eq!(saved.ui_font.as_deref(), Some("Geist"));
         let reloaded = MediaSettings::from_file(saved, None);
         assert!(!reloaded.video(&path).looping);
         let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn missing_ui_font_in_older_settings_file_defaults_to_none() {
+        let saved: SettingsFile = serde_json::from_str("{}").expect("empty settings file decodes");
+        assert_eq!(saved.ui_font, None);
+        let encoded = serde_json::to_string(&saved).expect("encodes");
+        assert!(!encoded.contains("ui_font"));
     }
 
     #[test]
@@ -960,6 +987,7 @@ mod tests {
             &AnimationSettings::default(),
             &ViewSettings::default(),
             &DownloadSettings::default(),
+            &FontSettings::default(),
         );
         settings.save(app.clone(), true);
         assert!(settings.unsaved_since.is_none());

@@ -1613,7 +1613,8 @@ pub fn sync_plugin_ui_surfaces(
     let resolved_theme: &Theme = theme.as_deref().map_or(&default_theme, |t| &t.0);
     let default_fonts = HudFonts::default();
     let resolved_fonts: &HudFonts = fonts.as_deref().unwrap_or(&default_fonts);
-    let theme_changed = theme.as_ref().is_some_and(|t| t.is_changed());
+    let theme_changed = theme.as_ref().is_some_and(|t| t.is_changed())
+        || fonts.as_ref().is_some_and(|f| f.is_changed());
 
     if runtime.last_revision == Some(surfaces.revision) && !theme_changed {
         return;

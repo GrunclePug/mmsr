@@ -28,8 +28,8 @@ use crate::control_panel::{
 };
 use crate::hud_frame::{hud_dock_rect, hud_safe_frame, HUD_GAP, HUD_INSET};
 use crate::hud_style::{
-    floating_drop_shadow, Chassis, HudIcon, HudKey, HudKeyLabel, HudKeyPip, HudSegmented,
-    HudToggle, TextRole,
+    floating_drop_shadow, Chassis, FontSettings, HudFonts, HudIcon, HudKey, HudKeyLabel, HudKeyPip,
+    HudSegmented, HudTheme, HudToggle, TextRole,
 };
 use crate::menu_style::{MenuInk, MenuText, SMALL_KEY_HEIGHT};
 use crate::plugins_panel::{ConfigField, FieldKind, PluginsPanel};
@@ -1095,6 +1095,8 @@ pub enum ComboOwner {
     DiscoverDestination,
     /// The Target workspace's overflow sampler picker on Discover.
     DiscoverSampler,
+    /// The Settings > Display > Font picker.
+    SettingsFont,
 }
 
 impl ComboOwner {
@@ -1103,7 +1105,8 @@ impl ComboOwner {
         match (self, *button) {
             (Self::SourceType, ViewerUiButton::SourceTypeOpen)
             | (Self::DiscoverDestination, ViewerUiButton::DiscoverDestinationOpen)
-            | (Self::DiscoverSampler, ViewerUiButton::DiscoverSamplerOpen) => true,
+            | (Self::DiscoverSampler, ViewerUiButton::DiscoverSamplerOpen)
+            | (Self::SettingsFont, ViewerUiButton::SettingsFontOpen) => true,
             (Self::SourceField(owner), ViewerUiButton::SourceFieldOpen(index))
             | (Self::PluginField(owner), ViewerUiButton::PluginFieldOpen(index)) => owner == index,
             _ => false,
@@ -1118,6 +1121,7 @@ impl ComboOwner {
             }
             Self::PluginField(_) => pause_menu.paused && pause_menu.screen == PauseScreen::Plugins,
             Self::DiscoverDestination | Self::DiscoverSampler => pause_menu.discovering(),
+            Self::SettingsFont => pause_menu.paused && pause_menu.screen == PauseScreen::Settings,
         }
     }
 }
@@ -1461,6 +1465,9 @@ pub fn close_stale_menu_combobox(
     sources: Option<Res<SourcesForm>>,
     plugins: Option<Res<PluginsPanel>>,
     discover: Option<Res<DiscoverComboState>>,
+    font_settings: Option<Res<FontSettings>>,
+    hud_fonts: Option<Res<HudFonts>>,
+    theme: Option<Res<HudTheme>>,
 ) {
     let Some(owner) = combo.owner() else {
         return;
@@ -1475,6 +1482,16 @@ pub fn close_stale_menu_combobox(
             discover.as_deref().map(|state| state.destination.clone())
         }
         ComboOwner::DiscoverSampler => discover.as_deref().map(|state| state.sampler.clone()),
+        ComboOwner::SettingsFont => match (
+            font_settings.as_deref(),
+            hud_fonts.as_deref(),
+            theme.as_deref(),
+        ) {
+            (Some(settings), Some(fonts), Some(theme)) => {
+                Some(Some(fonts.font_choices(settings, theme)))
+            }
+            _ => None,
+        },
     };
     if let Some(current) = current {
         if !combo.still_offered(current.as_ref()) {
@@ -1688,6 +1705,7 @@ impl Plugin for ComboboxPlugin {
                     // Presses on rows resolve first, against the rows as drawn,
                     // before the wheel or typing moves the list this frame.
                     .after(crate::handle_start_menu_buttons)
+                    .after(crate::handle_font_settings_buttons)
                     .after(crate::plugins_panel::handle_plugins_buttons),
             );
     }

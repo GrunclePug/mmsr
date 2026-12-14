@@ -8,11 +8,11 @@ use bevy::prelude::*;
 use spatial_api::{CrawlBudget, CrawlPool, PoolEnd, PoolProgress, PoolRow};
 
 use super::state::{DiscoveryUiAction, DiscoveryWorkspace, Panel, PreviewKey, PreviewTextureBank};
-use crate::ellipsize::{ellipsize_for_role, EllipsisMode};
+use crate::ellipsize::{ellipsize_for_fonts, EllipsisMode};
 use crate::hover_tip::HoverTip;
 use crate::hud_style::{
-    Chassis, DotMatrix, EngravedLabel, HudAccent, HudIcon, HudKey, HudTheme, HudToggle, LabelInk,
-    LampAnimation, LampTone, StatusLamp, TextRole,
+    Chassis, DotMatrix, EngravedLabel, HudAccent, HudFonts, HudIcon, HudKey, HudTheme, HudToggle,
+    LabelInk, LampAnimation, LampTone, StatusLamp, TextRole,
 };
 use crate::menu_style::{
     key_node, spawn_key, spawn_menu_body, spawn_tray, FocusRing, MenuInk, MenuText,
@@ -1418,6 +1418,7 @@ pub(crate) fn sync_pool_rows(
     panel: Res<Panel>,
     pause: Res<PauseMenuState>,
     theme: Res<HudTheme>,
+    fonts: Option<Res<HudFonts>>,
     mut pool_rows_q: ParamSet<(
         Query<(&PoolRowNode, &mut Node)>,
         Query<(&PoolRowToggle, &mut HudToggle)>,
@@ -1500,8 +1501,14 @@ pub(crate) fn sync_pool_rows(
     for (marker, mut text, mut tip) in &mut pool_rows_q.p4() {
         if let Some(row) = row_for(marker.from_catalog, marker.index) {
             let full = &row.display_identity;
-            let (shown, cut) =
-                ellipsize_for_role(full, 420.0, TextRole::Label, &theme, EllipsisMode::Middle);
+            let (shown, cut) = ellipsize_for_fonts(
+                full,
+                420.0,
+                TextRole::Label,
+                &theme,
+                fonts.as_deref(),
+                EllipsisMode::Middle,
+            );
             if text.0 != shown {
                 text.0 = shown;
             }

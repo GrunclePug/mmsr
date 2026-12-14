@@ -410,15 +410,24 @@ via `ui_color` / `ui_color_scaled`) and reuses the shared `menu_style` and
   colors, `clippy::disallowed_methods` exemptions, and raw
   `RelativeCursorPosition` pointer tracks so counts may only shrink.
 
-The default theme ships embedded variable fonts (`Geist`, `Geist Mono`,
-`Doto`). At plugin finish, `HudStylePlugin` scans installed system fonts once
-per process into Bevy's `CosmicFontSystem`, removes colliding local faces, and
-pre-registers the bundled faces across every standard CSS weight (`100..=900`)
-sharing one `Arc` slice. Every `TextRole` therefore stays on its bundled theme
-family at every weight, while any UTF-8 glyph absent from them (arrows,
-symbols, CJK, Cyrillic, Arabic, emoji) resolves via `cosmic-text`'s platform
-fallback chain. `ellipsize` mirrors this by reserving wide (~1 em), emoji
-(~1.25 em), and zero-width combining advances for fallback characters.
+The default theme ships broad-coverage UTF-8 variable fonts (`Inter` and
+`Noto Sans Mono`, plus `Doto` for numeric readouts, and `Geist` / `Geist Mono`
+as a built-in geometric preset). At plugin finish, `HudStylePlugin` scans
+installed system fonts once per process into Bevy's `CosmicFontSystem`, removes
+colliding local faces, and pre-registers the bundled faces across every standard
+CSS weight (`100..=900`) sharing one `Arc` slice. Every `TextRole` therefore
+stays on the active UI family at every weight with zero fallback jumps across
+Latin, Greek, Cyrillic, arrows, and UI symbols, while any script absent from the
+active face (CJK, Arabic, Hebrew, emoji) resolves via `cosmic-text`'s platform
+fallback chain. Users can switch HUD and menu text between bundled presets and
+installed single-face system fonts live from **Settings > Display > Font**
+(persisted in `media_settings.json`; multi-face `.ttc` collections are omitted
+from the picker because Bevy loads a collection's trailing face, though they
+still participate in system fallback, and 3D world/gizmo labels use their own
+`ab_glyph` font path). `ellipsize` measures against the active font's `hmtx`
+advance table (bundled or dynamically loaded system font) and reserves wide
+(~1 em), emoji (~1.25 em), and zero-width combining advances for fallback
+characters.
 
 `spatial_viewer --ui-gallery <DIR>` renders every UI page and modal workspace
 offline into `<id>.png`, a composite `sheet.png`, `index.html`, and
