@@ -28,6 +28,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
+use bevy::render::storage::ShaderStorageBuffer;
 use bevy::winit::{EventLoopProxyWrapper, WinitUserEvent};
 use spatial_api::{
     CatalogStreamEvent, ControlPanel, PointStatus, ProjectionPage, ProjectionPoint,
@@ -42,6 +43,10 @@ use spatial_viewer_ui::{
 
 use crate::arrangement_store::{ArrangementStore, SavedCamera};
 use crate::axis_gizmo::AxisGizmoLabels;
+use crate::base_atlas::{
+    BaseAtlasChunkEntity, BaseAtlasRenderBridge, BaseBillboardAtlas, BaseBillboardMaterial,
+};
+use crate::base_tile_loader::BaseTileLoader;
 use crate::folders::{
     lay_out_points, BillboardGrowth, BillboardMotion, FolderLayoutInput, FolderScene,
     FolderViewState, LaidOutProjection, ManualArrangement, RetiringBillboard,
@@ -473,6 +478,8 @@ pub(crate) struct SceneReloadQueries<'w, 's> {
     pub(crate) camera: FlyCameraTransformQuery<'w, 's>,
     camera_projection: FlyCameraProjectionQuery<'w, 's>,
     pub(crate) metadata_slots: Option<ResMut<'w, ProjectionMetadataSlots>>,
+    pub(crate) base_chunk_vis: Query<'w, 's, &'static mut Visibility, With<BaseAtlasChunkEntity>>,
+    pub(crate) video_still_times: crate::video_controls::OptionalVideoStillTimes<'w>,
 }
 
 pub(crate) type CoordinateValues = [Option<String>; 3];
@@ -616,12 +623,37 @@ impl SceneReloadQueries<'_, '_> {
             let drawn = &mut scene.image_points[slot];
             let previous = drawn.clone();
             drawn.update_projection_metadata(point);
+            let visual_changed = previous.display_face_path != drawn.display_face_path
+                || previous.media_rev != drawn.media_rev
+                || previous.tile != drawn.tile
+                || previous.status != drawn.status
+                || previous.is_video != drawn.is_video;
+            if visual_changed {
+                if let Some(atlas) = assets.base_atlas.as_deref_mut() {
+                    atlas.invalidate_tile(id, drawn, Some(&mut self.base_chunk_vis));
+                }
+                if let Some(loader) = assets.base_loader.as_deref_mut() {
+                    loader.enqueue_revised(drawn, Some(&self.video_still_times));
+                }
+                if loading.loaded_entity(id).is_none() {
+                    cloud.set_point_visible(id, true);
+                }
+            }
             if let Some(retired) = loading.patch_point_metadata(&previous, drawn) {
                 retired
                     .surface_assets
                     .remove(&mut assets.images, &mut assets.materials);
                 commands.entity(retired.entity).despawn();
-                cloud.set_point_visible(id, true);
+                if let Some(atlas) = assets.base_atlas.as_deref_mut() {
+                    atlas.set_hidden_by_hero(id, false);
+                }
+                let has_base = assets
+                    .base_atlas
+                    .as_deref()
+                    .is_some_and(|atlas| atlas.has_tile(id));
+                if !has_base {
+                    cloud.set_point_visible(id, true);
+                }
             } else if let Some(entity) = loading.loaded_entity(id) {
                 if let Ok((_, mut billboard, ..)) = self.billboard_motion.get_mut(entity) {
                     loading.sync_resident_billboard_metadata(&mut billboard, drawn);
@@ -648,6 +680,11 @@ pub(crate) struct SceneReloadAssets<'w> {
     pub(crate) materials: ResMut<'w, Assets<StandardMaterial>>,
     pub(crate) point_cloud_materials: ResMut<'w, Assets<PointCloudMaterial>>,
     pub(crate) images: ResMut<'w, Assets<Image>>,
+    pub(crate) base_atlas: Option<ResMut<'w, BaseBillboardAtlas>>,
+    pub(crate) base_bridge: Option<ResMut<'w, BaseAtlasRenderBridge>>,
+    pub(crate) base_loader: Option<ResMut<'w, BaseTileLoader>>,
+    pub(crate) base_materials: Option<ResMut<'w, Assets<BaseBillboardMaterial>>>,
+    pub(crate) storage_buffers: Option<Res<'w, Assets<ShaderStorageBuffer>>>,
 }
 
 pub(crate) fn point_cloud_points(image_points: &[BillboardPoint]) -> Vec<PointCloudPoint> {
@@ -1031,10 +1068,7 @@ pub(crate) fn poll_catalog_load_task(
                 &mut cloud,
                 &mut view_bounds,
                 &mut gizmo_labels,
-                &mut assets.meshes,
-                &mut assets.materials,
-                &mut assets.point_cloud_materials,
-                &mut assets.images,
+                &mut assets,
                 &mut scene_queries,
                 loaded,
                 reset,
@@ -1331,10 +1365,7 @@ pub(crate) fn apply_projection_to_scene(
     cloud: &mut PointCloud,
     view_bounds: &mut ViewBounds,
     gizmo_labels: &mut AxisGizmoLabels,
-    meshes: &mut Assets<Mesh>,
-    materials: &mut Assets<StandardMaterial>,
-    point_cloud_materials: &mut Assets<PointCloudMaterial>,
-    images: &mut Assets<Image>,
+    assets: &mut SceneReloadAssets,
     scene_queries: &mut SceneReloadQueries,
     prepared: PreparedProjection,
     reset_billboards: bool,
@@ -1362,7 +1393,12 @@ pub(crate) fn apply_projection_to_scene(
     let initial_view_distance = initial_camera_distance(cell, scene.billboard_world_size);
     let axis_labels = projection.axis_labels.clone().map(axis_label);
 
-    cloud.rebuild_from_layout(commands, meshes, point_cloud_materials, point_cloud_layout);
+    cloud.rebuild_from_layout(
+        commands,
+        &mut assets.meshes,
+        &mut assets.point_cloud_materials,
+        point_cloud_layout,
+    );
     *gizmo_labels = AxisGizmoLabels::new(axis_labels.clone(), projection.axis_pole_labels.clone());
     if was_empty && !projection.points.is_empty() {
         *view_bounds = ViewBounds::default();
@@ -1375,11 +1411,11 @@ pub(crate) fn apply_projection_to_scene(
     let reset_billboards = retired.is_none();
     if reset_billboards {
         for (entity, billboard, ..) in scene_queries.billboard_motion.iter() {
-            billboard.remove_assets(images, materials);
+            billboard.remove_assets(&mut assets.images, &mut assets.materials);
             commands.entity(entity).despawn();
         }
         *view_bounds = ViewBounds::default();
-        loading_state.clear_staged_uploads(images, materials);
+        loading_state.clear_staged_uploads(&mut assets.images, &mut assets.materials);
         loading_state.reset_with_pending(
             pending_index,
             billboard_controls.texture_budget_bytes(),
@@ -1392,7 +1428,9 @@ pub(crate) fn apply_projection_to_scene(
             // Back into the folder that now hides it, from the size it is
             // drawn at, grown or part way through a move.
             let Some(folder) = folders.folder_of(billboard.image_id) else {
-                billboard.surface_assets.remove(images, materials);
+                billboard
+                    .surface_assets
+                    .remove(&mut assets.images, &mut assets.materials);
                 commands.entity(billboard.entity).despawn();
                 continue;
             };
@@ -1416,6 +1454,63 @@ pub(crate) fn apply_projection_to_scene(
             }
         }
         follow_loaded_points(commands, loading_state, &folders, cell, scene_queries);
+    }
+    if let (Some(atlas), Some(bridge), Some(base_mats), Some(storage_buffers)) = (
+        assets.base_atlas.as_deref_mut(),
+        assets.base_bridge.as_deref_mut(),
+        assets.base_materials.as_deref_mut(),
+        assets.storage_buffers.as_deref(),
+    ) {
+        if atlas.is_active() {
+            let preserve_tiles = !reset_billboards;
+            atlas.rebuild_for_points(
+                commands,
+                &mut assets.meshes,
+                &assets.images,
+                storage_buffers,
+                base_mats,
+                bridge,
+                &image_points,
+                cell,
+                loading_state.total_texture_budget_bytes(),
+                preserve_tiles,
+            );
+            if preserve_tiles {
+                for point in &image_points {
+                    if loading_state.loaded_point(point.image_id).is_some() {
+                        atlas.set_hidden_by_hero(point.image_id, true);
+                    } else if atlas.has_tile(point.image_id) {
+                        cloud.set_point_visible(point.image_id, false);
+                    }
+                }
+            }
+            if let Some(loader) = assets.base_loader.as_deref_mut() {
+                loader.reset_for_points(
+                    &image_points,
+                    Some(&scene_queries.video_still_times),
+                    atlas,
+                    scene.image_concurrency,
+                    reset_billboards,
+                    loading_state.uploads_paused(),
+                );
+            }
+        } else {
+            atlas.rebuild_for_points(
+                commands,
+                &mut assets.meshes,
+                &assets.images,
+                storage_buffers,
+                base_mats,
+                bridge,
+                &image_points,
+                cell,
+                loading_state.total_texture_budget_bytes(),
+                false,
+            );
+            if let Some(loader) = assets.base_loader.as_deref_mut() {
+                loader.cancel_all();
+            }
+        }
     }
     drop_in_background(std::mem::replace(navigation_targets, prepared_targets));
     // Manual selection state points at billboards of the outgoing projection;

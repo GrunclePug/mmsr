@@ -41,11 +41,17 @@ uuid = { version = "1", optional = true }
 # Matches the wgpu Bevy 0.18.1 resolves, so the device handed to
 # RenderCreation::Manual is the same type Bevy expects.
 wgpu = { version = "27", optional = true }
-image = { version = "0.24.9", default-features = false, features = ["bmp", "jpeg", "png", "webp"] }
-# BC7 block compression for billboard textures: the GPU samples it natively
-# at 1 byte/px instead of 4. Ships prebuilt ISPC static libraries, so no
-# ISPC toolchain is needed to build.
+image = { version = "0.25", default-features = false, features = ["bmp", "jpeg", "png", "webp"] }
+# BC1/BC7 block compression for billboard textures: the GPU samples BC7 at
+# 1 byte/px for near Hero surfaces and BC1 at 0.5 byte/px for the instanced
+# Tier-0 base atlas. Ships prebuilt ISPC static libraries, so no ISPC
+# toolchain is needed to build.
 intel_tex_2 = "0.5"
+# Fast content-identity hashing, integrity checksums, and zstd compression for
+# the bounded single-file BC1 base-tile disk cache.
+blake3 = "1"
+crc32fast = "1"
+zstd = { version = "0.13", default-features = false }
 # Matches the rodio version bevy_audio 0.15 already pulls in; used directly so
 # video sound can play from a custom streamed source that reports how far it
 # played, which the bevy_audio asset API cannot do.

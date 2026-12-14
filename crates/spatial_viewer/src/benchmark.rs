@@ -404,9 +404,14 @@ fn settle_progress(
             );
         }
     }
+    let has_rendered = stats.loaded > 0 || stats.base_tiled > 0;
     (
-        stats.loaded > 0,
-        stats.loaded > 0 && stats.in_flight == 0 && stats.upload_queue == 0,
+        has_rendered,
+        has_rendered
+            && stats.in_flight == 0
+            && stats.upload_queue == 0
+            && stats.base_in_flight == 0
+            && !stats.base_busy,
     )
 }
 
@@ -546,6 +551,8 @@ struct PipelineAccumulator {
     peak_upload_queue: usize,
     peak_in_flight: usize,
     peak_loaded: usize,
+    peak_base_tiled: usize,
+    peak_base_vram_bytes: usize,
     peak_pending: usize,
     /// Peak VRAM the resident textures reached over the run.
     peak_texture_bytes: usize,
@@ -733,7 +740,7 @@ fn sample_frame(
 
     let pipeline = &mut active.pipeline;
     pipeline.decode_worker_frames += 1;
-    if stats.in_flight > 0 {
+    if stats.in_flight > 0 || stats.base_in_flight > 0 {
         pipeline.decode_worker_busy_frames += 1;
     } else if stats.schedulable_pending > 0 {
         // Only *schedulable* pending counts as a stall. Deferred points
@@ -747,14 +754,18 @@ fn sample_frame(
     pipeline.uploaded_bytes += stats.uploaded_bytes;
     pipeline.upload_queue_total += stats.upload_queue;
     pipeline.peak_upload_queue = pipeline.peak_upload_queue.max(stats.upload_queue);
-    pipeline.peak_in_flight = pipeline.peak_in_flight.max(stats.in_flight);
+    pipeline.peak_in_flight = pipeline
+        .peak_in_flight
+        .max(stats.in_flight.saturating_add(stats.base_in_flight));
     pipeline.peak_loaded = pipeline.peak_loaded.max(stats.loaded);
+    pipeline.peak_base_tiled = pipeline.peak_base_tiled.max(stats.base_tiled);
+    pipeline.peak_base_vram_bytes = pipeline.peak_base_vram_bytes.max(stats.base_vram_bytes);
     pipeline.peak_pending = pipeline.peak_pending.max(stats.pending);
     pipeline.peak_texture_bytes = pipeline.peak_texture_bytes.max(stats.texture_bytes_used);
     // Counters are cumulative since the catalog loaded, so the run's totals
     // are the final reading rather than a sum over frames.
     pipeline.orientation_updated += stats.orientation_updated;
-    if stats.orientation_updated > 0 {
+    if stats.orientation_updated > 0 || stats.visible_textured > 0 {
         pipeline.frames_with_visible_billboards += 1;
     }
     pipeline.visible_billboard_samples += stats.visible_billboards as u64;
@@ -974,6 +985,8 @@ fn finish_run(
             "peak_upload_queue": pipeline.peak_upload_queue,
             "peak_in_flight": pipeline.peak_in_flight,
             "peak_loaded": pipeline.peak_loaded,
+            "peak_base_tiled": pipeline.peak_base_tiled,
+            "peak_base_vram_mib": pipeline.peak_base_vram_bytes as f64 / (1024.0 * 1024.0),
             "peak_pending": pipeline.peak_pending,
             "peak_texture_mib": pipeline.peak_texture_bytes as f64 / (1024.0 * 1024.0),
             "visible_textured_fraction": visible_coverage_fraction(pipeline),
@@ -1512,5 +1525,32 @@ mod tests {
             Some(&crate::splat::SplatActive(false)),
             Some(&all_missing),
         ));
+    }
+
+    #[test]
+    fn settle_progress_waits_for_base_tile_work_before_settling() {
+        let mid_fill = BillboardStats {
+            base_tiled: 1,
+            base_in_flight: 4,
+            base_busy: true,
+            ..Default::default()
+        };
+        assert_eq!(settle_progress(&mid_fill, None, None), (true, false));
+
+        let hydrating = BillboardStats {
+            base_tiled: 1,
+            base_in_flight: 0,
+            base_busy: true,
+            ..Default::default()
+        };
+        assert_eq!(settle_progress(&hydrating, None, None), (true, false));
+
+        let quiet = BillboardStats {
+            base_tiled: 1,
+            base_in_flight: 0,
+            base_busy: false,
+            ..Default::default()
+        };
+        assert_eq!(settle_progress(&quiet, None, None), (true, true));
     }
 }

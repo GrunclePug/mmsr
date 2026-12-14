@@ -9,7 +9,8 @@ use anyhow::{bail, Context, Result};
 use spatial_api::ControlValues;
 use spatial_viewer_ui::{
     control_values_from_assignments, DlssFeature, DlssQuality, ExperimentalTonemapping,
-    SplatQualityMode, DEFAULT_SPLAT_BUDGET_MIB, MAX_SPLAT_FILL_RADIUS, TONEMAPPING_NAMES,
+    SplatQualityMode, DEFAULT_SPLAT_BUDGET_MIB, MAX_SPLAT_FILL_RADIUS, MAX_TILE_CACHE_MIB,
+    MIN_TILE_CACHE_MIB, TONEMAPPING_NAMES,
 };
 
 use crate::media_decode::DEFAULT_MAX_VIDEO_FPS;
@@ -62,6 +63,13 @@ pub struct ViewerArgs {
     pub session_vram_budget_mib: Option<u32>,
     pub image_concurrency: usize,
     pub max_texture_side: u32,
+    /// Optional override for the Tier-0 single-file BC1+zstd tile disk cache
+    /// (`Some(true)` = disk-backed pack cache, `Some(false)` = RAM-only,
+    /// `None` = remembered `media_settings.json` choice, default on).
+    pub tile_cache_enabled: Option<bool>,
+    /// Optional override for the Tier-0 tile disk cache cap in MiB (`None` =
+    /// remembered setting, default 128 MiB).
+    pub tile_cache_budget_mib: Option<u32>,
     /// Ceiling on video playback rate; a slower source plays at its native
     /// rate. Decoded frames are uncompressed, so memory and upload cost grow
     /// linearly with it.
@@ -129,6 +137,8 @@ impl ViewerArgs {
             // 12% of decode time, because reading and parsing the file
             // dominates a decode regardless of the target size.
             max_texture_side: 0,
+            tile_cache_enabled: None,
+            tile_cache_budget_mib: None,
             max_video_fps: DEFAULT_MAX_VIDEO_FPS,
             debug_probe_billboard: false,
             benchmark_seconds: None,
@@ -167,6 +177,29 @@ impl ViewerArgs {
                     parsed.image_concurrency = parse_value(&flag, args.next())?
                 }
                 "--max-texture-side" => parsed.max_texture_side = parse_value(&flag, args.next())?,
+                "--tile-cache" => {
+                    let raw = required_value(&flag, args.next())?;
+                    parsed.tile_cache_enabled =
+                        Some(match raw.trim().to_ascii_lowercase().as_str() {
+                            "on" | "true" | "1" => true,
+                            "off" | "false" | "0" => false,
+                            _ => {
+                                bail!("Invalid value '{raw}' for --tile-cache; expected on or off")
+                            }
+                        });
+                }
+                "--tile-cache-mib" => {
+                    let value: u32 = parse_value(&flag, args.next())?;
+                    if value == 0 {
+                        parsed.tile_cache_enabled = Some(false);
+                    } else if !(MIN_TILE_CACHE_MIB..=MAX_TILE_CACHE_MIB).contains(&value) {
+                        bail!(
+                            "--tile-cache-mib must be 0 (off) or in {MIN_TILE_CACHE_MIB}..={MAX_TILE_CACHE_MIB}, got {value}"
+                        );
+                    } else {
+                        parsed.tile_cache_budget_mib = Some(value);
+                    }
+                }
                 "--max-video-fps" => parsed.max_video_fps = parse_value(&flag, args.next())?,
                 "--debug-probe-billboard" => parsed.debug_probe_billboard = true,
                 "--benchmark" => parsed.benchmark_seconds = Some(parse_value(&flag, args.next())?),
@@ -348,6 +381,11 @@ OPTIONS:
     --texture-budget-mib <MIB>
                           VRAM ceiling for resident billboard textures [default: 6144].
                           Adjustable at runtime from the Billboards panel
+    --tile-cache <on|off> Enable or disable the bounded single-file BC1+zstd base tile
+                          disk cache [default: on; off uses RAM-only streaming]
+    --tile-cache-mib <MIB>
+                          Size cap for the single-file base tile disk cache in MiB
+                          [default: 128; 0 disables disk caching, range 16..=1024]
     --session-vram-budget-mib <MIB>
                           Optional extra texture VRAM ceiling for session streams;
                           unset follows --texture-budget-mib and the Billboards slider
@@ -490,6 +528,27 @@ mod tests {
         assert!(parse(&["--dlss", "fast"]).is_err());
         assert!(parse(&["--dlss-feature", "fg"]).is_err());
         assert!(parse(&["--tonemapping", "filmic"]).is_err());
+        assert!(parse(&["--tile-cache", "maybe"]).is_err());
+        assert!(parse(&["--tile-cache-mib", "4"]).is_err());
+        assert!(parse(&["--tile-cache-mib", "4096"]).is_err());
+    }
+
+    #[test]
+    fn tile_cache_flags_parse_and_zero_disables_disk_cache() {
+        let defaults = parse(&[]).unwrap();
+        assert_eq!(defaults.tile_cache_enabled, None);
+        assert_eq!(defaults.tile_cache_budget_mib, None);
+
+        let custom = parse(&["--tile-cache", "on", "--tile-cache-mib", "256"]).unwrap();
+        assert_eq!(custom.tile_cache_enabled, Some(true));
+        assert_eq!(custom.tile_cache_budget_mib, Some(256));
+
+        let disabled = parse(&["--tile-cache", "off"]).unwrap();
+        assert_eq!(disabled.tile_cache_enabled, Some(false));
+
+        let zero_mib = parse(&["--tile-cache-mib", "0"]).unwrap();
+        assert_eq!(zero_mib.tile_cache_enabled, Some(false));
+        assert_eq!(zero_mib.tile_cache_budget_mib, None);
     }
 
     fn token_file(name: &str, contents: &str) -> std::path::PathBuf {

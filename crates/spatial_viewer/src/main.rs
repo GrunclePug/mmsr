@@ -67,6 +67,8 @@ mod arrangement_store;
 mod audio_stream;
 mod axis_gizmo;
 mod background_work;
+mod base_atlas;
+mod base_tile_loader;
 mod benchmark;
 mod billboard_menu;
 mod catalog_load;
@@ -74,6 +76,7 @@ mod catalog_session;
 mod cli;
 mod kind_tile;
 mod label_font;
+mod tile_cache;
 use label_font::load_label_font;
 mod controls_store;
 mod decode_budget;
@@ -132,6 +135,14 @@ use axis_gizmo::{
     update_axis_gizmo_hover, update_axis_gizmo_label_hover, update_axis_gizmo_viewport,
 };
 use background_work::spawn_background;
+use base_atlas::{
+    sync_base_atlas_frame, BaseAtlasPlugin, BaseAtlasRenderBridge, BaseBillboardAtlas,
+    BaseBillboardMaterial,
+};
+use base_tile_loader::{
+    flush_tile_cache_on_exit, receive_base_tiles, schedule_base_tile_loads, BaseTileLoader,
+};
+use bevy::render::storage::ShaderStorageBuffer;
 use billboard_menu::{
     billboard_menu_systems, BillboardMenuCommand, BillboardMenuTarget, ClipboardHandle,
     WorldRightClick,
@@ -183,6 +194,7 @@ use session_stream::{
     SessionStreamTask,
 };
 use sources_store::load_last_sources;
+use tile_cache::TileCacheConfig;
 use trajectories::{handle_trajectory_actions, sync_trajectory_overlay, TrajectoryPaths};
 use video_controls::{
     advance_video_clocks, apply_video_playback_frame, clear_stale_video_controls,
@@ -198,6 +210,38 @@ use video_strip::{
 /// World size of a billboard, and so of the layout cube it sits in. Every
 /// world-scale tuning (labels, video strips, navigation) is relative to it.
 const BILLBOARD_WORLD_SIZE: f32 = 4.68;
+
+#[derive(Resource, Default, Clone, Copy)]
+struct TileCacheOverrides {
+    enabled: Option<bool>,
+    budget_mib: Option<u32>,
+    /// True during headless benchmarks / perf-harness runs when no explicit
+    /// `--tile-cache` flag was passed, so default benchmark runs never touch
+    /// or depend on the user's real on-disk tile pack.
+    in_memory_only: bool,
+}
+
+#[derive(SystemParam)]
+struct BaseAtlasSetup<'w> {
+    atlas: ResMut<'w, BaseBillboardAtlas>,
+    bridge: ResMut<'w, BaseAtlasRenderBridge>,
+    materials: ResMut<'w, Assets<BaseBillboardMaterial>>,
+    storage_buffers: Res<'w, Assets<ShaderStorageBuffer>>,
+    overrides: Option<Res<'w, TileCacheOverrides>>,
+    splat_active: Option<Res<'w, splat::SplatActive>>,
+    video_times: video_controls::OptionalVideoStillTimes<'w>,
+}
+
+#[derive(SystemParam)]
+struct BaseAtlasHandoff<'w> {
+    atlas: Option<ResMut<'w, BaseBillboardAtlas>>,
+    bridge: Option<ResMut<'w, BaseAtlasRenderBridge>>,
+    loader: Option<ResMut<'w, BaseTileLoader>>,
+    materials: Option<ResMut<'w, Assets<BaseBillboardMaterial>>>,
+    meshes: Option<ResMut<'w, Assets<Mesh>>>,
+    storage_buffers: Option<Res<'w, Assets<ShaderStorageBuffer>>>,
+    video_times: video_controls::OptionalVideoStillTimes<'w>,
+}
 
 #[derive(Resource)]
 struct ExplorerScene {
@@ -550,6 +594,11 @@ fn main() -> Result<()> {
     if args.splat_quality.is_some() && !measuring {
         settings.media.set_splat_quality(splat_quality);
     }
+    if !measuring {
+        settings
+            .media
+            .apply_tile_cache_cli_overrides(args.tile_cache_enabled, args.tile_cache_budget_mib);
+    }
     let gaussian_splats = args.renderer == RendererKind::Splats;
     // Billboards only upscale via the whole-view HDR path; auto-enable HDR
     // (ungraded by default) when `--dlss` is passed on the default renderer.
@@ -625,6 +674,11 @@ fn main() -> Result<()> {
         .insert_resource(item_actions::ItemActions::new(supports_item_actions))
         .insert_resource(catalog_load::DynamicSources(supports_dynamic_sources))
         .insert_resource(VideoPlaybackState::new(args.max_video_fps))
+        .insert_resource(TileCacheOverrides {
+            enabled: args.tile_cache_enabled,
+            budget_mib: args.tile_cache_budget_mib,
+            in_memory_only: measuring && args.tile_cache_enabled.is_none(),
+        })
         .insert_resource(ExplorerScene {
             projection,
             bounds,
@@ -762,6 +816,7 @@ fn main() -> Result<()> {
         .add_plugins(distance_indicator::DistanceIndicatorPlugin)
         .add_plugins(ImageMorphPlugin)
         .add_plugins(PointCloudPlugin)
+        .add_plugins(BaseAtlasPlugin)
         .add_plugins(video_texture::VideoTexturePlugin)
         .add_plugins(live_windows::LiveWindowsPlugin)
         .add_plugins(performance::PerformanceHarnessPlugin)
@@ -802,6 +857,7 @@ fn main() -> Result<()> {
                 remember_positions_on_exit,
                 save_media_settings_on_exit,
                 keep_arrangements_on_exit,
+                flush_tile_cache_on_exit,
             )
                 .chain(),
         )
@@ -981,6 +1037,9 @@ fn main() -> Result<()> {
                             schedule_image_loads
                                 .run_if(billboards_active)
                                 .run_if(not(morph_in_flight)),
+                            schedule_base_tile_loads
+                                .run_if(billboards_active)
+                                .run_if(not(morph_in_flight)),
                         )
                             .chain(),
                         performance::stamp_stage("schedule_image_loads"),
@@ -988,6 +1047,7 @@ fn main() -> Result<()> {
                         // image never draws a frame at its final place.
                         (
                             receive_image_loads.run_if(billboards_active),
+                            receive_base_tiles.run_if(billboards_active),
                             launch_revealed_images,
                         )
                             .chain(),
@@ -1029,7 +1089,12 @@ fn main() -> Result<()> {
                         performance::stamp_stage("labels_and_selection"),
                         apply_point_cloud_slice,
                         (update_score_point_colors, apply_point_cloud_edits).chain(),
-                        (update_view_bounds, sync_trajectory_overlay).chain(),
+                        (
+                            update_view_bounds,
+                            sync_base_atlas_frame,
+                            sync_trajectory_overlay,
+                        )
+                            .chain(),
                         performance::stamp_stage("point_cloud"),
                     )
                         .chain(),
@@ -1211,8 +1276,15 @@ fn setup_scene(
     media_settings: Res<MediaSettings>,
     windows: Query<&Window, With<PrimaryWindow>>,
     session: Option<Res<SessionStreamTask>>,
+    mut base_setup: BaseAtlasSetup,
 ) {
     let texture_encoding = detect_billboard_texture_encoding(render_device.as_deref());
+    let max_array_layers = render_device
+        .as_deref()
+        .map_or(256, |device| device.limits().max_texture_array_layers);
+    base_setup
+        .atlas
+        .configure_device(texture_encoding, max_array_layers);
     println!(
         "Billboard textures: {:?}, up to {} px per side",
         texture_encoding.format, texture_encoding.max_texture_side
@@ -1263,6 +1335,8 @@ fn setup_scene(
         let (budget, yielding) = session.gpu_policy(slider_budget);
         loading.set_session_gpu_policy(budget, yielding);
     }
+    let effective_budget = loading.total_texture_budget_bytes();
+    let loading_uploads_paused = loading.uploads_paused();
     commands.insert_resource(loading);
     commands.insert_resource(NavigationSettings::new(
         scene.camera_speed,
@@ -1273,8 +1347,32 @@ fn setup_scene(
     ));
     commands.insert_resource(ImagePointIndex::new(&scene.image_points));
     commands.insert_resource(BillboardFacingSettings::default());
+    let in_memory_only = base_setup
+        .overrides
+        .as_deref()
+        .is_some_and(|o| o.in_memory_only);
+    let tile_cache_enabled = if in_memory_only {
+        false
+    } else {
+        base_setup
+            .overrides
+            .as_deref()
+            .and_then(|o| o.enabled)
+            .unwrap_or_else(|| media_settings.tile_cache_enabled())
+    };
+    let tile_cache_budget_mib = base_setup
+        .overrides
+        .as_deref()
+        .and_then(|o| o.budget_mib)
+        .unwrap_or_else(|| media_settings.tile_cache_budget_mib())
+        .clamp(
+            spatial_viewer_ui::MIN_TILE_CACHE_MIB,
+            spatial_viewer_ui::MAX_TILE_CACHE_MIB,
+        );
     commands.insert_resource(BillboardControls {
         grow_on_hover: media_settings.grow_on_hover(),
+        tile_cache_enabled,
+        tile_cache_budget_mib,
         ..BillboardControls::new(
             scene.texture_budget_mib.clamp(
                 spatial_viewer_ui::MIN_TEXTURE_BUDGET_MIB,
@@ -1283,6 +1381,45 @@ fn setup_scene(
             scene.max_texture_side,
         )
     });
+    let mut base_loader = if in_memory_only {
+        BaseTileLoader::in_memory(scene.image_concurrency)
+    } else {
+        BaseTileLoader::open_with_config(
+            TileCacheConfig::new(tile_cache_enabled, tile_cache_budget_mib),
+            scene.image_concurrency,
+        )
+    };
+    let splat_starting = base_setup
+        .splat_active
+        .as_deref()
+        .is_some_and(|active| active.0);
+    if splat_starting {
+        base_setup
+            .atlas
+            .set_active(false, &mut base_setup.bridge, &mut base_setup.materials);
+    } else {
+        base_setup.atlas.rebuild_for_points(
+            &mut commands,
+            &mut meshes,
+            &images,
+            &base_setup.storage_buffers,
+            &mut base_setup.materials,
+            &mut base_setup.bridge,
+            &scene.image_points,
+            scene.billboard_world_size,
+            effective_budget,
+            false,
+        );
+        base_loader.reset_for_points(
+            &scene.image_points,
+            Some(&base_setup.video_times),
+            &base_setup.atlas,
+            scene.image_concurrency,
+            true,
+            loading_uploads_paused,
+        );
+    }
+    commands.insert_resource(base_loader);
     let decodable = scene
         .image_points
         .iter()
@@ -1880,6 +2017,7 @@ struct RendererHandoffParams<'w, 's> {
     splat_queue: ResMut<'w, splat::systems::SplatLoadQueue>,
     splat_points: ResMut<'w, splat::systems::SplatPointList>,
     splat_stats: ResMut<'w, splat::SplatStats>,
+    base: BaseAtlasHandoff<'w>,
 }
 
 /// Hands catalog images cleanly between the standard BC7 billboard renderer
@@ -1917,6 +2055,21 @@ fn sync_renderer_handoff(
             params.scene.image_concurrency,
             params.billboard_controls.max_texture_side,
         );
+        if let Some(loader) = params.base.loader.as_deref_mut() {
+            loader.cancel_all();
+        }
+        if let (Some(atlas), Some(bridge), Some(base_mats)) = (
+            params.base.atlas.as_deref_mut(),
+            params.base.bridge.as_deref_mut(),
+            params.base.materials.as_deref_mut(),
+        ) {
+            atlas.set_active(false, bridge, base_mats);
+            for point in &params.scene.image_points {
+                if point.is_decodable() {
+                    params.cloud.set_point_visible(point.image_id, true);
+                }
+            }
+        }
     } else {
         splat::systems::clear_splat_state(
             &mut params.splat_residency,
@@ -1931,6 +2084,37 @@ fn sync_renderer_handoff(
             params.scene.image_concurrency,
             params.billboard_controls.max_texture_side,
         );
+        if let (Some(atlas), Some(bridge), Some(base_mats), Some(meshes), Some(storage_buffers)) = (
+            params.base.atlas.as_deref_mut(),
+            params.base.bridge.as_deref_mut(),
+            params.base.materials.as_deref_mut(),
+            params.base.meshes.as_deref_mut(),
+            params.base.storage_buffers.as_deref(),
+        ) {
+            atlas.set_active(true, bridge, base_mats);
+            atlas.rebuild_for_points(
+                &mut params.commands,
+                meshes,
+                &params.images,
+                storage_buffers,
+                base_mats,
+                bridge,
+                &params.scene.image_points,
+                params.scene.billboard_world_size,
+                params.loading_state.total_texture_budget_bytes(),
+                false,
+            );
+            if let Some(loader) = params.base.loader.as_deref_mut() {
+                loader.reset_for_points(
+                    &params.scene.image_points,
+                    Some(&params.base.video_times),
+                    atlas,
+                    params.scene.image_concurrency,
+                    true,
+                    params.loading_state.uploads_paused(),
+                );
+            }
+        }
     }
 }
 
@@ -3516,6 +3700,13 @@ mod tests {
         initialize(&mut world, sync_experimental_settings);
         initialize(&mut world, sync_renderer_handoff);
         initialize(&mut world, sync_scene_camera_experimental_pipeline);
+        initialize(&mut world, schedule_image_loads);
+        initialize(&mut world, receive_image_loads);
+        initialize(&mut world, publish_image_loading_stats);
+        initialize(&mut world, schedule_base_tile_loads);
+        initialize(&mut world, receive_base_tiles);
+        initialize(&mut world, sync_base_atlas_frame);
+        initialize(&mut world, flush_tile_cache_on_exit);
         initialize(&mut world, benchmark::drive_headless_screenshot);
         live_windows::initialize_systems_for_test(&mut world);
     }

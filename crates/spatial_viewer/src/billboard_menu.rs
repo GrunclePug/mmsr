@@ -30,6 +30,7 @@ use spatial_viewer_ui::{
 };
 
 use crate::arrangement_history::ArrangementHistory;
+use crate::base_atlas::BasePickContext;
 use crate::folder_labels::FolderHandles;
 use crate::folders::{new_folder_center, Folder, FolderCommand, FolderKey};
 use crate::image_loading::{BillboardPoint, MediaBillboard};
@@ -163,18 +164,24 @@ impl From<&BillboardPoint> for MenuItem {
     }
 }
 
-/// The item as it is now. A morph also shows items that are not loaded.
+/// The item as it is now. A morph or a resident Tier-0 base tile also shows
+/// items that do not currently have a full-resolution Hero billboard entity.
 fn find_item<'a>(
     image_id: usize,
     mut billboards: impl Iterator<Item = &'a MediaBillboard>,
     scene: &ExplorerScene,
     morph: &ImageMorph,
+    base_atlas: Option<&crate::base_atlas::BaseBillboardAtlas>,
 ) -> Option<MenuItem> {
     let loaded = billboards.find(|billboard| billboard.image_id == image_id);
     loaded.map(MenuItem::from).or_else(|| {
         let mut points = scene.image_points.iter();
         let point = points.find(|point| point.image_id == image_id);
-        point.filter(|_| morph.is_displacing()).map(MenuItem::from)
+        let shown_by_base = !morph.is_displacing()
+            && base_atlas.is_some_and(|atlas| atlas.is_active() && atlas.has_tile(image_id));
+        point
+            .filter(|_| morph.is_displacing() || shown_by_base)
+            .map(MenuItem::from)
     })
 }
 
@@ -249,6 +256,7 @@ pub(crate) fn open_billboard_menu(
     mut media: BillboardMenuMedia,
     mut target: ResMut<BillboardMenuTarget>,
     mut menu: ResMut<ContextMenu<BillboardMenuCommand>>,
+    base_pick: BasePickContext,
 ) {
     if right_clicks.read().count() == 0 {
         return;
@@ -270,13 +278,18 @@ pub(crate) fn open_billboard_menu(
     else {
         return;
     };
-    let billboard_hit = nearest_picture_hit(
+    let hero_hit = nearest_picture_hit(
         ray_origin,
         ray_direction,
         scene.billboard_world_size,
         &billboards,
         &media.morph,
     );
+    let billboard_hit = if media.morph.is_displacing() {
+        hero_hit
+    } else {
+        base_pick.combine_hit(hero_hit, ray_origin, ray_direction, camera_global)
+    };
     let image_id = nearest_strip_hit(
         ray_origin,
         ray_direction,
@@ -312,7 +325,13 @@ pub(crate) fn open_billboard_menu(
     }
     let item = image_id.and_then(|image_id| {
         let loaded = billboards.iter().map(|(billboard, _, _)| billboard);
-        find_item(image_id, loaded, &scene, &media.morph)
+        find_item(
+            image_id,
+            loaded,
+            &scene,
+            &media.morph,
+            base_pick.atlas.as_deref(),
+        )
     });
     let Some(item) = item else {
         let shown_positions = billboards
@@ -378,6 +397,7 @@ pub(crate) fn refresh_billboard_menu(
     actions: Res<ItemActions>,
     morph: Res<ImageMorph>,
     billboards: Query<&MediaBillboard>,
+    base_atlas: Option<Res<crate::base_atlas::BaseBillboardAtlas>>,
     target: Res<BillboardMenuTarget>,
     mut menu: ResMut<ContextMenu<BillboardMenuCommand>>,
 ) {
@@ -408,7 +428,13 @@ pub(crate) fn refresh_billboard_menu(
     };
     // An item replaced under the menu (a new revision of its media) is not
     // the item the menu was opened for.
-    let now = find_item(item.image_id, billboards.iter(), &scene, &morph);
+    let now = find_item(
+        item.image_id,
+        billboards.iter(),
+        &scene,
+        &morph,
+        base_atlas.as_deref(),
+    );
     if now.is_none_or(|now| item.was_replaced_by(&now)) {
         menu.close();
         return;
@@ -1388,6 +1414,123 @@ mod tests {
             pointer_over_live_window_bar: true,
             ..default()
         }));
+    }
+
+    #[test]
+    fn refresh_billboard_menu_stays_open_for_tier0_only_billboard_and_closes_on_revision_change() {
+        let mut app = App::new();
+        let point = crate::image_loading::BillboardPoint {
+            image_id: 7,
+            point_key: Some("k7".into()),
+            status: spatial_api::PointStatus::Ready,
+            path: "photo.png".into(),
+            display_face_path: Some("photo.png".into()),
+            position: Vec3::new(0.0, 0.0, -5.0),
+            metric_position: None,
+            scale: 1.0,
+            score: None,
+            is_query: false,
+            semantic_target_eligible: false,
+            is_video: false,
+            duration_seconds: None,
+            source_size: Some(UVec2::splat(512)),
+            coordinate_labels: [None, None, None],
+            media_rev: 1,
+            primary_rev: 1,
+            tile: None,
+        };
+        let mut atlas = crate::base_atlas::BaseBillboardAtlas::default();
+        let mut bridge = crate::base_atlas::BaseAtlasRenderBridge::default();
+        let mut meshes = Assets::<Mesh>::default();
+        let images = Assets::<Image>::default();
+        let buffers = Assets::<bevy::render::storage::ShaderStorageBuffer>::default();
+        let mut materials = Assets::<crate::base_atlas::BaseBillboardMaterial>::default();
+        {
+            let mut commands = app.world_mut().commands();
+            atlas.rebuild_for_points(
+                &mut commands,
+                &mut meshes,
+                &images,
+                &buffers,
+                &mut materials,
+                &mut bridge,
+                std::slice::from_ref(&point),
+                4.0,
+                64 * 1024 * 1024,
+                false,
+            );
+        }
+        let img = image::RgbaImage::from_pixel(16, 16, image::Rgba([200, 100, 50, 255]));
+        let tile = crate::media_decode::encode_base_tile_from_rgba(
+            img.as_raw(),
+            16,
+            16,
+            UVec2::splat(512),
+            true,
+        );
+        atlas.install_tile(7, tile, &mut bridge, None, Vec3::ZERO);
+
+        let mut menu = ContextMenu::<BillboardMenuCommand>::default();
+        menu.open(
+            Vec2::ZERO,
+            ContextMenuModel {
+                title: "photo.png".to_owned(),
+                sections: Vec::new(),
+            },
+        );
+        app.insert_resource(PauseMenuState::default())
+            .insert_resource(ExplorerScene {
+                projection: spatial_api::ProjectionPage::default(),
+                bounds: spatial_geometry::bounds_of([point.position]),
+                image_points: vec![point],
+                client: crate::SpatialApiClient::new("http://127.0.0.1:0".to_owned()),
+                projection_limit: 100,
+                folders: crate::folders::FolderScene::default(),
+                folder_generation: 0,
+                texture_budget_mib: 512,
+                image_concurrency: 2,
+                max_texture_side: 0,
+                billboard_world_size: 4.0,
+                camera_speed: 10.0,
+                navigation_reference_distance: 10.0,
+                initial_view_distance: 10.0,
+                axis_labels: ["X".into(), "Y".into(), "Z".into()],
+                debug_probe_billboard: false,
+            })
+            .insert_resource(MediaProbes::default())
+            .insert_resource(MediaSettings::in_memory())
+            .insert_resource(ItemActions::new(false))
+            .init_resource::<ImageMorph>()
+            .insert_resource(atlas)
+            .insert_resource(BillboardMenuTarget(Some(MenuTarget::Billboard(MenuItem {
+                image_id: 7,
+                point_key: Some("k7".into()),
+                primary_rev: 1,
+                settings_key: "k7".into(),
+                path: "photo.png".into(),
+                is_video: false,
+            }))))
+            .insert_resource(menu)
+            .add_systems(Update, refresh_billboard_menu);
+
+        // Tier-0-only image (no MediaBillboard entity) must keep its context menu open.
+        app.update();
+        assert!(
+            app.world()
+                .resource::<ContextMenu<BillboardMenuCommand>>()
+                .is_open(),
+            "right-click menu must stay open on Tier-0-only billboards"
+        );
+
+        // Once primary_rev changes under the open menu, refresh closes it.
+        app.world_mut().resource_mut::<ExplorerScene>().image_points[0].primary_rev = 2;
+        app.update();
+        assert!(
+            !app.world()
+                .resource::<ContextMenu<BillboardMenuCommand>>()
+                .is_open(),
+            "right-click menu must close when primary_rev changes"
+        );
     }
 }
 

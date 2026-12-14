@@ -143,6 +143,52 @@ default 6144). Eviction is unchanged: the worst-placed billboard goes first, and
 last resident is never evicted. GPU transfers are byte-budgeted per frame, and
 coordinate labels are rasterized lazily only while their display option is enabled.
 
+### Two-tier instanced base field (Tier-0) and Hero promotion
+
+Displaying tens of thousands of images simultaneously (50k+) cannot rely on one ECS
+entity and one full-resolution BC7 texture per image: at median catalog sizes (~8.9 MB
+BC7), a 6 GiB VRAM budget holds roughly 600–700 full-res images. At the same time,
+screen-pixel conservation guarantees that on a 1440p viewport only a couple hundred
+images can project larger than 128 px on screen at once — every other visible image
+projects to tens of pixels or fewer.
+
+The billboard renderer splits display into two decoupled tiers under the single
+`Texture VRAM` budget:
+
+- **Tier-0 Base Field (`BaseBillboardAtlas`)**: A paged `4096×4096` `Texture2DArray`
+  of `128×128` BC1 tiles with 6 zero-bleed mip levels (`128 → 4 px`, 1,024 tiles per
+  layer, ~10.67 MiB per layer — ~96 MiB for 9k images, ~523 MiB for 50k images; capped
+  at 20% of the VRAM slider and falling back to RGBA8 on GPUs without BC support).
+  All billboards are stored in a flat 32-byte-per-instance SoA/POD GPU storage buffer
+  patched incrementally over dirty ranges via `RenderQueue::write_buffer`, and drawn
+  by static spatial chunk meshes (~1,024 quads per chunk, ~50 draw calls for 50k
+  images) with GPU-side billboarding, view-bounds/slice culling, and split opaque
+  (Early-Z, no `discard`) vs. alpha-masked passes (with matching alpha-discard prepass
+  for temporal upscaling). Tile payloads stream directly into atlas subrects through a
+  single reusable staging buffer and batched `copy_buffer_to_texture` encoder.
+- **Tier-2 Hero Full-Res BC7 (`ImageLoadingState`)**: Keeps the existing source-resolution
+  BC7 pipeline unchanged for near quality, using the remaining VRAM budget after the
+  base atlas slice. Once a point has a Tier-0 tile, Hero promotion is gated by projected
+  screen height with hysteresis (`>= 144 px` along the camera approach segment promotes,
+  or immediate promotion on hover; resident Heroes stay unpenalized above `96 px` and
+  yield smoothly below). Every Hero decode piggybacks its `128×128` BC1 tile from the
+  same decoded pixels in one pass, and Hero eviction clears the `HIDDEN_BY_HERO` flag
+  so the image demotes cleanly back to Tier-0 instead of popping to a point-cloud cube.
+
+#### Bounded single-file tile cache (disk-backed vs. RAM-only mode)
+
+To keep revisit startup instant without scattering thumbnail files across media folders,
+Tier-0 tiles are cached by default in a single bounded binary pack file
+(`base_tiles_v1.pack` in the user's cache directory) storing zstd-compressed BC1 tiles
+(~9–10 KiB per photographic tile, CRC32-verified with crash-safe appends, advisory lock so
+secondary instances open read-only, atomic compaction, and content-stamp invalidation on
+file size, mtime, and `media_rev`). The default cap is **128 MiB** (adjustable in the
+Billboards panel from `16..1024 MiB` or via `--tile-cache-mib`), evicting previous-session entries LRU to a
+90% low-water mark and demoting gracefully to RAM-only mode if the active session's
+working set fills the cap so disk writes never thrash. Users can switch to pure RAM-only
+mode at any time via the `Disk cache` toggle or `--tile-cache off` (`--tile-cache-mib 0`),
+which stops all cache disk I/O immediately without deleting an existing pack file on disk.
+
 
 ## Layout
 

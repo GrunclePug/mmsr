@@ -832,6 +832,30 @@ impl VideoStillTimes<'_> {
     }
 }
 
+/// Optional variant of [`VideoStillTimes`] for systems that also run in
+/// minimal unit-test worlds without video playback resources.
+#[derive(SystemParam)]
+pub(crate) struct OptionalVideoStillTimes<'w> {
+    controls: Option<Res<'w, VideoControlsState>>,
+    media_settings: Option<Res<'w, MediaSettings>>,
+    playback_settings: Option<Res<'w, PlaybackSettings>>,
+}
+
+impl OptionalVideoStillTimes<'_> {
+    pub(crate) fn still_seconds(&self, image_id: usize, settings_key: &str) -> f32 {
+        if let Some(clock) = self.controls.as_deref().and_then(|c| c.clock(image_id)) {
+            return clock.time_seconds();
+        }
+        let remember = self
+            .playback_settings
+            .as_deref()
+            .is_some_and(|p| p.remember_position);
+        self.media_settings
+            .as_deref()
+            .map_or(0.0, |m| m.video(settings_key).opening_seconds(remember))
+    }
+}
+
 /// Playback length of a video billboard; an unknown duration plays as one
 /// second rather than breaking the slider.
 pub(crate) fn video_duration_seconds(billboard: &MediaBillboard) -> f32 {

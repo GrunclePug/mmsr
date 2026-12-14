@@ -219,6 +219,15 @@ pub const MAX_TEXTURE_BUDGET_MIB: u32 = 24576;
 pub const DEFAULT_TEXTURE_BUDGET_MIB: u32 = 6144;
 /// Slider granularity, so a drag lands on round values.
 const TEXTURE_BUDGET_STEP_MIB: u32 = 256;
+/// Tier-0 BC1+zstd single-file disk cache defaults and bounds, in MiB.
+/// 128 MiB comfortably holds ~12–13k real photographic/art images (~9–10 KiB
+/// each), while 512 MiB covers ~50k images. Disk-backed caching (`true`) is
+/// default; disabling selects pure RAM-only mode with zero disk cache I/O.
+pub const DEFAULT_TILE_CACHE_ENABLED: bool = true;
+pub const MIN_TILE_CACHE_MIB: u32 = 16;
+pub const MAX_TILE_CACHE_MIB: u32 = 1024;
+pub const DEFAULT_TILE_CACHE_MIB: u32 = 128;
+const TILE_CACHE_STEP_MIB: u32 = 16;
 const MIN_RENDER_SCALE: f32 = 0.25;
 const MAX_RENDER_SCALE: f32 = 1.5;
 const RENDER_SCALE_STEP: f32 = 0.05;
@@ -302,6 +311,11 @@ pub struct BillboardControls {
     pub max_texture_side: u32,
     /// VRAM ceiling, in MiB, for resident billboard textures.
     pub texture_budget_mib: u32,
+    /// Disk-backed cache (`true`, default): persist Tier-0 BC1+zstd tiles in a
+    /// single bounded cache file. Disabled (`false`): strictly RAM-only.
+    pub tile_cache_enabled: bool,
+    /// User-bounded ceiling for the single-file BC1+zstd tile cache, in MiB.
+    pub tile_cache_budget_mib: u32,
     pub billboards_pill_expanded: bool,
     pub show_coordinates: bool,
     /// Manually dragged billboards snap to the coordinate-spacing grid when
@@ -364,6 +378,19 @@ pub struct BillboardStats {
     pub encode_mixed_nanos: u64,
     /// Cumulative over the run.
     pub cache_churn: BillboardCacheChurn,
+    /// Resident Tier-0 GPU-instanced base atlas tiles (128x128 BC1 + mips).
+    pub base_tiled: usize,
+    pub base_in_flight: usize,
+    /// True while Tier-0 base workers, disk hydration, or staged uploads have
+    /// active work outstanding.
+    pub base_busy: bool,
+    pub base_vram_bytes: usize,
+    /// Tier-0 single-file BC1+zstd disk cache telemetry.
+    pub tile_cache_enabled: bool,
+    pub tile_cache_demoted: bool,
+    pub tile_cache_entries: usize,
+    pub tile_cache_used_bytes: u64,
+    pub tile_cache_max_bytes: u64,
 }
 
 /// How much work the texture cache has spent displacing its own residents.
@@ -873,6 +900,8 @@ pub enum ViewerUiButton {
     TextureLower,
     TextureHigher,
     SetTextureBudgetFromSlider,
+    ToggleTileDiskCache,
+    SetTileCacheBudgetFromSlider,
     ToggleFolderPill,
     OpenAllFolders,
     CloseAllFolders,
@@ -1018,6 +1047,8 @@ pub enum ViewerUiText {
     BillboardGridSnapMark,
     BillboardHoverGrowthMark,
     BillboardTextureBudgetSummary,
+    BillboardTileCacheMark,
+    BillboardTileCacheSummary,
     BillboardScoreStrength,
     ScoreLabel,
     ScoreCounter,
@@ -1120,6 +1151,7 @@ pub enum ViewerUiPanel {
     BillboardsPill,
     BillboardsExpanded,
     BillboardTextureBudgetFill,
+    BillboardTileCacheFill,
     FolderPill,
     FolderExpanded,
     SearchPill,
@@ -1577,6 +1609,8 @@ impl BillboardControls {
         Self {
             max_texture_side,
             texture_budget_mib,
+            tile_cache_enabled: DEFAULT_TILE_CACHE_ENABLED,
+            tile_cache_budget_mib: DEFAULT_TILE_CACHE_MIB,
             billboards_pill_expanded: false,
             show_coordinates: false,
             snap_to_grid: false,
@@ -1633,6 +1667,30 @@ impl BillboardControls {
         let fraction = (self
             .texture_budget_mib
             .saturating_sub(MIN_TEXTURE_BUDGET_MIB)) as f32
+            / span;
+        fraction.clamp(0.0, 1.0).sqrt() * 100.0
+    }
+
+    fn toggle_tile_cache(&mut self) {
+        self.tile_cache_enabled = !self.tile_cache_enabled;
+    }
+
+    /// Maps a normalized slider position to the BC1+zstd disk cache cap on a
+    /// quadratic curve so 16–128 MiB stays fine-grained while 1024 MiB stays
+    /// reachable in one drag.
+    pub fn set_tile_cache_budget_from_slider(&mut self, normalized_x: f32) {
+        let fraction = normalized_x.clamp(0.0, 1.0).powi(2);
+        let span = (MAX_TILE_CACHE_MIB - MIN_TILE_CACHE_MIB) as f32;
+        let raw = MIN_TILE_CACHE_MIB as f32 + fraction * span;
+        let stepped = (raw / TILE_CACHE_STEP_MIB as f32).round() as u32 * TILE_CACHE_STEP_MIB;
+        self.tile_cache_budget_mib = stepped.clamp(MIN_TILE_CACHE_MIB, MAX_TILE_CACHE_MIB);
+    }
+
+    pub fn tile_cache_slider_percent(&self) -> f32 {
+        let span = (MAX_TILE_CACHE_MIB - MIN_TILE_CACHE_MIB) as f32;
+        let fraction = (self
+            .tile_cache_budget_mib
+            .saturating_sub(MIN_TILE_CACHE_MIB)) as f32
             / span;
         fraction.clamp(0.0, 1.0).sqrt() * 100.0
     }
@@ -2211,15 +2269,23 @@ pub fn handle_billboard_buttons(
     // read before the press-driven buttons below.
     if mouse_buttons.pressed(MouseButton::Left) {
         for (interaction, button, cursor_position) in &slider_query {
-            if *interaction != Interaction::Pressed
-                || !matches!(button, ViewerUiButton::SetTextureBudgetFromSlider)
-            {
+            if *interaction != Interaction::Pressed {
                 continue;
             }
             let Some(position) = cursor_position.and_then(cursor_fraction) else {
                 continue;
             };
-            billboard_controls.set_texture_budget_from_slider(position.x);
+            match button {
+                ViewerUiButton::SetTextureBudgetFromSlider => {
+                    billboard_controls.set_texture_budget_from_slider(position.x);
+                }
+                ViewerUiButton::SetTileCacheBudgetFromSlider
+                    if billboard_controls.tile_cache_enabled =>
+                {
+                    billboard_controls.set_tile_cache_budget_from_slider(position.x);
+                }
+                _ => {}
+            }
         }
     }
 
@@ -2235,6 +2301,7 @@ pub fn handle_billboard_buttons(
             }
             ViewerUiButton::ToggleBillboardGridSnap => billboard_controls.toggle_snap_to_grid(),
             ViewerUiButton::ToggleBillboardHoverGrowth => billboard_controls.toggle_grow_on_hover(),
+            ViewerUiButton::ToggleTileDiskCache => billboard_controls.toggle_tile_cache(),
             ViewerUiButton::LowerScoreStrength => billboard_controls.adjust_score_strength(-1.0),
             ViewerUiButton::RaiseScoreStrength => billboard_controls.adjust_score_strength(1.0),
             ViewerUiButton::TextureLower => billboard_controls.lower_texture_limit(),
@@ -2462,6 +2529,7 @@ pub enum BillboardStat {
     Axis,
     Entities,
     Loaded,
+    BaseTiles,
     Pending,
     InFlight,
     Failed,
@@ -2482,9 +2550,10 @@ pub fn update_billboard_text(
     for (mut text, text_kind) in &mut text_query {
         match text_kind {
             ViewerUiText::BillboardsSummary => {
+                let displayed = billboard_stats.loaded.max(billboard_stats.base_tiled);
                 **text = format!(
                     "Billboards {:>5}/{:<5}",
-                    billboard_stats.loaded, billboard_stats.entity_count
+                    displayed, billboard_stats.entity_count
                 );
             }
             ViewerUiText::BillboardScoreStrength => {
@@ -2505,6 +2574,19 @@ pub fn update_billboard_text(
                     format!("{used_gib:.1}/{slider_gib:.1} GiB")
                 };
             }
+            ViewerUiText::BillboardTileCacheSummary => {
+                **text = if !billboard_controls.tile_cache_enabled {
+                    "Off (RAM)".to_owned()
+                } else {
+                    let used_mib = billboard_stats.tile_cache_used_bytes as f32 / (1024.0 * 1024.0);
+                    let cap_mib = billboard_controls.tile_cache_budget_mib;
+                    if billboard_stats.tile_cache_demoted {
+                        format!("{used_mib:.0}/{cap_mib} MiB (RAM)")
+                    } else {
+                        format!("{used_mib:.1}/{cap_mib} MiB")
+                    }
+                };
+            }
             _ => {}
         }
     }
@@ -2514,6 +2596,7 @@ pub fn update_billboard_text(
             BillboardStat::Axis => billboard_facing.axis.label().to_owned(),
             BillboardStat::Entities => stats.entity_count.to_string(),
             BillboardStat::Loaded => stats.loaded.to_string(),
+            BillboardStat::BaseTiles => stats.base_tiled.to_string(),
             BillboardStat::Pending => stats.pending.to_string(),
             BillboardStat::InFlight => stats.in_flight.to_string(),
             BillboardStat::Failed => stats.failed.to_string(),
@@ -2681,11 +2764,22 @@ pub fn update_billboard_panels(
         }
     }
     for (panel, mut meter) in &mut meters {
-        if matches!(panel, ViewerUiPanel::BillboardTextureBudgetFill) {
-            hud_style::set_slider_fraction(
-                &mut meter,
-                billboard_controls.texture_budget_slider_percent() * 0.01,
-            );
+        match panel {
+            ViewerUiPanel::BillboardTextureBudgetFill => {
+                hud_style::set_slider_fraction(
+                    &mut meter,
+                    billboard_controls.texture_budget_slider_percent() * 0.01,
+                );
+            }
+            ViewerUiPanel::BillboardTileCacheFill => {
+                let fraction = if billboard_controls.tile_cache_enabled {
+                    billboard_controls.tile_cache_slider_percent() * 0.01
+                } else {
+                    0.0
+                };
+                hud_style::set_slider_fraction(&mut meter, fraction);
+            }
+            _ => {}
         }
     }
 }
@@ -2824,6 +2918,7 @@ pub fn update_billboard_button_colors(
             ViewerUiText::BillboardCoordinatesMark => billboard_controls.show_coordinates,
             ViewerUiText::BillboardGridSnapMark => billboard_controls.snap_to_grid,
             ViewerUiText::BillboardHoverGrowthMark => billboard_controls.grow_on_hover,
+            ViewerUiText::BillboardTileCacheMark => billboard_controls.tile_cache_enabled,
             _ => continue,
         };
         toggle.map_unchanged(|toggle| &mut toggle.on).set_if_neq(on);
@@ -3442,7 +3537,7 @@ fn spawn_billboards_pill(parent: &mut ChildSpawnerCommands) {
                 13.0,
             );
             let (mut body, marker) = expanded_panel(ViewerUiPanel::BillboardsExpanded);
-            body.row_gap = Val::Px(6.0);
+            body.row_gap = Val::Px(5.0);
             pill.spawn((body, marker)).with_children(|expanded| {
                 spawn_billboard_stats(expanded);
                 expanded
@@ -3453,9 +3548,14 @@ fn spawn_billboards_pill(parent: &mut ChildSpawnerCommands) {
                     .with_children(|row| {
                         let column = Node {
                             flex_direction: FlexDirection::Column,
-                            row_gap: Val::Px(4.0),
+                            row_gap: Val::Px(3.0),
                             flex_basis: Val::ZERO,
                             flex_grow: 1.0,
+                            ..default()
+                        };
+                        let readout = Node {
+                            justify_content: JustifyContent::SpaceBetween,
+                            align_items: AlignItems::Center,
                             ..default()
                         };
                         row.spawn(column.clone()).with_children(|appearance| {
@@ -3513,11 +3613,6 @@ fn spawn_billboards_pill(parent: &mut ChildSpawnerCommands) {
                                     (ViewerUiButton::TextureHigher, "Texture +"),
                                 ],
                             );
-                            let readout = Node {
-                                justify_content: JustifyContent::SpaceBetween,
-                                align_items: AlignItems::Center,
-                                ..default()
-                            };
                             detail.spawn(readout.clone()).with_children(|row| {
                                 row.spawn(EngravedLabel::new("Texture VRAM"));
                                 spawn_hud_text(
@@ -3530,7 +3625,7 @@ fn spawn_billboards_pill(parent: &mut ChildSpawnerCommands) {
                             detail.spawn((
                                 Button,
                                 Node {
-                                    height: Val::Px(32.0),
+                                    height: Val::Px(22.0),
                                     width: Val::Percent(100.0),
                                     ..default()
                                 },
@@ -3541,21 +3636,82 @@ fn spawn_billboards_pill(parent: &mut ChildSpawnerCommands) {
                                 ViewerUiPanel::BillboardTextureBudgetFill,
                             ));
                             detail.spawn(readout).with_children(|row| {
-                                row.spawn(EngravedLabel::new("Score strength"));
+                                row.spawn(Node {
+                                    align_items: AlignItems::Center,
+                                    column_gap: Val::Px(6.0),
+                                    ..default()
+                                })
+                                .with_children(|left| {
+                                    left.spawn((
+                                        Button,
+                                        Node {
+                                            width: Val::Px(28.0),
+                                            height: Val::Px(18.0),
+                                            flex_shrink: 0.0,
+                                            ..default()
+                                        },
+                                        hud_style::HudToggle::default(),
+                                        ViewerUiButton::ToggleTileDiskCache,
+                                        ViewerUiText::BillboardTileCacheMark,
+                                    ));
+                                    left.spawn(EngravedLabel::new("Disk cache"));
+                                });
                                 spawn_hud_text(
                                     row,
-                                    ViewerUiText::BillboardScoreStrength,
+                                    ViewerUiText::BillboardTileCacheSummary,
                                     TextRole::Mono,
                                     LabelInk::Primary,
                                 );
                             });
-                            spawn_hud_key_row(
-                                detail,
-                                &[
-                                    (ViewerUiButton::LowerScoreStrength, "-"),
-                                    (ViewerUiButton::RaiseScoreStrength, "+"),
-                                ],
-                            );
+                            detail.spawn((
+                                Button,
+                                Node {
+                                    height: Val::Px(22.0),
+                                    width: Val::Percent(100.0),
+                                    ..default()
+                                },
+                                RelativeCursorPosition::default(),
+                                ViewerUiButton::SetTileCacheBudgetFromSlider,
+                                DotMatrix::slider(0.0),
+                                HudInteraction::default(),
+                                ViewerUiPanel::BillboardTileCacheFill,
+                            ));
+                            detail
+                                .spawn(Node {
+                                    justify_content: JustifyContent::SpaceBetween,
+                                    align_items: AlignItems::Center,
+                                    column_gap: Val::Px(6.0),
+                                    ..default()
+                                })
+                                .with_children(|row| {
+                                    row.spawn(EngravedLabel::new("Score"));
+                                    spawn_hud_text(
+                                        row,
+                                        ViewerUiText::BillboardScoreStrength,
+                                        TextRole::Mono,
+                                        LabelInk::Primary,
+                                    );
+                                    row.spawn(Node {
+                                        column_gap: Val::Px(4.0),
+                                        ..default()
+                                    })
+                                    .with_children(
+                                        |steppers| {
+                                            spawn_hud_key(
+                                                steppers,
+                                                ViewerUiButton::LowerScoreStrength,
+                                                "-",
+                                                HudKey::default(),
+                                            );
+                                            spawn_hud_key(
+                                                steppers,
+                                                ViewerUiButton::RaiseScoreStrength,
+                                                "+",
+                                                HudKey::default(),
+                                            );
+                                        },
+                                    );
+                                });
                         });
                     });
             });
@@ -3569,12 +3725,13 @@ fn spawn_billboard_stats(parent: &mut ChildSpawnerCommands) {
     const COUNTS: &[(&str, BillboardStat)] = &[
         ("Axis", BillboardStat::Axis),
         ("Entities", BillboardStat::Entities),
-        ("Loaded", BillboardStat::Loaded),
+        ("Hero", BillboardStat::Loaded),
+        ("Base atlas", BillboardStat::BaseTiles),
         ("Pending", BillboardStat::Pending),
         ("In flight", BillboardStat::InFlight),
-        ("Failed", BillboardStat::Failed),
     ];
     const ACTIVITY: &[(&str, BillboardStat)] = &[
+        ("Failed", BillboardStat::Failed),
         ("Uploaded", BillboardStat::Upload),
         ("Queued", BillboardStat::Queued),
         ("Oriented", BillboardStat::Oriented),
@@ -4234,6 +4391,33 @@ mod tests {
             controls.texture_budget_bytes(),
             controls.texture_budget_mib as usize * 1024 * 1024
         );
+    }
+
+    #[test]
+    fn tile_cache_slider_round_trips_and_stays_in_range() {
+        let mut controls = BillboardControls::new(DEFAULT_TEXTURE_BUDGET_MIB, 0);
+        assert_eq!(controls.tile_cache_enabled, DEFAULT_TILE_CACHE_ENABLED);
+        assert_eq!(controls.tile_cache_budget_mib, DEFAULT_TILE_CACHE_MIB);
+
+        controls.set_tile_cache_budget_from_slider(0.0);
+        assert_eq!(controls.tile_cache_budget_mib, MIN_TILE_CACHE_MIB);
+        assert_eq!(controls.tile_cache_slider_percent(), 0.0);
+
+        controls.set_tile_cache_budget_from_slider(1.0);
+        assert_eq!(controls.tile_cache_budget_mib, MAX_TILE_CACHE_MIB);
+        assert!((controls.tile_cache_slider_percent() - 100.0).abs() < 0.01);
+
+        controls.set_tile_cache_budget_from_slider(-3.0);
+        assert_eq!(controls.tile_cache_budget_mib, MIN_TILE_CACHE_MIB);
+        controls.set_tile_cache_budget_from_slider(4.0);
+        assert_eq!(controls.tile_cache_budget_mib, MAX_TILE_CACHE_MIB);
+
+        let mut previous = 0;
+        for step in 0..=20 {
+            controls.set_tile_cache_budget_from_slider(step as f32 / 20.0);
+            assert!(controls.tile_cache_budget_mib >= previous);
+            previous = controls.tile_cache_budget_mib;
+        }
     }
 
     #[test]

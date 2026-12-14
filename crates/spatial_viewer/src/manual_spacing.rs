@@ -58,6 +58,7 @@ use std::collections::{HashMap, HashSet};
 
 use std::f32::consts::FRAC_PI_2;
 
+use bevy::camera::primitives::Aabb;
 use bevy::camera::visibility::RenderLayers;
 use bevy::camera::{ClearColorConfig, RenderTarget};
 use bevy::ecs::system::SystemParam;
@@ -67,10 +68,13 @@ use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 use spatial_viewer_ui::{
     Action, BillboardControls, BillboardFacingAxis, BillboardFacingSettings, ControlInput,
-    NavigationTargets, PauseMenuState, RenderResolutionSettings, SelectionBox, UiInputCapture,
+    ControlPanelState, NavigationTargets, PauseMenuState, RenderResolutionSettings, SelectionBox,
+    UiInputCapture,
 };
 
 use crate::axis_gizmo::cursor_over_axis_gizmo;
+use crate::base_atlas::{combine_billboard_hit, BaseAtlasChunkEntity, BaseBillboardAtlas};
+use crate::base_tile_loader::BaseTileLoader;
 use crate::catalog_load::CatalogLoadTask;
 use crate::folder_labels::{FolderHandleHit, FolderHandleKind, FolderHandles};
 use crate::folders::{
@@ -81,7 +85,7 @@ use crate::image_loading::{
     billboard_rotation, BillboardPoint, BillboardWorldSize, ImageLoadingState, MediaBillboard,
 };
 use crate::image_morph::ImageMorph;
-use crate::point_cloud::PointCloud;
+use crate::point_cloud::{PointCloud, ViewBounds};
 use crate::video_controls::{ray_plane_hit, ray_rect_hit};
 use crate::video_strip::{nearest_strip_hit, VideoStripHitQuery};
 use crate::{cursor_to_render_target_position, ExplorerScene, FlyCamera, SceneRenderTarget};
@@ -737,6 +741,10 @@ pub struct SelectionDragStores<'w> {
     folder_view: ResMut<'w, FolderViewState>,
     placeable_moves: MessageWriter<'w, PlaceableMoved>,
     morph: Res<'w, ImageMorph>,
+    base_atlas: Option<ResMut<'w, BaseBillboardAtlas>>,
+    base_loader: Option<ResMut<'w, BaseTileLoader>>,
+    control_panel: Option<Res<'w, ControlPanelState>>,
+    view_bounds: Option<Res<'w, ViewBounds>>,
 }
 
 /// Every placeable's transform, which the selection writes to move it.
@@ -790,6 +798,7 @@ pub struct SelectionDragQueries<'w, 's> {
     video_strips: VideoStripHitQuery<'w, 's>,
     placeable_poses: PlaceablePoses<'w, 's>,
     placeable_transforms: PlaceableTransforms<'w, 's>,
+    base_chunk_aabbs: Query<'w, 's, &'static mut Aabb, With<BaseAtlasChunkEntity>>,
 }
 
 /// Selects every picture the scene shows full size, every closed folder
@@ -1004,13 +1013,27 @@ pub fn handle_selection_and_drag(
                 return;
             }
         }
-        let billboard_hit = nearest_picture_hit(
+        let hero_hit = nearest_picture_hit(
             ray_origin,
             ray_direction,
             stores.scene.billboard_world_size,
             &queries.billboards,
             &stores.morph,
         );
+        let billboard_hit = if stores.morph.is_displacing() {
+            hero_hit
+        } else {
+            combine_billboard_hit(
+                stores.base_atlas.as_deref(),
+                Some(&facing),
+                stores.control_panel.as_deref(),
+                stores.view_bounds.as_deref(),
+                hero_hit,
+                ray_origin,
+                ray_direction,
+                camera_global,
+            )
+        };
         // Presses on a visible video control strip belong to playback, which
         // already acted on them this frame, and never touch the selection.
         let occluder_distance = billboard_hit.map(|hit| hit.distance);
@@ -1259,7 +1282,37 @@ pub fn handle_selection_and_drag(
                     position,
                     &pose,
                     &mut stores,
+                    Some(&mut queries.base_chunk_aabbs),
                 );
+                press.moved_any = true;
+            }
+            for &image_id in &moving.images {
+                if stores.loading.loaded_entity(image_id).is_some() {
+                    continue;
+                }
+                let Some(current) = stores
+                    .index
+                    .get(image_id)
+                    .and_then(|idx| stores.scene.image_points.get(idx))
+                    .filter(|point| point.image_id == image_id)
+                    .map(|point| point.position)
+                else {
+                    continue;
+                };
+                let position = dragged_to(current);
+                if position.distance_squared(current) <= f32::EPSILON {
+                    continue;
+                }
+                move_point(
+                    image_id,
+                    position,
+                    &mut stores,
+                    Some(&mut queries.base_chunk_aabbs),
+                );
+                stores
+                    .catalog_load_task
+                    .arrangement()
+                    .place(image_id, ManualPlacement::Loose(position));
                 press.moved_any = true;
             }
             for &folder in &moving.folders {
@@ -1348,7 +1401,34 @@ pub fn handle_selection_and_drag(
                     position,
                     &pose,
                     &mut stores,
+                    Some(&mut queries.base_chunk_aabbs),
                 );
+                press.moved_any = true;
+            }
+            for &image_id in &moving.images {
+                if stores.loading.loaded_entity(image_id).is_some() {
+                    continue;
+                }
+                let Some(current) = stores
+                    .index
+                    .get(image_id)
+                    .and_then(|idx| stores.scene.image_points.get(idx))
+                    .filter(|point| point.image_id == image_id)
+                    .map(|point| point.position)
+                else {
+                    continue;
+                };
+                let position = current + delta;
+                move_point(
+                    image_id,
+                    position,
+                    &mut stores,
+                    Some(&mut queries.base_chunk_aabbs),
+                );
+                stores
+                    .catalog_load_task
+                    .arrangement()
+                    .place(image_id, ManualPlacement::Loose(position));
                 press.moved_any = true;
             }
             for &folder in &moving.folders {
@@ -1494,6 +1574,13 @@ fn box_select(
             }
         }
     }
+    if let Some(atlas) = stores.base_atlas.as_deref() {
+        for (image_id, position) in atlas.iter_visible_full_size_points() {
+            if covers(position) {
+                images.insert(image_id);
+            }
+        }
+    }
     for folder in stores
         .scene
         .folders
@@ -1531,9 +1618,10 @@ fn place_item(
     position: Vec3,
     pose: &DragPose,
     stores: &mut SelectionDragStores,
+    base_chunk_aabbs: Option<&mut Query<&mut Aabb, With<BaseAtlasChunkEntity>>>,
 ) {
     pose.place(transform, position);
-    move_point(image_id, position, stores);
+    move_point(image_id, position, stores, base_chunk_aabbs);
     stores
         .catalog_load_task
         .arrangement()
@@ -1541,9 +1629,20 @@ fn place_item(
 }
 
 /// Writes an image's new position into every flat store that mirrors it.
-fn move_point(image_id: usize, position: Vec3, stores: &mut SelectionDragStores) {
+fn move_point(
+    image_id: usize,
+    position: Vec3,
+    stores: &mut SelectionDragStores,
+    base_chunk_aabbs: Option<&mut Query<&mut Aabb, With<BaseAtlasChunkEntity>>>,
+) {
     stores.loading.update_loaded_position(image_id, position);
     stores.cloud.set_point_position(image_id, position);
+    if let Some(atlas) = stores.base_atlas.as_deref_mut() {
+        atlas.set_position(image_id, position, base_chunk_aabbs);
+    }
+    if let Some(loader) = stores.base_loader.as_deref_mut() {
+        loader.update_pending_position(image_id, position);
+    }
     if let Some(point_index) = stores.index.get(image_id) {
         if let Some(point) = stores.scene.image_points.get_mut(point_index) {
             if point.image_id == image_id {
@@ -1584,7 +1683,12 @@ fn shift_folder(
                 pose.place(&mut transform, position);
             }
         }
-        move_point(image_id, position, stores);
+        move_point(
+            image_id,
+            position,
+            stores,
+            Some(&mut queries.base_chunk_aabbs),
+        );
     }
     let folders = &stores.scene.folders;
     for (mut transform, mut shell) in &mut queries.shells {
@@ -1621,7 +1725,42 @@ fn snap_images_to_grid(
         if snapped == transform.translation {
             continue;
         }
-        place_item(&mut transform, billboard.image_id, snapped, &pose, stores);
+        place_item(
+            &mut transform,
+            billboard.image_id,
+            snapped,
+            &pose,
+            stores,
+            Some(&mut queries.base_chunk_aabbs),
+        );
+    }
+    for &image_id in images {
+        if stores.loading.loaded_entity(image_id).is_some() {
+            continue;
+        }
+        let Some(current) = stores
+            .index
+            .get(image_id)
+            .and_then(|idx| stores.scene.image_points.get(idx))
+            .filter(|point| point.image_id == image_id)
+            .map(|point| point.position)
+        else {
+            continue;
+        };
+        let snapped = snap_position_to_grid(current, cell);
+        if snapped.distance_squared(current) <= f32::EPSILON {
+            continue;
+        }
+        move_point(
+            image_id,
+            snapped,
+            stores,
+            Some(&mut queries.base_chunk_aabbs),
+        );
+        stores
+            .catalog_load_task
+            .arrangement()
+            .place(image_id, ManualPlacement::Loose(snapped));
     }
 }
 
@@ -2387,6 +2526,8 @@ mod tests {
             .insert_resource(BillboardControls {
                 max_texture_side: 0,
                 texture_budget_mib: 1,
+                tile_cache_enabled: spatial_viewer_ui::DEFAULT_TILE_CACHE_ENABLED,
+                tile_cache_budget_mib: spatial_viewer_ui::DEFAULT_TILE_CACHE_MIB,
                 billboards_pill_expanded: false,
                 show_coordinates: false,
                 snap_to_grid: false,

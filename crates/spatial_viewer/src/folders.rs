@@ -49,6 +49,7 @@ use spatial_viewer_ui::{
 };
 
 use crate::arrangement_history::{step_arrangement, ArrangementHistory};
+use crate::base_atlas::{BaseBillboardAtlas, BaseHoverContext};
 use crate::catalog_load::CatalogLoadTask;
 use crate::folder_labels::{FolderHandleKind, FolderHandles};
 use crate::image_loading::{
@@ -2309,6 +2310,7 @@ pub(crate) fn update_billboard_hover(
     camera: Query<(&Camera, &GlobalTransform), With<FlyCamera>>,
     billboards: Query<(&MediaBillboard, &GlobalTransform, &Visibility)>,
     motions: Query<(), With<BillboardMotion>>,
+    mut base_hover: BaseHoverContext,
 ) {
     let (hovered, hovered_folder) = (|| {
         if pause_menu.paused || ui_capture.blocks_world_clicks() || selection.drag_active() {
@@ -2318,13 +2320,18 @@ pub(crate) fn update_billboard_hover(
         let (camera, camera_pose) = camera.single().ok()?;
         let (ray_origin, ray_direction) =
             cursor_world_ray(window, camera, camera_pose, &render_resolution)?;
-        let picture_hit = nearest_picture_hit(
+        let hero_hit = nearest_picture_hit(
             ray_origin,
             ray_direction,
             scene.billboard_world_size,
             &billboards,
             &morph,
         );
+        let picture_hit = if morph.is_displacing() {
+            hero_hit
+        } else {
+            base_hover.combine_hit(hero_hit, ray_origin, ray_direction, camera_pose)
+        };
         // As a press: a handle in front of every picture stands in for its
         // folder, a tag for the folder itself and a close icon for nothing
         // that grows.
@@ -2359,11 +2366,22 @@ pub(crate) fn update_billboard_hover(
     if hovered == hover.image_id && grows == hover.grows {
         return;
     }
-    for image_id in [hover.image_id, hovered].into_iter().flatten() {
+    let previous_hovered = hover.image_id;
+    for image_id in [previous_hovered, hovered].into_iter().flatten() {
         if let Some(entity) = loading.loaded_entity(image_id) {
             if motions.get(entity).is_err() {
                 commands.entity(entity).insert(BillboardMotion::default());
             }
+        }
+    }
+    if let Some(atlas) = base_hover.atlas.as_deref_mut() {
+        if let Some(old_id) = previous_hovered {
+            if Some(old_id) != hovered {
+                atlas.set_hover_growth(old_id, 1.0);
+            }
+        }
+        if let Some(new_id) = hovered {
+            atlas.set_hover_growth(new_id, if grows { HOVER_GROWTH } else { 1.0 });
         }
     }
     hover.image_id = hovered;
@@ -2793,6 +2811,7 @@ pub(crate) fn withhold_revealed_placeholders(
     animations: Res<AnimationSettings>,
     scene: Res<ExplorerScene>,
     mut cloud: ResMut<PointCloud>,
+    mut base_atlas: Option<ResMut<BaseBillboardAtlas>>,
     mut withheld: ResMut<WithheldPlaceholders>,
     mut synced_generation: Local<Option<u64>>,
     mut was_showing: Local<HashMap<FolderKey, bool>>,
@@ -2823,6 +2842,9 @@ pub(crate) fn withhold_revealed_placeholders(
         .collect();
     for &image_id in withheld.waiting.keys() {
         cloud.set_point_withheld(image_id, true);
+        if let Some(atlas) = base_atlas.as_deref_mut() {
+            atlas.set_withheld(image_id, true);
+        }
     }
 }
 
@@ -2838,6 +2860,7 @@ pub(crate) fn release_withheld_placeholders(
     real_time: Res<Time<Real>>,
     animations: Res<AnimationSettings>,
     mut cloud: ResMut<PointCloud>,
+    mut base_atlas: Option<ResMut<BaseBillboardAtlas>>,
     mut withheld: ResMut<WithheldPlaceholders>,
 ) {
     if withheld.waiting.is_empty() {
@@ -2853,6 +2876,9 @@ pub(crate) fn release_withheld_placeholders(
         let waiting = *wait > 0.0;
         if !waiting {
             cloud.set_point_withheld(image_id, false);
+            if let Some(atlas) = base_atlas.as_deref_mut() {
+                atlas.set_withheld(image_id, false);
+            }
         }
         waiting
     });

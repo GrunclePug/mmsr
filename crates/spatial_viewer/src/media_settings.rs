@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 use spatial_viewer_ui::{
     Animation, AnimationSettings, AudioSettings, BillboardControls, DownloadDestination,
     DownloadSettings, ExperimentalSettings, PlaybackSettings, SplatQualityMode, ViewSettings,
+    DEFAULT_TILE_CACHE_ENABLED, DEFAULT_TILE_CACHE_MIB, MAX_TILE_CACHE_MIB, MIN_TILE_CACHE_MIB,
 };
 
 use crate::catalog_session::user_state_directory;
@@ -201,6 +202,10 @@ struct SettingsFile {
     animations: SavedAnimations,
     /// The billboards pill's "Grow on hover".
     billboard_grow_on_hover: bool,
+    /// Whether the bounded single-file BC1+zstd Tier-0 tile disk cache is enabled.
+    tile_cache_enabled: bool,
+    /// Maximum size of the Tier-0 tile disk cache in MiB.
+    tile_cache_budget_mib: u32,
     /// Last selected Gaussian splat quality preset (`performance`, `quality`, or `ultra`).
     splat_quality: String,
     /// Where a web media download saves.
@@ -244,6 +249,8 @@ impl Default for SettingsFile {
             master_volume: AudioSettings::default().volume(),
             animations: SavedAnimations::of(&AnimationSettings::default()),
             billboard_grow_on_hover: BillboardControls::DEFAULT_GROW_ON_HOVER,
+            tile_cache_enabled: DEFAULT_TILE_CACHE_ENABLED,
+            tile_cache_budget_mib: DEFAULT_TILE_CACHE_MIB,
             splat_quality: SplatQualityMode::default().label().to_owned(),
             download_destination: SavedDownloadDestination::default(),
             videos: BTreeMap::new(),
@@ -337,6 +344,14 @@ pub struct MediaSettings {
     /// which also holds state that is not saved, so this copy is how a change
     /// to it is noticed (see [`save_media_settings`]).
     grow_on_hover: bool,
+    /// Remembered Tier-0 single-file BC1+zstd tile disk cache toggle.
+    tile_cache_enabled: bool,
+    /// Remembered Tier-0 single-file tile disk cache cap in MiB.
+    tile_cache_budget_mib: u32,
+    /// Session-only CLI overrides (`--tile-cache`, `--tile-cache-mib`). While
+    /// active and unchanged in the UI, they do not overwrite the saved values.
+    tile_cache_enabled_override: Option<bool>,
+    tile_cache_budget_mib_override: Option<u32>,
     /// Remembered Gaussian splat sample-pass preset.
     splat_quality: SplatQualityMode,
     /// Where the settings are saved; `None` keeps them in memory only.
@@ -387,6 +402,12 @@ impl MediaSettings {
     fn from_file(saved: SettingsFile, file: Option<PathBuf>) -> Self {
         Self {
             grow_on_hover: saved.billboard_grow_on_hover,
+            tile_cache_enabled: saved.tile_cache_enabled,
+            tile_cache_budget_mib: saved
+                .tile_cache_budget_mib
+                .clamp(MIN_TILE_CACHE_MIB, MAX_TILE_CACHE_MIB),
+            tile_cache_enabled_override: None,
+            tile_cache_budget_mib_override: None,
             splat_quality: SplatQualityMode::parse(&saved.splat_quality).unwrap_or_default(),
             videos: saved
                 .videos
@@ -404,6 +425,29 @@ impl MediaSettings {
         self.grow_on_hover
     }
 
+    /// Whether the Tier-0 tile disk cache was enabled when the viewer last closed.
+    pub fn tile_cache_enabled(&self) -> bool {
+        self.tile_cache_enabled
+    }
+
+    /// Remembered Tier-0 tile disk cache cap in MiB.
+    pub fn tile_cache_budget_mib(&self) -> u32 {
+        self.tile_cache_budget_mib
+    }
+
+    /// Records session-only CLI tile-cache overrides so one-off flags do not
+    /// overwrite the user's persisted `media_settings.json` unless explicitly
+    /// changed later in the UI.
+    pub fn apply_tile_cache_cli_overrides(
+        &mut self,
+        enabled: Option<bool>,
+        budget_mib: Option<u32>,
+    ) {
+        self.tile_cache_enabled_override = enabled;
+        self.tile_cache_budget_mib_override =
+            budget_mib.map(|mib| mib.clamp(MIN_TILE_CACHE_MIB, MAX_TILE_CACHE_MIB));
+    }
+
     /// Remembered Gaussian splat sample-pass preset.
     pub fn splat_quality(&self) -> SplatQualityMode {
         self.splat_quality
@@ -418,11 +462,46 @@ impl MediaSettings {
         }
     }
 
-    /// Takes up the billboards' current hover setting, to save if it changed.
-    fn follow_grow_on_hover(&mut self, billboard_controls: &BillboardControls) {
+    /// Takes up the billboards' current saved settings, to save if changed.
+    fn follow_billboard_controls(&mut self, billboard_controls: &BillboardControls) {
         if billboard_controls.grow_on_hover != self.grow_on_hover {
             self.grow_on_hover = billboard_controls.grow_on_hover;
             self.mark_changed();
+        }
+        match self.tile_cache_enabled_override {
+            Some(overridden) if billboard_controls.tile_cache_enabled == overridden => {}
+            Some(_) => {
+                self.tile_cache_enabled_override = None;
+                if billboard_controls.tile_cache_enabled != self.tile_cache_enabled {
+                    self.tile_cache_enabled = billboard_controls.tile_cache_enabled;
+                    self.mark_changed();
+                }
+            }
+            None => {
+                if billboard_controls.tile_cache_enabled != self.tile_cache_enabled {
+                    self.tile_cache_enabled = billboard_controls.tile_cache_enabled;
+                    self.mark_changed();
+                }
+            }
+        }
+        let clamped_mib = billboard_controls
+            .tile_cache_budget_mib
+            .clamp(MIN_TILE_CACHE_MIB, MAX_TILE_CACHE_MIB);
+        match self.tile_cache_budget_mib_override {
+            Some(overridden) if clamped_mib == overridden => {}
+            Some(_) => {
+                self.tile_cache_budget_mib_override = None;
+                if clamped_mib != self.tile_cache_budget_mib {
+                    self.tile_cache_budget_mib = clamped_mib;
+                    self.mark_changed();
+                }
+            }
+            None => {
+                if clamped_mib != self.tile_cache_budget_mib {
+                    self.tile_cache_budget_mib = clamped_mib;
+                    self.mark_changed();
+                }
+            }
         }
     }
 
@@ -487,6 +566,8 @@ impl MediaSettings {
             master_volume: app.master_volume,
             animations: app.animations,
             billboard_grow_on_hover: self.grow_on_hover,
+            tile_cache_enabled: self.tile_cache_enabled,
+            tile_cache_budget_mib: self.tile_cache_budget_mib,
             splat_quality: self.splat_quality.label().to_owned(),
             download_destination: app.download_destination,
             videos: self
@@ -652,7 +733,7 @@ pub fn save_media_settings(
     experimental_settings: Option<Res<ExperimentalSettings>>,
     mut media_settings: ResMut<MediaSettings>,
 ) {
-    media_settings.follow_grow_on_hover(&billboard_controls);
+    media_settings.follow_billboard_controls(&billboard_controls);
     media_settings.follow_splat_quality(experimental_settings.as_deref());
     let edited = |changed: bool, added: bool| changed && !added;
     if edited(playback_settings.is_changed(), playback_settings.is_added())
@@ -692,7 +773,7 @@ pub fn save_media_settings_on_exit(
     mut media_settings: ResMut<MediaSettings>,
 ) {
     if exit.read().count() > 0 {
-        media_settings.follow_grow_on_hover(&billboard_controls);
+        media_settings.follow_billboard_controls(&billboard_controls);
         media_settings.follow_splat_quality(experimental_settings.as_deref());
         media_settings.save(
             AppSettings::of(
@@ -782,17 +863,21 @@ mod tests {
         };
         let mut billboards = BillboardControls::new(1024, 0);
         billboards.grow_on_hover = false;
-        settings.follow_grow_on_hover(&billboards);
+        billboards.tile_cache_enabled = false;
+        billboards.tile_cache_budget_mib = 256;
+        settings.follow_billboard_controls(&billboards);
         settings.set_splat_quality(SplatQualityMode::Ultra);
         let encoded = serde_json::to_string(&settings.snapshot(app)).expect("encodes");
         let decoded: SettingsFile = serde_json::from_str(&encoded).expect("decodes");
         assert!(!decoded.billboard_grow_on_hover);
+        assert!(!decoded.tile_cache_enabled);
+        assert_eq!(decoded.tile_cache_budget_mib, 256);
         assert_eq!(decoded.splat_quality, "ultra");
-        assert!(!MediaSettings::from_file(decoded.clone(), None).grow_on_hover());
-        assert_eq!(
-            MediaSettings::from_file(decoded.clone(), None).splat_quality(),
-            SplatQualityMode::Ultra
-        );
+        let reloaded_check = MediaSettings::from_file(decoded.clone(), None);
+        assert!(!reloaded_check.grow_on_hover());
+        assert!(!reloaded_check.tile_cache_enabled());
+        assert_eq!(reloaded_check.tile_cache_budget_mib(), 256);
+        assert_eq!(reloaded_check.splat_quality(), SplatQualityMode::Ultra);
         assert!(!decoded.remember_playback_position);
         assert!(!decoded.remember_camera_position);
         assert_eq!(decoded.master_volume, 0.4);
@@ -806,6 +891,8 @@ mod tests {
         assert!(old.remember_playback_position);
         assert!(old.remember_camera_position);
         assert!(old.billboard_grow_on_hover);
+        assert_eq!(old.tile_cache_enabled, DEFAULT_TILE_CACHE_ENABLED);
+        assert_eq!(old.tile_cache_budget_mib, DEFAULT_TILE_CACHE_MIB);
         assert_eq!(old.splat_quality, "quality");
         assert_eq!(old.animations.settings(), AnimationSettings::default());
         let old = MediaSettings::from_file(old, None);
@@ -880,6 +967,34 @@ mod tests {
         settings.save(app, true);
         assert!(settings.writer.take_failure());
         let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn tile_cache_cli_override_does_not_dirty_or_overwrite_saved_settings() {
+        let mut settings = MediaSettings::from_file(SettingsFile::default(), None);
+        assert!(settings.tile_cache_enabled());
+        assert_eq!(settings.tile_cache_budget_mib(), DEFAULT_TILE_CACHE_MIB);
+
+        // One-off CLI flags override the active session without marking dirty.
+        settings.apply_tile_cache_cli_overrides(Some(false), Some(192));
+        let mut controls = BillboardControls {
+            grow_on_hover: settings.grow_on_hover(),
+            tile_cache_enabled: false,
+            tile_cache_budget_mib: 192,
+            ..BillboardControls::new(512, 0)
+        };
+        settings.follow_billboard_controls(&controls);
+        assert!(settings.unsaved_since.is_none());
+        assert!(settings.tile_cache_enabled());
+        assert_eq!(settings.tile_cache_budget_mib(), DEFAULT_TILE_CACHE_MIB);
+
+        // An explicit UI change to the slider persists the new slider value
+        // while still leaving the untouched CLI-overridden toggle at its saved value.
+        controls.tile_cache_budget_mib = 256;
+        settings.follow_billboard_controls(&controls);
+        assert!(settings.unsaved_since.is_some());
+        assert_eq!(settings.tile_cache_budget_mib(), 256);
+        assert!(settings.tile_cache_enabled());
     }
 }
 

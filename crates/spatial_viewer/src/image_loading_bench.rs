@@ -1474,3 +1474,328 @@ fn moving_camera_avoids_far_flashes_and_stays_within_vram_budget() {
         m.near16_holes_mean
     );
 }
+
+#[test]
+fn fifty_thousand_tiered_billboards_stay_within_vram_with_fast_scheduling() {
+    use crate::base_atlas::{BaseAtlasRenderBridge, BaseBillboardAtlas, BaseBillboardMaterial};
+    use crate::image_loading::{
+        schedule_image_loads_tiered, ScreenPromotionContext, HERO_PROMOTE_SCREEN_PX,
+    };
+    use crate::media_decode::{EncodedBaseTile, BASE_TILE_BC1_BYTES};
+
+    let point_count = 50_000usize;
+    let budget_mib = 6144u32; // 6 GiB default slider
+    let budget_bytes = budget_mib as usize * MIB;
+    let (generated, min_p, max_p) = generate_dataset(&BenchScenario {
+        name: "tiered_50k_cruise",
+        point_count,
+        distribution: SpatialDistribution::UniformGrid { spacing_steps: 1.0 },
+        size_distribution: SizeDistribution::MixedRealistic,
+        unprobed: false,
+        max_texture_side: 0,
+        budget_mib,
+        scored_fraction: 0.0,
+        trajectory: CameraTrajectory::SlowCruise {
+            speed_steps_per_s: 2.0,
+        },
+        duration_s: 4.0,
+        seed: 50_000,
+    });
+    let points: Vec<BillboardPoint> = generated.iter().map(|g| g.point.clone()).collect();
+    let meta_by_id: HashMap<usize, (Vec3, UVec2, f64)> = generated
+        .iter()
+        .map(|g| {
+            (
+                g.point.image_id,
+                (g.point.position, g.true_source_size, g.decode_secs),
+            )
+        })
+        .collect();
+
+    let mut app = App::new();
+    let encoding = BillboardTextureEncoding {
+        format: BillboardTextureFormat::Bc7,
+        max_texture_side: 16_384,
+    };
+    let mut state = ImageLoadingState::new(points.clone(), budget_bytes, DEFAULT_CONCURRENCY, 0);
+    state.set_texture_format(encoding.format);
+    state.set_quiet_progress_logs(true);
+    state.set_ignore_receive_time_budget(true);
+    let mut pause_menu = PauseMenuState::default();
+    pause_menu.resume();
+
+    let mut atlas = BaseBillboardAtlas::default();
+    atlas.configure_device(encoding, 256);
+    let mut bridge = BaseAtlasRenderBridge::default();
+    let mut meshes = Assets::<Mesh>::default();
+    let images = Assets::<Image>::default();
+    let buffers = Assets::<bevy::render::storage::ShaderStorageBuffer>::default();
+    let mut base_mats = Assets::<BaseBillboardMaterial>::default();
+    let mut queue = bevy::ecs::world::CommandQueue::default();
+    {
+        let mut commands = Commands::new(&mut queue, app.world());
+        atlas.rebuild_for_points(
+            &mut commands,
+            &mut meshes,
+            &images,
+            &buffers,
+            &mut base_mats,
+            &mut bridge,
+            &points,
+            REF_DISTANCE,
+            budget_bytes,
+            false,
+        );
+    }
+    queue.apply(app.world_mut());
+    // Hydrate all 50,000 points into the Tier-0 BC1 Texture2DArray (~523 MiB).
+    for id in 0..point_count {
+        let tile = EncodedBaseTile {
+            source_size: meta_by_id[&id].1,
+            avg_rgba: [120, 120, 120, 255],
+            has_alpha: false,
+            bc1: true,
+            mips: vec![0u8; BASE_TILE_BC1_BYTES],
+        };
+        atlas.install_tile(id, tile, &mut bridge, None, Vec3::ZERO);
+    }
+    assert_eq!(atlas.resident_tile_count(), point_count);
+    let base_vram = atlas.allocated_vram_bytes();
+    assert!(
+        base_vram < 600 * MIB,
+        "50k BC1 base atlas should sit around ~525 MiB, got {} MiB",
+        base_vram / MIB
+    );
+
+    let camera_entity = app
+        .world_mut()
+        .spawn((
+            Transform::IDENTITY,
+            FlyCamera {
+                yaw: 0.0,
+                pitch: 0.0,
+                sensitivity: 0.0025,
+                velocity: Vec3::ZERO,
+                velocity_response: 6.5,
+            },
+        ))
+        .id();
+    app.insert_resource(state)
+        .insert_resource(atlas)
+        .insert_resource(bridge)
+        .insert_resource(BillboardControls::new(budget_mib, 0))
+        .insert_resource(pause_menu)
+        .insert_resource(BillboardMesh(Handle::default()))
+        .insert_resource(BillboardWorldSize(REF_DISTANCE))
+        .insert_resource(NavigationSettings::new(4.0, REF_DISTANCE))
+        .insert_resource(ViewBounds::default())
+        .insert_resource(encoding)
+        .insert_resource(DecodeBudget::new(DEFAULT_CONCURRENCY))
+        .insert_resource(PointCloud::default())
+        .insert_resource(meshes)
+        .insert_resource(images)
+        .insert_resource(buffers)
+        .insert_resource(base_mats)
+        .init_resource::<Assets<StandardMaterial>>()
+        .add_systems(Update, receive_image_loads);
+
+    let focal_length_px = (1440.0 * 0.5) / (60.0f32.to_radians() * 0.5).tan();
+    let promo = ScreenPromotionContext {
+        focal_length_px,
+        billboard_world_size: REF_DISTANCE,
+        hovered_image_id: None,
+    };
+    let max_promote_dist = (REF_DISTANCE * focal_length_px) / HERO_PROMOTE_SCREEN_PX;
+
+    let mut decode_queue: BinaryHeap<PendingSimulatedDecode> = BinaryHeap::new();
+    let mut seq = 0u64;
+    let total_frames = (4.0 * SIM_FPS) as usize;
+    let mut sched_us_total = 0.0f64;
+    let mut peak_combined_bytes = 0usize;
+    let mut far_hero_starts = 0usize;
+
+    for frame in 0..total_frames {
+        let t = frame as f64 * SIM_DT;
+        let (cam_t, cam_v) = camera_pose_at(
+            CameraTrajectory::SlowCruise {
+                speed_steps_per_s: 2.0,
+            },
+            t,
+            min_p,
+            max_p,
+        );
+        {
+            let mut entity = app.world_mut().entity_mut(camera_entity);
+            *entity.get_mut::<Transform>().unwrap() = cam_t;
+            entity.get_mut::<FlyCamera>().unwrap().velocity = cam_v;
+        }
+        while decode_queue.peek().is_some_and(|item| item.ready_at <= t) {
+            let item = decode_queue.pop().unwrap();
+            let world = app.world_mut();
+            let (side, w, h, bytes) = simulated_decoded_surface(
+                item.true_source_size,
+                item.texture_limit,
+                item.point.is_video,
+                encoding.format,
+            );
+            world.resource_scope(|world, mut state: Mut<ImageLoadingState>| {
+                world.resource_scope(|world, mut images: Mut<Assets<Image>>| {
+                    world.resource_scope(|_, mut materials: Mut<Assets<StandardMaterial>>| {
+                        state.push_simulated_completion(
+                            SimulatedCompletion {
+                                point: item.point,
+                                texture_limit: item.texture_limit,
+                                cancel: item.cancel,
+                                decoded_side: side,
+                                decoded_width: w,
+                                decoded_height: h,
+                                resident_bytes: bytes,
+                            },
+                            &mut images,
+                            &mut materials,
+                        );
+                    });
+                });
+            });
+        }
+        {
+            let world = app.world_mut();
+            let demand = world
+                .resource::<ImageLoadingState>()
+                .pending_len()
+                .min(DEFAULT_CONCURRENCY);
+            let in_flight = world.resource::<ImageLoadingState>().in_flight_count();
+            world
+                .resource_mut::<DecodeBudget>()
+                .update(demand, in_flight, SIM_DT as f32);
+        }
+
+        let sched_start = Instant::now();
+        {
+            let world = app.world_mut();
+            let controls_copy = BillboardControls::new(budget_mib, 0);
+            let mut pause_copy = PauseMenuState::default();
+            pause_copy.resume();
+            let nav_copy = NavigationSettings::new(4.0, REF_DISTANCE);
+            let bounds_copy = ViewBounds::default();
+            let cam_fly = FlyCamera {
+                yaw: 0.0,
+                pitch: 0.0,
+                sensitivity: 0.0025,
+                velocity: cam_v,
+                velocity_response: 6.5,
+            };
+            let mut queue = bevy::ecs::world::CommandQueue::default();
+            world.resource_scope(|world, mut state: Mut<ImageLoadingState>| {
+                world.resource_scope(|world, mut atlas: Mut<BaseBillboardAtlas>| {
+                    world.resource_scope(|world, mut budget: Mut<DecodeBudget>| {
+                        world.resource_scope(|world, mut images: Mut<Assets<Image>>| {
+                            world.resource_scope(
+                                |world, mut materials: Mut<Assets<StandardMaterial>>| {
+                                    world.resource_scope(|world, mut cloud: Mut<PointCloud>| {
+                                        let mut commands = Commands::new(&mut queue, world);
+                                        schedule_image_loads_tiered(
+                                            &mut commands,
+                                            &mut state,
+                                            &controls_copy,
+                                            &pause_copy,
+                                            None,
+                                            &nav_copy,
+                                            &bounds_copy,
+                                            encoding,
+                                            &mut budget,
+                                            |_| None,
+                                            Some((&cam_t, &cam_fly)),
+                                            &mut images,
+                                            &mut materials,
+                                            &mut cloud,
+                                            Some(&mut atlas),
+                                            None,
+                                            promo,
+                                            |state, point, texture_limit, _, victims| {
+                                                // Verify no distant point (> promote dist + lookahead)
+                                                // wastes a Hero decode when already Tier-0 tiled.
+                                                let lookahead = (cam_v * 0.75)
+                                                    .clamp_length_max(REF_DISTANCE * 12.0);
+                                                let seg_end = cam_t.translation + lookahead;
+                                                let seg = seg_end - cam_t.translation;
+                                                let seg_len_sq = seg.length_squared();
+                                                let closest = if seg_len_sq <= f32::EPSILON {
+                                                    cam_t.translation
+                                                } else {
+                                                    let u = ((point.position - cam_t.translation)
+                                                        .dot(seg)
+                                                        / seg_len_sq)
+                                                        .clamp(0.0, 1.0);
+                                                    cam_t.translation + seg * u
+                                                };
+                                                if point.position.distance(closest)
+                                                    > max_promote_dist * 1.05
+                                                {
+                                                    far_hero_starts += 1;
+                                                }
+                                                let (_, true_size, decode_secs) =
+                                                    meta_by_id[&point.image_id];
+                                                let cancel = state.register_simulated_in_flight(
+                                                    point.clone(),
+                                                    texture_limit,
+                                                    victims,
+                                                );
+                                                seq += 1;
+                                                decode_queue.push(PendingSimulatedDecode {
+                                                    ready_at: t + decode_secs,
+                                                    started_at: t,
+                                                    seq,
+                                                    point,
+                                                    texture_limit,
+                                                    cancel,
+                                                    true_source_size: true_size,
+                                                });
+                                            },
+                                        );
+                                    });
+                                },
+                            );
+                        });
+                    });
+                });
+            });
+            queue.apply(world);
+        }
+        sched_us_total += sched_start.elapsed().as_secs_f64() * 1.0e6;
+        app.update();
+
+        let state = app.world().resource::<ImageLoadingState>();
+        let atlas = app.world().resource::<BaseBillboardAtlas>();
+        let combined = state.resident_bytes() + atlas.allocated_vram_bytes();
+        peak_combined_bytes = peak_combined_bytes.max(combined);
+    }
+
+    let state = app.world().resource::<ImageLoadingState>();
+    let atlas = app.world().resource::<BaseBillboardAtlas>();
+    assert_eq!(atlas.resident_tile_count(), point_count);
+    assert!(
+        state.loaded_len() > 20,
+        "near images should promote to full-res Hero during 50k cruise, got {}",
+        state.loaded_len()
+    );
+    assert_eq!(
+        far_hero_starts, 0,
+        "base-tiled distant images must never waste Hero decode slots"
+    );
+    assert!(
+        peak_combined_bytes <= budget_bytes,
+        "combined Base + Hero VRAM exceeded slider: {} > {}",
+        peak_combined_bytes,
+        budget_bytes
+    );
+    let mean_sched_us = sched_us_total / total_frames as f64;
+    println!(
+        "50k tiered cruise: base_tiles={} ({:.1} MiB), hero_loaded={}, peak_combined={:.1}/{:.1} MiB, mean_sched={mean_sched_us:.1} us/fr",
+        atlas.resident_tile_count(),
+        atlas.allocated_vram_bytes() as f64 / MIB as f64,
+        state.loaded_len(),
+        peak_combined_bytes as f64 / MIB as f64,
+        budget_bytes as f64 / MIB as f64,
+    );
+}

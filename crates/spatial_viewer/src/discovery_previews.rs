@@ -317,7 +317,7 @@ pub fn check_decode_budget_with_max_dim(
     bytes: &[u8],
     max_texture_dim: u32,
 ) -> Result<(u32, u32), OriginalReadError> {
-    let mut reader = image::io::Reader::new(Cursor::new(bytes))
+    let mut reader = image::ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|e| OriginalReadError::Other(e.to_string()))?;
     // Disable default decoder limits during the header-only dimension read so we

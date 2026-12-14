@@ -37,6 +37,8 @@ use crate::{
     arrangement_store::{ArrangementStore, LegacyControlIds, LegacyViewSources},
     axis_gizmo::AxisGizmoLabels,
     background_work::CancelToken,
+    base_atlas::BaseBillboardAtlas,
+    base_tile_loader::BaseTileLoader,
     catalog_load::{
         apply_projection_to_scene, delta_preserves_layout, place_player,
         stabilize_streamed_projection_positions, CatalogLoadTask, CatalogMenuState,
@@ -787,9 +789,17 @@ impl SessionStreamTask {
         }
     }
 
-    fn update_yield_ack(&mut self, loading: &ImageLoadingState) {
+    fn update_yield_ack(
+        &mut self,
+        loading: &ImageLoadingState,
+        base_atlas: Option<&BaseBillboardAtlas>,
+        base_loader: Option<&BaseTileLoader>,
+    ) {
         let yielding = self.yielding();
-        self.yielded = yielding && loading.yield_complete();
+        let base_idle = base_loader.is_none_or(BaseTileLoader::workers_idle);
+        let base_vram_clear = loading.total_texture_budget_bytes() > 0
+            || base_atlas.is_none_or(|atlas| atlas.allocated_vram_bytes() == 0);
+        self.yielded = yielding && loading.yield_complete() && base_idle && base_vram_clear;
         if (!yielding || self.yielded) && self.capabilities.contains(CAPABILITY_GPU_YIELD_ACK) {
             self.yield_ack_seq = self.last_activity_seq;
         }
@@ -1643,10 +1653,7 @@ pub(crate) fn poll_session_stream(
             &mut cloud,
             &mut view_bounds,
             &mut gizmo_labels,
-            &mut assets.meshes,
-            &mut assets.materials,
-            &mut assets.point_cloud_materials,
-            &mut assets.images,
+            &mut assets,
             &mut queries,
             prepared,
             reset,
@@ -1735,6 +1742,7 @@ pub(crate) fn poll_session_stream(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_session_gpu_policy(
     session: Option<ResMut<SessionStreamTask>>,
     input: ControlInput,
@@ -1742,6 +1750,10 @@ pub(crate) fn apply_session_gpu_policy(
     controls: Res<BillboardControls>,
     hud: Option<Res<SessionHudState>>,
     mut loading: ResMut<ImageLoadingState>,
+    mut base_loader: Option<ResMut<BaseTileLoader>>,
+    base_atlas: Option<Res<crate::base_atlas::BaseBillboardAtlas>>,
+    scene: Option<Res<ExplorerScene>>,
+    video_times: crate::video_controls::OptionalVideoStillTimes,
 ) {
     let Some(mut session) = session else {
         return;
@@ -1751,7 +1763,21 @@ pub(crate) fn apply_session_gpu_policy(
     }
     session.lend_gpu_to_plugins = hud.as_deref().is_some_and(|hud| hud.lend_gpu_to_plugins);
     let (budget, yielding) = session.gpu_policy(controls.texture_budget_bytes());
+    let was_yielding = loading.uploads_paused();
     loading.set_session_gpu_policy(budget, yielding);
+    if yielding && !was_yielding {
+        if let Some(loader) = base_loader.as_deref_mut() {
+            loader.cancel_workers_keep_pending();
+        }
+    } else if !yielding && was_yielding {
+        if let (Some(loader), Some(atlas), Some(scene)) = (
+            base_loader.as_deref_mut(),
+            base_atlas.as_deref(),
+            scene.as_deref(),
+        ) {
+            loader.requeue_missing(&scene.image_points, Some(&video_times), atlas);
+        }
+    }
 }
 
 /// Menu command emitted by the dedicated host dynamic-source approval modal.
@@ -2130,6 +2156,8 @@ pub(crate) fn report_session_viewport(
     time: Res<Time<Real>>,
     scene: Res<ExplorerScene>,
     loading: Res<ImageLoadingState>,
+    base_atlas: Option<Res<BaseBillboardAtlas>>,
+    base_loader: Option<Res<BaseTileLoader>>,
     camera: Query<(&Transform, &FlyCamera)>,
     input: ControlInput,
     pause: Res<PauseMenuState>,
@@ -2150,11 +2178,21 @@ pub(crate) fn report_session_viewport(
     let moving = session
         .cadence
         .update_motion(now, camera, active, manual_camera_input(&input));
-    let budget = loading.effective_texture_budget_bytes();
-    let committed_vram_bytes = loading.committed_vram_bytes();
-    let decode_backlog = loading.decode_backlog();
+    let budget = loading.total_texture_budget_bytes();
+    let committed_vram_bytes = loading.committed_vram_bytes().saturating_add(
+        base_atlas
+            .as_deref()
+            .map_or(0, |atlas| atlas.allocated_vram_bytes() as u64),
+    );
+    let base_backlog = match (base_loader.as_deref(), base_atlas.as_deref()) {
+        (Some(loader), Some(atlas)) => {
+            loader.decode_backlog(atlas, loading.uploads_paused(), budget)
+        }
+        _ => 0,
+    };
+    let decode_backlog = loading.decode_backlog().saturating_add(base_backlog);
     let yielding = session.yielding();
-    session.update_yield_ack(&loading);
+    session.update_yield_ack(&loading, base_atlas.as_deref(), base_loader.as_deref());
 
     if let Some(settings) = winit.as_mut() {
         let next = if yielding {

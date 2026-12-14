@@ -148,6 +148,7 @@ const PATROL_MAX_ROWS: usize = 24;
 #[derive(Resource, Default)]
 pub struct FrameStageProbe {
     stamps: Vec<(&'static str, Instant)>,
+    last_frame_cpu_ms: Option<f32>,
 }
 
 impl FrameStageProbe {
@@ -163,7 +164,19 @@ impl FrameStageProbe {
     /// benchmark) are both opt-in. Without an unconditional reset the vector
     /// grew by one entry per stage per frame for the life of the process.
     pub(crate) fn begin_frame(&mut self) {
+        if let (Some((_, first)), Some((_, last))) = (self.stamps.first(), self.stamps.last()) {
+            if self.stamps.len() >= 2 {
+                self.last_frame_cpu_ms =
+                    Some(last.saturating_duration_since(*first).as_secs_f32() * 1_000.0);
+            }
+        }
         self.stamps.clear();
+    }
+
+    /// Main-thread CPU update duration (milliseconds) measured across the
+    /// previous frame's stage stamps, independent of vsync / presentation wait.
+    pub(crate) fn last_frame_cpu_ms(&self) -> Option<f32> {
+        self.last_frame_cpu_ms
     }
 
     /// Stage durations for the frame being measured, without draining them,
