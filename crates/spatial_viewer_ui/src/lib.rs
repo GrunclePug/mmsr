@@ -48,9 +48,9 @@ pub use context_menu::{
 pub use control_panel::{
     control_values_from_assignments, handle_control_buttons, handle_control_dropdown_scroll,
     handle_control_keyboard, parse_control_assignment, rebuild_control_widgets,
-    update_control_button_colors, update_control_panels, update_control_text, ControlAction,
-    ControlPanelState, ControlWidgetButton, ControlWidgetPanel, ControlWidgetRoot,
-    ControlWidgetText, FocusOwner, PendingSubmit,
+    tick_control_text_idle, update_control_button_colors, update_control_panels,
+    update_control_text, ControlAction, ControlPanelState, ControlWidgetButton, ControlWidgetPanel,
+    ControlWidgetRoot, ControlWidgetText, FocusOwner, PendingSubmit, TEXT_IDLE_COMMIT_SECS,
 };
 
 pub use folder_panel::{
@@ -383,6 +383,9 @@ impl BillboardCacheChurn {
 #[derive(Resource, Default)]
 pub struct DebugSettings {
     pub debug_pill_expanded: bool,
+    /// Colors the gaps between neighboring items by how far apart they were
+    /// before grid snapping.
+    pub show_distance_indicator: bool,
 }
 
 /// Durations the benchmark button cycles through. A short run answers "is
@@ -849,6 +852,7 @@ pub enum ViewerUiButton {
     SelectSearchMatches,
     NextSearchMatch,
     ToggleDebugPill,
+    ToggleDistanceIndicator,
     StartBenchmark,
     CycleBenchmarkDuration,
     TogglePerformancePill,
@@ -986,6 +990,7 @@ pub enum ViewerUiText {
     SearchQuery,
     SearchResults,
     DebugSummary,
+    DistanceIndicatorMark,
     BenchmarkStatus,
     BenchmarkDetails,
     PerformanceSummary,
@@ -2202,6 +2207,9 @@ pub fn handle_debug_buttons(
         }
         match button {
             ViewerUiButton::ToggleDebugPill => debug_settings.toggle_pill(),
+            ViewerUiButton::ToggleDistanceIndicator => {
+                debug_settings.show_distance_indicator = !debug_settings.show_distance_indicator;
+            }
             // Both are inert mid-run: a restart would discard the samples
             // already collected, and changing the duration under a running
             // measurement would make the result unattributable.
@@ -2254,7 +2262,7 @@ pub fn handle_pause_menu_buttons(
                 pause_menu.open_catalog_options_screen();
                 // An open dropdown floats above every menu, so it closes
                 // rather than draw over the sources screen.
-                controls.clear_focus();
+                controls.blur_text();
             }
             ViewerUiButton::PauseControls => pause_menu.screen = PauseScreen::Controls,
             ViewerUiButton::PauseAnimations => pause_menu.screen = PauseScreen::Animations,
@@ -2784,9 +2792,18 @@ pub fn update_billboard_button_colors(
 }
 
 pub fn update_debug_button_colors(
+    debug_settings: Res<DebugSettings>,
     benchmark: Res<BenchmarkControls>,
     mut keys: Query<(&ViewerUiButton, &mut HudKey)>,
+    mut toggles: Query<(&ViewerUiText, &mut HudToggle)>,
 ) {
+    for (mark, toggle) in &mut toggles {
+        if matches!(mark, ViewerUiText::DistanceIndicatorMark) {
+            toggle
+                .map_unchanged(|toggle| &mut toggle.on)
+                .set_if_neq(debug_settings.show_distance_indicator);
+        }
+    }
     let recording = benchmark.phase == BenchmarkPhase::Recording;
     for (button, key) in &mut keys {
         match button {
@@ -3553,7 +3570,7 @@ fn spawn_billboard_stats(parent: &mut ChildSpawnerCommands) {
 }
 
 fn spawn_debug_pill(parent: &mut ChildSpawnerCommands) {
-    use hud_chrome::{spawn_hud_key_row, spawn_hud_text};
+    use hud_chrome::{spawn_hud_key_row, spawn_hud_text, spawn_hud_toggle};
 
     parent
         .spawn(pill_node(164.0, ViewerUiPanel::DebugPill))
@@ -3586,6 +3603,13 @@ fn spawn_debug_pill(parent: &mut ChildSpawnerCommands) {
                         ViewerUiText::BenchmarkDetails,
                         TextRole::Mono,
                         LabelInk::Secondary,
+                    );
+                    expanded.spawn(EngravedLabel::new("Overlays").with_ink(LabelInk::Header));
+                    spawn_hud_toggle(
+                        expanded,
+                        ViewerUiButton::ToggleDistanceIndicator,
+                        ViewerUiText::DistanceIndicatorMark,
+                        "Distance fill",
                     );
                 });
         });
@@ -4236,6 +4260,52 @@ mod tests {
         );
 
         app.update();
+    }
+
+    #[test]
+    fn the_distance_fill_switch_starts_off_and_flips_the_setting() {
+        assert!(!DebugSettings::default().show_distance_indicator);
+
+        let mut app = App::new();
+        app.init_resource::<DebugSettings>()
+            .init_resource::<BenchmarkControls>()
+            .add_systems(Startup, |mut commands: Commands| {
+                commands
+                    .spawn(Node::default())
+                    .with_children(spawn_debug_pill);
+            })
+            .add_systems(
+                Update,
+                (handle_debug_buttons, update_debug_button_colors).chain(),
+            );
+        app.update();
+        let world = app.world_mut();
+        let (switch, _) = world
+            .query_filtered::<(Entity, &ViewerUiButton), With<HudToggle>>()
+            .iter(world)
+            .find(|(_, button)| matches!(button, ViewerUiButton::ToggleDistanceIndicator))
+            .expect("the developer panel has the switch");
+        let shown = |app: &App| {
+            (
+                app.world()
+                    .resource::<DebugSettings>()
+                    .show_distance_indicator,
+                app.world().get::<HudToggle>(switch).expect("switch").on,
+            )
+        };
+        assert_eq!(shown(&app), (false, false));
+
+        for on in [true, false] {
+            app.world_mut()
+                .entity_mut(switch)
+                .insert(Interaction::Pressed);
+            app.update();
+            assert_eq!(shown(&app), (on, on));
+            app.update();
+            assert_eq!(shown(&app), (on, on), "a held press flips once");
+            app.world_mut().entity_mut(switch).insert(Interaction::None);
+            app.update();
+        }
     }
 
     #[test]

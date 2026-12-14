@@ -3290,6 +3290,7 @@ mod tests {
                     prefix: None,
                     clearable: false,
                     submit_on_enter: false,
+                    commit_mode: Default::default(),
                     submit_action: None,
                     persist: Default::default(),
                 },
@@ -3617,6 +3618,45 @@ mod tests {
         assert_eq!(field_form(&fields[0]), FieldForm::Switch);
         assert_eq!(field_form(&fields[1]), FieldForm::Number);
         assert_eq!(field_form(&fields[3]), FieldForm::Text);
+    }
+
+    #[test]
+    fn seven_settings_with_a_four_way_choice_fit_the_form() {
+        let mut summary = with_config(plugin("a", true));
+        let config = summary.config_panel.as_mut().unwrap();
+        let mut apply = config.widgets[2].clone();
+        let ControlWidget::Select {
+            id, value, options, ..
+        } = &mut apply
+        else {
+            unreachable!()
+        };
+        *id = "apply".to_owned();
+        *value = "third".to_owned();
+        *options = ["first", "second", "third", "fourth"]
+            .map(|name| ControlOption {
+                value: name.to_owned(),
+                label: name.to_uppercase(),
+                detail: None,
+            })
+            .into();
+        let toggle = config.widgets[0].clone();
+        config.widgets.extend([toggle.clone(), toggle, apply]);
+
+        let mut panel = ready(vec![summary]);
+        panel.toggle_detail(0, PluginDetail::Config);
+        let fields = panel.open_config().unwrap().1;
+        assert_eq!(fields.len(), 7);
+        assert!(fields.len() <= PLUGIN_FIELD_ROWS);
+        assert_eq!(
+            field_form(&fields[6]),
+            FieldForm::Choice(ChoiceForm::Combobox)
+        );
+        assert_eq!(field_text(&fields[6], &fields[6].saved), "THIRD");
+        for name in ["first", "second", "fourth", "third"] {
+            panel.pick_field_value(6, name.to_owned());
+            assert_eq!(panel.field_choices(6).unwrap().selected, name);
+        }
     }
 
     #[test]

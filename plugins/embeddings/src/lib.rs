@@ -29,7 +29,7 @@ use spatial_plugin_protocol::{
     PluginConfigureParams, PluginHealthResult, ResourcePauseParams, ResourcePauseResult,
     ResourceReclaimParams, ResourceReclaimResult, ResourceResumeParams,
 };
-use spatial_sdk::api::ControlValues;
+use spatial_sdk::api::{ControlValues, TextCommitMode};
 use spatial_sdk::{PluginContext, PluginLifecycle, PluginServer, Result};
 
 pub use panel::config_panel;
@@ -66,9 +66,18 @@ fn default_socket_path(mut env: impl FnMut(&str) -> Option<std::ffi::OsString>) 
         })
 }
 
-#[cfg(unix)]
 impl Config {
-    fn read(values: &ControlValues) -> Result<Self> {
+    fn read(values: &ControlValues) -> Result<(Self, TextCommitMode)> {
+        let mode = panel::axis_apply_mode(values)?;
+        #[cfg(unix)]
+        let config = Self::daemon_settings(values)?;
+        #[cfg(not(unix))]
+        let config = Self;
+        Ok((config, mode))
+    }
+
+    #[cfg(unix)]
+    fn daemon_settings(values: &ControlValues) -> Result<Self> {
         let socket_path = panel::read(values, "socket_path");
         let socket_path = if socket_path.is_empty() {
             default_socket_path(|key| std::env::var_os(key))
@@ -131,17 +140,11 @@ impl Config {
 }
 
 #[cfg(not(unix))]
+#[derive(PartialEq, Eq)]
 struct Config;
 
-#[cfg(not(unix))]
-impl Config {
-    fn read(_values: &ControlValues) -> Result<Self> {
-        Ok(Self)
-    }
-}
-
 struct Runtime {
-    #[cfg(unix)]
+    axis_apply_mode: Mutex<TextCommitMode>,
     config: Config,
     store: Mutex<store::Store>,
     layout: Mutex<layout::LayoutState>,
@@ -158,13 +161,14 @@ struct Runtime {
 }
 
 impl Runtime {
-    fn new(config: Config, #[cfg(unix)] gpu: Arc<client::GpuGate>) -> Self {
-        #[cfg(not(unix))]
-        let _ = config;
+    fn new(
+        (config, mode): (Config, TextCommitMode),
+        #[cfg(unix)] gpu: Arc<client::GpuGate>,
+    ) -> Self {
         Self {
+            axis_apply_mode: Mutex::new(mode),
             #[cfg(unix)]
             daemon: Arc::new(client::Daemon::new(config.clone(), gpu)),
-            #[cfg(unix)]
             config,
             store: Mutex::default(),
             layout: Mutex::default(),
@@ -181,11 +185,17 @@ impl Runtime {
 }
 
 #[derive(Clone)]
-struct Embeddings(Arc<Mutex<(u64, Arc<Runtime>)>>);
+struct Embeddings(Arc<Mutex<PluginState>>);
+
+struct PluginState {
+    config_rev: u64,
+    runtime: Arc<Runtime>,
+    daemon_started: bool,
+}
 
 impl Embeddings {
     fn runtime(&self) -> Arc<Runtime> {
-        self.0.lock().unwrap().1.clone()
+        self.0.lock().unwrap().runtime.clone()
     }
 }
 
@@ -215,16 +225,28 @@ impl PluginLifecycle for Embeddings {
     fn configure(&self, ctx: &PluginContext, params: PluginConfigureParams) -> Result<()> {
         let replaced = {
             let mut current = self.0.lock().unwrap();
-            if params.config_rev >= current.0 {
+            if params.config_rev >= current.config_rev {
+                let (config, mode) = Config::read(&params.settings)?;
+                if current.daemon_started && current.runtime.config == config {
+                    *current.runtime.axis_apply_mode.lock().unwrap() = mode;
+                    current.config_rev = params.config_rev;
+                    return Ok(());
+                }
                 let runtime = Arc::new(Runtime::new(
-                    Config::read(&params.settings)?,
+                    (config, mode),
                     #[cfg(unix)]
-                    Arc::clone(&current.1.daemon.gpu),
+                    Arc::clone(&current.runtime.daemon.gpu),
                 ));
+                runtime
+                    .layout
+                    .lock()
+                    .unwrap()
+                    .copy_sessions_from(&current.runtime.layout.lock().unwrap());
                 #[cfg(unix)]
                 runtime.daemon.start_in_background()?;
-                let old = std::mem::replace(&mut current.1, runtime);
-                current.0 = params.config_rev;
+                current.daemon_started = true;
+                let old = std::mem::replace(&mut current.runtime, runtime);
+                current.config_rev = params.config_rev;
                 Some(old)
             } else {
                 None
@@ -298,7 +320,11 @@ pub fn server() -> PluginServer {
         #[cfg(unix)]
         Arc::default(),
     );
-    let plugin = Embeddings(Arc::new(Mutex::new((0, Arc::new(runtime)))));
+    let plugin = Embeddings(Arc::new(Mutex::new(PluginState {
+        config_rev: 0,
+        runtime: Arc::new(runtime),
+        daemon_started: false,
+    })));
     PluginServer::new(plugin.clone())
         .with_enricher(plugin.clone())
         .with_layout(plugin)
@@ -331,5 +357,37 @@ mod socket_tests {
             });
             assert_eq!(socket.unwrap(), PathBuf::from(expected));
         }
+    }
+}
+
+#[cfg(test)]
+mod config_tests {
+    use super::*;
+    use spatial_sdk::api::ControlValue;
+
+    #[test]
+    fn validates_axis_commit_modes_and_separates_daemon_settings() {
+        let mut values = ControlValues::new();
+        let (config, default) = Config::read(&values).unwrap();
+        assert_eq!(default, TextCommitMode::BlurOrIdle);
+        for mode in [
+            TextCommitMode::Enter,
+            TextCommitMode::Blur,
+            TextCommitMode::BlurOrIdle,
+            TextCommitMode::Keypress,
+        ] {
+            values.insert(
+                "axis_apply_mode".into(),
+                ControlValue::Text(mode.as_wire_str().into()),
+            );
+            let (unchanged, parsed) = Config::read(&values).unwrap();
+            assert!(unchanged == config);
+            assert_eq!(parsed, mode);
+        }
+        values.insert(
+            "axis_apply_mode".into(),
+            ControlValue::Text("unexpected".into()),
+        );
+        assert!(Config::read(&values).is_err());
     }
 }

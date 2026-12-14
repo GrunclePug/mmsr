@@ -299,6 +299,39 @@ impl MeterSegment {
     }
 }
 
+/// When edits to a [`ControlWidget::Text`] are committed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextCommitMode {
+    /// Legacy default: commit on Enter or explicit submit button.
+    #[default]
+    Enter,
+    /// Commit on Enter or when the field loses focus.
+    Blur,
+    /// Commit on Enter, when the field loses focus, or after a brief typing pause.
+    BlurOrIdle,
+    /// Commit on every keypress (as well as Enter and focus loss).
+    Keypress,
+    #[serde(other)]
+    Unknown,
+}
+
+impl TextCommitMode {
+    fn is_default(&self) -> bool {
+        *self == Self::Enter
+    }
+
+    pub const fn as_wire_str(self) -> &'static str {
+        match self {
+            Self::Enter => "enter",
+            Self::Blur => "blur",
+            Self::BlurOrIdle => "blur_or_idle",
+            Self::Keypress => "keypress",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
 /// Client-side draft action executed without a server round-trip.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -490,6 +523,8 @@ pub enum ControlWidget {
         clearable: bool,
         #[serde(default, skip_serializing_if = "is_false")]
         submit_on_enter: bool,
+        #[serde(default, skip_serializing_if = "TextCommitMode::is_default")]
+        commit_mode: TextCommitMode,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         submit_action: Option<String>,
         #[serde(default, skip_serializing_if = "ControlPersist::is_default")]
@@ -715,6 +750,8 @@ enum KnownControlWidget {
         clearable: bool,
         #[serde(default, deserialize_with = "deserialize_null_default")]
         submit_on_enter: bool,
+        #[serde(default, deserialize_with = "deserialize_null_default")]
+        commit_mode: TextCommitMode,
         #[serde(default)]
         submit_action: Option<String>,
         #[serde(default, deserialize_with = "deserialize_null_default")]
@@ -960,6 +997,7 @@ impl<'de> Deserialize<'de> for ControlWidget {
                 prefix,
                 clearable,
                 submit_on_enter,
+                commit_mode,
                 submit_action,
                 persist,
             } => Self::Text {
@@ -973,6 +1011,7 @@ impl<'de> Deserialize<'de> for ControlWidget {
                 prefix,
                 clearable,
                 submit_on_enter,
+                commit_mode,
                 submit_action,
                 persist,
             },

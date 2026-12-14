@@ -189,6 +189,7 @@ impl Controls {
                         prefix: Some("#".into()),
                         clearable: false,
                         submit_on_enter: true,
+                        commit_mode: Default::default(),
                         submit_action: Some(RANDOMIZE.into()),
                         persist: ControlPersist::View,
                     },

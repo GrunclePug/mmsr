@@ -22,8 +22,8 @@ mod theme;
 pub use controls::{
     first_section_error, structural_revision, ButtonVariant, ControlOption, ControlPanel,
     ControlPersist, ControlSection, ControlValue, ControlValues, ControlWidget, GridColumns,
-    GroupStyle, LocalActionKind, MeterSegment, MeterTone, PanelLayoutHint, StatLine, WalkedWidget,
-    WidgetAccent,
+    GroupStyle, LocalActionKind, MeterSegment, MeterTone, PanelLayoutHint, StatLine,
+    TextCommitMode, WalkedWidget, WidgetAccent,
 };
 pub use plugins::{
     ActionCatalogResponse, ActionDescriptor, ActionEntryKind, ActionExecuteRequest,
@@ -164,6 +164,11 @@ pub struct ProjectionPoint {
     /// every group laid out open. A viewer that lays groups out itself uses
     /// `group` instead.
     pub position: [f32; 3],
+    /// Optional underlying continuous coordinates in cube units before
+    /// display re-projection (such as even-grid snapping), used by visual
+    /// distance overlays.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metric_position: Option<[f32; 3]>,
     /// The group this point belongs to; `None` from a server without groups.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<PointGroup>,

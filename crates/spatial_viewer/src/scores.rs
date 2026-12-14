@@ -371,6 +371,7 @@ mod tests {
             path: format!("{image_id}.png"),
             point_key: None,
             position: [image_id as f32, 0.0, 0.0],
+            metric_position: None,
             group: None,
             width: None,
             height: None,

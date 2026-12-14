@@ -147,6 +147,7 @@ mod tests {
             point_key: Some(key.to_owned()),
             path: path.to_owned(),
             position: [0.0; 3],
+            metric_position: None,
             group: None,
             width: None,
             height: None,

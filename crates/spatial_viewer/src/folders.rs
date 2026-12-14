@@ -1468,6 +1468,7 @@ pub(crate) fn lay_out_points(
                 point_key: point.point_key.as_deref().map(Arc::from),
                 status: point.status,
                 position,
+                metric_position: point.metric_position.map(Vec3::from_array),
                 scale,
                 score: crate::scores::normalized_score(point.score),
                 is_query: point.media_type == "query",
@@ -2854,6 +2855,7 @@ mod tests {
             point_key: None,
             path: format!("{image_id}.png"),
             position: [0.0; 3],
+            metric_position: None,
             group: Some(PointGroup {
                 key: key.to_owned(),
                 index,

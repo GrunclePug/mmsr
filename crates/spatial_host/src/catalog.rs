@@ -1353,6 +1353,7 @@ impl Catalog {
             path,
             face_path,
             position: layout.position,
+            metric_position: layout.metric_position,
             group: layout.group.clone(),
             width,
             height,
@@ -3547,6 +3548,7 @@ pub fn dock_point(id: u64, reason: &str, index: u32) -> LayoutPointOutput {
     LayoutPointOutput {
         item_id: id,
         position: [index as f32, -2.0, 0.0],
+        metric_position: None,
         group: Some(spatial_api::PointGroup {
             key: format!("__unmapped:{reason}"),
             index: [index, 0, 0],
@@ -3785,6 +3787,7 @@ mod reactive_tests {
         let layout_out = LayoutPointOutput {
             item_id: ph_id,
             position: [1.0, 2.0, 3.0],
+            metric_position: None,
             group: None,
             coordinate_labels: [Some("X".into()), None, None],
             mutable_position: true,

@@ -196,6 +196,7 @@ mod unix {
                 points: vec![LayoutPointOutput {
                     item_id: params.item_ids[0],
                     position: [numeric[0].unwrap(), 0., 0.],
+                    metric_position: None,
                     group: None,
                     coordinate_labels: [None, None, None],
                     mutable_position: false,

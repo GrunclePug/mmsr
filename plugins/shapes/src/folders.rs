@@ -181,6 +181,7 @@ pub(crate) fn project(
             LayoutPointOutput {
                 item_id: ids[row],
                 position: std::array::from_fn(|axis| center[axis] + offset[axis]),
+                metric_position: None,
                 group: Some(PointGroup {
                     key: ranking[row].join(KEY_SEPARATOR),
                     index,

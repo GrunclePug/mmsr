@@ -55,6 +55,7 @@ fn layout_point(item_id: u64) -> LayoutPointOutput {
     LayoutPointOutput {
         item_id,
         position: [0.0; 3],
+        metric_position: None,
         group: None,
         coordinate_labels: [None, None, None],
         mutable_position: false,
@@ -485,6 +486,7 @@ fn score_modes_and_unmapped_reasons_follow_item_state() {
     let mut layout = LayoutPointOutput {
         item_id: above,
         position: [1.0, 2.0, 3.0],
+        metric_position: None,
         group: None,
         coordinate_labels: [None, None, None],
         mutable_position: true,

@@ -138,6 +138,7 @@ impl Shapes {
                 .map(|(&row, position)| LayoutPointOutput {
                     item_id: params.item_ids[row],
                     position,
+                    metric_position: None,
                     coordinate_labels: position.map(|axis| Some(format!("{axis:.1}"))),
                     group: None,
                     mutable_position: false,

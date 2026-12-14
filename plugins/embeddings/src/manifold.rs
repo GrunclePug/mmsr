@@ -21,6 +21,12 @@ const CACHED_LAYOUTS: usize = 8;
 const RETRY_AFTER: Duration = Duration::from_secs(30);
 const PLACED_PER_THREAD: usize = 16;
 
+/// Map a fit's coordinates to the blank world axes, leaving linear and
+/// dropped axes untouched. Projection and inverse error use the same mapping.
+pub(crate) fn world_coordinates(coords: [f64; 3], slots: [Option<u8>; 3]) -> [Option<f64>; 3] {
+    slots.map(|slot| slot.map(|index| coords[index as usize]))
+}
+
 /// Places `vector` among `points` by the softmax-weighted mean position of its
 /// nearest neighbors by cosine. A vector without a direction has no neighbors
 /// and lands at the center, which is the origin of a fitted layout.

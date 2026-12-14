@@ -103,6 +103,7 @@ impl LayoutHandler for Conformance {
                 LayoutPointOutput {
                     item_id,
                     position: [x, u8::from(group.is_some()) as f32, 0.0],
+                    metric_position: None,
                     coordinate_labels: [Some(format!("{x:.2}")), group.map(str::to_owned), None],
                     group: None,
                     mutable_position: true,

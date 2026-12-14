@@ -12,8 +12,9 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use spatial_api::{
-    ControlPersist, ControlValue, ControlValues, ControlWidget, ProjectionPage, ProjectionRequest,
-    SourceEntry, StatLine, UrlCatalog, ViewKeyInput, ViewportRequest, ViewportTrigger,
+    ControlPanel, ControlPersist, ControlValue, ControlValues, ControlWidget, LocalActionKind,
+    ProjectionPage, ProjectionRequest, SourceEntry, StatLine, UrlCatalog, ViewKeyInput,
+    ViewportRequest, ViewportTrigger,
 };
 use spatial_plugin_protocol::content::{methods::*, SelectorMatch};
 use spatial_plugin_protocol::panel_ast::{strip_plugin_controls, PluginSectionInput};
@@ -359,6 +360,39 @@ struct Submit {
     layout: Option<String>,
     activated: String,
     changes: ControlValues,
+    /// Newest earlier submit this one replaced while it was still queued, or
+    /// 0. It has no outcome of its own: it settles together with this one.
+    superseded: u64,
+}
+
+impl Submit {
+    /// Whether `newer` targets the same control the same way.
+    fn same_target(&self, newer: &Self) -> bool {
+        (&self.alias, &self.layout, &self.activated)
+            == (&newer.alias, &newer.layout, &newer.activated)
+    }
+}
+
+/// Whether a submit may name `widget` as activated: it submits on its own, or
+/// it swaps two enabled controls and either of them does.
+fn submittable(panel: &ControlPanel, widget: &ControlWidget) -> bool {
+    if widget.disabled() {
+        return false;
+    }
+    let ControlWidget::LocalAction {
+        action: LocalActionKind::SwapValues { first, second },
+        ..
+    } = widget
+    else {
+        return widget.submits();
+    };
+    let (Some(a), Some(b)) = (panel.find(first), panel.find(second)) else {
+        return false;
+    };
+    [a, b]
+        .iter()
+        .all(|pole| !pole.disabled() && pole.value().is_some())
+        && (a.submits() || b.submits())
 }
 
 struct LayoutWork {
@@ -1183,7 +1217,7 @@ impl Pipeline {
                 message,
                 clear_drafts: false,
             };
-            if widget.disabled() || !widget.submits() {
+            if !submittable(&panel.typed, widget) {
                 let rejection = rejected("This control cannot be submitted".to_owned());
                 self.rejection = Some(rejection.clone());
                 return Ok(Some(rejection));
@@ -1212,14 +1246,18 @@ impl Pipeline {
                 })
             });
             if let Some(alias) = deferred {
-                self.submits.push_back(Submit {
+                let submit = Submit {
                     seq: request.submit_seq,
                     section: section.into(),
                     alias: alias.into(),
                     layout: (active_alias == Some(alias)).then_some(active),
                     activated: activated.into(),
                     changes,
-                });
+                    superseded: 0,
+                };
+                // Each button press counts, but only the newest value does.
+                let replaces_queued = !matches!(widget, ControlWidget::Button { .. });
+                self.queue_submit(submit, replaces_queued);
             } else {
                 self.values.extend(changes);
                 self.applied_submit = self.applied_submit.max(request.submit_seq);
@@ -3084,6 +3122,22 @@ impl Pipeline {
             {
                 defaults.remove("shape");
             }
+            if matches!(&plugin.id, CanonicalPluginId::Builtin(name) if name == "embeddings") {
+                if !controls.contains_key("scale") {
+                    defaults.remove("scale");
+                }
+                if !controls.contains_key("sampler")
+                    && (controls.contains_key("mode") || controls.contains_key("layout"))
+                {
+                    defaults.remove("sampler");
+                    defaults.remove("dimensions");
+                    for legacy in ["mode", "layout", "text_plane", "pc_x", "pc_y", "pc_z"] {
+                        if let Some(value) = controls.get(legacy) {
+                            defaults.insert(legacy.to_owned(), value.clone());
+                        }
+                    }
+                }
+            }
             for (key, value) in controls {
                 if let Some(current) = defaults.get_mut(&key) {
                     *current = value;
@@ -3673,8 +3727,35 @@ impl Pipeline {
         );
     }
 
+    /// Queues a submit for its plugin. With `replaces_queued`, it takes the
+    /// place of the newest queued submit if that has the same target. A
+    /// dispatched submit is never replaced: dispatching moves it out of
+    /// `self.submits` into the work that carries it.
+    fn queue_submit(&mut self, mut submit: Submit, replaces_queued: bool) {
+        match self.submits.back_mut() {
+            Some(queued) if replaces_queued && queued.same_target(&submit) => {
+                submit.superseded = queued.seq;
+                let mut changes = std::mem::take(&mut queued.changes);
+                changes.append(&mut submit.changes);
+                submit.changes = changes;
+                *queued = submit;
+            }
+            _ => self.submits.push_back(submit),
+        }
+    }
+
     fn accept(&mut self, submit: &Submit) {
         self.values.extend(submit.changes.clone());
+        if let Some((alias, local)) = submit.activated.split_once("::") {
+            if local == "even_grid"
+                && self
+                    .plugins
+                    .values()
+                    .any(|plugin| plugin.alias.as_str() == alias && matches!(&plugin.id, CanonicalPluginId::Builtin(name) if name == "embeddings"))
+            {
+                self.values.remove(&format!("{alias}::scale"));
+            }
+        }
         self.applied_submit = self.applied_submit.max(submit.seq);
     }
 
@@ -3688,6 +3769,8 @@ impl Pipeline {
         if submit.seq != 0 {
             self.deferred_rejections.push_back(rejection.clone());
         }
+        // Nothing else will ever report the submits this one replaced.
+        self.applied_submit = self.applied_submit.max(submit.superseded);
         self.rejection = Some(rejection);
     }
 
@@ -5028,6 +5111,7 @@ impl Pipeline {
             reactive_overlay_points.push(LayoutPointOutput {
                 item_id: id,
                 position: pos,
+                metric_position: None,
                 group: state.group.clone(),
                 coordinate_labels: state
                     .coordinate_labels
@@ -6627,6 +6711,7 @@ role = "primary"
             .map(|(id, x)| spatial_plugin_protocol::LayoutPointOutput {
                 item_id: id,
                 position: [x, 0.0, 0.0],
+                metric_position: None,
                 group: None,
                 coordinate_labels: [None, None, None],
                 mutable_position: false,
@@ -7041,6 +7126,7 @@ role = "primary"
         ids.map(|id| spatial_plugin_protocol::LayoutPointOutput {
             item_id: id,
             position: [id as f32, 0.0, 0.0],
+            metric_position: None,
             group: None,
             coordinate_labels: [None, None, None],
             mutable_position: false,
@@ -7381,6 +7467,7 @@ label = "Example"
                     .map(|id| spatial_plugin_protocol::LayoutPointOutput {
                         item_id: *id,
                         position: [41.0, 0.0, 0.0],
+                        metric_position: None,
                         group: None,
                         coordinate_labels: [None, None, None],
                         mutable_position: false,
@@ -7513,6 +7600,7 @@ label = "Example"
             points: vec![spatial_plugin_protocol::LayoutPointOutput {
                 item_id: 1,
                 position: [1.0, 2.0, 3.0],
+                metric_position: None,
                 group: None,
                 coordinate_labels: [None, None, None],
                 mutable_position: false,
@@ -7634,12 +7722,205 @@ label = "Example"
             layout: Some("demo::rows".into()),
             activated: "demo::apply".into(),
             changes: ControlValues::new(),
+            superseded: 0,
         });
         pipeline.applied_submit = 4;
         assert_eq!(pipeline.published_submit(), 2);
         pipeline.poll_layout();
         assert_eq!(pipeline.published_submit(), 4);
         assert_eq!(pipeline.deferred_rejections.front().unwrap().submit_seq, 3);
+    }
+
+    /// A pipeline whose active layout shows live controls: three text fields,
+    /// a swap of the last two, a toggle and a button.
+    fn live_controls_pipeline(scratch: &Path) -> Pipeline {
+        let (mut pipeline, _) = camera_fixture(scratch, 1, 1, fixture_layout(), 1);
+        let field = |id: &str, value: &str| {
+            json!({"kind": "text", "id": id, "label": id, "value": value,
+                   "submits": true, "commit_mode": "blur"})
+        };
+        let section = json!({"id": "axes", "label": "Axes", "children": [
+            field("a", "alpha"), field("b", "beta"), field("c", "gamma"),
+            {"kind": "local_action", "id": "swap", "label": "Swap",
+             "action": {"kind": "swap_values", "first": "b", "second": "c"}},
+            {"kind": "toggle", "id": "grid", "label": "Grid", "value": false, "submits": true},
+            {"kind": "button", "id": "refit", "label": "Refit", "submits": true},
+        ]});
+        let (_, _, key) = enricher_key(&pipeline);
+        pipeline
+            .sections
+            .insert((key.0, FIXTURE_LAYOUT.into()), vec![section]);
+        pipeline
+    }
+
+    /// Submits `activated` with `changes` over the values the panel started with.
+    fn submit_live(
+        pipeline: &mut Pipeline,
+        seq: u64,
+        activated: &str,
+        changes: &[(&str, &str)],
+    ) -> Option<Rejection> {
+        let mut request = pipeline.request.clone();
+        request.submit_seq = seq;
+        request.activated = Some(format!("fixture::{activated}"));
+        for (id, value) in [("a", "alpha"), ("b", "beta"), ("c", "gamma")]
+            .iter()
+            .chain(changes)
+        {
+            request.control_values.insert(
+                format!("fixture::{id}"),
+                ControlValue::Text((*value).into()),
+            );
+        }
+        request
+            .control_values
+            .insert("fixture::grid".into(), ControlValue::Bool(true));
+        pipeline.update_request(request).unwrap()
+    }
+
+    fn live_value<'a>(values: &'a ControlValues, id: &str) -> Option<&'a str> {
+        match values.get(&format!("fixture::{id}")) {
+            Some(ControlValue::Text(value)) => Some(value),
+            _ => None,
+        }
+    }
+
+    fn queued(pipeline: &Pipeline) -> Vec<(u64, &str)> {
+        pipeline
+            .submits
+            .iter()
+            .map(|submit| (submit.seq, submit.activated.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn a_swap_waits_for_the_plugin_and_never_applies_a_rejected_edit() {
+        let scratch = tempfile::tempdir().unwrap();
+        let mut pipeline = live_controls_pipeline(scratch.path());
+        assert_eq!(submit_live(&mut pipeline, 1, "a", &[("a", "x")]), None);
+        // The viewer sends the unanswered edit along with the swap.
+        let swapped = [("a", "x"), ("b", "gamma"), ("c", "beta")];
+        assert_eq!(submit_live(&mut pipeline, 2, "swap", &swapped), None);
+        assert_eq!(
+            queued(&pipeline),
+            [(1, "fixture::a"), (2, "fixture::swap")],
+            "both wait for the plugin, in order"
+        );
+        assert_eq!(pipeline.published_submit(), 0);
+
+        let edit = pipeline.submits.pop_front().unwrap();
+        pipeline.reject(&edit, "No such word".into(), false);
+        assert_eq!(pipeline.published_submit(), 0);
+        assert_eq!(live_value(&pipeline.values, "a"), None);
+        assert_eq!(live_value(&pipeline.values, "b"), None, "not applied yet");
+
+        let swap = pipeline.submits.pop_front().unwrap();
+        assert_eq!(
+            swap.changes.keys().collect::<Vec<_>>(),
+            ["fixture::b", "fixture::c"]
+        );
+        pipeline.accept(&swap);
+        assert_eq!(pipeline.published_submit(), 2);
+        assert_eq!(live_value(&pipeline.values, "a"), None);
+        assert_eq!(live_value(&pipeline.values, "b"), Some("gamma"));
+        assert_eq!(live_value(&pipeline.values, "c"), Some("beta"));
+    }
+
+    #[test]
+    fn a_swap_applies_after_the_commit_of_the_text_it_exchanges() {
+        let scratch = tempfile::tempdir().unwrap();
+        let mut pipeline = live_controls_pipeline(scratch.path());
+        submit_live(&mut pipeline, 1, "b", &[("b", "new")]);
+        submit_live(&mut pipeline, 2, "swap", &[("b", "gamma"), ("c", "new")]);
+        while let Some(submit) = pipeline.submits.pop_front() {
+            pipeline.accept(&submit);
+        }
+        assert_eq!(live_value(&pipeline.values, "b"), Some("gamma"));
+        assert_eq!(live_value(&pipeline.values, "c"), Some("new"));
+    }
+
+    #[test]
+    fn a_swap_needs_two_enabled_controls_and_one_that_submits() {
+        let scratch = tempfile::tempdir().unwrap();
+        let mut pipeline = live_controls_pipeline(scratch.path());
+        /// A child of the section (1 and 2 swap, 3 is the swap itself), and
+        /// the field of it to set.
+        type Edit = (usize, &'static str, Value);
+        let cases: [(&[Edit], bool); 5] = [
+            (&[(1, "submits", json!(false))], true),
+            (
+                &[(1, "submits", json!(false)), (2, "submits", json!(false))],
+                false,
+            ),
+            (&[(1, "disabled", json!(true))], false),
+            (&[(2, "disabled", json!(true))], false),
+            (&[(3, "disabled", json!(true))], false),
+        ];
+        let original = pipeline.sections.clone();
+        for (seq, (edits, allowed)) in (1..).zip(cases) {
+            pipeline.sections = original.clone();
+            let section = pipeline
+                .sections
+                .values_mut()
+                .find_map(|sections| sections.iter_mut().find(|one| one["id"] == "axes"))
+                .unwrap();
+            for (child, field, value) in edits {
+                section["children"][*child][*field] = value.clone();
+            }
+            let rejection = submit_live(&mut pipeline, seq, "swap", &[]);
+            assert_eq!(rejection.is_none(), allowed, "{edits:?}: {rejection:?}");
+            assert_eq!(pipeline.submits.pop_front().is_some(), allowed);
+        }
+    }
+
+    #[test]
+    fn queued_edits_of_one_control_coalesce_and_distinct_controls_stay_in_order() {
+        let scratch = tempfile::tempdir().unwrap();
+        let mut pipeline = live_controls_pipeline(scratch.path());
+        submit_live(&mut pipeline, 1, "a", &[("a", "first")]);
+        // Dispatching takes a submit off the queue, out of reach of later ones.
+        let dispatched = pipeline.submits.pop_front().unwrap();
+        for seq in 2..=200 {
+            submit_live(&mut pipeline, seq, "a", &[("a", &format!("text {seq}"))]);
+        }
+        submit_live(&mut pipeline, 201, "grid", &[]);
+        submit_live(&mut pipeline, 202, "a", &[("a", "last")]);
+        submit_live(&mut pipeline, 203, "refit", &[]);
+        submit_live(&mut pipeline, 204, "refit", &[]);
+        assert_eq!(
+            queued(&pipeline),
+            [
+                (200, "fixture::a"),
+                (201, "fixture::grid"),
+                (202, "fixture::a"),
+                (203, "fixture::refit"),
+                (204, "fixture::refit"),
+            ]
+        );
+        assert_eq!(live_value(&dispatched.changes, "a"), Some("first"));
+        assert_eq!(
+            live_value(&pipeline.submits[0].changes, "a"),
+            Some("text 200")
+        );
+    }
+
+    #[test]
+    fn rejecting_a_coalesced_submit_settles_the_ones_it_replaced() {
+        let scratch = tempfile::tempdir().unwrap();
+        let mut pipeline = live_controls_pipeline(scratch.path());
+        for seq in 1..=3 {
+            submit_live(&mut pipeline, seq, "a", &[("a", &format!("text {seq}"))]);
+        }
+        submit_live(&mut pipeline, 4, "grid", &[]);
+        let newest = pipeline.submits.pop_front().unwrap();
+        assert_eq!(pipeline.published_submit(), 0);
+        pipeline.reject(&newest, "No such word".into(), false);
+        // Submits 1 and 2 get no rejection of their own, so a viewer still
+        // holding them learns here that they are done.
+        assert_eq!(pipeline.deferred_rejections.len(), 1);
+        assert_eq!(pipeline.deferred_rejections[0].submit_seq, 3);
+        assert_eq!(pipeline.published_submit(), 2);
+        assert_eq!(live_value(&pipeline.values, "a"), None);
     }
 
     #[test]
@@ -8921,5 +9202,93 @@ supports_unproject = true
             "reactive controls on hybrid enricher+reactive plugins must not be dropped by plugin_control_defaults"
         );
         assert_eq!(controls.get("extract"), Some(&ControlValue::Bool(true)));
+    }
+
+    #[test]
+    fn embeddings_warm_restart_preserves_auto_scale_and_legacy_plane_migration() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (mut pipeline, _ids) = camera_fixture(scratch.path(), 2, 2, ControlValues::new(), 1);
+        let mut embeddings = test_layout_plugin(
+            scratch.path(),
+            "embeddings",
+            "id = \"embeddings\"\nname = \"Embeddings\"\ndescription = \"test\"\nversion = \"0.1.0\"\n\
+             runtime = \"rust\"\nentry = \"worker\"\nhost_api = \"^1\"\ncache_version = \"1\"\n\
+             [[layouts]]\nid = \"embeddings\"\nlabel = \"Embeddings\"\n",
+        );
+        embeddings.id = CanonicalPluginId::Builtin("embeddings".into());
+        let alias = embeddings.alias.clone();
+        let plugin_key = embeddings.id.to_string();
+        pipeline
+            .plugins
+            .insert(plugin_key.clone(), embeddings.clone());
+        pipeline.values.insert(
+            composer::LAYOUT.into(),
+            ControlValue::Text(format!("{alias}::embeddings")),
+        );
+        pipeline.sections.insert(
+            (plugin_key, format!("{alias}::embeddings")),
+            vec![serde_json::json!({
+                "id": "axes",
+                "label": "Axes",
+                "children": [
+                    {"kind": "segmented", "id": "dimensions", "label": "Dimensions", "value": "3d",
+                     "options": [{"value": "3d", "label": "3D"}]},
+                    {"kind": "segmented", "id": "sampler", "label": "Sampler", "value": "tsne",
+                     "options": [{"value": "tsne", "label": "t-SNE"}]},
+                    {"kind": "text", "id": "text_axis_x_pos", "label": "X+", "value": ""},
+                    {"kind": "slider", "id": "scale", "label": "Scale", "value": 2.5, "minimum": 0.1, "maximum": 10.0},
+                    {"kind": "toggle", "id": "even_grid", "label": "Even grid", "value": false}
+                ]
+            })],
+        );
+
+        // Auto-emitted scale in cached panel defaults must not look like a user-set scale.
+        pipeline
+            .values
+            .insert(format!("{alias}::even_grid"), ControlValue::Bool(false));
+        let auto_controls = pipeline.current_plugin_controls(&embeddings, None);
+        assert!(
+            !auto_controls.contains_key("scale"),
+            "auto-emitted scale must be omitted when user has not set scale"
+        );
+
+        // Toggling even_grid clears any previously stored manual scale so warm restarts stay automatic.
+        pipeline
+            .values
+            .insert(format!("{alias}::scale"), ControlValue::Number(7.0));
+        pipeline.accept(&Submit {
+            seq: 1,
+            superseded: 0,
+            section: format!("{alias}::axes"),
+            alias: alias.to_string(),
+            layout: Some(format!("{alias}::embeddings")),
+            activated: format!("{alias}::even_grid"),
+            changes: BTreeMap::from([(format!("{alias}::even_grid"), ControlValue::Bool(false))]),
+        });
+        assert!(!pipeline.values.contains_key(&format!("{alias}::scale")));
+
+        // Legacy saved view without `sampler` preserves `mode` + `text_plane` across warm restarts.
+        pipeline.values.insert(
+            format!("{alias}::mode"),
+            ControlValue::Text("text_axes".into()),
+        );
+        pipeline.values.insert(
+            format!("{alias}::text_plane"),
+            ControlValue::Text("tsne_2d".into()),
+        );
+        pipeline.values.insert(
+            format!("{alias}::text_axis_x_pos"),
+            ControlValue::Text("east".into()),
+        );
+        let legacy_controls = pipeline.current_plugin_controls(&embeddings, None);
+        assert!(!legacy_controls.contains_key("sampler"));
+        assert_eq!(
+            legacy_controls.get("mode"),
+            Some(&ControlValue::Text("text_axes".into()))
+        );
+        assert_eq!(
+            legacy_controls.get("text_plane"),
+            Some(&ControlValue::Text("tsne_2d".into()))
+        );
     }
 }

@@ -44,7 +44,18 @@ impl Plugin for HudFramePlugin {
                 .before(HudLayoutSystems)
                 .before(UiSystems::Prepare),
         )
-        .add_systems(Update, crate::session_hud::scroll_session_tasks);
+        .add_systems(
+            Update,
+            (
+                crate::session_hud::scroll_session_tasks,
+                // After this frame's typing and before anything takes the
+                // submits it queues.
+                crate::tick_control_text_idle
+                    .run_if(resource_exists::<ControlPanelState>)
+                    .after(crate::handle_control_keyboard)
+                    .before(crate::rebuild_control_widgets),
+            ),
+        );
     }
 }
 
@@ -1012,6 +1023,7 @@ mod tests {
             .insert_resource(crate::BillboardControls::new(512, 0))
             .insert_resource(crate::DebugSettings {
                 debug_pill_expanded: true,
+                ..default()
             })
             .insert_resource(SessionHudState {
                 status: Some("Session active. Updating catalog.".to_owned()),

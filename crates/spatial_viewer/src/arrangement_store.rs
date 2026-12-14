@@ -1320,6 +1320,7 @@ mod tests {
                     point_key: None,
                     path: format!("image_{image_id}.png"),
                     position: [0.0; 3],
+                    metric_position: None,
                     group: None,
                     width: None,
                     height: None,

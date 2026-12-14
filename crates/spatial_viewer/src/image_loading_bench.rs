@@ -343,6 +343,7 @@ fn generate_dataset(scenario: &BenchScenario) -> (Vec<GeneratedPoint>, Vec3, Vec
             path: format!("mem://{image_id}.png").into(),
             display_face_path: Some(format!("mem://{image_id}.png").into()),
             position,
+            metric_position: None,
             scale: 1.0,
             score,
             is_query: false,

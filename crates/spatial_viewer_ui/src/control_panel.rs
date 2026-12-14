@@ -18,10 +18,11 @@
 //! errors, collapsing a group) leaves the entities alone, so the interactive
 //! path never despawns anything a click could be in flight to.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 
 use bevy::ecs::message::MessageCursor;
 use bevy::ecs::system::SystemParam;
+use bevy::input::keyboard::Key;
 use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
 use bevy::prelude::*;
 use bevy::ui::{RelativeCursorPosition, UiGlobalTransform, UiTransform, Val2};
@@ -29,7 +30,7 @@ use bevy::window::PrimaryWindow;
 
 use spatial_api::{
     ControlPanel, ControlSection, ControlValue, ControlValues, ControlWidget, LocalActionKind,
-    PanelLayoutHint, WidgetAccent,
+    PanelLayoutHint, TextCommitMode, WidgetAccent,
 };
 
 use crate::choice_control::{
@@ -55,6 +56,9 @@ pub use view::{ControlPanelBody, PanelFill, PanelInk, SectionHeading};
 /// Option rows the dropdown menu can show at once.
 pub(crate) const CONTROL_DROPDOWN_VISIBLE_OPTIONS: usize = COMBO_VISIBLE_ROWS;
 const CONTROL_TEXT_MAX_CHARS: usize = 64;
+/// How long typing must pause before a [`TextCommitMode::BlurOrIdle`] field
+/// commits what it holds.
+pub const TEXT_IDLE_COMMIT_SECS: f32 = 0.55;
 /// Slice depth granularity and cap, in coordinate cells (multiples of the
 /// projection's coordinate spacing).
 const CONTROL_SLICE_STEP_CELLS: f32 = 0.5;
@@ -209,14 +213,15 @@ pub struct PendingSubmit {
     /// Identifies this submission when its outcome is reported back through
     /// [`ControlPanelState::apply_submit_response`],
     /// [`ControlPanelState::acknowledge_submit`] or
-    /// [`ControlPanelState::fail_submit`]. Later submits have larger numbers,
-    /// and a submit's values include every earlier one still unanswered, so an
-    /// outcome settles its own submit and every earlier one.
+    /// [`ControlPanelState::fail_submit`]. Later submits have larger numbers.
+    /// A submit's values include every earlier one still unanswered, for
+    /// servers that keep no state of their own.
     pub seq: u64,
 }
 
 /// A value sent to the server and not yet answered, kept so a transport error
-/// or validation rejection can restore it as a draft.
+/// or validation rejection can restore it as a draft. It belongs to the submit
+/// that sent the edit, not to later ones that merely repeat the value.
 #[derive(Debug, Clone)]
 struct InFlightDraft {
     seq: u64,
@@ -246,11 +251,21 @@ pub struct ControlPanelState {
     /// Effective values (`committed`, then in-flight values, then active
     /// `drafts`), kept in sync for read-only lookups.
     values: ControlValues,
-    pending_submit: Option<PendingSubmit>,
+    /// Submits waiting for the loader, oldest first. One gesture can queue
+    /// two, such as a click that blurs a text field and presses a button. A
+    /// server may apply only the activated control's scope, so the second
+    /// must not replace the first.
+    pending_submits: VecDeque<PendingSubmit>,
     focus: FocusOwner,
     /// The open dropdown's filter and scroll.
     combo: ComboList,
     text_buffer: String,
+    /// The value the focused text field's edits start from: what it last
+    /// committed, or the control's value when that changed since.
+    text_last_committed: String,
+    /// Seconds since the last edit of a focused [`TextCommitMode::BlurOrIdle`]
+    /// field that has text to commit.
+    text_idle_elapsed: Option<f32>,
     /// Slider being dragged, submitted when the drag ends rather than on
     /// every cursor sample, so one drag is one request.
     dragging_slider: Option<String>,
@@ -287,10 +302,12 @@ impl ControlPanelState {
             in_flight_drafts: Vec::new(),
             next_submit_seq: 1,
             values: ControlValues::new(),
-            pending_submit: None,
+            pending_submits: VecDeque::new(),
             focus: FocusOwner::None,
             combo: ComboList::default(),
             text_buffer: String::new(),
+            text_last_committed: String::new(),
+            text_idle_elapsed: None,
             dragging_slider: None,
             collapsed_groups: HashSet::new(),
             initial_values,
@@ -387,6 +404,38 @@ impl ControlPanelState {
             }
         }
         self.values = effective;
+        self.rebase_focused_text();
+    }
+
+    /// Moves the focused text field onto its control's value when that changed
+    /// under it, so leaving the field or pressing Enter cannot send back text
+    /// from before the change. Text typed since the last commit stays.
+    fn rebase_focused_text(&mut self) {
+        self.rebase_focused_text_with(true);
+    }
+
+    fn rebase_focused_text_exact(&mut self) {
+        self.rebase_focused_text_with(false);
+    }
+
+    fn rebase_focused_text_with(&mut self, preserve_trimmed: bool) {
+        let Some(control_id) = self.focused_text_id() else {
+            return;
+        };
+        let value = self
+            .values
+            .get(control_id)
+            .map(ControlValue::as_text)
+            .unwrap_or_default();
+        // A server that trims what it was sent must not take away the space
+        // typed before the next word, unless a rejection explicitly cleared it.
+        if preserve_trimmed && value.trim() == self.text_last_committed.trim() {
+            return;
+        }
+        if !self.has_uncommitted_text() {
+            self.text_buffer.clone_from(&value);
+        }
+        self.text_last_committed = value;
     }
 
     fn effective_scope(&self, control_id: &str) -> Option<String> {
@@ -538,6 +587,7 @@ impl ControlPanelState {
             self.in_flight_drafts
                 .retain(|entry| entry.seq > seq || entry.accepted);
             self.prune_settled_drafts();
+            self.rebase_focused_text_exact();
         } else {
             self.restore_in_flight(seq);
         }
@@ -552,6 +602,7 @@ impl ControlPanelState {
         self.in_flight_drafts = pending;
         if clear_drafts {
             self.prune_settled_drafts();
+            self.rebase_focused_text_exact();
         } else {
             self.restore_submitted_values(seq, rejected);
         }
@@ -649,7 +700,52 @@ impl ControlPanelState {
     }
 
     pub fn take_pending_submit(&mut self) -> Option<PendingSubmit> {
-        self.pending_submit.take()
+        self.pending_submits.pop_front()
+    }
+
+    /// Moves every queued submit to the end of `queue`, the loader's own line
+    /// of submits it has yet to send. One that names the same control as the
+    /// newest there replaces it.
+    pub fn drain_pending_submits(&mut self, queue: &mut VecDeque<PendingSubmit>) {
+        while let Some(submit) = self.take_pending_submit() {
+            self.push_submit(queue, submit);
+        }
+    }
+
+    /// Queues `submit`, replacing the newest one when it names the same
+    /// control: its values include that one's.
+    fn push_submit(&mut self, queue: &mut VecDeque<PendingSubmit>, submit: PendingSubmit) {
+        let newer = submit.seq;
+        match queue
+            .back_mut()
+            .filter(|newest| newest.activated == submit.activated)
+        {
+            Some(newest) => {
+                let superseded = std::mem::replace(newest, submit).seq;
+                self.retire_superseded_submit(superseded, newer);
+            }
+            None => queue.push_back(submit),
+        }
+    }
+
+    /// Submit `superseded` was replaced by `newer` before it was sent, so it
+    /// gets no outcome of its own. Values sent again since are dropped; the
+    /// rest, which `newer` carries too, now wait for the outcome of `newer`.
+    pub fn retire_superseded_submit(&mut self, superseded: u64, newer: u64) {
+        let resent: HashSet<String> = self
+            .in_flight_drafts
+            .iter()
+            .filter(|entry| entry.seq > superseded)
+            .map(|entry| entry.control_id.clone())
+            .collect();
+        self.in_flight_drafts
+            .retain(|entry| entry.seq != superseded || !resent.contains(&entry.control_id));
+        for entry in &mut self.in_flight_drafts {
+            if entry.seq == superseded {
+                entry.seq = newer;
+            }
+        }
+        self.in_flight_drafts.sort_by_key(|entry| entry.seq);
     }
 
     /// Queues a scoped submission.
@@ -659,16 +755,38 @@ impl ControlPanelState {
     /// - a named action (`Some(action)`) adds `drafts[Some(action)]`, leaving
     ///   unrelated named scopes unsent and dirty;
     /// - an immediate value widget (`submits: true`, non-button) adds only
-    ///   its own value, leaving all named scopes untouched.
+    ///   its own value, leaving all named scopes untouched;
+    /// - a swap adds only the two values it exchanges, without the unscoped
+    ///   drafts.
+    ///
+    /// Submitting ends typing. A field that commits on blur commits first, as
+    /// its own submission when it submits.
+    /// Rebuilds a queued submit's payload from the latest accepted/in-flight
+    /// baseline plus the controls tracked for `submit.seq`, so an earlier
+    /// rejection's dropped values never leak into a later stateless request.
+    pub fn refresh_queued_submit(&self, submit: &mut PendingSubmit) {
+        let mut payload = self.baseline();
+        for entry in &self.in_flight_drafts {
+            if entry.seq == submit.seq {
+                payload.insert(entry.control_id.clone(), entry.submitted.clone());
+            }
+        }
+        submit.values = payload;
+    }
+
     pub fn submit(&mut self, activated: Option<String>) {
+        if self.focused_commit_mode() != TextCommitMode::Enter {
+            self.blur_text();
+        }
         // Text still being typed belongs to the action that applies it: its
         // own scope's action, or any button for an unscoped field.
         let pressed_button = activated
             .as_deref()
             .is_some_and(|id| matches!(self.panel.find(id), Some(ControlWidget::Button { .. })));
+        let mut applies = false;
         if let Some(control_id) = self.focused_text_id().map(str::to_owned) {
             let scope = self.effective_scope(&control_id);
-            let applies = match &scope {
+            applies = match &scope {
                 Some(action) => activated.as_ref() == Some(action),
                 None => pressed_button,
             };
@@ -677,22 +795,62 @@ impl ControlPanelState {
                 self.set_draft_value(&control_id, typed);
             }
         }
+        self.queue_values(activated, &[]);
+        if applies || !matches!(self.focus, FocusOwner::TextField(_)) {
+            self.clear_focus();
+        }
+    }
+
+    /// Queues a submission without touching focus or the text being typed.
+    /// The edits of `also` travel with it, whatever their scope.
+    fn queue_values(&mut self, activated: Option<String>, also: &[&str]) {
         let is_immediate_value_widget = activated.as_deref().is_some_and(|id| {
             self.panel.find(id).is_some_and(|widget| {
                 !matches!(widget, ControlWidget::Button { .. }) && widget.submits()
             })
         });
 
+        let is_swap = activated.as_deref().is_some_and(|id| {
+            matches!(
+                self.panel.find(id),
+                Some(ControlWidget::LocalAction {
+                    action: LocalActionKind::SwapValues { .. },
+                    ..
+                })
+            )
+        });
+
         let seq = self.next_submit_seq;
         self.next_submit_seq += 1;
-        // Earlier unanswered values travel again, so this submit's outcome
-        // settles them too.
+        // Earlier unanswered values travel again for servers that keep no
+        // state, but still wait for the outcome of their own submit: a server
+        // may apply only the activated control's scope, so this one's outcome
+        // says nothing about them.
         let mut payload = self.baseline();
         let mut sent: Vec<(String, ControlValue)> = Vec::new();
 
-        // Unscoped legacy v1 drafts travel with every submit.
-        if let Some(unscoped) = self.drafts.remove(&None) {
-            sent.extend(unscoped);
+        // Unscoped legacy v1 drafts travel with every submit. A control that
+        // submits its own edits holds a draft only once its submit failed, or
+        // while it is being dragged: another control's outcome does not cover
+        // it, so it stays a draft.
+        if !is_swap {
+            if let Some(unscoped) = self.drafts.remove(&None) {
+                let (own, legacy): (ControlValues, ControlValues) =
+                    unscoped.into_iter().partition(|(id, _)| {
+                        activated.as_deref() != Some(id)
+                            && (self.control_submits(id) || self.is_live_swap_target(id))
+                    });
+                sent.extend(legacy);
+                if !own.is_empty() {
+                    payload.extend(own.clone());
+                    self.drafts.insert(None, own);
+                }
+            }
+        }
+        for control_id in also {
+            if let Some((_, value)) = self.remove_draft_entry(control_id) {
+                sent.push(((*control_id).to_owned(), value));
+            }
         }
 
         if is_immediate_value_widget {
@@ -703,21 +861,13 @@ impl ControlPanelState {
                     payload.insert(control_id.to_owned(), value);
                 }
             }
-        } else if let Some(action) = activated.as_ref() {
+        } else if let Some(action) = activated.as_ref().filter(|_| !is_swap) {
             if let Some(scoped) = self.drafts.remove(&Some(action.clone())) {
                 sent.extend(scoped);
             }
         }
 
-        let carried: Vec<_> = self
-            .in_flight_drafts
-            .iter()
-            .filter(|entry| !sent.iter().any(|(id, _)| *id == entry.control_id))
-            .map(|entry| (entry.control_id.clone(), entry.submitted.clone()))
-            .collect::<BTreeMap<_, _>>()
-            .into_iter()
-            .collect();
-        for (control_id, submitted) in carried.into_iter().chain(sent) {
+        for (control_id, submitted) in sent {
             payload.insert(control_id.clone(), submitted.clone());
             self.in_flight_drafts.push(InFlightDraft {
                 seq,
@@ -726,13 +876,17 @@ impl ControlPanelState {
                 accepted: false,
             });
         }
-        self.pending_submit = Some(PendingSubmit {
-            values: payload,
-            activated,
-            seq,
-        });
+        let mut queue = std::mem::take(&mut self.pending_submits);
+        self.push_submit(
+            &mut queue,
+            PendingSubmit {
+                values: payload,
+                activated,
+                seq,
+            },
+        );
+        self.pending_submits = queue;
         self.last_error = None;
-        self.clear_focus();
         self.sync_effective_values();
     }
 
@@ -757,8 +911,11 @@ impl ControlPanelState {
             .is_some_and(|entries| !entries.is_empty())
     }
 
-    /// Executes a client-side [`ControlWidget::LocalAction`] without a server
-    /// round-trip.
+    /// Executes a client-side [`ControlWidget::LocalAction`].
+    ///
+    /// Swapping takes in text still being typed into either control. The
+    /// result stays a draft for the scope's action, unless one of the controls
+    /// submits its own edits: then both values go to the server together.
     pub fn apply_local_action(&mut self, control_id: &str) {
         let Some(ControlWidget::LocalAction { action, .. }) = self.panel.find(control_id) else {
             return;
@@ -768,20 +925,64 @@ impl ControlPanelState {
                 if self.effective_scope(&first) != self.effective_scope(&second) {
                     return;
                 }
+                let typed = self.take_typed_text(&[&first, &second]);
+                if let Some((id, text)) = &typed {
+                    self.set_draft_value(id, text.clone());
+                }
                 let (Some(first_val), Some(second_val)) = (
                     self.values.get(&first).cloned(),
                     self.values.get(&second).cloned(),
                 ) else {
                     return;
                 };
-                if first_val == second_val {
+                if first_val != second_val {
+                    self.set_draft_value(&first, second_val);
+                    self.set_draft_value(&second, first_val);
+                } else if typed.is_none() {
                     return;
                 }
-                self.set_draft_value(&first, second_val);
-                self.set_draft_value(&second, first_val);
+                if self.control_submits(&first) || self.control_submits(&second) {
+                    // Naming the swap itself gives the server exactly these
+                    // two values to apply together. Naming one control would
+                    // leave the other out, and naming none applies them all.
+                    self.queue_values(Some(control_id.to_owned()), &[&first, &second]);
+                }
             }
             LocalActionKind::Unknown => {}
         }
+    }
+
+    /// Ends typing into one of `control_ids`, returning the text it has yet
+    /// to commit.
+    fn take_typed_text(&mut self, control_ids: &[&str]) -> Option<(String, ControlValue)> {
+        let control_id = self
+            .focused_text_id()
+            .filter(|id| control_ids.contains(id))?
+            .to_owned();
+        let typed = self
+            .has_uncommitted_text()
+            .then(|| ControlValue::Text(self.text_buffer.clone()));
+        self.clear_focus();
+        typed.map(|value| (control_id, value))
+    }
+
+    fn control_submits(&self, control_id: &str) -> bool {
+        self.panel
+            .find(control_id)
+            .is_some_and(ControlWidget::submits)
+    }
+
+    fn is_live_swap_target(&self, control_id: &str) -> bool {
+        self.panel.walk().iter().any(|(widget, _)| {
+            matches!(
+                widget,
+                ControlWidget::LocalAction {
+                    action: LocalActionKind::SwapValues { first, second },
+                    ..
+                } if (first == control_id || second == control_id)
+                    && (self.control_submits(first) || self.control_submits(second))
+            )
+        })
     }
 
     /// Records a value, then submits if the widget declared that it submits.
@@ -789,12 +990,8 @@ impl ControlPanelState {
         if self.values.get(control_id) == Some(&value) {
             return;
         }
-        let submits = self
-            .panel
-            .find(control_id)
-            .is_some_and(ControlWidget::submits);
         self.set_draft_value(control_id, value);
-        if submits {
+        if self.control_submits(control_id) {
             self.submit(Some(control_id.to_owned()));
         }
     }
@@ -872,10 +1069,42 @@ impl ControlPanelState {
         self.focus != FocusOwner::None
     }
 
+    /// Releases the keyboard, discarding typed text that was not committed.
+    /// See [`Self::blur_text`] for leaving a field without cancelling it.
     pub fn clear_focus(&mut self) {
         self.focus = FocusOwner::None;
         self.combo.reset();
         self.text_buffer.clear();
+        self.text_last_committed.clear();
+        self.text_idle_elapsed = None;
+    }
+
+    /// Releases the keyboard because attention moved elsewhere: a focused
+    /// text field commits what was typed if its [`TextCommitMode`] does so on
+    /// focus loss, and discards it otherwise.
+    pub fn blur_text(&mut self) {
+        if self.focused_commit_mode() != TextCommitMode::Enter && self.has_uncommitted_text() {
+            self.commit_text();
+        } else {
+            self.clear_focus();
+        }
+    }
+
+    /// How the focused text field commits; [`TextCommitMode::Enter`] when no
+    /// text field is focused or the server named a mode this viewer lacks.
+    fn focused_commit_mode(&self) -> TextCommitMode {
+        match self.focused_text_id().and_then(|id| self.panel.find(id)) {
+            Some(ControlWidget::Text { commit_mode, .. })
+                if *commit_mode != TextCommitMode::Unknown =>
+            {
+                *commit_mode
+            }
+            _ => TextCommitMode::Enter,
+        }
+    }
+
+    fn has_uncommitted_text(&self) -> bool {
+        self.focused_text_id().is_some() && self.text_buffer != self.text_last_committed
     }
 
     /// The open dropdown's filter and scroll.
@@ -904,7 +1133,7 @@ impl ControlPanelState {
     pub(crate) fn toggle_pill(&mut self) {
         self.pill_expanded = !self.pill_expanded;
         if !self.pill_expanded {
-            self.clear_focus();
+            self.blur_text();
         }
     }
 
@@ -913,48 +1142,128 @@ impl ControlPanelState {
             self.clear_focus();
             return;
         }
-        self.clear_focus();
+        self.blur_text();
         self.focus = FocusOwner::Dropdown(control_id.to_owned());
         self.center_dropdown_on_selection();
     }
 
+    /// Moves typing to this text field, or ends it when the field already has
+    /// the keyboard. Either way the field being left is blurred first.
     pub(crate) fn focus_text(&mut self, control_id: &str) {
-        if self.focused_text_id() == Some(control_id) {
-            self.clear_focus();
+        let already_focused = self.focused_text_id() == Some(control_id);
+        self.blur_text();
+        if already_focused {
             return;
         }
-        let existing = self
+        self.text_buffer = self
             .values
             .get(control_id)
             .map(ControlValue::as_text)
             .unwrap_or_default();
-        self.clear_focus();
-        self.text_buffer = existing;
+        self.text_last_committed = self.text_buffer.clone();
         self.focus = FocusOwner::TextField(control_id.to_owned());
     }
 
-    /// Commits the focused text field's buffer, submitting if it submits or
-    /// carries `submit_on_enter` within a `submit_action` scope.
+    /// The action a commit of this text field applies: its scope's, when it
+    /// carries `submit_on_enter` and does not submit on its own.
+    fn text_commit_action(&self, control_id: &str) -> Option<String> {
+        match self.panel.find(control_id) {
+            Some(ControlWidget::Text {
+                submits: false,
+                submit_on_enter: true,
+                ..
+            }) => self.effective_scope(control_id),
+            _ => None,
+        }
+    }
+
+    /// Commits the focused text field's buffer and releases the keyboard,
+    /// submitting if it submits or carries `submit_on_enter` within a
+    /// `submit_action` scope.
     pub(crate) fn commit_text(&mut self) {
         let Some(control_id) = self.focused_text_id().map(str::to_owned) else {
             return;
         };
-        let (submits, submit_on_enter) = match self.panel.find(&control_id) {
-            Some(ControlWidget::Text {
-                submits,
-                submit_on_enter,
-                ..
-            }) => (*submits, *submit_on_enter),
-            _ => (false, false),
-        };
-        let scoped_action = self.effective_scope(&control_id);
+        let action = self.text_commit_action(&control_id);
         let value = ControlValue::Text(self.text_buffer.clone());
         self.clear_focus();
         self.set_value(&control_id, value);
-        if !submits && submit_on_enter {
-            if let Some(action) = scoped_action {
-                self.submit(Some(action));
+        if action.is_some() {
+            self.submit(action);
+        }
+    }
+
+    /// Commits what was typed so far while the field keeps the keyboard, so
+    /// typing goes on uninterrupted. Does nothing when nothing changed since
+    /// the last commit.
+    fn commit_text_keep_focus(&mut self) {
+        self.text_idle_elapsed = None;
+        if !self.has_uncommitted_text() {
+            return;
+        }
+        let Some(control_id) = self.focused_text_id().map(str::to_owned) else {
+            return;
+        };
+        self.text_last_committed = self.text_buffer.clone();
+        let value = ControlValue::Text(self.text_buffer.clone());
+        if self.values.get(&control_id) == Some(&value) {
+            return;
+        }
+        self.set_draft_value(&control_id, value);
+        if self.control_submits(&control_id) {
+            self.queue_values(Some(control_id), &[]);
+        } else if let Some(action) = self.text_commit_action(&control_id) {
+            self.queue_values(Some(action), &[]);
+        }
+    }
+
+    /// Follows an edit of the focused text field as its mode asks.
+    fn text_edited(&mut self) {
+        match self.focused_commit_mode() {
+            TextCommitMode::Keypress => self.commit_text_keep_focus(),
+            TextCommitMode::BlurOrIdle => {
+                self.text_idle_elapsed = self.has_uncommitted_text().then_some(0.0);
             }
+            _ => {}
+        }
+    }
+
+    /// Counts `dt_secs` towards the typing pause that commits a
+    /// [`TextCommitMode::BlurOrIdle`] field.
+    pub(crate) fn tick_text_idle(&mut self, dt_secs: f32) {
+        let Some(elapsed) = self.text_idle_elapsed else {
+            return;
+        };
+        if self.focused_commit_mode() != TextCommitMode::BlurOrIdle {
+            self.text_idle_elapsed = None;
+        } else if elapsed + dt_secs >= TEXT_IDLE_COMMIT_SECS {
+            self.commit_text_keep_focus();
+        } else {
+            self.text_idle_elapsed = Some(elapsed + dt_secs);
+        }
+    }
+
+    /// Whether pressing this button deals with the text being typed itself,
+    /// so it must not be blurred beforehand: an action may apply it, a swap
+    /// takes it along, and discarding its scope must not commit it first.
+    fn press_handles_typed_text(&self, button: &ControlWidgetButton) -> bool {
+        let Some(focused) = self.focused_text_id() else {
+            return false;
+        };
+        match &button.action {
+            ControlAction::FocusText => button.control_id == focused,
+            ControlAction::Activate => true,
+            ControlAction::DiscardScope => {
+                self.effective_scope(focused).as_deref() == Some(button.control_id.as_str())
+            }
+            ControlAction::LocalAction => matches!(
+                self.panel.find(&button.control_id),
+                Some(ControlWidget::LocalAction {
+                    action: LocalActionKind::SwapValues { first, second },
+                    ..
+                }) if first == focused || second == focused
+            ),
+            _ => false,
         }
     }
 
@@ -1065,6 +1374,7 @@ impl ControlPanelState {
             FocusOwner::TextField(_) => {
                 if self.text_buffer.chars().count() < CONTROL_TEXT_MAX_CHARS {
                     self.text_buffer.push(character);
+                    self.text_edited();
                 }
             }
             FocusOwner::None => {}
@@ -1075,9 +1385,29 @@ impl ControlPanelState {
         match &self.focus {
             FocusOwner::Dropdown(_) => self.combo.pop_char(),
             FocusOwner::TextField(_) => {
-                self.text_buffer.pop();
+                if self.text_buffer.pop().is_some() {
+                    self.text_edited();
+                }
             }
             FocusOwner::None => {}
+        }
+    }
+
+    /// Applies a key press to the open dropdown or focused text field.
+    fn press_key(&mut self, key: &Key) {
+        match key {
+            Key::Character(characters) => {
+                for character in characters.chars() {
+                    if !character.is_control() {
+                        self.push_filter_char(character);
+                    }
+                }
+            }
+            Key::Space => self.push_filter_char(' '),
+            Key::Backspace => self.pop_filter_char(),
+            Key::Enter => self.commit_text(),
+            Key::Tab if self.focused_text_id().is_some() => self.blur_text(),
+            _ => {}
         }
     }
 
@@ -1576,6 +1906,33 @@ pub fn handle_control_buttons(
     shell_query: ShellButtonQuery,
     widget_query: WidgetButtonQuery,
 ) {
+    // A press anywhere but on the field being typed into takes its focus,
+    // before the press itself acts. Only presses that handle the typed text
+    // themselves leave it to their own action. A field that commits on Enter
+    // alone keeps its focus, since blurring it would discard the text.
+    if state.focused_commit_mode() != TextCommitMode::Enter {
+        let enabled = |button: &ControlWidgetButton| {
+            !state
+                .panel()
+                .find(&button.control_id)
+                .is_some_and(ControlWidget::disabled)
+        };
+        let mut pressed = mouse_buttons.just_pressed(MouseButton::Left)
+            || shell_query
+                .iter()
+                .any(|(interaction, _)| *interaction == Interaction::Pressed);
+        let mut handled = false;
+        for (interaction, button) in &widget_query {
+            if *interaction == Interaction::Pressed {
+                pressed = true;
+                handled |= enabled(button) && state.press_handles_typed_text(button);
+            }
+        }
+        if pressed && !handled {
+            state.blur_text();
+        }
+    }
+
     // A slider follows the held cursor rather than discrete presses, so it is
     // read before the press-driven buttons below.
     if mouse_buttons.pressed(MouseButton::Left) {
@@ -1673,8 +2030,6 @@ pub fn handle_control_keyboard(
     mut state: ResMut<ControlPanelState>,
     mut keyboard_events: MessageReader<bevy::input::keyboard::KeyboardInput>,
 ) {
-    use bevy::input::keyboard::Key;
-
     if !state.input_focused() {
         keyboard_events.clear();
         return;
@@ -1683,19 +2038,15 @@ pub fn handle_control_keyboard(
         if !event.state.is_pressed() {
             continue;
         }
-        match &event.logical_key {
-            Key::Character(characters) => {
-                for character in characters.chars() {
-                    if !character.is_control() {
-                        state.push_filter_char(character);
-                    }
-                }
-            }
-            Key::Space => state.push_filter_char(' '),
-            Key::Backspace => state.pop_filter_char(),
-            Key::Enter => state.commit_text(),
-            _ => {}
-        }
+        state.press_key(&event.logical_key);
+    }
+}
+
+/// Commits the focused text field once typing pauses, when its mode asks for
+/// that. Runs after the frame's typing, which restarts the pause.
+pub fn tick_control_text_idle(time: Res<Time>, mut state: ResMut<ControlPanelState>) {
+    if state.text_idle_elapsed.is_some() {
+        state.tick_text_idle(time.delta_secs());
     }
 }
 
@@ -2445,6 +2796,7 @@ mod tests {
                             prefix: None,
                             clearable: false,
                             submit_on_enter: false,
+                            commit_mode: Default::default(),
                             submit_action: None,
                             persist: Default::default(),
                         },
@@ -2958,6 +3310,7 @@ mod tests {
             prefix: None,
             clearable: false,
             submit_on_enter: true,
+            commit_mode: Default::default(),
             submit_action: None,
             persist: Default::default(),
         };
@@ -3301,10 +3654,13 @@ mod tests {
         state.submit(Some("apply_search".into()));
         let second = state.take_pending_submit().unwrap();
 
-        // The first times out, but the second still carries its value.
+        // The first times out: its edit is a draft again, whatever comes of
+        // the second.
         state.fail_submit(first.seq, "timeout");
-        assert!(!state.has_dirty_scope(Some("apply_axes")));
+        assert!(state.has_dirty_scope(Some("apply_axes")));
         assert_eq!(state.value("pole_neg"), Some(&text("moody")));
+
+        // This server read every value the second sent, the first's included.
 
         state.apply_submit_response(
             second.seq,
@@ -3522,6 +3878,749 @@ mod tests {
             Some(&ControlValue::Text("dark".into()))
         );
         assert_eq!(state.value("query"), Some(&ControlValue::Text("".into())));
+    }
+
+    /// A panel of live text fields outside any submit scope, with a swap key,
+    /// a choice and a button beside them.
+    fn live_panel(mode: &str) -> ControlPanel {
+        serde_json::from_str(&format!(
+            r#"{{"revision": 1, "widgets": [{{"kind": "sections", "id": "bays", "sections": [
+                {{"id": "axes", "label": "Axes", "children": [
+                    {{"kind": "text", "id": "neg", "label": "Neg", "value": "dark",
+                      "submits": true, "commit_mode": "{mode}"}},
+                    {{"kind": "text", "id": "pos", "label": "Pos", "value": "bright",
+                      "submits": true, "commit_mode": "{mode}"}},
+                    {{"kind": "local_action", "id": "swap", "label": "Swap", "action":
+                      {{"kind": "swap_values", "first": "neg", "second": "pos"}}}},
+                    {{"kind": "select", "id": "source", "label": "Source", "value": "a",
+                      "options": [{{"value": "a", "label": "A"}}, {{"value": "b", "label": "B"}}],
+                      "submits": true}},
+                    {{"kind": "button", "id": "refit", "label": "Refit", "submits": true}}
+                ]}}]}}]}}"#
+        ))
+        .expect("test panel parses")
+    }
+
+    fn live_state(mode: &str) -> ControlPanelState {
+        let mut state = ControlPanelState::default();
+        state.apply_panel(live_panel(mode), 0, 0);
+        state
+    }
+
+    fn type_text(state: &mut ControlPanelState, typed: &str) {
+        for character in typed.chars() {
+            state.push_filter_char(character);
+        }
+    }
+
+    fn typing_in(control_id: &str) -> FocusOwner {
+        FocusOwner::TextField(control_id.to_owned())
+    }
+
+    /// The next queued submit, as its activated control and one value of it.
+    fn next_submit(
+        state: &mut ControlPanelState,
+        control_id: &str,
+    ) -> Option<(Option<String>, String)> {
+        state
+            .take_pending_submit()
+            .map(|submit| (submit.activated, submit.values[control_id].as_text()))
+    }
+
+    fn sent(activated: &str, value: &str) -> Option<(Option<String>, String)> {
+        Some((Some(activated.to_owned()), value.to_owned()))
+    }
+
+    /// Runs the button system on `state` for one frame with a left click,
+    /// landing on the button of `target` if any.
+    fn click(state: &mut ControlPanelState, target: Option<(&str, ControlAction)>) {
+        let mut app = App::new();
+        let mut mouse = ButtonInput::<MouseButton>::default();
+        mouse.press(MouseButton::Left);
+        if let Some((control_id, action)) = target {
+            app.world_mut().spawn((
+                Button,
+                Interaction::Pressed,
+                ControlWidgetButton {
+                    control_id: control_id.to_owned(),
+                    action,
+                },
+            ));
+        }
+        app.insert_resource(mouse)
+            .insert_resource(std::mem::take(state))
+            .add_systems(Update, handle_control_buttons);
+        app.update();
+        *state = app
+            .world_mut()
+            .remove_resource::<ControlPanelState>()
+            .expect("state");
+    }
+
+    #[test]
+    fn an_enter_field_commits_on_enter_alone() {
+        // A mode this viewer does not know falls back to Enter.
+        for mode in ["enter", "from_the_future"] {
+            let leave: [fn(&mut ControlPanelState); 6] = [
+                |state| state.clear_focus(),
+                |state| state.focus_text("pos"),
+                |state| state.focus_text("neg"),
+                |state| state.toggle_dropdown("source"),
+                |state| state.press_key(&Key::Tab),
+                |state| {
+                    state.pill_expanded = true;
+                    state.toggle_pill();
+                },
+            ];
+            for leave in leave {
+                let mut state = live_state(mode);
+                state.focus_text("neg");
+                type_text(&mut state, "er");
+                state.tick_text_idle(10.0);
+                assert_eq!(state.focus(), &typing_in("neg"));
+                leave(&mut state);
+                assert_ne!(state.focus(), &typing_in("neg"));
+                assert_eq!(state.value("neg"), Some(&text("dark")));
+                assert!(state.take_pending_submit().is_none());
+            }
+
+            // Clicks outside the field, in the scene or on a group header,
+            // leave the typed text to be finished.
+            let mut state = live_state(mode);
+            state.focus_text("neg");
+            state.press_key(&Key::Character("er".into()));
+            click(&mut state, None);
+            click(&mut state, Some(("axes", ControlAction::ToggleGroup)));
+            assert_eq!(state.focus(), &typing_in("neg"));
+            assert_eq!(control_widget_value(&state, "neg"), "darker_");
+            assert!(state.take_pending_submit().is_none());
+            state.press_key(&Key::Enter);
+            assert!(!state.input_focused());
+            assert_eq!(next_submit(&mut state, "neg"), sent("neg", "darker"));
+        }
+    }
+
+    #[test]
+    fn applying_still_takes_text_typed_into_an_enter_field() {
+        let mut state = ControlPanelState::default();
+        state.apply_panel(scoped_v2_panel(), 0, 0);
+        state.focus_text("query");
+        type_text(&mut state, "moon");
+        let apply = ("apply_search", ControlAction::Activate);
+        click(&mut state, Some(apply));
+        assert_eq!(
+            next_submit(&mut state, "query"),
+            sent("apply_search", "moon")
+        );
+        assert!(!state.input_focused());
+    }
+
+    #[test]
+    fn a_blur_field_commits_whenever_focus_leaves_it() {
+        type Leave = fn(&mut ControlPanelState);
+        let leave: [(Leave, FocusOwner); 8] = [
+            (|state| state.focus_text("pos"), typing_in("pos")),
+            (|state| state.focus_text("neg"), FocusOwner::None),
+            (
+                |state| state.toggle_dropdown("source"),
+                FocusOwner::Dropdown("source".to_owned()),
+            ),
+            (|state| state.press_key(&Key::Tab), FocusOwner::None),
+            (|state| state.press_key(&Key::Enter), FocusOwner::None),
+            // A click on no button at all, such as in the scene, or on one
+            // that does not submit.
+            (|state| click(state, None), FocusOwner::None),
+            (
+                |state| click(state, Some(("axes", ControlAction::ToggleGroup))),
+                FocusOwner::None,
+            ),
+            (
+                |state| {
+                    state.pill_expanded = true;
+                    state.toggle_pill();
+                },
+                FocusOwner::None,
+            ),
+        ];
+        for mode in ["blur", "blur_or_idle", "keypress"] {
+            for (leave, focus) in &leave {
+                let mut state = live_state(mode);
+                state.focus_text("neg");
+                type_text(&mut state, "er");
+                if mode != "keypress" {
+                    assert!(state.take_pending_submit().is_none(), "typing alone waits");
+                }
+                leave(&mut state);
+                assert_eq!(state.focus(), focus);
+                assert_eq!(next_submit(&mut state, "neg"), sent("neg", "darker"));
+                assert!(state.take_pending_submit().is_none());
+
+                // Leaving a field that was not edited sends nothing.
+                state.clear_focus();
+                state.focus_text("neg");
+                leave(&mut state);
+                assert!(state.take_pending_submit().is_none());
+            }
+        }
+
+        let mut state = live_state("blur");
+        state.focus_text("neg");
+        type_text(&mut state, "er");
+        state.tick_text_idle(10.0);
+        assert!(state.take_pending_submit().is_none(), "a pause is no blur");
+        state.clear_focus();
+        assert!(state.take_pending_submit().is_none(), "Escape cancels");
+        assert_eq!(state.value("neg"), Some(&text("dark")));
+    }
+
+    /// The server applies only the activated control's scope, so the text and
+    /// the press each need their own submit.
+    #[test]
+    fn a_press_that_blurs_a_field_sends_the_text_before_its_own_submit() {
+        for (control_id, action) in [
+            ("source", ControlAction::SelectOption(1)),
+            ("refit", ControlAction::Activate),
+        ] {
+            let mut state = live_state("blur");
+            state.focus_text("neg");
+            type_text(&mut state, "er");
+            click(&mut state, Some((control_id, action)));
+            assert!(!state.input_focused());
+            assert_eq!(next_submit(&mut state, "neg"), sent("neg", "darker"));
+            assert_eq!(next_submit(&mut state, "neg"), sent(control_id, "darker"));
+            assert!(state.take_pending_submit().is_none());
+        }
+    }
+
+    #[test]
+    fn clicking_another_field_commits_and_moves_typing_there() {
+        let mut state = live_state("blur");
+        state.focus_text("neg");
+        type_text(&mut state, "er");
+        let other = ("pos", ControlAction::FocusText);
+        click(&mut state, Some(other));
+        assert_eq!(state.focus(), &typing_in("pos"));
+        assert_eq!(control_widget_value(&state, "pos"), "bright_");
+        assert_eq!(next_submit(&mut state, "neg"), sent("neg", "darker"));
+
+        let same = ("pos", ControlAction::FocusText);
+        click(&mut state, Some(same));
+        assert!(!state.input_focused(), "a second click ends typing");
+    }
+
+    #[test]
+    fn a_blurred_scoped_field_applies_its_scope_or_stays_a_draft() {
+        for submit_on_enter in [true, false] {
+            let mut panel = scoped_v2_panel();
+            let Some(ControlWidget::Sections { sections, .. }) = panel.widgets.first_mut() else {
+                panic!("test panel starts with sections");
+            };
+            let ControlWidget::Text {
+                commit_mode,
+                submit_on_enter: applies,
+                ..
+            } = &mut sections[1].children[0]
+            else {
+                panic!("the search section starts with its query");
+            };
+            *commit_mode = TextCommitMode::BlurOrIdle;
+            *applies = submit_on_enter;
+            let mut state = ControlPanelState::default();
+            state.apply_panel(panel, 0, 0);
+
+            let expected = |value| submit_on_enter.then(|| sent("apply_search", value).unwrap());
+            state.focus_text("query");
+            type_text(&mut state, "moon");
+            state.tick_text_idle(TEXT_IDLE_COMMIT_SECS);
+            assert_eq!(next_submit(&mut state, "query"), expected("moon"));
+            assert_eq!(state.focus(), &typing_in("query"));
+            type_text(&mut state, "s");
+            state.blur_text();
+            assert_eq!(next_submit(&mut state, "query"), expected("moons"));
+            assert_eq!(state.value("query"), Some(&text("moons")));
+            assert_eq!(
+                state.has_dirty_scope(Some("apply_search")),
+                !submit_on_enter
+            );
+
+            // Discarding the scope must not commit what is being typed first.
+            state.focus_text("query");
+            type_text(&mut state, "!");
+            let discard = ("apply_search", ControlAction::DiscardScope);
+            click(&mut state, Some(discard));
+            assert!(!state.input_focused());
+            assert!(state.take_pending_submit().is_none());
+            assert!(!state.has_dirty_scope(Some("apply_search")));
+        }
+    }
+
+    #[test]
+    fn a_typing_pause_commits_without_interrupting_typing() {
+        let mut state = live_state("blur_or_idle");
+        state.focus_text("neg");
+        state.tick_text_idle(10.0);
+        assert!(state.take_pending_submit().is_none(), "nothing was typed");
+
+        type_text(&mut state, "e");
+        state.tick_text_idle(TEXT_IDLE_COMMIT_SECS * 0.8);
+        type_text(&mut state, "r");
+        state.tick_text_idle(TEXT_IDLE_COMMIT_SECS * 0.8);
+        assert!(state.take_pending_submit().is_none(), "typing restarts it");
+        state.tick_text_idle(TEXT_IDLE_COMMIT_SECS * 0.8);
+        let submit = state.take_pending_submit().expect("the pause commits");
+        assert_eq!(submit.activated.as_deref(), Some("neg"));
+        assert_eq!(submit.values["neg"], text("darker"));
+        assert_eq!(state.focus(), &typing_in("neg"));
+        assert_eq!(control_widget_value(&state, "neg"), "darker_");
+
+        state.tick_text_idle(10.0);
+        assert!(state.take_pending_submit().is_none(), "sent once");
+
+        // The answer arrives while typing goes on, with the text as the
+        // server normalized it.
+        type_text(&mut state, " red");
+        let mut answer = live_panel("blur_or_idle");
+        let Some(ControlWidget::Sections { sections, .. }) = answer.widgets.first_mut() else {
+            panic!("test panel starts with sections");
+        };
+        let ControlWidget::Text { value, .. } = &mut sections[0].children[0] else {
+            panic!("the section starts with a text field");
+        };
+        *value = "Darker".to_owned();
+        answer.revision += 1;
+        state.apply_submit_response(submit.seq, answer, 0, 0);
+        assert_eq!(state.focus(), &typing_in("neg"));
+        assert_eq!(control_widget_value(&state, "neg"), "darker red_");
+        assert!(state.take_pending_submit().is_none());
+
+        state.blur_text();
+        assert_eq!(next_submit(&mut state, "neg"), sent("neg", "darker red"));
+
+        // Undoing an edit leaves nothing to commit.
+        state.focus_text("neg");
+        type_text(&mut state, "!");
+        state.pop_filter_char();
+        state.tick_text_idle(10.0);
+        state.blur_text();
+        assert!(state.take_pending_submit().is_none());
+
+        // Escape keeps what a pause committed and drops the rest.
+        state.focus_text("neg");
+        type_text(&mut state, "!");
+        state.tick_text_idle(10.0);
+        type_text(&mut state, "?");
+        state.clear_focus();
+        assert_eq!(next_submit(&mut state, "neg"), sent("neg", "darker red!"));
+        assert!(state.take_pending_submit().is_none());
+        assert_eq!(state.value("neg"), Some(&text("darker red!")));
+
+        // Nothing is left running for a field whose control went away.
+        state.focus_text("neg");
+        type_text(&mut state, "!");
+        state.apply_panel(sample_panel(9), 0, 0);
+        assert!(!state.input_focused());
+        state.tick_text_idle(10.0);
+        assert!(state.take_pending_submit().is_none());
+    }
+
+    #[test]
+    fn a_rejected_pause_commit_keeps_the_text_being_typed() {
+        let mut state = live_state("blur_or_idle");
+        state.focus_text("neg");
+        type_text(&mut state, "er");
+        state.tick_text_idle(TEXT_IDLE_COMMIT_SECS);
+        let rejected = state.take_pending_submit().unwrap().seq;
+        type_text(&mut state, " red");
+        state.reject_submit(rejected, "No such word", false);
+        assert_eq!(control_widget_value(&state, "neg"), "darker red_");
+        state.tick_text_idle(TEXT_IDLE_COMMIT_SECS);
+        assert_eq!(next_submit(&mut state, "neg"), sent("neg", "darker red"));
+        assert!(!state.is_edited("neg"));
+    }
+
+    #[test]
+    fn a_keypress_field_commits_every_edit_and_keeps_focus() {
+        let mut state = live_state("keypress");
+        state.focus_text("neg");
+        for (character, shown) in [('e', "darke"), ('r', "darker")] {
+            state.push_filter_char(character);
+            assert_eq!(next_submit(&mut state, "neg"), sent("neg", shown));
+            assert_eq!(state.focus(), &typing_in("neg"));
+            assert_eq!(control_widget_value(&state, "neg"), format!("{shown}_"));
+        }
+        state.pop_filter_char();
+        assert_eq!(next_submit(&mut state, "neg"), sent("neg", "darke"));
+        assert_eq!(state.focus(), &typing_in("neg"));
+
+        // Several edits in one frame are one submit with the newest text.
+        type_text(&mut state, "ned");
+        assert_eq!(next_submit(&mut state, "neg"), sent("neg", "darkened"));
+        assert!(state.take_pending_submit().is_none());
+
+        for _ in 0..20 {
+            state.pop_filter_char();
+        }
+        assert_eq!(next_submit(&mut state, "neg"), sent("neg", ""));
+        state.pop_filter_char();
+        assert!(state.take_pending_submit().is_none(), "nothing to delete");
+
+        state.clear_focus();
+        assert!(!state.input_focused());
+        assert!(state.take_pending_submit().is_none());
+    }
+
+    #[test]
+    fn swapping_live_fields_submits_both_values_together() {
+        let swap = || Some(("swap", ControlAction::LocalAction));
+        let poles = |submit: &PendingSubmit| {
+            (
+                submit.values["neg"].as_text(),
+                submit.values["pos"].as_text(),
+            )
+        };
+
+        let mut state = live_state("enter");
+        click(&mut state, swap());
+        let submit = state.take_pending_submit().expect("a swap submits");
+        assert_eq!(submit.activated.as_deref(), Some("swap"));
+        assert_eq!(poles(&submit), ("bright".to_owned(), "dark".to_owned()));
+        assert!(state.take_pending_submit().is_none());
+        assert!(!state.is_edited("neg") && !state.is_edited("pos"));
+
+        // Text being typed into either field swaps along, in every mode.
+        for mode in ["enter", "blur", "blur_or_idle", "keypress"] {
+            let mut state = live_state(mode);
+            state.focus_text("neg");
+            type_text(&mut state, "er");
+            let _ = state.take_pending_submit();
+            click(&mut state, swap());
+            assert!(!state.input_focused());
+            let submit = state.take_pending_submit().expect("a swap submits");
+            assert_eq!(poles(&submit), ("bright".to_owned(), "darker".to_owned()));
+        }
+
+        // Typing the other field's value makes the swap a plain commit.
+        let mut state = live_state("blur");
+        state.focus_text("neg");
+        for _ in 0..4 {
+            state.pop_filter_char();
+        }
+        type_text(&mut state, "bright");
+        click(&mut state, swap());
+        let submit = state.take_pending_submit().expect("the edit submits");
+        assert_eq!(poles(&submit), ("bright".to_owned(), "bright".to_owned()));
+    }
+
+    /// The controls waiting for the outcome of submit `seq`.
+    fn in_flight(state: &ControlPanelState, seq: u64) -> Vec<&str> {
+        state
+            .in_flight_drafts
+            .iter()
+            .filter(|entry| entry.seq == seq)
+            .map(|entry| entry.control_id.as_str())
+            .collect()
+    }
+
+    /// `live_panel` with the value of one of its text fields replaced.
+    fn live_panel_with(mode: &str, id: &str, text: &str) -> ControlPanel {
+        let mut panel = live_panel(mode);
+        let Some(ControlWidget::Sections { sections, .. }) = panel.widgets.first_mut() else {
+            panic!("test panel starts with sections");
+        };
+        for widget in &mut sections[0].children {
+            match widget {
+                ControlWidget::Text { id: own, value, .. } if own == id => *value = text.into(),
+                _ => {}
+            }
+        }
+        panel
+    }
+
+    #[test]
+    fn a_rejected_edit_survives_the_next_controls_success() {
+        for deferred in [false, true] {
+            let mut state = live_state("blur");
+            state.focus_text("neg");
+            type_text(&mut state, "x");
+            click(&mut state, Some(("source", ControlAction::SelectOption(1))));
+            let edit = state.take_pending_submit().unwrap();
+            let choice = state.take_pending_submit().unwrap();
+            assert_eq!(choice.values["neg"], text("darkx"), "sent for v1 servers");
+            assert_eq!(in_flight(&state, edit.seq), ["neg"]);
+            assert_eq!(in_flight(&state, choice.seq), ["source"]);
+
+            if deferred {
+                state.mark_submit_accepted(choice.seq);
+                state.reject_deferred_submit(edit.seq, "No such word".into(), false);
+            } else {
+                state.reject_submit(edit.seq, "No such word", false);
+            }
+            assert!(state.is_edited("neg"));
+            assert_eq!(state.value("source"), Some(&text("b")));
+            state.settle_applied_submits(choice.seq);
+            assert_eq!(state.value("neg"), Some(&text("darkx")));
+            assert!(state.is_edited("neg"));
+
+            // Nor does a control used after the rejection take the edit along.
+            // No panel carried the choice, so it is back to its first value.
+            click(&mut state, Some(("source", ControlAction::SelectOption(1))));
+            let later = state.take_pending_submit().unwrap();
+            assert_eq!(in_flight(&state, later.seq), ["source"]);
+            state.settle_applied_submits(later.seq);
+            assert_eq!(state.value("neg"), Some(&text("darkx")));
+            assert!(state.is_edited("neg"));
+
+            // A server that did read every value settles it.
+            state.set_value("source", text("b"));
+            let last = state.take_pending_submit().unwrap();
+            assert_eq!(last.values["neg"], text("darkx"));
+            let answer = live_panel_with("blur", "neg", "darkx");
+            state.apply_submit_response(last.seq, answer, 0, 0);
+            assert!(!state.is_edited("neg"));
+        }
+    }
+
+    #[test]
+    fn a_later_submit_applied_settles_every_earlier_one() {
+        let mut state = live_state("blur");
+        state.focus_text("neg");
+        type_text(&mut state, "x");
+        click(&mut state, Some(("source", ControlAction::SelectOption(1))));
+        let edit = state.take_pending_submit().unwrap();
+        let choice = state.take_pending_submit().unwrap();
+        state.mark_submit_accepted(edit.seq);
+        state.mark_submit_accepted(choice.seq);
+
+        state.apply_panel(live_panel_with("blur", "neg", "darkx"), 0, 0);
+        state.settle_applied_submits(choice.seq);
+        assert!(state.in_flight_drafts.is_empty());
+        assert_eq!(state.value("neg"), Some(&text("darkx")));
+        assert!(!state.is_edited("neg"));
+    }
+
+    /// `live_state` with a third live field beside the two that swap.
+    fn swap_beside_another_field() -> ControlPanelState {
+        let mut panel = live_panel("blur");
+        let Some(ControlWidget::Sections { sections, .. }) = panel.widgets.first_mut() else {
+            panic!("test panel starts with sections");
+        };
+        let mut other = sections[0].children[0].clone();
+        if let ControlWidget::Text { id, value, .. } = &mut other {
+            *id = "other".into();
+            value.clear();
+        }
+        sections[0].children.push(other);
+        let mut state = ControlPanelState::default();
+        state.apply_panel(panel, 0, 0);
+        state
+    }
+
+    #[test]
+    fn a_swap_sends_only_its_two_controls_beside_a_rejected_edit() {
+        let swap = || Some(("swap", ControlAction::LocalAction));
+        let mut state = swap_beside_another_field();
+        state.focus_text("other");
+        type_text(&mut state, "x");
+        click(&mut state, swap());
+        let edit = state.take_pending_submit().unwrap();
+        let swapped = state.take_pending_submit().unwrap();
+        assert_eq!(edit.activated.as_deref(), Some("other"));
+        assert_eq!(swapped.activated.as_deref(), Some("swap"));
+        assert_eq!(in_flight(&state, swapped.seq), ["neg", "pos"]);
+
+        state.reject_submit(edit.seq, "No such word", false);
+        assert_eq!(state.value("other"), Some(&text("x")));
+        assert_eq!(in_flight(&state, swapped.seq), ["neg", "pos"]);
+
+        // A swap made after the rejection leaves the rejected edit out too.
+        click(&mut state, swap());
+        let again = state.take_pending_submit().unwrap();
+        assert_eq!(again.values["other"], text(""));
+        assert_eq!(in_flight(&state, again.seq), ["neg", "pos"]);
+        assert_eq!(
+            (&again.values["neg"], &again.values["pos"]),
+            (&text("dark"), &text("bright"))
+        );
+        state.settle_applied_submits(again.seq);
+        assert!(state.in_flight_drafts.is_empty());
+        assert_eq!(state.value("other"), Some(&text("x")));
+        assert!(state.is_edited("other"));
+    }
+
+    #[test]
+    fn a_swap_follows_a_commit_still_in_flight() {
+        for mode in ["blur_or_idle", "keypress"] {
+            let mut state = live_state(mode);
+            state.focus_text("neg");
+            type_text(&mut state, "er");
+            state.tick_text_idle(TEXT_IDLE_COMMIT_SECS);
+            let typed = state.take_pending_submit().unwrap();
+            assert_eq!(typed.activated.as_deref(), Some("neg"));
+            assert_eq!(typed.values["neg"], text("darker"));
+
+            click(&mut state, Some(("swap", ControlAction::LocalAction)));
+            let swapped = state.take_pending_submit().unwrap();
+            assert!(swapped.seq > typed.seq);
+            assert_eq!(swapped.activated.as_deref(), Some("swap"));
+            assert_eq!(swapped.values["neg"], text("bright"));
+            assert_eq!(swapped.values["pos"], text("darker"));
+
+            // Whatever becomes of the commit, the swapped poles stand.
+            state.reject_submit(typed.seq, "No such word", false);
+            assert_eq!(state.value("neg"), Some(&text("bright")));
+            assert_eq!(state.value("pos"), Some(&text("darker")));
+            assert!(!state.is_edited("neg"));
+        }
+    }
+
+    #[test]
+    fn an_unedited_focused_field_follows_the_server() {
+        for mode in ["enter", "blur", "blur_or_idle", "keypress"] {
+            let mut state = live_state(mode);
+            state.focus_text("neg");
+            state.apply_panel(live_panel_with(mode, "neg", "gloomy"), 0, 0);
+            assert_eq!(control_widget_value(&state, "neg"), "gloomy_");
+            state.press_key(&Key::Enter);
+            assert!(state.take_pending_submit().is_none());
+            assert_eq!(state.value("neg"), Some(&text("gloomy")));
+        }
+
+        // Text typed since stays, and typing the new value is no edit.
+        let mut state = live_state("blur");
+        state.focus_text("neg");
+        type_text(&mut state, "er");
+        state.apply_panel(live_panel_with("blur", "neg", "darke"), 0, 0);
+        assert_eq!(control_widget_value(&state, "neg"), "darker_");
+        state.pop_filter_char();
+        state.blur_text();
+        assert!(state.take_pending_submit().is_none());
+    }
+
+    #[test]
+    fn a_trimmed_answer_keeps_the_space_before_the_next_word() {
+        let mut state = live_state("blur_or_idle");
+        state.focus_text("neg");
+        type_text(&mut state, "er ");
+        state.tick_text_idle(TEXT_IDLE_COMMIT_SECS);
+        let seq = state.take_pending_submit().unwrap().seq;
+        let answer = live_panel_with("blur_or_idle", "neg", "darker");
+        state.apply_submit_response(seq, answer.clone(), 0, 0);
+        state.apply_panel(answer, 0, 0);
+        type_text(&mut state, "red");
+        assert_eq!(control_widget_value(&state, "neg"), "darker red_");
+    }
+
+    #[test]
+    fn a_cleared_rejection_resets_the_focused_field_unless_edited_since() {
+        for deferred in [false, true] {
+            for edited in [false, true] {
+                let mut state = live_state("blur_or_idle");
+                state.focus_text("neg");
+                type_text(&mut state, "er");
+                state.tick_text_idle(TEXT_IDLE_COMMIT_SECS);
+                let seq = state.take_pending_submit().unwrap().seq;
+                if edited {
+                    type_text(&mut state, "!");
+                }
+                if deferred {
+                    state.mark_submit_accepted(seq);
+                    state.reject_deferred_submit(seq, "No such word".into(), true);
+                } else {
+                    state.reject_submit(seq, "No such word", true);
+                }
+                assert_eq!(state.value("neg"), Some(&text("dark")));
+                let shown = if edited { "darker!_" } else { "dark_" };
+                assert_eq!(control_widget_value(&state, "neg"), shown);
+                state.press_key(&Key::Enter);
+                let expected = edited.then(|| sent("neg", "darker!").unwrap());
+                assert_eq!(next_submit(&mut state, "neg"), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn rapid_keypress_edits_leave_one_submit_in_flight() {
+        let mut state = live_state("keypress");
+        state.focus_text("neg");
+        let mut queue = VecDeque::new();
+        for cycle in 0..1000 {
+            state.push_filter_char('x');
+            state.pop_filter_char();
+            // The loader drains some edits into its own queue and not others.
+            if cycle % 3 == 0 {
+                state.drain_pending_submits(&mut queue);
+            }
+            assert!(state.in_flight_drafts.len() <= 2);
+        }
+        type_text(&mut state, "er");
+        state.drain_pending_submits(&mut queue);
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].values["neg"], text("darker"));
+        assert_eq!(state.in_flight_drafts.len(), 1);
+        assert_eq!(in_flight(&state, queue[0].seq), ["neg"]);
+    }
+
+    #[test]
+    fn a_replaced_submit_hands_its_other_edits_to_the_newer_one() {
+        let mut state = ControlPanelState::default();
+        state.apply_panel(scoped_v2_panel(), 0, 0);
+        let mut queue = VecDeque::new();
+        for (control_id, value) in [("pole_neg", "moody"), ("pole_pos", "sunny")] {
+            state.set_value(control_id, text(value));
+            state.submit(Some("apply_axes".into()));
+            state.drain_pending_submits(&mut queue);
+        }
+        let [submit] = queue.make_contiguous() else {
+            panic!("one press replaces the other");
+        };
+        assert_eq!(submit.values["pole_neg"], text("moody"));
+        assert_eq!(in_flight(&state, submit.seq), ["pole_neg", "pole_pos"]);
+
+        state.reject_deferred_submit(submit.seq, "No such word".into(), false);
+        assert!(state.in_flight_drafts.is_empty());
+        assert!(state.is_edited("pole_neg") && state.is_edited("pole_pos"));
+    }
+
+    #[test]
+    fn swapping_scoped_drafts_waits_for_the_action_and_takes_typed_text() {
+        let mut state = ControlPanelState::default();
+        state.apply_panel(scoped_v2_panel(), 0, 0);
+        state.focus_text("pole_neg");
+        type_text(&mut state, "er");
+        let swap = ("swap_poles", ControlAction::LocalAction);
+        click(&mut state, Some(swap));
+        assert!(state.take_pending_submit().is_none());
+        assert_eq!(state.value("pole_neg"), Some(&text("bright")));
+        assert_eq!(state.value("pole_pos"), Some(&text("darker")));
+        assert_eq!(state.staged_count("apply_axes"), 2);
+    }
+
+    #[test]
+    fn the_idle_system_commits_on_the_frame_clock() {
+        use std::time::Duration;
+
+        let mut state = live_state("blur_or_idle");
+        state.focus_text("neg");
+        type_text(&mut state, "er");
+        let mut app = App::new();
+        app.insert_resource(state)
+            .init_resource::<Time>()
+            .add_systems(Update, tick_control_text_idle);
+        let mut frames = 0;
+        let submit = loop {
+            app.world_mut()
+                .resource_mut::<Time>()
+                .advance_by(Duration::from_millis(100));
+            app.update();
+            frames += 1;
+            let mut state = app.world_mut().resource_mut::<ControlPanelState>();
+            if let Some(submit) = state.take_pending_submit() {
+                break submit;
+            }
+            assert!(frames < 20, "the pause never ended");
+        };
+        assert_eq!(frames, 6);
+        assert_eq!(submit.values["neg"], text("darker"));
     }
 
     #[test]
@@ -4865,6 +5964,7 @@ mod tests {
                 prefix: None,
                 clearable: true,
                 submit_on_enter: true,
+                commit_mode: Default::default(),
                 detail: None,
                 submit_action: None,
                 persist: Default::default(),
@@ -4875,6 +5975,160 @@ mod tests {
         assert_eq!(
             control_widget_text(&state, "text_instruction", ControlTextRole::Placeholder),
             placeholder
+        );
+    }
+
+    #[test]
+    fn rejected_mixed_swap_drafts_survive_an_unrelated_submit() {
+        let mut state = ControlPanelState::default();
+        let panel: ControlPanel = serde_json::from_value(serde_json::json!({
+            "revision": 1,
+            "widgets": [{
+                "kind": "sections",
+                "id": "root",
+                "sections": [{
+                    "id": "axes",
+                    "label": "Axes",
+                    "children": [
+                        { "kind": "text", "id": "neg", "label": "Neg", "value": "a", "submits": true },
+                        { "kind": "text", "id": "pos", "label": "Pos", "value": "b", "submits": false },
+                        { "kind": "local_action", "id": "swap", "label": "Swap",
+                          "action": { "kind": "swap_values", "first": "neg", "second": "pos" } },
+                        { "kind": "select", "id": "source", "label": "Source", "value": "text",
+                          "options": [
+                            { "value": "text", "label": "Text" },
+                            { "value": "pc:0", "label": "PC1" }
+                          ], "submits": true }
+                    ]
+                }]
+            }]
+        }))
+        .unwrap();
+        state.apply_panel(panel, 0, 0);
+        state.apply_local_action("swap");
+        let swap = state.take_pending_submit().expect("swap submitted");
+        state.reject_deferred_submit(swap.seq, "rejected".into(), false);
+        assert_eq!(state.value("neg"), Some(&ControlValue::Text("b".into())));
+        assert_eq!(state.value("pos"), Some(&ControlValue::Text("a".into())));
+
+        // An unrelated immediate submit must not swallow or clear either restored draft.
+        state.set_value("source", ControlValue::Text("pc:0".into()));
+        let source = state.take_pending_submit().expect("source submitted");
+        state.acknowledge_submit(source.seq);
+        assert_eq!(state.value("neg"), Some(&ControlValue::Text("b".into())));
+        assert_eq!(state.value("pos"), Some(&ControlValue::Text("a".into())));
+    }
+
+    #[test]
+    fn enter_mode_text_survives_clicking_an_unrelated_submitting_control() {
+        let mut state = ControlPanelState::default();
+        let panel: ControlPanel = serde_json::from_value(serde_json::json!({
+            "revision": 1,
+            "widgets": [{
+                "kind": "sections",
+                "id": "root",
+                "sections": [{
+                    "id": "search",
+                    "label": "Search",
+                    "submit_action": "apply_search",
+                    "children": [
+                        { "kind": "text", "id": "query", "label": "Query", "value": "",
+                          "submits": false, "submit_on_enter": true, "commit_mode": "enter" },
+                        { "kind": "button", "id": "apply_search", "label": "Apply", "submits": true },
+                        { "kind": "select", "id": "mode", "label": "Mode", "value": "highlight",
+                          "options": [
+                            { "value": "highlight", "label": "Highlight" },
+                            { "value": "filter", "label": "Filter" }
+                          ], "submits": true }
+                    ]
+                }]
+            }]
+        }))
+        .unwrap();
+        state.apply_panel(panel, 0, 0);
+        state.focus_text("query");
+        for ch in "sunset".chars() {
+            state.push_filter_char(ch);
+        }
+        state.set_value("mode", ControlValue::Text("filter".into()));
+        let _ = state.take_pending_submit().expect("mode submitted");
+        assert_eq!(state.focus(), &FocusOwner::TextField("query".into()));
+        assert_eq!(state.display_value("query"), "sunset_");
+    }
+
+    #[test]
+    fn clear_drafts_rejection_rebases_rejected_trailing_whitespace() {
+        let mut state = ControlPanelState::default();
+        let panel: ControlPanel = serde_json::from_value(serde_json::json!({
+            "revision": 1,
+            "widgets": [{
+                "kind": "sections",
+                "id": "root",
+                "sections": [{
+                    "id": "axes",
+                    "label": "Axes",
+                    "children": [
+                        { "kind": "text", "id": "neg", "label": "Neg", "value": "dark",
+                          "submits": true, "commit_mode": "keypress" }
+                    ]
+                }]
+            }]
+        }))
+        .unwrap();
+        state.apply_panel(panel, 0, 0);
+        state.focus_text("neg");
+        state.push_filter_char(' ');
+        let submit = state.take_pending_submit().expect("space submitted");
+        assert_eq!(state.display_value("neg"), "dark _");
+        state.reject_deferred_submit(submit.seq, "invalid".into(), true);
+        assert_eq!(state.display_value("neg"), "dark_");
+    }
+
+    #[test]
+    fn refresh_queued_submit_drops_earlier_rejected_value() {
+        let mut state = ControlPanelState::default();
+        let panel: ControlPanel = serde_json::from_value(serde_json::json!({
+            "revision": 1,
+            "widgets": [{
+                "kind": "sections",
+                "id": "root",
+                "sections": [{
+                    "id": "axes",
+                    "label": "Axes",
+                    "children": [
+                        { "kind": "text", "id": "a", "label": "A", "value": "", "submits": true, "commit_mode": "blur" },
+                        { "kind": "text", "id": "b", "label": "B", "value": "left", "submits": true, "commit_mode": "blur" },
+                        { "kind": "text", "id": "c", "label": "C", "value": "right", "submits": true, "commit_mode": "blur" },
+                        { "kind": "local_action", "id": "swap", "label": "Swap",
+                          "action": { "kind": "swap_values", "first": "b", "second": "c" } }
+                    ]
+                }]
+            }]
+        }))
+        .unwrap();
+        state.apply_panel(panel, 0, 0);
+        state.focus_text("a");
+        state.push_filter_char('x');
+        state.blur_text();
+        let first = state.take_pending_submit().expect("first submitted");
+        state.apply_local_action("swap");
+        let mut swap = state.take_pending_submit().expect("swap queued");
+        assert_eq!(swap.values.get("a"), Some(&ControlValue::Text("x".into())));
+
+        // First submit fails/rejects before the stateless loader sends `swap`.
+        state.reject_submit(first.seq, "bad a", false);
+        state.refresh_queued_submit(&mut swap);
+        assert_eq!(
+            swap.values.get("a"),
+            Some(&ControlValue::Text(String::new()))
+        );
+        assert_eq!(
+            swap.values.get("b"),
+            Some(&ControlValue::Text("right".into()))
+        );
+        assert_eq!(
+            swap.values.get("c"),
+            Some(&ControlValue::Text("left".into()))
         );
     }
 }

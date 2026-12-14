@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{json, Value};
 use spatial_api::{
     structural_revision, ControlPanel, ControlSection, ControlValue, ControlValues, ControlWidget,
-    PluginStatus, WidgetAccent,
+    LocalActionKind, PluginStatus, WidgetAccent,
 };
 use spatial_plugin_protocol::panel_ast::{
     compose_plugin_sections, PluginSectionInput, PluginSectionStatus,
@@ -40,6 +40,8 @@ impl Panel {
         panel
     }
 
+    /// The section holding the control `activated`, and the ids of the values
+    /// its submit applies. A swap applies exactly the two it exchanges.
     pub fn submit_scope(&self, activated: &str) -> Option<(&str, BTreeSet<String>)> {
         let [ControlWidget::Sections { sections, .. }] = &self.typed.widgets[..] else {
             return None;
@@ -52,11 +54,15 @@ impl Panel {
                 }],
                 ..Default::default()
             };
-            if section_panel
-                .walk()
-                .iter()
-                .any(|(widget, _)| widget.id() == activated)
-            {
+            if let Some(widget) = section_panel.find(activated) {
+                if let ControlWidget::LocalAction {
+                    action: LocalActionKind::SwapValues { first, second },
+                    ..
+                } = widget
+                {
+                    let values = BTreeSet::from([first.clone(), second.clone()]);
+                    return Some((&section.id, values));
+                }
                 let values = section_panel
                     .walk_with_scope()
                     .into_iter()

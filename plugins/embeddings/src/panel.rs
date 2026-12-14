@@ -1,27 +1,40 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{json, Value};
 use spatial_pca::PcaFrame;
 use spatial_sdk::api::{
-    structural_revision, ControlPanel, ControlValue, ControlValues, PanelLayoutHint,
+    structural_revision, ControlPanel, ControlValue, ControlValues, PanelLayoutHint, TextCommitMode,
 };
 
 use crate::manifold::Fitting;
 use crate::spaces::{SpaceMix, StoredSpace};
 
-const MODES: [(&str, &str); 5] = [
-    ("tsne_3d", "t-SNE 3D"),
-    ("umap_3d", "UMAP 3D"),
-    ("pacmap_3d", "PaCMAP 3D"),
-    ("pca_3d", "PCA 3D"),
-    ("text_axes", "Text Axes"),
+const DIMENSIONS: [(&str, &str); 3] = [("1d", "1D"), ("2d", "2D"), ("3d", "3D")];
+const SAMPLERS: [(&str, &str); 4] = [
+    ("tsne", "t-SNE"),
+    ("umap", "UMAP"),
+    ("pacmap", "PaCMAP"),
+    ("pca", "PCA"),
 ];
-const PLANES: [(&str, &str); 4] = [
-    ("none", "Independent"),
-    ("tsne_2d", "t-SNE 2D (X, Y)"),
-    ("umap_2d", "UMAP 2D (X, Y)"),
-    ("pacmap_2d", "PaCMAP 2D (X, Y)"),
+const APPLY_MODES: [(TextCommitMode, &str); 4] = [
+    (TextCommitMode::BlurOrIdle, "On leave or idle"),
+    (TextCommitMode::Blur, "On leaving field"),
+    (TextCommitMode::Keypress, "On keypress"),
+    (TextCommitMode::Enter, "On Enter only"),
 ];
+
+pub(crate) fn axis_apply_mode(values: &ControlValues) -> anyhow::Result<TextCommitMode> {
+    let value = read(values, "axis_apply_mode");
+    if value.is_empty() {
+        return Ok(TextCommitMode::BlurOrIdle);
+    }
+    APPLY_MODES
+        .iter()
+        .find(|(mode, _)| mode.as_wire_str() == value)
+        .map(|(mode, _)| *mode)
+        .ok_or_else(|| anyhow::anyhow!("Unknown axis apply mode '{value}'."))
+}
+
 const SEARCH_MODES: [(&str, &str); 3] = [
     ("highlight", "Highlight"),
     ("filter", "Filter"),
@@ -34,70 +47,12 @@ const MIXED_SPACES: &str = "mix";
 /// The ID of the readout of a running fit, before the number of the fit.
 pub(crate) const FITTING: &str = "fitting_";
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum Mode {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Sampler {
     Tsne,
     Umap,
     Pacmap,
     Pca,
-    Text,
-}
-
-/// Optional 2D manifold filling the X/Y plane inside `Text Axes`, leaving Z
-/// free for a custom Text, Examples, or PC axis.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub(crate) enum PlaneMode {
-    #[default]
-    None,
-    Tsne2d,
-    Umap2d,
-    Pacmap2d,
-}
-
-impl PlaneMode {
-    pub fn manifold_method(self) -> Option<&'static str> {
-        match self {
-            Self::None => None,
-            Self::Tsne2d => Some("tsne_2d"),
-            Self::Umap2d => Some("umap_2d"),
-            Self::Pacmap2d => Some("pacmap_2d"),
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::None => "",
-            Self::Tsne2d => "t-SNE 2D",
-            Self::Umap2d => "UMAP 2D",
-            Self::Pacmap2d => "PaCMAP 2D",
-        }
-    }
-
-    pub fn axis_labels(self) -> Option<[&'static str; 2]> {
-        match self {
-            Self::None => None,
-            Self::Tsne2d => Some(["t-SNE 1", "t-SNE 2"]),
-            Self::Umap2d => Some(["UMAP 1", "UMAP 2"]),
-            Self::Pacmap2d => Some(["PaCMAP 1", "PaCMAP 2"]),
-        }
-    }
-
-    pub fn min_items(self) -> usize {
-        if self == Self::Pacmap2d {
-            8
-        } else {
-            4
-        }
-    }
-
-    fn neighborhood(self) -> Option<Neighborhood> {
-        match self {
-            Self::None => None,
-            Self::Tsne2d => Mode::Tsne.neighborhood(),
-            Self::Umap2d => Mode::Umap.neighborhood(),
-            Self::Pacmap2d => Mode::Pacmap.neighborhood(),
-        }
-    }
 }
 
 /// The neighborhood size of a fitted layout: its control, label, default,
@@ -109,10 +64,9 @@ struct Neighborhood {
     range: [f64; 2],
 }
 
-impl Mode {
-    /// The daemon's name for a layout that it fits.
-    pub fn manifold_method(self) -> Option<&'static str> {
-        matches!(self, Self::Tsne | Self::Umap | Self::Pacmap).then(|| MODES[self as usize].0)
+impl Sampler {
+    pub fn label(self) -> &'static str {
+        SAMPLERS[self as usize].1
     }
 
     /// The smallest catalog that the daemon can lay out.
@@ -129,7 +83,7 @@ impl Mode {
             Self::Tsne => ("tsne_perplexity", "Perplexity", 30.0, [2.0, 100.0]),
             Self::Umap => ("umap_neighbors", "Neighbors", 40.0, [2.0, 200.0]),
             Self::Pacmap => ("pacmap_neighbors", "Neighbors", 15.0, [2.0, 100.0]),
-            Self::Pca | Self::Text => return None,
+            Self::Pca => return None,
         };
         Some(Neighborhood {
             id,
@@ -218,14 +172,28 @@ pub(crate) enum SearchMode {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Axis {
-    Pc(Option<usize>),
+    Pc(usize),
     Text { negative: String, positive: String },
     Exemplar { negative: String, positive: String },
 }
 
+impl Axis {
+    pub fn is_blank(&self) -> bool {
+        match self {
+            Self::Text { negative, positive } | Self::Exemplar { negative, positive } => {
+                negative.is_empty() && positive.is_empty()
+            }
+            Self::Pc(_) => false,
+        }
+    }
+}
+
 pub(crate) struct Controls {
-    pub mode: Mode,
-    pub plane: PlaneMode,
+    pub sampler: Sampler,
+    pub dimensions: usize,
+    pub axis_apply_mode: TextCommitMode,
+    pub place: bool,
+    /// Preserve the user's sources even when the sampler fills their blank poles.
     pub axes: [Axis; 3],
     pub scale: f64,
     pub even_grid: bool,
@@ -296,40 +264,102 @@ pub(crate) fn flag(values: &ControlValues, id: &str, default: bool) -> bool {
     values.get(id).map_or(default, ControlValue::as_bool)
 }
 
+/// Number of leading axes whose pole and source fields the old layout hid.
+fn hidden_legacy_axes(values: &ControlValues) -> usize {
+    if values.contains_key("sampler") {
+        return 0;
+    }
+    match read_legacy(values, "mode", "layout").as_str() {
+        "" | "text_axes" => match read(values, "text_plane").as_str() {
+            "" | "none" => 0,
+            _ => 2,
+        },
+        _ => 3,
+    }
+}
+
+/// The host can replay saved fields over the blank panel returned by migration.
+/// Keep ignoring those exact values until an edit makes them intentional.
+pub(crate) fn suppress_legacy_controls(
+    values: &mut ControlValues,
+    activated: Option<&str>,
+    suppressed: &mut BTreeMap<String, String>,
+) {
+    fn axis_field(key: &str) -> Option<(&str, &str)> {
+        let (letter, part) = key
+            .strip_prefix("text_axis_")
+            .unwrap_or(key)
+            .split_once('_')?;
+        (matches!(letter, "x" | "y" | "z") && matches!(part, "neg" | "pos" | "source" | "swap"))
+            .then_some((letter, part))
+    }
+
+    let hidden = hidden_legacy_axes(values);
+    if hidden != 0 {
+        for (key, value) in values.iter() {
+            let Some((letter, "neg" | "pos" | "source")) = axis_field(key) else {
+                continue;
+            };
+            if AXES[..hidden].iter().any(|&(axis, _, _)| axis == letter) {
+                let value = value.as_text();
+                if !value.is_empty() {
+                    suppressed.insert(key.clone(), value);
+                }
+            }
+        }
+    }
+    let edited = activated.and_then(axis_field).map(|(letter, _)| letter);
+    suppressed.retain(|key, saved| {
+        if edited.is_some() && axis_field(key).map(|(letter, _)| letter) == edited {
+            return false;
+        }
+        if let Some(value) = values.get(key) {
+            if value.as_text() != *saved {
+                return false;
+            }
+            values.remove(key);
+        }
+        true
+    });
+}
+
 impl Controls {
     pub fn read(values: &ControlValues, frame: Option<&PcaFrame>, backend: &Backend) -> Self {
         let mut error = None;
-        let fitted = |mode| {
-            if backend.fits_manifolds {
-                mode
-            } else {
-                Mode::Pca
-            }
-        };
-        let mode = match read_legacy(values, "mode", "layout").as_str() {
-            "" | "tsne_3d" => fitted(Mode::Tsne),
-            "umap_3d" => fitted(Mode::Umap),
-            "pacmap_3d" => fitted(Mode::Pacmap),
-            "pca_3d" | "pick_components" => Mode::Pca,
-            "text_axes" => Mode::Text,
+        let dimensions = match read(values, "dimensions").as_str() {
+            "1d" => 1,
+            "2d" => 2,
+            "" | "3d" => 3,
             other => {
-                error = Some(format!("Unknown layout '{other}'."));
-                Mode::Pca
+                error = Some(format!("Unknown dimensions '{other}'."));
+                3
             }
         };
-        let plane = if mode == Mode::Text && backend.fits_manifolds_2d {
-            match read(values, "text_plane").as_str() {
-                "" | "none" => PlaneMode::None,
-                "tsne_2d" => PlaneMode::Tsne2d,
-                "umap_2d" => PlaneMode::Umap2d,
-                "pacmap_2d" => PlaneMode::Pacmap2d,
-                other => {
-                    error.get_or_insert_with(|| format!("Unknown 2D plane '{other}'."));
-                    PlaneMode::None
-                }
-            }
+        let legacy = !values.contains_key("sampler");
+        let mode = read_legacy(values, "mode", "layout");
+        let hidden = hidden_legacy_axes(values);
+        let legacy_plane = hidden == 2;
+        let choice = if !legacy {
+            read(values, "sampler")
+        } else if legacy_plane {
+            read(values, "text_plane")
         } else {
-            PlaneMode::None
+            mode.clone()
+        };
+        let sampler = match choice.as_str() {
+            "" | "tsne" | "tsne_3d" | "tsne_2d" | "text_axes" => Sampler::Tsne,
+            "umap" | "umap_3d" | "umap_2d" => Sampler::Umap,
+            "pacmap" | "pacmap_3d" | "pacmap_2d" => Sampler::Pacmap,
+            "pca" | "pca_3d" | "pick_components" => Sampler::Pca,
+            other => {
+                error.get_or_insert_with(|| format!("Unknown sampler '{other}'."));
+                Sampler::Pca
+            }
+        };
+        let sampler = if backend.fits_manifolds {
+            sampler
+        } else {
+            Sampler::Pca
         };
         let search_mode = match read(values, "search_mode").as_str() {
             "" | "highlight" => SearchMode::Highlight,
@@ -341,73 +371,70 @@ impl Controls {
             }
         };
         let retained = frame.map_or(0, |frame| frame.explained_variance_ratio.len());
-        let axes = std::array::from_fn(|axis| {
+        let axes: [Axis; 3] = std::array::from_fn(|axis| {
             let (letter, name, _) = AXES[axis];
-            match mode {
-                Mode::Tsne | Mode::Umap | Mode::Pacmap => {
-                    Axis::Pc((axis < retained).then_some(axis))
-                }
-                Mode::Pca => {
-                    let selected =
-                        read_legacy(values, &format!("pc_{letter}"), &format!("{letter}_pc"));
-                    let parsed = selected.parse::<usize>().ok();
-                    if selected.is_empty() || parsed == Some(axis) {
-                        Axis::Pc((axis < retained).then_some(axis))
-                    } else if let Some(index) = parsed.filter(|&index| index < retained) {
-                        Axis::Pc(Some(index))
-                    } else {
-                        if retained > 0 {
-                            error.get_or_insert_with(|| {
-                                format!("Unavailable {name} component '{selected}'.")
-                            });
+            let blank = || Axis::Text {
+                negative: String::new(),
+                positive: String::new(),
+            };
+            if axis >= dimensions || (legacy_plane && axis < 2) {
+                return blank();
+            }
+            let field = |part| {
+                read_legacy(
+                    values,
+                    &format!("text_axis_{letter}_{part}"),
+                    &format!("{letter}_{part}"),
+                )
+            };
+            let source = field("source");
+            if legacy
+                && (matches!(mode.as_str(), "pca_3d" | "pick_components")
+                    || (mode.is_empty() && source.is_empty() && !legacy_plane))
+            {
+                let selected =
+                    read_legacy(values, &format!("pc_{letter}"), &format!("{letter}_pc"));
+                if !selected.is_empty() {
+                    if let Ok(index) = selected.parse::<usize>() {
+                        if index < retained || index == axis || retained == 0 {
+                            return Axis::Pc(index);
                         }
-                        Axis::Pc((axis < retained).then_some(axis))
                     }
-                }
-                Mode::Text if plane != PlaneMode::None && axis < 2 => {
-                    Axis::Pc((axis < retained).then_some(axis))
-                }
-                Mode::Text => {
-                    let axis_id = format!("text_axis_{letter}");
-                    let source = read_legacy(
-                        values,
-                        &format!("{axis_id}_source"),
-                        &format!("{letter}_source"),
-                    );
-                    if let Some(index) = source
-                        .strip_prefix("pc:")
-                        .and_then(|index| index.parse::<usize>().ok())
-                    {
-                        if index < retained {
-                            return Axis::Pc(Some(index));
-                        }
-                        if retained > 0 {
-                            error.get_or_insert_with(|| {
-                                format!("Unavailable {name} source '{source}'.")
-                            });
-                        }
-                    } else if !matches!(source.as_str(), "" | "text" | "exemplar") {
-                        error.get_or_insert_with(|| {
-                            format!("Unavailable {name} source '{source}'.")
-                        });
-                    }
-                    let [negative, positive] = ["neg", "pos"].map(|pole| {
-                        read_legacy(
-                            values,
-                            &format!("{axis_id}_{pole}"),
-                            &format!("{letter}_{pole}"),
-                        )
-                        .trim()
-                        .to_owned()
+                    error.get_or_insert_with(|| {
+                        format!("Unavailable {name} component '{selected}'.")
                     });
-                    if source == "exemplar" {
-                        Axis::Exemplar { negative, positive }
-                    } else {
-                        Axis::Text { negative, positive }
-                    }
                 }
             }
+            // Older layouts hid the other mode's controls without clearing them.
+            if hidden == 3 {
+                return blank();
+            }
+            if let Some(index) = source
+                .strip_prefix("pc:")
+                .and_then(|s| s.parse::<usize>().ok())
+            {
+                if retained > 0 && index >= retained {
+                    error.get_or_insert_with(|| format!("Unavailable {name} source '{source}'."));
+                }
+                return Axis::Pc(index);
+            }
+            if !matches!(source.as_str(), "" | "text" | "exemplar") {
+                error.get_or_insert_with(|| format!("Unavailable {name} source '{source}'."));
+            }
+            let [negative, positive] = ["neg", "pos"].map(|part| field(part).trim().to_owned());
+            if source == "exemplar" {
+                Axis::Exemplar { negative, positive }
+            } else {
+                Axis::Text { negative, positive }
+            }
         });
+        // A saved plane without a third source used to be flat.
+        let dimensions = if legacy_plane && !values.contains_key("dimensions") && axes[2].is_blank()
+        {
+            2
+        } else {
+            dimensions
+        };
         let top_k_id = if values.contains_key("top_k") {
             "top_k"
         } else {
@@ -422,15 +449,19 @@ impl Controls {
             Ok(mix) => (mix, None),
             Err(error) => (None, Some(error)),
         };
-        let instruction = if mode == Mode::Text && backend.takes_instructions {
+        let instruction = if backend.takes_instructions
+            && axes[..dimensions]
+                .iter()
+                .any(|axis| matches!(axis, Axis::Text { .. }))
+        {
             read(values, "text_instruction").trim().to_owned()
         } else {
             String::new()
         };
-        let active_neighborhood = mode
-            .neighborhood()
-            .or_else(|| (mode == Mode::Text).then(|| plane.neighborhood()).flatten());
+        let query = query(values);
         Self {
+            place: search_mode == SearchMode::Place && !query.is_empty(),
+            axis_apply_mode: TextCommitMode::BlurOrIdle,
             mix,
             mix_error,
             notes: Vec::new(),
@@ -444,19 +475,19 @@ impl Controls {
                 .iter()
                 .map(|space| space_weight(values, &space.id))
                 .collect(),
-            neighborhood: active_neighborhood.map_or(0.0, |size| {
+            neighborhood: sampler.neighborhood().map_or(0.0, |size| {
                 let [min, max] = size.range;
                 number(values, size.id, size.default, min, max).round()
             }),
             backend: backend.clone(),
-            mode,
-            plane,
+            dimensions,
+            sampler,
             axes,
-            scale: number(values, "scale", 1.0, 0.1, 10.0),
+            scale: number(values, "scale", 1.0, 0.1, 60.0),
             even_grid: flag(values, "even_grid", true),
             balance_media: flag(values, "balance_media", true),
             has_mixed_media: false,
-            query: query(values),
+            query,
             search_mode,
             threshold: number(values, "threshold", 0.0, 0.0, 1.0) as f32,
             top_k: number(values, top_k_id, 25.0, 1.0, 500.0).round() as usize,
@@ -464,93 +495,90 @@ impl Controls {
         }
     }
 
-    /// The daemon manifold method currently requested (3D mode or 2D plane in Text Axes).
+    pub fn active_axes(&self) -> &[Axis] {
+        &self.axes[..self.dimensions.min(if self.place { 2 } else { 3 })]
+    }
+
+    pub fn blank_axes(&self) -> impl Iterator<Item = usize> + '_ {
+        self.active_axes()
+            .iter()
+            .enumerate()
+            .filter_map(|(i, axis)| axis.is_blank().then_some(i))
+    }
+
     pub fn active_manifold_method(&self) -> Option<&'static str> {
-        self.mode.manifold_method().or_else(|| {
-            (self.mode == Mode::Text)
-                .then(|| self.plane.manifold_method())
-                .flatten()
-        })
-    }
-
-    pub fn active_manifold_label(&self) -> &'static str {
-        if self.mode == Mode::Text && self.plane != PlaneMode::None {
-            self.plane.label()
-        } else {
-            self.mode_label()
+        let count = self.blank_axes().count();
+        if count == 0 {
+            return None;
+        }
+        // A single slot uses the first coordinate of the smallest supported fit.
+        match (self.sampler, count < 3 && self.backend.fits_manifolds_2d) {
+            (Sampler::Tsne, true) => Some("tsne_2d"),
+            (Sampler::Tsne, false) => Some("tsne_3d"),
+            (Sampler::Umap, true) => Some("umap_2d"),
+            (Sampler::Umap, false) => Some("umap_3d"),
+            (Sampler::Pacmap, true) => Some("pacmap_2d"),
+            (Sampler::Pacmap, false) => Some("pacmap_3d"),
+            (Sampler::Pca, _) => None,
         }
     }
 
-    pub fn active_manifold_min_items(&self) -> usize {
-        if self.mode == Mode::Text && self.plane != PlaneMode::None {
-            self.plane.min_items()
-        } else {
-            self.mode.min_items()
+    pub fn manifold_slots(&self) -> [Option<u8>; 3] {
+        let mut slots = [None; 3];
+        if self.shows_manifold {
+            for (coord, axis) in self.blank_axes().enumerate() {
+                slots[axis] = Some(coord as u8);
+            }
         }
+        slots
     }
 
-    fn active_neighborhood(&self) -> Option<Neighborhood> {
-        self.mode.neighborhood().or_else(|| {
-            (self.mode == Mode::Text)
-                .then(|| self.plane.neighborhood())
-                .flatten()
-        })
+    /// Explicit selections reserve their components before any blank slot is filled.
+    pub fn components(&self, retained: usize) -> [Option<usize>; 3] {
+        let mut components = [None; 3];
+        for (axis, source) in self.active_axes().iter().enumerate() {
+            if let Axis::Pc(pc) = source {
+                components[axis] = (*pc < retained).then_some(*pc);
+            }
+        }
+        if !self.shows_manifold {
+            let explicit = components;
+            let mut free = (0..retained).filter(|pc| !explicit.contains(&Some(*pc)));
+            for axis in self.blank_axes() {
+                components[axis] = free.next();
+            }
+        }
+        components
     }
 
-    /// Whether the current layout uses any PCA axis (or PCA stand-in while a
-    /// manifold is fitting).
     pub fn uses_pca(&self) -> bool {
-        match self.mode {
-            Mode::Pca => true,
-            Mode::Tsne | Mode::Umap | Mode::Pacmap => !self.shows_manifold,
-            Mode::Text => {
-                (self.plane != PlaneMode::None && !self.shows_manifold)
-                    || self.axes.iter().enumerate().any(|(axis, spec)| {
-                        !(self.plane != PlaneMode::None && axis < 2) && matches!(spec, Axis::Pc(_))
-                    })
-            }
-        }
+        self.active_axes()
+            .iter()
+            .any(|axis| matches!(axis, Axis::Pc(_)) || (!self.shows_manifold && axis.is_blank()))
     }
 
-    /// The parameters of a fitted layout.
+    pub fn has_custom_poles(&self) -> bool {
+        self.active_axes()
+            .iter()
+            .any(|axis| !matches!(axis, Axis::Pc(_)) && !axis.is_blank())
+    }
+
     pub fn manifold_params(&self) -> Value {
-        match (self.mode, self.plane) {
-            (Mode::Tsne, _) | (Mode::Text, PlaneMode::Tsne2d) => {
-                json!({ "perplexity": self.neighborhood })
-            }
-            (Mode::Umap, _) | (Mode::Text, PlaneMode::Umap2d) => {
-                json!({ "n_neighbors": self.neighborhood as u32, "min_dist": 0.25 })
-            }
-            (Mode::Pacmap, _) | (Mode::Text, PlaneMode::Pacmap2d) => {
-                json!({ "n_neighbors": self.neighborhood as u32 })
-            }
-            (Mode::Pca, _) | (Mode::Text, PlaneMode::None) => Value::Null,
+        match self.sampler {
+            Sampler::Tsne => json!({ "perplexity": self.neighborhood }),
+            Sampler::Umap => json!({ "n_neighbors": self.neighborhood as u32, "min_dist": 0.25 }),
+            Sampler::Pacmap => json!({ "n_neighbors": self.neighborhood as u32 }),
+            Sampler::Pca => Value::Null,
         }
     }
 
-    pub fn text_axis_prompts(&self, values: &ControlValues, place: bool) -> [Vec<String>; 2] {
+    pub fn text_axis_prompts(&self) -> [Vec<String>; 2] {
         let mut native = BTreeSet::new();
         let mut cosine = BTreeSet::new();
-        for (axis_index, ((letter, _, _), axis)) in AXES
-            .into_iter()
-            .zip(&self.axes)
-            .take(if place { 2 } else { 3 })
-            .enumerate()
-        {
-            if self.mode == Mode::Text && self.plane != PlaneMode::None && axis_index < 2 {
-                continue;
-            }
+        for axis in self.active_axes() {
             let Axis::Text { negative, positive } = axis else {
                 continue;
             };
-            let source = read_legacy(
-                values,
-                &format!("text_axis_{letter}_source"),
-                &format!("{letter}_source"),
-            );
-            if source.starts_with("pc:") {
-                continue;
-            }
             match (negative.is_empty(), positive.is_empty()) {
                 (false, false) => cosine.extend([negative.clone(), positive.clone()]),
                 (false, true) => {
@@ -565,81 +593,25 @@ impl Controls {
         [native.into_iter().collect(), cosine.into_iter().collect()]
     }
 
-    pub fn projection_values(&self, values: &ControlValues) -> Vec<String> {
-        let mut projection = Vec::new();
-        for (axis_index, (letter, _, _)) in AXES.into_iter().enumerate() {
-            match self.mode {
-                Mode::Tsne | Mode::Umap | Mode::Pacmap => {
-                    projection.push(self.manifold_params().to_string());
-                    break;
-                }
-                Mode::Pca => {
-                    for axis in &self.axes {
-                        match axis {
-                            Axis::Pc(Some(index)) => projection.push(index.to_string()),
-                            _ => projection.push(String::new()),
-                        }
-                    }
-                    break;
-                }
-                Mode::Text => {
-                    if self.plane != PlaneMode::None && axis_index < 2 {
-                        if axis_index == 0 {
-                            projection.push(PLANES[self.plane as usize].0.into());
-                            projection.push(self.manifold_params().to_string());
-                        }
-                        continue;
-                    }
-                    let read_axis = |part| {
-                        read_legacy(
-                            values,
-                            &format!("text_axis_{letter}_{part}"),
-                            &format!("{letter}_{part}"),
-                        )
-                    };
-                    let source = read_axis("source");
-                    if source.starts_with("pc:") {
-                        projection.push(source);
-                    } else {
-                        let source = if source == "exemplar" {
-                            source
-                        } else {
-                            "text".into()
-                        };
-                        projection.extend([
-                            source,
-                            read_axis("neg").trim().to_owned(),
-                            read_axis("pos").trim().to_owned(),
-                        ]);
-                    }
-                }
-            }
-        }
-        if !self.instruction.is_empty() {
-            projection.push(self.instruction.clone());
-        }
-        projection
-    }
-
-    /// The layout that the items are shown in.
-    pub fn label(&self) -> &'static str {
-        if self.mode == Mode::Text && self.plane != PlaneMode::None {
-            return if self.shows_manifold {
-                self.plane.label()
+    pub fn label(&self) -> String {
+        if self.shows_manifold {
+            let suffix = if self.has_custom_poles() {
+                " + Text"
+            } else if self.uses_pca() {
+                " + PCA"
             } else {
-                MODES[Mode::Text as usize].1
+                ""
             };
-        }
-        let shown = if self.mode.manifold_method().is_some() && !self.shows_manifold {
-            Mode::Pca
+            format!(
+                "{} {}D{suffix}",
+                self.sampler.label(),
+                self.blank_axes().count()
+            )
+        } else if self.has_custom_poles() {
+            "Text Axes".into()
         } else {
-            self.mode
-        };
-        MODES[shown as usize].1
-    }
-
-    pub fn mode_label(&self) -> &'static str {
-        MODES[self.mode as usize].1
+            format!("PCA {}D", self.dimensions)
+        }
     }
 
     pub fn sections(
@@ -649,40 +621,111 @@ impl Controls {
         best_hit: Option<&str>,
     ) -> Vec<Value> {
         let pcs = frame.map_or(&[][..], |frame| frame.explained_variance_ratio.as_slice());
-        let modes = if self.backend.fits_manifolds {
-            &MODES[..]
+        let samplers = if self.backend.fits_manifolds {
+            &SAMPLERS[..]
         } else {
-            &MODES[Mode::Pca as usize..]
+            &SAMPLERS[Sampler::Pca as usize..]
         };
         let is_manifold = self.active_manifold_method().is_some();
         let show_refit = is_manifold || self.uses_pca();
-        let mode_widget = json!({
-            "kind": "segmented", "id": "mode", "label": "Layout", "accent": "hardware",
-            "value": MODES[self.mode as usize].0, "options": options(modes),
+        let dimensions_widget = json!({
+            "kind": "segmented", "id": "dimensions", "label": "Dimensions", "accent": "hardware",
+            "value": DIMENSIONS[self.dimensions-1].0, "options": options(&DIMENSIONS),
             "submits": true, "persist": "view"
         });
         let mut widgets = if show_refit {
             vec![json!({
-                "kind": "row", "id": "mode_row", "weights": [1.0, 0.0], "persist": "none",
+                "kind": "row", "id": "dimensions_row", "weights": [1.0, 0.0], "persist": "none",
                 "children": [
-                    mode_widget,
+                    dimensions_widget,
                     { "kind": "button", "id": "refit", "label": if is_manifold { "Refit" } else { "Refit PCA" }, "variant": "ghost",
                       "disabled": frame.is_none() && !is_manifold, "icon": "refresh", "compact": true,
                       "submits": true, "persist": "none" }
                 ]
             })]
         } else {
-            vec![mode_widget]
+            vec![dimensions_widget]
         };
-        widgets.extend(self.notes.iter().map(Note::widget));
-        if self.mode == Mode::Text && self.backend.fits_manifolds_2d {
+        for (((letter, name, accent), axis), note) in AXES
+            .into_iter()
+            .zip(&self.axes)
+            .zip(&self.axis_notes)
+            .take(self.dimensions)
+        {
+            let axis_id = format!("text_axis_{letter}");
+            let mut sources = options(&[("text", "Text"), ("exemplar", "Examples")]);
+            sources.extend(pcs.iter().enumerate().map(|(i, ratio)| {
+                json!({
+                    "value": format!("pc:{i}"), "label": format!("PC{}", i + 1),
+                    "detail": format!("{:.1}%", ratio * 100.0),
+                })
+            }));
+            let negative_id = format!("{axis_id}_neg");
+            let positive_id = format!("{axis_id}_pos");
+            let (value, poles) = match axis {
+                Axis::Pc(index) => (format!("pc:{index}"), None),
+                Axis::Text { negative, positive } => (
+                    "text".into(),
+                    Some((negative, positive, ["Negative pole", "Positive pole"])),
+                ),
+                Axis::Exemplar { negative, positive } => (
+                    "exemplar".into(),
+                    Some((negative, positive, ["Paths or IDs", "Paths or IDs"])),
+                ),
+            };
+            let mut children = Vec::new();
+            if let Some((negative, positive, [negative_hint, positive_hint])) = poles {
+                children.push(json!({
+                    "kind": "row", "id": format!("{axis_id}_poles"),
+                    "weights": [1.0, 0.0, 1.0], "persist": "none",
+                    "children": [
+                        { "kind": "text", "id": negative_id, "label": format!("{name} negative"),
+                          "value": negative, "placeholder": negative_hint, "prefix": "-",
+                          "submits": true, "submit_on_enter": true, "commit_mode": self.axis_apply_mode, "persist": "view" },
+                        { "kind": "local_action", "id": format!("{axis_id}_swap"),
+                          "label": format!("Swap {name} poles"), "icon": "swap", "persist": "none",
+                          "action": { "kind": "swap_values", "first": negative_id, "second": positive_id } },
+                        { "kind": "text", "id": positive_id, "label": format!("{name} positive"),
+                          "value": positive, "placeholder": positive_hint, "prefix": "+",
+                          "submits": true, "submit_on_enter": true, "commit_mode": self.axis_apply_mode, "persist": "view" }
+                    ]
+                }));
+            }
+            let select = json!({
+                "kind": "select", "id": format!("{axis_id}_source"),
+                "label": format!("{name} source"), "value": value, "options": sources,
+                "submits": true, "compact": true, "persist": "view"
+            });
+            children.extend(
+                note.as_ref()
+                    .map(|note| info(&format!("{axis_id}_note"), "Examples", note)),
+            );
             widgets.push(json!({
-                "kind": "select", "id": "text_plane", "label": "2D plane",
-                "value": PLANES[self.plane as usize].0, "options": options(&PLANES),
-                "submits": true, "persist": "view"
+                "kind": "group", "id": format!("{letter}_axis"), "label": format!("{name} Axis"),
+                "style": "card", "accent": accent, "header_widget": select, "children": children,
+                "persist": "none"
             }));
         }
-        if let Some(size) = self.active_neighborhood() {
+        if self.backend.takes_instructions
+            && self.axes[..self.dimensions]
+                .iter()
+                .any(|axis| matches!(axis, Axis::Text { .. }))
+        {
+            widgets.push(json!({
+                "kind": "text", "id": "text_instruction", "label": "Instruction",
+                "value": self.instruction, "placeholder": "How to judge axis prompts",
+                "clearable": true, "submits": true, "submit_on_enter": true, "commit_mode": self.axis_apply_mode, "persist": "view"
+            }));
+        }
+        widgets.push(json!({
+            "kind": "segmented", "id": "sampler", "label": "Sampler",
+            "value": SAMPLERS[self.sampler as usize].0, "options": options(samplers),
+            "submits": true, "persist": "view"
+        }));
+        if let Some(size) = self
+            .active_manifold_method()
+            .and_then(|_| self.sampler.neighborhood())
+        {
             let [min, max] = size.range;
             widgets.push(slider(
                 size.id,
@@ -699,134 +742,18 @@ impl Controls {
             let seconds = fitting.seconds();
             widgets.push(json!({
                 "kind": "slider", "id": format!("{FITTING}{}", fitting.id),
-                "label": format!("Fitting {}", self.active_manifold_label()), "value": seconds,
+                "label": format!("Fitting {}", self.sampler.label()), "value": seconds,
                 "minimum": 0.0, "maximum": seconds.max(60.0).ceil(), "unit": "s",
                 "disabled": true, "submits": true, "persist": "none"
             }));
         }
 
-        for (axis_index, (((letter, name, accent), axis), note)) in AXES
-            .into_iter()
-            .zip(&self.axes)
-            .zip(&self.axis_notes)
-            .enumerate()
-        {
-            if self.mode == Mode::Text && self.plane != PlaneMode::None && axis_index < 2 {
-                continue;
-            }
-            let component_options = |prefix: &str| -> Vec<Value> {
-                pcs.iter()
-                    .enumerate()
-                    .map(|(i, ratio)| {
-                        json!({
-                            "value": format!("{prefix}{i}"),
-                            "label": format!("PC{}", i + 1),
-                            "detail": format!("{:.1}%", ratio * 100.0),
-                        })
-                    })
-                    .collect()
-            };
-            let axis_id = format!("text_axis_{letter}");
-            let (select, mut children) = match (self.mode, axis) {
-                (Mode::Tsne | Mode::Umap | Mode::Pacmap, _) => continue,
-                (Mode::Pca, axis) => {
-                    let current = match axis {
-                        Axis::Pc(Some(index)) => index.to_string(),
-                        _ => String::new(),
-                    };
-                    (
-                        json!({
-                            "kind": "select", "id": format!("pc_{letter}"), "label": format!("{name} component"),
-                            "value": current, "options": component_options(""), "disabled": pcs.is_empty(),
-                            "submits": true, "searchable": true, "compact": true, "persist": "view"
-                        }),
-                        Vec::new(),
-                    )
-                }
-                (Mode::Text, axis) => {
-                    let mut sources = options(&[("text", "Text"), ("exemplar", "Examples")]);
-                    sources.extend(component_options("pc:"));
-                    let negative_id = format!("{axis_id}_neg");
-                    let positive_id = format!("{axis_id}_pos");
-                    let (value, poles) = match axis {
-                        Axis::Pc(Some(index)) => (format!("pc:{index}"), None),
-                        Axis::Text { negative, positive } => (
-                            "text".into(),
-                            Some((negative, positive, ["Negative pole", "Positive pole"])),
-                        ),
-                        Axis::Exemplar { negative, positive } => (
-                            "exemplar".into(),
-                            Some((negative, positive, ["Paths or IDs", "Paths or IDs"])),
-                        ),
-                        Axis::Pc(None) => unreachable!("Text Axes selects a retained PC or poles"),
-                    };
-                    let children = poles
-                        .map(|(negative, positive, [negative_hint, positive_hint])| {
-                            json!({
-                                "kind": "row", "id": format!("{axis_id}_poles"),
-                                "weights": [1.0, 0.0, 1.0], "persist": "none",
-                                "children": [
-                                    { "kind": "text", "id": negative_id, "label": format!("{name} negative"),
-                                      "value": negative, "placeholder": negative_hint, "prefix": "-",
-                                      "submits": false, "submit_on_enter": true, "persist": "view" },
-                                    { "kind": "local_action", "id": format!("{axis_id}_swap"),
-                                      "label": format!("Swap {name} poles"), "icon": "swap", "persist": "none",
-                                      "action": { "kind": "swap_values", "first": negative_id, "second": positive_id } },
-                                    { "kind": "text", "id": positive_id, "label": format!("{name} positive"),
-                                      "value": positive, "placeholder": positive_hint, "prefix": "+",
-                                      "submits": false, "submit_on_enter": true, "persist": "view" }
-                                ]
-                            })
-                        })
-                        .into_iter()
-                        .collect();
-                    (
-                        json!({
-                            "kind": "select", "id": format!("{axis_id}_source"),
-                            "label": format!("{name} source"), "value": value, "options": sources,
-                            "submits": true, "compact": true, "persist": "view"
-                        }),
-                        children,
-                    )
-                }
-            };
-            children.extend(
-                note.as_ref()
-                    .map(|note| info(&format!("{axis_id}_note"), "Examples", note)),
-            );
-            widgets.push(json!({
-                "kind": "group", "id": format!("{letter}_axis"), "label": format!("{name} Axis"),
-                "style": "card", "accent": accent, "header_widget": select, "children": children,
-                "persist": "none"
-            }));
-        }
-        let visible_axes = self.axes.iter().enumerate().filter(|&(axis, _)| {
-            !(self.mode == Mode::Text && self.plane != PlaneMode::None && axis < 2)
-        });
-        let apply_axes = self.mode == Mode::Text
-            && visible_axes
-                .clone()
-                .any(|(_, axis)| matches!(axis, Axis::Text { .. } | Axis::Exemplar { .. }));
-        if self.mode == Mode::Text
-            && self.backend.takes_instructions
-            && visible_axes
-                .clone()
-                .any(|(_, axis)| matches!(axis, Axis::Text { .. }))
-        {
-            widgets.push(json!({
-                "kind": "text", "id": "text_instruction", "label": "Instruction",
-                "value": self.instruction, "placeholder": "How to judge axis prompts",
-                "clearable": true, "submits": false, "submit_on_enter": true, "persist": "view"
-            }));
-        }
-        if apply_axes {
-            widgets.push(button("apply_axes", "Apply axes"));
-        }
+        widgets.extend(self.notes.iter().map(Note::widget));
         widgets.push(slider(
             "scale",
             "Scale",
             self.scale,
-            [0.1, 10.0, 0.1],
+            [0.1, self.scale.max(10.0).ceil().min(60.0), 0.1],
             "view",
         ));
         widgets.push(toggle("even_grid", "Even grid", self.even_grid, "view"));
@@ -859,7 +786,7 @@ impl Controls {
         }
         let mut sections = vec![json!({
             "id": "axes", "label": "Axes", "accent": "hardware",
-            "submit_action": apply_axes.then_some("apply_axes"), "children": widgets
+            "children": widgets
         })];
         sections.extend(self.space_section());
         let mut search = self.search_section(hits);
@@ -996,6 +923,14 @@ pub fn config_panel(settings: &ControlValues) -> ControlPanel {
     let widgets: Vec<_> = serde_json::from_value(json!([{
         "kind": "sections", "id": "embedding_config",
         "sections": [{
+            "id": "layout", "label": "Layout",
+            "children": [{
+                "kind": "select", "id": "axis_apply_mode", "label": "Apply axis edits",
+                "value": axis_apply_mode(settings).unwrap_or(TextCommitMode::BlurOrIdle),
+                "options": options(&APPLY_MODES.map(|(mode, label)| (mode.as_wire_str(), label))),
+                "persist": "none"
+            }]
+        }, {
             "id": "media_index", "label": "Media index",
             "children": [
                 { "kind": "text", "id": "daemon_command", "label": "Daemon command",
@@ -1044,6 +979,70 @@ mod tests {
     use super::*;
 
     #[test]
+    fn legacy_sources_and_poles_are_released_by_edit_or_axis_swap() {
+        for mode in ["tsne_3d", "umap_3d", "pacmap_3d", "pca_3d"] {
+            let mut saved: ControlValues = serde_json::from_value(json!({
+                "layout": mode, "x_source": "exemplar", "text_axis_x_neg": "one",
+                "y_pos": "two", "text_axis_z_source": "pc:2", "z_neg": "three"
+            }))
+            .unwrap();
+            let mut suppressed = BTreeMap::new();
+            suppress_legacy_controls(&mut saved.clone(), None, &mut suppressed);
+            assert_eq!(suppressed.len(), 5);
+            saved.remove("layout");
+            saved.insert("sampler".into(), ControlValue::Text("tsne".into()));
+            saved.insert("y_pos".into(), ControlValue::Text("changed".into()));
+            suppress_legacy_controls(&mut saved, Some("text_axis_x_swap"), &mut suppressed);
+            assert_eq!(read(&saved, "x_source"), "exemplar");
+            assert_eq!(read(&saved, "text_axis_x_neg"), "one");
+            assert_eq!(read(&saved, "y_pos"), "changed");
+            assert!(!saved.contains_key("text_axis_z_source"));
+            assert!(!saved.contains_key("z_neg"));
+            assert_eq!(suppressed.len(), 2);
+        }
+    }
+
+    #[test]
+    fn blank_slots_use_the_smallest_supported_fit_and_skip_reserved_components() {
+        for fits_manifolds_2d in [true, false] {
+            let backend = Backend {
+                fits_manifolds: true,
+                fits_manifolds_2d,
+                ..Backend::default()
+            };
+            for (sampler, method2, method3) in [
+                ("tsne", "tsne_2d", "tsne_3d"),
+                ("umap", "umap_2d", "umap_3d"),
+                ("pacmap", "pacmap_2d", "pacmap_3d"),
+            ] {
+                let mut values = ControlValues::new();
+                values.insert("sampler".into(), ControlValue::Text(sampler.into()));
+                let read = |values: &ControlValues| Controls::read(values, None, &backend);
+                assert_eq!(read(&values).active_manifold_method(), Some(method3));
+                values.insert(
+                    "text_axis_y_source".into(),
+                    ControlValue::Text("pc:0".into()),
+                );
+                values.insert(
+                    "text_axis_z_source".into(),
+                    ControlValue::Text("exemplar".into()),
+                );
+                let mut mixed = read(&values);
+                assert_eq!(mixed.components(3), [Some(1), Some(0), Some(2)]);
+                let method = if fits_manifolds_2d { method2 } else { method3 };
+                assert_eq!(mixed.active_manifold_method(), Some(method));
+                mixed.shows_manifold = true;
+                assert_eq!(mixed.manifold_slots(), [Some(0), None, Some(1)]);
+                assert_eq!(mixed.components(3), [None, Some(0), None]);
+                values.insert("text_axis_z_neg".into(), ControlValue::Text("7".into()));
+                assert_eq!(read(&values).active_manifold_method(), Some(method));
+                values.insert("text_axis_x_pos".into(), ControlValue::Text("sky".into()));
+                assert_eq!(read(&values).active_manifold_method(), None);
+            }
+        }
+    }
+
+    #[test]
     fn one_stored_space_leaves_nothing_to_select() {
         let space = |id: &str| StoredSpace {
             id: id.into(),
@@ -1079,18 +1078,14 @@ mod tests {
         values.insert("mode".into(), ControlValue::Text("pca_3d".into()));
         let default = Controls::read(&values, Some(&frame), &Backend::default());
         assert_eq!(default.error, None);
-        assert!(matches!(default.axes[0], Axis::Pc(Some(0))));
-        assert!(matches!(default.axes[1], Axis::Pc(Some(1))));
-        assert!(matches!(default.axes[2], Axis::Pc(None)));
+        assert_eq!(default.components(2), [Some(0), Some(1), None]);
 
         values.insert("pc_x".into(), ControlValue::Text("0".into()));
         values.insert("pc_y".into(), ControlValue::Text("1".into()));
         values.insert("pc_z".into(), ControlValue::Text("2".into()));
         let echoed = Controls::read(&values, Some(&frame), &Backend::default());
         assert_eq!(echoed.error, None);
-        assert!(matches!(echoed.axes[0], Axis::Pc(Some(0))));
-        assert!(matches!(echoed.axes[1], Axis::Pc(Some(1))));
-        assert!(matches!(echoed.axes[2], Axis::Pc(None)));
+        assert_eq!(echoed.components(2), [Some(0), Some(1), None]);
 
         values.insert("pc_z".into(), ControlValue::Text("5".into()));
         let invalid = Controls::read(&values, Some(&frame), &Backend::default());
@@ -1098,6 +1093,6 @@ mod tests {
             invalid.error.as_deref(),
             Some("Unavailable Z component '5'.")
         );
-        assert!(matches!(invalid.axes[2], Axis::Pc(None)));
+        assert_eq!(invalid.components(2)[2], None);
     }
 }

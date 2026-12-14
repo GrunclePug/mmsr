@@ -462,7 +462,7 @@ fn assert_sections(result: &LayoutProjectResult) -> BTreeMap<String, String> {
     collect_widgets(&json!(result.sections), &mut widgets);
     let typed: Vec<ControlSection> = serde_json::from_value(json!(result.sections)).unwrap();
     assert!(!typed.is_empty());
-    for id in ["mode", "scale", "even_grid"] {
+    for id in ["dimensions", "sampler", "scale", "even_grid"] {
         assert_eq!(widgets[id], "view");
     }
     for id in ["query", "search_mode", "threshold", "top_k"] {
@@ -531,6 +531,7 @@ fn manifest_selects_multimodal_files_and_explicit_stream_fetch() {
         "gpu_contention",
         "auto_index",
         "batch_time_ms",
+        "axis_apply_mode",
     ] {
         assert_eq!(fields[id], ControlPersist::None);
     }
@@ -650,7 +651,11 @@ fn v2_round_trip_preserves_frozen_layout_and_skips_only_matching_digests() {
         false,
     );
     assert_ne!(pick.frame_id, refit.frame_id);
-    for id in ["pc_x", "pc_y", "pc_z"] {
+    for id in [
+        "text_axis_x_source",
+        "text_axis_y_source",
+        "text_axis_z_source",
+    ] {
         assert_eq!(assert_sections(&pick)[id], "view");
     }
     assert!(pick.axis_labels[0].as_deref().unwrap().starts_with("PC2"));
@@ -658,7 +663,7 @@ fn v2_round_trip_preserves_frozen_layout_and_skips_only_matching_digests() {
 
     let text_controls = json!({
         "mode": "text_axes", "text_axis_x_neg": "west", "text_axis_x_pos": "east",
-        "text_axis_y_source": "pc:0", "even_grid": false
+        "text_axis_y_source": "pc:0", "dimensions": "2d", "scale": 1.0, "even_grid": false
     });
     let axes = session.project(9, &[11, 12, 13, 15], text_controls.clone(), false);
     assert_ne!(axes.frame_id, pick.frame_id);
@@ -1680,7 +1685,7 @@ fn place_keeps_the_query_marker_above_every_match() {
     let short = session.project(
         5,
         &ids,
-        json!({"query":"east","search_mode":"place","top_k":5,"even_grid":false,
+        json!({"query":"east","search_mode":"place","top_k":5,"even_grid":false,"dimensions":"1d","scale":1.0,
             "mode":"text_axes","text_axis_x_neg":"west","text_axis_x_pos":"east"}),
         false,
     );
@@ -2720,7 +2725,7 @@ fn native_single_poles_calibrate_unit_scores_and_fall_back_only_when_unsupported
     let native = session.project(
         4,
         &[1, 2],
-        json!({"mode":"text_axes","text_axis_x_pos":"native","text_axis_y_neg":"native","even_grid":false}),
+        json!({"mode":"text_axes","text_axis_x_pos":"native","text_axis_y_neg":"native","even_grid":false,"dimensions":"2d"}),
         false,
     );
     // Scores of 0.25 and 0.5 fill the axis, which a fixed unit range would
@@ -2735,7 +2740,7 @@ fn native_single_poles_calibrate_unit_scores_and_fall_back_only_when_unsupported
     let cached = session.project(
         8,
         &[1, 2],
-        json!({"mode":"text_axes","text_axis_x_pos":"native","text_axis_y_neg":"native","even_grid":false}),
+        json!({"mode":"text_axes","text_axis_x_pos":"native","text_axis_y_neg":"native","even_grid":false,"dimensions":"2d"}),
         false,
     );
     assert_eq!(cached.points[0].position, native.points[0].position);
@@ -4040,5 +4045,43 @@ fn large_lent_gpu_root_runs_continuous_wait_false_streams_incremental_vectors_an
         st.seen_since
     );
     drop(st);
+    session.finish();
+}
+
+#[test]
+fn first_keypress_configuration_probes_the_default_daemon() {
+    // Isolate socket discovery from the other tests running in this process.
+    const CHILD: &str = "EMBEDDINGS_TEST_DEFAULT_SOCKET";
+    if std::env::var_os(CHILD).is_none() {
+        let folder = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "first_keypress_configuration_probes_the_default_daemon",
+            ])
+            .env(CHILD, "1")
+            .env("MEDIA_INDEX_SOCKET", folder.path().join("media.sock"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let socket = PathBuf::from(std::env::var_os("MEDIA_INDEX_SOCKET").unwrap());
+    let (tx, rx) = mpsc::channel();
+    let _daemon = Mock::start(&socket, move |request| {
+        assert_eq!(request["cmd"], "hello");
+        tx.send(()).unwrap();
+        hello_v2()
+    });
+    let mut session = Session::start();
+    session.send_request(
+        2,
+        PLUGIN_CONFIGURE,
+        json!({
+            "config_rev": 1, "settings": {"axis_apply_mode": "keypress"}
+        }),
+    );
+    session.result::<Value>(2);
+    rx.recv_timeout(WAIT).expect("startup probe");
     session.finish();
 }

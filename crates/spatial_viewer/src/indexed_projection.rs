@@ -198,6 +198,7 @@ mod tests {
             point_key: Some(format!("k{index}")),
             path: format!("/m/{index}.png"),
             position: [index as f32, 0.0, 0.0],
+            metric_position: None,
             group: None,
             width: Some(64),
             height: Some(64),

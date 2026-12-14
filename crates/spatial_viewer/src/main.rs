@@ -77,6 +77,7 @@ mod label_font;
 use label_font::load_label_font;
 mod controls_store;
 mod decode_budget;
+mod distance_indicator;
 mod download_folder;
 mod effects;
 mod ffmpeg_pipe;
@@ -733,6 +734,7 @@ fn main() -> Result<()> {
         .add_systems(Update, sources_client::drive_sources)
         .add_systems(Update, media_settings::adopt_saved_settings)
         .add_plugins(FolderWallPlugin)
+        .add_plugins(distance_indicator::DistanceIndicatorPlugin)
         .add_plugins(PointCloudPlugin)
         .add_plugins(video_texture::VideoTexturePlugin)
         .add_plugins(live_windows::LiveWindowsPlugin)

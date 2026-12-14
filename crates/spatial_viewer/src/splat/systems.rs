@@ -820,6 +820,7 @@ mod tests {
             path: "test.png".into(),
             display_face_path: Some("test.png".into()),
             position: Vec3::new(x, 0.0, 0.0),
+            metric_position: None,
             scale: 1.0,
             score: None,
             is_query: false,

@@ -20,7 +20,7 @@
 //! thread ([`CatalogLoadTask::start_relayout`]) and applies it like a
 //! snapshot, so textures survive.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Receiver, TryRecvError};
@@ -179,10 +179,9 @@ pub(crate) struct CatalogLoadTask {
     receiver: Mutex<Option<Receiver<Result<PreparedProjection, String>>>>,
     first_snapshot: bool,
     catalog: bool,
-    /// Latest control submission waiting for the in-flight load to finish.
-    /// Only the newest is kept: an older set of values is superseded, never
-    /// queued behind the new one.
-    pending_submit: Option<PendingSubmit>,
+    /// Control submissions waiting for the in-flight load to finish, oldest
+    /// first. A newer one for the same control replaces the last in line.
+    pending_submits: VecDeque<PendingSubmit>,
     /// The [`PendingSubmit::seq`] the running load answers, when it is a
     /// control submission rather than a catalog load or relayout.
     answering_submit: Option<u64>,
@@ -243,11 +242,9 @@ impl CatalogLoadTask {
             stream.stop();
         }
         *self.receiver.get_mut().expect("catalog load task lock") = None;
-        let dropped = [
-            self.answering_submit.take(),
-            self.pending_submit.take().map(|submit| submit.seq),
-        ];
-        self.abandoned_submit = dropped.into_iter().fold(self.abandoned_submit, Option::max);
+        let queued = self.pending_submits.drain(..).map(|submit| submit.seq);
+        let newest_dropped = queued.chain(self.answering_submit.take()).max();
+        self.abandoned_submit = self.abandoned_submit.max(newest_dropped);
     }
 
     /// The sources to remember for the next launch, once, when the load that
@@ -869,7 +866,6 @@ pub(crate) fn handle_start_menu_requests(
         .expect("catalog load task lock") = Some(receiver);
     catalog_load_task.first_snapshot = true;
     catalog_load_task.catalog = true;
-    catalog_load_task.pending_submit = None;
     catalog_load_task.loaded_sources = start_menu.sources.clone();
     start_menu.loading = true;
     let status = match start_menu.sources.len() {
@@ -1222,6 +1218,7 @@ fn projection_updates_scores(previous: &ProjectionPage, next: &ProjectionPage) -
             old.image_id == new.image_id
                 && old.point_key == new.point_key
                 && old.position == new.position
+                && old.metric_position == new.metric_position
                 && old.path == new.path
                 && old.group == new.group
                 && old.width == new.width
@@ -1563,11 +1560,10 @@ pub(crate) fn apply_control_submit_requests(
         session.poll_control_submissions(&scene, &mut controls);
         return;
     }
-    // Keep only the newest submission and at most one request in flight, so
-    // holding down a button cannot queue a backlog of reprojections.
-    if let Some(submit) = controls.take_pending_submit() {
-        task.pending_submit = Some(submit);
-    }
+    // Submissions for distinct controls each get their own request, one at a
+    // time. Repeats for the same control keep only the newest, so holding down
+    // a button cannot queue a backlog of reprojections.
+    controls.drain_pending_submits(&mut task.pending_submits);
     if task
         .receiver
         .get_mut()
@@ -1576,9 +1572,10 @@ pub(crate) fn apply_control_submit_requests(
     {
         return;
     }
-    let Some(submit) = task.pending_submit.take() else {
+    let Some(mut submit) = task.pending_submits.pop_front() else {
         return;
     };
+    controls.refresh_queued_submit(&mut submit);
     let seq = submit.seq;
 
     // A new projection starts from the origin, arranged as the user left
@@ -2114,7 +2111,7 @@ pub(crate) mod tests {
     use crate::folders::{apply_folder_changes, FolderKey, ManualPlacement, FOLDER_PREVIEW_SCALE};
     use crate::tests::test_scene;
     use crate::{FlyCamera, CAMERA_VELOCITY_RESPONSE_PER_SECOND};
-    use spatial_api::PointGroup;
+    use spatial_api::{ControlValue, PointGroup};
     use spatial_viewer_ui::BillboardFacingSettings;
     use std::sync::mpsc::sync_channel;
 
@@ -2126,6 +2123,7 @@ pub(crate) mod tests {
                 image_id,
                 point_key: None,
                 position,
+                metric_position: None,
                 group: None,
                 path: format!("{image_id}.png"),
                 width: Some(64),
@@ -2202,7 +2200,6 @@ pub(crate) mod tests {
             receiver: Mutex::new(Some(receiver)),
             first_snapshot: true,
             catalog: true,
-            pending_submit: None,
             ..CatalogLoadTask::default()
         });
         app.init_resource::<InitialPlayerPlacement>();
@@ -2212,6 +2209,65 @@ pub(crate) mod tests {
             (poll_catalog_load_task, apply_folder_changes).chain(),
         );
         (app, camera, sender)
+    }
+
+    #[test]
+    fn submits_for_distinct_controls_wait_in_line_behind_a_running_load() {
+        let (mut app, _, _sender) = catalog_app();
+        app.insert_resource(ArrangementStore::in_memory())
+            .add_systems(Update, apply_control_submit_requests);
+        let panel: ControlPanel = serde_json::from_str(
+            r#"{"revision": 1, "widgets": [
+                {"kind": "text", "id": "neg", "label": "Neg", "value": "", "submits": true},
+                {"kind": "toggle", "id": "grid", "label": "Grid", "value": false, "submits": true}
+            ]}"#,
+        )
+        .expect("test panel parses");
+        app.world_mut()
+            .resource_mut::<ControlPanelState>()
+            .apply_panel(panel, 0, 0);
+        let text = |value: &str| ControlValue::Text(value.to_owned());
+
+        // Submits that arrive in separate frames coalesce per control too.
+        for (control_id, value) in [
+            ("neg", text("warm")),
+            ("neg", text("warmer")),
+            ("grid", ControlValue::Bool(true)),
+            ("neg", text("warmest")),
+        ] {
+            app.world_mut()
+                .resource_mut::<ControlPanelState>()
+                .set_value(control_id, value);
+            app.update();
+        }
+        let mut task = app.world_mut().resource_mut::<CatalogLoadTask>();
+        let queued: Vec<_> = task
+            .pending_submits
+            .iter()
+            .map(|submit| {
+                (
+                    submit.activated.as_deref().unwrap_or_default(),
+                    submit.values["neg"].as_text(),
+                    submit.values["grid"].as_bool(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            queued,
+            [
+                ("neg", "warmer".to_owned(), false),
+                ("grid", "warmer".to_owned(), true),
+                ("neg", "warmest".to_owned(), true),
+            ]
+        );
+
+        // Giving the load up brings every queued edit back as a draft.
+        task.stop();
+        assert!(task.pending_submits.is_empty());
+        app.update();
+        let controls = app.world().resource::<ControlPanelState>();
+        assert_eq!(controls.value("neg"), Some(&text("warmest")));
+        assert!(controls.is_edited("neg") && controls.is_edited("grid"));
     }
 
     #[test]

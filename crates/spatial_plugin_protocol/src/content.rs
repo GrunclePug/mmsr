@@ -722,6 +722,10 @@ pub struct LayoutProjectParams {
 pub struct LayoutPointOutput {
     pub item_id: u64,
     pub position: [f32; 3],
+    /// Optional underlying continuous coordinates in cube units before
+    /// display re-projection (such as even-grid snapping).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metric_position: Option<[f32; 3]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<PointGroup>,
     #[serde(default)]

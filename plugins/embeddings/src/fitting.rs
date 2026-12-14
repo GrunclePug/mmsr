@@ -332,7 +332,7 @@ impl Fitter<'_> {
             return Ok(Progress::default());
         };
         let count = self.cohort.len();
-        if count < controls.active_manifold_min_items() {
+        if count < controls.sampler.min_items() {
             return Ok(Progress::default());
         }
         let catalog_complete = self.params.catalog_complete;
@@ -455,7 +455,7 @@ impl Fitter<'_> {
 
     pub fn manifold_note(&self, controls: &Controls, progress: &Progress) -> Option<Note> {
         let count = self.cohort.len();
-        let min_items = controls.active_manifold_min_items();
+        let min_items = controls.sampler.min_items();
         let value = match (&progress.fit, &progress.failure) {
             (Some(_), Some(failure)) => format!("Keeping the last layout: {failure}"),
             (Some(fit), None) => format!("Fitted on {} items", fit.len()),
@@ -467,7 +467,7 @@ impl Fitter<'_> {
         };
         Some(Note {
             id: "layout_note",
-            label: controls.active_manifold_label(),
+            label: controls.sampler.label(),
             value,
         })
     }
@@ -513,10 +513,9 @@ impl Fitter<'_> {
         };
         let has_mixed = modality::has_mixed_modalities(&fit.cohort, &fit.kinds);
         let effective_balance = balance_media && has_mixed;
-        let asks_again = matches!(
-            self.params.activated.as_deref(),
-            Some("refit" | "refit_pca" | "apply_axes")
-        );
+        let asks_again = self.params.activated.as_deref().is_some_and(|id| {
+            matches!(id, "refit" | "refit_pca" | "text_instruction") || id.starts_with("text_axis_")
+        });
         {
             let layout = lock_cancellable(&self.runtime.layout, || self.scope.check())?;
             if let Some(index) = layout
@@ -677,7 +676,10 @@ mod tests {
             batch_time: Duration::from_secs(2),
             yield_timeout: Duration::from_secs(5),
         };
-        let runtime = Runtime::new(config, Arc::default());
+        let runtime = Runtime::new(
+            (config, spatial_sdk::api::TextCommitMode::BlurOrIdle),
+            Arc::default(),
+        );
         let space = Space {
             id: "visual".into(),
             dim: 2,

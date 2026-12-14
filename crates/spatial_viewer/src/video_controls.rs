@@ -1313,6 +1313,7 @@ mod tests {
             point_key: Some("clip".into()),
             status: spatial_api::PointStatus::Ready,
             position: Vec3::ZERO,
+            metric_position: None,
             scale: 1.0,
             score: None,
             is_query: false,

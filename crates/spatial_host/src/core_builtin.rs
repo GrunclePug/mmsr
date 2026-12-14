@@ -640,6 +640,7 @@ pub fn grid(ids: &[u64], values: &ControlValues, offset: usize) -> LayoutProject
                         (index / columns) as f32 * spacing,
                         0.0,
                     ],
+                    metric_position: None,
                     group: None,
                     coordinate_labels: [None, None, None],
                     mutable_position: true,

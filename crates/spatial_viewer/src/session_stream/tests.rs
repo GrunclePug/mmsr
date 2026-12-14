@@ -3206,3 +3206,187 @@ fn viewport_slot_replace_only_coalesces_triggers_within_same_coord_revision() {
     assert_eq!(next.coord_revision, 9);
     assert_eq!(next.trigger, None);
 }
+
+#[test]
+fn poll_control_submissions_queues_distinct_scopes_and_coalesces_same_scope() {
+    use spatial_api::{ControlPanel, ControlValue, ControlWidget, TextCommitMode};
+
+    let mut app = session_app();
+    let send_event = install_test_stream(&mut app);
+    let panel = ControlPanel {
+        revision: 1,
+        widgets: vec![
+            ControlWidget::Text {
+                id: "neg".to_owned(),
+                label: "Neg".to_owned(),
+                detail: None,
+                value: String::new(),
+                disabled: false,
+                submits: true,
+                placeholder: None,
+                prefix: None,
+                clearable: false,
+                submit_on_enter: true,
+                commit_mode: TextCommitMode::Blur,
+                submit_action: None,
+                persist: Default::default(),
+            },
+            ControlWidget::Toggle {
+                id: "grid".to_owned(),
+                label: "Grid".to_owned(),
+                detail: None,
+                value: true,
+                disabled: false,
+                submits: true,
+                submit_action: None,
+                persist: Default::default(),
+            },
+        ],
+        ..ControlPanel::default()
+    };
+    send(
+        &send_event,
+        CatalogStreamEvent::Snapshot {
+            panel,
+            projection: Box::new(ProjectionPage::default()),
+            complete: true,
+            roots: Vec::new(),
+            session_id: Some("session-1".to_owned()),
+            stream_epoch: 1,
+            coord_revision: 1,
+            trajectories: Vec::new(),
+            applied_submit_seq: 0,
+            submit_rejections: Vec::new(),
+            view_key: None,
+        },
+    );
+    app.update();
+
+    // Park a synthetic in-flight submission so new submits stay queued instead of firing HTTP.
+    let (_tx, rx) = bounded(1);
+    {
+        let mut session = app.world_mut().resource_mut::<SessionStreamTask>();
+        session.submission = Some(ControlRequest {
+            frame: SessionFrame {
+                id: "session-1".to_owned(),
+                epoch: 1,
+                coord_revision: 1,
+            },
+            seq: 999,
+            sequenced: true,
+            values: ControlValues::new(),
+            reply: rx,
+        });
+    }
+
+    // Queue three submits: two for "neg" (must coalesce) followed by one for "grid" (must stay).
+    {
+        let mut controls = app.world_mut().resource_mut::<ControlPanelState>();
+        controls.set_value("neg", ControlValue::Text("warm".to_owned()));
+        controls.set_value("neg", ControlValue::Text("warmer".to_owned()));
+        controls.set_value("grid", ControlValue::Bool(false));
+    }
+
+    app.world_mut()
+        .resource_scope(|world, mut session: Mut<SessionStreamTask>| {
+            world.resource_scope(|world, mut controls: Mut<ControlPanelState>| {
+                let scene = world.resource::<ExplorerScene>();
+                session.poll_control_submissions(scene, &mut controls);
+            });
+            let queued: Vec<_> = session
+                .pending_submits
+                .iter()
+                .map(|submit| {
+                    (
+                        submit.activated.as_deref().map(str::to_owned),
+                        submit.values.get("neg").map(ControlValue::as_text),
+                        submit.values.get("grid").map(ControlValue::as_bool),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                queued,
+                vec![
+                    (
+                        Some("neg".to_owned()),
+                        Some("warmer".to_owned()),
+                        Some(true)
+                    ),
+                    (
+                        Some("grid".to_owned()),
+                        Some("warmer".to_owned()),
+                        Some(false)
+                    ),
+                ]
+            );
+        });
+}
+
+#[test]
+fn a_queued_submit_replaced_across_polls_hands_its_edits_to_the_newer_one() {
+    use spatial_api::{ControlPanel, ControlValue};
+
+    let mut app = session_app();
+    let send_event = install_test_stream(&mut app);
+    let panel: ControlPanel = serde_json::from_str(
+        r#"{"revision": 1, "widgets": [{"kind": "sections", "id": "bays", "sections": [
+            {"id": "axes", "label": "Axes", "submit_action": "apply", "children": [
+                {"kind": "text", "id": "neg", "label": "Neg", "value": "", "submits": false},
+                {"kind": "text", "id": "pos", "label": "Pos", "value": "", "submits": false},
+                {"kind": "button", "id": "apply", "label": "Apply"}
+            ]}]}]}"#,
+    )
+    .expect("test panel parses");
+    send(
+        &send_event,
+        CatalogStreamEvent::Snapshot {
+            panel,
+            projection: Box::new(ProjectionPage::default()),
+            complete: true,
+            roots: Vec::new(),
+            session_id: Some("session-1".to_owned()),
+            stream_epoch: 1,
+            coord_revision: 1,
+            trajectories: Vec::new(),
+            applied_submit_seq: 0,
+            submit_rejections: Vec::new(),
+            view_key: None,
+        },
+    );
+    app.update();
+
+    // A request in flight keeps the two presses of Apply queued.
+    let (_tx, rx) = bounded(1);
+    app.world_mut()
+        .resource_mut::<SessionStreamTask>()
+        .submission = Some(ControlRequest {
+        frame: SessionFrame {
+            id: "session-1".to_owned(),
+            epoch: 1,
+            coord_revision: 1,
+        },
+        seq: 0,
+        sequenced: true,
+        values: ControlValues::new(),
+        reply: rx,
+    });
+    app.world_mut()
+        .resource_scope(|world, mut session: Mut<SessionStreamTask>| {
+            world.resource_scope(|world, mut controls: Mut<ControlPanelState>| {
+                let scene = world.resource::<ExplorerScene>();
+                for (control_id, value) in [("neg", "cold"), ("pos", "warm")] {
+                    controls.set_value(control_id, ControlValue::Text(value.to_owned()));
+                    controls.submit(Some("apply".to_owned()));
+                    session.poll_control_submissions(scene, &mut controls);
+                }
+                assert_eq!(session.pending_submits.len(), 1);
+                let queued = &session.pending_submits[0];
+                assert_eq!(queued.values["neg"].as_text(), "cold");
+                assert_eq!(queued.values["pos"].as_text(), "warm");
+
+                // Both edits wait for the submit that is left.
+                controls.reject_deferred_submit(queued.seq, "No such word".to_owned(), false);
+                assert!(controls.is_edited("neg") && controls.is_edited("pos"));
+            });
+        });
+}

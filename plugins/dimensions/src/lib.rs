@@ -501,6 +501,7 @@ fn compute_projection(
         all_points.push(LayoutPointOutput {
             item_id,
             position,
+            metric_position: None,
             group: Some(PointGroup {
                 key: cell.key.clone(),
                 index,

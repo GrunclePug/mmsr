@@ -217,6 +217,9 @@ pub struct BillboardPoint {
     pub path: Arc<str>,
     pub display_face_path: Option<Arc<str>>,
     pub position: Vec3,
+    /// Underlying continuous coordinates in cube units when the layout
+    /// snapped `position` (e.g. even grid), for distance-indicator overlays.
+    pub metric_position: Option<Vec3>,
     /// Size relative to a full billboard: below 1 for the small previews a
     /// closed folder shows.
     pub scale: f32,
@@ -263,6 +266,7 @@ impl BillboardPoint {
         };
         self.coordinate_labels =
             std::array::from_fn(|axis| point.coordinate_labels[axis].as_deref().map(Arc::from));
+        self.metric_position = point.metric_position.map(Vec3::from_array);
         self.media_rev = point.media_rev;
         self.primary_rev = point.playback_revision();
     }
@@ -3975,6 +3979,7 @@ mod tests {
             path: format!("image-{image_id}.png").into(),
             display_face_path: Some(format!("image-{image_id}.png").into()),
             position,
+            metric_position: None,
             scale: 1.0,
             score: None,
             is_query: false,
@@ -5010,6 +5015,7 @@ mod tests {
             point_key: None,
             path: "a.pdf".to_owned(),
             position: [0.0; 3],
+            metric_position: None,
             group: None,
             width: None,
             height: None,
@@ -6268,6 +6274,7 @@ mod tests {
             path: String::new(),
             face_path: None,
             position: [0.0, 0.0, 2.0],
+            metric_position: None,
             group: None,
             width: None,
             height: None,

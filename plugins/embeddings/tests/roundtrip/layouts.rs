@@ -326,9 +326,9 @@ fn assert_near(actual: [f32; 3], expected: [f32; 3]) {
 #[test]
 fn fitted_layouts_are_the_default_and_are_fitted_once_per_method() {
     let mut fixture = Fixture::start(&ALL);
-    let first = fixture.project(ITEMS, json!({"even_grid": false}), false);
+    let first = fixture.project(ITEMS, json!({"scale": 1.0, "even_grid": false}), false);
     assert!(first.summary.starts_with("t-SNE 3D"), "{}", first.summary);
-    assert_eq!(widget(&first, "mode").unwrap()["value"], "tsne_3d");
+    assert_eq!(widget(&first, "sampler").unwrap()["value"], "tsne");
     assert_eq!(
         note(&first, "layout_note").as_deref(),
         Some("Fitted on 24 items")
@@ -359,11 +359,15 @@ fn fitted_layouts_are_the_default_and_are_fitted_once_per_method() {
     );
     assert_ne!(scaled.frame_id, first.frame_id);
     assert_eq!(fixture.daemon.calls("list_spaces").len(), 1);
-    let pca = fixture.project(ITEMS, json!({"mode": "pca_3d", "even_grid": false}), false);
+    let pca = fixture.project(
+        ITEMS,
+        json!({"mode": "pca_3d", "scale": 1.0, "even_grid": false}),
+        false,
+    );
     assert!(pca.summary.starts_with("PCA 3D"));
     assert_ne!(pca.points[0].position, first.points[0].position);
     assert!(widget(&pca, "pca_basis_variance").is_some());
-    let again = fixture.project(ITEMS, json!({"even_grid": false}), false);
+    let again = fixture.project(ITEMS, json!({"scale": 1.0, "even_grid": false}), false);
     assert_eq!(again.frame_id, first.frame_id);
     assert_eq!(again.points, first.points);
     assert_eq!(fixture.daemon.calls("project_manifold").len(), 1);
@@ -377,7 +381,11 @@ fn fitted_layouts_are_the_default_and_are_fitted_once_per_method() {
         ),
         ("pacmap_3d", "PaCMAP 3D", 0.25, json!({"n_neighbors": 15})),
     ] {
-        let layout = fixture.project(ITEMS, json!({"mode": mode, "even_grid": false}), false);
+        let layout = fixture.project(
+            ITEMS,
+            json!({"mode": mode, "scale": 1.0, "even_grid": false}),
+            false,
+        );
         assert!(layout.summary.starts_with(label));
         assert_near(
             layout.points[2].position,
@@ -391,7 +399,8 @@ fn fitted_layouts_are_the_default_and_are_fitted_once_per_method() {
         let calls = fixture.daemon.calls("project_manifold");
         assert_eq!(calls.last().unwrap().body["params"], params);
     }
-    let controls = json!({"mode": "umap_3d", "umap_neighbors": 12, "even_grid": false});
+    let controls =
+        json!({"mode": "umap_3d", "umap_neighbors": 12, "scale": 1.0, "even_grid": false});
     fixture.project(ITEMS, controls.clone(), false);
     let refit = fixture.project(ITEMS, controls, true);
     let calls = fixture.daemon.calls("project_manifold");
@@ -416,7 +425,7 @@ fn fitted_layouts_are_the_default_and_are_fitted_once_per_method() {
 #[test]
 fn new_items_join_a_fitted_layout_and_growth_refits_it() {
     let mut fixture = Fixture::start(&ALL);
-    let continuous = json!({"even_grid": false});
+    let continuous = json!({"scale": 1.0, "even_grid": false});
     let first = fixture.project(16, continuous.clone(), false);
     let grown = fixture.project(20, continuous.clone(), false);
     assert_eq!(fixture.daemon.calls("project_manifold").len(), 1);
@@ -585,7 +594,7 @@ fn pca_stands_in_until_a_slow_fit_arrives() {
             LAYOUT_PROJECT,
             json!({
                 "layout_id": "embeddings", "item_ids": items,
-                "control_values": {"even_grid": false}, "offset": 0,
+                "control_values": {"scale": 1.0, "even_grid": false}, "offset": 0,
                 "limit": 100, "catalog_id": "fixture", "catalog_complete": true
             }),
         );
@@ -599,7 +608,7 @@ fn pca_stands_in_until_a_slow_fit_arrives() {
     let waiting = project(500);
     assert!(waiting.summary.starts_with("PCA 3D"), "{}", waiting.summary);
     assert_eq!(waiting.points.len(), ITEMS);
-    assert_eq!(widget(&waiting, "mode").unwrap()["value"], "tsne_3d");
+    assert_eq!(widget(&waiting, "sampler").unwrap()["value"], "tsne");
     let still_waiting = project(501);
     assert_eq!(still_waiting.frame_id, waiting.frame_id);
     assert_eq!(still_waiting.points, waiting.points);
@@ -610,7 +619,7 @@ fn pca_stands_in_until_a_slow_fit_arrives() {
     assert!(after["value"].as_f64().unwrap() > before["value"].as_f64().unwrap());
 
     fixture.is_busy.store(false, Ordering::Relaxed);
-    let fitted_layout = fixture.project(ITEMS, json!({"even_grid": false}), false);
+    let fitted_layout = fixture.project(ITEMS, json!({"scale": 1.0, "even_grid": false}), false);
     assert!(fitted_layout.summary.starts_with("t-SNE 3D"));
     assert!(widget(&fitted_layout, "fitting_1").is_none());
     assert_near(fitted_layout.points[4].position, fitted(4));
@@ -743,7 +752,7 @@ fn a_layout_that_cannot_be_fitted_shows_pca_and_says_why() {
     for _ in 0..2 {
         let failed = fixture.project(ITEMS, json!({"mode": "umap_3d"}), false);
         assert!(failed.summary.starts_with("PCA 3D"));
-        assert_eq!(widget(&failed, "mode").unwrap()["value"], "umap_3d");
+        assert_eq!(widget(&failed, "sampler").unwrap()["value"], "umap");
         let reason = note(&failed, "layout_note").unwrap();
         assert!(reason.ends_with("Install umap-learn"), "{reason}");
     }
@@ -754,7 +763,7 @@ fn a_layout_that_cannot_be_fitted_shows_pca_and_says_why() {
     // A filter that leaves too few items returns to PCA.
     let filtered = fixture.project(3, json!({}), false);
     assert!(filtered.summary.starts_with("PCA 3D"));
-    assert_eq!(widget(&filtered, "mode").unwrap()["value"], "tsne_3d");
+    assert_eq!(widget(&filtered, "sampler").unwrap()["value"], "tsne");
     let fixed = fixture.project(ITEMS, json!({"mode": "umap_3d"}), true);
     assert!(fixed.summary.starts_with("UMAP 3D"));
     fixture.session.finish();
@@ -764,10 +773,14 @@ fn a_layout_that_cannot_be_fitted_shows_pca_and_says_why() {
 fn an_older_daemon_keeps_pca_and_hides_what_it_lacks() {
     let mut fixture = Fixture::start(&[]);
     let default = fixture.project(ITEMS, json!({}), false);
-    let mode = widget(&default, "mode").unwrap();
-    assert_eq!(mode["value"], "pca_3d");
-    assert_eq!(mode["options"].as_array().unwrap().len(), 2);
-    for id in ["pc_x", "pc_y", "pc_z"] {
+    let mode = widget(&default, "sampler").unwrap();
+    assert_eq!(mode["value"], "pca");
+    assert_eq!(mode["options"].as_array().unwrap().len(), 1);
+    for id in [
+        "text_axis_x_source",
+        "text_axis_y_source",
+        "text_axis_z_source",
+    ] {
         assert!(widget(&default, id).is_some(), "{id}");
     }
     for id in ["space", "tsne_perplexity", "text_instruction"] {
@@ -884,6 +897,7 @@ fn mixed_spaces_blend_locally_and_tell_the_daemon_their_weights() {
     // Text reads the part of the mix it was embedded in, with exact axes.
     let mut text = controls.clone();
     text["even_grid"] = json!(false);
+    text["dimensions"] = json!("1d");
     for (id, value) in [
         ("mode", "text_axes"),
         ("text_axis_x_neg", "west"),
@@ -905,6 +919,7 @@ fn mixed_spaces_blend_locally_and_tell_the_daemon_their_weights() {
     // A placed search keeps the fitted X and Y, and marks the query.
     let mut search = controls.clone();
     search["even_grid"] = json!(false);
+    search["scale"] = json!(1.0);
     search["query"] = json!("east");
     search["search_mode"] = json!("place");
     let placed = fixture.project(ITEMS, search, false);
@@ -1035,7 +1050,7 @@ fn a_space_without_text_still_has_layouts_and_example_axes() {
     assert_eq!(calls[0].body["space_weights"], json!({"pixels": 1.0}));
 
     let controls = json!({
-        "space": "pixels", "mode": "text_axes", "query": "east", "search_mode": "place",
+        "space": "pixels", "mode": "text_axes", "dimensions": "2d", "scale": 1.0, "query": "east", "search_mode": "place",
         "even_grid": false,
         "text_axis_x_source": "exemplar",
         "text_axis_x_neg": fixture.paths[1], "text_axis_x_pos": fixture.paths[2],
@@ -1128,7 +1143,7 @@ fn example_axes_use_the_daemon_and_hold_still() {
     }
     assert_eq!(fixture.daemon.calls("exemplar_axis").len(), 2);
 
-    let applied = json!({"control_values": other, "activated": "apply_axes"});
+    let applied = json!({"control_values": other, "activated": "text_axis_x_neg"});
     fixture.request(20, applied);
     assert_eq!(fixture.daemon.calls("exemplar_axis").len(), 3);
 
@@ -1244,7 +1259,7 @@ fn an_instruction_reaches_the_axis_prompts_but_not_the_search() {
 
     // A search for the same words leaves the axis alone.
     let mut controls = json!({
-        "mode": "text_axes", "text_instruction": "Turn", "text_axis_x_pos": "east",
+        "mode": "text_axes", "dimensions": "1d", "scale": 1.0, "text_instruction": "Turn", "text_axis_x_pos": "east",
         "even_grid": false
     });
     let axes = fixture.project(ITEMS, controls.clone(), false);
@@ -1268,19 +1283,24 @@ fn an_instruction_reaches_the_axis_prompts_but_not_the_search() {
 #[test]
 fn pca_picks_components_without_jumping_or_per_axis_stretching() {
     let mut fixture = Fixture::start(&ALL);
-    let default_pca = fixture.project(ITEMS, json!({"mode": "pca_3d", "even_grid": false}), false);
-    let mode = widget(&default_pca, "mode").unwrap();
+    let default_pca = fixture.project(
+        ITEMS,
+        json!({"mode": "pca_3d", "scale": 1.0, "even_grid": false}),
+        false,
+    );
+    let mode = widget(&default_pca, "sampler").unwrap();
     let mode_values: Vec<_> = mode["options"]
         .as_array()
         .unwrap()
         .iter()
         .map(|opt| opt["value"].as_str().unwrap())
         .collect();
-    assert_eq!(
-        mode_values,
-        ["tsne_3d", "umap_3d", "pacmap_3d", "pca_3d", "text_axes"]
-    );
-    for id in ["pc_x", "pc_y", "pc_z"] {
+    assert_eq!(mode_values, ["tsne", "umap", "pacmap", "pca"]);
+    for id in [
+        "text_axis_x_source",
+        "text_axis_y_source",
+        "text_axis_z_source",
+    ] {
         assert!(widget(&default_pca, id).is_some(), "{id}");
     }
 
@@ -1288,19 +1308,19 @@ fn pca_picks_components_without_jumping_or_per_axis_stretching() {
     // default PCA 3D identically (no coordinate jump and identical frame_id).
     let explicit_pca = fixture.project(
         ITEMS,
-        json!({"mode": "pca_3d", "pc_x": "0", "pc_y": "1", "pc_z": "2", "even_grid": false}),
+        json!({"mode": "pca_3d", "pc_x": "0", "pc_y": "1", "pc_z": "2", "scale": 1.0, "even_grid": false}),
         false,
     );
     let legacy_pick = fixture.project(
         ITEMS,
-        json!({"mode": "pick_components", "pc_x": "0", "pc_y": "1", "pc_z": "2", "even_grid": false}),
+        json!({"mode": "pick_components", "pc_x": "0", "pc_y": "1", "pc_z": "2", "scale": 1.0, "even_grid": false}),
         false,
     );
     assert_eq!(explicit_pca.frame_id, default_pca.frame_id);
     assert_eq!(explicit_pca.points, default_pca.points);
     assert_eq!(legacy_pick.frame_id, default_pca.frame_id);
     assert_eq!(legacy_pick.points, default_pca.points);
-    assert_eq!(widget(&legacy_pick, "mode").unwrap()["value"], "pca_3d");
+    assert_eq!(widget(&legacy_pick, "sampler").unwrap()["value"], "pca");
 
     // One isotropic scale applies across all selected PCs so minor components
     // keep their true relative variance rather than stretching to +-12.
@@ -1324,7 +1344,7 @@ fn pca_picks_components_without_jumping_or_per_axis_stretching() {
         ITEMS,
         json!({
             "mode": "text_axes",
-            "even_grid": false,
+            "scale": 1.0, "even_grid": false,
             "text_axis_x_neg": "west",
             "text_axis_x_pos": "east",
             "text_axis_z_source": "pc:2"
@@ -1345,7 +1365,7 @@ fn pca_picks_components_without_jumping_or_per_axis_stretching() {
     // isotropic PCA frame scale (no per-axis stretching to +-12).
     let swapped = fixture.project(
         ITEMS,
-        json!({"mode": "pca_3d", "pc_x": "1", "pc_y": "0", "pc_z": "2", "even_grid": false}),
+        json!({"mode": "pca_3d", "pc_x": "1", "pc_y": "0", "pc_z": "2", "scale": 1.0, "even_grid": false}),
         false,
     );
     assert_ne!(swapped.frame_id, default_pca.frame_id);
@@ -1372,7 +1392,7 @@ fn pca_picks_components_without_jumping_or_per_axis_stretching() {
     // local_knn and cohort_mean priors, and repeated PCs do not inflate hull norm.
     let repeated = fixture.project(
         ITEMS,
-        json!({"mode": "pca_3d", "pc_x": "0", "pc_y": "0", "pc_z": "0", "even_grid": false}),
+        json!({"mode": "pca_3d", "pc_x": "0", "pc_y": "0", "pc_z": "0", "scale": 1.0, "even_grid": false}),
         false,
     );
     for (label, layout) in [("swapped", &swapped), ("repeated", &repeated)] {
@@ -1399,11 +1419,11 @@ fn pca_picks_components_without_jumping_or_per_axis_stretching() {
     // Echoing the host-persisted default picker values ("0", "1", "2") back into
     // a refit with <= 3 items (rank <= 2) must zero-pad Z instead of erroring.
     let echoed_controls = json!({
-        "mode": widget(&default_pca, "mode").unwrap()["value"],
-        "pc_x": widget(&default_pca, "pc_x").unwrap()["value"],
-        "pc_y": widget(&default_pca, "pc_y").unwrap()["value"],
-        "pc_z": widget(&default_pca, "pc_z").unwrap()["value"],
-        "even_grid": false,
+        "mode": "pick_components",
+        "pc_x": "0",
+        "pc_y": "1",
+        "pc_z": "2",
+        "scale": 1.0, "even_grid": false,
     });
     let small_refit = fixture.project(3, echoed_controls, true);
     assert_eq!(small_refit.error, None);
@@ -1430,6 +1450,9 @@ fn even_grid_is_default_collision_free_and_unprojects_cleanly() {
     assert_ne!(doubled.frame_id, gridded.frame_id);
     for (a, b) in gridded.points.iter().zip(&doubled.points) {
         assert_near(b.position, a.position.map(|v| v * 2.0));
+        assert_eq!(a.metric_position, Some(fitted(a.item_id as usize - 1)));
+        assert_eq!(b.metric_position, a.metric_position);
+        assert_eq!(b.coordinate_labels, [None, None, None]);
     }
 
     // Unprojecting an occupied grid cell stays in bounds, finds the exact item,
@@ -1503,7 +1526,14 @@ fn even_grid_is_default_collision_free_and_unprojects_cleanly() {
     // Toggling even_grid off restores continuous manifold coordinates.
     let continuous = fixture.project(ITEMS, json!({"even_grid": false}), false);
     assert_ne!(continuous.frame_id, gridded.frame_id);
-    assert_near(continuous.points[0].position, fitted(0));
+    let scale = widget(&continuous, "scale").unwrap()["value"]
+        .as_f64()
+        .unwrap() as f32;
+    assert_near(continuous.points[0].position, fitted(0).map(|x| x * scale));
+    assert!(continuous
+        .points
+        .iter()
+        .all(|p| p.metric_position.is_none()));
     fixture.session.finish();
 }
 
@@ -1513,16 +1543,17 @@ fn text_axes_hides_pca_chrome_when_unused_and_supports_2d_manifold_plus_z_axis()
     let pure_text = fixture.project(
         ITEMS,
         json!({
-            "mode": "text_axes",
+            "dimensions": "1d",
             "text_axis_x_neg": "west",
             "text_axis_x_pos": "east"
         }),
         false,
     );
-    // Pure text axes hides Refit PCA and PCA Top-3 Variance, and offers 2D plane.
+    // With no blank slots or PCs the sampler has no fit to adjust.
     assert!(widget(&pure_text, "refit").is_none());
     assert!(widget(&pure_text, "pca_basis_variance").is_none());
-    assert!(widget(&pure_text, "text_plane").is_some());
+    assert!(widget(&pure_text, "text_plane").is_none());
+    assert!(widget(&pure_text, "tsne_perplexity").is_none());
     assert_eq!(
         widget(&pure_text, "text_instruction").unwrap()["placeholder"],
         "How to judge axis prompts"
@@ -1532,7 +1563,7 @@ fn text_axes_hides_pca_chrome_when_unused_and_supports_2d_manifold_plus_z_axis()
     let with_pc = fixture.project(
         ITEMS,
         json!({
-            "mode": "text_axes",
+            "sampler": "pca",
             "text_axis_x_neg": "west",
             "text_axis_x_pos": "east",
             "text_axis_z_source": "pc:0"
@@ -1542,8 +1573,7 @@ fn text_axes_hides_pca_chrome_when_unused_and_supports_2d_manifold_plus_z_axis()
     assert_eq!(widget(&with_pc, "refit").unwrap()["label"], "Refit PCA");
     assert!(widget(&with_pc, "pca_basis_variance").is_some());
 
-    // Pairing a 2D t-SNE plane on X/Y with a Text axis on Z hides X/Y cards,
-    // keeps the Z card, fits tsne_2d, and preserves Z calibration + unproject.
+    // A saved 2D plane still fills X/Y but leaves all three cards editable.
     let combo = fixture.project(
         ITEMS,
         json!({
@@ -1551,15 +1581,15 @@ fn text_axes_hides_pca_chrome_when_unused_and_supports_2d_manifold_plus_z_axis()
             "text_plane": "tsne_2d",
             "text_axis_z_neg": "west",
             "text_axis_z_pos": "east",
-            "even_grid": false
+            "scale": 1.0, "even_grid": false
         }),
         false,
     );
     assert!(combo.summary.starts_with("t-SNE 2D"), "{}", combo.summary);
     assert_eq!(widget(&combo, "refit").unwrap()["label"], "Refit");
     assert!(widget(&combo, "tsne_perplexity").is_some());
-    assert!(widget(&combo, "text_axis_x_source").is_none());
-    assert!(widget(&combo, "text_axis_y_source").is_none());
+    assert!(widget(&combo, "text_axis_x_source").is_some());
+    assert!(widget(&combo, "text_axis_y_source").is_some());
     assert!(widget(&combo, "text_axis_z_source").is_some());
     assert!(widget(&combo, "pca_basis_variance").is_none());
     assert_eq!(combo.axis_labels[0].as_deref(), Some("t-SNE 1"));
@@ -1717,7 +1747,7 @@ fn text_plane_preserves_pc_z_axis_growth_stability_and_unprojects_xy_plus_z() {
             "space": "pixels",
             "text_plane": "tsne_2d",
             "text_axis_z_source": "pc:0",
-            "even_grid": false
+            "scale": 1.0, "even_grid": false
         }),
         false,
     );
@@ -1751,7 +1781,7 @@ fn text_plane_preserves_pc_z_axis_growth_stability_and_unprojects_xy_plus_z() {
             "text_plane": "tsne_2d",
             "text_axis_z_neg": "west",
             "text_axis_z_pos": "east",
-            "even_grid": false
+            "scale": 1.0, "even_grid": false
         }),
         false,
     );
@@ -1762,7 +1792,7 @@ fn text_plane_preserves_pc_z_axis_growth_stability_and_unprojects_xy_plus_z() {
             "text_plane": "tsne_2d",
             "text_axis_z_neg": "west",
             "text_axis_z_pos": "east",
-            "even_grid": false
+            "scale": 1.0, "even_grid": false
         }),
         false,
     );
@@ -1926,7 +1956,10 @@ fn mixed_media_balancing_keeps_immutable_positions_search_scores_and_raw_embeddi
     //    or hiding ALL videos (leaving only images) without discarding the fitted manifold.
     let mut seq = 10u64;
     for (expected_prefix, controls) in [
-        ("t-SNE", json!({"mode": "tsne_3d", "even_grid": false})),
+        (
+            "t-SNE",
+            json!({"mode": "tsne_3d", "scale": 1.0, "even_grid": false}),
+        ),
         (
             "t-SNE 2D",
             json!({
@@ -1934,13 +1967,16 @@ fn mixed_media_balancing_keeps_immutable_positions_search_scores_and_raw_embeddi
                 "text_plane": "tsne_2d",
                 "text_axis_z_neg": "west",
                 "text_axis_z_pos": "east",
-                "even_grid": false
+                "scale": 1.0, "even_grid": false
             }),
         ),
-        ("PCA 3D", json!({"mode": "pca_3d", "even_grid": false})),
+        (
+            "PCA 3D",
+            json!({"mode": "pca_3d", "scale": 1.0, "even_grid": false}),
+        ),
         (
             "Text Axes",
-            json!({"mode": "text_axes", "text_axis_x_neg": "west", "text_axis_x_pos": "east", "even_grid": false}),
+            json!({"dimensions": "1d", "text_axis_x_neg": "west", "text_axis_x_pos": "east", "scale": 1.0, "even_grid": false}),
         ),
     ] {
         let base = session.project(seq, &base_ids, controls.clone(), false);
@@ -1972,7 +2008,7 @@ fn mixed_media_balancing_keeps_immutable_positions_search_scores_and_raw_embeddi
         &base_ids,
         json!({
             "mode": "pca_3d",
-            "even_grid": false,
+            "scale": 1.0, "even_grid": false,
             "query": "video_query",
             "search_mode": "highlight",
             "balance_media": true
@@ -1985,7 +2021,7 @@ fn mixed_media_balancing_keeps_immutable_positions_search_scores_and_raw_embeddi
         &base_ids,
         json!({
             "mode": "pca_3d",
-            "even_grid": false,
+            "scale": 1.0, "even_grid": false,
             "query": "video_query",
             "search_mode": "highlight",
             "balance_media": false
@@ -2115,7 +2151,7 @@ fn daemon_without_modality_alignment_avoids_redundant_refits_and_falls_back_for_
     session.project(
         4,
         &ids,
-        json!({"mode": "tsne_3d", "balance_media": true, "even_grid": false}),
+        json!({"mode": "tsne_3d", "balance_media": true, "scale": 1.0, "even_grid": false}),
         false,
     );
     session.project(
@@ -2263,7 +2299,7 @@ fn late_arriving_videos_trigger_modality_refit_on_pca_and_manifolds() {
     let fresh_bal = session.project(
         11,
         &all_59,
-        json!({"mode": "pca_3d", "balance_media": true, "even_grid": false}),
+        json!({"mode": "pca_3d", "balance_media": true, "scale": 1.0, "even_grid": false}),
         false,
     );
     let gap_fresh_bal = centroid_gap(&fresh_bal);
@@ -2293,7 +2329,8 @@ fn late_arriving_videos_trigger_modality_refit_on_pca_and_manifolds() {
         );
         session.result(id)
     };
-    let pca_ctrl = json!({"mode": "pca_3d", "balance_media": true, "even_grid": false});
+    let pca_ctrl =
+        json!({"mode": "pca_3d", "balance_media": true, "scale": 1.0, "even_grid": false});
     let pca_0 = project_cat(
         &mut session,
         &mut seq,
@@ -2327,7 +2364,8 @@ fn late_arriving_videos_trigger_modality_refit_on_pca_and_manifolds() {
 
     // 4. Fit t-SNE 3D on 40 images + 1 video, then add 18 more videos (total 59 < 1.5x41).
     //    Manifold must refit on all 59 items AND unproject must use Manifold.aligner.
-    let tsne_ctrl = json!({"mode": "tsne_3d", "balance_media": true, "even_grid": false});
+    let tsne_ctrl =
+        json!({"mode": "tsne_3d", "balance_media": true, "scale": 1.0, "even_grid": false});
     let tsne_1 = project_cat(
         &mut session,
         &mut seq,
@@ -2377,11 +2415,11 @@ fn late_arriving_videos_trigger_modality_refit_on_pca_and_manifolds() {
     for (cat, ctrl) in [
         (
             "alt-pca",
-            json!({"mode": "pca_3d", "balance_media": true, "even_grid": false}),
+            json!({"mode": "pca_3d", "balance_media": true, "scale": 1.0, "even_grid": false}),
         ),
         (
             "alt-tsne",
-            json!({"mode": "tsne_3d", "balance_media": true, "even_grid": false}),
+            json!({"mode": "tsne_3d", "balance_media": true, "scale": 1.0, "even_grid": false}),
         ),
     ] {
         let base = project_cat(
@@ -2419,11 +2457,11 @@ fn late_arriving_videos_trigger_modality_refit_on_pca_and_manifolds() {
     for (cat, ctrl) in [
         (
             "filt-pca",
-            json!({"mode": "pca_3d", "balance_media": true, "even_grid": false}),
+            json!({"mode": "pca_3d", "balance_media": true, "scale": 1.0, "even_grid": false}),
         ),
         (
             "filt-tsne",
-            json!({"mode": "tsne_3d", "balance_media": true, "even_grid": false}),
+            json!({"mode": "tsne_3d", "balance_media": true, "scale": 1.0, "even_grid": false}),
         ),
     ] {
         let base = project_cat(&mut session, &mut seq, cat, &imgs_only, ctrl.clone());
@@ -2452,4 +2490,354 @@ fn late_arriving_videos_trigger_modality_refit_on_pca_and_manifolds() {
         tsne_calls_before + 1
     );
     session.finish();
+}
+
+#[test]
+fn default_cards_and_live_edit_policy_preserve_fitted_layout() {
+    let mut fixture = Fixture::start(&ALL);
+    let first = fixture.project(ITEMS, json!({}), false);
+    let axes = &first.sections[0];
+    assert!(axes.get("submit_action").is_none());
+    for id in ["mode", "text_plane", "apply_axes"] {
+        assert!(widget(&first, id).is_none());
+    }
+    let ids: Vec<_> = axes["children"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|child| child["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        &ids[..7],
+        [
+            "dimensions_row",
+            "x_axis",
+            "y_axis",
+            "z_axis",
+            "text_instruction",
+            "sampler",
+            "tsne_perplexity"
+        ]
+    );
+    assert_eq!(widget(&first, "dimensions").unwrap()["value"], "3d");
+    assert_eq!(widget(&first, "sampler").unwrap()["value"], "tsne");
+    for (choice, label) in widget(&first, "sampler").unwrap()["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip(["t-SNE", "UMAP", "PaCMAP", "PCA"])
+    {
+        assert_eq!(choice["label"], label);
+    }
+    for axis in ["x", "y", "z"] {
+        assert_eq!(
+            widget(&first, &format!("text_axis_{axis}_source")).unwrap()["value"],
+            "text"
+        );
+    }
+    let check = |result: &LayoutProjectResult, mode: &str| {
+        for id in [
+            "text_axis_x_pos",
+            "text_axis_x_neg",
+            "text_axis_y_pos",
+            "text_axis_y_neg",
+            "text_axis_z_neg",
+            "text_axis_z_pos",
+            "text_instruction",
+        ] {
+            let field = widget(result, id).unwrap();
+            assert_eq!(field["commit_mode"], mode);
+            assert_eq!(field["submits"], true);
+            assert_eq!(field["submit_on_enter"], true);
+        }
+    };
+    check(&first, "blur_or_idle");
+    let root = Path::new(&fixture.paths[0]).parent().unwrap().to_owned();
+    let hello_count = fixture.daemon.calls("hello").len();
+    for (rev, mode) in ["blur", "keypress", "enter", "blur_or_idle"]
+        .into_iter()
+        .enumerate()
+    {
+        let id = fixture.id();
+        fixture.session.send_request(id, PLUGIN_CONFIGURE, json!({
+            "config_rev": rev+2,
+            "settings": {"socket_path": fixture.socket, "device": "cpu", "roots": root, "axis_apply_mode": mode}
+        }));
+        fixture.session.result::<Value>(id);
+        let cached = fixture.unproject(&first, first.points[3].position);
+        assert_eq!(cached.neighbors[0].item_id, first.points[3].item_id);
+        let again = fixture.project(ITEMS, json!({}), false);
+        check(&again, mode);
+        assert_eq!(again.frame_id, first.frame_id);
+        assert_eq!(again.points, first.points);
+    }
+    assert_eq!(fixture.daemon.calls("project_manifold").len(), 1);
+    assert_eq!(fixture.daemon.calls("hello").len(), hello_count);
+    fixture.session.finish();
+}
+
+#[test]
+fn dimensions_drop_hidden_inputs_and_fill_only_active_slots() {
+    let mut fixture = Fixture::start(&ALL);
+    for (dim, count) in [("1d", 1), ("2d", 2), ("3d", 3)] {
+        for grid in [false, true] {
+            let mut controls = json!({"dimensions": dim, "even_grid": grid, "scale": 1.0});
+            if count < 3 {
+                controls["text_axis_z_pos"] = json!("ignored");
+            }
+            if count < 2 {
+                controls["text_axis_y_source"] = json!("pc:999");
+            }
+            let layout = fixture.project(ITEMS, controls, false);
+            assert!(layout.summary.starts_with(&format!("t-SNE {count}D")));
+            assert!(layout.axis_pole_labels.is_none());
+            for (axis, card) in ["x_axis", "y_axis", "z_axis"].iter().enumerate() {
+                assert_eq!(widget(&layout, card).is_some(), axis < count);
+                if axis >= count {
+                    assert_eq!(layout.axis_labels[axis], None);
+                }
+            }
+            for (i, point) in layout.points.iter().enumerate() {
+                assert!(point.position[count..].iter().all(|&v| v == 0.0));
+                let mut expected = fitted(i);
+                expected[count..].fill(0.0);
+                assert_near(point.metric_position.unwrap_or(point.position), expected);
+            }
+        }
+    }
+    assert!(fixture.daemon.calls("embed_text").is_empty());
+    let methods: Vec<_> = fixture
+        .daemon
+        .calls("project_manifold")
+        .iter()
+        .map(|call| call.body["method"].clone())
+        .collect();
+    assert_eq!(methods, ["tsne_2d", "tsne_3d"]);
+    let partial = fixture.project(
+        ITEMS,
+        json!({
+            "dimensions": "2d", "text_axis_x_neg": "west", "text_axis_x_pos": "east",
+            "even_grid": false, "scale": 1.0
+        }),
+        false,
+    );
+    assert_eq!(partial.axis_labels[1].as_deref(), Some("t-SNE 1"));
+    for (i, p) in partial.points.iter().enumerate() {
+        assert_eq!(p.position[1..], [fitted(i)[0], 0.0]);
+    }
+    let saved_plane = fixture.project(
+        ITEMS,
+        json!({"layout":"text_axes","text_plane":"tsne_2d","x_pos":"hidden"}),
+        false,
+    );
+    assert_eq!(widget(&saved_plane, "dimensions").unwrap()["value"], "2d");
+    assert!(saved_plane.points.iter().all(|p| p.position[2] == 0.0));
+    let mixed = fixture.project(
+        ITEMS,
+        json!({
+            "sampler":"tsne", "text_axis_x_neg":"west", "text_axis_x_pos":"east",
+            "text_axis_z_source":"pc:1", "even_grid":false, "scale":1.0
+        }),
+        false,
+    );
+    let point = &mixed.points[5];
+    assert_eq!(point.position[1], fitted(5)[0]);
+    let inverse = fixture.unproject(&mixed, point.position).embedding.unwrap();
+    assert_eq!(inverse.nullspace_prior_used, NullspacePrior::LocalKnn);
+    assert_eq!(inverse.axis_poles[0].axis, 0);
+    assert!(inverse.target_vector.unwrap().iter().all(|v| v.is_finite()));
+    assert!(inverse.reprojection_error_cube.is_finite());
+    let pca = fixture.project(
+        ITEMS,
+        json!({"sampler": "pca", "text_axis_x_source": "pc:0"}),
+        false,
+    );
+    for (axis, label) in pca.axis_labels.iter().enumerate() {
+        assert!(label
+            .as_deref()
+            .unwrap()
+            .starts_with(&format!("PC{}", axis + 1)));
+    }
+    fixture.session.finish();
+}
+
+#[test]
+fn permuting_the_custom_axis_preserves_manifold_neighbors_and_inverse_error() {
+    let mut fixture = Fixture::start(&ALL);
+    let mut reference: Option<(Vec<f32>, f32)> = None;
+    for (letter, axes) in [("x", [0, 1, 2]), ("y", [1, 0, 2]), ("z", [2, 0, 1])] {
+        let mut controls = json!({"sampler":"tsne", "scale":1.0, "even_grid":false});
+        controls[format!("text_axis_{letter}_neg")] = json!("west");
+        controls[format!("text_axis_{letter}_pos")] = json!("east");
+        let layout = fixture.project(ITEMS, controls, false);
+        for (i, point) in layout.points.iter().enumerate() {
+            let [_, a, b] = axes.map(|axis| point.position[axis]);
+            assert_eq!([a, b], fitted(i)[..2]);
+        }
+        let mut position = [0.0; 3];
+        position[axes[1]] = 8.0;
+        position[axes[2]] = -5.0;
+        let embedding = fixture
+            .unproject_with_prior(&layout, position, Some("cohort_mean"))
+            .embedding
+            .unwrap();
+        assert_eq!(embedding.nullspace_prior_used, NullspacePrior::LocalKnn);
+        assert_eq!(embedding.axis_poles[0].axis, axes[0] as u8);
+        let target = embedding.target_vector.unwrap();
+        let error = embedding.reprojection_error_cube;
+        if let Some((ref vector, expected)) = reference {
+            assert!(dot(&target, vector) > 0.99999);
+            assert!((error - expected).abs() < 1e-5);
+        } else {
+            reference = Some((target, error));
+        }
+    }
+    assert_eq!(fixture.daemon.calls("project_manifold").len(), 1);
+    fixture.session.finish();
+}
+
+#[test]
+fn grid_toggle_and_user_scale_control_session_auto_scaling() {
+    let mut fixture = Fixture::start(&ALL);
+    let project = |fixture: &mut Fixture,
+                   session: u64,
+                   sampler: &str,
+                   scale: f64,
+                   grid: bool,
+                   action: &str| {
+        fixture.request(
+            ITEMS,
+            json!({"session": session, "activated": action,
+            "control_values": {"sampler": sampler, "scale": scale, "even_grid": grid}}),
+        )
+    };
+    let value =
+        |layout: &LayoutProjectResult| widget(layout, "scale").unwrap()["value"].as_f64().unwrap();
+    let automatic = project(&mut fixture, 1, "tsne", 7.0, false, "even_grid");
+    assert_eq!(value(&automatic), 1.2);
+    let other = project(&mut fixture, 2, "umap", 1.2, false, "sampler");
+    assert_eq!(value(&other), 1.2);
+    let changed = project(&mut fixture, 1, "umap", 1.2, false, "sampler");
+    assert_eq!(value(&changed), 2.5);
+    assert_ne!(changed.frame_id, other.frame_id);
+    assert_near(changed.points[0].position, fitted(0).map(|v| v * 1.25));
+    let fixed = project(&mut fixture, 1, "umap", 2.5, false, "scale");
+    assert_eq!(fixed.frame_id, changed.frame_id);
+    let held = project(&mut fixture, 1, "tsne", 2.5, false, "sampler");
+    assert_eq!(value(&held), 2.5);
+    let large = project(&mut fixture, 1, "tsne", 51.2, false, "scale");
+    assert_eq!(value(&large), 51.2);
+    assert_eq!(widget(&large, "scale").unwrap()["maximum"], 52.0);
+    let grid = project(&mut fixture, 1, "tsne", 51.2, true, "even_grid");
+    assert_eq!(value(&grid), 1.0);
+    assert_eq!(grid.points[0].metric_position, Some(fitted(0)));
+    fixture.session.finish();
+}
+
+/// The host only overlays stored values for widgets that still exist.
+fn replay_controls(layout: &LayoutProjectResult, stored: &Value) -> Value {
+    let panel = ControlPanel {
+        widgets: serde_json::from_value(json!([{
+            "kind": "sections", "id": "plugin", "sections": layout.sections
+        }]))
+        .unwrap(),
+        ..Default::default()
+    };
+    let mut values = json!(panel.values());
+    for (key, value) in stored.as_object().unwrap() {
+        if let Some(current) = values.get_mut(key) {
+            *current = value.clone();
+        }
+    }
+    values
+}
+
+#[test]
+fn replayed_scale_preserves_auto_and_grid_defaults_until_a_slider_edit() {
+    let mut fixture = Fixture::start(&ALL);
+    let mut stored = json!({"scale": 7.0});
+    let mut layout = fixture.project(ITEMS, stored.clone(), false);
+    for (key, value, expected) in [
+        ("even_grid", json!(false), 1.2),
+        ("sampler", json!("umap"), 2.5),
+        ("scale", json!(3.5), 3.5),
+        ("sampler", json!("tsne"), 3.5),
+        ("even_grid", json!(true), 1.0),
+        ("sampler", json!("umap"), 1.0),
+        ("scale", json!(2.0), 2.0),
+    ] {
+        stored[key] = value;
+        let controls = replay_controls(&layout, &stored);
+        let next = fixture.request(ITEMS, json!({"activated": key, "control_values": controls}));
+        assert_eq!(next.error, None);
+        assert_eq!(
+            widget(&next, "scale").unwrap()["value"],
+            expected,
+            "{stored}"
+        );
+        if expected == 2.5 {
+            assert_near(next.points[0].position, fitted(0).map(|v| v * 1.25));
+        }
+        if expected == 2.0 {
+            for (doubled, original) in next.points.iter().zip(&layout.points) {
+                assert_near(doubled.position, original.position.map(|v| 2.0 * v));
+            }
+        }
+        layout = next;
+    }
+    fixture.session.finish();
+}
+
+#[test]
+fn replayed_legacy_plane_poles_stay_hidden_until_edited() {
+    let mut fixture = Fixture::start(&ALL);
+    let stored = json!({"mode":"text_axes", "text_plane":"tsne_2d", "text_axis_x_pos":"east"});
+    let saved = fixture.project(ITEMS, stored.clone(), false);
+    let controls = replay_controls(&saved, &stored);
+    assert_eq!(controls["sampler"], "tsne");
+    assert!(controls.get("mode").is_none() && controls.get("text_plane").is_none());
+    assert_eq!(controls["text_axis_x_pos"], "east");
+    let replay = fixture.project(ITEMS, controls, false);
+    for layout in [&saved, &replay] {
+        assert_eq!(widget(layout, "text_axis_x_pos").unwrap()["value"], "");
+        assert_eq!(layout.axis_labels[0].as_deref(), Some("t-SNE 1"));
+    }
+    assert!(fixture.daemon.calls("embed_text").is_empty());
+    let edited = fixture.request(
+        ITEMS,
+        json!({
+            "activated": "text_axis_x_pos", "control_values": replay_controls(&replay, &stored)
+        }),
+    );
+    assert_eq!(edited.error, None);
+    assert_eq!(widget(&edited, "text_axis_x_pos").unwrap()["value"], "east");
+    assert!(edited.axis_pole_labels.is_some());
+    fixture.session.finish();
+}
+
+#[test]
+fn unprojection_rejects_offsets_from_dropped_manifold_axes() {
+    let mut fixture = Fixture::start(&ALL);
+    for grid in [false, true] {
+        for dimensions in ["1d", "2d"] {
+            let frame = fixture.project(
+                ITEMS,
+                json!({
+                    "dimensions": dimensions, "sampler": "tsne", "even_grid": grid, "scale": 1.0
+                }),
+                false,
+            );
+            let [x, y, _] = frame.points[0].position;
+            for axis in (if dimensions == "1d" { 1 } else { 2 })..3 {
+                for offset in [1_000_000.0, 0.76] {
+                    let mut at = [x, y, 0.0];
+                    at[axis] = offset;
+                    let inverse = fixture.unproject(&frame, at).embedding.unwrap();
+                    assert!(inverse.out_of_hull, "{dimensions} grid={grid} at {at:?}");
+                    assert!(inverse.reprojection_error_cube >= offset, "{inverse:?}");
+                }
+            }
+        }
+    }
+    fixture.session.finish();
 }

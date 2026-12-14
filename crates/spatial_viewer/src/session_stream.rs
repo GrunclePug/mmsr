@@ -1,7 +1,7 @@
 //! Long-lived catalog sessions, fenced updates, and asynchronous viewport reports.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{Arc, Condvar, Mutex},
     time::Duration,
 };
@@ -244,7 +244,7 @@ pub(crate) struct SessionStreamTask {
     activity_message: Option<String>,
     tasks: Option<TaskSummary>,
     task_controls: Option<TaskControlWorker>,
-    pending_submit: Option<PendingSubmit>,
+    pending_submits: VecDeque<PendingSubmit>,
     rejection_ack: u64,
     submission: Option<ControlRequest>,
     /// Newest [`PendingSubmit::seq`] dropped without an answer, settled on
@@ -373,7 +373,7 @@ impl SessionStreamTask {
             activity_message: None,
             tasks: None,
             task_controls: None,
-            pending_submit: None,
+            pending_submits: VecDeque::new(),
             rejection_ack: 0,
             submission: None,
             abandoned_submit: None,
@@ -680,7 +680,7 @@ impl SessionStreamTask {
         if let Some(submission) = self.submission.take() {
             self.abandon(submission.seq);
         }
-        if let Some(submit) = self.pending_submit.take() {
+        while let Some(submit) = self.pending_submits.pop_front() {
             self.abandon(submit.seq);
         }
     }
@@ -815,12 +815,12 @@ impl SessionStreamTask {
             controls.abandon_submit(seq);
         }
         self.poll_refresh(scene);
-        if let Some(submit) = controls.take_pending_submit() {
-            if self.stopped {
+        if self.stopped {
+            while let Some(submit) = controls.take_pending_submit() {
                 controls.abandon_submit(submit.seq);
-            } else {
-                self.pending_submit = Some(submit);
             }
+        } else {
+            controls.drain_pending_submits(&mut self.pending_submits);
         }
         if let Some(submission) = self.submission.take() {
             let result = match submission.reply.try_recv() {
@@ -873,7 +873,7 @@ impl SessionStreamTask {
         let (Some(frame), Some(source)) = (&self.frame, &self.source_request) else {
             return;
         };
-        let Some(submit) = self.pending_submit.take() else {
+        let Some(submit) = self.pending_submits.pop_front() else {
             return;
         };
         let seq = submit.seq;
