@@ -7,9 +7,11 @@ mod enricher;
 mod exemplar;
 #[cfg(unix)]
 mod fitting;
+mod grid;
 mod layout;
 #[cfg_attr(not(unix), allow(dead_code))]
 mod manifold;
+mod modality;
 mod panel;
 #[cfg_attr(not(unix), allow(dead_code))]
 mod spaces;

@@ -3,8 +3,10 @@
 
 use super::*;
 
-const ALL: [&str; 4] = [
+const ALL: [&str; 6] = [
     "manifold_project",
+    "manifold_2d",
+    "modality_alignment",
     "weighted_mix",
     "exemplar_axis",
     "list_spaces",
@@ -247,19 +249,30 @@ fn answer(
             while is_busy.load(Ordering::Relaxed) {
                 thread::sleep(Duration::from_millis(5));
             }
-            let gain = match request["method"].as_str().unwrap() {
-                "tsne_3d" => 1.0,
-                "umap_3d" => 0.5,
-                "pacmap_3d" => 0.25,
+            let method = request["method"].as_str().unwrap();
+            let gain = match method {
+                "tsne_3d" | "tsne_2d" => 1.0,
+                "umap_3d" | "umap_2d" => 0.5,
+                "pacmap_3d" | "pacmap_2d" => 0.25,
                 method => panic!("unexpected method {method}"),
             };
             let asked = request["paths"].as_array().unwrap();
-            let coords: Vec<_> = asked
-                .iter()
-                .map(|path| fitted(index(path)).map(|value| gain * value))
-                .collect();
+            let coords: Value = if method.ends_with("_2d") {
+                json!(asked
+                    .iter()
+                    .map(|path| {
+                        let [x, y, _] = fitted(index(path));
+                        [gain * x, gain * y]
+                    })
+                    .collect::<Vec<_>>())
+            } else {
+                json!(asked
+                    .iter()
+                    .map(|path| fitted(index(path)).map(|value| gain * value))
+                    .collect::<Vec<_>>())
+            };
             reply(json!({
-                "method": request["method"], "space_weights": request["space_weights"],
+                "method": method, "space_weights": request["space_weights"],
                 "paths": asked, "coords": coords, "device_used": "cpu", "scale_p98": 1.0,
                 "fit_seconds": 0.1, "cache_hit": false
             }))
@@ -313,7 +326,7 @@ fn assert_near(actual: [f32; 3], expected: [f32; 3]) {
 #[test]
 fn fitted_layouts_are_the_default_and_are_fitted_once_per_method() {
     let mut fixture = Fixture::start(&ALL);
-    let first = fixture.project(ITEMS, json!({}), false);
+    let first = fixture.project(ITEMS, json!({"even_grid": false}), false);
     assert!(first.summary.starts_with("t-SNE 3D"), "{}", first.summary);
     assert_eq!(widget(&first, "mode").unwrap()["value"], "tsne_3d");
     assert_eq!(
@@ -335,18 +348,22 @@ fn fitted_layouts_are_the_default_and_are_fitted_once_per_method() {
     assert_eq!(request["force_refit"], false);
 
     // The same fit serves other views, scales, and a return from PCA.
-    let scaled = fixture.project(5, json!({"mode": "tsne_3d", "scale": 2.0}), false);
+    let scaled = fixture.project(
+        5,
+        json!({"mode": "tsne_3d", "scale": 2.0, "even_grid": false}),
+        false,
+    );
     assert_near(
         scaled.points[3].position,
         fitted(3).map(|value| 2.0 * value),
     );
     assert_ne!(scaled.frame_id, first.frame_id);
     assert_eq!(fixture.daemon.calls("list_spaces").len(), 1);
-    let pca = fixture.project(ITEMS, json!({"mode": "pca_3d"}), false);
+    let pca = fixture.project(ITEMS, json!({"mode": "pca_3d", "even_grid": false}), false);
     assert!(pca.summary.starts_with("PCA 3D"));
     assert_ne!(pca.points[0].position, first.points[0].position);
     assert!(widget(&pca, "pca_basis_variance").is_some());
-    let again = fixture.project(ITEMS, json!({}), false);
+    let again = fixture.project(ITEMS, json!({"even_grid": false}), false);
     assert_eq!(again.frame_id, first.frame_id);
     assert_eq!(again.points, first.points);
     assert_eq!(fixture.daemon.calls("project_manifold").len(), 1);
@@ -360,7 +377,7 @@ fn fitted_layouts_are_the_default_and_are_fitted_once_per_method() {
         ),
         ("pacmap_3d", "PaCMAP 3D", 0.25, json!({"n_neighbors": 15})),
     ] {
-        let layout = fixture.project(ITEMS, json!({"mode": mode}), false);
+        let layout = fixture.project(ITEMS, json!({"mode": mode, "even_grid": false}), false);
         assert!(layout.summary.starts_with(label));
         assert_near(
             layout.points[2].position,
@@ -374,7 +391,7 @@ fn fitted_layouts_are_the_default_and_are_fitted_once_per_method() {
         let calls = fixture.daemon.calls("project_manifold");
         assert_eq!(calls.last().unwrap().body["params"], params);
     }
-    let controls = json!({"mode": "umap_3d", "umap_neighbors": 12});
+    let controls = json!({"mode": "umap_3d", "umap_neighbors": 12, "even_grid": false});
     fixture.project(ITEMS, controls.clone(), false);
     let refit = fixture.project(ITEMS, controls, true);
     let calls = fixture.daemon.calls("project_manifold");
@@ -399,8 +416,9 @@ fn fitted_layouts_are_the_default_and_are_fitted_once_per_method() {
 #[test]
 fn new_items_join_a_fitted_layout_and_growth_refits_it() {
     let mut fixture = Fixture::start(&ALL);
-    let first = fixture.project(16, json!({}), false);
-    let grown = fixture.project(20, json!({}), false);
+    let continuous = json!({"even_grid": false});
+    let first = fixture.project(16, continuous.clone(), false);
+    let grown = fixture.project(20, continuous.clone(), false);
     assert_eq!(fixture.daemon.calls("project_manifold").len(), 1);
     assert_eq!(grown.frame_id, first.frame_id);
     assert_eq!(&grown.points[..16], first.points.as_slice());
@@ -409,7 +427,7 @@ fn new_items_join_a_fitted_layout_and_growth_refits_it() {
     let last = fitted(15);
     assert!((placed[1] - last[1]).abs() < 2.0, "{placed:?}");
     assert_eq!(
-        fixture.project(20, json!({}), false).points,
+        fixture.project(20, continuous.clone(), false).points,
         grown.points,
         "a placement holds still"
     );
@@ -443,7 +461,7 @@ fn new_items_join_a_fitted_layout_and_growth_refits_it() {
     let reported = embedding.reprojection_error_cube;
     assert!((reported - error).abs() < 1e-3, "{reported} != {error}");
 
-    let refit = fixture.project(ITEMS, json!({}), false);
+    let refit = fixture.project(ITEMS, continuous, false);
     assert_eq!(fixture.daemon.calls("project_manifold").len(), 2);
     assert_ne!(refit.frame_id, first.frame_id);
     assert_near(refit.points[17].position, fitted(17));
@@ -460,7 +478,7 @@ fn new_items_join_a_fitted_layout_and_growth_refits_it() {
 #[test]
 fn unprojecting_a_fitted_layout_returns_its_neighborhood() {
     let mut fixture = Fixture::start(&ALL);
-    let controls = json!({"scale": 1.5, "space": "pixels"});
+    let controls = json!({"scale": 1.5, "space": "pixels", "even_grid": false});
     let frame = fixture.project(ITEMS, controls, false);
     let at = frame.points[6].position;
     let result = fixture.unproject(&frame, at);
@@ -566,7 +584,8 @@ fn pca_stands_in_until_a_slow_fit_arrives() {
             id,
             LAYOUT_PROJECT,
             json!({
-                "layout_id": "embeddings", "item_ids": items, "control_values": {}, "offset": 0,
+                "layout_id": "embeddings", "item_ids": items,
+                "control_values": {"even_grid": false}, "offset": 0,
                 "limit": 100, "catalog_id": "fixture", "catalog_complete": true
             }),
         );
@@ -591,7 +610,7 @@ fn pca_stands_in_until_a_slow_fit_arrives() {
     assert!(after["value"].as_f64().unwrap() > before["value"].as_f64().unwrap());
 
     fixture.is_busy.store(false, Ordering::Relaxed);
-    let fitted_layout = fixture.project(ITEMS, json!({}), false);
+    let fitted_layout = fixture.project(ITEMS, json!({"even_grid": false}), false);
     assert!(fitted_layout.summary.starts_with("t-SNE 3D"));
     assert!(widget(&fitted_layout, "fitting_1").is_none());
     assert_near(fitted_layout.points[4].position, fitted(4));
@@ -767,7 +786,7 @@ fn an_older_daemon_keeps_pca_and_hides_what_it_lacks() {
     let axes = fixture.project(
         ITEMS,
         json!({
-            "mode": "text_axes", "text_axis_x_source": "exemplar",
+            "mode": "text_axes", "text_axis_x_source": "exemplar", "even_grid": false,
             "text_axis_x_neg": "00.png, 01.png", "text_axis_x_pos": "22.png, 24"
         }),
         false,
@@ -864,6 +883,7 @@ fn mixed_spaces_blend_locally_and_tell_the_daemon_their_weights() {
 
     // Text reads the part of the mix it was embedded in, with exact axes.
     let mut text = controls.clone();
+    text["even_grid"] = json!(false);
     for (id, value) in [
         ("mode", "text_axes"),
         ("text_axis_x_neg", "west"),
@@ -884,6 +904,7 @@ fn mixed_spaces_blend_locally_and_tell_the_daemon_their_weights() {
 
     // A placed search keeps the fitted X and Y, and marks the query.
     let mut search = controls.clone();
+    search["even_grid"] = json!(false);
     search["query"] = json!("east");
     search["search_mode"] = json!("place");
     let placed = fixture.project(ITEMS, search, false);
@@ -1015,6 +1036,7 @@ fn a_space_without_text_still_has_layouts_and_example_axes() {
 
     let controls = json!({
         "space": "pixels", "mode": "text_axes", "query": "east", "search_mode": "place",
+        "even_grid": false,
         "text_axis_x_source": "exemplar",
         "text_axis_x_neg": fixture.paths[1], "text_axis_x_pos": fixture.paths[2],
         "text_axis_y_pos": "east"
@@ -1043,7 +1065,7 @@ fn a_space_without_text_still_has_layouts_and_example_axes() {
 fn example_axes_use_the_daemon_and_hold_still() {
     let mut fixture = Fixture::start(&ALL);
     let controls = json!({
-        "mode": "text_axes", "scale": 2.0,
+        "mode": "text_axes", "scale": 2.0, "even_grid": false,
         "text_axis_x_source": "exemplar", "text_axis_x_neg": "3, 00.png", "text_axis_x_pos": "20.png",
         "text_axis_y_source": "pc:0",
         "text_axis_z_neg": "west", "text_axis_z_pos": "east"
@@ -1222,7 +1244,8 @@ fn an_instruction_reaches_the_axis_prompts_but_not_the_search() {
 
     // A search for the same words leaves the axis alone.
     let mut controls = json!({
-        "mode": "text_axes", "text_instruction": "Turn", "text_axis_x_pos": "east"
+        "mode": "text_axes", "text_instruction": "Turn", "text_axis_x_pos": "east",
+        "even_grid": false
     });
     let axes = fixture.project(ITEMS, controls.clone(), false);
     for search_mode in ["highlight", "place"] {
@@ -1245,7 +1268,7 @@ fn an_instruction_reaches_the_axis_prompts_but_not_the_search() {
 #[test]
 fn pca_picks_components_without_jumping_or_per_axis_stretching() {
     let mut fixture = Fixture::start(&ALL);
-    let default_pca = fixture.project(ITEMS, json!({"mode": "pca_3d"}), false);
+    let default_pca = fixture.project(ITEMS, json!({"mode": "pca_3d", "even_grid": false}), false);
     let mode = widget(&default_pca, "mode").unwrap();
     let mode_values: Vec<_> = mode["options"]
         .as_array()
@@ -1265,12 +1288,12 @@ fn pca_picks_components_without_jumping_or_per_axis_stretching() {
     // default PCA 3D identically (no coordinate jump and identical frame_id).
     let explicit_pca = fixture.project(
         ITEMS,
-        json!({"mode": "pca_3d", "pc_x": "0", "pc_y": "1", "pc_z": "2"}),
+        json!({"mode": "pca_3d", "pc_x": "0", "pc_y": "1", "pc_z": "2", "even_grid": false}),
         false,
     );
     let legacy_pick = fixture.project(
         ITEMS,
-        json!({"mode": "pick_components", "pc_x": "0", "pc_y": "1", "pc_z": "2"}),
+        json!({"mode": "pick_components", "pc_x": "0", "pc_y": "1", "pc_z": "2", "even_grid": false}),
         false,
     );
     assert_eq!(explicit_pca.frame_id, default_pca.frame_id);
@@ -1301,6 +1324,7 @@ fn pca_picks_components_without_jumping_or_per_axis_stretching() {
         ITEMS,
         json!({
             "mode": "text_axes",
+            "even_grid": false,
             "text_axis_x_neg": "west",
             "text_axis_x_pos": "east",
             "text_axis_z_source": "pc:2"
@@ -1321,7 +1345,7 @@ fn pca_picks_components_without_jumping_or_per_axis_stretching() {
     // isotropic PCA frame scale (no per-axis stretching to +-12).
     let swapped = fixture.project(
         ITEMS,
-        json!({"mode": "pca_3d", "pc_x": "1", "pc_y": "0", "pc_z": "2"}),
+        json!({"mode": "pca_3d", "pc_x": "1", "pc_y": "0", "pc_z": "2", "even_grid": false}),
         false,
     );
     assert_ne!(swapped.frame_id, default_pca.frame_id);
@@ -1348,7 +1372,7 @@ fn pca_picks_components_without_jumping_or_per_axis_stretching() {
     // local_knn and cohort_mean priors, and repeated PCs do not inflate hull norm.
     let repeated = fixture.project(
         ITEMS,
-        json!({"mode": "pca_3d", "pc_x": "0", "pc_y": "0", "pc_z": "0"}),
+        json!({"mode": "pca_3d", "pc_x": "0", "pc_y": "0", "pc_z": "0", "even_grid": false}),
         false,
     );
     for (label, layout) in [("swapped", &swapped), ("repeated", &repeated)] {
@@ -1379,10 +1403,1053 @@ fn pca_picks_components_without_jumping_or_per_axis_stretching() {
         "pc_x": widget(&default_pca, "pc_x").unwrap()["value"],
         "pc_y": widget(&default_pca, "pc_y").unwrap()["value"],
         "pc_z": widget(&default_pca, "pc_z").unwrap()["value"],
+        "even_grid": false,
     });
     let small_refit = fixture.project(3, echoed_controls, true);
     assert_eq!(small_refit.error, None);
     assert_eq!(small_refit.points.len(), 3);
     assert!(small_refit.points.iter().all(|p| p.position[2] == 0.0));
     fixture.session.finish();
+}
+
+#[test]
+fn even_grid_is_default_collision_free_and_unprojects_cleanly() {
+    let mut fixture = Fixture::start(&ALL);
+    let gridded = fixture.project(ITEMS, json!({}), false);
+    assert_eq!(widget(&gridded, "even_grid").unwrap()["value"], true);
+    assert!(widget(&gridded, "balance_media").is_none());
+    let unique: BTreeSet<[i64; 3]> = gridded
+        .points
+        .iter()
+        .map(|p| p.position.map(|v| (v * 1000.0).round() as i64))
+        .collect();
+    assert_eq!(unique.len(), ITEMS);
+
+    // Scaling scales lattice spacing proportionally.
+    let doubled = fixture.project(ITEMS, json!({"scale": 2.0}), false);
+    assert_ne!(doubled.frame_id, gridded.frame_id);
+    for (a, b) in gridded.points.iter().zip(&doubled.points) {
+        assert_near(b.position, a.position.map(|v| v * 2.0));
+    }
+
+    // Unprojecting an occupied grid cell stays in bounds, finds the exact item,
+    // and keeps low error / high confidence instead of blurring across cells.
+    let at = gridded.points[5].position;
+    let inside = fixture.unproject(&gridded, at);
+    assert!(inside.in_bounds && inside.cell_occupied);
+    assert_eq!(inside.neighbors[0].item_id, gridded.points[5].item_id);
+    let inside_emb = inside.embedding.as_ref().unwrap();
+    assert!(
+        inside_emb.reprojection_error_cube < 0.05,
+        "occupied grid cell error={}",
+        inside_emb.reprojection_error_cube
+    );
+    assert!(
+        inside_emb.confidence >= 0.80,
+        "occupied grid cell confidence={}",
+        inside_emb.confidence
+    );
+    let far = fixture.unproject(&gridded, [100.0, 0.0, 0.0]);
+    assert!(!far.in_bounds);
+
+    // Text axes under Even grid normalize axis_poles coord_norm by grid half-extent
+    // across all scales and show continuous coordinates in coordinate_labels.
+    for scale in [0.1_f64, 1.0, 10.0] {
+        let grid_text = fixture.project(
+            ITEMS,
+            json!({
+                "mode": "text_axes",
+                "text_axis_x_neg": "west",
+                "text_axis_x_pos": "east",
+                "scale": scale
+            }),
+            false,
+        );
+        let cont_text = fixture.project(
+            ITEMS,
+            json!({
+                "mode": "text_axes",
+                "text_axis_x_neg": "west",
+                "text_axis_x_pos": "east",
+                "scale": scale,
+                "even_grid": false
+            }),
+            false,
+        );
+        let far_east = grid_text
+            .points
+            .iter()
+            .max_by(|a, b| a.position[0].total_cmp(&b.position[0]))
+            .unwrap();
+        let cont_east = cont_text
+            .points
+            .iter()
+            .find(|p| p.item_id == far_east.item_id)
+            .unwrap();
+        assert_eq!(
+            far_east.coordinate_labels, cont_east.coordinate_labels,
+            "even-grid coordinate labels must reflect continuous values"
+        );
+        let unproj = fixture.unproject(&grid_text, far_east.position);
+        let poles = &unproj.embedding.as_ref().unwrap().axis_poles;
+        assert_eq!(poles.len(), 1);
+        assert!(
+            (poles[0].coord_norm - 1.0).abs() < 1e-4,
+            "scale={scale}: far-east coord_norm should be 1.0, got {}",
+            poles[0].coord_norm
+        );
+    }
+
+    // Toggling even_grid off restores continuous manifold coordinates.
+    let continuous = fixture.project(ITEMS, json!({"even_grid": false}), false);
+    assert_ne!(continuous.frame_id, gridded.frame_id);
+    assert_near(continuous.points[0].position, fitted(0));
+    fixture.session.finish();
+}
+
+#[test]
+fn text_axes_hides_pca_chrome_when_unused_and_supports_2d_manifold_plus_z_axis() {
+    let mut fixture = Fixture::start(&ALL);
+    let pure_text = fixture.project(
+        ITEMS,
+        json!({
+            "mode": "text_axes",
+            "text_axis_x_neg": "west",
+            "text_axis_x_pos": "east"
+        }),
+        false,
+    );
+    // Pure text axes hides Refit PCA and PCA Top-3 Variance, and offers 2D plane.
+    assert!(widget(&pure_text, "refit").is_none());
+    assert!(widget(&pure_text, "pca_basis_variance").is_none());
+    assert!(widget(&pure_text, "text_plane").is_some());
+    assert_eq!(
+        widget(&pure_text, "text_instruction").unwrap()["placeholder"],
+        "How to judge axis prompts"
+    );
+
+    // Picking a PC axis brings back Refit PCA and PCA Top-3 Variance.
+    let with_pc = fixture.project(
+        ITEMS,
+        json!({
+            "mode": "text_axes",
+            "text_axis_x_neg": "west",
+            "text_axis_x_pos": "east",
+            "text_axis_z_source": "pc:0"
+        }),
+        false,
+    );
+    assert_eq!(widget(&with_pc, "refit").unwrap()["label"], "Refit PCA");
+    assert!(widget(&with_pc, "pca_basis_variance").is_some());
+
+    // Pairing a 2D t-SNE plane on X/Y with a Text axis on Z hides X/Y cards,
+    // keeps the Z card, fits tsne_2d, and preserves Z calibration + unproject.
+    let combo = fixture.project(
+        ITEMS,
+        json!({
+            "mode": "text_axes",
+            "text_plane": "tsne_2d",
+            "text_axis_z_neg": "west",
+            "text_axis_z_pos": "east",
+            "even_grid": false
+        }),
+        false,
+    );
+    assert!(combo.summary.starts_with("t-SNE 2D"), "{}", combo.summary);
+    assert_eq!(widget(&combo, "refit").unwrap()["label"], "Refit");
+    assert!(widget(&combo, "tsne_perplexity").is_some());
+    assert!(widget(&combo, "text_axis_x_source").is_none());
+    assert!(widget(&combo, "text_axis_y_source").is_none());
+    assert!(widget(&combo, "text_axis_z_source").is_some());
+    assert!(widget(&combo, "pca_basis_variance").is_none());
+    assert_eq!(combo.axis_labels[0].as_deref(), Some("t-SNE 1"));
+    assert_eq!(combo.axis_labels[1].as_deref(), Some("t-SNE 2"));
+    assert_eq!(combo.axis_labels[2].as_deref(), Some("west ↔ east"));
+    for (index, point) in combo.points.iter().enumerate() {
+        let [fx, fy, _] = fitted(index);
+        assert!((point.position[0] - fx).abs() < 1e-3);
+        assert!((point.position[1] - fy).abs() < 1e-3);
+    }
+    let max_z = combo
+        .points
+        .iter()
+        .map(|p| p.position[2].abs())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        (11.9..=13.5).contains(&max_z),
+        "calibrated Z axis should fill the cube (p98 = 12), got max_z={max_z}"
+    );
+    let calls = fixture.daemon.calls("project_manifold");
+    assert_eq!(calls.last().unwrap().body["method"], "tsne_2d");
+    fixture.session.finish();
+}
+
+#[test]
+fn mixed_media_balancing_removes_video_bias_on_native_and_cosine_axes() {
+    let folder = tempfile::tempdir().unwrap();
+    let socket = folder.path().join("mixed.sock");
+    let root = folder.path().join("media");
+    fs::create_dir(&root).unwrap();
+    let mut paths = Vec::new();
+    let mut items = Vec::new();
+    let mut rows = Vec::new();
+    let mut native_scores = BTreeMap::new();
+    for i in 0..40usize {
+        let path = file(&root, &format!("img_{i:02}.png"), &[i as u8]);
+        let pstr = path.to_str().unwrap().to_owned();
+        let t = (i as f32 - 20.0) * 0.01;
+        let vec = unit([1.0, 0.0, t, 0.05]);
+        items.push(item(
+            i as u64 + 1,
+            &path,
+            true,
+            RepresentationRole::Primary,
+            "image/png",
+        ));
+        rows.push((pstr.clone(), "image", "visual", None, Some(vec)));
+        native_scores.insert(pstr.clone(), [0.20 + 0.004 * (i as f32 - 20.0)]);
+        paths.push(pstr);
+    }
+    for i in 0..16usize {
+        let path = file(&root, &format!("vid_{i:02}.mp4"), &[100 + i as u8]);
+        let pstr = path.to_str().unwrap().to_owned();
+        let t = (i as f32 - 8.0) * 0.01;
+        let vec = unit([0.0, 1.0, t, 0.05]);
+        items.push(item(
+            41 + i as u64,
+            &path,
+            true,
+            RepresentationRole::Primary,
+            "video/mp4",
+        ));
+        rows.push((pstr.clone(), "video", "visual", None, Some(vec)));
+        // Videos carry a +0.27 additive bias on daemon native text scores.
+        native_scores.insert(pstr.clone(), [0.47 + 0.004 * (i as f32 - 8.0)]);
+        paths.push(pstr);
+    }
+    let _daemon = Mock::start(&socket, move |request| {
+        match request["cmd"].as_str().unwrap() {
+            "hello" => hello_v2(),
+            "status" => ndjson(json!({"indexing": {"state": "idle"}})),
+            "index_folders" => ndjson(json!({"state": "idle", "remaining": 0})),
+            "vectors" => indexed(rows.clone()),
+            "score_texts" => ndjson(json!({
+                "layout_space_id": "visual",
+                "dim": DIM,
+                "scoring_mode": "cosine",
+                "scores": native_scores
+            })),
+            "embed_text" => text(&request),
+            cmd => panic!("unexpected command {cmd}"),
+        }
+    });
+
+    let mut session = Session::start();
+    session.configure(&socket, json!({"roots": root.to_str().unwrap()}));
+    session.enrich(3, &items, json!({}));
+    let ids: Vec<u64> = (1..=56).collect();
+
+    // Balanced (default ON): toggle appears and videos do not monopolize the top.
+    let balanced = session.project(
+        4,
+        &ids,
+        json!({
+            "mode": "text_axes",
+            "text_axis_x_pos": "concept",
+            "even_grid": false
+        }),
+        false,
+    );
+    assert_eq!(widget(&balanced, "balance_media").unwrap()["value"], true);
+    let mut ranked_bal: Vec<_> = balanced
+        .points
+        .iter()
+        .map(|p| (p.item_id, p.position[0]))
+        .collect();
+    ranked_bal.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let bal_top10_videos = ranked_bal
+        .iter()
+        .take(10)
+        .filter(|(id, _)| *id > 40)
+        .count();
+
+    // Unbalanced: videos take almost every spot at the top extreme.
+    let raw = session.project(
+        5,
+        &ids,
+        json!({
+            "mode": "text_axes",
+            "text_axis_x_pos": "concept",
+            "even_grid": false,
+            "balance_media": false
+        }),
+        false,
+    );
+    let mut ranked_raw: Vec<_> = raw
+        .points
+        .iter()
+        .map(|p| (p.item_id, p.position[0]))
+        .collect();
+    ranked_raw.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let raw_top10_videos = ranked_raw
+        .iter()
+        .take(10)
+        .filter(|(id, _)| *id > 40)
+        .count();
+    assert_eq!(raw_top10_videos, 10, "unbalanced should be 10/10 videos");
+    assert!(
+        bal_top10_videos <= 4,
+        "balanced should stop videos monopolizing top 10, got {bal_top10_videos}"
+    );
+    session.finish();
+}
+
+#[test]
+fn text_plane_preserves_pc_z_axis_growth_stability_and_unprojects_xy_plus_z() {
+    // First projection enters 2D plane directly with a known preferred space (`pixels`)
+    // and Z = pc:0 (no prior pure-text projection!). PCA basis must still fit so Z works
+    // and `text_axis_z_source` stays `pc:0`.
+    let mut fixture = Fixture::start(&ALL);
+    let pc_plane = fixture.project(
+        18,
+        json!({
+            "mode": "text_axes",
+            "space": "pixels",
+            "text_plane": "tsne_2d",
+            "text_axis_z_source": "pc:0",
+            "even_grid": false
+        }),
+        false,
+    );
+    assert_eq!(
+        widget(&pc_plane, "text_axis_z_source").unwrap()["value"],
+        "pc:0"
+    );
+    assert!(
+        pc_plane.axis_labels[2]
+            .as_deref()
+            .is_some_and(|label| label.starts_with("PC1")),
+        "expected PC1 Z label, got {:?}",
+        pc_plane.axis_labels[2]
+    );
+    let max_pc_z = pc_plane
+        .points
+        .iter()
+        .map(|p| p.position[2].abs())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        max_pc_z > 1.0,
+        "PC1 Z axis must be active on first 2D plane projection, got max_z={max_pc_z}"
+    );
+
+    // Text Z on a 2D plane freezes calibration on its basis: adding a few items below
+    // growth threshold must not move existing immutable items under the same frame_id.
+    let text_plane_18 = fixture.project(
+        18,
+        json!({
+            "mode": "text_axes",
+            "text_plane": "tsne_2d",
+            "text_axis_z_neg": "west",
+            "text_axis_z_pos": "east",
+            "even_grid": false
+        }),
+        false,
+    );
+    let text_plane_21 = fixture.project(
+        21,
+        json!({
+            "mode": "text_axes",
+            "text_plane": "tsne_2d",
+            "text_axis_z_neg": "west",
+            "text_axis_z_pos": "east",
+            "even_grid": false
+        }),
+        false,
+    );
+    assert_eq!(text_plane_18.frame_id, text_plane_21.frame_id);
+    for (before, after) in text_plane_18.points.iter().zip(&text_plane_21.points) {
+        assert_eq!(before.item_id, after.item_id);
+        assert!(!after.mutable_position);
+        assert_near(before.position, after.position);
+    }
+
+    // Unprojecting two opposite XY locations on a 2D plane must produce distinct target
+    // vectors for BOTH CohortMean and LocalKnn priors (even far from any single item).
+    for prior in ["cohort_mean", "local_knn"] {
+        let a = fixture.unproject_with_prior(&text_plane_21, [8.0, -6.0, 0.0], Some(prior));
+        let b = fixture.unproject_with_prior(&text_plane_21, [-8.0, 5.5, 0.0], Some(prior));
+        let ea = a.embedding.unwrap();
+        let eb = b.embedding.unwrap();
+        assert_eq!(ea.nullspace_prior_used, NullspacePrior::LocalKnn);
+        assert_eq!(eb.nullspace_prior_used, NullspacePrior::LocalKnn);
+        let ta = ea.target_vector.unwrap();
+        let tb = eb.target_vector.unwrap();
+        let cos = dot(&ta, &tb);
+        assert!(
+            cos < 0.85,
+            "prior={prior}: opposite XY points on 2D plane must not collapse to identical target (cos={cos})"
+        );
+    }
+    fixture.session.finish();
+}
+
+#[test]
+fn mixed_media_balancing_keeps_immutable_positions_search_scores_and_raw_embeddings() {
+    let folder = tempfile::tempdir().unwrap();
+    let socket = folder.path().join("mixed_stable.sock");
+    let root = folder.path().join("media");
+    fs::create_dir(&root).unwrap();
+
+    let mut items = Vec::new();
+    let mut rows = Vec::new();
+    let mut raw_by_id: BTreeMap<u64, [f32; DIM]> = BTreeMap::new();
+    let mut fitted_coords: BTreeMap<String, [f32; 3]> = BTreeMap::new();
+    for i in 0..40usize {
+        let id = i as u64 + 1;
+        let path = file(&root, &format!("img_{i:02}.png"), &[i as u8]);
+        let pstr = path.to_str().unwrap().to_owned();
+        let t = (i as f32 - 20.0) * 0.02;
+        let vec = unit([1.0, 0.0, t, 0.05 + (i % 5) as f32 * 0.01]);
+        items.push(item(
+            id,
+            &path,
+            true,
+            RepresentationRole::Primary,
+            "image/png",
+        ));
+        rows.push((pstr.clone(), "image", "visual", None, Some(vec)));
+        raw_by_id.insert(id, vec);
+        fitted_coords.insert(pstr, [(i as f32 - 20.0) * 0.5, (i % 5) as f32 - 2.0, 0.0]);
+    }
+    for i in 0..19usize {
+        let id = 41 + i as u64;
+        let path = file(&root, &format!("vid_{i:02}.mp4"), &[100 + i as u8]);
+        let pstr = path.to_str().unwrap().to_owned();
+        let t = (i as f32 - 9.0) * 0.02;
+        let vec = unit([0.0, 1.0, t, 0.05 + (i % 4) as f32 * 0.01]);
+        items.push(item(
+            id,
+            &path,
+            true,
+            RepresentationRole::Primary,
+            "video/mp4",
+        ));
+        rows.push((pstr.clone(), "video", "visual", None, Some(vec)));
+        raw_by_id.insert(id, vec);
+        fitted_coords.insert(pstr, [(i as f32 - 9.0) * 0.5, (i % 4) as f32 - 1.5, 1.0]);
+    }
+    let daemon = Mock::start(&socket, move |request| {
+        match request["cmd"].as_str().unwrap() {
+            "hello" => {
+                let (mut hello, body) = hello_v2();
+                hello["capabilities"] = json!([
+                    "vectors_stream",
+                    "manifold_project",
+                    "manifold_2d",
+                    "modality_alignment",
+                    "exemplar_axis",
+                    "search"
+                ]);
+                (hello, body)
+            }
+            "status" => ndjson(json!({"indexing": {"state": "idle"}})),
+            "index_folders" => ndjson(json!({"state": "idle", "remaining": 0})),
+            "vectors" => indexed(rows.clone()),
+            "project_manifold" => {
+                let req_paths: Vec<String> = request["paths"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.as_str().unwrap().to_owned())
+                    .collect();
+                let is_2d = request["method"]
+                    .as_str()
+                    .is_some_and(|m| m.ends_with("_2d"));
+                let coords: Value = if is_2d {
+                    json!(req_paths
+                        .iter()
+                        .map(|p| [fitted_coords[p][0], fitted_coords[p][1]])
+                        .collect::<Vec<_>>())
+                } else {
+                    json!(req_paths
+                        .iter()
+                        .map(|p| fitted_coords[p])
+                        .collect::<Vec<_>>())
+                };
+                let (mut header, body) = ndjson(json!({
+                    "paths": req_paths,
+                    "coords": coords,
+                    "method": request["method"],
+                    "device": "cpu"
+                }));
+                header["protocol_version"] = json!(2);
+                (header, body)
+            }
+            "embed_text" => {
+                let texts = request["texts"].as_array().unwrap();
+                let vectors: Vec<[f32; DIM]> = texts
+                    .iter()
+                    .map(|t| match t.as_str().unwrap() {
+                        "video_query" => unit([0.0, 1.0, 0.0, 0.05]),
+                        "west" => unit([0.0, 0.0, -1.0, 0.0]),
+                        "east" => unit([0.0, 0.0, 1.0, 0.0]),
+                        _ => unit([1.0, 0.0, 0.0, 0.0]),
+                    })
+                    .collect();
+                ndjson(json!({
+                    "layout_space_id": "visual",
+                    "dim": DIM,
+                    "vectors": vectors
+                }))
+            }
+            "search" => ndjson(json!({"ok": false, "error": "unsupported"})),
+            cmd => panic!("unexpected command {cmd}"),
+        }
+    });
+
+    let mut session = Session::start();
+    session.configure(&socket, json!({"roots": root.to_str().unwrap()}));
+    session.enrich(3, &items, json!({}));
+
+    let base_ids: Vec<u64> = (1..=56).collect();
+    let plus3_ids: Vec<u64> = (1..=59).collect();
+    let hide1_img: Vec<u64> = (2..=56).collect();
+    let hide12_vid: Vec<u64> = (1..=44).collect();
+    let hide_all_vid: Vec<u64> = (1..=40).collect();
+
+    let positions = |res: &LayoutProjectResult| -> BTreeMap<u64, [f32; 3]> {
+        res.points.iter().map(|p| (p.item_id, p.position)).collect()
+    };
+
+    // 1. t-SNE 3D, 2D plane + Text Z, PCA 3D, and two-pole Text Axes all keep immutable
+    //    items completely pinned when adding 3 videos, hiding 1 image, hiding 12 videos,
+    //    or hiding ALL videos (leaving only images) without discarding the fitted manifold.
+    let mut seq = 10u64;
+    for (expected_prefix, controls) in [
+        ("t-SNE", json!({"mode": "tsne_3d", "even_grid": false})),
+        (
+            "t-SNE 2D",
+            json!({
+                "mode": "text_axes",
+                "text_plane": "tsne_2d",
+                "text_axis_z_neg": "west",
+                "text_axis_z_pos": "east",
+                "even_grid": false
+            }),
+        ),
+        ("PCA 3D", json!({"mode": "pca_3d", "even_grid": false})),
+        (
+            "Text Axes",
+            json!({"mode": "text_axes", "text_axis_x_neg": "west", "text_axis_x_pos": "east", "even_grid": false}),
+        ),
+    ] {
+        let base = session.project(seq, &base_ids, controls.clone(), false);
+        assert!(
+            base.summary.starts_with(expected_prefix),
+            "expected summary starting with {expected_prefix}, got {}",
+            base.summary
+        );
+        seq += 1;
+        let base_pos = positions(&base);
+        for subset in [&plus3_ids, &hide1_img, &hide12_vid, &hide_all_vid] {
+            let next = session.project(seq, subset, controls.clone(), false);
+            seq += 1;
+            assert_eq!(next.frame_id, base.frame_id, "controls={controls}");
+            for pt in &next.points {
+                if let Some(&orig) = base_pos.get(&pt.item_id) {
+                    assert!(!pt.mutable_position);
+                    assert_near(pt.position, orig);
+                }
+            }
+        }
+    }
+    // Exactly one fit for tsne_3d and one for tsne_2d — hiding all videos must NOT refit.
+    assert_eq!(daemon.calls("project_manifold").len(), 2);
+
+    // 2. Search scores are computed from raw vectors and never change when toggling balance_media.
+    let search_bal = session.project(
+        seq,
+        &base_ids,
+        json!({
+            "mode": "pca_3d",
+            "even_grid": false,
+            "query": "video_query",
+            "search_mode": "highlight",
+            "balance_media": true
+        }),
+        false,
+    );
+    seq += 1;
+    let search_raw = session.project(
+        seq,
+        &base_ids,
+        json!({
+            "mode": "pca_3d",
+            "even_grid": false,
+            "query": "video_query",
+            "search_mode": "highlight",
+            "balance_media": false
+        }),
+        false,
+    );
+    seq += 1;
+    assert_eq!(
+        search_bal.scores.as_ref().unwrap().values,
+        search_raw.scores.as_ref().unwrap().values,
+        "balance_media layout toggle must not alter search scores"
+    );
+
+    // 3. `include_neighbor_embeddings` returns each neighbor's raw stored embedding,
+    //    never an aligned synthetic vector.
+    let video_pt = search_bal.points.iter().find(|p| p.item_id == 45).unwrap();
+    session.send_request(
+        seq,
+        LAYOUT_UNPROJECT,
+        json!({
+            "layout_id": "embeddings",
+            "frame_id": search_bal.frame_id,
+            "coord_revision": 1,
+            "position_cube": video_pt.position,
+            "k": 4,
+            "include_embedding": true,
+            "include_neighbor_embeddings": true
+        }),
+    );
+    let unproj: LayoutUnprojectResult = session.result(seq);
+    let neighbor = unproj
+        .neighbors
+        .iter()
+        .find(|n| n.item_id == 45)
+        .expect("video 45 should be its own nearest neighbor");
+    let got_emb = neighbor.embedding.as_ref().unwrap();
+    for (g, e) in got_emb.iter().zip(&raw_by_id[&45]) {
+        assert!(
+            (g - e).abs() < 1e-5,
+            "neighbor embedding must equal raw stored vector: got {got_emb:?}, expected {:?}",
+            raw_by_id[&45]
+        );
+    }
+    session.finish();
+}
+
+#[test]
+fn daemon_without_modality_alignment_avoids_redundant_refits_and_falls_back_for_exemplars() {
+    let folder = tempfile::tempdir().unwrap();
+    let socket = folder.path().join("legacy_cap.sock");
+    let root = folder.path().join("media");
+    fs::create_dir(&root).unwrap();
+    let mut items = Vec::new();
+    let mut rows = Vec::new();
+    let mut coords_map = BTreeMap::new();
+    for i in 0..20usize {
+        let id = i as u64 + 1;
+        let path = file(&root, &format!("img_{i:02}.png"), &[i as u8]);
+        let pstr = path.to_str().unwrap().to_owned();
+        let vec = unit([1.0, 0.0, (i as f32 - 10.0) * 0.02, 0.05]);
+        items.push(item(
+            id,
+            &path,
+            true,
+            RepresentationRole::Primary,
+            "image/png",
+        ));
+        rows.push((pstr.clone(), "image", "visual", None, Some(vec)));
+        coords_map.insert(pstr, [i as f32 - 10.0, 0.0, 0.0]);
+    }
+    for i in 0..8usize {
+        let id = 21 + i as u64;
+        let path = file(&root, &format!("vid_{i:02}.mp4"), &[100 + i as u8]);
+        let pstr = path.to_str().unwrap().to_owned();
+        let vec = unit([0.0, 1.0, (i as f32 - 4.0) * 0.02, 0.05]);
+        items.push(item(
+            id,
+            &path,
+            true,
+            RepresentationRole::Primary,
+            "video/mp4",
+        ));
+        rows.push((pstr.clone(), "video", "visual", None, Some(vec)));
+        coords_map.insert(pstr, [i as f32 - 4.0, 2.0, 0.0]);
+    }
+    // Advertises manifold_project + exemplar_axis, but NOT modality_alignment.
+    let (mut legacy_hello, legacy_body) = hello_v2();
+    legacy_hello["capabilities"] = json!([
+        "vectors_stream",
+        "manifold_project",
+        "exemplar_axis",
+        "search"
+    ]);
+    let daemon = Mock::start(&socket, move |request| {
+        match request["cmd"].as_str().unwrap() {
+            "hello" => (legacy_hello.clone(), legacy_body.clone()),
+            "status" => ndjson(json!({"indexing": {"state": "idle"}})),
+            "index_folders" => ndjson(json!({"state": "idle", "remaining": 0})),
+            "vectors" => indexed(rows.clone()),
+            "project_manifold" => {
+                let req_paths: Vec<String> = request["paths"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.as_str().unwrap().to_owned())
+                    .collect();
+                let coords: Vec<[f32; 3]> = req_paths.iter().map(|p| coords_map[p]).collect();
+                let (mut header, body) = ndjson(
+                    json!({"paths": req_paths, "coords": coords, "method": "tsne_3d", "device": "cpu"}),
+                );
+                header["protocol_version"] = json!(2);
+                (header, body)
+            }
+            "exemplar_axis" => {
+                panic!("must not call unaligned daemon exemplar_axis when balancing mixed media")
+            }
+            cmd => panic!("unexpected command {cmd}"),
+        }
+    });
+
+    let mut session = Session::start();
+    session.configure(&socket, json!({"roots": root.to_str().unwrap()}));
+    session.enrich(3, &items, json!({}));
+    let ids: Vec<u64> = (1..=28).collect();
+
+    // Toggling balance_media must NOT trigger a redundant second project_manifold call.
+    session.project(
+        4,
+        &ids,
+        json!({"mode": "tsne_3d", "balance_media": true, "even_grid": false}),
+        false,
+    );
+    session.project(
+        5,
+        &ids,
+        json!({"mode": "tsne_3d", "balance_media": false, "even_grid": false}),
+        false,
+    );
+    assert_eq!(daemon.calls("project_manifold").len(), 1);
+
+    // Exemplar axis with balance_media=true falls back locally to aligned centroid_axis
+    // rather than calling the unaligned daemon and shifting the axis mean.
+    let ex = session.project(
+        6,
+        &ids,
+        json!({
+            "mode": "text_axes",
+            "text_axis_x_source": "exemplar",
+            "text_axis_x_neg": "img_00.png",
+            "text_axis_x_pos": "img_19.png",
+            "balance_media": true,
+            "even_grid": false
+        }),
+        false,
+    );
+    assert!(daemon.calls("exemplar_axis").is_empty());
+    let mean_x: f32 = ex.points.iter().map(|p| p.position[0]).sum::<f32>() / ex.points.len() as f32;
+    assert!(
+        mean_x.abs() < 1.0,
+        "aligned centroid_axis should stay centered near 0, got mean_x={mean_x}"
+    );
+    session.finish();
+}
+
+#[test]
+fn late_arriving_videos_trigger_modality_refit_on_pca_and_manifolds() {
+    let folder = tempfile::tempdir().unwrap();
+    let socket = folder.path().join("late_videos.sock");
+    let root = folder.path().join("media");
+    fs::create_dir(&root).unwrap();
+
+    let mut items = Vec::new();
+    let mut rows = Vec::new();
+    let mut coords_map = BTreeMap::new();
+    for i in 0..40usize {
+        let id = i as u64 + 1;
+        let path = file(&root, &format!("img_{i:02}.png"), &[i as u8]);
+        let pstr = path.to_str().unwrap().to_owned();
+        let t = (i as f32 - 20.0) * 0.02;
+        let vec = unit([1.0, 0.0, t, 0.05 + (i % 5) as f32 * 0.01]);
+        items.push(item(
+            id,
+            &path,
+            true,
+            RepresentationRole::Primary,
+            "image/png",
+        ));
+        rows.push((pstr.clone(), "image", "visual", None, Some(vec)));
+        coords_map.insert(pstr, [(i as f32 - 20.0) * 0.5, (i % 5) as f32 - 2.0, 0.0]);
+    }
+    for i in 0..19usize {
+        let id = 41 + i as u64;
+        let path = file(&root, &format!("vid_{i:02}.mp4"), &[100 + i as u8]);
+        let pstr = path.to_str().unwrap().to_owned();
+        let t = (i as f32 - 9.0) * 0.02;
+        let vec = unit([0.0, 1.0, t, 0.05 + (i % 4) as f32 * 0.01]);
+        items.push(item(
+            id,
+            &path,
+            true,
+            RepresentationRole::Primary,
+            "video/mp4",
+        ));
+        rows.push((pstr.clone(), "video", "visual", None, Some(vec)));
+        coords_map.insert(pstr, [(i as f32 - 9.0) * 0.5, (i % 4) as f32 - 1.5, 0.5]);
+    }
+    let daemon = Mock::start(&socket, move |request| {
+        match request["cmd"].as_str().unwrap() {
+            "hello" => {
+                let (mut hello, body) = hello_v2();
+                hello["capabilities"] =
+                    json!(["vectors_stream", "manifold_project", "modality_alignment"]);
+                (hello, body)
+            }
+            "status" => ndjson(json!({"indexing": {"state": "idle"}})),
+            "index_folders" => ndjson(json!({"state": "idle", "remaining": 0})),
+            "vectors" => indexed(rows.clone()),
+            "project_manifold" => {
+                let req_paths: Vec<String> = request["paths"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.as_str().unwrap().to_owned())
+                    .collect();
+                let coords: Vec<[f32; 3]> = req_paths.iter().map(|p| coords_map[p]).collect();
+                let (mut header, body) = ndjson(json!({
+                    "paths": req_paths,
+                    "coords": coords,
+                    "method": "tsne_3d",
+                    "device": "cpu"
+                }));
+                header["protocol_version"] = json!(2);
+                (header, body)
+            }
+            cmd => panic!("unexpected command {cmd}"),
+        }
+    });
+
+    let centroid_gap = |res: &LayoutProjectResult| -> f32 {
+        let mean = |pred: fn(u64) -> bool| -> [f32; 3] {
+            let mut sum = [0.0_f32; 3];
+            let mut n = 0.0_f32;
+            for pt in &res.points {
+                if pred(pt.item_id) {
+                    for (dst, coord) in sum.iter_mut().zip(pt.position) {
+                        *dst += coord;
+                    }
+                    n += 1.0;
+                }
+            }
+            sum.map(|v| v / n)
+        };
+        let a = mean(|id| id <= 40);
+        let b = mean(|id| id > 40);
+        ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+    };
+
+    let mut session = Session::start();
+    session.configure(&socket, json!({"roots": root.to_str().unwrap()}));
+    session.enrich(3, &items, json!({}));
+
+    let imgs_only: Vec<u64> = (1..=40).collect();
+    let imgs_plus_1_vid: Vec<u64> = (1..=41).collect();
+    let imgs_plus_3_vids: Vec<u64> = (1..=43).collect();
+    let all_59: Vec<u64> = (1..=59).collect();
+
+    // 1. Reference balanced vs unbalanced PCA 3D gap on all 59 items together.
+    let unbal = session.project(
+        10,
+        &all_59,
+        json!({"mode": "pca_3d", "balance_media": false, "even_grid": false}),
+        false,
+    );
+    let gap_unbal = centroid_gap(&unbal);
+    let fresh_bal = session.project(
+        11,
+        &all_59,
+        json!({"mode": "pca_3d", "balance_media": true, "even_grid": false}),
+        false,
+    );
+    let gap_fresh_bal = centroid_gap(&fresh_bal);
+    assert!(
+        gap_fresh_bal < gap_unbal * 0.75,
+        "fresh balanced gap {gap_fresh_bal} should be much smaller than unbalanced {gap_unbal}"
+    );
+
+    // 2. Fit PCA 3D on 40 images alone, then add 19 videos (total 59 < 1.5x40 = 60).
+    //    Per-kind growth must trigger a refit matching a fresh balanced fit on all 59 items.
+    let mut seq = 12u64;
+    let project_cat = |session: &mut Session,
+                       seq: &mut u64,
+                       cat: &str,
+                       ids: &[u64],
+                       controls: Value|
+     -> LayoutProjectResult {
+        let id = *seq;
+        *seq += 1;
+        session.send_request(
+            id,
+            LAYOUT_PROJECT,
+            json!({
+                "layout_id": "embeddings", "item_ids": ids, "control_values": controls,
+                "offset": 0, "limit": 100, "catalog_id": cat, "catalog_complete": true
+            }),
+        );
+        session.result(id)
+    };
+    let pca_ctrl = json!({"mode": "pca_3d", "balance_media": true, "even_grid": false});
+    let pca_0 = project_cat(
+        &mut session,
+        &mut seq,
+        "late-0",
+        &imgs_only,
+        pca_ctrl.clone(),
+    );
+    let pca_0_grown = project_cat(&mut session, &mut seq, "late-0", &all_59, pca_ctrl.clone());
+    assert_ne!(pca_0_grown.frame_id, pca_0.frame_id);
+    assert!(
+        (centroid_gap(&pca_0_grown) - gap_fresh_bal).abs() < 1e-3,
+        "0 -> 19 videos must match fresh balanced fit: got {} vs fresh={gap_fresh_bal} (unbal={gap_unbal})",
+        centroid_gap(&pca_0_grown)
+    );
+
+    // 3. Fit PCA 3D on 40 images + 3 videos, then add 16 more videos (total 59 < 1.5x43).
+    let pca_3 = project_cat(
+        &mut session,
+        &mut seq,
+        "late-3",
+        &imgs_plus_3_vids,
+        pca_ctrl.clone(),
+    );
+    let pca_3_grown = project_cat(&mut session, &mut seq, "late-3", &all_59, pca_ctrl);
+    assert_ne!(pca_3_grown.frame_id, pca_3.frame_id);
+    assert!(
+        (centroid_gap(&pca_3_grown) - gap_fresh_bal).abs() < 1e-3,
+        "3 -> 19 videos must match fresh balanced fit: got {} vs fresh={gap_fresh_bal} (unbal={gap_unbal})",
+        centroid_gap(&pca_3_grown)
+    );
+
+    // 4. Fit t-SNE 3D on 40 images + 1 video, then add 18 more videos (total 59 < 1.5x41).
+    //    Manifold must refit on all 59 items AND unproject must use Manifold.aligner.
+    let tsne_ctrl = json!({"mode": "tsne_3d", "balance_media": true, "even_grid": false});
+    let tsne_1 = project_cat(
+        &mut session,
+        &mut seq,
+        "late-tsne",
+        &imgs_plus_1_vid,
+        tsne_ctrl.clone(),
+    );
+    assert_eq!(daemon.calls("project_manifold").len(), 1);
+    let tsne_59 = project_cat(&mut session, &mut seq, "late-tsne", &all_59, tsne_ctrl);
+    assert_eq!(
+        daemon.calls("project_manifold").len(),
+        2,
+        "1 -> 19 videos must trigger manifold refit"
+    );
+    assert_ne!(tsne_59.frame_id, tsne_1.frame_id);
+
+    // Unprojecting on video 45 in full 3D t-SNE must use Manifold.aligner (aligned toward
+    // the image reference axis [1, 0, ...]), even though no PCA fit was run on 59 items.
+    let vid_pt = tsne_59.points.iter().find(|p| p.item_id == 45).unwrap();
+    let unproj_id = seq;
+    session.send_request(
+        unproj_id,
+        LAYOUT_UNPROJECT,
+        json!({
+            "layout_id": "embeddings",
+            "frame_id": tsne_59.frame_id,
+            "coord_revision": 1,
+            "position_cube": vid_pt.position,
+            "k": 4,
+            "include_embedding": true
+        }),
+    );
+    let unproj: LayoutUnprojectResult = session.result(unproj_id);
+    let target = unproj.embedding.unwrap().target_vector.unwrap();
+    assert!(
+        target[0] > 0.6,
+        "full 3D manifold unproject should use Manifold.aligner (aligned toward image axis), got {target:?}"
+    );
+
+    // 5. Near-equal counts (12 img + 12 vid) adding 10 alternating items one by one
+    //    must NOT flip-flop refits in PCA 3D or t-SNE 3D.
+    let mut seq = unproj_id + 1;
+    let equal_ids = |imgs: usize, vids: usize| -> Vec<u64> {
+        (1..=imgs as u64).chain(41..=(40 + vids as u64)).collect()
+    };
+    let tsne_calls_before = daemon.calls("project_manifold").len();
+    for (cat, ctrl) in [
+        (
+            "alt-pca",
+            json!({"mode": "pca_3d", "balance_media": true, "even_grid": false}),
+        ),
+        (
+            "alt-tsne",
+            json!({"mode": "tsne_3d", "balance_media": true, "even_grid": false}),
+        ),
+    ] {
+        let base = project_cat(
+            &mut session,
+            &mut seq,
+            cat,
+            &equal_ids(12, 12),
+            ctrl.clone(),
+        );
+        let base_pos: BTreeMap<u64, [f32; 3]> = base
+            .points
+            .iter()
+            .map(|p| (p.item_id, p.position))
+            .collect();
+        for step in 1..=10usize {
+            let ids = equal_ids(12 + step / 2, 12 + step.div_ceil(2));
+            let next = project_cat(&mut session, &mut seq, cat, &ids, ctrl.clone());
+            assert_eq!(next.frame_id, base.frame_id, "{cat} step {step}");
+            for pt in &next.points {
+                if let Some(&orig) = base_pos.get(&pt.item_id) {
+                    assert_near(pt.position, orig);
+                }
+            }
+        }
+    }
+    assert_eq!(
+        daemon.calls("project_manifold").len(),
+        tsne_calls_before + 1
+    );
+
+    // 6. Alternating between a 40-image filtered view and a smaller 10-image + 5-video
+    //    filtered view under the same catalog must NOT refit in turns.
+    let small_mixed: Vec<u64> = (1..=10).chain(41..=45).collect();
+    let tsne_calls_before = daemon.calls("project_manifold").len();
+    for (cat, ctrl) in [
+        (
+            "filt-pca",
+            json!({"mode": "pca_3d", "balance_media": true, "even_grid": false}),
+        ),
+        (
+            "filt-tsne",
+            json!({"mode": "tsne_3d", "balance_media": true, "even_grid": false}),
+        ),
+    ] {
+        let base = project_cat(&mut session, &mut seq, cat, &imgs_only, ctrl.clone());
+        let base_pos: BTreeMap<u64, [f32; 3]> = base
+            .points
+            .iter()
+            .map(|p| (p.item_id, p.position))
+            .collect();
+        for round in 0..6 {
+            let ids = if round % 2 == 0 {
+                &small_mixed
+            } else {
+                &imgs_only
+            };
+            let next = project_cat(&mut session, &mut seq, cat, ids, ctrl.clone());
+            assert_eq!(next.frame_id, base.frame_id, "{cat} round {round}");
+            for pt in &next.points {
+                if let Some(&orig) = base_pos.get(&pt.item_id) {
+                    assert_near(pt.position, orig);
+                }
+            }
+        }
+    }
+    assert_eq!(
+        daemon.calls("project_manifold").len(),
+        tsne_calls_before + 1
+    );
+    session.finish();
 }

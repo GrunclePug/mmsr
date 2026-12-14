@@ -8,8 +8,9 @@ use std::time::{Duration, Instant};
 use spatial_sdk::{CancelToken, Result};
 
 use crate::layout::is_outgrown;
+use crate::modality::{is_modality_outgrown, KindCounts, ModalityAligner};
 use crate::spaces::retain_recent_mixes;
-use crate::store::{dot, Vector};
+use crate::store::{dot, MediaKind, Vector};
 
 const NEIGHBORS: usize = 15;
 const TEMPERATURE: f64 = 0.05;
@@ -26,6 +27,14 @@ const PLACED_PER_THREAD: usize = 16;
 pub(crate) fn barycentric<'a>(
     vector: &[f32],
     points: impl IntoIterator<Item = (&'a [f32], [f64; 3])>,
+) -> Option<[f64; 3]> {
+    barycentric_with_temperature(vector, points, TEMPERATURE)
+}
+
+pub(crate) fn barycentric_with_temperature<'a>(
+    vector: &[f32],
+    points: impl IntoIterator<Item = (&'a [f32], [f64; 3])>,
+    temperature: f64,
 ) -> Option<[f64; 3]> {
     let mut nearest: Vec<(f32, [f64; 3])> = points
         .into_iter()
@@ -52,7 +61,7 @@ pub(crate) fn barycentric<'a>(
     let mut total = 0.0;
     let mut sum = [0.0; 3];
     for (cosine, position) in nearest {
-        let weight = (f64::from(cosine - closest) / TEMPERATURE).exp();
+        let weight = (f64::from(cosine - closest) / temperature).exp();
         total += weight;
         for (sum, coordinate) in sum.iter_mut().zip(position) {
             *sum += weight * coordinate;
@@ -63,11 +72,23 @@ pub(crate) fn barycentric<'a>(
 
 type Placement = (Arc<Vector>, [f64; 3]);
 
+struct Anchor {
+    /// Raw vector at fit time; compared to detect changed files without
+    /// drifting when other items enter or leave the view.
+    raw: Arc<Vector>,
+    /// Vector in the layout's neighbor space (aligned if `aligner` is `Some`).
+    aligned: Arc<Vector>,
+    position: [f64; 3],
+}
+
 /// A fitted layout with the vectors it was fitted on.
 pub(crate) struct Manifold {
     pub id: u64,
-    vectors: Vec<Placement>,
+    anchors: Vec<Anchor>,
     by_path: HashMap<String, usize>,
+    /// Frozen modality alignment fitted on the exact anchor set when the daemon
+    /// aligned modalities during `project_manifold`.
+    aligner: Option<Arc<ModalityAligner>>,
     /// Placements of items outside the fit, which each scan all of it.
     placed: Mutex<HashMap<String, Placement>>,
 }
@@ -75,69 +96,97 @@ pub(crate) struct Manifold {
 impl Manifold {
     pub fn new(
         id: u64,
-        cohort: &[(String, Arc<Vector>)],
+        cohort: &[(String, Arc<Vector>, MediaKind)],
         paths: Vec<String>,
         coords: Vec<[f32; 3]>,
+        align_modalities: bool,
     ) -> Result<Self> {
-        let mut by_cohort: HashMap<&str, &Arc<Vector>> = cohort
+        let mut by_cohort: HashMap<&str, (&Arc<Vector>, MediaKind)> = cohort
             .iter()
-            .map(|(path, vector)| (path.as_str(), vector))
+            .map(|(path, vector, kind)| (path.as_str(), (vector, *kind)))
             .collect();
-        let mut vectors = Vec::with_capacity(paths.len());
-        let mut by_path = HashMap::with_capacity(paths.len());
+        let mut matched: Vec<(String, Arc<Vector>, MediaKind, [f64; 3])> =
+            Vec::with_capacity(paths.len());
         for (path, position) in paths.into_iter().zip(coords) {
             // A path that the daemon repeats counts once.
-            if let Some(vector) = by_cohort.remove(path.as_str()) {
-                by_path.insert(path, vectors.len());
-                vectors.push((Arc::clone(vector), position.map(f64::from)));
+            if let Some((vector, kind)) = by_cohort.remove(path.as_str()) {
+                matched.push((path, Arc::clone(vector), kind, position.map(f64::from)));
             }
         }
         anyhow::ensure!(
-            vectors.len() >= MIN_FITTED,
+            matched.len() >= MIN_FITTED,
             "Only {} of {} items are indexed",
-            vectors.len(),
+            matched.len(),
             cohort.len()
         );
+        let aligner = if align_modalities {
+            let slice: Vec<(&Arc<Vector>, MediaKind)> = matched
+                .iter()
+                .map(|(_, vec, kind, _)| (vec, *kind))
+                .collect();
+            ModalityAligner::fit_slice(&slice).map(Arc::new)
+        } else {
+            None
+        };
+        let mut anchors = Vec::with_capacity(matched.len());
+        let mut by_path = HashMap::with_capacity(matched.len());
+        for (path, raw, kind, position) in matched {
+            let aligned = aligner
+                .as_ref()
+                .map_or_else(|| Arc::clone(&raw), |a| a.apply_vector(&raw, kind));
+            by_path.insert(path, anchors.len());
+            anchors.push(Anchor {
+                raw,
+                aligned,
+                position,
+            });
+        }
         Ok(Self {
             id,
-            vectors,
+            anchors,
             by_path,
+            aligner,
             placed: Mutex::default(),
         })
     }
 
     pub fn len(&self) -> usize {
-        self.vectors.len()
+        self.anchors.len()
+    }
+
+    pub fn aligner(&self) -> Option<&Arc<ModalityAligner>> {
+        self.aligner.as_ref()
     }
 
     /// Whether every item sits at the origin, as duplicates do.
     fn is_flat(&self) -> bool {
-        self.vectors
+        self.anchors
             .iter()
-            .all(|(_, position)| *position == [0.0; 3])
+            .all(|anchor| anchor.position == [0.0; 3])
     }
 
-    /// The fitted position of an item, unless its file changed since the fit.
-    fn fitted(&self, path: &str, vector: &Arc<Vector>) -> Option<[f64; 3]> {
-        let (fitted, position) = &self.vectors[*self.by_path.get(path)?];
-        (Arc::ptr_eq(fitted, vector) || fitted.values == vector.values).then_some(*position)
+    /// The fitted position of an item, unless its raw file vector changed since the fit.
+    fn fitted(&self, path: &str, raw_vector: &Arc<Vector>) -> Option<[f64; 3]> {
+        let anchor = &self.anchors[*self.by_path.get(path)?];
+        (Arc::ptr_eq(&anchor.raw, raw_vector) || anchor.raw.values == raw_vector.values)
+            .then_some(anchor.position)
     }
 
     /// Positions in `[-12, 12]` for each item, in order.
     pub fn place(
         &self,
-        items: &[(&str, &Arc<Vector>)],
+        items: &[(&str, &Arc<Vector>, MediaKind)],
         check: impl Fn() -> Result<()>,
     ) -> Result<Vec<[f64; 3]>> {
         let mut positions = Vec::with_capacity(items.len());
         let mut missing = Vec::new();
         {
             let placed = self.placed.lock().unwrap();
-            for (index, &(path, vector)) in items.iter().enumerate() {
-                let position = self.fitted(path, vector).or_else(|| {
+            for (index, &(path, raw_vector, _)) in items.iter().enumerate() {
+                let position = self.fitted(path, raw_vector).or_else(|| {
                     placed
                         .get(path)
-                        .filter(|(known, _)| Arc::ptr_eq(known, vector))
+                        .filter(|(known, _)| Arc::ptr_eq(known, raw_vector))
                         .map(|(_, position)| *position)
                 });
                 if position.is_none() {
@@ -154,8 +203,14 @@ impl Manifold {
                     .chunks(PLACED_PER_THREAD)
                     .map(|indices| {
                         scope.spawn(move || {
-                            let place =
-                                |&index: &usize| (index, self.project(&items[index].1.values));
+                            let place = |&index: &usize| {
+                                let (_, raw_vector, kind) = items[index];
+                                let query = self.aligner.as_ref().map_or_else(
+                                    || Arc::clone(raw_vector),
+                                    |a| a.apply_vector(raw_vector, kind),
+                                );
+                                (index, self.project(&query.values))
+                            };
                             indices.iter().map(place).collect::<Vec<_>>()
                         })
                     })
@@ -167,20 +222,20 @@ impl Manifold {
             });
             let mut placed = self.placed.lock().unwrap();
             for (index, position) in found {
-                let (path, vector) = items[index];
+                let (path, raw_vector, _) = items[index];
                 positions[index] = position;
-                placed.insert(path.to_owned(), (Arc::clone(vector), position));
+                placed.insert(path.to_owned(), (Arc::clone(raw_vector), position));
             }
         }
         Ok(positions)
     }
 
-    /// Places any vector of the same space.
+    /// Places any vector already in the manifold's neighbor space.
     pub fn project(&self, vector: &[f32]) -> [f64; 3] {
         let points = self
-            .vectors
+            .anchors
             .iter()
-            .map(|(fitted, position)| (fitted.values.as_slice(), *position));
+            .map(|anchor| (anchor.aligned.values.as_slice(), anchor.position));
         barycentric(vector, points).expect("a layout has fitted items")
     }
 }
@@ -193,6 +248,7 @@ pub(crate) struct ManifoldKey {
     pub method: &'static str,
     /// The method parameters as JSON.
     pub params: String,
+    pub align_modalities: bool,
 }
 
 #[derive(Debug)]
@@ -205,20 +261,28 @@ pub(crate) type FitOutcome = std::result::Result<Manifold, FitFailure>;
 
 /// How many items a fit was requested for, which decides when a catalog has
 /// outgrown it. The daemon leaves out items it has not indexed.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct Requested {
     pub count: usize,
     pub catalog_complete: bool,
+    /// Per-kind counts when modality balancing is active; empty otherwise.
+    pub kind_counts: KindCounts,
 }
 
 impl Requested {
-    fn is_outgrown_by(self, other: Self) -> bool {
+    fn is_outgrown_by(&self, other: &Self, check_modalities: bool) -> bool {
         is_outgrown(
             self.count,
             self.catalog_complete,
             other.count,
             other.catalog_complete,
-        )
+        ) || (check_modalities
+            && is_modality_outgrown(
+                &self.kind_counts,
+                self.catalog_complete,
+                &other.kind_counts,
+                other.catalog_complete,
+            ))
     }
 }
 
@@ -285,7 +349,7 @@ impl Manifolds {
         &mut self,
         key: &ManifoldKey,
         session: u64,
-        requested: Requested,
+        requested: &Requested,
         can_fit: bool,
         refit: bool,
         run: impl FnOnce(u64, CancelToken, mpsc::Sender<FitOutcome>),
@@ -319,10 +383,10 @@ impl Manifolds {
                 entry.failure = None;
                 match outcome {
                     Ok(manifold) => {
-                        entry.fit = Some((job.requested, Arc::new(manifold)));
+                        entry.fit = Some((job.requested.clone(), Arc::new(manifold)));
                     }
                     Err(failure) => {
-                        entry.failure = Some((job.requested, Instant::now(), failure));
+                        entry.failure = Some((job.requested.clone(), Instant::now(), failure));
                     }
                 }
                 entry.job = None;
@@ -331,11 +395,12 @@ impl Manifolds {
         if can_fit && refit {
             entry.job.take_if(|job| !job.is_refit);
         }
+        let check_modalities = key.align_modalities;
         let is_due = refit
             || match (&entry.failure, &entry.fit) {
                 (Some((failed, at, failure)), _) => {
                     // The end of a catalog can mean that more of it is indexed.
-                    failed.is_outgrown_by(requested)
+                    failed.is_outgrown_by(requested, check_modalities)
                         || (requested.catalog_complete && !failed.catalog_complete)
                         || (failure.is_passing && at.elapsed() >= RETRY_AFTER)
                 }
@@ -344,12 +409,25 @@ impl Manifolds {
                     // so growth counts from those that are in it. It takes more
                     // items, or the end of the catalog, to expect another result.
                     let has_more = requested.count > fitted.count
-                        || (requested.catalog_complete && !fitted.catalog_complete);
+                        || (requested.catalog_complete && !fitted.catalog_complete)
+                        || (check_modalities
+                            && is_modality_outgrown(
+                                &fitted.kind_counts,
+                                fitted.catalog_complete,
+                                &requested.kind_counts,
+                                requested.catalog_complete,
+                            ));
                     let placed = Requested {
                         count: fit.len(),
-                        ..*fitted
+                        catalog_complete: fitted.catalog_complete,
+                        kind_counts: if check_modalities {
+                            fitted.kind_counts.clone()
+                        } else {
+                            KindCounts::new()
+                        },
                     };
-                    has_more && (placed.is_outgrown_by(requested) || fit.is_flat())
+                    has_more
+                        && (placed.is_outgrown_by(requested, check_modalities) || fit.is_flat())
                 }
                 (None, None) => true,
             };
@@ -362,7 +440,7 @@ impl Manifolds {
                 id: self.next_id,
                 sessions: BTreeSet::from([session]),
                 is_refit: refit,
-                requested,
+                requested: requested.clone(),
                 started: Instant::now(),
                 cancel,
                 reply,
@@ -407,7 +485,7 @@ mod tests {
     }
 
     /// Two tight clusters around orthogonal directions, at opposite corners.
-    fn clusters() -> (Vec<(String, Arc<Vector>)>, Manifold) {
+    fn clusters() -> (Vec<(String, Arc<Vector>, MediaKind)>, Manifold) {
         let cohort: Vec<_> = (0..40)
             .map(|index| {
                 let jitter = 0.02 * (index / 2) as f32;
@@ -416,7 +494,7 @@ mod tests {
                 } else {
                     [0.0, 1.0, jitter]
                 };
-                (format!("/{index}.png"), vector(&values))
+                (format!("/{index}.png"), vector(&values), MediaKind::Image)
             })
             .collect();
         // The daemon answers in its own order.
@@ -428,7 +506,7 @@ mod tests {
                 (format!("/{index}.png"), coords)
             })
             .unzip();
-        let manifold = Manifold::new(1, &cohort, paths, coords).unwrap();
+        let manifold = Manifold::new(1, &cohort, paths, coords, false).unwrap();
         (cohort, manifold)
     }
 
@@ -437,7 +515,7 @@ mod tests {
         let (cohort, manifold) = clusters();
         let items: Vec<_> = cohort
             .iter()
-            .map(|(path, vector)| (path.as_str(), vector))
+            .map(|(path, vector, kind)| (path.as_str(), vector, *kind))
             .collect();
         let fitted = manifold.place(&items, || Ok(())).unwrap();
         for (index, position) in fitted.iter().enumerate() {
@@ -446,12 +524,14 @@ mod tests {
         }
 
         let new = vector(&[0.99, 0.02, 0.2]);
-        let placed = manifold.place(&[("/new.png", &new)], || Ok(())).unwrap()[0];
+        let placed = manifold
+            .place(&[("/new.png", &new, MediaKind::Image)], || Ok(()))
+            .unwrap()[0];
         // The definition, computed the slow way.
         let mut cosines: Vec<_> = cohort
             .iter()
             .zip(&fitted)
-            .map(|((_, vector), position)| (f64::from(vector.cosine(&new).unwrap()), position))
+            .map(|((_, vector, _), position)| (f64::from(vector.cosine(&new).unwrap()), position))
             .collect();
         cosines.sort_by(|a, b| b.0.total_cmp(&a.0));
         let weights: Vec<_> = cosines[..15]
@@ -483,7 +563,7 @@ mod tests {
         for (coordinate, expected) in at.iter().zip(points()[0]) {
             assert!((coordinate - expected).abs() < 1e-6);
         }
-        let again = manifold.place(&[("/new.png", &new)], || panic!("cached"));
+        let again = manifold.place(&[("/new.png", &new, MediaKind::Image)], || panic!("cached"));
         assert_eq!(again.unwrap()[0], placed);
     }
 
@@ -500,16 +580,24 @@ mod tests {
         assert_eq!(manifold.project(&[0.0, 0.0, 0.0]), [0.0; 3]);
 
         // The same file with other contents is no longer where it was fitted.
-        let (path, _) = &cohort[0];
+        let (path, _, _) = &cohort[0];
         let replaced = Arc::clone(&cohort[1].1);
-        let placed = manifold.place(&[(path, &replaced)], || Ok(())).unwrap()[0];
+        let placed = manifold
+            .place(&[(path, &replaced, MediaKind::Image)], || Ok(()))
+            .unwrap()[0];
         assert!(placed[0] < -9.0, "{placed:?}");
 
         // Too few indexed items, and paths the viewer did not ask for.
         let reply = |count: usize| {
             let paths = (0..count).map(|index| format!("/{index}.png"));
             let paths = paths.chain(["/other.png", "/0.png"].map(str::to_owned));
-            Manifold::new(1, &cohort, paths.collect(), vec![[0.0; 3]; count + 2])
+            Manifold::new(
+                1,
+                &cohort,
+                paths.collect(),
+                vec![[0.0; 3]; count + 2],
+                false,
+            )
         };
         let error = reply(3).err().unwrap().to_string();
         assert_eq!(error, "Only 3 of 40 items are indexed");
@@ -531,6 +619,7 @@ mod tests {
             space: "visual".into(),
             method,
             params: String::new(),
+            align_modalities: true,
         }
     }
 
@@ -545,12 +634,13 @@ mod tests {
             let requested = Requested {
                 count,
                 catalog_complete,
+                kind_counts: KindCounts::new(),
             };
             let jobs = &mut self.jobs;
             self.manifolds.advance(
                 &key(method),
                 session,
-                requested,
+                &requested,
                 true,
                 refit,
                 |id, cancel, reply| {
@@ -568,10 +658,10 @@ mod tests {
             let (id, _, reply) = self.jobs.pop().unwrap();
             let same = vector(&[1.0, 0.0]);
             let cohort: Vec<_> = (0..count)
-                .map(|index| (format!("/{index}.png"), Arc::clone(&same)))
+                .map(|index| (format!("/{index}.png"), Arc::clone(&same), MediaKind::Image))
                 .collect();
-            let paths = cohort.iter().map(|(path, _)| path.clone()).collect();
-            let manifold = Manifold::new(id, &cohort, paths, vec![[1.0; 3]; count]).unwrap();
+            let paths = cohort.iter().map(|(path, _, _)| path.clone()).collect();
+            let manifold = Manifold::new(id, &cohort, paths, vec![[1.0; 3]; count], false).unwrap();
             reply.send(Ok(manifold)).ok().unwrap();
         }
 
@@ -666,5 +756,83 @@ mod tests {
         catalog.ask(1, "umap_3d", view);
         assert!(cancel.is_cancelled());
         assert!(!catalog.jobs[1].1.is_cancelled());
+    }
+
+    #[test]
+    fn aligned_manifold_pins_fitted_videos_and_aligns_oos_videos() {
+        let mut cohort = Vec::new();
+        let mut paths = Vec::new();
+        let mut coords = Vec::new();
+        for i in 0..20usize {
+            let p = format!("/img_{i}.png");
+            let v = vector(&[1.0, 0.0, (i as f32 - 10.0) * 0.04, 0.05]);
+            cohort.push((p.clone(), v, MediaKind::Image));
+            paths.push(p);
+            coords.push([(i as f32 - 10.0) * 0.5, 0.0, 0.0]);
+        }
+        for i in 0..8usize {
+            let p = format!("/vid_{i}.mp4");
+            let v = vector(&[0.0, 1.0, (i as f32 - 4.0) * 0.04, 0.05]);
+            cohort.push((p.clone(), v, MediaKind::Video));
+            paths.push(p);
+            coords.push([(i as f32 - 4.0) * 0.5, 1.0, 0.0]);
+        }
+        let manifold = Manifold::new(1, &cohort, paths, coords.clone(), true).unwrap();
+        let all_items: Vec<_> = cohort.iter().map(|(p, v, k)| (p.as_str(), v, *k)).collect();
+        let placed_all = manifold.place(&all_items, || Ok(())).unwrap();
+        for (got, expected) in placed_all.iter().zip(&coords) {
+            assert_eq!(got, &expected.map(f64::from));
+        }
+
+        // Adding a new video or hiding images must NOT move any fitted video.
+        let oos_vid = vector(&[0.0, 1.0, 0.12, 0.05]);
+        let mut subset: Vec<_> = all_items[1..].to_vec();
+        subset.push(("/vid_new.mp4", &oos_vid, MediaKind::Video));
+        let placed_sub = manifold.place(&subset, || Ok(())).unwrap();
+        for (got, expected) in placed_sub[..27].iter().zip(&coords[1..]) {
+            assert_eq!(got, &expected.map(f64::from));
+        }
+        // New OOS video aligns into the positive-z neighborhood rather than drifting away.
+        assert!(placed_sub[27][0] > 0.0, "{:?}", placed_sub[27]);
+    }
+
+    #[test]
+    fn omitted_videos_do_not_trigger_repeated_manifold_refits_on_image_additions() {
+        let mut manifolds = Manifolds::default();
+        let mut jobs: Jobs = Vec::new();
+        let k = key("tsne_3d");
+        let req = |imgs: usize, vids: usize| Requested {
+            count: imgs + vids,
+            catalog_complete: true,
+            kind_counts: KindCounts::from([(MediaKind::Image, imgs), (MediaKind::Video, vids)]),
+        };
+        // Initial request has 40 images + 3 videos, but daemon only indexed the 40 images.
+        let p = manifolds.advance(&k, 1, &req(40, 3), true, false, |id, cancel, reply| {
+            jobs.push((id, cancel, reply));
+        });
+        assert_eq!(shown(&p), (None, Some(1)));
+        let (id, _, reply) = jobs.pop().unwrap();
+        let same = vector(&[1.0, 0.0]);
+        let cohort: Vec<_> = (0..40)
+            .map(|i| (format!("/{i}.png"), Arc::clone(&same), MediaKind::Image))
+            .collect();
+        let paths = cohort.iter().map(|(p, _, _)| p.clone()).collect();
+        let m = Manifold::new(id, &cohort, paths, vec![[1.0; 3]; 40], true).unwrap();
+        reply.send(Ok(m)).ok().unwrap();
+        assert_eq!(
+            shown(
+                &manifolds.advance(&k, 1, &req(40, 3), true, false, |_, _, _| {
+                    panic!("unexpected refit")
+                })
+            ),
+            (Some(1), None)
+        );
+        // Adding 10 images one by one (total 53 < 40 * 1.5 = 60) must NOT refit!
+        for extra in 1..=10 {
+            let p = manifolds.advance(&k, 1, &req(40 + extra, 3), true, false, |_, _, _| {
+                panic!("omitted videos must not refit on image addition #{extra}")
+            });
+            assert_eq!(shown(&p), (Some(1), None));
+        }
     }
 }

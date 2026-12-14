@@ -131,7 +131,7 @@ mod unix {
         HOST_CAP_RESOURCE_SCHEDULER,
     };
     use crate::store::{
-        distinct_space, lock_cancellable, similarity, SearchPath, StoredItem, Vector,
+        distinct_space, lock_cancellable, similarity, MediaKind, SearchPath, StoredItem, Vector,
     };
     use crate::{panel, Runtime};
 
@@ -282,12 +282,14 @@ mod unix {
                         }
                         stored.item_rev = item.item_rev;
                         stored.repr.clone_from(&item.repr);
+                        stored.kind = MediaKind::from_repr(&item.repr.mime, &item.repr.access);
                         stored.request_id = params.request_id;
                         stored.gen.clone_from(&item.gen);
                     }
                 })
                 .or_insert_with(|| StoredItem {
                     item_rev: item.item_rev,
+                    kind: MediaKind::from_repr(&item.repr.mime, &item.repr.access),
                     repr: item.repr.clone(),
                     request_id: params.request_id,
                     gen: item.gen.clone(),

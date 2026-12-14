@@ -462,11 +462,14 @@ fn assert_sections(result: &LayoutProjectResult) -> BTreeMap<String, String> {
     collect_widgets(&json!(result.sections), &mut widgets);
     let typed: Vec<ControlSection> = serde_json::from_value(json!(result.sections)).unwrap();
     assert!(!typed.is_empty());
-    for id in ["mode", "scale"] {
+    for id in ["mode", "scale", "even_grid"] {
         assert_eq!(widgets[id], "view");
     }
-    for id in ["query", "search_mode", "threshold", "top_k", "refit"] {
+    for id in ["query", "search_mode", "threshold", "top_k"] {
         assert_eq!(widgets[id], "none");
+    }
+    if let Some(persist) = widgets.get("refit") {
+        assert_eq!(persist, "none");
     }
     widgets
 }
@@ -619,7 +622,8 @@ fn v2_round_trip_preserves_frozen_layout_and_skips_only_matching_digests() {
         .iter()
         .all(|request| request.body["binary"] == true && request.body["persist"] == false));
 
-    let first = session.project(4, &[11, 12, 13, 14, 99], json!({}), false);
+    let continuous = json!({"even_grid": false});
+    let first = session.project(4, &[11, 12, 13, 14, 99], continuous.clone(), false);
     assert_eq!(first.points.len(), 3);
     assert_ne!(first.points[0].position, first.points[1].position);
     assert!(first.points.iter().all(|point| !point.mutable_position));
@@ -632,10 +636,10 @@ fn v2_round_trip_preserves_frozen_layout_and_skips_only_matching_digests() {
 
     let addition = item(15, &added, false, RepresentationRole::Poster, "image/png");
     session.enrich(5, &[addition], json!({}));
-    let new = session.project(6, &[11, 12, 13, 15], json!({}), false);
+    let new = session.project(6, &[11, 12, 13, 15], continuous.clone(), false);
     assert_eq!(new.frame_id, first.frame_id);
     assert_eq!(&new.points[..3], first.points.as_slice());
-    let refit = session.project(7, &[11, 12, 13, 15], json!({}), true);
+    let refit = session.project(7, &[11, 12, 13, 15], continuous, true);
     assert_ne!(refit.frame_id, new.frame_id);
     assert_ne!(refit.points[0].position, new.points[0].position);
 
@@ -653,7 +657,8 @@ fn v2_round_trip_preserves_frozen_layout_and_skips_only_matching_digests() {
     assert!(pick.axis_labels[1].as_deref().unwrap().starts_with("PC1"));
 
     let text_controls = json!({
-        "mode": "text_axes", "text_axis_x_neg": "west", "text_axis_x_pos": "east", "text_axis_y_source": "pc:0"
+        "mode": "text_axes", "text_axis_x_neg": "west", "text_axis_x_pos": "east",
+        "text_axis_y_source": "pc:0", "even_grid": false
     });
     let axes = session.project(9, &[11, 12, 13, 15], text_controls.clone(), false);
     assert_ne!(axes.frame_id, pick.frame_id);
@@ -1516,7 +1521,7 @@ fn native_hybrid_scores_preserve_unit_provenance_and_highlight_frame() {
     let place = session.project(
         6,
         &[1, 2, 3],
-        json!({"query":"east","search_mode":"place"}),
+        json!({"query":"east","search_mode":"place","even_grid":false}),
         false,
     );
     // The exact OCR hit leads a hybrid search and trails a semantic one. The
@@ -1660,7 +1665,7 @@ fn place_keeps_the_query_marker_above_every_match() {
     let place = session.project(
         4,
         &ids,
-        json!({"query":"east","search_mode":"place"}),
+        json!({"query":"east","search_mode":"place","even_grid":false}),
         false,
     );
     let best = place.points[0].position[2];
@@ -1675,7 +1680,7 @@ fn place_keeps_the_query_marker_above_every_match() {
     let short = session.project(
         5,
         &ids,
-        json!({"query":"east","search_mode":"place","top_k":5,
+        json!({"query":"east","search_mode":"place","top_k":5,"even_grid":false,
             "mode":"text_axes","text_axis_x_neg":"west","text_axis_x_pos":"east"}),
         false,
     );
@@ -1749,7 +1754,7 @@ fn fitted_text_axes_hold_still_until_their_scores_change() {
         .map(|(path, &id)| item(id, path, true, RepresentationRole::Primary, "image/png"))
         .collect();
     session.enrich(3, &items, json!({}));
-    let controls = json!({"mode":"text_axes","text_axis_x_pos":"native"});
+    let controls = json!({"mode":"text_axes","text_axis_x_pos":"native","even_grid":false});
     let heights = |result: &LayoutProjectResult| -> Vec<f32> {
         result.points.iter().map(|p| p.position[0]).collect()
     };
@@ -2715,7 +2720,7 @@ fn native_single_poles_calibrate_unit_scores_and_fall_back_only_when_unsupported
     let native = session.project(
         4,
         &[1, 2],
-        json!({"mode":"text_axes","text_axis_x_pos":"native","text_axis_y_neg":"native"}),
+        json!({"mode":"text_axes","text_axis_x_pos":"native","text_axis_y_neg":"native","even_grid":false}),
         false,
     );
     // Scores of 0.25 and 0.5 fill the axis, which a fixed unit range would
@@ -2730,7 +2735,7 @@ fn native_single_poles_calibrate_unit_scores_and_fall_back_only_when_unsupported
     let cached = session.project(
         8,
         &[1, 2],
-        json!({"mode":"text_axes","text_axis_x_pos":"native","text_axis_y_neg":"native"}),
+        json!({"mode":"text_axes","text_axis_x_pos":"native","text_axis_y_neg":"native","even_grid":false}),
         false,
     );
     assert_eq!(cached.points[0].position, native.points[0].position);
@@ -2738,7 +2743,7 @@ fn native_single_poles_calibrate_unit_scores_and_fall_back_only_when_unsupported
     let fallback = session.project(
         5,
         &[1, 2],
-        json!({"mode":"text_axes","text_axis_x_pos":"east"}),
+        json!({"mode":"text_axes","text_axis_x_pos":"east","even_grid":false}),
         false,
     );
     assert_eq!(fallback.points[0].position[0], 12.0);
@@ -2824,7 +2829,7 @@ fn native_single_poles_fall_back_for_individual_missing_scores() {
     let result = session.project(
         4,
         &[1, 2, 3],
-        json!({"mode":"text_axes","text_axis_x_pos":"east"}),
+        json!({"mode":"text_axes","text_axis_x_pos":"east","even_grid":false}),
         false,
     );
     assert_eq!(result.error, None);

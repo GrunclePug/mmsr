@@ -15,9 +15,10 @@ use crate::client::{describe, is_retryable, Scope};
 use crate::exemplar::{centroid_direction, ExampleIndex, ExemplarAxis};
 use crate::layout::{AxisCalibration, Cohort, Fitted, PCA_BOOTSTRAP};
 use crate::manifold::{FitFailure, Manifold, ManifoldKey, Progress, Requested};
+use crate::modality::{self, KindCounts, ModalityAligner};
 use crate::panel::{Axis, Backend, Controls, Note, FITTING};
 use crate::spaces::SpaceMix;
-use crate::store::{lock_cancellable, SearchPath, Space, Vector};
+use crate::store::{lock_cancellable, MediaKind, SearchPath, Space, Vector};
 use crate::Runtime;
 
 /// How long a projection waits for a layout to be fitted. Small catalogs and
@@ -80,6 +81,9 @@ pub(crate) fn read_backend(
         fits_manifolds: offer
             .capabilities
             .is_none_or(|offered| offered.manifold_project),
+        fits_manifolds_2d: offer
+            .capabilities
+            .is_some_and(|offered| offered.manifold_2d),
         // Daemons learned both in the same release.
         takes_instructions: offer
             .capabilities
@@ -270,6 +274,7 @@ type Solution = (Option<Arc<ExemplarAxis>>, Option<String>);
 
 struct Solved {
     basis: u64,
+    balance_media: bool,
     negative: Vec<Arc<Vector>>,
     positive: Vec<Arc<Vector>>,
     solution: Solution,
@@ -281,7 +286,7 @@ struct Solved {
 pub(crate) struct SolvedExemplars(VecDeque<Solved>);
 
 impl SolvedExemplars {
-    fn position(&self, basis: u64, example: &Example) -> Option<usize> {
+    fn position(&self, basis: u64, balance_media: bool, example: &Example) -> Option<usize> {
         let is_same = |vectors: &[Arc<Vector>], items: &[ExampleItem]| {
             vectors.len() == items.len()
                 && vectors
@@ -291,6 +296,7 @@ impl SolvedExemplars {
         };
         self.0.iter().position(|solved| {
             solved.basis == basis
+                && solved.balance_media == balance_media
                 && is_same(&solved.negative, &example.negative)
                 && is_same(&solved.positive, &example.positive)
         })
@@ -303,7 +309,9 @@ pub(crate) struct Fitter<'a> {
     pub scope: &'a Scope<'a>,
     pub params: &'a LayoutProjectParams,
     pub mix: &'a SpaceMix,
+    /// Raw (unaligned) cohort vectors for the selected space.
     pub cohort: &'a Cohort,
+    pub kinds: &'a BTreeMap<u64, MediaKind>,
     pub paths: &'a SearchPaths,
     pub deadline: Instant,
 }
@@ -313,28 +321,45 @@ impl Fitter<'_> {
         Some(self.paths.get(&id)?.0.path.as_str())
     }
 
+    fn kind(&self, id: u64) -> MediaKind {
+        self.kinds.get(&id).copied().unwrap_or(MediaKind::Image)
+    }
+
     /// Returns the fitted layout of this catalog, starting and briefly awaiting
     /// a fit when one is due.
     pub fn manifold(&self, controls: &Controls, mut refit: bool) -> Result<Progress> {
-        let Some(method) = controls.mode.manifold_method() else {
+        let Some(method) = controls.active_manifold_method() else {
             return Ok(Progress::default());
         };
         let count = self.cohort.len();
-        if count < controls.mode.min_items() {
+        if count < controls.active_manifold_min_items() {
             return Ok(Progress::default());
         }
         let catalog_complete = self.params.catalog_complete;
         let can_fit = catalog_complete || refit || count >= PCA_BOOTSTRAP;
         let params = controls.manifold_params();
+        let daemon_aligns = self
+            .runtime
+            .daemon
+            .offer()
+            .capabilities
+            .is_some_and(|offered| offered.modality_alignment);
+        let align_modalities = controls.balance_media && daemon_aligns;
         let key = ManifoldKey {
             catalog: self.params.catalog_id.clone(),
             space: self.mix.space().id.clone(),
             method,
             params: params.to_string(),
+            align_modalities,
         };
         let requested = Requested {
             count,
             catalog_complete,
+            kind_counts: if align_modalities {
+                modality::kind_counts(self.cohort, self.kinds)
+            } else {
+                KindCounts::new()
+            },
         };
         let asked = Instant::now();
         let read_seconds = |fit: u64| {
@@ -350,7 +375,7 @@ impl Fitter<'_> {
             let progress = layout.manifolds.advance(
                 &key,
                 self.params.session,
-                requested,
+                &requested,
                 can_fit,
                 refit,
                 |id, cancel, reply| {
@@ -361,7 +386,11 @@ impl Fitter<'_> {
                         .cohort
                         .iter()
                         .filter_map(|(id, vector)| {
-                            Some((self.path(*id)?.to_owned(), Arc::clone(vector)))
+                            Some((
+                                self.path(*id)?.to_owned(),
+                                Arc::clone(vector),
+                                self.kind(*id),
+                            ))
                         })
                         .collect();
                     let fit = move || {
@@ -369,11 +398,26 @@ impl Fitter<'_> {
                             cancel: &cancel,
                             superseded: None,
                         };
-                        let paths: Vec<_> = cohort.iter().map(|(path, _)| path.as_str()).collect();
+                        let paths: Vec<_> =
+                            cohort.iter().map(|(path, _, _)| path.as_str()).collect();
                         let manifold = daemon
-                            .project_manifold(&scope, &paths, &mix, method, &params, refit)
+                            .project_manifold(
+                                &scope,
+                                &paths,
+                                &mix,
+                                method,
+                                &params,
+                                refit,
+                                align_modalities,
+                            )
                             .and_then(|fitted| {
-                                Manifold::new(id, &cohort, fitted.paths, fitted.coords)
+                                Manifold::new(
+                                    id,
+                                    &cohort,
+                                    fitted.paths,
+                                    fitted.coords,
+                                    align_modalities,
+                                )
                             })
                             .map_err(|error| FitFailure {
                                 is_passing: is_retryable(&error),
@@ -411,21 +455,19 @@ impl Fitter<'_> {
 
     pub fn manifold_note(&self, controls: &Controls, progress: &Progress) -> Option<Note> {
         let count = self.cohort.len();
+        let min_items = controls.active_manifold_min_items();
         let value = match (&progress.fit, &progress.failure) {
             (Some(_), Some(failure)) => format!("Keeping the last layout: {failure}"),
             (Some(fit), None) => format!("Fitted on {} items", fit.len()),
             (None, Some(failure)) => format!("Showing PCA: {failure}"),
-            (None, None) if count < controls.mode.min_items() && self.params.catalog_complete => {
-                format!(
-                    "Showing PCA: a layout needs at least {} items",
-                    controls.mode.min_items()
-                )
+            (None, None) if count < min_items && self.params.catalog_complete => {
+                format!("Showing PCA: a layout needs at least {min_items} items")
             }
             (None, None) => return None,
         };
         Some(Note {
             id: "layout_note",
-            label: controls.mode_label(),
+            label: controls.active_manifold_label(),
             value,
         })
     }
@@ -435,7 +477,7 @@ impl Fitter<'_> {
         let items: Vec<_> = self
             .cohort
             .iter()
-            .map(|(id, vector)| (self.path(*id).unwrap_or_default(), vector))
+            .map(|(id, vector)| (self.path(*id).unwrap_or_default(), vector, self.kind(*id)))
             .collect();
         let positions = manifold.place(&items, || self.scope.check())?;
         Ok(self
@@ -446,7 +488,12 @@ impl Fitter<'_> {
             .collect())
     }
 
-    pub fn exemplar_axis(&self, example: &Example, fit: Option<&Fitted>) -> Result<Solution> {
+    pub fn exemplar_axis(
+        &self,
+        example: &Example,
+        fit: Option<&Fitted>,
+        balance_media: bool,
+    ) -> Result<Solution> {
         if let Some(item) = example
             .items()
             .find(|item| item.vector.space != *self.mix.space())
@@ -455,27 +502,39 @@ impl Fitter<'_> {
             return Ok((None, Some(reason)));
         }
         let Some(fit) = fit else {
-            return Ok(self.centroid_axis(example, self.cohort));
+            let aligner = balance_media
+                .then(|| ModalityAligner::fit(self.cohort, self.kinds))
+                .flatten();
+            let cohort = aligner.as_ref().map_or_else(
+                || self.cohort.clone(),
+                |a| a.apply_cohort(self.cohort, self.kinds),
+            );
+            return Ok(self.centroid_axis(example, &cohort, aligner.as_ref()));
         };
+        let has_mixed = modality::has_mixed_modalities(&fit.cohort, &fit.kinds);
+        let effective_balance = balance_media && has_mixed;
         let asks_again = matches!(
             self.params.activated.as_deref(),
             Some("refit" | "refit_pca" | "apply_axes")
         );
         {
             let layout = lock_cancellable(&self.runtime.layout, || self.scope.check())?;
-            if let Some(index) = layout.exemplars.position(fit.id, example) {
+            if let Some(index) = layout
+                .exemplars
+                .position(fit.id, effective_balance, example)
+            {
                 let (axis, note) = &layout.exemplars.0[index].solution;
                 if note.is_none() || !asks_again {
                     return Ok((axis.clone(), note.clone()));
                 }
             }
         }
-        let solution = match self.solve_axis(example, fit) {
+        let solution = match self.solve_axis(example, fit, effective_balance) {
             Ok(Some(axis)) => (Some(Arc::new(axis)), None),
-            Ok(None) => self.centroid_axis(example, &fit.cohort),
+            Ok(None) => self.centroid_axis(example, &fit.cohort, fit.aligner.as_deref()),
             Err(error) => {
                 self.scope.check()?;
-                let (axis, note) = self.centroid_axis(example, &fit.cohort);
+                let (axis, note) = self.centroid_axis(example, &fit.cohort, fit.aligner.as_deref());
                 let reason = format!("Using the difference of means: {}", describe(&error));
                 (axis, note.or(Some(reason)))
             }
@@ -485,13 +544,14 @@ impl Fitter<'_> {
         };
         let mut layout = lock_cancellable(&self.runtime.layout, || self.scope.check())?;
         let solved = &mut layout.exemplars;
-        if let Some(index) = solved.position(fit.id, example) {
+        if let Some(index) = solved.position(fit.id, effective_balance, example) {
             solved.0.remove(index);
         } else if solved.0.len() == CACHED_EXEMPLARS {
             solved.0.pop_front();
         }
         solved.0.push_back(Solved {
             basis: fit.id,
+            balance_media: effective_balance,
             negative: vectors(&example.negative),
             positive: vectors(&example.positive),
             solution: solution.clone(),
@@ -501,12 +561,23 @@ impl Fitter<'_> {
 
     /// Asks the daemon for the direction that best separates the examples
     /// against the variation of the fitted cohort.
-    fn solve_axis(&self, example: &Example, fit: &Fitted) -> Result<Option<ExemplarAxis>> {
+    fn solve_axis(
+        &self,
+        example: &Example,
+        fit: &Fitted,
+        align_modalities: bool,
+    ) -> Result<Option<ExemplarAxis>> {
         let offer = self.runtime.daemon.offer();
-        if !offer
-            .capabilities
-            .is_some_and(|offered| offered.exemplar_axis)
-        {
+        let Some(offered) = offer.capabilities else {
+            return Ok(None);
+        };
+        if !offered.exemplar_axis {
+            return Ok(None);
+        }
+        // When modality balancing is active on a mixed cohort, a daemon without
+        // `modality_alignment` would solve on raw vectors and mismatch the
+        // aligned layout space; fall back to local centroid_axis instead.
+        if align_modalities && !offered.modality_alignment {
             return Ok(None);
         }
         let fitted: Vec<String> = {
@@ -531,6 +602,7 @@ impl Fitter<'_> {
             &paths,
             self.mix,
             EXEMPLAR_TIMEOUT.min(self.deadline.saturating_duration_since(Instant::now())),
+            align_modalities,
         )?;
         Ok(reply.map(|reply| ExemplarAxis {
             direction: reply.direction,
@@ -539,9 +611,35 @@ impl Fitter<'_> {
         }))
     }
 
-    fn centroid_axis(&self, example: &Example, cohort: &Cohort) -> Solution {
+    fn centroid_axis(
+        &self,
+        example: &Example,
+        cohort: &Cohort,
+        aligner: Option<&ModalityAligner>,
+    ) -> Solution {
+        let store_kinds: BTreeMap<u64, MediaKind> = if aligner.is_some() {
+            let store = self.runtime.store.lock().unwrap();
+            example
+                .items()
+                .filter_map(|item| Some((item.id, store.items.get(&item.id)?.kind)))
+                .collect()
+        } else {
+            BTreeMap::new()
+        };
         let vectors = |items: &[ExampleItem]| -> Vec<_> {
-            items.iter().map(|item| Arc::clone(&item.vector)).collect()
+            items
+                .iter()
+                .map(|item| match aligner {
+                    Some(aligner) => {
+                        let kind = store_kinds
+                            .get(&item.id)
+                            .copied()
+                            .unwrap_or_else(|| self.kind(item.id));
+                        aligner.apply_vector(&item.vector, kind)
+                    }
+                    None => Arc::clone(&item.vector),
+                })
+                .collect()
         };
         let direction =
             centroid_direction(&vectors(&example.negative), &vectors(&example.positive));
@@ -601,12 +699,14 @@ mod tests {
             cancel: &cancel,
             superseded: None,
         };
+        let kinds = BTreeMap::new();
         let fitter = Fitter {
             runtime: &runtime,
             scope: &scope,
             params: &params,
             mix: &SpaceMix::single(&space),
             cohort: &cohort,
+            kinds: &kinds,
             paths: &SearchPaths::new(),
             deadline: Instant::now(),
         };
@@ -615,16 +715,18 @@ mod tests {
             space: "visual".into(),
             method: "tsne_3d",
             params: controls.manifold_params().to_string(),
+            align_modalities: false,
         };
         let requested = Requested {
             count: 8,
             catalog_complete: true,
+            kind_counts: KindCounts::new(),
         };
         let mut unanswered = None;
         runtime.layout.lock().unwrap().manifolds.advance(
             &key,
             0,
-            requested,
+            &requested,
             true,
             false,
             |_, _, reply| unanswered = Some(reply),

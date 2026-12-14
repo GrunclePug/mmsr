@@ -1041,6 +1041,8 @@ pub(crate) struct Daemon {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Capabilities {
     pub manifold_project: bool,
+    pub manifold_2d: bool,
+    pub modality_alignment: bool,
     pub weighted_mix: bool,
     pub exemplar_axis: bool,
     pub list_spaces: bool,
@@ -1051,6 +1053,8 @@ impl Capabilities {
         let has = |name: &str| names.iter().any(|advertised| advertised == name);
         Self {
             manifold_project: has("manifold_project"),
+            manifold_2d: has("manifold_2d"),
+            modality_alignment: has("modality_alignment"),
             weighted_mix: has("weighted_mix"),
             exemplar_axis: has("exemplar_axis"),
             list_spaces: has("list_spaces"),
@@ -1080,6 +1084,11 @@ impl Offer {
 }
 
 #[derive(Deserialize)]
+struct RawManifoldReply {
+    paths: Vec<String>,
+    coords: Vec<Vec<f32>>,
+}
+
 pub(crate) struct ManifoldReply {
     pub paths: Vec<String>,
     pub coords: Vec<[f32; 3]>,
@@ -2207,9 +2216,10 @@ impl Daemon {
         })
     }
 
-    /// Fits a three-dimensional layout. This can take minutes, so it uses a
-    /// connection of its own. The daemon picks the device and keeps one layout
-    /// per requested device, which is why contention does not change it here.
+    /// Fits a 2D or 3D layout. This can take minutes, so it uses a connection
+    /// of its own. The daemon picks the device and keeps one layout per
+    /// requested device, which is why contention does not change it here.
+    #[allow(clippy::too_many_arguments)]
     pub fn project_manifold(
         &self,
         scope: &Scope<'_>,
@@ -2218,39 +2228,67 @@ impl Daemon {
         method: &str,
         params: &Value,
         force_refit: bool,
+        align_modalities: bool,
     ) -> Result<ManifoldReply> {
         let device = if self.config.device == "cpu" || self.is_resource_paused() {
             "cpu"
         } else {
             "auto"
         };
+        let is_2d = method.ends_with("_2d");
+        let expected_dims = if is_2d { 2 } else { 3 };
         let mut connection = self.connection(&mut None, scope)?;
         ensure!(
             connection.capabilities.manifold_project,
             "This daemon cannot fit layouts"
         );
-        let reply: ManifoldReply =
+        ensure!(
+            !is_2d || connection.capabilities.manifold_2d,
+            "This daemon cannot fit 2D layouts"
+        );
+        let mut request = json!({
+            "cmd": "project_manifold", "paths": paths, "space_weights": mix.weights(),
+            "method": method, "params": params, "device": device,
+            "force_refit": force_refit
+        });
+        if connection.capabilities.modality_alignment {
+            request["align_modalities"] = json!(align_modalities);
+        }
+        let raw: RawManifoldReply =
             connection
                 .wire(scope)
                 .with_timeout(MANIFOLD_TIMEOUT, |wire| {
-                    let header = wire.request(json!({
-                        "cmd": "project_manifold", "paths": paths, "space_weights": mix.weights(),
-                        "method": method, "params": params, "device": device,
-                        "force_refit": force_refit
-                    }))?;
+                    let header = wire.request(request)?;
                     header.status()?;
                     header.decode()
                 })?;
         ensure!(
-            reply.paths.len() == reply.coords.len()
-                && reply.coords.iter().flatten().all(|value| value.is_finite()),
+            raw.paths.len() == raw.coords.len()
+                && raw.coords.iter().all(|row| {
+                    row.len() == expected_dims && row.iter().all(|value| value.is_finite())
+                }),
             "Invalid media-index layout"
         );
-        Ok(reply)
+        let coords = raw
+            .coords
+            .into_iter()
+            .map(|row| {
+                if expected_dims == 2 {
+                    [row[0], row[1], 0.0]
+                } else {
+                    [row[0], row[1], row[2]]
+                }
+            })
+            .collect();
+        Ok(ManifoldReply {
+            paths: raw.paths,
+            coords,
+        })
     }
 
     /// Solves for the direction that separates two sets of examples, or
     /// returns `None` when the daemon cannot.
+    #[allow(clippy::too_many_arguments)]
     pub fn exemplar_axis(
         &self,
         scope: &Scope<'_>,
@@ -2259,16 +2297,21 @@ impl Daemon {
         paths: &BTreeSet<&str>,
         mix: &SpaceMix,
         timeout: Duration,
+        align_modalities: bool,
     ) -> Result<Option<ExemplarReply>> {
         self.with_query(scope, timeout, |_, wire| {
             if !wire.connection.capabilities.exemplar_axis {
                 return Ok(None);
             }
-            let header = wire.request(json!({
+            let mut request = json!({
                 "cmd": "exemplar_axis", "positive_paths": positive, "negative_paths": negative,
                 "paths": paths, "space_weights": mix.weights(),
                 "solver": "ridge", "ridge_lambda": EXEMPLAR_RIDGE_LAMBDA
-            }))?;
+            });
+            if wire.connection.capabilities.modality_alignment {
+                request["align_modalities"] = json!(align_modalities);
+            }
+            let header = wire.request(request)?;
             header.status()?;
             let reply: ExemplarReply = header.decode()?;
             ensure!(

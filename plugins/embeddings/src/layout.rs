@@ -18,12 +18,14 @@ use spatial_sdk::{rpc_failure, AttachmentMap, CancelToken, LayoutHandler, Plugin
 use crate::exemplar::{summarize, ExemplarAxis};
 #[cfg(unix)]
 use crate::fitting::{self, Examples, Fitter};
+use crate::grid;
 use crate::manifold::Manifold;
 #[cfg(unix)]
 use crate::manifold::Manifolds;
-use crate::panel::{Axis, Controls, Mode, Note, SearchMode};
+use crate::modality::{self, KindCounts, ModalityAligner, ModalityCalibration};
+use crate::panel::{Axis, Controls, Mode, Note, PlaneMode, SearchMode};
 use crate::spaces::{retain_recent_mixes, SpaceMix};
-use crate::store::{distinct_space, lock_cancellable, similarity, Space, Vector};
+use crate::store::{distinct_space, lock_cancellable, similarity, MediaKind, Space, Vector};
 use crate::{Embeddings, Runtime};
 
 const CUBE_EXTENT: f64 = 12.0;
@@ -83,6 +85,7 @@ pub(crate) fn is_outgrown(
 struct Baseline {
     catalog: String,
     space: Space,
+    balance_media: bool,
     primary: bool,
     fitted_complete: bool,
     fit: Arc<Fitted>,
@@ -92,11 +95,24 @@ impl Baseline {
     /// Whether a larger cohort has left this basis behind. Only growth counts,
     /// so filtered views of one catalog cannot refit it in turns. That includes
     /// a manual fit on a filtered view once the filter is cleared.
-    fn is_outgrown(&self, count: usize, catalog_complete: bool) -> bool {
+    fn is_outgrown(
+        &self,
+        count: usize,
+        current_counts: &KindCounts,
+        catalog_complete: bool,
+    ) -> bool {
         let fitted = self.fit.cohort.len();
         // Without an axis every point sits at the origin.
         let is_flat = self.fit.frame.rank == 0;
+        let modality_outgrown = self.balance_media
+            && modality::is_modality_outgrown(
+                &self.fit.kind_counts,
+                self.fitted_complete,
+                current_counts,
+                catalog_complete,
+            );
         is_outgrown(fitted, self.fitted_complete, count, catalog_complete)
+            || modality_outgrown
             || (is_flat && count > fitted)
     }
 }
@@ -104,7 +120,14 @@ impl Baseline {
 pub(crate) struct Fitted {
     pub id: u64,
     frame: Arc<PcaFrame>,
+    /// Cohort in layout space (aligned via `aligner` when `balance_media` is true).
     pub cohort: Cohort,
+    /// Media kind of every item in `cohort`, preserved even when filters hide items.
+    pub kinds: BTreeMap<u64, MediaKind>,
+    /// Counts per media kind across `cohort`.
+    pub kind_counts: KindCounts,
+    /// Frozen cross-modal vector alignment computed at fit time.
+    pub aligner: Option<Arc<ModalityAligner>>,
 }
 
 /// Centers and scales the raw values of one axis. An `extent` of zero leaves
@@ -166,7 +189,7 @@ impl AxisCalibration {
         }
     }
 
-    fn apply(self, raw: f64, scale: f64) -> f64 {
+    pub(crate) fn apply(self, raw: f64, scale: f64) -> f64 {
         self.gain(scale) * (raw - self.mean)
     }
 }
@@ -181,6 +204,10 @@ struct CachedEmbeddingFrame {
     mix: Option<SpaceMix>,
     /// The fitted layout that placed the items, which no axis explains.
     manifold: Option<Arc<Manifold>>,
+    /// Number of axes controlled by `manifold` (`0`, `2`, or `3`).
+    manifold_axes: u8,
+    /// Half-extents and cell step when `Even grid` remapped coordinates.
+    even_grid_bounds: Option<([f64; 3], f64)>,
     projection_mode: String,
     controls_scale: f64,
     cohort_mean: Vec<f64>,
@@ -199,7 +226,12 @@ struct CachedEmbeddingFrame {
 struct ProjectedEmbeddingItem {
     item_id: u64,
     position_cube: [f32; 3],
-    vector: Arc<Vector>,
+    continuous_position_cube: [f32; 3],
+    /// Vector in layout space (aligned when `balance_media` is active), used
+    /// for layout inversion, kNN priors, and reprojection error.
+    layout_vector: Arc<Vector>,
+    /// Raw stored embedding vector, returned for `include_neighbor_embeddings`.
+    raw_vector: Arc<Vector>,
 }
 
 #[derive(Clone)]
@@ -389,6 +421,7 @@ fn project(
     let deadline = Instant::now() + fitting::PROJECTION_BUDGET;
     let mut unmapped = BTreeMap::new();
     let mut groups = BTreeMap::<Space, Cohort>::new();
+    let mut kinds = BTreeMap::<u64, MediaKind>::new();
     #[cfg(unix)]
     let mut search_paths = BTreeMap::new();
     {
@@ -397,12 +430,11 @@ fn project(
             let item = store.items.get(id);
             if let Some((item, vector)) = item.and_then(|item| Some((item, item.vector.as_ref()?)))
             {
+                kinds.insert(*id, item.kind);
                 #[cfg(unix)]
                 if let Some(path) = &item.search_path {
                     search_paths.insert(*id, (path.clone(), item.request_id));
                 }
-                #[cfg(not(unix))]
-                let _ = item;
                 groups
                     .entry(vector.space.clone())
                     .or_default()
@@ -613,19 +645,31 @@ fn project(
             .map(|vector| &vector.space)
             .or(mix.map(SpaceMix::space))
     });
-    let wants_manifold = provisional.mode.manifold_method().is_some();
+    // Only full 3D manifolds treat the PCA basis as a spare; a 2D plane in Text
+    // Axes still needs a frozen basis for its Z axis (PC picks, text/exemplar
+    // calibration, and modality alignment).
+    let wants_full_manifold = provisional.mode.manifold_method().is_some();
     let select = |preferred_space: Option<&Space>, is_spare: bool| {
         let check = || {
             cancel.check()?;
             query_token.check()
         };
         let mut layout = lock_cancellable(&runtime.layout, check)?;
-        // Refit acts on the layout that was asked for, not on its stand-in.
-        let refit = refit && !wants_manifold;
-        layout.select(&params, &groups, preferred_space, refit, is_spare, check)
+        // Refit acts on the layout that was asked for, not on a spare stand-in.
+        let refit = refit && !wants_full_manifold;
+        layout.select(
+            &params,
+            &groups,
+            &kinds,
+            preferred_space,
+            provisional.balance_media,
+            refit,
+            is_spare,
+            check,
+        )
     };
     #[cfg_attr(not(unix), allow(unused_mut))]
-    let (selected_space, mut fit) = select(preferred_space, wants_manifold)?;
+    let (selected_space, mut fit) = select(preferred_space, wants_full_manifold)?;
     let read_controls = |fit: &Option<Arc<Fitted>>| {
         let frame = fit.as_ref().map(|fit| fit.frame.as_ref());
         Controls::read(&params.control_values, frame, &backend)
@@ -657,12 +701,13 @@ fn project(
             params: &params,
             mix,
             cohort,
+            kinds: &kinds,
             paths: &search_paths,
             deadline,
         };
-        if controls.mode.manifold_method().is_some() {
+        if controls.active_manifold_method().is_some() {
             let progress = fitter.manifold(&controls, refit)?;
-            if progress.fit.is_none() {
+            if progress.fit.is_none() && wants_full_manifold {
                 fit = select(Some(space), false)?.1;
                 controls = read_controls(&fit);
             }
@@ -673,12 +718,22 @@ fn project(
         if let Some(manifold) = &manifold {
             placements = fitter.place(manifold)?;
             controls.shows_manifold = true;
-            controls.axes = [const { Axis::Pc(None) }; 3];
+            if controls.mode.manifold_method().is_some() {
+                controls.axes = [const { Axis::Pc(None) }; 3];
+            } else if controls.mode == Mode::Text && controls.plane != PlaneMode::None {
+                controls.axes[0] = Axis::Pc(None);
+                controls.axes[1] = Axis::Pc(None);
+            }
         }
         for (axis, example) in examples.0.iter().enumerate() {
+            if controls.mode == Mode::Text && controls.plane != PlaneMode::None && axis < 2 {
+                continue;
+            }
             let Some(example) = example else { continue };
             let (solved, note) = match example {
-                Ok(example) => fitter.exemplar_axis(example, fit.as_deref())?,
+                Ok(example) => {
+                    fitter.exemplar_axis(example, fit.as_deref(), controls.balance_media)?
+                }
                 Err(error) => (None, Some(error.clone())),
             };
             exemplars[axis] = solved;
@@ -686,8 +741,9 @@ fn project(
         }
     }
     let frame = fit.as_ref().map(|fit| fit.frame.as_ref());
-    // A fitted layout stays in place when only the basis behind it changes.
-    let basis = fit.as_deref().filter(|_| manifold.is_none());
+    // A 3D fitted layout stays in place when only the basis behind it changes.
+    let manifold_is_full_3d = manifold.is_some() && controls.mode.manifold_method().is_some();
+    let basis = fit.as_deref().filter(|_| !manifold_is_full_3d);
     let mut result = LayoutProjectResult {
         frame_id: frame_id(&params, basis, &controls),
         projection_seq: params.projection_seq,
@@ -844,10 +900,27 @@ fn project(
         unmapped.retain(|id, _| scores.contains_key(id));
     }
 
-    let cohort = selected_space
+    let raw_cohort = selected_space
         .as_ref()
         .and_then(|space| groups.remove(space))
         .unwrap_or_default();
+    controls.has_mixed_media = modality::has_mixed_modalities(&raw_cohort, &kinds);
+    let active_aligner = if manifold_is_full_3d {
+        manifold.as_ref().and_then(|manifold| manifold.aligner())
+    } else {
+        fit.as_ref().and_then(|fit| fit.aligner.as_ref())
+    };
+    let cohort: Cohort = if controls.balance_media {
+        if let Some(aligner) = active_aligner {
+            aligner.apply_cohort(&raw_cohort, &kinds)
+        } else if manifold_is_full_3d || fit.is_some() {
+            raw_cohort.clone()
+        } else {
+            modality::align_modality_cohort(&raw_cohort, &kinds)
+        }
+    } else {
+        raw_cohort.clone()
+    };
     for (space, items) in groups {
         unmapped.extend(
             items
@@ -873,7 +946,7 @@ fn project(
             });
         }
     }
-    if let Some(frame) = frame.filter(|_| manifold.is_none()) {
+    if let Some(frame) = frame.filter(|_| controls.uses_pca()) {
         if let Some(stat) = pca_diagnostic(frame, &cohort)? {
             result.stats.push(stat);
         }
@@ -931,15 +1004,33 @@ fn project(
 
     let native_rows = native_poles.as_ref().map(|poles| &poles.rows);
     let mut calibration = if controls.mode != Mode::Text {
-        [AxisCalibration::default(); 3]
+        [const {
+            ModalityCalibration {
+                global: AxisCalibration {
+                    mean: 0.0,
+                    extent: 0.0,
+                },
+                per_kind: BTreeMap::new(),
+            }
+        }; 3]
     } else {
         // Points keep their place within a frame, so a fitted frame calibrates
-        // on its own cohort and only moves them when it is refitted.
+        // on its own cohort (with its frozen media kinds) and only moves them
+        // when it is refitted.
         let fitted = fit.as_ref().map_or(&cohort, |fit| &fit.cohort);
-        axes.calibrate(fitted, &cohort, native_rows, || {
-            cancel.check()?;
-            query_token.check()
-        })?
+        let fitted_kinds = fit.as_ref().map_or(&kinds, |fit| &fit.kinds);
+        axes.calibrate(
+            fitted,
+            &cohort,
+            native_rows,
+            fitted_kinds,
+            &kinds,
+            controls.balance_media,
+            || {
+                cancel.check()?;
+                query_token.check()
+            },
+        )?
     };
     if fit.is_some() && axes.has_poles() {
         // Daemon scores and solutions can change under an unchanged basis.
@@ -950,8 +1041,13 @@ fn project(
             }
         }
         for axis in &calibration {
-            axis.mean.to_bits().hash(&mut hash);
-            axis.extent.to_bits().hash(&mut hash);
+            axis.global.mean.to_bits().hash(&mut hash);
+            axis.global.extent.to_bits().hash(&mut hash);
+            for (kind, cal) in &axis.per_kind {
+                kind.hash(&mut hash);
+                cal.mean.to_bits().hash(&mut hash);
+                cal.extent.to_bits().hash(&mut hash);
+            }
         }
         result
             .frame_id
@@ -965,74 +1061,151 @@ fn project(
     if placed_search {
         // The placed matches share the axis, so they set its range. A short
         // list drawn from a large catalog would all sit past its tail.
-        calibration[2] = AxisCalibration::centered(&placed_scores);
+        calibration[2] =
+            ModalityCalibration::from_global(AxisCalibration::centered(&placed_scores));
     }
-    let position = |id: u64, vector: &Vector| -> Result<[f64; 3]> {
+    let manifold_is_2d_plane =
+        manifold.is_some() && controls.mode == Mode::Text && controls.plane != PlaneMode::None;
+    let continuous_position = |id: u64, vector: &Vector| -> Result<[f64; 3]> {
         let row = native_rows
             .and_then(|rows| rows.get(&id))
             .map(Vec::as_slice);
-        let mut position = match placements.get(&id) {
-            Some(position) => position.map(|coordinate| coordinate * controls.scale),
-            None => axes.position(vector, calibration, row)?,
-        };
+        let kind = kinds.get(&id).copied().unwrap_or(MediaKind::Image);
+        let mut position = axes.position(vector, kind, &calibration, row)?;
+        if let Some(mp) = placements.get(&id) {
+            if manifold_is_2d_plane {
+                position[0] = mp[0] * controls.scale;
+                position[1] = mp[1] * controls.scale;
+            } else {
+                position = mp.map(|coordinate| coordinate * controls.scale);
+            }
+        }
         if placed_search {
-            position[2] = calibration[2].apply(f64::from(scores[&id].score), controls.scale);
+            position[2] = calibration[2]
+                .global
+                .apply(f64::from(scores[&id].score), controls.scale);
         }
         Ok(position)
     };
 
-    if let Some(query) = displayed_query.filter(|_| params.offset == 0 && limit > 0) {
-        let mut position = match &manifold {
-            // A lifted query finds its neighbors by the cosines in its own part.
-            Some(manifold) => manifold
-                .project(&query.values)
-                .map(|coordinate| coordinate * controls.scale),
-            None => {
-                let placed = mix.and_then(|mix| mix.place_lifted(query));
-                axes.position(placed.as_ref().unwrap_or(query), calibration, None)?
-            }
-        };
-        // Prompts sit much closer to each other than to media, which would put
-        // the marker far outside an axis calibrated on media.
-        let edge = CUBE_EXTENT * controls.scale;
-        for (coordinate, source) in position.iter_mut().zip(axes.source) {
-            if matches!(
-                source,
-                ProjectionAxis::Text { .. } | ProjectionAxis::Exemplar(_)
-            ) {
-                *coordinate = coordinate.clamp(-edge, edge);
-            }
-        }
-        // The query matches itself best, so no match may stand above it.
-        position[2] = placed_scores
-            .iter()
-            .map(|&score| calibration[2].apply(score, controls.scale))
-            .fold(edge, f64::max);
-        result.synthetic_points.push(marker(position, &labels));
-    }
-    let take_items = limit.saturating_sub(result.synthetic_points.len());
-
-    let mut cached_frame = None;
-    let points = if params.offset == 0 && can_project && selected_space.is_some() {
-        let mut all_points = Vec::with_capacity(selected.len());
-        let mut projected_items = Vec::with_capacity(selected.len());
-        for index in selected {
+    let need_all_positions =
+        (params.offset == 0 && can_project && selected_space.is_some()) || controls.even_grid;
+    let (all_positions, even_grid_result) = if need_all_positions {
+        let mut raw_positions = Vec::with_capacity(selected.len());
+        for &index in &selected {
             cancel.check()?;
             query_token.check()?;
             let (id, vector) = &cohort[index];
-            let position = position(*id, vector)?;
-            let pos_f32 = position.map(|coord| coord as f32);
+            raw_positions.push((*id, continuous_position(*id, vector)?));
+        }
+        if controls.even_grid {
+            let projected = grid::project_even_grid(&raw_positions, controls.scale);
+            let pairs: Vec<([f64; 3], [f64; 3])> = projected
+                .positions
+                .iter()
+                .copied()
+                .zip(raw_positions.into_iter().map(|(_, cont)| cont))
+                .collect();
+            (Some(pairs), Some(projected))
+        } else {
+            let pairs: Vec<([f64; 3], [f64; 3])> = raw_positions
+                .into_iter()
+                .map(|(_, cont)| (cont, cont))
+                .collect();
+            (Some(pairs), None)
+        }
+    } else {
+        (None, None)
+    };
+
+    if let Some(query) = displayed_query.filter(|_| params.offset == 0 && limit > 0) {
+        let position =
+            if let (Some(grid_res), Some(positions)) = (&even_grid_result, &all_positions) {
+                if positions.is_empty() {
+                    [0.0, 0.0, grid_res.step]
+                } else {
+                    let top_n = positions.len().min(8);
+                    let mut sum_x = 0.0;
+                    let mut sum_y = 0.0;
+                    for (pos, _) in &positions[..top_n] {
+                        sum_x += pos[0];
+                        sum_y += pos[1];
+                    }
+                    [
+                        sum_x / top_n as f64,
+                        sum_y / top_n as f64,
+                        grid_res.half_extents[2] + grid_res.step,
+                    ]
+                }
+            } else {
+                let mut position = match &manifold {
+                    // A lifted query finds its neighbors by the cosines in its own part.
+                    Some(manifold) => {
+                        let mp = manifold
+                            .project(&query.values)
+                            .map(|coordinate| coordinate * controls.scale);
+                        if manifold_is_2d_plane {
+                            [mp[0], mp[1], 0.0]
+                        } else {
+                            mp
+                        }
+                    }
+                    None => {
+                        let placed = mix.and_then(|mix| mix.place_lifted(query));
+                        axes.position(
+                            placed.as_ref().unwrap_or(query),
+                            MediaKind::Image,
+                            &calibration,
+                            None,
+                        )?
+                    }
+                };
+                // Prompts sit much closer to each other than to media, which would put
+                // the marker far outside an axis calibrated on media.
+                let edge = CUBE_EXTENT * controls.scale;
+                for (coordinate, source) in position.iter_mut().zip(axes.source) {
+                    if matches!(
+                        source,
+                        ProjectionAxis::Text { .. } | ProjectionAxis::Exemplar(_)
+                    ) {
+                        *coordinate = coordinate.clamp(-edge, edge);
+                    }
+                }
+                // The query matches itself best, so no match may stand above it.
+                position[2] = placed_scores
+                    .iter()
+                    .map(|&score| calibration[2].global.apply(score, controls.scale))
+                    .fold(edge, f64::max);
+                position
+            };
+        result.synthetic_points.push(marker(position, &labels));
+    }
+    let take_items = limit.saturating_sub(result.synthetic_points.len());
+    let mutable_position = placed_search || !is_fitted || controls.even_grid;
+
+    let mut cached_frame = None;
+    let points = if params.offset == 0 && can_project && selected_space.is_some() {
+        let positions = all_positions.expect("computed all positions");
+        let mut all_points = Vec::with_capacity(selected.len());
+        let mut projected_items = Vec::with_capacity(selected.len());
+        for (index, (display_pos, continuous_pos)) in selected.into_iter().zip(positions) {
+            let (id, layout_vector) = &cohort[index];
+            let (_, raw_vector) = &raw_cohort[index];
+            let pos_f32 = display_pos.map(|coord| coord as f32);
+            let cont_f32 = continuous_pos.map(|coord| coord as f32);
             projected_items.push(ProjectedEmbeddingItem {
                 item_id: *id,
                 position_cube: pos_f32,
-                vector: Arc::clone(vector),
+                continuous_position_cube: cont_f32,
+                layout_vector: Arc::clone(layout_vector),
+                raw_vector: Arc::clone(raw_vector),
             });
             all_points.push(LayoutPointOutput {
                 item_id: *id,
                 position: pos_f32,
                 group: None,
-                coordinate_labels: coordinate_labels(position, &labels),
-                mutable_position: placed_search || !is_fitted,
+                coordinate_labels: coordinate_labels(continuous_pos, &labels),
+                mutable_position,
             });
         }
         let space = selected_space.clone().expect("checked selected_space");
@@ -1043,6 +1216,12 @@ fn project(
                 .clone()
                 .map(|vector| (search_query.clone(), vector)),
         );
+        let global_cal = [
+            calibration[0].global,
+            calibration[1].global,
+            calibration[2].global,
+        ];
+        let any_split_cal = calibration.iter().any(ModalityCalibration::is_split);
         let mut frame = build_cached_embedding_frame(
             params.session,
             result.frame_id.clone(),
@@ -1051,7 +1230,7 @@ fn project(
             &controls,
             fit.as_ref().map(|fit| Arc::clone(&fit.frame)),
             &axes,
-            calibration,
+            global_cal,
             &embeddings,
             placed_search,
             native_search_active,
@@ -1060,21 +1239,52 @@ fn project(
             projected_items,
         );
         frame.manifold = manifold.clone();
+        frame.manifold_axes = if manifold.is_none() {
+            0
+        } else if manifold_is_2d_plane {
+            2
+        } else {
+            3
+        };
+        if let Some(grid_res) = &even_grid_result {
+            frame.even_grid_bounds = Some((grid_res.half_extents, grid_res.step));
+            frame.approximate_axes = true;
+        }
+        if any_split_cal {
+            frame.approximate_axes = true;
+        }
         cached_frame = Some(frame);
         all_points
+    } else if let Some(positions) = all_positions {
+        selected
+            .into_iter()
+            .zip(positions)
+            .skip(skip_items)
+            .take(take_items)
+            .map(|(index, (display_pos, continuous_pos))| {
+                let (id, _) = &cohort[index];
+                LayoutPointOutput {
+                    item_id: *id,
+                    position: display_pos.map(|coord| coord as f32),
+                    group: None,
+                    coordinate_labels: coordinate_labels(continuous_pos, &labels),
+                    mutable_position,
+                }
+            })
+            .collect()
     } else {
         let mut points = Vec::new();
         for index in selected.into_iter().skip(skip_items).take(take_items) {
             cancel.check()?;
             query_token.check()?;
             let (id, vector) = &cohort[index];
-            let position = position(*id, vector)?;
+            let position = continuous_position(*id, vector)?;
             points.push(LayoutPointOutput {
                 item_id: *id,
                 position: position.map(|coord| coord as f32),
                 group: None,
                 coordinate_labels: coordinate_labels(position, &labels),
-                mutable_position: placed_search || !is_fitted,
+                mutable_position,
             });
         }
         points
@@ -1272,11 +1482,14 @@ type SelectedFrame = (Option<Space>, Option<Arc<Fitted>>);
 impl LayoutState {
     /// Picks the space to show and its basis, fitting one when it is due. A
     /// basis that `is_spare` is only fitted to settle the space of a catalog.
+    #[allow(clippy::too_many_arguments)]
     fn select(
         &mut self,
         params: &LayoutProjectParams,
         groups: &BTreeMap<Space, Cohort>,
+        kinds: &BTreeMap<u64, MediaKind>,
         preferred_space: Option<&Space>,
+        balance_media: bool,
         refit: bool,
         is_spare: bool,
         check: impl Fn() -> Result<()>,
@@ -1295,6 +1508,7 @@ impl LayoutState {
             .map(|(space, _)| space);
         let cached_primary = self.fits.iter().find(|basis| {
             basis.catalog == *catalog
+                && basis.balance_media == balance_media
                 && basis.primary
                 && (!params.catalog_complete
                     || groups.is_empty()
@@ -1309,10 +1523,11 @@ impl LayoutState {
             return Ok((None, None));
         };
         let is_primary = Some(&space) == primary;
-        let index = self
-            .fits
-            .iter()
-            .position(|basis| basis.catalog == *catalog && basis.space == space);
+        let index = self.fits.iter().position(|basis| {
+            basis.catalog == *catalog
+                && basis.space == space
+                && basis.balance_media == balance_media
+        });
         let cohort = groups.get(&space);
         let is_settled = preferred_space.is_some() || cached_primary.is_some();
         let can_fit = cohort.is_some_and(|items| {
@@ -1324,14 +1539,25 @@ impl LayoutState {
         });
         let outgrown = match (index, cohort) {
             (Some(index), Some(cohort)) => {
-                self.fits[index].is_outgrown(cohort.len(), params.catalog_complete)
+                let current_counts = if balance_media {
+                    modality::kind_counts(cohort, kinds)
+                } else {
+                    KindCounts::new()
+                };
+                self.fits[index].is_outgrown(cohort.len(), &current_counts, params.catalog_complete)
             }
             _ => false,
         };
         if can_fit && (index.is_none() || refit || outgrown) {
             check()?;
             self.next_basis += 1;
-            let fit = Arc::new(Fitted::fit(self.next_basis, &space, cohort.unwrap())?);
+            let fit = Arc::new(Fitted::fit(
+                self.next_basis,
+                &space,
+                cohort.unwrap(),
+                kinds,
+                balance_media,
+            )?);
             check()?;
             if let Some(index) = index {
                 self.fits.remove(index);
@@ -1339,17 +1565,16 @@ impl LayoutState {
                 self.fits.pop_front();
             }
             if is_primary {
-                for basis in self
-                    .fits
-                    .iter_mut()
-                    .filter(|basis| basis.catalog == *catalog)
-                {
+                for basis in self.fits.iter_mut().filter(|basis| {
+                    basis.catalog == *catalog && basis.balance_media == balance_media
+                }) {
                     basis.primary = false;
                 }
             }
             self.fits.push_back(Baseline {
                 catalog: catalog.clone(),
                 space: space.clone(),
+                balance_media,
                 primary: is_primary,
                 fitted_complete: params.catalog_complete,
                 fit: Arc::clone(&fit),
@@ -1363,11 +1588,9 @@ impl LayoutState {
         let fit = index.map(|index| {
             let mut basis = self.fits.remove(index).expect("cached PCA basis");
             if is_primary {
-                for other in self
-                    .fits
-                    .iter_mut()
-                    .filter(|other| other.catalog == *catalog)
-                {
+                for other in self.fits.iter_mut().filter(|other| {
+                    other.catalog == *catalog && other.balance_media == balance_media
+                }) {
                     other.primary = false;
                 }
                 basis.primary = true;
@@ -1381,8 +1604,32 @@ impl LayoutState {
 }
 
 impl Fitted {
-    fn fit(id: u64, space: &Space, items: &Cohort) -> Result<Self> {
-        let vectors: Vec<_> = items
+    fn fit(
+        id: u64,
+        space: &Space,
+        raw_items: &Cohort,
+        kinds: &BTreeMap<u64, MediaKind>,
+        balance_media: bool,
+    ) -> Result<Self> {
+        let fitted_kinds: BTreeMap<u64, MediaKind> = raw_items
+            .iter()
+            .map(|(item_id, _)| {
+                (
+                    *item_id,
+                    kinds.get(item_id).copied().unwrap_or(MediaKind::Image),
+                )
+            })
+            .collect();
+        let kind_counts = modality::kind_counts(raw_items, &fitted_kinds);
+        let aligner = balance_media
+            .then(|| ModalityAligner::fit(raw_items, &fitted_kinds))
+            .flatten()
+            .map(Arc::new);
+        let cohort = aligner.as_ref().map_or_else(
+            || raw_items.clone(),
+            |aligner| aligner.apply_cohort(raw_items, &fitted_kinds),
+        );
+        let vectors: Vec<_> = cohort
             .iter()
             .map(|(_, vector)| vector.values.as_slice())
             .collect();
@@ -1396,7 +1643,10 @@ impl Fitted {
         Ok(Self {
             id,
             frame: Arc::new(frame),
-            cohort: items.clone(),
+            cohort,
+            kinds: fitted_kinds,
+            kind_counts,
+            aligner,
         })
     }
 }
@@ -1512,6 +1762,9 @@ fn frame_id(params: &LayoutProjectParams, fit: Option<&Fitted>, controls: &Contr
     let mut hash = DefaultHasher::new();
     params.catalog_id.hash(&mut hash);
     controls.mode.hash(&mut hash);
+    controls.plane.hash(&mut hash);
+    controls.even_grid.hash(&mut hash);
+    controls.balance_media.hash(&mut hash);
     controls.scale.to_bits().hash(&mut hash);
     // Highlight mode colors points without moving coordinates (and legacy callers
     // with `projection_seq == 0` expect Place mode to keep the base frame_id while
@@ -1587,6 +1840,12 @@ impl<'a> ProjectionAxes<'a> {
         let mut poles = [None, None, None];
         let source = std::array::from_fn(|index| {
             if place && index == 2 {
+                return ProjectionAxis::Unset;
+            }
+            if controls.mode == Mode::Text && controls.shows_manifold && index < 2 {
+                if let Some(plane_labels) = controls.plane.axis_labels() {
+                    labels[index] = Some(plane_labels[index].to_owned());
+                }
                 return ProjectionAxis::Unset;
             }
             match &controls.axes[index] {
@@ -1699,32 +1958,44 @@ impl<'a> ProjectionAxes<'a> {
     fn position(
         &self,
         vector: &Vector,
-        calibration: [AxisCalibration; 3],
+        kind: MediaKind,
+        calibration: &[ModalityCalibration; 3],
         native_row: Option<&[f32]>,
     ) -> Result<[f64; 3]> {
         let raw = self.raw(vector, native_row)?;
         Ok(std::array::from_fn(|axis| {
-            raw[axis].map_or(0.0, |raw| calibration[axis].apply(raw, self.scale))
+            raw[axis].map_or(0.0, |raw| {
+                calibration[axis].for_kind(kind).apply(raw, self.scale)
+            })
         }))
     }
 
     /// Calibrates each axis on `fitted`. An axis scored by the daemon uses
     /// `listed` instead when a filter hides at least half of `fitted`, because
     /// only listed items have daemon scores.
+    #[allow(clippy::too_many_arguments)]
     fn calibrate(
         &self,
         fitted: &Cohort,
         listed: &Cohort,
         native_rows: Option<&BTreeMap<u64, Vec<f32>>>,
+        fitted_kinds: &BTreeMap<u64, MediaKind>,
+        listed_kinds: &BTreeMap<u64, MediaKind>,
+        balance_media: bool,
         check: impl Fn() -> Result<()>,
-    ) -> Result<[AxisCalibration; 3]> {
-        let collect = |cohort: &Cohort| -> Result<[Vec<f64>; 3]> {
+    ) -> Result<[ModalityCalibration; 3]> {
+        let collect = |cohort: &Cohort,
+                       cohort_kinds: &BTreeMap<u64, MediaKind>|
+         -> Result<[Vec<(MediaKind, f64)>; 3]> {
             let mut values = [const { Vec::new() }; 3];
             for (id, vector) in cohort {
                 check()?;
+                let kind = cohort_kinds.get(id).copied().unwrap_or(MediaKind::Image);
                 let row = native_rows.and_then(|rows| rows.get(id)).map(Vec::as_slice);
                 for (values, raw) in values.iter_mut().zip(self.raw(vector, row)?) {
-                    values.extend(raw);
+                    if let Some(raw) = raw {
+                        values.push((kind, raw));
+                    }
                 }
             }
             Ok(values)
@@ -1738,13 +2009,13 @@ impl<'a> ProjectionAxes<'a> {
                 }
             )
         };
-        let mut values = collect(fitted)?;
+        let mut values = collect(fitted, fitted_kinds)?;
         let is_sparse = native_rows.is_some_and(|rows| {
             let scored = fitted.iter().filter(|(id, _)| rows.contains_key(id));
             scored.count() * 2 <= fitted.len()
         });
         if is_sparse && (0..3).any(is_native) {
-            for (axis, listed) in collect(listed)?.into_iter().enumerate() {
+            for (axis, listed) in collect(listed, listed_kinds)?.into_iter().enumerate() {
                 if is_native(axis) {
                     values[axis] = listed;
                 }
@@ -1752,13 +2023,25 @@ impl<'a> ProjectionAxes<'a> {
         }
         Ok(std::array::from_fn(|axis| match self.source[axis] {
             // The fitted mean already centers a component.
-            ProjectionAxis::Pc(_) => AxisCalibration::widest(&values[axis]),
-            ProjectionAxis::Text { .. } => AxisCalibration::centered(&values[axis]),
-            ProjectionAxis::Exemplar(axis) => AxisCalibration {
+            ProjectionAxis::Pc(_) => {
+                let raw: Vec<f64> = values[axis].iter().map(|&(_, v)| v).collect();
+                ModalityCalibration::from_global(AxisCalibration::widest(&raw))
+            }
+            // Cosine text axes already read aligned vectors, so per-modality
+            // scalar calibration applies only to daemon-scored native poles.
+            ProjectionAxis::Text { native, .. } => {
+                if balance_media && native.is_some() {
+                    ModalityCalibration::centered(&values[axis])
+                } else {
+                    let raw: Vec<f64> = values[axis].iter().map(|&(_, v)| v).collect();
+                    ModalityCalibration::from_global(AxisCalibration::centered(&raw))
+                }
+            }
+            ProjectionAxis::Exemplar(axis) => ModalityCalibration::from_global(AxisCalibration {
                 mean: axis.mean,
                 extent: axis.extent,
-            },
-            ProjectionAxis::Unset => AxisCalibration::default(),
+            }),
+            ProjectionAxis::Unset => ModalityCalibration::default(),
         }))
     }
 }
@@ -1955,7 +2238,7 @@ fn build_cached_embedding_frame(
     } else if !items.is_empty() {
         let mut mean = vec![0.0; dim];
         for item in &items {
-            for (dst, &v) in mean.iter_mut().zip(&item.vector.values) {
+            for (dst, &v) in mean.iter_mut().zip(&item.layout_vector.values) {
                 *dst += f64::from(v);
             }
         }
@@ -1991,6 +2274,8 @@ fn build_cached_embedding_frame(
         space,
         mix: controls.mix.clone(),
         manifold: None,
+        manifold_axes: 0,
+        even_grid_bounds: None,
         projection_mode,
         controls_scale: controls.scale,
         cohort_mean,
@@ -2111,15 +2396,42 @@ fn unproject_cached_frame(
     });
 
     // 2. Choose nullspace prior (`LocalKnn` within 2.5 * scale cubes, else `CohortMean`).
-    //    No axis constrains a fitted layout, so there the neighborhood is all there is.
+    //    No linear axis constrains a 3D fitted layout or an even-grid remap, and a
+    //    2D manifold plane fixes (X, Y) only via its neighborhood, so all three
+    //    always draw their prior from local neighbors.
+    let grid_active = frame.even_grid_bounds.is_some();
+    let full_manifold = frame.manifold.is_some() && frame.manifold_axes != 2;
+    let has_manifold_plane = frame.manifold.is_some() && frame.manifold_axes == 2;
     let prior_radius = (LOCAL_KNN_PRIOR_RADIUS_FACTOR * frame.controls_scale as f32).max(0.5);
     let prior_k = k.max(8);
     let is_near = dists_3d
         .first()
         .is_some_and(|&(d, _)| d.is_finite() && d <= prior_radius);
-    let (nullspace_prior_used, prior) = if frame.manifold.is_some()
-        || (params.nullspace_prior == NullspacePrior::LocalKnn && is_near)
-    {
+    let (nullspace_prior_used, prior) = if let Some((_, step)) = frame.even_grid_bounds {
+        let eps = (0.03 * step).max(1e-4);
+        let centroid = weighted_knn_centroid_eps(&frame.items, &dists_3d, prior_k, dim, eps);
+        (NullspacePrior::LocalKnn, centroid)
+    } else if full_manifold {
+        let centroid = weighted_knn_centroid(&frame.items, &dists_3d, prior_k, dim);
+        (NullspacePrior::LocalKnn, centroid)
+    } else if has_manifold_plane {
+        let mut dists_xy: Vec<(f32, usize)> = frame
+            .items
+            .iter()
+            .enumerate()
+            .map(|(idx, item)| {
+                let dx = f64::from(item.position_cube[0]) - f64::from(query_pos[0]);
+                let dy = f64::from(item.position_cube[1]) - f64::from(query_pos[1]);
+                (dx.hypot(dy).min(f64::from(f32::MAX)) as f32, idx)
+            })
+            .collect();
+        dists_xy.sort_by(|a, b| {
+            a.0.total_cmp(&b.0)
+                .then_with(|| frame.items[a.1].item_id.cmp(&frame.items[b.1].item_id))
+        });
+        let centroid = weighted_knn_centroid(&frame.items, &dists_xy, prior_k, dim);
+        (NullspacePrior::LocalKnn, centroid)
+    } else if params.nullspace_prior == NullspacePrior::LocalKnn && is_near {
         let centroid = weighted_knn_centroid(&frame.items, &dists_3d, prior_k, dim);
         (NullspacePrior::LocalKnn, centroid)
     } else {
@@ -2128,9 +2440,11 @@ fn unproject_cached_frame(
 
     // 3. Solve linear constraints with exact sphere-constrained unit-vector projection.
     let mut built: Vec<(Vec<f64>, f64)> = Vec::with_capacity(3);
-    for (spec, &coord) in frame.axis_specs.iter().zip(&query_pos) {
-        if let Some(pair) = spec.constraint(f64::from(coord)) {
-            built.push(pair);
+    if !grid_active {
+        for (spec, &coord) in frame.axis_specs.iter().zip(&query_pos) {
+            if let Some(pair) = spec.constraint(f64::from(coord)) {
+                built.push(pair);
+            }
         }
     }
     let constraints: Vec<LinearConstraint<'_>> = built
@@ -2160,9 +2474,63 @@ fn unproject_cached_frame(
         }
     };
 
-    // 5. Measure exact reprojection error across active axes. A fitted layout has no
-    //    axes, so its error is how far the target would land if it were a new item.
+    // 5. Measure reprojection error across active axes. A fitted layout or even
+    //    grid has no linear inverse, so its error is how far the target would
+    //    land among its neighbors.
     let reprojection_error_cube = match &target_unit {
+        Some(unit) if grid_active => {
+            let max_cos = frame
+                .items
+                .iter()
+                .filter_map(|item| item.layout_vector.cosine_slice(unit))
+                .fold(f32::NEG_INFINITY, f32::max);
+            let placed = if max_cos >= 0.999 {
+                let mut sum = [0.0_f64; 3];
+                let mut count = 0usize;
+                for item in &frame.items {
+                    if item
+                        .layout_vector
+                        .cosine_slice(unit)
+                        .is_some_and(|cos| cos >= max_cos - 1e-4)
+                    {
+                        for (dst, &coord) in sum.iter_mut().zip(&item.position_cube) {
+                            *dst += f64::from(coord);
+                        }
+                        count += 1;
+                    }
+                }
+                (count > 0).then(|| sum.map(|s| s / count as f64))
+            } else {
+                crate::manifold::barycentric_with_temperature(
+                    unit,
+                    frame.items.iter().map(|item| {
+                        (
+                            item.layout_vector.values.as_slice(),
+                            item.position_cube.map(f64::from),
+                        )
+                    }),
+                    0.025,
+                )
+            };
+            match placed {
+                Some(reproj) => {
+                    let sq_err: f64 = reproj
+                        .iter()
+                        .zip(&query_pos)
+                        .map(|(&r, &c)| {
+                            let d = r - f64::from(c);
+                            if d.is_finite() {
+                                d * d
+                            } else {
+                                0.0
+                            }
+                        })
+                        .sum();
+                    sq_err.sqrt().min(f64::from(f32::MAX)) as f32
+                }
+                None => 0.0,
+            }
+        }
         Some(unit) => {
             let unit_f64: Vec<f64> = unit.iter().map(|&v| f64::from(v)).collect();
             let placed = frame.manifold.as_ref().map(|manifold| {
@@ -2172,9 +2540,11 @@ fn unproject_cached_frame(
             });
             let mut sq_err = 0.0_f64;
             for (axis, (spec, &coord)) in frame.axis_specs.iter().zip(&query_pos).enumerate() {
-                let forward = spec
-                    .forward_coord(&unit_f64)
-                    .or_else(|| placed.map(|position| position[axis]));
+                let forward = spec.forward_coord(&unit_f64).or_else(|| {
+                    placed
+                        .filter(|_| frame.manifold_axes != 2 || axis < 2)
+                        .map(|position| position[axis])
+                });
                 if let Some(reproj) = forward {
                     let diff = reproj - f64::from(coord);
                     if diff.is_finite() {
@@ -2188,56 +2558,72 @@ fn unproject_cached_frame(
     };
 
     // 6. Compute hull bounds, feasibility, and confidence.
-    let active_pos_norm = if frame.uses_cube_extent_hull && frame.projection_mode != "pca" {
-        // Axes scaled on their own fill a box, corners included.
-        frame
-            .axis_specs
-            .iter()
-            .zip(&query_pos)
-            .filter(|(spec, _)| spec.is_active() || frame.manifold.is_some())
-            .map(|(_, &coord)| f64::from(coord).abs())
-            .fold(0.0, f64::max)
+    let out_of_hull = if let Some((half_extents, step)) = frame.even_grid_bounds {
+        let margin = 1.15 * step;
+        inv.infeasible_on_sphere
+            || (0..3).any(|axis| f64::from(query_pos[axis]).abs() > half_extents[axis] + margin)
     } else {
-        // Count each distinct PC at most once when the same component is
-        // selected on multiple axes, keeping the largest magnitude for it.
-        let mut seen_pcs: Vec<(usize, f64)> = Vec::with_capacity(3);
-        let mut other_sq = 0.0_f64;
-        for (spec, &coord) in frame.axis_specs.iter().zip(&query_pos) {
-            if !spec.is_active() && frame.manifold.is_none() {
-                continue;
-            }
-            let mag = f64::from(coord).abs();
-            if let AxisInverseSpec::Pc { index, .. } = *spec {
-                if let Some((_, best)) = seen_pcs.iter_mut().find(|(pc, _)| *pc == index) {
-                    *best = best.max(mag);
-                } else {
-                    seen_pcs.push((index, mag));
-                }
-            } else {
-                other_sq += mag * mag;
-            }
-        }
-        let pc_sq: f64 = seen_pcs.iter().map(|(_, mag)| mag * mag).sum();
-        (pc_sq + other_sq).sqrt()
-    };
-    let hull_limit = if frame.uses_cube_extent_hull {
-        frame.controls_scale.abs() * CUBE_EXTENT * 1.15
-    } else {
-        let max_sq: f64 = frame
-            .axis_specs
-            .iter()
-            .filter_map(AxisInverseSpec::max_abs_coord)
-            .map(|m| m * m)
-            .sum();
-        if max_sq > 0.0 {
-            max_sq.sqrt() * 1.15
+        let active_pos_norm = if frame.uses_cube_extent_hull && frame.projection_mode != "pca" {
+            // Axes scaled on their own fill a box, corners included.
+            frame
+                .axis_specs
+                .iter()
+                .zip(&query_pos)
+                .enumerate()
+                .filter(|(axis, (spec, _))| {
+                    spec.is_active()
+                        || (frame.manifold.is_some() && (frame.manifold_axes != 2 || *axis < 2))
+                })
+                .map(|(_, (_, &coord))| f64::from(coord).abs())
+                .fold(0.0, f64::max)
         } else {
-            frame.controls_scale.abs() * 1.15
-        }
+            // Count each distinct PC at most once when the same component is
+            // selected on multiple axes, keeping the largest magnitude for it.
+            let mut seen_pcs: Vec<(usize, f64)> = Vec::with_capacity(3);
+            let mut other_sq = 0.0_f64;
+            for (spec, &coord) in frame.axis_specs.iter().zip(&query_pos) {
+                if !spec.is_active() && frame.manifold.is_none() {
+                    continue;
+                }
+                let mag = f64::from(coord).abs();
+                if let AxisInverseSpec::Pc { index, .. } = *spec {
+                    if let Some((_, best)) = seen_pcs.iter_mut().find(|(pc, _)| *pc == index) {
+                        *best = best.max(mag);
+                    } else {
+                        seen_pcs.push((index, mag));
+                    }
+                } else {
+                    other_sq += mag * mag;
+                }
+            }
+            let pc_sq: f64 = seen_pcs.iter().map(|(_, mag)| mag * mag).sum();
+            (pc_sq + other_sq).sqrt()
+        };
+        let hull_limit = if frame.uses_cube_extent_hull {
+            frame.controls_scale.abs() * CUBE_EXTENT * 1.15
+        } else {
+            let max_sq: f64 = frame
+                .axis_specs
+                .iter()
+                .filter_map(AxisInverseSpec::max_abs_coord)
+                .map(|m| m * m)
+                .sum();
+            if max_sq > 0.0 {
+                max_sq.sqrt() * 1.15
+            } else {
+                frame.controls_scale.abs() * 1.15
+            }
+        };
+        inv.infeasible_on_sphere || active_pos_norm > hull_limit
     };
-    let out_of_hull = inv.infeasible_on_sphere || active_pos_norm > hull_limit;
 
-    let err_scale = (frame.controls_scale as f32 * 2.0).max(0.5);
+    let err_scale = if let Some((_, step)) = frame.even_grid_bounds {
+        (step as f32 * 2.5)
+            .max(frame.controls_scale as f32 * 2.0)
+            .max(0.5)
+    } else {
+        (frame.controls_scale as f32 * 2.0).max(0.5)
+    };
     let mut confidence = (-reprojection_error_cube / err_scale).exp();
     if out_of_hull {
         confidence *= 0.5;
@@ -2258,9 +2644,19 @@ fn unproject_cached_frame(
         .axis_poles
         .iter()
         .map(|pole| {
-            let coord = f64::from(query_pos[pole.axis as usize]);
-            let norm = if pole.norm_divisor.abs() > 1e-12 {
-                (coord / pole.norm_divisor).clamp(-2.0, 2.0) as f32
+            let axis = pole.axis as usize;
+            let coord = f64::from(query_pos[axis]);
+            let divisor = if let Some((half_extents, step)) = frame.even_grid_bounds {
+                if half_extents[axis] > 1e-6 {
+                    half_extents[axis]
+                } else {
+                    step.max(1e-6)
+                }
+            } else {
+                pole.norm_divisor
+            };
+            let norm = if divisor.abs() > 1e-12 {
+                (coord / divisor).clamp(-2.0, 2.0) as f32
             } else {
                 0.0
             };
@@ -2311,6 +2707,12 @@ fn unproject_cached_frame(
         axis_poles,
     };
 
+    let label_pos = if let Some((_, step)) = frame.even_grid_bounds {
+        weighted_continuous_position(&frame.items, &dists_3d, prior_k, (0.03 * step).max(1e-4))
+            .unwrap_or_else(|| query_pos.map(f64::from))
+    } else {
+        query_pos.map(f64::from)
+    };
     Ok(LayoutUnprojectResult {
         frame_id: frame.frame_id.clone(),
         coord_revision: params.coord_revision,
@@ -2319,7 +2721,7 @@ fn unproject_cached_frame(
         embedding: Some(embedding_result),
         neighbors,
         suggested_group: None,
-        coordinate_labels: coordinate_labels(query_pos.map(f64::from), &frame.axis_labels),
+        coordinate_labels: coordinate_labels(label_pos, &frame.axis_labels),
         in_bounds: !out_of_hull,
         cell_occupied: cell_item_count > 0,
         cell_item_count,
@@ -2346,11 +2748,11 @@ fn select_embedding_neighbors(
      -> UnprojectNeighbor {
         let embedding = include_embeddings
             .then(|| {
-                item.vector
+                item.raw_vector
                     .values
                     .iter()
                     .all(|v| v.is_finite())
-                    .then(|| item.vector.values.clone())
+                    .then(|| item.raw_vector.values.clone())
             })
             .flatten();
         UnprojectNeighbor {
@@ -2374,7 +2776,10 @@ fn select_embedding_neighbors(
                 if pos % 4096 == 0 {
                     cancel.check()?;
                 }
-                let cos = items[idx].vector.cosine_slice(target).unwrap_or(-1.0);
+                let cos = items[idx]
+                    .layout_vector
+                    .cosine_slice(target)
+                    .unwrap_or(-1.0);
                 scored.push((cos, d, idx));
             }
             scored.sort_by(|a, b| {
@@ -2409,7 +2814,7 @@ fn select_embedding_neighbors(
             let pool = (4 * k).max(32).min(dists_3d.len());
             let mut scored: Vec<(f64, f32, f32, usize)> = Vec::with_capacity(pool);
             for &(d, idx) in dists_3d.iter().take(pool) {
-                let cos = items[idx].vector.cosine_slice(target).unwrap_or(0.0);
+                let cos = items[idx].layout_vector.cosine_slice(target).unwrap_or(0.0);
                 let s = 0.5 / (1.0 + f64::from(d.max(0.0))) + 0.5 * ((f64::from(cos) + 1.0) * 0.5);
                 scored.push((s, d, cos, idx));
             }
@@ -2448,7 +2853,7 @@ fn select_embedding_neighbors(
                 .zip(raw_weights)
                 .map(|(&(d, idx), w)| {
                     let item = &items[idx];
-                    let cos = target_unit.and_then(|t| item.vector.cosine_slice(t));
+                    let cos = target_unit.and_then(|t| item.layout_vector.cosine_slice(t));
                     let norm_w = if sum > 0.0 && sum.is_finite() {
                         (w / sum) as f32
                     } else {
@@ -2463,21 +2868,31 @@ fn select_embedding_neighbors(
 
 fn weighted_knn_centroid(
     items: &[ProjectedEmbeddingItem],
-    dists_3d: &[(f32, usize)],
+    dists: &[(f32, usize)],
     k: usize,
     dim: usize,
 ) -> Vec<f64> {
-    let take = k.min(dists_3d.len());
+    weighted_knn_centroid_eps(items, dists, k, dim, KNN_WEIGHT_EPS)
+}
+
+fn weighted_knn_centroid_eps(
+    items: &[ProjectedEmbeddingItem],
+    dists: &[(f32, usize)],
+    k: usize,
+    dim: usize,
+    eps: f64,
+) -> Vec<f64> {
+    let take = k.min(dists.len());
     if take == 0 || dim == 0 {
         return vec![0.0; dim];
     }
     let mut acc = vec![0.0_f64; dim];
     let mut w_sum = 0.0_f64;
-    for &(d, idx) in &dists_3d[..take] {
-        let denom = f64::from(d) + KNN_WEIGHT_EPS;
+    for &(d, idx) in &dists[..take] {
+        let denom = f64::from(d) + eps;
         let w = 1.0 / (denom * denom);
         w_sum += w;
-        for (dst, &v) in acc.iter_mut().zip(&items[idx].vector.values) {
+        for (dst, &v) in acc.iter_mut().zip(&items[idx].layout_vector.values) {
             *dst += w * f64::from(v);
         }
     }
@@ -2487,6 +2902,29 @@ fn weighted_knn_centroid(
         }
     }
     acc
+}
+
+fn weighted_continuous_position(
+    items: &[ProjectedEmbeddingItem],
+    dists: &[(f32, usize)],
+    k: usize,
+    eps: f64,
+) -> Option<[f64; 3]> {
+    let take = k.min(dists.len());
+    if take == 0 {
+        return None;
+    }
+    let mut acc = [0.0_f64; 3];
+    let mut w_sum = 0.0_f64;
+    for &(d, idx) in &dists[..take] {
+        let denom = f64::from(d) + eps;
+        let w = 1.0 / (denom * denom);
+        w_sum += w;
+        for (dst, &v) in acc.iter_mut().zip(&items[idx].continuous_position_cube) {
+            *dst += w * f64::from(v);
+        }
+    }
+    (w_sum > 0.0).then(|| acc.map(|v| v / w_sum))
 }
 
 fn normalize_f64_to_f32(v: &[f64]) -> Option<Vec<f32>> {
@@ -2523,6 +2961,9 @@ mod tests {
         mean: 0.0,
         extent: 0.0,
     }; 3];
+    fn uncalibrated_modal() -> [ModalityCalibration; 3] {
+        UNCALIBRATED.map(ModalityCalibration::from_global)
+    }
 
     fn catalog(id: &str, complete: bool) -> LayoutProjectParams {
         serde_json::from_value(serde_json::json!({
@@ -2549,10 +2990,25 @@ mod tests {
         (space, items)
     }
 
+    fn projected_item(
+        item_id: u64,
+        position_cube: [f32; 3],
+        vector: Arc<Vector>,
+    ) -> ProjectedEmbeddingItem {
+        ProjectedEmbeddingItem {
+            item_id,
+            position_cube,
+            continuous_position_cube: position_cube,
+            layout_vector: Arc::clone(&vector),
+            raw_vector: vector,
+        }
+    }
+
     #[test]
     fn pca_diagnostic_recommends_refit_for_growing_residual() {
         let (space, cohort) = group("visual", 2);
-        let fit = Fitted::fit(1, &space, &cohort).unwrap();
+        let no_kinds = BTreeMap::new();
+        let fit = Fitted::fit(1, &space, &cohort, &no_kinds, true).unwrap();
         assert!(pca_diagnostic(&fit.frame, &cohort).unwrap().is_none());
         let shifted: Cohort = [[0.0, 1.0], [0.0, -1.0]]
             .into_iter()
@@ -2574,21 +3030,49 @@ mod tests {
         let mut state = LayoutState::default();
         let mut params = catalog("paths", false);
         let mut groups = BTreeMap::from([group("visual", 63)]);
+        let no_kinds = BTreeMap::new();
         assert!(state
-            .select(&params, &groups, None, false, false, || Ok(()))
+            .select(
+                &params,
+                &groups,
+                &no_kinds,
+                None,
+                true,
+                false,
+                false,
+                || Ok(())
+            )
             .unwrap()
             .1
             .is_none());
 
         groups.extend([group("visual", 64)]);
         let frozen = state
-            .select(&params, &groups, None, false, false, || Ok(()))
+            .select(
+                &params,
+                &groups,
+                &no_kinds,
+                None,
+                true,
+                false,
+                false,
+                || Ok(()),
+            )
             .unwrap()
             .1
             .unwrap();
         groups.extend([group("visual", 80)]);
         let grown = state
-            .select(&params, &groups, None, false, false, || Ok(()))
+            .select(
+                &params,
+                &groups,
+                &no_kinds,
+                None,
+                true,
+                false,
+                false,
+                || Ok(()),
+            )
             .unwrap()
             .1
             .unwrap();
@@ -2598,13 +3082,31 @@ mod tests {
         params = catalog("small", true);
         groups = BTreeMap::from([group("visual", 1)]);
         assert!(state
-            .select(&params, &groups, None, false, false, || Ok(()))
+            .select(
+                &params,
+                &groups,
+                &no_kinds,
+                None,
+                true,
+                false,
+                false,
+                || Ok(())
+            )
             .unwrap()
             .1
             .is_none());
         groups.extend([group("visual", 3)]);
         let small = state
-            .select(&params, &groups, None, false, false, || Ok(()))
+            .select(
+                &params,
+                &groups,
+                &no_kinds,
+                None,
+                true,
+                false,
+                false,
+                || Ok(()),
+            )
             .unwrap()
             .1
             .unwrap();
@@ -2618,8 +3120,11 @@ mod tests {
         refit: bool,
     ) -> Arc<Fitted> {
         let groups = BTreeMap::from([(cohort[0].1.space.clone(), cohort.to_vec())]);
+        let no_kinds = BTreeMap::new();
         state
-            .select(params, &groups, None, refit, false, || Ok(()))
+            .select(params, &groups, &no_kinds, None, true, refit, false, || {
+                Ok(())
+            })
             .unwrap()
             .1
             .unwrap()
@@ -2750,12 +3255,15 @@ mod tests {
                 Some(&single_poles),
                 &NO_EXEMPLARS,
             );
-            let calibrate =
-                |fitted, listed, rows| axes.calibrate(fitted, listed, rows, || Ok(())).unwrap();
+            let no_kinds = BTreeMap::new();
+            let calibrate = |fitted, listed, rows| {
+                axes.calibrate(fitted, listed, rows, &no_kinds, &no_kinds, true, || Ok(()))
+                    .unwrap()
+            };
             let mixed = calibrate(&fitted, &listed, Some(&rows));
             assert_eq!(mixed[0], calibrate(&fitted, &fitted, None)[0]);
             assert_eq!(mixed[1], calibrate(&listed, &listed, Some(&rows))[1]);
-            assert!(mixed[1].extent > 0.0);
+            assert!(mixed[1].global.extent > 0.0);
         }
     }
 
@@ -2882,7 +3390,8 @@ mod tests {
             .insert("scale".into(), spatial_sdk::api::ControlValue::Number(1.5));
         let edge = 1.5 * CUBE_EXTENT;
         let controls = Controls::read(&params.control_values, None, &Backend::default());
-        let fit = Fitted::fit(1, &cohort[0].1.space, &cohort).unwrap();
+        let no_kinds = BTreeMap::new();
+        let fit = Fitted::fit(1, &cohort[0].1.space, &cohort, &no_kinds, true).unwrap();
         let single_poles = ["warm".to_owned()];
         // Scores as a daemon would send them, which take precedence over cosines.
         let scores = |text: &str| -> BTreeMap<u64, f32> {
@@ -2906,19 +3415,34 @@ mod tests {
             &NO_EXEMPLARS,
         );
         let mut calibration = axes
-            .calibrate(&fit.cohort, &cohort, Some(&rows), || Ok(()))
+            .calibrate(
+                &fit.cohort,
+                &cohort,
+                Some(&rows),
+                &no_kinds,
+                &no_kinds,
+                true,
+                || Ok(()),
+            )
             .unwrap();
-        calibration[2] = AxisCalibration::centered(
+        calibration[2] = ModalityCalibration::from_global(AxisCalibration::centered(
             &similarities
                 .values()
                 .map(|&score| f64::from(score))
                 .collect::<Vec<_>>(),
-        );
+        ));
         let position = |id: u64, vector: &Vector| {
             let mut position = axes
-                .position(vector, calibration, rows.get(&id).map(Vec::as_slice))
+                .position(
+                    vector,
+                    MediaKind::Image,
+                    &calibration,
+                    rows.get(&id).map(Vec::as_slice),
+                )
                 .unwrap();
-            position[2] = calibration[2].apply(f64::from(similarities[&id]), controls.scale);
+            position[2] = calibration[2]
+                .global
+                .apply(f64::from(similarities[&id]), controls.scale);
             position
         };
 
@@ -2940,12 +3464,19 @@ mod tests {
 
         let items = cohort
             .iter()
-            .map(|(id, vector)| ProjectedEmbeddingItem {
-                item_id: *id,
-                position_cube: position(*id, vector).map(|coord| coord as f32),
-                vector: Arc::clone(vector),
+            .map(|(id, vector)| {
+                projected_item(
+                    *id,
+                    position(*id, vector).map(|coord| coord as f32),
+                    Arc::clone(vector),
+                )
             })
             .collect();
+        let global_cal = [
+            calibration[0].global,
+            calibration[1].global,
+            calibration[2].global,
+        ];
         let frame = build_cached_embedding_frame(
             1,
             "frame".into(),
@@ -2954,7 +3485,7 @@ mod tests {
             &controls,
             Some(Arc::clone(&fit.frame)),
             &axes,
-            calibration,
+            global_cal,
             &embeddings,
             true,
             true,
@@ -2971,7 +3502,7 @@ mod tests {
             ]
         ));
         for item in &frame.items {
-            let unit = item.vector.to_f64();
+            let unit = item.raw_vector.to_f64();
             for (spec, coord) in frame.axis_specs.iter().zip(item.position_cube) {
                 let forward = spec.forward_coord(&unit).unwrap();
                 assert!((forward - f64::from(coord)).abs() < 1e-3);
@@ -3010,8 +3541,18 @@ mod tests {
         let visual = BTreeMap::from([group("visual", 3)]);
         let audio = BTreeMap::from([group("audio", 4)]);
         let separate = |state: &mut LayoutState, id: &str, groups: &BTreeMap<Space, Cohort>| {
+            let no_kinds = BTreeMap::new();
             state
-                .select(&catalog(id, true), groups, None, false, false, || Ok(()))
+                .select(
+                    &catalog(id, true),
+                    groups,
+                    &no_kinds,
+                    None,
+                    true,
+                    false,
+                    false,
+                    || Ok(()),
+                )
                 .unwrap()
         };
         let (image_space, image_fit) = separate(&mut state, "images", &visual);
@@ -3141,7 +3682,8 @@ mod tests {
             let vec = Vector::normalized(space.clone(), raw, None).unwrap();
             cohort.push((i + 1, Arc::new(vec)));
         }
-        let fit = Arc::new(Fitted::fit(1, &space, &cohort).unwrap());
+        let no_kinds = BTreeMap::new();
+        let fit = Arc::new(Fitted::fit(1, &space, &cohort, &no_kinds, true).unwrap());
         (space, cohort, fit)
     }
 
@@ -3238,15 +3780,14 @@ mod tests {
             None,
             &NO_EXEMPLARS,
         );
-        let extent = UNCALIBRATED;
+        let extent = uncalibrated_modal();
         let mut projected = Vec::new();
         for (id, vec) in &cohort {
-            let pos = axes.position(vec, extent, None).unwrap().map(|v| v as f32);
-            projected.push(ProjectedEmbeddingItem {
-                item_id: *id,
-                position_cube: pos,
-                vector: Arc::clone(vec),
-            });
+            let pos = axes
+                .position(vec, MediaKind::Image, &extent, None)
+                .unwrap()
+                .map(|v| v as f32);
+            projected.push(projected_item(*id, pos, Arc::clone(vec)));
         }
         let cached = build_cached_embedding_frame(
             3,
@@ -3256,7 +3797,7 @@ mod tests {
             &controls,
             Some(Arc::clone(&fit.frame)),
             &axes,
-            extent,
+            UNCALIBRATED,
             &BTreeMap::new(),
             false,
             false,
@@ -3373,7 +3914,7 @@ mod tests {
             Vector::normalized(space.clone(), vec![0.5, 0.1, 0.4, 0.3, 0.5, 0.45], None).unwrap(),
         );
         let sample_pos = axes
-            .position(&sample, UNCALIBRATED, None)
+            .position(&sample, MediaKind::Image, &uncalibrated_modal(), None)
             .unwrap()
             .map(|v| v as f32);
         let frame = build_cached_embedding_frame(
@@ -3390,11 +3931,7 @@ mod tests {
             false,
             &axes.labels,
             &axes.poles,
-            vec![ProjectedEmbeddingItem {
-                item_id: 10,
-                position_cube: sample_pos,
-                vector: Arc::clone(&sample),
-            }],
+            vec![projected_item(10, sample_pos, Arc::clone(&sample))],
         );
         let res = unproject_cached_frame(
             &frame,
@@ -3436,7 +3973,12 @@ mod tests {
             extent: 0.1,
         }; 3];
         let native_pos = native_axes
-            .position(&sample, calibration, None)
+            .position(
+                &sample,
+                MediaKind::Image,
+                &calibration.map(ModalityCalibration::from_global),
+                None,
+            )
             .unwrap()
             .map(|v| v as f32);
         let native_frame = build_cached_embedding_frame(
@@ -3453,11 +3995,7 @@ mod tests {
             false,
             &native_axes.labels,
             &native_axes.poles,
-            vec![ProjectedEmbeddingItem {
-                item_id: 10,
-                position_cube: native_pos,
-                vector: sample,
-            }],
+            vec![projected_item(10, native_pos, sample)],
         );
         let native_res = unproject_cached_frame(
             &native_frame,
@@ -3541,13 +4079,14 @@ mod tests {
         let axes = ProjectionAxes::new(&controls, None, &lookup, false, None, &NO_EXEMPLARS);
         let projected: Vec<ProjectedEmbeddingItem> = cohort
             .iter()
-            .map(|(id, vec)| ProjectedEmbeddingItem {
-                item_id: *id,
-                position_cube: axes
-                    .position(vec, UNCALIBRATED, None)
-                    .unwrap()
-                    .map(|v| v as f32),
-                vector: Arc::clone(vec),
+            .map(|(id, vec)| {
+                projected_item(
+                    *id,
+                    axes.position(vec, MediaKind::Image, &uncalibrated_modal(), None)
+                        .unwrap()
+                        .map(|v| v as f32),
+                    Arc::clone(vec),
+                )
             })
             .collect();
         let frame = build_cached_embedding_frame(
@@ -3568,7 +4107,7 @@ mod tests {
         );
 
         let cluster_a_pos = projected[3].position_cube;
-        let cluster_a_vec = &projected[3].vector;
+        let cluster_a_vec = &projected[3].raw_vector;
 
         let local_res = unproject_cached_frame(
             &frame,
@@ -3634,13 +4173,14 @@ mod tests {
         );
         let projected: Vec<ProjectedEmbeddingItem> = cohort
             .iter()
-            .map(|(id, vec)| ProjectedEmbeddingItem {
-                item_id: *id,
-                position_cube: axes
-                    .position(vec, UNCALIBRATED, None)
-                    .unwrap()
-                    .map(|v| v as f32),
-                vector: Arc::clone(vec),
+            .map(|(id, vec)| {
+                projected_item(
+                    *id,
+                    axes.position(vec, MediaKind::Image, &uncalibrated_modal(), None)
+                        .unwrap()
+                        .map(|v| v as f32),
+                    Arc::clone(vec),
+                )
             })
             .collect();
         let frame = build_cached_embedding_frame(
@@ -3745,7 +4285,7 @@ mod tests {
             Vector::normalized(space.clone(), vec![0.9, 0.43589, 0.0, 0.0], None).unwrap(),
         );
         let sample_pos = axes
-            .position(&sample, UNCALIBRATED, None)
+            .position(&sample, MediaKind::Image, &uncalibrated_modal(), None)
             .unwrap()
             .map(|v| v as f32);
         // (e_pos - e_neg) . sample = 2.0 * 0.9 = 1.8 * scale!
@@ -3766,11 +4306,7 @@ mod tests {
             false,
             &axes.labels,
             &axes.poles,
-            vec![ProjectedEmbeddingItem {
-                item_id: 1,
-                position_cube: sample_pos,
-                vector: sample,
-            }],
+            vec![projected_item(1, sample_pos, sample)],
         );
         let valid_res = unproject_cached_frame(
             &text_frame,
@@ -3830,13 +4366,15 @@ mod tests {
         let projected: Vec<ProjectedEmbeddingItem> = cohort
             .iter()
             .take(3)
-            .map(|(id, vec)| ProjectedEmbeddingItem {
-                item_id: *id,
-                position_cube: pca_axes
-                    .position(vec, UNCALIBRATED, None)
-                    .unwrap()
-                    .map(|v| v as f32),
-                vector: Arc::clone(vec),
+            .map(|(id, vec)| {
+                projected_item(
+                    *id,
+                    pca_axes
+                        .position(vec, MediaKind::Image, &uncalibrated_modal(), None)
+                        .unwrap()
+                        .map(|v| v as f32),
+                    Arc::clone(vec),
+                )
             })
             .collect();
         let pca_frame = build_cached_embedding_frame(

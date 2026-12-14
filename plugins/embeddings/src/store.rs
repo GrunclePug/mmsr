@@ -95,6 +95,89 @@ pub(crate) struct Store {
     pub items: BTreeMap<u64, StoredItem>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum MediaKind {
+    Audio,
+    Document,
+    #[default]
+    Image,
+    Other,
+    Pdf,
+    Video,
+}
+
+impl MediaKind {
+    pub fn from_repr(mime: &str, access: &spatial_plugin_protocol::RepresentationAccess) -> Self {
+        let by_mime = Self::from_mime(mime);
+        if by_mime != Self::Other {
+            return by_mime;
+        }
+        if let spatial_plugin_protocol::RepresentationAccess::FilePath { path } = access {
+            if let Some(kind) = Self::from_extension(path) {
+                return kind;
+            }
+        }
+        Self::Other
+    }
+
+    pub fn from_mime(mime: &str) -> Self {
+        let lower = mime.trim().to_ascii_lowercase();
+        if lower.starts_with("image/") {
+            Self::Image
+        } else if lower.starts_with("video/") {
+            Self::Video
+        } else if lower.starts_with("audio/") {
+            Self::Audio
+        } else if lower == "application/pdf" {
+            Self::Pdf
+        } else if lower.starts_with("text/")
+            || matches!(
+                lower.as_str(),
+                "application/msword"
+                    | "application/rtf"
+                    | "application/epub+zip"
+                    | "application/json"
+                    | "application/xml"
+                    | "application/yaml"
+                    | "application/x-yaml"
+                    | "application/toml"
+                    | "application/vnd.ms-excel"
+                    | "application/vnd.ms-powerpoint"
+            )
+            || lower.starts_with("application/vnd.openxmlformats-officedocument.")
+            || lower.starts_with("application/vnd.oasis.opendocument.")
+        {
+            Self::Document
+        } else {
+            Self::Other
+        }
+    }
+
+    fn from_extension(path: &str) -> Option<Self> {
+        let ext = std::path::Path::new(path)
+            .extension()?
+            .to_str()?
+            .to_ascii_lowercase();
+        match ext.as_str() {
+            "pdf" => Some(Self::Pdf),
+            "md" | "markdown" | "txt" | "rst" | "org" | "html" | "htm" | "rtf" | "docx" | "odt"
+            | "csv" | "tsv" => Some(Self::Document),
+            _ => None,
+        }
+    }
+
+    pub fn canonical_name(self) -> &'static str {
+        match self {
+            Self::Audio => "audio",
+            Self::Document => "document",
+            Self::Image => "image",
+            Self::Other => "other",
+            Self::Pdf => "pdf",
+            Self::Video => "video",
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct StoredItem {
     #[cfg(unix)]
@@ -107,6 +190,7 @@ pub(crate) struct StoredItem {
     pub repr: spatial_plugin_protocol::Representation,
     #[cfg(unix)]
     pub search_path: Option<SearchPath>,
+    pub kind: MediaKind,
     pub state: EnricherItemState,
     pub vector: Option<std::sync::Arc<Vector>>,
 }
@@ -206,5 +290,40 @@ mod tests {
         assert!((unit.cosine_slice(&[0.6, 0.8]).unwrap() - 1.0).abs() < 1e-6);
         assert_eq!(unit.cosine_slice(&[1.0]), None);
         assert_eq!(unit.to_f64().len(), 2);
+    }
+
+    #[test]
+    fn media_kind_classifies_document_mimes_and_extensions() {
+        use spatial_plugin_protocol::RepresentationAccess;
+        let stream = RepresentationAccess::PluginStream { handle: "h".into() };
+        assert_eq!(
+            MediaKind::from_repr(
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                &stream
+            ),
+            MediaKind::Document
+        );
+        assert_eq!(
+            MediaKind::from_repr("application/vnd.oasis.opendocument.text", &stream),
+            MediaKind::Document
+        );
+        assert_eq!(
+            MediaKind::from_repr(
+                "application/octet-stream",
+                &RepresentationAccess::FilePath {
+                    path: "/docs/notes.docx".into(),
+                }
+            ),
+            MediaKind::Document
+        );
+        assert_eq!(
+            MediaKind::from_repr(
+                "application/octet-stream",
+                &RepresentationAccess::FilePath {
+                    path: "/docs/paper.PDF".into(),
+                }
+            ),
+            MediaKind::Pdf
+        );
     }
 }

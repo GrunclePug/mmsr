@@ -1469,7 +1469,9 @@ pub(crate) fn control_widget_text(
             Some(ControlWidget::Text {
                 placeholder: Some(placeholder),
                 ..
-            }) if state.display_value(control_id).is_empty() => truncate_ui_label(placeholder, 24),
+            }) if state.display_value(control_id).is_empty() => {
+                truncate_ui_label(placeholder, CONTROL_VALUE_MAX_CHARS)
+            }
             _ => String::new(),
         },
         ControlTextRole::Unit => match widget() {
@@ -4843,6 +4845,36 @@ mod tests {
         assert!(
             app.world().resource::<ChangedPanelNodes>().0 > 0,
             "collapsing the pill must mark changed Nodes dirty"
+        );
+    }
+
+    #[test]
+    fn text_placeholder_does_not_truncate_readable_instruction_hints() {
+        let mut state = ControlPanelState::default();
+        let placeholder = "How to judge axis prompts";
+        let panel = ControlPanel {
+            revision: 1,
+            title: "Embeddings".into(),
+            widgets: vec![ControlWidget::Text {
+                id: "text_instruction".into(),
+                label: "Instruction".into(),
+                value: String::new(),
+                disabled: false,
+                submits: false,
+                placeholder: Some(placeholder.into()),
+                prefix: None,
+                clearable: true,
+                submit_on_enter: true,
+                detail: None,
+                submit_action: None,
+                persist: Default::default(),
+            }],
+            ..ControlPanel::default()
+        };
+        state.apply_panel(panel, 0, 0);
+        assert_eq!(
+            control_widget_text(&state, "text_instruction", ControlTextRole::Placeholder),
+            placeholder
         );
     }
 }
