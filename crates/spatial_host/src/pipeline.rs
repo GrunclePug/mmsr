@@ -1136,7 +1136,8 @@ impl Pipeline {
         if let Some(submit) = submit {
             values.to_mut().extend(submit.changes.clone());
         }
-        let (controls, _) = strip_plugin_controls(&plugin.alias, &values, None);
+        let (mut controls, _) = strip_plugin_controls(&plugin.alias, &values, None);
+        canonical_grid_order(plugin, &mut controls);
         signature(&(
             id,
             &plugin.settings,
@@ -3163,6 +3164,7 @@ impl Pipeline {
         } else {
             BTreeSet::new()
         };
+        let saved_order = saved_grid_order(plugin, &controls);
         if let Some(mut defaults) = self.plugin_control_defaults(plugin) {
             if matches!(&plugin.id, CanonicalPluginId::Builtin(name) if name == "dimensions") {
                 // Displayed automatic axes must be recalculated as facets arrive.
@@ -3179,6 +3181,10 @@ impl Pipeline {
                 defaults.remove("shape");
             }
             if matches!(&plugin.id, CanonicalPluginId::Builtin(name) if name == "embeddings") {
+                if let Some(order) = saved_order {
+                    defaults.insert("grid_order".into(), order.clone());
+                    controls.insert("grid_order".into(), order);
+                }
                 if !controls.contains_key("scale") {
                     defaults.remove("scale");
                 }
@@ -5260,6 +5266,31 @@ impl Pipeline {
         };
         let layout_places = layout_scores.is_some_and(|scores| scores.places);
         let panel = self.panel(&active, frame, score_policy)?;
+        // Omit default/inactive `grid_order` so existing Even grid and non-grid
+        // arrangements and cameras keep their exact canonical view key.
+        let order_ids = self.layout_plugin(&active).and_then(|(plugin, _)| {
+            matches!(&plugin.id, CanonicalPluginId::Builtin(name) if name == "embeddings").then(
+                || {
+                    (
+                        format!("{}::grid_order", plugin.alias),
+                        format!("{}::even_grid", plugin.alias),
+                    )
+                },
+            )
+        });
+        let even_grid_active = order_ids.as_ref().is_none_or(|(_, even_id)| {
+            self.values
+                .get(even_id)
+                .map(ControlValue::as_bool)
+                .or_else(|| {
+                    panel
+                        .typed
+                        .find(even_id)
+                        .and_then(ControlWidget::value)
+                        .map(|v| v.as_bool())
+                })
+                .unwrap_or(true)
+        });
         let view_values = panel
             .typed
             .walk()
@@ -5271,15 +5302,22 @@ impl Pipeline {
                         && active
                             .split_once("::")
                             .is_some_and(|(alias, _)| id.starts_with(&format!("{alias}::"))));
-                include
-                    .then(|| {
-                        self.values
-                            .get(id)
-                            .cloned()
-                            .or_else(|| widget.value())
-                            .map(|value| (id.into(), value))
-                    })
-                    .flatten()
+                if !include {
+                    return None;
+                }
+                let is_order = order_ids
+                    .as_ref()
+                    .is_some_and(|(order_id, _)| order_id == id);
+                let value = self
+                    .values
+                    .get(id)
+                    .filter(|_| !is_order)
+                    .cloned()
+                    .or_else(|| widget.value())?;
+                if is_order && (!even_grid_active || value.as_text() != "tight_neighbors") {
+                    return None;
+                }
+                Some((id.into(), value))
             })
             .collect();
         let mut axis_labels = frame.axis_labels.clone();
@@ -6620,6 +6658,39 @@ fn failure_output(id: u64, fence: &Fence, state: EnricherItemState) -> EnrichIte
         representations: Vec::new(),
         state: Some(state),
         background_pending: false,
+    }
+}
+
+/// Normalize saved `grid_order` while preserving `tight_neighbors` even when `even_grid` is off.
+fn saved_grid_order(plugin: &Plugin, controls: &ControlValues) -> Option<ControlValue> {
+    if matches!(&plugin.id, CanonicalPluginId::Builtin(name) if name == "embeddings") {
+        let order = if controls
+            .get("grid_order")
+            .is_some_and(|value| value.as_text() == "tight_neighbors")
+        {
+            "tight_neighbors"
+        } else {
+            "projection"
+        };
+        Some(ControlValue::Text(order.into()))
+    } else {
+        None
+    }
+}
+
+/// Normalize effective `grid_order` for layout cache keys without changing the saved order.
+fn canonical_grid_order(plugin: &Plugin, controls: &mut ControlValues) {
+    if matches!(&plugin.id, CanonicalPluginId::Builtin(name) if name == "embeddings") {
+        let tight = controls.get("even_grid").is_none_or(ControlValue::as_bool)
+            && controls
+                .get("grid_order")
+                .is_some_and(|value| value.as_text() == "tight_neighbors");
+        let order = if tight {
+            "tight_neighbors"
+        } else {
+            "projection"
+        };
+        controls.insert("grid_order".into(), ControlValue::Text(order.into()));
     }
 }
 
@@ -9368,6 +9439,40 @@ supports_unproject = true
         });
         assert!(!pipeline.values.contains_key(&format!("{alias}::scale")));
 
+        // A hidden choice is dormant in both cache keys and requests. The
+        // first re-enabled request must recover it from the saved view.
+        let key = |pipeline: &Pipeline| {
+            pipeline.layout_cache_key(
+                &embeddings,
+                "embeddings",
+                None,
+                &pipeline.bindings(),
+                ScoreAxisPolicy::ZOverride,
+            )
+        };
+        let off = key(&pipeline);
+        let order = format!("{alias}::grid_order");
+        pipeline
+            .values
+            .insert(order.clone(), ControlValue::Text("tight_neighbors".into()));
+        // Cache key canonicalizes inactive grid_order to projection while
+        // preserving the saved value in outgoing plugin controls.
+        assert_eq!(off, key(&pipeline));
+        assert_eq!(
+            pipeline.current_plugin_controls(&embeddings, None)["grid_order"].as_text(),
+            "tight_neighbors"
+        );
+        pipeline
+            .values
+            .insert(format!("{alias}::even_grid"), ControlValue::Bool(true));
+        assert_eq!(
+            pipeline.current_plugin_controls(&embeddings, None)["grid_order"].as_text(),
+            "tight_neighbors"
+        );
+        let tight = key(&pipeline);
+        pipeline.values.remove(&order);
+        assert_ne!(tight, key(&pipeline));
+
         // Legacy saved view without `sampler` preserves `mode` + `text_plane` across warm restarts.
         pipeline.values.insert(
             format!("{alias}::mode"),
@@ -9552,5 +9657,107 @@ supports_unproject = true
             projected.get("text_axis_x_exclude"),
             Some(&ControlValue::Text("a.png".into()))
         );
+    }
+
+    #[test]
+    fn default_and_inactive_grid_order_are_omitted_from_arrangement_view_key() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (mut pipeline, _ids) = camera_fixture(scratch.path(), 2, 2, ControlValues::new(), 1);
+        let mut embeddings = test_layout_plugin(
+            scratch.path(),
+            "embeddings",
+            "id = \"embeddings\"\nname = \"Embeddings\"\ndescription = \"test\"\nversion = \"0.1.0\"\n\
+             runtime = \"rust\"\nentry = \"worker\"\nhost_api = \"^1\"\ncache_version = \"1\"\n\
+             [[layouts]]\nid = \"embeddings\"\nlabel = \"Embeddings\"\n",
+        );
+        embeddings.id = CanonicalPluginId::Builtin("embeddings".into());
+        let alias = embeddings.alias.clone();
+        let layout_id = format!("{alias}::embeddings");
+        let plugin_key = embeddings.id.to_string();
+        pipeline
+            .plugins
+            .insert(plugin_key.clone(), embeddings.clone());
+        pipeline.plugins_rev += 1;
+        pipeline.layouts.insert(
+            layout_id.clone(),
+            CachedLayout {
+                catalog_id: String::new(),
+                projection_seq: 1,
+                result: LayoutProjectResult::default(),
+            },
+        );
+        pipeline.layouts_rev += 1;
+        pipeline.values.insert(
+            composer::LAYOUT.into(),
+            ControlValue::Text(layout_id.clone()),
+        );
+        let order_key = format!("{alias}::grid_order");
+        let even_key = format!("{alias}::even_grid");
+
+        let make_sections = |even: bool, order: &str| {
+            vec![serde_json::json!({
+                "id": "axes",
+                "label": "Axes",
+                "children": [
+                    {"kind": "toggle", "id": "even_grid", "label": "Even grid", "value": even, "persist": "view"},
+                    {"kind": "segmented", "id": "grid_order", "label": "Order", "value": order,
+                     "disabled": !even, "persist": "view",
+                     "options": [{"value": "projection", "label": "Projection"}, {"value": "tight_neighbors", "label": "Tight neighbors"}]}
+                ]
+            })]
+        };
+
+        // Pre-existing Even grid (no grid_order widget) vs default Projection must share exact key.
+        pipeline.sections.insert(
+            (plugin_key.clone(), layout_id.clone()),
+            vec![serde_json::json!({
+                "id": "axes",
+                "label": "Axes",
+                "children": [
+                    {"kind": "toggle", "id": "even_grid", "label": "Even grid", "value": true, "persist": "view"}
+                ]
+            })],
+        );
+        pipeline.sections_rev += 1;
+        let pre_upgrade_key = pipeline.scene().unwrap().view_key.canonical_json();
+
+        pipeline.sections.insert(
+            (plugin_key.clone(), layout_id.clone()),
+            make_sections(true, "projection"),
+        );
+        pipeline.sections_rev += 1;
+        let default_scene = pipeline.scene().unwrap();
+        assert!(!default_scene.view_key.view_values.contains_key(&order_key));
+        assert_eq!(default_scene.view_key.canonical_json(), pre_upgrade_key);
+
+        // Active Tight neighbors adds grid_order to view_values.
+        pipeline.sections.insert(
+            (plugin_key.clone(), layout_id.clone()),
+            make_sections(true, "tight_neighbors"),
+        );
+        pipeline.sections_rev += 1;
+        pipeline
+            .values
+            .insert(even_key.clone(), ControlValue::Bool(true));
+        pipeline.values.insert(
+            order_key.clone(),
+            ControlValue::Text("tight_neighbors".into()),
+        );
+        let tight_scene = pipeline.scene().unwrap();
+        assert_eq!(
+            tight_scene.view_key.view_values.get(&order_key),
+            Some(&ControlValue::Text("tight_neighbors".into()))
+        );
+        assert_ne!(tight_scene.view_key.canonical_json(), pre_upgrade_key);
+
+        // Even grid off omits disabled grid_order from view_values even when tight_neighbors is saved.
+        pipeline.sections.insert(
+            (plugin_key, layout_id),
+            make_sections(false, "tight_neighbors"),
+        );
+        pipeline.sections_rev += 1;
+        pipeline.values.insert(even_key, ControlValue::Bool(false));
+        let off_scene = pipeline.scene().unwrap();
+        assert!(!off_scene.view_key.view_values.contains_key(&order_key));
     }
 }

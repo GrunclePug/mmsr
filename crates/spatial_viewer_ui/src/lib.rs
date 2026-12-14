@@ -7,6 +7,10 @@ pub use choice_control::{
 mod context_menu;
 mod control_panel;
 mod controls_sheet;
+mod distance_legend;
+pub use distance_legend::{
+    update_distance_legend, DistanceLegend, DistanceMetric, DistanceScale, VIRIDIS,
+};
 mod edit_panel;
 mod experimental_panel;
 mod folder_panel;
@@ -3618,6 +3622,7 @@ fn spawn_debug_pill(parent: &mut ChildSpawnerCommands) {
                         ViewerUiText::DistanceIndicatorMark,
                         "Distance fill",
                     );
+                    distance_legend::spawn(expanded);
                 });
         });
 }

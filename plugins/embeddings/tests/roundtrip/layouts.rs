@@ -3016,3 +3016,95 @@ fn right_click_axis_actions_toggle_exclusions_and_examples_over_rpc() {
 
     fixture.session.finish();
 }
+
+#[test]
+fn grid_order_keeps_projection_metadata_and_fences_continuations() {
+    let mut fixture = Fixture::start(&ALL);
+    let default = fixture.project(ITEMS, json!({}), false);
+    let control = widget(&default, "grid_order").unwrap();
+    assert_eq!(control["value"], "projection");
+    assert_eq!(control["persist"], "view");
+    assert_eq!(control["submits"], true);
+    assert_eq!(control["options"][1]["label"], "Tight neighbors");
+    for order in ["projection", "unknown"] {
+        let grid = fixture.project(ITEMS, json!({"grid_order":order}), false);
+        assert_eq!(grid.points, default.points);
+        assert_eq!(grid.frame_id, default.frame_id);
+    }
+    let tight = fixture.project(ITEMS, json!({"grid_order":"tight_neighbors"}), false);
+    assert_ne!(tight.frame_id, default.frame_id);
+    let stat = tight
+        .stats
+        .iter()
+        .find(|s| s.label == "Order optimizes embedding similarity")
+        .unwrap();
+    assert!(stat.value.starts_with("mean cosine distance ") && stat.value.contains(" → "));
+    let cells = |result: &LayoutProjectResult| {
+        result
+            .points
+            .iter()
+            .map(|p| p.position.map(f32::to_bits))
+            .collect::<BTreeSet<_>>()
+    };
+    assert_eq!(cells(&tight), cells(&default));
+    for (a, b) in tight.points.iter().zip(&default.points) {
+        assert_eq!(a.item_id, b.item_id);
+        assert_eq!(a.metric_position, b.metric_position);
+        assert_eq!(a.coordinate_labels, b.coordinate_labels);
+    }
+    let off = fixture.project(
+        ITEMS,
+        json!({"even_grid":false,"grid_order":"tight_neighbors"}),
+        false,
+    );
+    let disabled_order = widget(&off, "grid_order").unwrap();
+    assert_eq!(disabled_order["disabled"], true);
+    assert_eq!(disabled_order["value"], "tight_neighbors");
+    assert_eq!(
+        off.frame_id,
+        fixture
+            .project(ITEMS, json!({"even_grid":false}), false)
+            .frame_id
+    );
+    let mut page = |offset, order| {
+        fixture.request(
+            ITEMS,
+            json!({
+                "session": 7, "projection_seq": 17, "offset": offset, "limit": 5,
+                "control_values": {"grid_order": order}
+            }),
+        )
+    };
+    let first = page(0, "tight_neighbors");
+    let second = page(5, "tight_neighbors");
+    assert_eq!(first.frame_id, second.frame_id);
+    assert_eq!(second.points, tight.points[5..10]);
+    let changed = page(5, "projection");
+    assert_ne!(changed.frame_id, first.frame_id);
+    assert_eq!(changed.points, default.points[5..10]);
+}
+
+#[test]
+fn tight_neighbors_preserves_placed_search_ranks_and_limits_text_and_search_drift() {
+    let mut fixture = Fixture::start(&ALL);
+    let mut controls = json!({
+        "mode": "text_axes", "text_axis_x_neg": "west", "text_axis_x_pos": "east",
+        "query": "east", "search_mode": "place", "scale": 1.0
+    });
+    let projection = fixture.project(ITEMS, controls.clone(), false);
+    controls["grid_order"] = json!("tight_neighbors");
+    let tight = fixture.project(ITEMS, controls, false);
+    assert!(tight.scores.as_ref().unwrap().places);
+    assert_eq!(projection.scores, tight.scores);
+    assert_eq!(projection.axis_labels, tight.axis_labels);
+    assert_eq!(projection.points.len(), tight.points.len());
+    assert!(widget(&tight, "grid_order_stats").is_some());
+    for (a, b) in projection.points.iter().zip(&tight.points) {
+        assert_eq!(a.item_id, b.item_id);
+        assert_eq!(a.coordinate_labels, b.coordinate_labels);
+        assert_eq!(a.metric_position, b.metric_position);
+        for (axis, steps) in [1., 2., 1.].into_iter().enumerate() {
+            assert!((a.position[axis] - b.position[axis]).abs() <= 1.25 * steps);
+        }
+    }
+}

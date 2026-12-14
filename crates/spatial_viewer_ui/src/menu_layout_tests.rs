@@ -102,7 +102,7 @@ const SCREENS: &[Screen] = &[
 
 /// An app that lays out UI for a window of `size`, with the viewer's
 /// fonts and HUD styling but no renderer.
-fn layout_app(size: UVec2) -> App {
+pub(super) fn layout_app(size: UVec2) -> App {
     let mut app = App::new();
     app.add_plugins((
         MinimalPlugins,

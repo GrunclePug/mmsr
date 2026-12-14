@@ -196,6 +196,30 @@ impl Axis {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum GridOrder {
+    Projection,
+    TightNeighbors,
+}
+
+impl GridOrder {
+    pub fn saved(values: &ControlValues) -> Self {
+        if read(values, "grid_order") == "tight_neighbors" {
+            Self::TightNeighbors
+        } else {
+            Self::Projection
+        }
+    }
+
+    pub fn effective(values: &ControlValues) -> Self {
+        if flag(values, "even_grid", true) {
+            Self::saved(values)
+        } else {
+            Self::Projection
+        }
+    }
+}
+
 pub(crate) struct Controls {
     pub sampler: Sampler,
     pub dimensions: usize,
@@ -205,6 +229,8 @@ pub(crate) struct Controls {
     pub axes: [Axis; 3],
     pub scale: f64,
     pub even_grid: bool,
+    pub grid_order: GridOrder,
+    pub saved_grid_order: GridOrder,
     pub balance_media: bool,
     pub has_mixed_media: bool,
     pub query: String,
@@ -499,6 +525,8 @@ impl Controls {
             axes,
             scale: number(values, "scale", 1.0, 0.1, 60.0),
             even_grid: flag(values, "even_grid", true),
+            grid_order: GridOrder::effective(values),
+            saved_grid_order: GridOrder::saved(values),
             balance_media: flag(values, "balance_media", true),
             has_mixed_media: false,
             query,
@@ -803,6 +831,15 @@ impl Controls {
             "view",
         ));
         widgets.push(toggle("even_grid", "Even grid", self.even_grid, "view"));
+        let orders = [
+            ("projection", "Projection"),
+            ("tight_neighbors", "Tight neighbors"),
+        ];
+        widgets.push(json!({
+            "kind": "segmented", "id": "grid_order", "label": "Order",
+            "value": orders[self.saved_grid_order as usize].0, "options": options(&orders),
+            "disabled": !self.even_grid, "submits": true, "persist": "view"
+        }));
         if self.has_mixed_media {
             widgets.push(toggle(
                 "balance_media",

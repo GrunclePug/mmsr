@@ -2,6 +2,8 @@
 
 use spatial_pca::quantile_type7;
 
+pub(crate) mod refine;
+
 /// Center-to-center spacing in layout cube units at `scale = 1.0`.
 /// Since one billboard is `1.0` cube unit wide, `1.25` leaves a clean 25% gap
 /// between adjacent thumbnails with no overlap and no large empty voids.
@@ -14,10 +16,10 @@ const MIN_ASPECT_RATIO: f64 = 0.15;
 /// Output of projecting continuous positions onto an evenly spaced lattice.
 #[derive(Clone, Debug)]
 pub(crate) struct GridProjection {
-    pub positions: Vec<[f64; 3]>,
+    pub cells: Vec<[usize; 3]>,
+    pub active: [bool; 3],
     pub half_extents: [f64; 3],
     pub step: f64,
-    #[cfg(test)]
     pub dims: [usize; 3],
 }
 
@@ -31,22 +33,13 @@ pub(crate) fn project_even_grid(
 ) -> GridProjection {
     let n = points.len();
     let step = GRID_CELL_STEP * scale.abs().max(0.05);
-    if n == 0 {
+    if n <= 1 {
         return GridProjection {
-            positions: Vec::new(),
+            cells: vec![[0; 3]; n],
+            active: [false; 3],
             half_extents: [0.0; 3],
             step,
-            #[cfg(test)]
-            dims: [0; 3],
-        };
-    }
-    if n == 1 {
-        return GridProjection {
-            positions: vec![[0.0; 3]],
-            half_extents: [0.0; 3],
-            step,
-            #[cfg(test)]
-            dims: [1, 1, 1],
+            dims: [n; 3],
         };
     }
 
@@ -71,17 +64,26 @@ pub(crate) fn project_even_grid(
 
     let centers = dims.map(|dim| (dim.saturating_sub(1)) as f64 * 0.5);
     let half_extents = centers.map(|half| half * step);
-    let positions = cells
-        .into_iter()
-        .map(|cell| std::array::from_fn(|axis| (cell[axis] as f64 - centers[axis]) * step))
-        .collect();
-
     GridProjection {
-        positions,
+        cells,
+        active,
         half_extents,
         step,
-        #[cfg(test)]
         dims,
+    }
+}
+
+impl GridProjection {
+    pub fn position(&self, i: usize) -> [f64; 3] {
+        std::array::from_fn(|axis| {
+            let center = (self.dims[axis] - 1) as f64 * 0.5;
+            (self.cells[i][axis] as f64 - center) * self.step
+        })
+    }
+
+    #[cfg(test)]
+    fn positions(&self) -> Vec<[f64; 3]> {
+        (0..self.cells.len()).map(|i| self.position(i)).collect()
     }
 }
 
@@ -464,16 +466,16 @@ mod tests {
     #[test]
     fn handles_empty_singleton_and_coincident_points() {
         let empty = project_even_grid(&[], 1.0, 3);
-        assert!(empty.positions.is_empty());
+        assert!(empty.positions().is_empty());
 
         let one = project_even_grid(&[(42, [3.0, -2.0, 5.0])], 1.0, 3);
-        assert_eq!(one.positions, vec![[0.0, 0.0, 0.0]]);
+        assert_eq!(one.positions(), vec![[0.0, 0.0, 0.0]]);
         assert_eq!(one.dims, [1, 1, 1]);
 
         let dup: Vec<_> = (1..=9).map(|id| (id, [1.0, 1.0, 1.0])).collect();
         let grid = project_even_grid(&dup, 1.0, 3);
         assert_eq!(grid.dims, [3, 3, 1]);
-        assert_eq!(unique_cell_keys(&grid.positions).len(), 9);
+        assert_eq!(unique_cell_keys(&grid.positions()).len(), 9);
     }
 
     #[test]
@@ -485,11 +487,11 @@ mod tests {
         let g1 = project_even_grid(&line, 1.0, 3);
         assert_eq!(g1.dims[2], 1);
         assert!(g1.dims[0] > 1 && g1.dims[1] > 1);
-        assert_eq!(unique_cell_keys(&g1.positions).len(), 24);
+        assert_eq!(unique_cell_keys(&g1.positions()).len(), 24);
         // Every point sits on z = 0, and item 23 (highest x) is strictly at the max (x, y).
-        assert!(g1.positions.iter().all(|p| p[2] == 0.0));
-        let min_pos = g1.positions[0];
-        let max_pos = g1.positions[23];
+        assert!(g1.positions().iter().all(|p| p[2] == 0.0));
+        let min_pos = g1.positions()[0];
+        let max_pos = g1.positions()[23];
         assert!(max_pos[0] > min_pos[0]);
 
         // 2D plane keeps z = 0 identically and fills an even 2D grid with no collisions.
@@ -503,8 +505,8 @@ mod tests {
         let g2 = project_even_grid(&plane, 2.0, 3);
         assert_eq!(g2.dims, [10, 10, 1]);
         assert!((g2.step - 2.0 * GRID_CELL_STEP).abs() < 1e-12);
-        assert!(g2.positions.iter().all(|p| p[2] == 0.0));
-        assert_eq!(unique_cell_keys(&g2.positions).len(), 100);
+        assert!(g2.positions().iter().all(|p| p[2] == 0.0));
+        assert_eq!(unique_cell_keys(&g2.positions()).len(), 100);
     }
 
     #[test]
@@ -523,18 +525,18 @@ mod tests {
             })
             .collect();
         let g_fwd = project_even_grid(&pts, 1.0, 3);
-        assert_eq!(unique_cell_keys(&g_fwd.positions).len(), 500);
+        assert_eq!(unique_cell_keys(&g_fwd.positions()).len(), 500);
         assert!(g_fwd.dims[0] * g_fwd.dims[1] * g_fwd.dims[2] >= 500);
 
         // Reversed input produces identical per-item positions.
         pts.reverse();
         let g_rev = project_even_grid(&pts, 1.0, 3);
         for i in 0..500 {
-            assert_eq!(g_fwd.positions[i], g_rev.positions[499 - i]);
+            assert_eq!(g_fwd.position(i), g_rev.position(499 - i));
         }
 
         // Adjacent grid spacing is at least `GRID_CELL_STEP` along every axis step.
-        let mut xs: Vec<f64> = g_fwd.positions.iter().map(|p| p[0]).collect();
+        let mut xs: Vec<f64> = g_fwd.positions().iter().map(|p| p[0]).collect();
         xs.sort_by(f64::total_cmp);
         xs.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
         assert!(xs.len() == g_fwd.dims[0]);

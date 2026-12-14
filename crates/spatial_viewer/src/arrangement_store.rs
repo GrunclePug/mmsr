@@ -1573,6 +1573,21 @@ mod tests {
     }
 
     #[test]
+    fn embedding_grid_orders_have_distinct_arrangement_keys() {
+        let base = view_input("embeddings::embeddings");
+        let projection_key =
+            ArrangementStore::session_view_key(Some(&base), &[], &[], &ControlValues::new());
+        let mut tight = base.clone();
+        tight.view_values.insert(
+            "embeddings::grid_order".into(),
+            ControlValue::Text("tight_neighbors".into()),
+        );
+        let tight_key =
+            ArrangementStore::session_view_key(Some(&tight), &[], &[], &ControlValues::new());
+        assert_ne!(projection_key, tight_key);
+    }
+
+    #[test]
     fn layouts_switch_and_restore_their_own_arrangement_and_camera() {
         let mut store = ArrangementStore::in_memory();
         let mut arrangement = ManualArrangement::default();

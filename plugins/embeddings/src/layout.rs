@@ -23,7 +23,7 @@ use crate::grid;
 use crate::manifold::Manifolds;
 use crate::manifold::{world_coordinates, Manifold};
 use crate::modality::{self, KindCounts, ModalityAligner, ModalityCalibration};
-use crate::panel::{suppress_legacy_controls, Axis, Backend, Controls, Note, SearchMode};
+use crate::panel::{suppress_legacy_controls, Axis, Backend, Controls, GridOrder, Note, SearchMode};
 use crate::spaces::{retain_recent_mixes, SpaceMix};
 use crate::store::{distinct_space, lock_cancellable, similarity, MediaKind, Space, Vector};
 use crate::{Embeddings, Runtime};
@@ -297,6 +297,7 @@ struct CachedEmbeddingFrame {
     manifold_slots: [Option<u8>; 3],
     /// Half-extents and cell step when `Even grid` remapped coordinates.
     even_grid_bounds: Option<([f64; 3], f64)>,
+    grid_order: GridOrder,
     projection_mode: String,
     controls_scale: f64,
     cohort_mean: Vec<f64>,
@@ -1342,21 +1343,58 @@ fn project(
         .frame_id
         .insert_str(0, &frame_id(&params, basis, &controls));
 
-    let even_grid_result = controls.even_grid.then(|| {
+    let even_grid_result = if controls.even_grid {
         let raw_positions: Vec<_> = selected
             .iter()
             .zip(&unit_positions)
             .map(|(&index, &position)| (cohort[index].0, position))
             .collect();
-        grid::project_even_grid(&raw_positions, controls.scale, controls.dimensions)
-    });
+        let mut grid = grid::project_even_grid(&raw_positions, controls.scale, controls.dimensions);
+        if controls.grid_order == GridOrder::TightNeighbors && controls.dimensions > 1 {
+            let constrained = std::array::from_fn(|i| {
+                (placed_search && i == 2)
+                    || controls
+                        .active_axes()
+                        .get(i)
+                        .is_some_and(|axis| !axis.is_blank() && !matches!(axis, Axis::Pc(_)))
+            });
+            let vectors: Vec<_> = selected.iter().map(|&i| cohort[i].1.as_ref()).collect();
+            if let Some(stats) = grid::refine::refine(&mut grid, &vectors, constrained, || {
+                cancel.check()?;
+                query_token.check()
+            })? {
+                let label = "Order optimizes embedding similarity";
+                let value = format!(
+                    "mean cosine distance {:.4} → {:.4}{}",
+                    stats.before,
+                    stats.after,
+                    if stats.capped { " (budget cap)" } else { "" }
+                );
+                // The compact stat strip truncates long values. Keep the complete
+                // numbers next to the projection controls as well.
+                controls.notes.push(Note {
+                    id: "grid_order_stats",
+                    label,
+                    value: value.clone(),
+                });
+                result.stats.push(StatLine {
+                    label: label.into(),
+                    value,
+                });
+            }
+        }
+        Some(grid)
+    } else {
+        None
+    };
     let scaled = |position: [f64; 3]| position.map(|v| v * controls.scale);
 
     if let Some(query) = displayed_query.filter(|_| params.offset == 0 && limit > 0) {
         let position = if let Some(grid_res) = &even_grid_result {
-            let top = &grid_res.positions[..grid_res.positions.len().min(8)];
-            let mean =
-                |axis: usize| top.iter().map(|p| p[axis]).sum::<f64>() / top.len().max(1) as f64;
+            let top = grid_res.cells.len().min(8);
+            let mean = |axis: usize| {
+                (0..top).map(|i| grid_res.position(i)[axis]).sum::<f64>() / top.max(1) as f64
+            };
             [mean(0), mean(1), grid_res.half_extents[2] + grid_res.step]
         } else {
             let placed = mix.and_then(|mix| mix.place_lifted(query));
@@ -1412,7 +1450,7 @@ fn project(
         let continuous = scaled(unit);
         let display = even_grid_result
             .as_ref()
-            .map_or(continuous, |grid| grid.positions[i]);
+            .map_or(continuous, |grid| grid.position(i));
         let position = display.map(|coord| coord as f32);
         if cache {
             projected_items.push(ProjectedEmbeddingItem {
@@ -1976,6 +2014,12 @@ impl LayoutState {
         let frame = self.frames.iter().rev().find(|frame| {
             frame.session == params.session && frame.projection_seq == params.projection_seq
         })?;
+        if frame.grid_order != GridOrder::effective(&params.control_values)
+            || frame.even_grid_bounds.is_some()
+                != crate::panel::flag(&params.control_values, "even_grid", true)
+        {
+            return None;
+        }
         let LayoutProjectResult {
             points,
             synthetic_points,
@@ -2079,6 +2123,7 @@ fn frame_id(params: &LayoutProjectParams, fit: Option<&Fitted>, controls: &Contr
         }
     }
     controls.even_grid.hash(&mut hash);
+    controls.grid_order.hash(&mut hash);
     controls.balance_media.hash(&mut hash);
     controls.scale.to_bits().hash(&mut hash);
     // Highlight mode colors points without moving coordinates (and legacy callers
@@ -2640,6 +2685,7 @@ fn build_cached_embedding_frame(
         manifold: None,
         manifold_slots: controls.manifold_slots(),
         even_grid_bounds: None,
+        grid_order: controls.grid_order,
         projection_mode,
         controls_scale: controls.scale,
         cohort_mean,
