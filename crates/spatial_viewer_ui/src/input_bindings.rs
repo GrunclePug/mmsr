@@ -494,11 +494,12 @@ pub enum ActionCategory {
     Video,
     Session,
     Windows,
+    Discovery,
     Interface,
 }
 
 impl ActionCategory {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Movement,
         Self::Selection,
         Self::Editing,
@@ -507,6 +508,7 @@ impl ActionCategory {
         Self::Video,
         Self::Session,
         Self::Windows,
+        Self::Discovery,
         Self::Interface,
     ];
 
@@ -520,6 +522,7 @@ impl ActionCategory {
             Self::Video => "Video",
             Self::Session => "Session",
             Self::Windows => "Windows",
+            Self::Discovery => "Discover",
             Self::Interface => "Interface",
         }
     }
@@ -529,7 +532,6 @@ impl ActionCategory {
 /// other's way.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActionContext {
-    Discovery,
     /// In the scene, while no menu is open and nothing is being typed.
     World,
     /// While typing in a text field or filter box.
@@ -539,15 +541,31 @@ pub enum ActionContext {
     /// While a window in the world has the keyboard, when nothing else is
     /// read from it.
     WindowKeyboard,
+    /// In the Discover modal, while no text field is focused and no popup is open.
+    Discovery,
+    /// Discover Target workspace while seeded.
+    DiscoveryTarget,
+    /// Discover Review workspace while the in-modal preview is closed.
+    DiscoveryReview,
+    /// Discover in-modal preview overlay.
+    DiscoveryPreview,
 }
 
 impl ActionContext {
-    fn overlaps(self, other: Self) -> bool {
+    pub fn overlaps(self, other: Self) -> bool {
         match (self, other) {
             (Self::WindowKeyboard, other) | (other, Self::WindowKeyboard) => {
                 other == Self::WindowKeyboard
             }
             (Self::Everywhere, _) | (_, Self::Everywhere) => true,
+            (
+                Self::Discovery,
+                Self::DiscoveryTarget | Self::DiscoveryReview | Self::DiscoveryPreview,
+            )
+            | (
+                Self::DiscoveryTarget | Self::DiscoveryReview | Self::DiscoveryPreview,
+                Self::Discovery,
+            ) => true,
             _ => self == other,
         }
     }
@@ -704,10 +722,37 @@ actions! {
     TrajectoryNextWaypoint,
     TrajectoryPrevWaypoint,
     TrajectoryBookmark,
-    DiscoveryApprove,DiscoveryReject,DiscoverySkip,DiscoveryUndo,
     SessionGenerateHere,
     ToggleGpuYield,
     ReleaseWindowKeyboard,
+    DiscoverNextWorkspace,
+    DiscoverPrevWorkspace,
+    DiscoverWorkspace1,
+    DiscoverWorkspace2,
+    DiscoverWorkspace3,
+    DiscoverFlipDirection,
+    DiscoverToggleNeighbors,
+    DiscoverResetView,
+    DiscoverRotateLeft,
+    DiscoverRotateRight,
+    DiscoverRotateUp,
+    DiscoverRotateDown,
+    DiscoverRotateFine,
+    DiscoverFocusLeft,
+    DiscoverFocusRight,
+    DiscoverFocusUp,
+    DiscoverFocusDown,
+    DiscoverToggleSelect,
+    DiscoverSelectAll,
+    DiscoverClearSelection,
+    DiscoverPreview,
+    DiscoverOpenExternal,
+    DiscoverSaveSelected,
+    DiscoverPreviewPrev,
+    DiscoverPreviewNext,
+    DiscoverPreviewToggleSelect,
+    DiscoverPreviewOpenExternal,
+    DiscoverPreviewSaveSelected,
     PauseMenu,
     ShowControls,
     ToggleHud,
@@ -777,13 +822,37 @@ impl Action {
             | Self::TrajectoryNextWaypoint
             | Self::TrajectoryPrevWaypoint
             | Self::TrajectoryBookmark
-            | Self::DiscoveryApprove
-            | Self::DiscoveryReject
-            | Self::DiscoverySkip
-            | Self::DiscoveryUndo
             | Self::SessionGenerateHere
             | Self::ToggleGpuYield => ActionCategory::Session,
             Self::ReleaseWindowKeyboard => ActionCategory::Windows,
+            Self::DiscoverNextWorkspace
+            | Self::DiscoverPrevWorkspace
+            | Self::DiscoverWorkspace1
+            | Self::DiscoverWorkspace2
+            | Self::DiscoverWorkspace3
+            | Self::DiscoverFlipDirection
+            | Self::DiscoverToggleNeighbors
+            | Self::DiscoverResetView
+            | Self::DiscoverRotateLeft
+            | Self::DiscoverRotateRight
+            | Self::DiscoverRotateUp
+            | Self::DiscoverRotateDown
+            | Self::DiscoverRotateFine
+            | Self::DiscoverFocusLeft
+            | Self::DiscoverFocusRight
+            | Self::DiscoverFocusUp
+            | Self::DiscoverFocusDown
+            | Self::DiscoverToggleSelect
+            | Self::DiscoverSelectAll
+            | Self::DiscoverClearSelection
+            | Self::DiscoverPreview
+            | Self::DiscoverOpenExternal
+            | Self::DiscoverSaveSelected
+            | Self::DiscoverPreviewPrev
+            | Self::DiscoverPreviewNext
+            | Self::DiscoverPreviewToggleSelect
+            | Self::DiscoverPreviewOpenExternal
+            | Self::DiscoverPreviewSaveSelected => ActionCategory::Discovery,
             Self::PauseMenu | Self::ShowControls | Self::ToggleHud => ActionCategory::Interface,
         }
     }
@@ -851,13 +920,37 @@ impl Action {
             Self::TrajectoryNextWaypoint => "Fly to the next waypoint",
             Self::TrajectoryPrevWaypoint => "Fly to the previous waypoint",
             Self::TrajectoryBookmark => "Record a waypoint",
-            Self::DiscoveryApprove => "Approve discovery image",
-            Self::DiscoveryReject => "Reject discovery image",
-            Self::DiscoverySkip => "Skip discovery image",
-            Self::DiscoveryUndo => "Undo discovery skip",
             Self::SessionGenerateHere => "Request work around the camera",
             Self::ToggleGpuYield => "Toggle manual GPU yield",
             Self::ReleaseWindowKeyboard => "Take the keyboard back from a window",
+            Self::DiscoverNextWorkspace => "Next Discover workspace",
+            Self::DiscoverPrevWorkspace => "Previous Discover workspace",
+            Self::DiscoverWorkspace1 => "Go to Discover workspace 1",
+            Self::DiscoverWorkspace2 => "Go to Discover workspace 2",
+            Self::DiscoverWorkspace3 => "Go to Discover workspace 3",
+            Self::DiscoverFlipDirection => "Flip target direction",
+            Self::DiscoverToggleNeighbors => "Show or hide target neighbors",
+            Self::DiscoverResetView => "Reset target viewport camera",
+            Self::DiscoverRotateLeft => "Rotate target vector left",
+            Self::DiscoverRotateRight => "Rotate target vector right",
+            Self::DiscoverRotateUp => "Rotate target vector up",
+            Self::DiscoverRotateDown => "Rotate target vector down",
+            Self::DiscoverRotateFine => "With rotate vector: fine 1° step",
+            Self::DiscoverFocusLeft => "Move Review focus left",
+            Self::DiscoverFocusRight => "Move Review focus right",
+            Self::DiscoverFocusUp => "Move Review focus up",
+            Self::DiscoverFocusDown => "Move Review focus down",
+            Self::DiscoverToggleSelect => "Toggle selection on focused tile",
+            Self::DiscoverSelectAll => "Select all visible Review tiles",
+            Self::DiscoverClearSelection => "Clear Review selection",
+            Self::DiscoverPreview => "Open in-modal preview for focused tile",
+            Self::DiscoverOpenExternal => "Open focused Review image in default app",
+            Self::DiscoverSaveSelected => "Save selected Review images",
+            Self::DiscoverPreviewPrev => "Previous image in Discover preview",
+            Self::DiscoverPreviewNext => "Next image in Discover preview",
+            Self::DiscoverPreviewToggleSelect => "Toggle selection in Discover preview",
+            Self::DiscoverPreviewOpenExternal => "Open preview image in default app",
+            Self::DiscoverPreviewSaveSelected => "Save selected images from preview",
             Self::PauseMenu => "Pause menu; steps back through menus",
             Self::ShowControls => "Show these controls",
             Self::ToggleHud => "Hide or show the interface",
@@ -887,10 +980,6 @@ impl Action {
 
     pub fn context(self) -> ActionContext {
         match self {
-            Self::DiscoveryApprove
-            | Self::DiscoveryReject
-            | Self::DiscoverySkip
-            | Self::DiscoveryUndo => ActionContext::Discovery,
             Self::PauseMenu | Self::ShowControls => ActionContext::Everywhere,
             Self::ReleaseWindowKeyboard => ActionContext::WindowKeyboard,
             Self::TextSelectAll
@@ -916,6 +1005,34 @@ impl Action {
             | Self::TextDelete
             | Self::TextDeleteWordBack
             | Self::TextDeleteWordForward => ActionContext::TextEntry,
+            Self::DiscoverNextWorkspace
+            | Self::DiscoverPrevWorkspace
+            | Self::DiscoverWorkspace1
+            | Self::DiscoverWorkspace2
+            | Self::DiscoverWorkspace3 => ActionContext::Discovery,
+            Self::DiscoverFlipDirection
+            | Self::DiscoverToggleNeighbors
+            | Self::DiscoverResetView
+            | Self::DiscoverRotateLeft
+            | Self::DiscoverRotateRight
+            | Self::DiscoverRotateUp
+            | Self::DiscoverRotateDown
+            | Self::DiscoverRotateFine => ActionContext::DiscoveryTarget,
+            Self::DiscoverFocusLeft
+            | Self::DiscoverFocusRight
+            | Self::DiscoverFocusUp
+            | Self::DiscoverFocusDown
+            | Self::DiscoverToggleSelect
+            | Self::DiscoverSelectAll
+            | Self::DiscoverClearSelection
+            | Self::DiscoverPreview
+            | Self::DiscoverOpenExternal
+            | Self::DiscoverSaveSelected => ActionContext::DiscoveryReview,
+            Self::DiscoverPreviewPrev
+            | Self::DiscoverPreviewNext
+            | Self::DiscoverPreviewToggleSelect
+            | Self::DiscoverPreviewOpenExternal
+            | Self::DiscoverPreviewSaveSelected => ActionContext::DiscoveryPreview,
             _ => ActionContext::World,
         }
     }
@@ -926,7 +1043,10 @@ impl Action {
     /// input with rather than taking the press. Asked only of actions that
     /// own their binding: one that shares another's follows that one.
     fn modifies_another(self) -> bool {
-        matches!(self, Self::MoveFaster | Self::StepThroughDepth)
+        matches!(
+            self,
+            Self::MoveFaster | Self::StepThroughDepth | Self::DiscoverRotateFine
+        )
     }
 
     /// Must keep a binding: the way back out of every menu.
@@ -1054,15 +1174,55 @@ impl Action {
             Self::TrajectoryNextWaypoint => own(Press, const { &[key(KeyCode::Period)] }),
             Self::TrajectoryPrevWaypoint => own(Press, const { &[key(KeyCode::Comma)] }),
             Self::TrajectoryBookmark => own(Press, const { &[key(KeyCode::KeyB)] }),
-            Self::DiscoveryApprove => own(Press, const { &[key(KeyCode::KeyA)] }),
-            Self::DiscoveryReject => own(Press, const { &[key(KeyCode::KeyR)] }),
-            Self::DiscoverySkip => own(Press, const { &[key(KeyCode::KeyS)] }),
-            Self::DiscoveryUndo => own(Press, const { &[key(KeyCode::KeyU)] }),
             Self::SessionGenerateHere => own(Press, const { &[key(KeyCode::KeyG)] }),
             Self::ToggleGpuYield => own(Press, const { &[key(KeyCode::KeyY)] }),
             // A key applications almost never use alone, as virtual machines
             // use it to take the keyboard back.
             Self::ReleaseWindowKeyboard => own(Press, const { &[key(KeyCode::ControlRight)] }),
+            Self::DiscoverNextWorkspace => {
+                own(Press, const { &[with(Modifiers::CTRL, KeyCode::Tab)] })
+            }
+            Self::DiscoverPrevWorkspace => own(
+                Press,
+                const { &[with(Modifiers::CTRL_SHIFT, KeyCode::Tab)] },
+            ),
+            Self::DiscoverWorkspace1 => own(Press, const { &[key(KeyCode::Digit1)] }),
+            Self::DiscoverWorkspace2 => own(Press, const { &[key(KeyCode::Digit2)] }),
+            Self::DiscoverWorkspace3 => own(Press, const { &[key(KeyCode::Digit3)] }),
+            Self::DiscoverFlipDirection => own(Press, const { &[key(KeyCode::KeyF)] }),
+            Self::DiscoverToggleNeighbors => own(Press, const { &[key(KeyCode::KeyN)] }),
+            Self::DiscoverResetView => {
+                own(Press, const { &[key(KeyCode::KeyR), key(KeyCode::Home)] })
+            }
+            Self::DiscoverRotateLeft => own(Press, const { &[key(KeyCode::ArrowLeft)] }),
+            Self::DiscoverRotateRight => own(Press, const { &[key(KeyCode::ArrowRight)] }),
+            Self::DiscoverRotateUp => own(Press, const { &[key(KeyCode::ArrowUp)] }),
+            Self::DiscoverRotateDown => own(Press, const { &[key(KeyCode::ArrowDown)] }),
+            Self::DiscoverRotateFine => own(Hold, const { &[SHIFT] }),
+            Self::DiscoverFocusLeft => own(Press, const { &[key(KeyCode::ArrowLeft)] }),
+            Self::DiscoverFocusRight => own(Press, const { &[key(KeyCode::ArrowRight)] }),
+            Self::DiscoverFocusUp => own(Press, const { &[key(KeyCode::ArrowUp)] }),
+            Self::DiscoverFocusDown => own(Press, const { &[key(KeyCode::ArrowDown)] }),
+            Self::DiscoverToggleSelect => {
+                own(Press, const { &[key(KeyCode::Space), key(KeyCode::Enter)] })
+            }
+            Self::DiscoverSelectAll => {
+                own(Press, const { &[with(Modifiers::CTRL, KeyCode::KeyA)] })
+            }
+            Self::DiscoverClearSelection => own(
+                Press,
+                const { &[with(Modifiers::CTRL_SHIFT, KeyCode::KeyA)] },
+            ),
+            Self::DiscoverPreview => own(Press, const { &[key(KeyCode::KeyI)] }),
+            Self::DiscoverOpenExternal => own(Press, const { &[key(KeyCode::KeyO)] }),
+            Self::DiscoverSaveSelected => {
+                own(Press, const { &[with(Modifiers::CTRL, KeyCode::Enter)] })
+            }
+            Self::DiscoverPreviewPrev => own(Press, const { &[key(KeyCode::ArrowLeft)] }),
+            Self::DiscoverPreviewNext => own(Press, const { &[key(KeyCode::ArrowRight)] }),
+            Self::DiscoverPreviewToggleSelect => shared(Press, Self::DiscoverToggleSelect),
+            Self::DiscoverPreviewOpenExternal => shared(Press, Self::DiscoverOpenExternal),
+            Self::DiscoverPreviewSaveSelected => shared(Press, Self::DiscoverSaveSelected),
             Self::PauseMenu => own(Press, const { &[key(KeyCode::Escape)] }),
             Self::ShowControls => own(Press, const { &[key(KeyCode::F1)] }),
             Self::ToggleHud => own(Press, const { &[key(KeyCode::KeyH)] }),
@@ -1681,6 +1841,12 @@ impl UiPointerInput<'_> {
             .is_some_and(|mouse| mouse.just_released(MouseButton::Left))
     }
 
+    pub fn secondary_pressed(&self) -> bool {
+        self.mouse
+            .as_deref()
+            .is_some_and(|mouse| mouse.pressed(MouseButton::Right))
+    }
+
     pub fn secondary_just_pressed(&self) -> bool {
         self.mouse
             .as_deref()
@@ -1691,6 +1857,24 @@ impl UiPointerInput<'_> {
         self.mouse
             .as_deref()
             .is_some_and(|mouse| mouse.just_released(MouseButton::Right))
+    }
+
+    pub fn middle_pressed(&self) -> bool {
+        self.mouse
+            .as_deref()
+            .is_some_and(|mouse| mouse.pressed(MouseButton::Middle))
+    }
+
+    pub fn middle_just_pressed(&self) -> bool {
+        self.mouse
+            .as_deref()
+            .is_some_and(|mouse| mouse.just_pressed(MouseButton::Middle))
+    }
+
+    pub fn middle_just_released(&self) -> bool {
+        self.mouse
+            .as_deref()
+            .is_some_and(|mouse| mouse.just_released(MouseButton::Middle))
     }
 
     pub(crate) fn buttons(&self) -> Option<&ButtonInput<MouseButton>> {
@@ -1720,6 +1904,44 @@ pub(crate) fn test_ui_pointer_release_primary(world: &mut World) {
     let mut mouse = world.resource_mut::<ButtonInput<MouseButton>>();
     mouse.clear_just_pressed(MouseButton::Left);
     mouse.release(MouseButton::Left);
+}
+
+#[cfg(test)]
+pub(crate) fn test_ui_pointer_press_secondary(world: &mut World) {
+    world
+        .resource_mut::<ButtonInput<MouseButton>>()
+        .press(MouseButton::Right);
+}
+
+#[cfg(test)]
+pub(crate) fn test_ui_pointer_release_secondary(world: &mut World) {
+    let mut mouse = world.resource_mut::<ButtonInput<MouseButton>>();
+    mouse.clear_just_pressed(MouseButton::Right);
+    mouse.release(MouseButton::Right);
+}
+
+#[cfg(test)]
+pub(crate) fn test_ui_pointer_press_middle(world: &mut World) {
+    world
+        .resource_mut::<ButtonInput<MouseButton>>()
+        .press(MouseButton::Middle);
+}
+
+#[cfg(test)]
+pub(crate) fn test_ui_pointer_release_middle(world: &mut World) {
+    let mut mouse = world.resource_mut::<ButtonInput<MouseButton>>();
+    mouse.clear_just_pressed(MouseButton::Middle);
+    mouse.release(MouseButton::Middle);
+}
+
+#[cfg(test)]
+pub(crate) fn test_tab_key() -> KeyCode {
+    KeyCode::Tab
+}
+
+#[cfg(test)]
+pub(crate) fn test_shift_key() -> KeyCode {
+    KeyCode::ShiftLeft
 }
 
 #[cfg(test)]
@@ -2160,5 +2382,98 @@ mod tests {
         mods.clear();
         mods.alt_left = true;
         assert!(mods.blocks_character_input(None));
+    }
+
+    #[test]
+    fn discovery_contexts_overlap_rules_and_no_escape_bound() {
+        let sub = [
+            ActionContext::DiscoveryTarget,
+            ActionContext::DiscoveryReview,
+            ActionContext::DiscoveryPreview,
+        ];
+        for ctx in sub {
+            assert!(ActionContext::Discovery.overlaps(ctx));
+            assert!(ctx.overlaps(ActionContext::Discovery));
+            assert!(ctx.overlaps(ActionContext::Everywhere));
+            assert!(ctx.overlaps(ctx));
+            assert!(!ctx.overlaps(ActionContext::World));
+            assert!(!ctx.overlaps(ActionContext::TextEntry));
+            assert!(!ctx.overlaps(ActionContext::WindowKeyboard));
+            for other in sub {
+                assert_eq!(ctx.overlaps(other), ctx == other);
+            }
+        }
+        assert!(!ActionContext::Discovery.overlaps(ActionContext::World));
+        assert!(!ActionContext::Discovery.overlaps(ActionContext::TextEntry));
+        assert!(ActionContext::Discovery.overlaps(ActionContext::Everywhere));
+
+        let bindings = ControlBindings::default();
+        for &action in Action::ALL {
+            if matches!(
+                action.context(),
+                ActionContext::Discovery
+                    | ActionContext::DiscoveryTarget
+                    | ActionContext::DiscoveryReview
+                    | ActionContext::DiscoveryPreview
+            ) {
+                for chord in bindings.chords(action) {
+                    assert_ne!(
+                        chord.input,
+                        Input::Key(KeyCode::Escape),
+                        "Discover action {action:?} must never bind Escape"
+                    );
+                }
+            }
+        }
+        assert!(bindings.conflicts().is_empty());
+    }
+
+    #[test]
+    fn ui_pointer_input_reports_secondary_and_middle_buttons() {
+        #[derive(Resource, Default)]
+        struct Snapshot {
+            sec_pressed: bool,
+            sec_just_pressed: bool,
+            sec_just_released: bool,
+            mid_pressed: bool,
+            mid_just_pressed: bool,
+            mid_just_released: bool,
+        }
+
+        fn sample(pointer: UiPointerInput, mut out: ResMut<Snapshot>) {
+            out.sec_pressed = pointer.secondary_pressed();
+            out.sec_just_pressed = pointer.secondary_just_pressed();
+            out.sec_just_released = pointer.secondary_just_released();
+            out.mid_pressed = pointer.middle_pressed();
+            out.mid_just_pressed = pointer.middle_just_pressed();
+            out.mid_just_released = pointer.middle_just_released();
+        }
+
+        let mut app = App::new();
+        init_test_ui_pointer(&mut app);
+        app.init_resource::<Snapshot>().add_systems(Update, sample);
+
+        test_ui_pointer_press_secondary(app.world_mut());
+        test_ui_pointer_press_middle(app.world_mut());
+        app.update();
+        {
+            let snap = app.world().resource::<Snapshot>();
+            assert!(snap.sec_pressed && snap.sec_just_pressed && !snap.sec_just_released);
+            assert!(snap.mid_pressed && snap.mid_just_pressed && !snap.mid_just_released);
+        }
+
+        test_ui_pointer_release_secondary(app.world_mut());
+        test_ui_pointer_release_middle(app.world_mut());
+        app.update();
+        {
+            let snap = app.world().resource::<Snapshot>();
+            assert!(!snap.sec_pressed && !snap.sec_just_pressed && snap.sec_just_released);
+            assert!(!snap.mid_pressed && !snap.mid_just_pressed && snap.mid_just_released);
+        }
+
+        test_ui_pointer_clear(app.world_mut());
+        app.update();
+        let snap = app.world().resource::<Snapshot>();
+        assert!(!snap.sec_pressed && !snap.mid_pressed);
     }
 }

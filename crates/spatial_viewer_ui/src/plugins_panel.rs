@@ -1706,6 +1706,7 @@ impl PluginsPanel {
             title: field.label.clone(),
             options: options.clone(),
             selected: self.effective(&plugin.id, field).as_text(),
+            disabled: Vec::new(),
         })
     }
 

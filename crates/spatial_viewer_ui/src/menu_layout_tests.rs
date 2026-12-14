@@ -91,14 +91,7 @@ const SCREENS: &[Screen] = &[
     Screen {
         name: "discover",
         panel: ViewerUiPanel::Discover,
-        footer: &[
-            Footer::Viewer(ViewerUiButton::Discover(
-                crate::discovery_panel::Action::Approve,
-            )),
-            Footer::Viewer(ViewerUiButton::Discover(
-                crate::discovery_panel::Action::Reject,
-            )),
-        ],
+        footer: &[],
     },
     Screen {
         name: "catalog options",
@@ -318,149 +311,6 @@ fn footer_keys_fit_their_panels_above_the_dock_in_a_small_window() {
 #[test]
 fn footer_keys_fit_their_panels_above_the_dock_in_a_large_window() {
     check_footers(UVec2::new(1440, 900));
-}
-
-#[test]
-fn discovery_review_and_actions_stay_visible_with_thirty_urls() {
-    use crate::discovery_panel::{self as discover, Action, Label, Panel, Thumbnail};
-    for size in [UVec2::new(1920, 1080), UVec2::new(960, 540)] {
-        let mut app = layout_app(size);
-        app.init_resource::<Panel>().add_systems(
-            Update,
-            (discover::display, discover::fit_thumbnail, mark_drawn),
-        );
-        let world = app.world_mut();
-        world.resource_mut::<PauseMenuState>().open_discovery();
-        assert_eq!(
-            world.resource::<PauseMenuState>().screen,
-            crate::PauseScreen::Discover
-        );
-        let mut panel = world.resource_mut::<Panel>();
-        panel.open_target("a".into());
-        panel.preview = Some(spatial_api::DiscoveryPreview {
-            preview_id: "preview".into(),
-            pools: vec![spatial_api::PoolPreview {
-                pool_id: "pool".into(),
-                resolved_urls: (0..30)
-                    .map(|i| format!("https://example.org/gallery/{i}"))
-                    .collect(),
-                disabled_reason: None,
-            }],
-        });
-        panel.item = Some(spatial_api::ReviewItem {
-            digest: "a".into(),
-            plugin_id: "p".into(),
-            source_url: format!("https://example.org/{}", "w".repeat(2048)),
-            width: 800,
-            height: 600,
-            format: "jpg".into(),
-            bytes: 100,
-            score: Some(spatial_api::CandidateScore {
-                match_score: 0.67,
-                delta: 0.11,
-                match_floor: Some(0.72),
-                near_duplicate_cosine: Some(0.999),
-                ..default()
-            }),
-            dhash: Some(0),
-            perceptual_duplicate: true,
-        });
-        panel.offer.semantic_target = true;
-        panel.offer.crawlers.push(spatial_api::CrawlerOffer {
-            generation: (1, 1),
-            plugin_id: "p".into(),
-            label: "Gallery".into(),
-        });
-        let editor = panel.target.as_mut().unwrap();
-        editor.visible = false;
-        editor.info = Some(default());
-        editor.summary = Some(spatial_api::TargetStateSummary {
-            recipe: spatial_api::TargetRecipe {
-                force: editor.force,
-                directions: editor.rows.clone(),
-                ..default()
-            },
-            ..default()
-        });
-        panel.shown = Some("a".into());
-        let image = world
-            .query_filtered::<Entity, With<Thumbnail>>()
-            .single(world)
-            .unwrap();
-        let mut node = world.get_mut::<Node>(image).unwrap();
-        node.display = Display::Flex;
-        node.aspect_ratio = Some(4. / 3.);
-        show(&mut app, ViewerUiPanel::Discover);
-        let world = app.world_mut();
-        let viewport = Rect::from_corners(
-            Vec2::ZERO,
-            Vec2::new(size.x as f32, hud_dock_rect(size.as_vec2()).min.y),
-        );
-        let frame = world.get::<ChildOf>(image).unwrap().parent();
-        let image_rect = rect(world, image);
-        assert!(
-            image_rect.height() > 64.
-                && image_rect.intersect(viewport) == image_rect
-                && image_rect.intersect(rect(world, frame)) == image_rect,
-            "{size}: {image_rect:?}, frame {:?}",
-            rect(world, frame)
-        );
-        let mut actions = 0;
-        for (entity, button) in world.query::<(Entity, &ViewerUiButton)>().iter(world) {
-            if matches!(
-                button,
-                ViewerUiButton::Discover(
-                    Action::Approve
-                        | Action::Reject
-                        | Action::Skip
-                        | Action::Undo
-                        | Action::Destination
-                )
-            ) {
-                let r = rect(world, entity);
-                assert!(
-                    r.height() >= MIN_KEY_HEIGHT
-                        && r.intersect(viewport) == r
-                        && r.min.y >= image_rect.max.y,
-                    "{size}: {r:?}"
-                );
-                actions += 1;
-            }
-        }
-        assert_eq!(actions, 5);
-        for (entity, label, text, info) in world
-            .query::<(Entity, &Label, &Text, &TextLayoutInfo)>()
-            .iter(world)
-        {
-            match label {
-                Label::Preview => {
-                    assert_eq!(text.matches("https://").count(), 5);
-                    assert!(text.ends_with("+25 more"));
-                }
-                Label::Item => {
-                    for word in [
-                        "Why this one",
-                        "Target drift",
-                        "Near duplicate",
-                        "dHash",
-                        "cosine",
-                    ] {
-                        assert!(text.contains(word));
-                    }
-                    let r = rect(world, entity);
-                    assert!(
-                        r.width() > 0.
-                            && info.size.y <= r.height() + 0.5
-                            && info.size.x <= r.width() + 0.5
-                            && r.intersect(viewport) == r,
-                        "{size}: {r:?}, {:?}",
-                        info.size
-                    );
-                }
-                _ => {}
-            }
-        }
-    }
 }
 
 #[test]
@@ -948,62 +798,2299 @@ fn mark_drawn(mut nodes: Query<(&Visibility, &mut InheritedVisibility), With<Nod
     }
 }
 
-#[test]
-fn discovery_target_workspace_fits_large_and_small_windows() {
-    use crate::discovery_panel::{self as discover, Action, Panel, TargetView};
-    for size in [UVec2::new(1920, 1080), UVec2::new(960, 540)] {
-        let mut app = layout_app(size);
-        app.init_resource::<Panel>()
-            .add_systems(Update, (discover::display, mark_drawn));
-        let w = app.world_mut();
-        w.resource_mut::<PauseMenuState>().open_discovery();
-        let mut panel = w.resource_mut::<Panel>();
-        panel.offer.semantic_target = true;
-        panel.offer.crawlers.push(spatial_api::CrawlerOffer {
-            generation: (1, 1),
-            plugin_id: "gallery".into(),
-            label: "Photos".into(),
-        });
-        panel.open_target("seed".into());
-        let t = panel.target.as_mut().unwrap();
-        t.info = Some(spatial_api::TargetSessionInfo {
+// ---------------------------------------------------------------------------
+// Discover & Semantic Target-Vector §14 headless UI layout & gating tests
+// ---------------------------------------------------------------------------
+
+mod discover_layout_tests {
+    use super::*;
+    use bevy::window::{PrimaryWindow, WindowResolution};
+    use spatial_api::{
+        CandidateScore, CrawlBudget, CrawlPool, CrawlUsage, CrawlerOffer, DiscoveryJob,
+        DiscoveryOffer, DisplayCoord, PoolRow, ReviewItem, ReviewOrder, SamplerOption,
+        SamplerState, SourceEntry, TargetAxes, TargetDisplay, TargetNeighbor, TargetRunRef,
+        TargetSessionInfo,
+    };
+
+    use crate::choice_control::{DiscoverComboState, MenuCombobox};
+    use crate::discovery_panel::math::{safe_rect, CameraSnapshot, POLE_ANCHOR_RADIUS};
+    use crate::discovery_panel::pools::{
+        PoolsAddDrawer, PoolsAddToggleButton, PoolsFooterAgainButton, PoolsFooterPrimaryButton,
+        PoolsFooterPrimaryLabel, PoolsFooterRankRow, PoolsFooterSummary, PoolsRightCol,
+        PoolsTrayRoot,
+    };
+    use crate::discovery_panel::preview::{
+        PreviewCompactScoreRow, PreviewOpenAppButton, PreviewOverlayRoot, PreviewRail,
+        PreviewSelectButton, PreviewWideScoreRow,
+    };
+    use crate::discovery_panel::review::{
+        ReviewFooterDiscardAllButton, ReviewFooterDiscardText, ReviewFooterHintText,
+        ReviewFooterPrimaryButton, ReviewFooterSelectedText, ReviewSortTrack, ReviewTileLine2Row,
+        ReviewTileSlot,
+    };
+    use crate::discovery_panel::target::{
+        TargetControlsColumn, TargetNoSeedView, TargetPoleOverlayButton, TargetStatusChip,
+        TargetTagOverlay, TargetViewportContainer, TargetViewportOverlayLayout,
+    };
+    use crate::discovery_panel::{
+        DiscoverActionBar, DiscoverBody, DiscoverHeaderTabs, DiscoverPanelPlugin,
+        DiscoverPrimaryCta, DiscoverReviewTabBadge, DiscoverTabSegment, DiscoverUndoStrip,
+        DiscoveryWorkspace, HeldDiscardState, Panel, ReviewTileSize, SceneSeedSelection,
+        TargetPhase,
+    };
+    use crate::hud_style::HudKey;
+    use crate::input_bindings::{ControlBindings, ControlInputState};
+    use crate::{update_pause_panels, ControlPanelState, SourcesForm, TextEntry};
+
+    fn discover_app(size: UVec2, scale_factor: f32) -> App {
+        let phys = UVec2::new(
+            (size.x as f32 * scale_factor).round() as u32,
+            (size.y as f32 * scale_factor).round() as u32,
+        );
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            AssetPlugin::default(),
+            InputPlugin,
+            TransformPlugin,
+            TextPlugin,
+            UiPlugin,
+        ))
+        .init_asset::<Shader>()
+        .init_asset::<Image>()
+        .init_asset::<TextureAtlasLayout>()
+        .add_plugins((
+            bevy::picking::PickingPlugin,
+            bevy::picking::InteractionPlugin,
+        ))
+        .add_plugins((
+            HudStylePlugin {
+                user_theme_path: None,
+            },
+            MenuStylePlugin,
+            DiscoverPanelPlugin,
+        ))
+        .init_resource::<crate::UiInputCapture>()
+        .init_resource::<PauseMenuState>()
+        .init_resource::<crate::RenderResolutionSettings>()
+        .init_resource::<crate::AudioSettings>()
+        .init_resource::<crate::TypingFocus>()
+        .init_resource::<ControlPanelState>()
+        .init_resource::<ControlBindings>()
+        .init_resource::<ControlInputState>()
+        .init_resource::<TextEntry>()
+        .init_resource::<MenuCombobox>()
+        .init_resource::<DiscoverComboState>()
+        .init_resource::<SourcesForm>()
+        .add_systems(
+            Update,
+            (update_pause_panels, crate::discovery_panel::display),
+        );
+
+        app.world_mut().spawn((
+            Window {
+                resolution: WindowResolution::new(phys.x, phys.y)
+                    .with_scale_factor_override(scale_factor),
+                ..default()
+            },
+            PrimaryWindow,
+        ));
+        app.world_mut().spawn((
+            Camera2d,
+            Camera {
+                computed: ComputedCameraValues {
+                    target_info: Some(RenderTargetInfo {
+                        physical_size: phys,
+                        scale_factor,
+                    }),
+                    ..default()
+                },
+                viewport: Some(Viewport {
+                    physical_size: phys,
+                    ..default()
+                }),
+                ..default()
+            },
+        ));
+        let mut commands = app.world_mut().commands();
+        commands
+            .spawn(Node {
+                width: Val::Percent(100.0),
+                height: Val::Percent(100.0),
+                ..default()
+            })
+            .with_children(|root| {
+                spawn_pause_overlay(root);
+                spawn_start_overlay(root);
+                crate::discovery_panel::spawn_entry(root);
+            });
+        app.world_mut().flush();
+        app
+    }
+
+    fn settle(app: &mut App) {
+        for _ in 0..5 {
+            app.update();
+        }
+    }
+
+    fn logical_rect(world: &World, entity: Entity) -> Rect {
+        let node = world.get::<ComputedNode>(entity).expect("laid out");
+        let inv = node.inverse_scale_factor();
+        let center = world
+            .get::<UiGlobalTransform>(entity)
+            .expect("placed")
+            .translation
+            * inv;
+        Rect::from_center_size(center, node.size() * inv)
+    }
+
+    fn approx_rect(a: Rect, b: Rect, tol: f32) -> bool {
+        (a.min.x - b.min.x).abs() <= tol
+            && (a.min.y - b.min.y).abs() <= tol
+            && (a.max.x - b.max.x).abs() <= tol
+            && (a.max.y - b.max.y).abs() <= tol
+    }
+
+    fn sample_offer(semantic: bool) -> DiscoveryOffer {
+        DiscoveryOffer {
+            crawlers: vec![CrawlerOffer {
+                generation: (1, 1),
+                plugin_id: "gallery".into(),
+                label: "Gallery".into(),
+            }],
+            semantic_target: semantic,
+            batch_commit: true,
+        }
+    }
+
+    fn sample_session(mixed: bool) -> TargetSessionInfo {
+        TargetSessionInfo {
+            target_id: "tgt-1".into(),
             frame_revision: 1,
-            space_label: "Images".into(),
-            ..default()
-        });
-        t.summary = Some(spatial_api::TargetStateSummary {
-            match_floor: Some(0.81),
-            ..default()
-        });
-        show(&mut app, ViewerUiPanel::Discover);
-        let w = app.world_mut();
-        let screen = Rect::from_corners(
-            Vec2::ZERO,
-            Vec2::new(size.x as f32, hud_dock_rect(size.as_vec2()).min.y),
-        );
-        let view = w
-            .query_filtered::<Entity, With<TargetView>>()
-            .single(w)
-            .unwrap();
-        let bounds = rect(w, view);
-        assert!(
-            bounds.height() > 90. && bounds.width() > 240. && bounds.intersect(screen) == bounds,
-            "{size}: {bounds:?}"
-        );
-        let mut visible = 0;
-        for (entity, button) in w.query::<(Entity, &ViewerUiButton)>().iter(w) {
-            if matches!(
-                button,
-                ViewerUiButton::Discover(Action::Add | Action::Review | Action::Neighbors)
-            ) {
-                let r = rect(w, entity);
-                assert!(
-                    r.height() >= MIN_KEY_HEIGHT && r.intersect(screen) == r,
-                    "{size}: {r:?}"
-                );
-                visible += 1;
+            target_revision: 2,
+            space_label: if mixed {
+                "Mixed timeline".into()
+            } else {
+                "Image space".into()
+            },
+            switch_to_image_space: mixed.then(|| "img-space".into()),
+            axes: TargetAxes {
+                sampler: "pca".into(),
+                x_neg: "dark".into(),
+                x_pos: "bright".into(),
+                y_neg: "minimal".into(),
+                y_pos: "busy".into(),
+                z_neg: "sketch".into(),
+                z_pos: "photo".into(),
+                titles: [
+                    "dark / bright".into(),
+                    "minimal / busy".into(),
+                    "sketch / photo".into(),
+                ],
+            },
+            mean_neighbor_angle: 0.35,
+            neighbors: vec![
+                TargetNeighbor {
+                    key: "nb-1.png".into(),
+                    position: [0.8, 0.4, 0.2],
+                    distance: 0.32,
+                },
+                TargetNeighbor {
+                    key: "nb-2.png".into(),
+                    position: [-0.5, 0.6, -0.3],
+                    distance: 0.48,
+                },
+            ],
+            samplers: vec![
+                SamplerOption {
+                    value: "pca".into(),
+                    label: "PCA".into(),
+                    state: SamplerState::Ready,
+                },
+                SamplerOption {
+                    value: "umap".into(),
+                    label: "UMAP".into(),
+                    state: SamplerState::NeedsFit,
+                },
+            ],
+            display: Some(TargetDisplay {
+                frame_revision: 1,
+                target_revision: 2,
+                resultant: DisplayCoord::Available([0.6, 0.5, 0.62]),
+                directions: vec![(1, DisplayCoord::Available([0.6, 0.5, 0.62]))],
+            }),
+            ..TargetSessionInfo::default()
+        }
+    }
+
+    fn sample_pool(id: &str, from_catalog: bool, enabled: bool, uses_query: bool) -> PoolRow {
+        PoolRow {
+            pool: CrawlPool {
+                entry: SourceEntry {
+                    entry_id: id.into(),
+                    plugin_id: "gallery".into(),
+                    config: Default::default(),
+                },
+                enabled,
+            },
+            from_catalog,
+            label: format!("Pool {id}"),
+            summary: if uses_query {
+                "Uses search query · up to 8 pages".into()
+            } else {
+                "Fixed gallery · up to 8 pages".into()
+            },
+            display_identity: format!("https://gallery.example/{id}/archive/page={{page}}"),
+            uses_query,
+            provider_available: true,
+        }
+    }
+
+    fn sample_review_items(count: usize, targeted: bool) -> Vec<ReviewItem> {
+        (0..count)
+            .map(|i| ReviewItem {
+                digest: format!("dig-{i:03}"),
+                source_url: format!("https://gallery.example/item/{i}"),
+                plugin_id: "gallery".into(),
+                width: 1920,
+                height: 1080,
+                format: "png".into(),
+                bytes: 2_500_000,
+                staged_seq: (count - i) as u64,
+                score: targeted.then(|| CandidateScore {
+                    target: TargetRunRef {
+                        target_id: "tgt-1".into(),
+                        revision: 2,
+                    },
+                    digest: format!("dig-{i:03}"),
+                    match_score: 0.92 - (i as f64) * 0.02,
+                    seed_match: 0.745,
+                    delta: 0.175 - (i as f64) * 0.02,
+                    movement: 0.25,
+                    target_drift: if i == 1 { 1.9 } else { 0.2 },
+                    match_floor: Some(0.5),
+                    near_duplicate_cosine: (i >= count.saturating_sub(2)).then_some(0.985),
+                    duplicate_key: None,
+                }),
+                dhash: Some(i as u64),
+                perceptual_duplicate: i == count.saturating_sub(1),
+            })
+            .collect()
+    }
+
+    fn active_primary_cta_rect(world: &mut World) -> Rect {
+        let mut q =
+            world.query_filtered::<(Entity, &Node, &ComputedNode), With<DiscoverPrimaryCta>>();
+        let mut shown = Vec::new();
+        for (e, _n, c) in q.iter(world) {
+            if c.size().x > 1.0 && c.size().y > 1.0 {
+                shown.push(e);
             }
         }
-        assert_eq!(visible, 3);
+        assert_eq!(
+            shown.len(),
+            1,
+            "expected exactly one visible DiscoverPrimaryCta, got {}",
+            shown.len()
+        );
+        logical_rect(world, shown[0])
+    }
+
+    #[test]
+    fn discover_shell_anchors_stay_identical_and_inside_menu_area_across_all_sizes_and_states() {
+        for size in [
+            UVec2::new(1920, 1080),
+            UVec2::new(1440, 900),
+            UVec2::new(960, 540),
+        ] {
+            let mut app = discover_app(size, 1.0);
+            app.world_mut()
+                .resource_mut::<PauseMenuState>()
+                .open_discovery();
+            {
+                let mut panel = app.world_mut().resource_mut::<Panel>();
+                panel.offer = sample_offer(true);
+                panel.pools.destinations = vec![
+                    "/home/user/Pictures/Keep".into(),
+                    "/home/user/Pictures/Ref".into(),
+                    "/home/user/Pictures/Inbox".into(),
+                ];
+                panel.pools.pools = vec![sample_pool("p1", false, true, true)];
+                panel.review.items = sample_review_items(6, true);
+                panel.review.total_pending = 6;
+                panel.pending = 6;
+            }
+            let dock_top = hud_dock_rect(size.as_vec2()).min.y;
+
+            let mut baseline_tabs: Option<Rect> = None;
+            let mut baseline_cta: Option<Rect> = None;
+
+            for state_name in [
+                "target_seeded",
+                "target_mixed",
+                "target_noseed_empty",
+                "target_noseed_selected",
+                "pools_idle",
+                "pools_running",
+                "review_idle",
+                "review_selected_and_held",
+            ] {
+                {
+                    let mut panel = app.world_mut().resource_mut::<Panel>();
+                    panel.review.held = None;
+                    panel.pools.job = None;
+                    match state_name {
+                        "target_seeded" => {
+                            panel.workspace = DiscoveryWorkspace::Target;
+                            panel.target.seed_key = Some("seed.png".into());
+                            panel
+                                .target
+                                .apply_session_info(sample_session(false), false);
+                            panel.target.set_live_direction([0.6, 0.5, 0.62]);
+                        }
+                        "target_mixed" => {
+                            panel.workspace = DiscoveryWorkspace::Target;
+                            panel.target.apply_session_info(sample_session(true), false);
+                        }
+                        "target_noseed_empty" => {
+                            panel.workspace = DiscoveryWorkspace::Target;
+                            panel.target.phase = TargetPhase::NoSeed;
+                            panel.target.session = None;
+                            panel.scene_selection = SceneSeedSelection::default();
+                        }
+                        "target_noseed_selected" => {
+                            panel.workspace = DiscoveryWorkspace::Target;
+                            panel.target.phase = TargetPhase::NoSeed;
+                            panel.scene_selection = SceneSeedSelection {
+                                selected_count: 1,
+                                point_key: Some("img-1".into()),
+                                display_name: "sunset.png".into(),
+                                eligible: true,
+                            };
+                        }
+                        "pools_idle" => {
+                            panel.workspace = DiscoveryWorkspace::Pools;
+                        }
+                        "pools_running" => {
+                            panel.workspace = DiscoveryWorkspace::Pools;
+                            panel.pools.job = Some(DiscoveryJob {
+                                task_id: "job-1".into(),
+                                usage: CrawlUsage {
+                                    pages: 3,
+                                    candidates: 40,
+                                    bytes: 8 * 1_048_576,
+                                },
+                                budget: CrawlBudget::default(),
+                                elapsed_ms: 4000,
+                                staged: 6,
+                                skipped: 2,
+                                message: "Fetching".into(),
+                                finished: false,
+                                cancelled: false,
+                                error: None,
+                                pools: vec![],
+                            });
+                        }
+                        "review_idle" => {
+                            panel.workspace = DiscoveryWorkspace::Review;
+                            panel.review.clear_selection();
+                        }
+                        "review_selected_and_held" => {
+                            panel.workspace = DiscoveryWorkspace::Review;
+                            panel.review.selected.insert("dig-000".into());
+                            panel.review.selected.insert("dig-001".into());
+                            panel.review.held = Some(HeldDiscardState {
+                                undo_token: "tok-1".into(),
+                                saved: 2,
+                                destination_id: "/home/user/Pictures/Keep".into(),
+                                discarded: 4,
+                                remaining_ms: 60_000,
+                                synced_at_secs: 0.0,
+                            });
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                settle(&mut app);
+
+                let world = app.world_mut();
+                let modal_entity = world
+                    .query_filtered::<(Entity, &ViewerUiPanel), With<Chassis>>()
+                    .iter(world)
+                    .find(|(_, p)| matches!(p, ViewerUiPanel::Discover))
+                    .map(|(e, _)| e)
+                    .expect("Discover chassis");
+                let modal_r = logical_rect(world, modal_entity);
+                assert!(
+                    modal_r.min.x >= -0.5
+                        && modal_r.min.y >= -0.5
+                        && modal_r.max.x <= size.x as f32 + 0.5
+                        && modal_r.max.y <= dock_top + 0.5,
+                    "{size} {state_name}: modal {modal_r:?} escapes menu area (dock_top={dock_top})"
+                );
+
+                let tabs_e = world
+                    .query_filtered::<Entity, With<DiscoverHeaderTabs>>()
+                    .single(world)
+                    .unwrap();
+                let tabs_r = logical_rect(world, tabs_e);
+                let cta_r = active_primary_cta_rect(world);
+
+                if let Some(ref base) = baseline_tabs {
+                    assert!(
+                        approx_rect(*base, tabs_r, 0.5),
+                        "{size} {state_name}: tabs drifted from {base:?} to {tabs_r:?}"
+                    );
+                } else {
+                    baseline_tabs = Some(tabs_r);
+                }
+                if let Some(ref base) = baseline_cta {
+                    assert!(
+                        approx_rect(*base, cta_r, 0.5),
+                        "{size} {state_name}: primary CTA drifted from {base:?} to {cta_r:?}"
+                    );
+                } else {
+                    baseline_cta = Some(cta_r);
+                }
+
+                // Undo strip must never overlap action bar or body when visible.
+                if state_name == "review_selected_and_held" {
+                    let body_e = world
+                        .query_filtered::<Entity, With<DiscoverBody>>()
+                        .single(world)
+                        .unwrap();
+                    let undo_e = world
+                        .query_filtered::<Entity, With<DiscoverUndoStrip>>()
+                        .single(world)
+                        .unwrap();
+                    let bar_e = world
+                        .query_filtered::<Entity, With<DiscoverActionBar>>()
+                        .single(world)
+                        .unwrap();
+                    let body_r = logical_rect(world, body_e);
+                    let undo_r = logical_rect(world, undo_e);
+                    let bar_r = logical_rect(world, bar_e);
+                    assert!(
+                        undo_r.height() >= 26.0,
+                        "{size}: undo strip collapsed {undo_r:?}"
+                    );
+                    assert!(
+                        undo_r.min.y >= body_r.max.y - 0.5 && undo_r.max.y <= bar_r.min.y + 0.5,
+                        "{size}: undo strip {undo_r:?} overlaps body {body_r:?} or action bar {bar_r:?}"
+                    );
+                }
+            }
+
+            // Verify persistent Undo strip remains visible in ALL 3 workspaces (§8.5).
+            for ws in [
+                DiscoveryWorkspace::Target,
+                DiscoveryWorkspace::Pools,
+                DiscoveryWorkspace::Review,
+            ] {
+                app.world_mut().resource_mut::<Panel>().workspace = ws;
+                settle(&mut app);
+                let world = app.world_mut();
+                let undo_node = world
+                    .query_filtered::<&Node, With<DiscoverUndoStrip>>()
+                    .single(world)
+                    .unwrap();
+                assert_eq!(
+                    undo_node.display,
+                    Display::Flex,
+                    "{size}: Undo strip must stay visible in workspace {ws:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn discover_target_overlays_never_overlap_and_track_1x_and_2x_scale_factor() {
+        for (size, sf) in [
+            (UVec2::new(1920, 1080), 1.0),
+            (UVec2::new(1440, 900), 1.0),
+            (UVec2::new(960, 540), 1.0),
+            (UVec2::new(1440, 900), 2.0),
+        ] {
+            let mut app = discover_app(size, sf);
+            app.world_mut()
+                .resource_mut::<PauseMenuState>()
+                .open_discovery();
+            {
+                let mut panel = app.world_mut().resource_mut::<Panel>();
+                panel.offer = sample_offer(true);
+                panel.workspace = DiscoveryWorkspace::Target;
+                panel.target.seed_key = Some("seed.png".into());
+                panel
+                    .target
+                    .apply_session_info(sample_session(false), false);
+                panel.target.set_live_direction([0.6, 0.5, 0.62]);
+                panel.target.force = 1.0; // Merged with handle -> TARGET tag hidden!
+            }
+            settle(&mut app);
+
+            let (vp_w, vp_h) = {
+                let (merged, tag_none, vp_sz) = {
+                    let layout = app.world().resource::<TargetViewportOverlayLayout>();
+                    (
+                        layout.reticle_merged,
+                        layout.target_tag_rect.is_none(),
+                        layout.viewport_size,
+                    )
+                };
+                assert!(
+                    merged && tag_none,
+                    "{size}@{sf}x: TARGET tag must hide when merged with handle"
+                );
+                let world = app.world_mut();
+                let tag_disp = world
+                    .query_filtered::<&Node, With<TargetTagOverlay>>()
+                    .single(world)
+                    .unwrap()
+                    .display;
+                assert_eq!(tag_disp, Display::None);
+                (vp_sz.x as f64, vp_sz.y as f64)
+            };
+            assert!(
+                vp_w >= 280.0 && vp_h >= 280.0,
+                "viewport too small: {vp_w}x{vp_h}"
+            );
+
+            // Increase force to 2.2 so reticle separates and TARGET tag appears!
+            app.world_mut().resource_mut::<Panel>().target.force = 2.2;
+            settle(&mut app);
+
+            let world = app.world_mut();
+            let layout = world.resource::<TargetViewportOverlayLayout>();
+            let safe = safe_rect(layout.viewport_size.x as f64, layout.viewport_size.y as f64);
+            let seed = layout.seed_rect.expect("seed rect");
+            let visible_poles: Vec<_> = layout.pole_rects.iter().flatten().copied().collect();
+            assert!(!visible_poles.is_empty(), "expected visible pole labels");
+
+            // Every pole label stays inside safe area, clear of seed and each other.
+            for (i, a) in visible_poles.iter().enumerate() {
+                assert!(
+                    a.x >= safe.x0 - 0.5
+                        && a.max_x() <= safe.x1 + 0.5
+                        && a.y >= safe.y0 - 0.5
+                        && a.max_y() <= safe.y1 + 0.5,
+                    "{size}@{sf}x: pole label {a:?} left safe area {safe:?}"
+                );
+                assert!(
+                    !a.hits(seed),
+                    "{size}@{sf}x: pole label {a:?} covers seed {seed:?}"
+                );
+                for &b in &visible_poles[i + 1..] {
+                    assert!(
+                        !a.hits(b),
+                        "{size}@{sf}x: pole labels overlap: {a:?} vs {b:?}"
+                    );
+                }
+            }
+
+            // TARGET tag, when shown, never overlaps seed or pole labels.
+            if let Some(tag) = layout.target_tag_rect {
+                assert!(!tag.hits(seed), "TARGET tag overlaps seed");
+                for &p in &visible_poles {
+                    assert!(!tag.hits(p), "TARGET tag overlaps pole label");
+                }
+            }
+
+            // Verify logical coordinate alignment of an unclamped pole at 1x and 2x scale factor!
+            let cam = CameraSnapshot::build(
+                world.resource::<Panel>().target.cam,
+                layout.viewport_size.x as f64,
+                layout.viewport_size.y as f64,
+            );
+            let vp_e = world
+                .query_filtered::<Entity, With<TargetViewportContainer>>()
+                .single(world)
+                .unwrap();
+            let vp_r = logical_rect(world, vp_e);
+            let status_e = world
+                .query_filtered::<Entity, With<TargetStatusChip>>()
+                .single(world)
+                .unwrap();
+            let status_r = logical_rect(world, status_e);
+            assert!(
+                status_r.min.x >= vp_r.min.x - 0.5 && status_r.max.x <= vp_r.max.x + 0.5,
+                "{size}@{sf}x: status chip {status_r:?} overflows viewport {vp_r:?}"
+            );
+
+            // Check rendered Bevy UI button rect vs computed logical pole rect within 0.5 px.
+            let mut pole_q = world.query::<(Entity, &TargetPoleOverlayButton, &Node)>();
+            let mut checked = 0usize;
+            for (e, btn, node) in pole_q.iter(world) {
+                if node.display == Display::Flex {
+                    let idx = btn.axis * 2 + usize::from(btn.positive);
+                    let expected = world.resource::<TargetViewportOverlayLayout>().pole_rects[idx]
+                        .expect("layout rect");
+                    let actual = logical_rect(world, e);
+                    let rel_x = actual.min.x - vp_r.min.x;
+                    let rel_y = actual.min.y - vp_r.min.y;
+                    assert!(
+                        (rel_x - expected.x as f32).abs() <= 0.5
+                            && (rel_y - expected.y as f32).abs() <= 0.5,
+                        "{size}@{sf}x: pole {idx} rendered at ({rel_x}, {rel_y}), expected ({}, {})",
+                        expected.x,
+                        expected.y
+                    );
+                    checked += 1;
+                }
+            }
+            assert!(
+                checked >= 4,
+                "{size}@{sf}x: expected >=4 visible pole buttons"
+            );
+            let _ = cam.project([POLE_ANCHOR_RADIUS, 0.0, 0.0]);
+        }
+    }
+
+    #[test]
+    fn discover_pools_zero_drawer_compact_order_mid_run_review_and_zero_end() {
+        let mut app = discover_app(UVec2::new(960, 540), 1.0);
+        app.world_mut()
+            .resource_mut::<PauseMenuState>()
+            .open_discovery();
+        {
+            let mut panel = app.world_mut().resource_mut::<Panel>();
+            panel.offer = sample_offer(true);
+            panel.workspace = DiscoveryWorkspace::Pools;
+            panel.pools.pools.clear();
+        }
+        settle(&mut app);
+
+        // 0 pools: drawer open automatically, Add/Close button hidden, summary = "Add a pool to start".
+        {
+            let world = app.world_mut();
+            let drawer = world
+                .query_filtered::<&Node, With<PoolsAddDrawer>>()
+                .single(world)
+                .unwrap();
+            assert_eq!(drawer.display, Display::Flex);
+            let add_btn = world
+                .query_filtered::<&Node, With<PoolsAddToggleButton>>()
+                .single(world)
+                .unwrap();
+            assert_eq!(add_btn.display, Display::None);
+            let sum = world
+                .query_filtered::<&Text, With<PoolsFooterSummary>>()
+                .single(world)
+                .unwrap();
+            assert_eq!(sum.0, "Add a pool to start");
+
+            // Compact 960x540: Pools tray sits ABOVE Search/Run right column!
+            let pools_e = world
+                .query_filtered::<Entity, With<PoolsTrayRoot>>()
+                .single(world)
+                .unwrap();
+            let right_e = world
+                .query_filtered::<Entity, With<PoolsRightCol>>()
+                .single(world)
+                .unwrap();
+            let pr = logical_rect(world, pools_e);
+            let rr = logical_rect(world, right_e);
+            assert!(
+                pr.max.y <= rr.min.y + 1.0,
+                "compact Pools tray {pr:?} must be above Search & Run {rr:?}"
+            );
+        }
+
+        // Unticked catalog-only pool -> summary = "Tick one below or add a pool".
+        app.world_mut().resource_mut::<Panel>().pools.pools =
+            vec![sample_pool("cat-1", true, false, false)];
+        settle(&mut app);
+        {
+            let world = app.world_mut();
+            let sum = world
+                .query_filtered::<&Text, With<PoolsFooterSummary>>()
+                .single(world)
+                .unwrap();
+            assert_eq!(sum.0, "Tick one below or add a pool");
+        }
+
+        // Mid-run with N=12 pending -> Review 12 -> enabled and matches tab badge!
+        {
+            let mut panel = app.world_mut().resource_mut::<Panel>();
+            panel.pools.pools = vec![sample_pool("p1", false, true, false)];
+            panel.pending = 12;
+            panel.review.total_pending = 12;
+            panel.pools.job = Some(DiscoveryJob {
+                task_id: "j1".into(),
+                usage: CrawlUsage::default(),
+                budget: CrawlBudget::default(),
+                elapsed_ms: 2000,
+                staged: 12,
+                skipped: 0,
+                message: "Running".into(),
+                finished: false,
+                cancelled: false,
+                error: None,
+                pools: vec![],
+            });
+        }
+        settle(&mut app);
+        {
+            let world = app.world_mut();
+            let cta_disabled = world
+                .query_filtered::<&HudKey, With<PoolsFooterPrimaryButton>>()
+                .single(world)
+                .unwrap()
+                .disabled;
+            let cta_lbl = world
+                .query_filtered::<&Text, With<PoolsFooterPrimaryLabel>>()
+                .single(world)
+                .unwrap()
+                .0
+                .clone();
+            let badge = world
+                .query_filtered::<&Text, With<DiscoverReviewTabBadge>>()
+                .single(world)
+                .unwrap()
+                .0
+                .clone();
+            assert!(!cta_disabled, "Review N -> must be enabled mid-run");
+            assert_eq!(cta_lbl, "Review 12 \u{2192}");
+            assert_eq!(badge, "12");
+        }
+
+        // Run ends with N=0 -> offers ONLY "Search again" (secondary Search again button hidden).
+        {
+            let mut panel = app.world_mut().resource_mut::<Panel>();
+            panel.pending = 0;
+            panel.review.total_pending = 0;
+            panel.pools.job.as_mut().unwrap().finished = true;
+            panel.pools.job.as_mut().unwrap().staged = 0;
+        }
+        settle(&mut app);
+        {
+            let world = app.world_mut();
+            let again_disp = world
+                .query_filtered::<&Node, With<PoolsFooterAgainButton>>()
+                .single(world)
+                .unwrap()
+                .display;
+            let cta_lbl = world
+                .query_filtered::<&Text, With<PoolsFooterPrimaryLabel>>()
+                .single(world)
+                .unwrap()
+                .0
+                .clone();
+            assert_eq!(again_disp, Display::None);
+            assert_eq!(cta_lbl, "Search again");
+        }
+    }
+
+    #[test]
+    fn discover_review_captions_counts_selection_and_preview_at_all_sizes() {
+        for size in [
+            UVec2::new(1920, 1080),
+            UVec2::new(1440, 900),
+            UVec2::new(960, 540),
+        ] {
+            let mut app = discover_app(size, 1.0);
+            app.world_mut()
+                .resource_mut::<PauseMenuState>()
+                .open_discovery();
+            {
+                let mut panel = app.world_mut().resource_mut::<Panel>();
+                panel.offer = sample_offer(true);
+                panel.workspace = DiscoveryWorkspace::Review;
+                panel.pools.destinations = vec![
+                    "/mnt/data/very/long/path/collections/curated_keepers".into(),
+                    "/mnt/data/very/long/path/collections/reference".into(),
+                    "/mnt/data/very/long/path/collections/inbox".into(),
+                ];
+                panel.review.items = sample_review_items(8, true);
+                panel.review.total_pending = 8;
+                panel.pending = 8;
+                panel.review.order = ReviewOrder::BestMatch;
+                // Default-reject: everything starts unselected.
+                assert!(panel.review.selected.is_empty());
+            }
+
+            // Check S, M, L tile cells fit cleanly inside their tile bounds.
+            for tile_size in [
+                ReviewTileSize::Small,
+                ReviewTileSize::Medium,
+                ReviewTileSize::Large,
+            ] {
+                app.world_mut().resource_mut::<Panel>().review.tile_size = tile_size;
+                settle(&mut app);
+                let world = app.world_mut();
+                let mut slots = world.query::<(Entity, &ReviewTileSlot, &Node)>();
+                let mut visible_tiles = 0usize;
+                for (e, slot, node) in slots.iter(world) {
+                    if node.display == Display::Flex && !slot.digest.is_empty() {
+                        let r = logical_rect(world, e);
+                        assert!(
+                            r.width() >= 110.0 && r.height() >= 130.0,
+                            "{size} {tile_size:?}: tile rect collapsed {r:?}"
+                        );
+                        visible_tiles += 1;
+                    }
+                }
+                assert!(
+                    visible_tiles > 0,
+                    "{size} {tile_size:?}: no review tiles rendered"
+                );
+            }
+
+            // Action bar counts never clip / overlap buttons across 0-selected, hidden-dups, and armed discard.
+            for mode in ["none", "selected_hidden_dups", "armed_discard"] {
+                {
+                    let mut panel = app.world_mut().resource_mut::<Panel>();
+                    match mode {
+                        "none" => {
+                            panel.review.clear_selection();
+                            panel.review.hide_near_duplicates = false;
+                            panel.review.discard_armed_until = None;
+                        }
+                        "selected_hidden_dups" => {
+                            panel.review.selected.insert("dig-000".into());
+                            panel.review.selected.insert("dig-007".into()); // hidden dup!
+                            panel.review.hide_near_duplicates = true;
+                            panel.review.discard_armed_until = None;
+                        }
+                        "armed_discard" => {
+                            panel.review.discard_armed_until = Some(10.0);
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                settle(&mut app);
+                let world = app.world_mut();
+                let bar_e = world
+                    .query_filtered::<Entity, With<DiscoverActionBar>>()
+                    .single(world)
+                    .unwrap();
+                let bar_r = logical_rect(world, bar_e);
+                let disc_btn_e = world
+                    .query_filtered::<Entity, With<ReviewFooterDiscardAllButton>>()
+                    .single(world)
+                    .unwrap();
+                let disc_btn_r = logical_rect(world, disc_btn_e);
+                let cta_e = world
+                    .query_filtered::<Entity, With<ReviewFooterPrimaryButton>>()
+                    .single(world)
+                    .unwrap();
+                let cta_r = logical_rect(world, cta_e);
+
+                assert!(
+                    disc_btn_r.max.x <= cta_r.min.x + 0.5 && cta_r.max.x <= bar_r.max.x + 0.5,
+                    "{size} {mode}: footer right keys overflowed bar {bar_r:?}"
+                );
+                if mode == "none" {
+                    let hint_e = world
+                        .query_filtered::<Entity, With<ReviewFooterHintText>>()
+                        .single(world)
+                        .unwrap();
+                    let hint_r = logical_rect(world, hint_e);
+                    assert!(
+                        hint_r.max.x <= disc_btn_r.min.x + 1.0,
+                        "{size} {mode}: hint {hint_r:?} collided with Discard button {disc_btn_r:?}"
+                    );
+                } else {
+                    let sel_e = world
+                        .query_filtered::<Entity, With<ReviewFooterSelectedText>>()
+                        .single(world)
+                        .unwrap();
+                    let dis_e = world
+                        .query_filtered::<Entity, With<ReviewFooterDiscardText>>()
+                        .single(world)
+                        .unwrap();
+                    let sel_r = logical_rect(world, sel_e);
+                    let dis_r = logical_rect(world, dis_e);
+                    assert!(
+                        sel_r.max.x <= dis_r.min.x + 1.0 && dis_r.max.x <= disc_btn_r.min.x + 1.0,
+                        "{size} {mode}: counts {sel_r:?}/{dis_r:?} collided with Discard {disc_btn_r:?}"
+                    );
+                }
+            }
+
+            // Open In-Modal Preview: pinned keys stay inside rail, compact score is 1-line,
+            // and Escape closes preview WITHOUT clearing selection!
+            app.world_mut()
+                .resource_mut::<Panel>()
+                .review
+                .preview_digest = Some("dig-000".into());
+            settle(&mut app);
+            {
+                let world = app.world_mut();
+                let overlay_n = world
+                    .query_filtered::<&Node, With<PreviewOverlayRoot>>()
+                    .single(world)
+                    .unwrap();
+                assert_eq!(overlay_n.display, Display::Flex);
+
+                let rail_e = world
+                    .query_filtered::<Entity, With<PreviewRail>>()
+                    .single(world)
+                    .unwrap();
+                let rail_r = logical_rect(world, rail_e);
+                let sel_btn_e = world
+                    .query_filtered::<Entity, With<PreviewSelectButton>>()
+                    .single(world)
+                    .unwrap();
+                let open_btn_e = world
+                    .query_filtered::<Entity, With<PreviewOpenAppButton>>()
+                    .single(world)
+                    .unwrap();
+                let sel_btn_r = logical_rect(world, sel_btn_e);
+                let open_btn_r = logical_rect(world, open_btn_e);
+                for (name, r) in [("Select", sel_btn_r), ("Open", open_btn_r)] {
+                    assert!(
+                        r.height() >= 25.5
+                            && r.min.x >= rail_r.min.x - 0.5
+                            && r.max.x <= rail_r.max.x + 0.5
+                            && r.max.y <= rail_r.max.y + 0.5,
+                        "{size}: preview pinned {name} key {r:?} spilled out of rail {rail_r:?}"
+                    );
+                }
+
+                let compact_row = world
+                    .query_filtered::<&Node, With<PreviewCompactScoreRow>>()
+                    .single(world)
+                    .unwrap()
+                    .display;
+                let wide_row = world
+                    .query_filtered::<&Node, With<PreviewWideScoreRow>>()
+                    .single(world)
+                    .unwrap()
+                    .display;
+                if size.x <= 1180 {
+                    assert_eq!(compact_row, Display::Flex);
+                    assert_eq!(wide_row, Display::None);
+                } else {
+                    assert_eq!(compact_row, Display::None);
+                    assert_eq!(wide_row, Display::Flex);
+                }
+            }
+
+            // Escape closes preview, selection survives; clear_selection (Ctrl+Shift+A) clears it.
+            {
+                let mut panel = app.world_mut().resource_mut::<Panel>();
+                assert!(panel.dismiss_preview_on_escape());
+                assert!(
+                    !panel.review.selected.is_empty(),
+                    "Escape must never clear selection"
+                );
+                panel.review.clear_selection();
+                assert!(panel.review.selected.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn discover_capability_gating_matches_all_four_section_9_rows() {
+        let mut app = discover_app(UVec2::new(1440, 900), 1.0);
+
+        // Row 1: no crawlers -> catalog Discover entry hidden.
+        app.world_mut().resource_mut::<Panel>().offer = DiscoveryOffer::default();
+        settle(&mut app);
+        {
+            let world = app.world_mut();
+            let entry_node = world
+                .query::<(&Node, &ViewerUiButton)>()
+                .iter(world)
+                .find(|(_, b)| matches!(b, ViewerUiButton::Discover(_)))
+                .map(|(n, _)| n.display)
+                .unwrap();
+            assert_eq!(entry_node, Display::None);
+        }
+
+        // Row 2: crawlers present, semantic_target = false -> Target tab, Rank toggle, Sort, tile Line 2 all hidden.
+        app.world_mut()
+            .resource_mut::<PauseMenuState>()
+            .open_discovery();
+        {
+            let mut panel = app.world_mut().resource_mut::<Panel>();
+            panel.offer = sample_offer(false);
+            panel.workspace = DiscoveryWorkspace::Pools;
+            panel.review.items = sample_review_items(4, false);
+            panel.review.total_pending = 4;
+        }
+        settle(&mut app);
+        {
+            let world = app.world_mut();
+            let entry_node = world
+                .query::<(&Node, &ViewerUiButton)>()
+                .iter(world)
+                .find(|(_, b)| matches!(b, ViewerUiButton::Discover(_)))
+                .map(|(n, _)| n.display)
+                .unwrap();
+            assert_eq!(entry_node, Display::Flex);
+            for (seg, node) in world.query::<(&DiscoverTabSegment, &Node)>().iter(world) {
+                if seg.0 == DiscoveryWorkspace::Target {
+                    assert_eq!(
+                        node.display,
+                        Display::None,
+                        "Target tab must hide without semantic_target"
+                    );
+                } else {
+                    assert_eq!(node.display, Display::Flex);
+                }
+            }
+            let rank_row = world
+                .query_filtered::<&Node, With<PoolsFooterRankRow>>()
+                .single(world)
+                .unwrap();
+            assert_eq!(rank_row.display, Display::None);
+        }
+        app.world_mut().resource_mut::<Panel>().workspace = DiscoveryWorkspace::Review;
+        settle(&mut app);
+        {
+            let world = app.world_mut();
+            let sort_track = world
+                .query_filtered::<&Node, With<ReviewSortTrack>>()
+                .single(world)
+                .unwrap();
+            assert_eq!(sort_track.display, Display::None);
+            for node in world
+                .query_filtered::<&Node, With<ReviewTileLine2Row>>()
+                .iter(world)
+            {
+                assert_eq!(
+                    node.display,
+                    Display::None,
+                    "untargeted tiles must omit match line 2"
+                );
+            }
+        }
+
+        // Row 3: crawlers + semantic_target, no seed -> Target tab & NoSeed view visible.
+        {
+            let mut panel = app.world_mut().resource_mut::<Panel>();
+            panel.offer = sample_offer(true);
+            panel.workspace = DiscoveryWorkspace::Target;
+            panel.target.phase = TargetPhase::NoSeed;
+            panel.target.session = None;
+        }
+        settle(&mut app);
+        {
+            let world = app.world_mut();
+            let no_seed = world
+                .query_filtered::<&Node, With<TargetNoSeedView>>()
+                .single(world)
+                .unwrap()
+                .display;
+            let vp = world
+                .query_filtered::<&Node, With<TargetViewportContainer>>()
+                .single(world)
+                .unwrap()
+                .display;
+            assert_eq!(no_seed, Display::Flex);
+            assert_eq!(vp, Display::None);
+        }
+
+        // Row 4: crawlers + semantic_target + seeded -> Target viewport & controls visible, NoSeed hidden.
+        {
+            let mut panel = app.world_mut().resource_mut::<Panel>();
+            panel.target.seed_key = Some("seed.png".into());
+            panel
+                .target
+                .apply_session_info(sample_session(false), false);
+        }
+        settle(&mut app);
+        {
+            let world = app.world_mut();
+            let no_seed = world
+                .query_filtered::<&Node, With<TargetNoSeedView>>()
+                .single(world)
+                .unwrap()
+                .display;
+            let vp = world
+                .query_filtered::<&Node, With<TargetViewportContainer>>()
+                .single(world)
+                .unwrap()
+                .display;
+            let ctl = world
+                .query_filtered::<&Node, With<TargetControlsColumn>>()
+                .single(world)
+                .unwrap()
+                .display;
+            assert_eq!(no_seed, Display::None);
+            assert_eq!(vp, Display::Flex);
+            assert_eq!(ctl, Display::Flex);
+        }
+    }
+
+    // ---------------- REVIEW REPROS ----------------
+    fn rv_app(size: UVec2) -> App {
+        let mut app = discover_app(size, 1.0);
+        app.add_systems(PostUpdate, super::mark_drawn);
+        app.world_mut()
+            .resource_mut::<PauseMenuState>()
+            .open_discovery();
+        let w = app.world_mut();
+        let all: Vec<Entity> = w
+            .query::<(Entity, &ViewerUiPanel)>()
+            .iter(w)
+            .filter(|(_, p)| matches!(p, ViewerUiPanel::StartOverlay))
+            .map(|(e, _)| e)
+            .collect();
+        for e in all {
+            w.despawn(e);
+        }
+        app
+    }
+
+    fn rv_review(size: UVec2, n: usize) -> App {
+        let mut app = rv_app(size);
+        {
+            let mut p = app.world_mut().resource_mut::<Panel>();
+            p.offer = sample_offer(true);
+            p.workspace = DiscoveryWorkspace::Review;
+            p.pools.destinations = vec!["/d/landscapes".into()];
+            p.review.items = sample_review_items(n, true);
+            p.review.total_pending = n as u32;
+        }
+        settle(&mut app);
+        app.world_mut().resource_mut::<Panel>().actions.clear();
+        app
+    }
+
+    /// One physical click: press, hold `frames` frames at ~60 Hz, release.
+    fn rv_click(app: &mut App, e: Entity, frames: usize) {
+        use bevy::input::{mouse::MouseButtonInput, ButtonState};
+        let c = logical_rect(app.world(), e).center();
+        let win = {
+            let w = app.world_mut();
+            let mut q = w.query_filtered::<(Entity, &mut Window), With<PrimaryWindow>>();
+            let (we, mut window) = q.single_mut(w).unwrap();
+            window.set_cursor_position(Some(c));
+            we
+        };
+        app.update();
+        app.world_mut().write_message(MouseButtonInput {
+            button: MouseButton::Left,
+            state: ButtonState::Pressed,
+            window: win,
+        });
+        for _ in 0..frames {
+            std::thread::sleep(std::time::Duration::from_millis(16));
+            app.update();
+        }
+        app.world_mut().write_message(MouseButtonInput {
+            button: MouseButton::Left,
+            state: ButtonState::Released,
+            window: win,
+        });
+        app.update();
+        app.update();
+    }
+
+    fn rv_one<T: Component>(app: &mut App) -> Entity {
+        let w = app.world_mut();
+        w.query_filtered::<Entity, With<T>>().single(w).unwrap()
+    }
+
+    #[test]
+    fn rv_one_discard_all_click_must_only_arm() {
+        let mut app = rv_review(UVec2::new(1440, 900), 8);
+        let b = rv_one::<ReviewFooterDiscardAllButton>(&mut app);
+        rv_click(&mut app, b, 6);
+        let p = app.world().resource::<Panel>();
+        let commits: Vec<_> = p
+            .actions
+            .iter()
+            .filter(|a| format!("{a:?}").starts_with("Commit"))
+            .collect();
+        assert!(commits.is_empty(), "ONE click committed: {commits:?}");
+        assert!(p.review.discard_armed_until.is_some());
+    }
+
+    #[test]
+    fn rv_one_tile_click_selects_and_does_not_open_preview() {
+        for frames in [1usize, 2, 5, 6] {
+            let mut app = rv_review(UVec2::new(1440, 900), 8);
+            let e = {
+                let w = app.world_mut();
+                w.query::<(Entity, &ReviewTileSlot)>()
+                    .iter(w)
+                    .find(|(_, s)| s.digest == "dig-000")
+                    .unwrap()
+                    .0
+            };
+            rv_click(&mut app, e, frames);
+            let p = app.world().resource::<Panel>();
+            assert!(
+                p.review.preview_digest.is_none() && p.review.selected.contains("dig-000"),
+                "held {frames} frames: selected={:?} preview={:?}",
+                p.review.selected,
+                p.review.preview_digest
+            );
+        }
+    }
+
+    #[test]
+    fn rv_open_page_click_opens_one_tab() {
+        let mut app = rv_review(UVec2::new(1440, 900), 8);
+        app.world_mut()
+            .resource_mut::<Panel>()
+            .review
+            .preview_digest = Some("dig-000".into());
+        settle(&mut app);
+        app.world_mut().resource_mut::<Panel>().actions.clear();
+        let b = rv_one::<crate::discovery_panel::preview::PreviewOpenPageButton>(&mut app);
+        rv_click(&mut app, b, 6);
+        let n = app
+            .world()
+            .resource::<Panel>()
+            .actions
+            .iter()
+            .filter(|a| {
+                matches!(
+                    a,
+                    crate::discovery_panel::DiscoveryUiAction::OpenSourcePage { .. }
+                )
+            })
+            .count();
+        assert_eq!(n, 1, "browser tabs opened by one click");
+    }
+
+    #[test]
+    fn rv_start_search_click_starts_one_job() {
+        let mut app = rv_app(UVec2::new(1440, 900));
+        {
+            let mut p = app.world_mut().resource_mut::<Panel>();
+            p.offer = sample_offer(false);
+            p.workspace = DiscoveryWorkspace::Pools;
+            p.pools.pools = vec![sample_pool("a", false, true, false)];
+            p.pools.preview = Some(spatial_api::DiscoveryPreview {
+                preview_id: "prev-1".into(),
+                pools: Vec::new(),
+            });
+            p.pools.preview_key = Some(crate::discovery_panel::PreviewKey {
+                target: None,
+                query: String::new(),
+                pool_ids: vec!["a".into()],
+                pool_revision: 0,
+            });
+        }
+        settle(&mut app);
+        app.world_mut().resource_mut::<Panel>().actions.clear();
+        let b = rv_one::<PoolsFooterPrimaryButton>(&mut app);
+        rv_click(&mut app, b, 6);
+        let n = app
+            .world()
+            .resource::<Panel>()
+            .actions
+            .iter()
+            .filter(|a| {
+                matches!(
+                    a,
+                    crate::discovery_panel::DiscoveryUiAction::StartSearch { .. }
+                )
+            })
+            .count();
+        assert_eq!(n, 1, "StartSearch requests from one click");
+    }
+
+    fn rv_image(app: &mut App, w: u32, h: u32) -> Handle<Image> {
+        use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+        app.world_mut()
+            .resource_mut::<Assets<Image>>()
+            .add(Image::new_fill(
+                Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                TextureDimension::D2,
+                &[0, 0, 0, 255],
+                TextureFormat::Rgba8UnormSrgb,
+                Default::default(),
+            ))
+    }
+
+    #[test]
+    fn rv_images_keep_aspect() {
+        use crate::discovery_panel::{
+            pools::RunLatestCellImage, preview::PreviewStageImage, review::ReviewTileThumbImage,
+            PreviewTextureBank,
+        };
+        let mut bad = vec![];
+        for (iw, ih) in [
+            (384u32, 128u32),
+            (128, 384),
+            (256, 256),
+            (3000, 1000),
+            (1000, 3000),
+            (100, 60),
+        ] {
+            let mut app = rv_review(UVec2::new(1440, 900), 8);
+            let h = rv_image(&mut app, iw, ih);
+            {
+                let mut b = app.world_mut().resource_mut::<PreviewTextureBank>();
+                for k in [256, 384, 448] {
+                    b.thumbnails.insert(("dig-000".into(), k), h.clone());
+                }
+                b.originals.insert("dig-000".into(), h.clone());
+            }
+            settle(&mut app);
+            let want = iw as f32 / ih as f32;
+            let w = app.world_mut();
+            let mut q = w.query::<(&ReviewTileThumbImage, &ImageNode, &ComputedNode)>();
+            for (_t, i, c) in q.iter(w) {
+                if i.image == h {
+                    let s = c.size();
+                    if s.y <= 0.0 || (s.x / s.y / want - 1.0).abs() > 0.03 {
+                        bad.push(format!("tile {iw}x{ih} -> {s:?}"));
+                    }
+                }
+            }
+            app.world_mut()
+                .resource_mut::<Panel>()
+                .review
+                .preview_digest = Some("dig-000".into());
+            settle(&mut app);
+            let w = app.world_mut();
+            let s = w
+                .query_filtered::<&ComputedNode, With<PreviewStageImage>>()
+                .single(w)
+                .unwrap()
+                .size();
+            if s.y <= 0.0 || (s.x / s.y / want - 1.0).abs() > 0.03 {
+                bad.push(format!("stage {iw}x{ih} -> {s:?}"));
+            }
+            let items = sample_review_items(1, true);
+            {
+                let mut p = app.world_mut().resource_mut::<Panel>();
+                p.review.preview_digest = None;
+                p.workspace = DiscoveryWorkspace::Pools;
+                p.pools.latest_staged = items;
+            }
+            settle(&mut app);
+            let w = app.world_mut();
+            let mut q = w.query::<(&RunLatestCellImage, &ComputedNode)>();
+            for (c0, c) in q.iter(w) {
+                if c0.0 == 0 {
+                    let s = c.size();
+                    if s.y <= 0.0 || (s.x / s.y / want - 1.0).abs() > 0.03 {
+                        bad.push(format!("strip {iw}x{ih} -> {s:?}"));
+                    }
+                }
+            }
+        }
+        assert!(bad.is_empty(), "stretched: {bad:#?}");
+    }
+
+    #[test]
+    fn rv_failed_thumbnail_must_not_show_another_items_picture() {
+        use crate::discovery_panel::{
+            pools::RunLatestCellImage, preview::PreviewStageImage, review::ReviewTileThumbImage,
+            PreviewTextureBank,
+        };
+        let mut app = rv_review(UVec2::new(1440, 900), 8);
+        let h = rv_image(&mut app, 256, 256);
+        for k in [256, 384, 448] {
+            let mut b = app.world_mut().resource_mut::<PreviewTextureBank>();
+            b.thumbnails.insert(("dig-000".into(), k), h.clone());
+            b.failed_thumbnails.insert(("dig-001".into(), k));
+        }
+        settle(&mut app);
+        // Preview dig-000 -> shows h, then step to dig-001 (missing texture) -> must clear h!
+        app.world_mut()
+            .resource_mut::<Panel>()
+            .review
+            .preview_digest = Some("dig-000".into());
+        settle(&mut app);
+        app.world_mut()
+            .resource_mut::<Panel>()
+            .review
+            .preview_digest = Some("dig-001".into());
+        settle(&mut app);
+        {
+            let w = app.world_mut();
+            let stage_img = w
+                .query_filtered::<&ImageNode, With<PreviewStageImage>>()
+                .single(w)
+                .unwrap();
+            assert_ne!(
+                stage_img.image, h,
+                "preview stage displays dig-000's picture for dig-001"
+            );
+        }
+        // dig-000 leaves (saved); dig-001 slides into its slot, and its thumbnail failed.
+        {
+            let mut p = app.world_mut().resource_mut::<Panel>();
+            p.review.preview_digest = None;
+            p.review.items.remove(0);
+        }
+        settle(&mut app);
+        let w = app.world_mut();
+        let (r, c) = {
+            let mut q = w.query::<&ReviewTileSlot>();
+            let s = q.iter(w).find(|s| s.digest == "dig-001").unwrap();
+            (s.row, s.col)
+        };
+        let mut q = w.query::<(&ReviewTileThumbImage, &ImageNode)>();
+        let shown = q
+            .iter(w)
+            .find(|(t, _)| t.0 == r && t.1 == c)
+            .unwrap()
+            .1
+            .image
+            .clone();
+        assert_ne!(shown, h, "tile dig-001 displays dig-000's picture");
+
+        // Latest staged strip cell 0: dig-000 then replaced by dig-001 -> must clear h!
+        let two = sample_review_items(2, true);
+        {
+            let mut p = app.world_mut().resource_mut::<Panel>();
+            p.workspace = DiscoveryWorkspace::Pools;
+            p.pools.latest_staged = vec![two[0].clone()];
+        }
+        settle(&mut app);
+        {
+            let mut p = app.world_mut().resource_mut::<Panel>();
+            p.pools.latest_staged = vec![two[1].clone()];
+        }
+        settle(&mut app);
+        let w = app.world_mut();
+        let mut q = w.query::<(&RunLatestCellImage, &ImageNode)>();
+        let strip_img = q.iter(w).find(|(c, _)| c.0 == 0).unwrap().1.image.clone();
+        assert_ne!(
+            strip_img, h,
+            "latest staged cell 0 displays dig-000's picture"
+        );
+    }
+
+    #[test]
+    fn rv_escape_on_pole_restores_accepted_text() {
+        use crate::TextEntryTarget;
+        let mut app = rv_app(UVec2::new(1440, 900));
+        {
+            let mut p = app.world_mut().resource_mut::<Panel>();
+            p.offer = sample_offer(true);
+            p.workspace = DiscoveryWorkspace::Target;
+            p.target.seed_key = Some("seed.png".into());
+            p.target.apply_session_info(sample_session(false), false);
+        }
+        settle(&mut app);
+        {
+            let mut t = app.world_mut().resource_mut::<TextEntry>();
+            t.begin(TextEntryTarget::TargetPole(0), "dark");
+            t.paste("XYZ");
+        }
+        app.update();
+        app.world_mut().resource_mut::<TextEntry>().cancel(); // what toggle_pause_menu does on Escape
+        settle(&mut app);
+        let d = app.world().resource::<Panel>().target.pole_drafts[0].clone();
+        assert!(!d.is_pending(), "Escape left a live draft: {d:?}");
+    }
+
+    #[test]
+    fn rv_typed_pole_survives_clicking_a_sampler() {
+        use crate::discovery_panel::DiscoveryUiAction as A;
+        let mut p = Panel {
+            offer: sample_offer(true),
+            ..Default::default()
+        };
+        p.target.seed_key = Some("seed.png".into());
+        p.target.apply_session_info(sample_session(false), false);
+        p.target.pole_drafts[0].mark_draft("moonlit"); // edit in flight (sent on blur)
+        crate::discovery_panel::target::request_sampler_change(&mut p, "umap");
+        let Some(A::UpdateTargetAxes { axes, .. }) = p.actions.back() else {
+            panic!("{:?}", p.actions)
+        };
+        assert_eq!(
+            axes.x_neg, "moonlit",
+            "sampler change drops the in-flight pole text"
+        );
+    }
+
+    #[test]
+    fn rv_repicking_accepted_sampler_cancels_fit() {
+        use crate::discovery_panel::DiscoveryUiAction as A;
+        let mut p = Panel {
+            offer: sample_offer(true),
+            ..Default::default()
+        };
+        p.target.seed_key = Some("seed.png".into());
+        p.target.apply_session_info(sample_session(false), false);
+        let accepted = p.target.accepted_axes.sampler.clone();
+        crate::discovery_panel::target::request_sampler_change(&mut p, "umap");
+        p.actions.clear();
+        crate::discovery_panel::target::request_sampler_change(&mut p, &accepted);
+        assert!(matches!(
+            p.actions.back(),
+            Some(A::PollTargetFit { fit_id, .. }) if fit_id.is_empty()
+        ));
+        assert!(p.target.pending_sampler.is_none());
+        assert!(!p.target.axis_commit_in_flight);
+    }
+
+    #[test]
+    fn rv_paged_refresh_never_lists_unseen() {
+        use spatial_api::ReviewPage;
+        let all = sample_review_items(6, true);
+        let mut p = Panel {
+            offer: sample_offer(true),
+            ..Default::default()
+        };
+        p.review.items = all[..2].to_vec();
+        p.review.listing_epoch = 1;
+        let o = p.review.order;
+        p.review.apply_review_page(
+            1,
+            None,
+            o,
+            true,
+            ReviewPage {
+                items: all[..3].to_vec(),
+                next_cursor: Some("c".into()),
+                total: 6,
+            },
+        );
+        assert_eq!(p.review.new_arrivals.len(), 1);
+        p.review.apply_review_page(
+            1,
+            None,
+            o,
+            false,
+            ReviewPage {
+                items: all[3..].to_vec(),
+                next_cursor: None,
+                total: 6,
+            },
+        );
+        let rej = p.review.build_commit_payload(true).reject;
+        assert!(
+            !rej.contains(&"dig-004".to_string()),
+            "unseen arrival is in the reject list: {rej:?}"
+        );
+        assert_eq!(p.review.new_arrivals.len(), 4);
+    }
+
+    #[test]
+    fn rv_catalog_pool_tick_survives_state_refresh() {
+        let mut p = Panel::default();
+        p.pools.pools = vec![sample_pool("catalog:1", true, true, false)]; // user ticked it
+        p.apply_discovery_state(
+            spatial_api::DiscoveryState {
+                revision: 1,
+                pools: vec![sample_pool("catalog:1", true, false, false)],
+                destinations: Vec::new(),
+                jobs: Vec::new(),
+                held: None,
+            },
+            0.0,
+        );
+        assert!(p.pools.pools[0].pool.enabled, "tick lost on state refresh");
+    }
+
+    #[test]
+    fn rv_rows_stay_in_order_when_scrolled() {
+        use crate::menu_style::MenuScrollBody;
+        let mut app = rv_review(UVec2::new(1440, 900), 100);
+        let mut bad = vec![];
+        for y in [0.0f32, 300.0, 700.0, 900.0, 1400.0] {
+            {
+                let w = app.world_mut();
+                let mut q = w.query::<(&MenuScrollBody, &mut ScrollPosition, &ComputedNode)>();
+                for (_, mut sp, c) in q.iter_mut(w) {
+                    if c.size().x > 800.0 {
+                        sp.y = y;
+                    }
+                }
+            }
+            settle(&mut app);
+            let w = app.world_mut();
+            let mut q = w.query::<(Entity, &ReviewTileSlot)>();
+            let mut v: Vec<(i64, i64, String)> = q
+                .iter(w)
+                .filter(|(_, s)| !s.digest.is_empty())
+                .map(|(e, s)| {
+                    let r = logical_rect(w, e);
+                    (r.min.y as i64, r.min.x as i64, s.digest.clone())
+                })
+                .filter(|t| t.0 > -5000)
+                .collect();
+            v.sort();
+            let order: Vec<_> = v.iter().map(|t| t.2.clone()).collect();
+            let mut sorted = order.clone();
+            sorted.sort();
+            if order != sorted {
+                bad.push(y);
+            }
+        }
+        assert!(bad.is_empty(), "visual order broken at scroll {bad:?}");
+    }
+
+    fn rv_target(dirs: usize) -> App {
+        let mut app = rv_app(UVec2::new(1440, 900));
+        {
+            let mut p = app.world_mut().resource_mut::<Panel>();
+            p.offer = sample_offer(true);
+            p.workspace = DiscoveryWorkspace::Target;
+            p.target.seed_key = Some("seed.png".into());
+            p.target.apply_session_info(sample_session(false), false);
+            p.target.set_live_direction([0.6, 0.5, 0.62]);
+            for i in 1..dirs {
+                p.target.add_direction();
+                p.target.set_live_direction([0.0, 1.0, i as f64]);
+            }
+        }
+        settle(&mut app);
+        app.world_mut().resource_mut::<Panel>().actions.clear();
+        app
+    }
+
+    #[test]
+    fn rv_mix_remove_click_removes_one_row() {
+        let mut app = rv_target(5);
+        let e = {
+            let w = app.world_mut();
+            w.query::<(
+                Entity,
+                &crate::discovery_panel::target::TargetMixRemoveButton,
+            )>()
+            .iter(w)
+            .find(|(_, b)| b.0 == 0)
+            .unwrap()
+            .0
+        };
+        rv_click(&mut app, e, 6);
+        assert_eq!(
+            app.world().resource::<Panel>().target.directions.len(),
+            4,
+            "rows left after one x click on row 1 of 5"
+        );
+    }
+
+    #[test]
+    fn rv_flip_click_flips_once() {
+        for frames in [5usize, 6] {
+            let mut app = rv_target(1);
+            let before = app.world().resource::<Panel>().target.directions[0].display_xyz;
+            let e = rv_one::<crate::discovery_panel::target::TargetFlipButton>(&mut app);
+            rv_click(&mut app, e, frames);
+            let after = app.world().resource::<Panel>().target.directions[0].display_xyz;
+            for i in 0..3 {
+                assert!(
+                    (after[i] + before[i]).abs() < 1e-6,
+                    "flip held {frames}: expected negated vector, got {before:?} -> {after:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rv_pole_label_click_snaps_to_pole() {
+        let mut app = rv_target(1);
+        let mut wrong = vec![];
+        for (yaw, pitch) in [
+            (0.55, 0.30),
+            (0.0, 0.0),
+            (0.2, 0.1),
+            (1.57, 0.0),
+            (0.9, 0.2),
+            (1.2, 0.5),
+        ] {
+            {
+                let mut p = app.world_mut().resource_mut::<Panel>();
+                p.target.cam.yaw = yaw;
+                p.target.cam.pitch = pitch;
+                p.target.drag = None;
+            }
+            settle(&mut app);
+            let labels: Vec<_> = {
+                let w = app.world_mut();
+                w.query::<(Entity, &TargetPoleOverlayButton, &Node)>()
+                    .iter(w)
+                    .filter(|(_, _, n)| n.display == Display::Flex)
+                    .map(|(e, b, _)| (e, b.axis, b.positive))
+                    .collect()
+            };
+            for (e, axis, pos) in labels {
+                {
+                    let mut p = app.world_mut().resource_mut::<Panel>();
+                    p.target.set_live_direction([0.6, 0.5, 0.62]);
+                }
+                app.update();
+                rv_click(&mut app, e, 3);
+                let d = app.world().resource::<Panel>().target.directions[0].display_xyz;
+                let mut want = [0.0; 3];
+                want[axis] = if pos { 1.0 } else { -1.0 };
+                let dot: f64 = (0..3).map(|i| d[i] * want[i]).sum();
+                if dot < 0.999 {
+                    wrong.push(format!(
+                        "yaw {yaw} pitch {pitch} axis {axis} pos {pos}: got {d:?}"
+                    ));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn rv_hover_actions_are_stable_under_the_pointer() {
+        use crate::discovery_panel::review::{ReviewTileActionsRow, ReviewTilePreviewButton};
+        let mut app = rv_review(UVec2::new(1440, 900), 8);
+        let tile = {
+            let w = app.world_mut();
+            w.query::<(Entity, &ReviewTileSlot)>()
+                .iter(w)
+                .find(|(_, s)| s.digest == "dig-000")
+                .unwrap()
+                .0
+        };
+        let set = |app: &mut App, p: Vec2| {
+            let w = app.world_mut();
+            let mut q = w.query_filtered::<&mut Window, With<PrimaryWindow>>();
+            q.single_mut(w).unwrap().set_cursor_position(Some(p));
+        };
+        let c = logical_rect(app.world(), tile).center();
+        set(&mut app, c);
+        settle(&mut app);
+        let btn = {
+            let w = app.world_mut();
+            w.query::<(Entity, &ReviewTilePreviewButton)>()
+                .iter(w)
+                .find(|(_, b)| b.0 == 0 && b.1 == 0)
+                .unwrap()
+                .0
+        };
+        let c = logical_rect(app.world(), btn).center();
+        set(&mut app, c);
+        let mut seen = vec![];
+        for _ in 0..12 {
+            app.update();
+            let w = app.world_mut();
+            let mut q = w.query::<(&ReviewTileActionsRow, &Node)>();
+            seen.push(
+                q.iter(w)
+                    .find(|(a, _)| a.0 == 0 && a.1 == 0)
+                    .unwrap()
+                    .1
+                    .display
+                    == Display::Flex,
+            );
+        }
+        assert!(
+            seen.iter().all(|v| *v),
+            "actions row flickered under pointer: {seen:?}"
+        );
+    }
+
+    fn rv_panel(n: usize, batch: bool) -> Panel {
+        let mut p = Panel {
+            offer: sample_offer(true),
+            ..Default::default()
+        };
+        p.offer.batch_commit = batch;
+        p.pools.destinations = vec!["/d/a".into(), "/d/b".into()];
+        p.review.items = sample_review_items(n, true);
+        p.review.total_pending = n as u32;
+        p.pending = n;
+        p
+    }
+
+    fn rv_fail(p: &mut Panel, d: &str) {
+        use spatial_api::{CommitFailure, CommitResult};
+        p.review.apply_commit_result(
+            CommitResult {
+                failed: vec![CommitFailure {
+                    digest: d.into(),
+                    error: "No longer staged".into(),
+                    retryable: false,
+                }],
+                ..Default::default()
+            },
+            "/d/a",
+            0.0,
+        );
+    }
+
+    #[test]
+    fn rv_retry_must_not_discard_a_tile_selected_after_the_failure() {
+        use crate::discovery_panel::{review::handle_save_pressed, DiscoveryUiAction as A};
+        let mut p = rv_panel(4, true);
+        p.review.selected.insert("dig-000".into());
+        handle_save_pressed(&mut p, 0.0);
+        rv_fail(&mut p, "dig-000");
+        p.review.toggle_select("dig-002"); // user now keeps dig-002 too
+        p.actions.clear();
+        handle_save_pressed(&mut p, 1.0);
+        let Some(A::CommitBatch { reject, .. }) = p.actions.back() else {
+            panic!("{:?}", p.actions)
+        };
+        assert!(
+            !reject.contains(&"dig-002".to_string()),
+            "selected tile is sent in reject: {reject:?}"
+        );
+    }
+
+    #[test]
+    fn rv_terminal_failure_does_not_wedge_save() {
+        use crate::discovery_panel::{review::handle_save_pressed, DiscoveryUiAction as A};
+        let mut p = rv_panel(4, true);
+        p.review.selected.insert("dig-000".into());
+        handle_save_pressed(&mut p, 0.0);
+        rv_fail(&mut p, "dig-000");
+        p.review.toggle_select("dig-000"); // deselect the dead one
+        p.review.toggle_select("dig-001"); // pick another
+        p.actions.clear();
+        handle_save_pressed(&mut p, 1.0);
+        let Some(A::CommitBatch { approve, .. }) = p.actions.back() else {
+            panic!("{:?}", p.actions)
+        };
+        assert_eq!(
+            approve,
+            &vec!["dig-001".to_string()],
+            "Save still replays the dead payload"
+        );
+    }
+
+    #[test]
+    fn rv_fallback_retry_must_not_use_batch_route() {
+        use crate::discovery_panel::{review::handle_save_pressed, DiscoveryUiAction as A};
+        let mut p = rv_panel(1, false);
+        p.review.selected.insert("dig-000".into());
+        handle_save_pressed(&mut p, 0.0);
+        rv_fail(&mut p, "dig-000");
+        p.actions.clear();
+        handle_save_pressed(&mut p, 1.0);
+        assert!(
+            matches!(p.actions.back(), Some(A::CommitFallback { .. })),
+            "{:?}",
+            p.actions
+        );
+    }
+
+    #[test]
+    fn rv_retryable_unchanged_commit_replays_request_id() {
+        use crate::discovery_panel::{review::handle_save_pressed, DiscoveryUiAction as A};
+        use spatial_api::{CommitFailure, CommitResult};
+        let mut p = rv_panel(4, true);
+        p.review.selected.insert("dig-000".into());
+        handle_save_pressed(&mut p, 0.0);
+        let first_id = match p.actions.back() {
+            Some(A::CommitBatch { request_id, .. }) => request_id.clone(),
+            other => panic!("{other:?}"),
+        };
+        p.review.apply_commit_result(
+            CommitResult {
+                failed: vec![CommitFailure {
+                    digest: "dig-000".into(),
+                    error: "Transient I/O error".into(),
+                    retryable: true,
+                }],
+                ..Default::default()
+            },
+            "/d/a",
+            0.0,
+        );
+        p.actions.clear();
+        handle_save_pressed(&mut p, 1.0);
+        match p.actions.back() {
+            Some(A::CommitBatch { request_id, .. }) => assert_eq!(request_id, &first_id),
+            other => panic!("{other:?}"),
+        }
+        // Changing destination invalidates replay and generates a fresh request_id.
+        p.review.apply_commit_result(
+            CommitResult {
+                failed: vec![CommitFailure {
+                    digest: "dig-000".into(),
+                    error: "Transient I/O error".into(),
+                    retryable: true,
+                }],
+                ..Default::default()
+            },
+            "/d/a",
+            1.0,
+        );
+        p.review.destination_id = Some("/d/b".into());
+        p.actions.clear();
+        handle_save_pressed(&mut p, 2.0);
+        match p.actions.back() {
+            Some(A::CommitBatch {
+                request_id,
+                destination_id,
+                ..
+            }) => {
+                assert_ne!(request_id, &first_id);
+                assert_eq!(destination_id, "/d/b");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn rv_waiting_count_drops_after_commit() {
+        use spatial_api::{CommitResult, ReviewDecision};
+        let mut p = rv_panel(3, true);
+        for i in 0..3 {
+            p.review.selected.insert(format!("dig-00{i}"));
+        }
+        let _ = std::any::type_name::<ReviewDecision>();
+        p.review.apply_commit_result(
+            CommitResult {
+                discarded: (0..3).map(|i| format!("dig-00{i}")).collect(),
+                undo_token: Some("u".into()),
+                ..Default::default()
+            },
+            "/d/a",
+            0.0,
+        );
+        p.pending = 0; // what the session stream reports next
+        assert_eq!(
+            p.effective_pending_count(),
+            0,
+            "badge / N WAITING after everything was committed"
+        );
+    }
+
+    #[test]
+    fn rv_review_loading_renders_skeleton_tiles() {
+        let mut app = rv_app(UVec2::new(1440, 900));
+        {
+            let mut p = app.world_mut().resource_mut::<Panel>();
+            p.offer = sample_offer(true);
+            p.workspace = DiscoveryWorkspace::Review;
+            p.review.loading = true;
+            p.review.items.clear();
+        }
+        settle(&mut app);
+        let w = app.world_mut();
+        let shown_skeletons = w
+            .query::<(&ReviewTileSlot, &Node)>()
+            .iter(w)
+            .filter(|(slot, node)| node.display == Display::Flex && slot.digest.is_empty())
+            .count();
+        assert!(
+            shown_skeletons > 0,
+            "expected surface.raised loading skeleton tiles when review.loading && items.is_empty()"
+        );
+    }
+
+    #[test]
+    fn rv_sampler_combo_disables_unavailable_options_with_reason() {
+        let mut target = crate::discovery_panel::TargetUiState::default();
+        let mut sess = sample_session(false);
+        sess.samplers = vec![
+            spatial_api::SamplerOption {
+                value: "pca".into(),
+                label: "PCA".into(),
+                state: spatial_api::SamplerState::Ready,
+            },
+            spatial_api::SamplerOption {
+                value: "umap".into(),
+                label: "UMAP".into(),
+                state: spatial_api::SamplerState::Unavailable {
+                    reason: "Needs at least 16 images".into(),
+                },
+            },
+        ];
+        target.apply_session_info(sess, false);
+        let choices = crate::discovery_panel::target::build_sampler_combo_choices(&target);
+        assert_eq!(choices.disabled, vec!["umap".to_string()]);
+        assert_eq!(
+            choices.options[1].detail.as_deref(),
+            Some("Needs at least 16 images")
+        );
+
+        let mut combo = crate::choice_control::MenuCombobox::default();
+        combo.toggle(crate::choice_control::ComboOwner::DiscoverSampler, choices);
+        assert!(combo.is_option_disabled("umap"));
+        // Clicking the disabled row returns None and keeps popup open.
+        assert_eq!(combo.pick(1), None);
+        assert!(combo.is_open());
+        // Clicking the ready row picks it and closes popup.
+        assert_eq!(
+            combo.pick(0),
+            Some((
+                crate::choice_control::ComboOwner::DiscoverSampler,
+                "pca".into()
+            ))
+        );
+        assert!(!combo.is_open());
+    }
+
+    #[test]
+    fn rv_preview_overlay_captures_wheel_from_review_grid() {
+        use crate::menu_style::MenuScrollBody;
+        use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
+        let mut app = rv_review(UVec2::new(1440, 900), 100);
+        app.world_mut()
+            .resource_mut::<Panel>()
+            .review
+            .preview_digest = Some("dig-000".into());
+        settle(&mut app);
+
+        let stage_box = rv_one::<crate::discovery_panel::preview::PreviewStageBox>(&mut app);
+        let stage_center = logical_rect(app.world(), stage_box).center();
+        let win = {
+            let w = app.world_mut();
+            let mut q = w.query_filtered::<(Entity, &mut Window), With<PrimaryWindow>>();
+            let (we, mut window) = q.single_mut(w).unwrap();
+            window.set_cursor_position(Some(stage_center));
+            we
+        };
+        app.world_mut().write_message(MouseWheel {
+            unit: MouseScrollUnit::Pixel,
+            x: 0.0,
+            y: -240.0,
+            window: win,
+        });
+        app.update();
+        let w = app.world_mut();
+        let mut q = w.query::<(&MenuScrollBody, &ScrollPosition, &ComputedNode)>();
+        for (_, sp, c) in q.iter(w) {
+            if c.size().x > 800.0 {
+                assert_eq!(
+                    sp.y, 0.0,
+                    "wheel over preview stage scrolled the Review grid behind it"
+                );
+            }
+        }
+    }
+
+    // ---- Round 2 regression tests (N1, N2, N4, V2, V3) ----
+
+    fn r2_axis_actions(app: &mut App) -> Vec<(u64, u64, spatial_api::TargetAxes)> {
+        app.world_mut()
+            .resource_mut::<Panel>()
+            .drain_actions()
+            .into_iter()
+            .filter_map(|a| match a {
+                crate::discovery_panel::DiscoveryUiAction::UpdateTargetAxes {
+                    request_seq,
+                    frame_revision,
+                    axes,
+                    ..
+                } => Some((request_seq, frame_revision, axes)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn r2_pause_then_enter_sends_one_commit() {
+        use crate::TextEntryTarget;
+        let mut app = rv_target(1);
+        {
+            let mut t = app.world_mut().resource_mut::<TextEntry>();
+            t.begin(TextEntryTarget::TargetPole(0), "dark");
+            t.paste("XYZ");
+        }
+        app.update();
+        app.world_mut()
+            .resource_mut::<TextEntry>()
+            .tick_pole_idle(0.6);
+        app.update();
+        let first = r2_axis_actions(&mut app);
+        assert_eq!(first.len(), 1);
+        app.world_mut()
+            .resource_mut::<TextEntry>()
+            .submit_for_test();
+        app.update();
+        let second = r2_axis_actions(&mut app);
+        assert!(
+            second.is_empty(),
+            "Enter re-sent the same text: first {first:?}\nsecond {second:?}"
+        );
+    }
+
+    #[test]
+    fn r2_pole_edit_keeps_a_pending_sampler() {
+        use crate::TextEntryTarget;
+        let mut app = rv_target(1);
+        {
+            let mut p = app.world_mut().resource_mut::<Panel>();
+            crate::discovery_panel::target::request_sampler_change(&mut p, "umap");
+        }
+        r2_axis_actions(&mut app);
+        {
+            let mut t = app.world_mut().resource_mut::<TextEntry>();
+            t.begin(TextEntryTarget::TargetPole(0), "dark");
+            t.paste("XYZ");
+            t.commit_on_blur();
+        }
+        app.update();
+        let a = r2_axis_actions(&mut app);
+        assert_eq!(a.last().unwrap().2.sampler, "umap", "{a:?}");
+    }
+
+    #[test]
+    fn r2_click_sampler_while_typing_keeps_both() {
+        use crate::TextEntryTarget;
+        for blur_first in [true, false] {
+            let mut app = rv_target(1);
+            {
+                let mut t = app.world_mut().resource_mut::<TextEntry>();
+                t.begin(TextEntryTarget::TargetPole(0), "dark");
+                t.paste("XYZ");
+            }
+            app.update();
+            if blur_first {
+                app.world_mut().resource_mut::<TextEntry>().commit_on_blur();
+            }
+            let e = {
+                let w = app.world_mut();
+                w.query::<(
+                    Entity,
+                    &crate::discovery_panel::target::TargetSamplerSegmentButton,
+                )>()
+                .iter(w)
+                .find(|(_, b)| b.0 == 1)
+                .unwrap()
+                .0
+            };
+            rv_click(&mut app, e, 1);
+            if !blur_first {
+                app.world_mut().resource_mut::<TextEntry>().commit_on_blur();
+                app.update();
+            }
+            let a = r2_axis_actions(&mut app);
+            let last = &a.last().unwrap().2;
+            assert_eq!(
+                (last.sampler.as_str(), last.x_neg.as_str()),
+                ("umap", "darkXYZ"),
+                "blur_first={blur_first}"
+            );
+        }
+    }
+
+    #[test]
+    fn r2_undo_during_paged_refresh_keeps_restored() {
+        use spatial_api::ReviewPage;
+        let all = sample_review_items(6, true);
+        let mut p = rv_panel(0, true);
+        p.review.items = all[..3].to_vec();
+        p.review.listing_epoch = 1;
+        let o = p.review.order;
+        p.review.apply_review_page(
+            1,
+            None,
+            o,
+            true,
+            ReviewPage {
+                items: all[..2].to_vec(),
+                next_cursor: Some("c".into()),
+                total: 3,
+            },
+        );
+        p.review
+            .apply_undo_restored(vec![all[4].clone()], false, 0.0);
+        p.review.apply_review_page(
+            1,
+            None,
+            o,
+            false,
+            ReviewPage {
+                items: vec![all[2].clone()],
+                next_cursor: None,
+                total: 4,
+            },
+        );
+        let l = p.review.listed_digests();
+        assert!(l.contains(&all[4].digest), "restored tile vanished: {l:?}");
+    }
+
+    #[test]
+    fn r2_extreme_aspects_really_render() {
+        use crate::discovery_panel::{review::ReviewTileThumbImage, PreviewTextureBank};
+        for (w0, h0) in [(128u32, 384u32), (1000, 3000), (3000, 1000), (64, 64)] {
+            let mut app = rv_review(UVec2::new(960, 540), 3);
+            let h = rv_image(&mut app, w0, h0);
+            for k in spatial_api::THUMBNAIL_BUCKETS {
+                app.world_mut()
+                    .resource_mut::<PreviewTextureBank>()
+                    .thumbnails
+                    .insert(("dig-000".into(), k), h.clone());
+            }
+            settle(&mut app);
+            let w = app.world_mut();
+            let mut n = 0;
+            for (_, i, c) in w
+                .query::<(&ReviewTileThumbImage, &ImageNode, &ComputedNode)>()
+                .iter(w)
+            {
+                if i.image == h {
+                    n += 1;
+                    assert!((c.size().x / c.size().y / (w0 as f32 / h0 as f32) - 1.0).abs() < 0.03);
+                }
+            }
+            assert_eq!(n, 1);
+        }
+    }
+
+    #[test]
+    fn r2_partial_last_row_tiles_match_full_row_width() {
+        use crate::discovery_panel::review::ReviewTileSlot;
+        let mut app = rv_review(UVec2::new(1920, 1080), 10);
+        settle(&mut app);
+        let w = app.world_mut();
+        let mut row0_w = None;
+        let mut row1_w = None;
+        for (slot, node, c) in w.query::<(&ReviewTileSlot, &Node, &ComputedNode)>().iter(w) {
+            if node.display != Display::None && slot.col == 0 {
+                if slot.row == 0 {
+                    row0_w = Some(c.size().x);
+                } else if slot.row == 1 {
+                    row1_w = Some(c.size().x);
+                }
+            }
+        }
+        let w0 = row0_w.expect("row 0 col 0 visible");
+        let w1 = row1_w.expect("partial row 1 col 0 visible");
+        assert!(
+            (w0 - w1).abs() < 1.5,
+            "partial last row tile stretched: full row={w0}, partial row={w1}"
+        );
+    }
+
+    #[test]
+    fn r2_point_key_display_name_strips_scheme_prefix() {
+        use crate::discovery_panel::state::point_key_display_name;
+        assert_eq!(
+            point_key_display_name("local:0:ridge-amber.png"),
+            "ridge-amber.png"
+        );
+        assert_eq!(
+            point_key_display_name("local:12:/home/user/pics/harbor-dusk.png"),
+            "harbor-dusk.png"
+        );
+        assert_eq!(point_key_display_name("/a/b/sunset.jpg"), "sunset.jpg");
+        assert_eq!(point_key_display_name("plain.png"), "plain.png");
+    }
+
+    #[test]
+    fn f2_cancelling_sampler_switch_commits_pending_pole_drafts() {
+        use crate::TextEntryTarget;
+        let mut app = rv_target(1);
+        // 1. Start UMAP switch.
+        {
+            let mut p = app.world_mut().resource_mut::<Panel>();
+            crate::discovery_panel::target::request_sampler_change(&mut p, "umap");
+        }
+        r2_axis_actions(&mut app);
+        // 2. Edit a pole while UMAP is pending.
+        {
+            let mut t = app.world_mut().resource_mut::<TextEntry>();
+            t.begin(TextEntryTarget::TargetPole(0), "dark");
+            t.paste("XYZ");
+            t.commit_on_blur();
+        }
+        app.update();
+        let edit_actions = r2_axis_actions(&mut app);
+        assert_eq!(edit_actions.last().unwrap().2.sampler, "umap");
+        assert_eq!(edit_actions.last().unwrap().2.x_neg, "darkXYZ");
+        // 3. Re-pick accepted sampler ("pca") to give up on UMAP -> must commit pole draft on pca!
+        {
+            let mut p = app.world_mut().resource_mut::<Panel>();
+            crate::discovery_panel::target::request_sampler_change(&mut p, "pca");
+        }
+        let cancel_actions = r2_axis_actions(&mut app);
+        assert_eq!(
+            cancel_actions.len(),
+            1,
+            "cancelling sampler switch stranded pending pole drafts: {cancel_actions:?}"
+        );
+        assert_eq!(cancel_actions[0].2.sampler, "pca");
+        assert_eq!(cancel_actions[0].2.x_neg, "darkXYZ");
     }
 }

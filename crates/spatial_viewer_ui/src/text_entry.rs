@@ -20,6 +20,13 @@ const MAX_LONG_CHARS: usize = 2048;
 const MAX_PLUGIN_CHARS: usize = 4096;
 /// Hard per-field character ceiling for sandboxed plugin HUD text inputs.
 pub const MAX_PLUGIN_SURFACE_CHARS: usize = 1024;
+/// Character ceiling for Discover semantic target axis pole fields.
+pub const MAX_TARGET_POLE_CHARS: usize = 1024;
+/// Number of semantic target axis pole fields (`X-, X+, Y-, Y+, Z-, Z+`).
+pub const TARGET_POLE_COUNT: u8 = 6;
+/// Idle delay before a text field with "On leave or idle" commit mode
+/// submits its draft without waiting for Enter or blur.
+pub const TEXT_IDLE_COMMIT_SECS: f32 = 0.55;
 const PROMPT_WIDTH: f32 = 360.0;
 const PROMPT_Z_INDEX: i32 = 90;
 
@@ -38,8 +45,6 @@ pub enum TextEntryTarget {
     /// A text field of the source form on the catalog options screen. The
     /// text applies as it is typed; Enter hands it over and ends the edit.
     SourceField,
-    DiscoveryQuery,
-    TargetPole(usize),
     /// A text setting in a plugin's settings form. Enter hands the text
     /// over and ends the edit.
     PluginField,
@@ -52,6 +57,60 @@ pub enum TextEntryTarget {
     /// A command to launch inside the built-in Wayland session on the Windows
     /// pause screen. Enter submits and launches it.
     SessionCommand,
+    /// One of the six semantic target axis pole fields (`0..6`: X−, X+, Y−, Y+,
+    /// Z−, Z+) on the Discover screen. Enter commits while keeping focus, an
+    /// outside click commits on blur, Tab / Shift+Tab cycles through `0..6`
+    /// committing the leaving pole, and Escape cancels back to the accepted text.
+    TargetPole(u8),
+    /// The search query box on the Discover Pools & Search workspace. Applies
+    /// as typed; Enter starts the search.
+    DiscoveryQuery,
+}
+
+/// Per-pole draft tracking state driving the "not applied yet" indicator on
+/// Discover target pole fields: set on the first keystroke and cleared once a
+/// frame at or past `sent_revision` is acknowledged.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PoleDraftState {
+    /// Draft text not yet acknowledged by the provider.
+    pub draft: String,
+    /// Frame revision against which this draft was sent, if in flight.
+    pub sent_revision: Option<u64>,
+    /// Whether the pole currently holds an unacknowledged edit.
+    pub pending: bool,
+}
+
+impl PoleDraftState {
+    pub fn mark_draft(&mut self, draft: impl Into<String>) {
+        self.draft = draft.into();
+        self.pending = true;
+    }
+
+    pub fn mark_sent(&mut self, frame_revision: u64) {
+        self.sent_revision = Some(frame_revision);
+    }
+
+    /// Clears the pending state once the provider acknowledges a frame at or
+    /// past `sent_revision`.
+    pub fn acknowledge(&mut self, acknowledged_revision: u64) {
+        if self
+            .sent_revision
+            .is_some_and(|sent| acknowledged_revision >= sent)
+        {
+            self.pending = false;
+            self.sent_revision = None;
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.draft.clear();
+        self.sent_revision = None;
+        self.pending = false;
+    }
+
+    pub fn is_pending(&self) -> bool {
+        self.pending
+    }
 }
 
 /// Which sandboxed plugin module and node currently own
@@ -71,15 +130,14 @@ impl TextEntryTarget {
     fn ends_on_submit(self) -> bool {
         match self {
             Self::FolderName
-            | Self::TargetPole(_)
-            | Self::DiscoveryQuery
             | Self::ControlsFilter
             | Self::SourceField
             | Self::PluginField
             | Self::PluginSpec
             | Self::PluginSurface
-            | Self::SessionCommand => true,
-            Self::Search => false,
+            | Self::SessionCommand
+            | Self::DiscoveryQuery => true,
+            Self::Search | Self::TargetPole(_) => false,
         }
     }
 
@@ -92,17 +150,25 @@ impl TextEntryTarget {
             | Self::PluginField
             | Self::PluginSpec
             | Self::PluginSurface
-            | Self::SessionCommand => true,
-            Self::TargetPole(_) | Self::DiscoveryQuery | Self::ControlsFilter => false,
+            | Self::SessionCommand
+            | Self::TargetPole(_)
+            | Self::DiscoveryQuery => true,
+            Self::ControlsFilter => false,
         }
+    }
+
+    /// Whether a pointer press outside this field's box commits its draft
+    /// instead of cancelling it (Escape remains the cancel path).
+    fn commits_on_blur(self) -> bool {
+        matches!(self, Self::TargetPole(_))
     }
 
     fn max_chars(self) -> usize {
         match self {
-            Self::PluginSpec | Self::SessionCommand => MAX_LONG_CHARS,
+            Self::PluginSpec | Self::SessionCommand | Self::DiscoveryQuery => MAX_LONG_CHARS,
             Self::PluginField | Self::SourceField => MAX_PLUGIN_CHARS,
             Self::PluginSurface => MAX_PLUGIN_SURFACE_CHARS,
-            Self::TargetPole(_) | Self::DiscoveryQuery => 256,
+            Self::TargetPole(_) => MAX_TARGET_POLE_CHARS,
             Self::FolderName | Self::Search | Self::ControlsFilter => MAX_CHARS,
         }
     }
@@ -117,7 +183,11 @@ pub struct TextEntryBox(pub TextEntryTarget);
 pub struct TextEntry {
     editing: Option<TextEntryTarget>,
     buffer: TextEditBuffer,
-    submitted: Option<(TextEntryTarget, String)>,
+    submitted: Vec<(TextEntryTarget, String)>,
+    cancelled_poles: Vec<u8>,
+    pole_values: [String; TARGET_POLE_COUNT as usize],
+    dirty: bool,
+    idle_secs: f32,
 }
 
 impl TextEntry {
@@ -125,6 +195,14 @@ impl TextEntry {
     pub fn begin(&mut self, target: TextEntryTarget, initial: &str) {
         self.editing = Some(target);
         self.buffer.reset(initial, target.max_chars(), false);
+        self.dirty = false;
+        self.idle_secs = 0.0;
+        if let TextEntryTarget::TargetPole(index) = target {
+            if let Some(slot) = self.pole_values.get_mut(index as usize) {
+                slot.clear();
+                slot.push_str(self.buffer.text());
+            }
+        }
     }
 
     /// Starts editing `initial` for `target` with a tighter character cap
@@ -133,18 +211,137 @@ impl TextEntry {
         let limit = max_chars.clamp(1, target.max_chars());
         self.editing = Some(target);
         self.buffer.reset(initial, limit, false);
+        self.dirty = false;
+        self.idle_secs = 0.0;
     }
 
     /// Allows line breaks from paste or Shift+Enter; Enter commits the field.
     pub(crate) fn begin_multiline(&mut self, target: TextEntryTarget, initial: &str) {
         self.editing = Some(target);
         self.buffer.reset(initial, target.max_chars(), true);
+        self.dirty = false;
+        self.idle_secs = 0.0;
     }
 
     /// Ends the edit without submitting it.
     pub fn cancel(&mut self) {
+        if let Some(TextEntryTarget::TargetPole(index)) = self.editing {
+            self.cancelled_poles.push(index);
+        }
         self.editing = None;
         self.buffer.clear();
+        self.dirty = false;
+        self.idle_secs = 0.0;
+    }
+
+    /// Drains any [`TextEntryTarget::TargetPole`] indices cancelled via [`Self::cancel`].
+    pub fn drain_cancelled_poles(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.cancelled_poles)
+    }
+
+    /// Synchronizes all six pole field values so `Tab` / `Shift+Tab` cycling
+    /// loads the destination pole's current text immediately.
+    pub fn set_pole_values(&mut self, values: [String; TARGET_POLE_COUNT as usize]) {
+        self.pole_values = values;
+    }
+
+    /// Synchronizes a single pole field's current value for `Tab` cycling.
+    pub fn set_pole_value(&mut self, index: u8, value: impl Into<String>) {
+        if let Some(slot) = self.pole_values.get_mut(index as usize) {
+            *slot = value.into();
+        }
+    }
+
+    /// Cached value for pole `index`, used when cycling focus with `Tab`.
+    pub fn pole_value(&self, index: u8) -> Option<&str> {
+        self.pole_values.get(index as usize).map(String::as_str)
+    }
+
+    /// Ends the current edit, committing its draft when the target commits on
+    /// blur (e.g. [`TextEntryTarget::TargetPole`]) or cancelling otherwise.
+    pub fn commit_on_blur(&mut self) -> Option<(TextEntryTarget, String)> {
+        let target = self.editing?;
+        if target.commits_on_blur() {
+            let text = self.buffer.text().to_owned();
+            if let TextEntryTarget::TargetPole(index) = target {
+                if let Some(slot) = self.pole_values.get_mut(index as usize) {
+                    slot.clone_from(&text);
+                }
+            }
+            self.submitted.push((target, text.clone()));
+            self.editing = None;
+            self.buffer.clear();
+            self.dirty = false;
+            self.idle_secs = 0.0;
+            Some((target, text))
+        } else {
+            self.cancel();
+            None
+        }
+    }
+
+    /// Advances the idle timer for a focused [`TextEntryTarget::TargetPole`].
+    /// When `TEXT_IDLE_COMMIT_SECS` have elapsed without a keystroke since the
+    /// last edit, records the draft as submitted (keeping focus) and returns
+    /// `Some((pole_index, text))`.
+    pub fn tick_pole_idle(&mut self, dt_secs: f32) -> Option<(u8, String)> {
+        let Some(TextEntryTarget::TargetPole(index)) = self.editing else {
+            return None;
+        };
+        if !self.dirty {
+            return None;
+        }
+        self.idle_secs += dt_secs.max(0.0);
+        if self.idle_secs >= TEXT_IDLE_COMMIT_SECS {
+            let text = self.buffer.text().to_owned();
+            if let Some(slot) = self.pole_values.get_mut(index as usize) {
+                slot.clone_from(&text);
+            }
+            self.submitted
+                .push((TextEntryTarget::TargetPole(index), text.clone()));
+            self.dirty = false;
+            self.idle_secs = 0.0;
+            Some((index, text))
+        } else {
+            None
+        }
+    }
+
+    /// Whether the active field has uncommitted keystrokes since its last
+    /// `begin`, `submit`, or idle commit.
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    fn note_edited(&mut self) {
+        self.dirty = true;
+        self.idle_secs = 0.0;
+    }
+
+    fn tab_cycle_pole(&mut self, shift: bool) {
+        let Some(TextEntryTarget::TargetPole(index)) = self.editing else {
+            return;
+        };
+        if index >= TARGET_POLE_COUNT {
+            return;
+        }
+        let leaving_text = self.buffer.text().to_owned();
+        self.pole_values[index as usize].clone_from(&leaving_text);
+        self.submitted
+            .push((TextEntryTarget::TargetPole(index), leaving_text));
+
+        let next = if shift {
+            (index + TARGET_POLE_COUNT - 1) % TARGET_POLE_COUNT
+        } else {
+            (index + 1) % TARGET_POLE_COUNT
+        };
+        let next_text = self.pole_values[next as usize].clone();
+        let next_target = TextEntryTarget::TargetPole(next);
+        self.editing = Some(next_target);
+        self.buffer
+            .reset(&next_text, next_target.max_chars(), false);
+        self.dirty = false;
+        self.idle_secs = 0.0;
     }
 
     pub fn is_active(&self) -> bool {
@@ -175,35 +372,50 @@ impl TextEntry {
         (self.editing == Some(target)).then_some(&mut self.buffer)
     }
 
-    /// What Enter submitted for `target` since this was last called.
+    /// What Enter (or blur/Tab commit for [`TextEntryTarget::TargetPole`])
+    /// submitted for `target` since this was last called.
     pub fn take_submitted(&mut self, target: TextEntryTarget) -> Option<String> {
-        if self
+        let pos = self
             .submitted
-            .as_ref()
-            .is_some_and(|(submitted, _)| *submitted == target)
-        {
-            return self.submitted.take().map(|(_, text)| text);
+            .iter()
+            .position(|(submitted, _)| *submitted == target)?;
+        Some(self.submitted.remove(pos).1)
+    }
+
+    /// Drains all committed [`TextEntryTarget::TargetPole`] drafts in order.
+    pub fn drain_submitted_poles(&mut self) -> Vec<(u8, String)> {
+        let mut poles = Vec::new();
+        let mut remaining = Vec::new();
+        for (target, text) in self.submitted.drain(..) {
+            if let TextEntryTarget::TargetPole(index) = target {
+                poles.push((index, text));
+            } else {
+                remaining.push((target, text));
+            }
         }
-        None
+        self.submitted = remaining;
+        poles
     }
 
     #[cfg(test)]
     fn push(&mut self, character: char) {
-        if self.editing.is_some() {
-            self.buffer.insert_char(character);
+        if self.editing.is_some() && self.buffer.insert_char(character) {
+            self.note_edited();
         }
     }
 
     #[cfg(test)]
     pub(crate) fn paste(&mut self, text: &str) {
-        if self.editing.is_some() {
-            self.buffer.paste(text);
+        if self.editing.is_some() && self.buffer.paste(text) {
+            self.note_edited();
         }
     }
 
     fn enter(&mut self, shift_held: bool) {
         if self.buffer.multiline() && shift_held {
-            self.buffer.insert_char('\n');
+            if self.buffer.insert_char('\n') {
+                self.note_edited();
+            }
         } else {
             self.submit();
         }
@@ -214,8 +426,16 @@ impl TextEntry {
             return;
         };
         if target.submits() {
-            self.submitted = Some((target, self.buffer.text().to_owned()));
+            let text = self.buffer.text().to_owned();
+            if let TextEntryTarget::TargetPole(index) = target {
+                if let Some(slot) = self.pole_values.get_mut(index as usize) {
+                    slot.clone_from(&text);
+                }
+            }
+            self.submitted.push((target, text));
         }
+        self.dirty = false;
+        self.idle_secs = 0.0;
         if target.ends_on_submit() {
             self.editing = None;
             self.buffer.clear();
@@ -269,7 +489,11 @@ pub fn handle_text_entry_keyboard(
         })
     };
     if pressed && !on_box {
-        entry.cancel();
+        if editing.commits_on_blur() {
+            entry.commit_on_blur();
+        } else {
+            entry.cancel();
+        }
         if editing == TextEntryTarget::PluginSurface {
             if let Some(owner) = active_plugin.as_deref_mut() {
                 owner.0 = None;
@@ -285,7 +509,13 @@ pub fn handle_text_entry_keyboard(
         }
         match text_input.dispatch(&mut entry.buffer, event) {
             TextKeyOutcome::Enter { shift } => entry.enter(shift),
-            TextKeyOutcome::Edited { .. } | TextKeyOutcome::Tab | TextKeyOutcome::Ignored => {}
+            TextKeyOutcome::Edited { text_changed } => {
+                if text_changed {
+                    entry.note_edited();
+                }
+            }
+            TextKeyOutcome::Tab { shift } => entry.tab_cycle_pole(shift),
+            TextKeyOutcome::Ignored => {}
         }
     }
 }
@@ -536,9 +766,172 @@ mod tests {
         assert!(!app.world().resource::<TextEntry>().is_active());
         assert_eq!(app.world().resource::<ActivePluginTextInput>().0, None);
     }
-}
 
-#[test]
-fn discovery_query_allows_256_characters() {
-    assert_eq!(TextEntryTarget::DiscoveryQuery.max_chars(), 256);
+    #[test]
+    fn target_pole_commits_on_blur_enter_and_idle_while_escape_cancels() {
+        let mut app = App::new();
+        app.add_message::<KeyboardInput>()
+            .add_message::<KeyboardFocusLost>()
+            .init_resource::<TextEntry>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .add_systems(Update, handle_text_entry_keyboard);
+
+        // Spawn pole 0 box (not hovered) so a left click lands outside.
+        app.world_mut().spawn((
+            Interaction::None,
+            TextEntryBox(TextEntryTarget::TargetPole(0)),
+        ));
+        {
+            let mut entry = app.world_mut().resource_mut::<TextEntry>();
+            entry.begin(TextEntryTarget::TargetPole(0), "dark");
+            entry.push('!');
+            // Enter commits and keeps focus.
+            entry.submit();
+            assert_eq!(entry.editing(), Some(TextEntryTarget::TargetPole(0)));
+            assert_eq!(
+                entry
+                    .take_submitted(TextEntryTarget::TargetPole(0))
+                    .as_deref(),
+                Some("dark!")
+            );
+
+            // Typing marks dirty and idle commit fires at TEXT_IDLE_COMMIT_SECS.
+            entry.push('?');
+            assert!(entry.is_dirty());
+            assert_eq!(entry.tick_pole_idle(TEXT_IDLE_COMMIT_SECS * 0.5), None);
+            assert_eq!(
+                entry.tick_pole_idle(TEXT_IDLE_COMMIT_SECS * 0.6),
+                Some((0, "dark!?".to_owned()))
+            );
+            assert_eq!(
+                entry
+                    .take_submitted(TextEntryTarget::TargetPole(0))
+                    .as_deref(),
+                Some("dark!?")
+            );
+            entry.push('x');
+        }
+
+        // Outside pointer press commits on blur instead of cancelling.
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Left);
+        app.update();
+        let mut entry = app.world_mut().resource_mut::<TextEntry>();
+        assert!(!entry.is_active());
+        assert_eq!(
+            entry
+                .take_submitted(TextEntryTarget::TargetPole(0))
+                .as_deref(),
+            Some("dark!?x")
+        );
+
+        // Escape cancels without emitting a submission.
+        entry.begin(TextEntryTarget::TargetPole(0), "accepted");
+        entry.push('9');
+        entry.cancel();
+        assert!(!entry.is_active());
+        assert_eq!(entry.take_submitted(TextEntryTarget::TargetPole(0)), None);
+    }
+
+    #[test]
+    fn target_pole_tab_and_shift_tab_cycle_and_wrap_committing_each_leaving_pole() {
+        use crate::input_bindings::{test_shift_key, test_tab_key};
+        use bevy::input::keyboard::Key;
+        use bevy::input::ButtonState;
+
+        let mut app = App::new();
+        app.add_message::<KeyboardInput>()
+            .add_message::<KeyboardFocusLost>()
+            .init_resource::<TextEntry>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .add_systems(Update, handle_text_entry_keyboard);
+
+        {
+            let mut entry = app.world_mut().resource_mut::<TextEntry>();
+            entry.set_pole_values([
+                "dark".into(),
+                "bright".into(),
+                "empty".into(),
+                "crowded".into(),
+                "sketch".into(),
+                "photo".into(),
+            ]);
+            entry.begin(TextEntryTarget::TargetPole(5), "photo");
+            entry.push('s');
+        }
+
+        // Tab from pole 5 wraps to pole 0 and commits "photos" for pole 5.
+        app.world_mut().write_message(KeyboardInput {
+            key_code: test_tab_key(),
+            logical_key: Key::Tab,
+            state: ButtonState::Pressed,
+            text: None,
+            repeat: false,
+            window: Entity::PLACEHOLDER,
+        });
+        app.update();
+        {
+            let mut entry = app.world_mut().resource_mut::<TextEntry>();
+            assert_eq!(entry.editing(), Some(TextEntryTarget::TargetPole(0)));
+            assert_eq!(entry.text(TextEntryTarget::TargetPole(0)), Some("dark"));
+            assert_eq!(
+                entry.drain_submitted_poles(),
+                vec![(5, "photos".to_owned())]
+            );
+        }
+
+        // Shift+Tab from pole 0 wraps back to pole 5 with "photos" preserved.
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(test_shift_key());
+        app.world_mut().write_message(KeyboardInput {
+            key_code: test_tab_key(),
+            logical_key: Key::Tab,
+            state: ButtonState::Pressed,
+            text: None,
+            repeat: false,
+            window: Entity::PLACEHOLDER,
+        });
+        app.update();
+        {
+            let mut entry = app.world_mut().resource_mut::<TextEntry>();
+            assert_eq!(entry.editing(), Some(TextEntryTarget::TargetPole(5)));
+            assert_eq!(entry.text(TextEntryTarget::TargetPole(5)), Some("photos"));
+            assert_eq!(entry.drain_submitted_poles(), vec![(0, "dark".to_owned())]);
+        }
+    }
+
+    #[test]
+    fn target_pole_and_discovery_query_respect_character_limits() {
+        let mut entry = TextEntry::default();
+        let huge = "a".repeat(3000);
+        entry.begin(TextEntryTarget::TargetPole(2), "");
+        entry.paste(&huge);
+        assert_eq!(
+            entry
+                .text(TextEntryTarget::TargetPole(2))
+                .map(|s| s.chars().count()),
+            Some(MAX_TARGET_POLE_CHARS)
+        );
+
+        entry.begin(TextEntryTarget::DiscoveryQuery, "");
+        entry.paste(&huge);
+        assert_eq!(
+            entry
+                .text(TextEntryTarget::DiscoveryQuery)
+                .map(|s| s.chars().count()),
+            Some(MAX_LONG_CHARS)
+        );
+        entry.submit();
+        assert!(!entry.is_active());
+        assert_eq!(
+            entry
+                .take_submitted(TextEntryTarget::DiscoveryQuery)
+                .map(|s| s.chars().count()),
+            Some(MAX_LONG_CHARS)
+        );
+    }
 }

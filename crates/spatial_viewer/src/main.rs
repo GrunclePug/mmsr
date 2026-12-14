@@ -737,21 +737,16 @@ fn main() -> Result<()> {
         .add_systems(Update, plugins_client::drive_plugins)
         .add_plugins(viewer_plugins::ViewerPluginsPlugin::default())
         .init_resource::<sources_client::SourcesClientTask>()
-        .init_resource::<spatial_viewer_ui::discovery_panel::Panel>()
-        .init_resource::<discovery_client::Client>()
-        .init_resource::<discovery_client::TargetClient>()
-        .init_resource::<target_viewport::Viewport>()
-        .init_resource::<discovery_previews::Loader>()
+        .add_plugins((
+            spatial_viewer_ui::DiscoverPanelPlugin,
+            target_viewport::TargetViewportPlugin,
+            discovery_previews::DiscoveryPreviewsPlugin,
+            discovery_client::DiscoveryClientPlugin,
+        ))
         .add_systems(
             Update,
             (
-                spatial_viewer_ui::discovery_panel::shortcuts,
                 discovery_client::drive,
-                spatial_viewer_ui::discovery_panel::sliders,
-                target_viewport::drive,
-                discovery_client::drive_target,
-                discovery_previews::drive,
-                spatial_viewer_ui::discovery_panel::fit_thumbnail,
                 spatial_viewer_ui::discovery_panel::display,
             )
                 .chain(),
@@ -2024,7 +2019,9 @@ fn sync_scene_camera_experimental_pipeline(
     }
 }
 
-fn disable_camera_msaa(mut cameras: Query<&mut Msaa, With<Camera>>) {
+fn disable_camera_msaa(
+    mut cameras: Query<&mut Msaa, (With<Camera>, Without<target_viewport::TargetViewportCamera>)>,
+) {
     for mut msaa in &mut cameras {
         *msaa = Msaa::Off;
     }
@@ -2203,6 +2200,7 @@ fn toggle_pause_menu(
     mut plugin_focus: Option<ResMut<PluginKeyboardFocus>>,
     mut active_plugin_text: Option<ResMut<ActivePluginTextInput>>,
     mut plugin_ui_events: Option<ResMut<PluginUiEvents>>,
+    mut discovery_panel: Option<ResMut<spatial_viewer_ui::discovery_panel::Panel>>,
     mut query: Query<&mut FlyCamera>,
 ) {
     let stop_camera = |query: &mut Query<&mut FlyCamera>| {
@@ -2273,6 +2271,16 @@ fn toggle_pause_menu(
     if menu_combobox.is_open() {
         menu_combobox.close();
         return;
+    }
+    if pause_menu.discovering() {
+        if let Some(panel) = discovery_panel.as_deref_mut() {
+            if panel.dismiss_preview_on_escape() {
+                if text_entry.is_active() {
+                    text_entry.cancel();
+                }
+                return;
+            }
+        }
     }
     if controls.input_focused() {
         controls.clear_focus();
@@ -3488,7 +3496,6 @@ mod tests {
         initialize(&mut world, spatial_viewer_ui::discovery_panel::input);
         initialize(&mut world, spatial_viewer_ui::discovery_panel::display);
         initialize(&mut world, discovery_client::drive);
-        initialize(&mut world, discovery_previews::drive);
         initialize(&mut world, handle_text_entry_keyboard);
         initialize(&mut world, handle_control_keyboard);
         initialize(&mut world, spatial_viewer_ui::handle_text_field_pointer);

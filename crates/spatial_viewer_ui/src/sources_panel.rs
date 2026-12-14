@@ -421,6 +421,7 @@ impl SourcesForm {
             title: field.label.clone(),
             options: options.clone(),
             selected: self.effective(field).as_text(),
+            disabled: Vec::new(),
         })
     }
 
@@ -436,6 +437,7 @@ impl SourcesForm {
             title: "Source type".to_owned(),
             options: self.type_options(),
             selected: self.selected_plugin().unwrap_or_default().to_owned(),
+            disabled: Vec::new(),
         }
     }
 
@@ -538,14 +540,15 @@ impl SourcesForm {
     }
 
     fn submit_text_field(&mut self, index: usize, text: String) {
-        let submit = self
+        let valid_text_field = self
             .visible_fields()
             .get(index)
-            .is_some_and(|field| field.submit_on_enter);
-        self.set_text_field(index, text);
-        if submit {
-            self.begin_add();
+            .is_some_and(|field| !field.disabled && field.kind == FieldKind::Text);
+        if !valid_text_field {
+            return;
         }
+        self.set_text_field(index, text);
+        self.begin_add();
     }
 
     /// The draft's non-empty text fields, as they stand while being typed.
@@ -1893,5 +1896,29 @@ mod tests {
         form.switch(FormPurpose::Source);
         form.show_schemas(schemas);
         assert_eq!(form.selected_plugin(), Some("example:second"));
+    }
+
+    #[test]
+    fn enter_in_any_sources_form_text_field_submits_validate_add() {
+        let mut form = ready_form();
+        form.switch(FormPurpose::Discovery);
+        form.show_schemas(vec![url_schema()]);
+        assert!(!form.visible_fields()[0].submit_on_enter);
+
+        let mut text_entry = TextEntry::default();
+        begin_text_edit(&mut form, &mut text_entry, 0);
+        text_entry.paste("https://gallery.example/search?q={query}&page=*");
+        text_entry.submit_for_test();
+        finish_source_edit(&mut form, &mut text_entry);
+
+        let requests = form.take_requests();
+        assert!(
+            matches!(
+                requests.as_slice(),
+                [SourcesRequest::Validate { config, .. }]
+                    if config["url"].as_text() == "https://gallery.example/search?q={query}&page=*"
+            ),
+            "expected Enter to trigger Validate/Add, got {requests:?}"
+        );
     }
 }

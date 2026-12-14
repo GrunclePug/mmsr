@@ -109,6 +109,13 @@ impl HudFonts {
     }
 }
 
+/// Raw bytes for an embedded font family, for width measurement.
+pub(crate) fn embedded_font_bytes(family: &str) -> Option<&'static [u8]> {
+    EMBEDDED
+        .iter()
+        .find_map(|(name, _, bytes)| (*name == family).then_some(*bytes))
+}
+
 /// Add the embedded faces to the app's fonts. Without text support (no
 /// `Assets<Font>`), there is nothing to add.
 pub(super) fn add_embedded_fonts(app: &mut App) {

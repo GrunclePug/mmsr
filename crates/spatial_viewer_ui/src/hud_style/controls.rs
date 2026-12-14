@@ -10,7 +10,7 @@
 use bevy::prelude::*;
 use bevy::render::render_resource::{AsBindGroup, ShaderType};
 use bevy::shader::ShaderRef;
-use bevy::ui_render::prelude::UiMaterial;
+use bevy::ui_render::prelude::{MaterialNode, UiMaterial};
 use spatial_theme::{Gradient, Rgba, Theme};
 
 use super::cap_button::HudAccent;
@@ -18,7 +18,7 @@ use super::chassis::{css_shadow, drop_shadow};
 use super::color::{srgb, srgb_lightened, srgb_scaled, srgb_with_alpha, ui_color};
 use super::fonts::{HudFonts, TextRole};
 use super::interaction::HudInteraction;
-use super::material::{HudMaterialSpec, NodeMetrics};
+use super::material::{HudMaterialOwner, HudMaterialSpec, NodeMetrics};
 use super::shape::CornerShape;
 use super::theme::HudTheme;
 
@@ -198,6 +198,63 @@ pub struct StatusLamp {
     pub tone: LampTone,
     /// Lit.
     pub lit: bool,
+}
+
+/// Optional animation mode attached to a [`StatusLamp`] entity.
+///
+/// Reads `theme.motion.live_pulse` and `theme.motion.pending_blink`. A
+/// zero-duration transition (as in reduced-motion presets) renders as
+/// [`Self::Static`].
+#[derive(Component, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LampAnimation {
+    /// Steady lit or unlit lamp.
+    #[default]
+    Static,
+    /// Smooth pulse driven by `theme.motion.live_pulse`.
+    LivePulse,
+    /// Two-step blink driven by `theme.motion.pending_blink`.
+    PendingBlink,
+}
+
+/// Instantaneous opacity / glow intensity factor in `0.0..=1.0` for a lit
+/// [`StatusLamp`] under `animation` at `elapsed_secs`.
+///
+/// Returns `1.0` for [`LampAnimation::Static`] or whenever the corresponding
+/// motion transition has a zero duration (reduced-motion presets).
+pub fn lamp_animation_factor(animation: LampAnimation, theme: &Theme, elapsed_secs: f32) -> f32 {
+    match animation {
+        LampAnimation::Static => 1.0,
+        LampAnimation::LivePulse => {
+            let period = theme.motion.live_pulse.duration.as_secs_f32();
+            if period <= 0.0 {
+                return 1.0;
+            }
+            let phase = elapsed_secs.rem_euclid(period) / period;
+            let wave = 0.5 * (1.0 + (phase * std::f32::consts::TAU).cos());
+            0.42 + 0.58 * wave
+        }
+        LampAnimation::PendingBlink => {
+            let period = theme.motion.pending_blink.duration.as_secs_f32();
+            if period <= 0.0 {
+                return 1.0;
+            }
+            let phase = elapsed_secs.rem_euclid(period) / period;
+            if phase < 0.5 {
+                1.0
+            } else {
+                0.28
+            }
+        }
+    }
+}
+
+fn lamp_glow(lamp: &StatusLamp, theme: &Theme, factor: f32) -> BoxShadow {
+    let (lit, _) = lamp.tone.colors(theme);
+    BoxShadow(if lamp.lit {
+        vec![glow(lit, factor, 5.0), glow(lit, 0.55 * factor, 12.0)]
+    } else {
+        Vec::new()
+    })
 }
 
 /// Shader parameters for [`ControlMaterial`]. Colors are sRGB with straight
@@ -483,12 +540,7 @@ impl HudMaterialSpec for StatusLamp {
     }
 
     fn box_shadow(&self, theme: &Theme, _: HudInteraction) -> Option<BoxShadow> {
-        let (lit, _) = self.tone.colors(theme);
-        Some(BoxShadow(if self.lit {
-            vec![glow(lit, 1.0, 5.0), glow(lit, 0.55, 12.0)]
-        } else {
-            Vec::new()
-        }))
+        Some(lamp_glow(self, theme, 1.0))
     }
 
     fn border_radius(&self, _theme: &Theme) -> Option<BorderRadius> {
@@ -561,6 +613,52 @@ pub fn sync_key_pips(
             tone,
             lit: key.selected,
         });
+    }
+}
+
+/// Modulates lit [`StatusLamp`] materials and glows that carry a
+/// [`LampAnimation`] component, using `theme.motion.live_pulse` and
+/// `theme.motion.pending_blink`. Zero-duration motion tokens stay static.
+#[allow(clippy::type_complexity)]
+pub fn animate_status_lamps(
+    time: Option<Res<Time<Real>>>,
+    theme: Res<HudTheme>,
+    mut materials: Option<ResMut<Assets<ControlMaterial>>>,
+    mut lamps: Query<(
+        &StatusLamp,
+        &LampAnimation,
+        Option<&MaterialNode<ControlMaterial>>,
+        Option<&mut HudMaterialOwner<StatusLamp>>,
+        Option<&mut BoxShadow>,
+    )>,
+) {
+    let elapsed = time.as_deref().map_or(0.0, Time::elapsed_secs);
+    for (lamp, animation, material_node, mut owner, mut shadow) in &mut lamps {
+        let factor = if lamp.lit {
+            lamp_animation_factor(*animation, &theme, elapsed)
+        } else {
+            1.0
+        };
+        if let (Some(materials), Some(handle)) = (materials.as_deref_mut(), material_node) {
+            let current = materials
+                .get(handle.id())
+                .map(|mat| mat.uniform.params.y)
+                .unwrap_or(1.0);
+            if (current - factor).abs() > 1e-4 {
+                if let Some(mat) = materials.get_mut(handle.id()) {
+                    mat.uniform.params.y = factor;
+                }
+            }
+        }
+        if let Some(shadow) = shadow.as_deref_mut() {
+            let next = lamp_glow(lamp, &theme, factor);
+            if *shadow != next {
+                *shadow = next.clone();
+                if let Some(owner) = owner.as_deref_mut() {
+                    owner.set_shadow(Some(next));
+                }
+            }
+        }
     }
 }
 
@@ -744,5 +842,107 @@ mod tests {
         let theme = app.world().resource::<HudTheme>();
         let color = app.world().get::<TextColor>(label_entity).expect("color");
         assert_eq!(color.0, ui_color(theme.ink.primary));
+    }
+
+    #[test]
+    fn lamp_animation_pulses_blinks_and_honors_zero_duration_reduced_motion() {
+        let theme = Theme::default();
+        assert_eq!(
+            lamp_animation_factor(LampAnimation::Static, &theme, 0.3),
+            1.0
+        );
+        // LivePulse starts at 1.0, dips at half-period (0.8s), returns at full period (1.6s).
+        let start = lamp_animation_factor(LampAnimation::LivePulse, &theme, 0.0);
+        let mid = lamp_animation_factor(LampAnimation::LivePulse, &theme, 0.8);
+        let end = lamp_animation_factor(LampAnimation::LivePulse, &theme, 1.6);
+        assert!((start - 1.0).abs() < 1e-5);
+        assert!(mid < 0.5 && mid > 0.3);
+        assert!((end - 1.0).abs() < 1e-5);
+
+        // PendingBlink is 1.0 in first half (0..0.6s) and dimmed in second half (0.6..1.2s).
+        assert_eq!(
+            lamp_animation_factor(LampAnimation::PendingBlink, &theme, 0.2),
+            1.0
+        );
+        assert!(lamp_animation_factor(LampAnimation::PendingBlink, &theme, 0.8) < 0.5);
+
+        // Reduced-motion preset (0 ms durations) renders Static (1.0 everywhere).
+        let mut reduced = theme.clone();
+        reduced.motion.live_pulse.duration = std::time::Duration::ZERO;
+        reduced.motion.pending_blink.duration = std::time::Duration::ZERO;
+        assert_eq!(
+            lamp_animation_factor(LampAnimation::LivePulse, &reduced, 0.8),
+            1.0
+        );
+        assert_eq!(
+            lamp_animation_factor(LampAnimation::PendingBlink, &reduced, 0.8),
+            1.0
+        );
+    }
+
+    #[test]
+    fn animate_status_lamps_updates_material_opacity_and_respects_unlit() {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+            .init_asset::<ControlMaterial>()
+            .init_resource::<HudTheme>()
+            .init_resource::<Time<Real>>()
+            .add_systems(Update, animate_status_lamps);
+        let handle = {
+            let mut materials = app.world_mut().resource_mut::<Assets<ControlMaterial>>();
+            materials.add(ControlMaterial {
+                uniform: lamp_uniform(
+                    &StatusLamp {
+                        tone: LampTone::Live,
+                        lit: true,
+                    },
+                    &Theme::default(),
+                    NodeMetrics {
+                        size: Vec2::splat(5.0),
+                        scale: 1.0,
+                    },
+                ),
+            })
+        };
+        let entity = app
+            .world_mut()
+            .spawn((
+                StatusLamp {
+                    tone: LampTone::Live,
+                    lit: true,
+                },
+                LampAnimation::PendingBlink,
+                MaterialNode(handle.clone()),
+                BoxShadow(Vec::new()),
+            ))
+            .id();
+        // Advance Real time to 0.8s (second half of 1200ms pending blink).
+        app.world_mut()
+            .resource_mut::<Time<Real>>()
+            .advance_by(std::time::Duration::from_millis(800));
+        app.update();
+        let opacity = app
+            .world()
+            .resource::<Assets<ControlMaterial>>()
+            .get(handle.id())
+            .unwrap()
+            .uniform
+            .params
+            .y;
+        assert!(opacity < 0.5, "expected dimmed blink, got {opacity}");
+
+        // Turning the lamp unlit restores opacity to 1.0 and clears glow shadow.
+        app.world_mut().get_mut::<StatusLamp>(entity).unwrap().lit = false;
+        app.update();
+        let opacity = app
+            .world()
+            .resource::<Assets<ControlMaterial>>()
+            .get(handle.id())
+            .unwrap()
+            .uniform
+            .params
+            .y;
+        assert_eq!(opacity, 1.0);
+        assert!(app.world().get::<BoxShadow>(entity).unwrap().0.is_empty());
     }
 }

@@ -510,24 +510,26 @@ pub(crate) fn apply_billboard_menu_commands(
                 Some(pause),
                 Some(panel),
                 Some(MenuTarget::Billboard(MenuItem {
+                    path,
                     point_key: Some(key),
                     ..
                 })),
             ) = (pause.as_mut(), discovery.as_mut(), target.0.as_ref())
             {
                 if panel.can_target(true) {
-                    panel.open_target(key.to_string());
+                    let display = (!path.is_empty()).then(|| file_name(path));
+                    panel.open_target_named(key.to_string(), display);
                     pause.open_discovery();
                 }
             }
             continue;
         }
         if command == BillboardMenuCommand::Discover {
-            if let Some(pause) = pause
-                .as_mut()
-                .filter(|_| discovery.as_ref().is_some_and(|p| p.available()))
-            {
-                pause.open_discovery()
+            if let (Some(pause), Some(panel)) = (pause.as_mut(), discovery.as_mut()) {
+                if panel.available() {
+                    panel.open_plain();
+                    pause.open_discovery();
+                }
             }
             continue;
         }

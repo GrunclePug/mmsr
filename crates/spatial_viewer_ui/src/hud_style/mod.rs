@@ -43,16 +43,17 @@ pub use chassis::{
 };
 pub use color::{srgb, srgb_lightened, srgb_scaled, srgb_with_alpha, ui_color};
 pub use controls::{
-    apply_control_presses, key_shadow, key_uniform, lamp_uniform, segmented_uniform,
-    style_key_labels, sync_key_pips, sync_segments, toggle_uniform, ControlMaterial,
-    ControlUniform, HudKey, HudKeyLabel, HudKeyPip, HudSegment, HudSegmented, HudToggle, KeyStyle,
-    LampTone, StatusLamp,
+    animate_status_lamps, apply_control_presses, key_shadow, key_uniform, lamp_animation_factor,
+    lamp_uniform, segmented_uniform, style_key_labels, sync_key_pips, sync_segments,
+    toggle_uniform, ControlMaterial, ControlUniform, HudKey, HudKeyLabel, HudKeyPip, HudSegment,
+    HudSegmented, HudToggle, KeyStyle, LampAnimation, LampTone, StatusLamp,
 };
 pub use dot_matrix::{
     dot_matrix_uniform, pack_levels, set_slider_fraction, ColumnLevel, DotMatrix,
     DotMatrixMaterial, DotMatrixUniform, MatrixFill, MatrixHead, MatrixLayout, MATRIX_PAD,
     MAX_LEVEL_COLUMNS, NEEDLE_OVERHANG_PX,
 };
+pub(crate) use fonts::embedded_font_bytes;
 pub use fonts::{HudFonts, TextRole, DOTO, GEIST, GEIST_MONO};
 pub use icons::HudIcon;
 pub use interaction::{sync_hud_interactions, HudInteraction};
@@ -159,7 +160,12 @@ fn add_style_systems(app: &mut App) {
         )
         .add_systems(
             PostUpdate,
-            (place_grille_slots, releases, materials)
+            (
+                place_grille_slots,
+                releases,
+                materials,
+                animate_status_lamps,
+            )
                 .chain()
                 .in_set(HudMaterialSystems),
         );

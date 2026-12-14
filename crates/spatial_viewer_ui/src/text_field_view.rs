@@ -2251,6 +2251,7 @@ mod tests {
                     },
                 ],
                 selected: String::new(),
+                disabled: Vec::new(),
             },
         );
         app.world_mut()
@@ -2826,6 +2827,7 @@ mod tests {
                     detail: None,
                 }],
                 selected: String::new(),
+                disabled: Vec::new(),
             },
         );
         settle(&mut app);

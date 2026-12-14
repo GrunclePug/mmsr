@@ -77,6 +77,12 @@ impl<S: HudMaterialSpec> HudMaterialOwner<S> {
     pub fn material(&self) -> AssetId<S::Material> {
         self.material
     }
+
+    /// Update the shadow snapshot owned by the sync, when a companion system
+    /// (such as lamp animation) modulates the owned shadow.
+    pub(super) fn set_shadow(&mut self, shadow: Option<BoxShadow>) {
+        self.shadow = shadow;
+    }
 }
 
 /// A styled node: its spec, layout, interaction, material and ownership.

@@ -166,7 +166,7 @@ pub(crate) struct TextActionOutcome {
 pub(crate) enum TextKeyOutcome {
     Edited { text_changed: bool },
     Enter { shift: bool },
-    Tab,
+    Tab { shift: bool },
     Ignored,
 }
 
@@ -1002,7 +1002,9 @@ pub(crate) fn dispatch_text_key_event(
         Key::Enter => TextKeyOutcome::Enter {
             shift: held.contains(Modifier::Shift),
         },
-        Key::Tab => TextKeyOutcome::Tab,
+        Key::Tab => TextKeyOutcome::Tab {
+            shift: held.contains(Modifier::Shift),
+        },
         Key::Character(characters) if !modifiers.blocks_character_input(keys) => {
             let mut text_changed = false;
             for character in characters.chars() {

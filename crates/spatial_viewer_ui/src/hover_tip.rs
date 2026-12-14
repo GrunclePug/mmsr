@@ -1,0 +1,383 @@
+//! Reusable hover and keyboard-focus tooltip chip styled identically to
+//! [`choice_control`](crate::choice_control)'s popup tooltip: opaque
+//! `Chassis::floating()`, clamped inside the HUD frame, with dwell delay and
+//! wrapped max width.
+
+use bevy::prelude::*;
+use bevy::window::PrimaryWindow;
+
+use crate::choice_control::{
+    combo_bounds, logical_rect, tip_limits, MenuCombobox, TIP_DWELL_SECS, TIP_GAP, TIP_MAX_WIDTH,
+};
+use crate::hud_style::{floating_drop_shadow, Chassis, TextRole};
+use crate::menu_style::{FocusRing, MenuInk, MenuText};
+use crate::{display_if, MENU_COMBOBOX_Z_INDEX};
+
+/// Attaches a hover and keyboard-focus tooltip to any UI node.
+///
+/// Empty text suppresses the tooltip so pooled nodes can keep the component
+/// and update its string in place.
+#[derive(Component, Clone, Debug, Default, PartialEq, Eq)]
+pub struct HoverTip(pub String);
+
+impl HoverTip {
+    pub fn new(text: impl Into<String>) -> Self {
+        Self(text.into())
+    }
+}
+
+/// Marker for the single floating tooltip chip spawned at the window root.
+#[derive(Component, Clone, Copy, Debug, Default)]
+#[doc(hidden)]
+pub struct HoverTipRoot;
+
+/// Marker for the tooltip chip's body text node.
+#[derive(Component, Clone, Copy, Debug, Default)]
+#[doc(hidden)]
+pub struct HoverTipText;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HoverTipKey {
+    entity: Entity,
+    text: String,
+    keyboard: bool,
+}
+
+#[derive(Default)]
+#[doc(hidden)]
+pub struct HoverTipDwell {
+    key: Option<HoverTipKey>,
+    elapsed: f32,
+}
+
+/// Spawns the shared [`HoverTip`] floating chip at the window root.
+pub fn spawn_hover_tip(parent: &mut ChildSpawnerCommands) {
+    parent
+        .spawn((
+            Node {
+                display: Display::None,
+                position_type: PositionType::Absolute,
+                max_width: Val::Px(TIP_MAX_WIDTH),
+                padding: UiRect::axes(Val::Px(10.0), Val::Px(7.0)),
+                flex_direction: FlexDirection::Column,
+                overflow: Overflow::clip(),
+                ..default()
+            },
+            // Revealed once laid out so it never flashes at its prior position.
+            Visibility::Hidden,
+            Chassis::floating(),
+            floating_drop_shadow(),
+            GlobalZIndex(MENU_COMBOBOX_Z_INDEX + 1),
+            HoverTipRoot,
+        ))
+        .with_child((
+            Text::default(),
+            MenuText::new(TextRole::Body, MenuInk::PRIMARY),
+            HoverTipText,
+        ));
+}
+
+/// Places a tooltip of `tip` size for an `anchor` rect inside `bounds`: below
+/// the anchor when room exists, flipped above otherwise, and clamped within
+/// `bounds`.
+pub fn hover_tip_rect(anchor: Rect, tip: Vec2, bounds: Rect) -> Rect {
+    let tip = tip.min(bounds.size().max(Vec2::ZERO));
+    let x = anchor.min.x.min(bounds.max.x - tip.x).max(bounds.min.x);
+    let below = anchor.max.y + TIP_GAP;
+    let above = anchor.min.y - TIP_GAP - tip.y;
+    let y = if below + tip.y <= bounds.max.y {
+        below
+    } else if above >= bounds.min.y {
+        above
+    } else {
+        below.min(bounds.max.y - tip.y).max(bounds.min.y)
+    };
+    Rect::from_corners(Vec2::new(x, y), Vec2::new(x, y) + tip)
+}
+
+type HoverTipSourceQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static HoverTip,
+        Option<&'static Interaction>,
+        Option<&'static FocusRing>,
+        &'static ComputedNode,
+        &'static UiGlobalTransform,
+        Option<&'static InheritedVisibility>,
+    ),
+    (Without<HoverTipRoot>, Without<HoverTipText>),
+>;
+
+type HoverTipChipQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static mut Node,
+        &'static mut Visibility,
+        &'static ComputedNode,
+    ),
+    (With<HoverTipRoot>, Without<HoverTipText>),
+>;
+
+type HoverTipTextQuery<'w, 's> =
+    Query<'w, 's, &'static mut Text, (With<HoverTipText>, Without<HoverTipRoot>)>;
+
+/// Shows the [`HoverTip`] for the topmost hovered (or keyboard-focused) node
+/// after [`TIP_DWELL_SECS`] and hides it when the pointer leaves or a menu
+/// combobox opens.
+#[allow(clippy::too_many_arguments)]
+pub fn update_hover_tip(
+    time: Option<Res<Time<Real>>>,
+    combo: Option<Res<MenuCombobox>>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    sources: HoverTipSourceQuery,
+    mut chips: HoverTipChipQuery,
+    mut texts: HoverTipTextQuery,
+    mut dwell: Local<HoverTipDwell>,
+) {
+    let combo_open = combo.as_deref().is_some_and(MenuCombobox::is_open);
+    let window = windows.single().ok();
+    let cursor = window.and_then(Window::cursor_position);
+    let bounds = window.map(|w| combo_bounds(w.resolution.size()));
+
+    let active = if combo_open {
+        None
+    } else {
+        let mut best_hover: Option<(u32, HoverTipKey, Rect)> = None;
+        let mut best_focus: Option<(u32, HoverTipKey, Rect)> = None;
+        for (entity, tip, interaction, focus, computed, transform, inherited_vis) in &sources {
+            let trimmed = tip.0.trim();
+            if trimmed.is_empty()
+                || computed.size().x <= 0.0
+                || computed.size().y <= 0.0
+                || inherited_vis.is_some_and(|vis| !vis.get())
+            {
+                continue;
+            }
+            let rect = logical_rect(computed, transform);
+            let hovered = match interaction {
+                Some(interaction) => *interaction == Interaction::Hovered,
+                None => cursor.is_some_and(|pos| rect.contains(pos)),
+            };
+            let stack = computed.stack_index;
+            if hovered {
+                if best_hover
+                    .as_ref()
+                    .is_none_or(|(best_stack, ..)| stack >= *best_stack)
+                {
+                    best_hover = Some((
+                        stack,
+                        HoverTipKey {
+                            entity,
+                            text: trimmed.to_owned(),
+                            keyboard: false,
+                        },
+                        rect,
+                    ));
+                }
+            } else if focus.is_some_and(|ring| ring.active)
+                && best_focus
+                    .as_ref()
+                    .is_none_or(|(best_stack, ..)| stack >= *best_stack)
+            {
+                best_focus = Some((
+                    stack,
+                    HoverTipKey {
+                        entity,
+                        text: trimmed.to_owned(),
+                        keyboard: true,
+                    },
+                    rect,
+                ));
+            }
+        }
+        best_hover.or(best_focus).map(|(_, key, rect)| (key, rect))
+    };
+
+    let Some((key, anchor)) = active else {
+        dwell.key = None;
+        dwell.elapsed = 0.0;
+        for (mut node, mut visibility, _) in &mut chips {
+            if node.display != Display::None {
+                node.display = Display::None;
+            }
+            if *visibility != Visibility::Hidden {
+                *visibility = Visibility::Hidden;
+            }
+        }
+        return;
+    };
+
+    if dwell.key.as_ref() != Some(&key) {
+        dwell.key = Some(key.clone());
+        dwell.elapsed = 0.0;
+    } else if let Some(time) = time.as_deref() {
+        dwell.elapsed += time.delta_secs();
+    }
+
+    let shown = dwell.elapsed >= TIP_DWELL_SECS;
+    let mut retexted = false;
+    if shown {
+        for mut text in &mut texts {
+            if text.0 != key.text {
+                text.0.clone_from(&key.text);
+                retexted = true;
+            }
+        }
+    }
+
+    for (mut node, mut visibility, computed) in &mut chips {
+        let laid_out = node.display == Display::Flex && !retexted && computed.size().y > 0.0;
+        let next_display = display_if(shown);
+        if node.display != next_display {
+            node.display = next_display;
+        }
+        let placed = match (shown && laid_out, bounds) {
+            (true, Some(bounds)) => {
+                let size = computed.size() * computed.inverse_scale_factor();
+                let rect = hover_tip_rect(anchor, size, bounds);
+                if node.left != Val::Px(rect.min.x) {
+                    node.left = Val::Px(rect.min.x);
+                }
+                if node.top != Val::Px(rect.min.y) {
+                    node.top = Val::Px(rect.min.y);
+                }
+                true
+            }
+            _ => false,
+        };
+        if let Some(bounds) = bounds {
+            let (max_w, max_h) = tip_limits(bounds);
+            if node.max_width != Val::Px(max_w) {
+                node.max_width = Val::Px(max_w);
+            }
+            if node.max_height != Val::Px(max_h) {
+                node.max_height = Val::Px(max_h);
+            }
+        }
+        let next_vis = if placed {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        };
+        if *visibility != next_vis {
+            *visibility = next_vis;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy::window::WindowResolution;
+    use std::time::Duration;
+
+    fn computed_box(size: Vec2) -> ComputedNode {
+        ComputedNode {
+            size,
+            inverse_scale_factor: 1.0,
+            ..default()
+        }
+    }
+
+    #[test]
+    fn hover_tip_rect_flips_above_near_bottom_and_clamps_inside_bounds() {
+        let bounds = Rect::new(18.0, 18.0, 900.0, 420.0);
+        // Plenty of room below: places below anchor.
+        let below = hover_tip_rect(
+            Rect::new(100.0, 100.0, 200.0, 130.0),
+            Vec2::new(180.0, 32.0),
+            bounds,
+        );
+        assert!((below.min.y - (130.0 + TIP_GAP)).abs() < 1e-4);
+        assert!(below.max.x <= bounds.max.x && below.max.y <= bounds.max.y);
+
+        // Anchor near bottom-right: flips above and shifts left inside bounds.
+        let above = hover_tip_rect(
+            Rect::new(820.0, 385.0, 890.0, 415.0),
+            Vec2::new(200.0, 36.0),
+            bounds,
+        );
+        assert!((above.max.y - (385.0 - TIP_GAP)).abs() < 1e-4);
+        assert!(above.min.x >= bounds.min.x && above.max.x <= bounds.max.x);
+    }
+
+    #[test]
+    fn hover_tip_shows_after_dwell_for_hovered_and_focused_nodes() {
+        let mut app = App::new();
+        app.init_resource::<Time<Real>>()
+            .add_systems(Update, update_hover_tip);
+        app.world_mut().spawn((
+            Window {
+                resolution: WindowResolution::new(1280, 720),
+                ..default()
+            },
+            PrimaryWindow,
+        ));
+        app.world_mut()
+            .commands()
+            .spawn(Node::default())
+            .with_children(spawn_hover_tip);
+        app.world_mut().flush();
+
+        let target = app
+            .world_mut()
+            .spawn((
+                HoverTip::new("Pictures/catalog/landscapes"),
+                Interaction::Hovered,
+                computed_box(Vec2::new(120.0, 24.0)),
+                UiGlobalTransform::from(bevy::math::Affine2::from_translation(Vec2::new(
+                    200.0, 150.0,
+                ))),
+            ))
+            .id();
+
+        // First frame registers dwell key (elapsed = 0): still hidden.
+        app.update();
+        let (chip_entity, chip_node) = {
+            let mut q = app
+                .world_mut()
+                .query_filtered::<(Entity, &Node), With<HoverTipRoot>>();
+            let (e, n) = q.single(app.world()).unwrap();
+            (e, n.display)
+        };
+        assert_eq!(chip_node, Display::None);
+
+        // Advance past dwell delay: chip switches to Flex and populates text.
+        app.world_mut()
+            .resource_mut::<Time<Real>>()
+            .advance_by(Duration::from_millis(400));
+        app.update();
+        assert_eq!(
+            app.world().get::<Node>(chip_entity).unwrap().display,
+            Display::Flex
+        );
+        // Simulate Bevy layout measuring the tooltip chip.
+        *app.world_mut()
+            .get_mut::<ComputedNode>(chip_entity)
+            .unwrap() = computed_box(Vec2::new(180.0, 28.0));
+        app.update();
+        assert_eq!(
+            *app.world().get::<Visibility>(chip_entity).unwrap(),
+            Visibility::Inherited
+        );
+
+        // Pointer leaves, keyboard focus ring activates: tooltip re-arms for keyboard focus.
+        *app.world_mut().get_mut::<Interaction>(target).unwrap() = Interaction::None;
+        app.world_mut()
+            .entity_mut(target)
+            .insert(FocusRing { active: true });
+        app.update(); // resets dwell key to keyboard=true
+        app.world_mut()
+            .resource_mut::<Time<Real>>()
+            .advance_by(Duration::from_millis(400));
+        app.update();
+        app.update();
+        assert_eq!(
+            *app.world().get::<Visibility>(chip_entity).unwrap(),
+            Visibility::Inherited
+        );
+    }
+}

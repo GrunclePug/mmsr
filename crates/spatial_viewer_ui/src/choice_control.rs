@@ -1091,13 +1091,19 @@ pub enum ComboOwner {
     SourceField(usize),
     /// A field of the open plugin's settings form.
     PluginField(usize),
+    /// The Review workspace's "Save to" destination picker on Discover.
+    DiscoverDestination,
+    /// The Target workspace's overflow sampler picker on Discover.
+    DiscoverSampler,
 }
 
 impl ComboOwner {
     /// The key that opens the combobox for this owner.
     fn opened_by(self, button: &ViewerUiButton) -> bool {
         match (self, *button) {
-            (Self::SourceType, ViewerUiButton::SourceTypeOpen) => true,
+            (Self::SourceType, ViewerUiButton::SourceTypeOpen)
+            | (Self::DiscoverDestination, ViewerUiButton::DiscoverDestinationOpen)
+            | (Self::DiscoverSampler, ViewerUiButton::DiscoverSamplerOpen) => true,
             (Self::SourceField(owner), ViewerUiButton::SourceFieldOpen(index))
             | (Self::PluginField(owner), ViewerUiButton::PluginFieldOpen(index)) => owner == index,
             _ => false,
@@ -1111,8 +1117,20 @@ impl ComboOwner {
                 pause_menu.catalog_options_open() || pause_menu.discovering()
             }
             Self::PluginField(_) => pause_menu.paused && pause_menu.screen == PauseScreen::Plugins,
+            Self::DiscoverDestination | Self::DiscoverSampler => pause_menu.discovering(),
         }
     }
+}
+
+/// Current combobox choices offered by the Discover screen, populated by
+/// `discovery_panel` so [`close_stale_menu_combobox`] closes an open popup
+/// whenever destinations or sampler options change under it.
+#[derive(Resource, Default, Clone, Debug, PartialEq)]
+pub struct DiscoverComboState {
+    /// Current writable destination choices for [`ComboOwner::DiscoverDestination`].
+    pub destination: Option<ComboChoices>,
+    /// Current sampler choices for [`ComboOwner::DiscoverSampler`].
+    pub sampler: Option<ComboChoices>,
 }
 
 /// What a menu choice offers its combobox.
@@ -1128,6 +1146,8 @@ pub struct ComboChoices {
     pub options: Vec<ControlOption>,
     /// The value the field holds.
     pub selected: String,
+    /// Option values shown as disabled (non-selectable, tooltip still active).
+    pub disabled: Vec<String>,
 }
 
 /// The one combobox popup the menus share: which control opened it, what
@@ -1184,8 +1204,15 @@ impl MenuCombobox {
     /// list was opened with: the same field with the same options.
     pub fn still_offered(&self, current: Option<&ComboChoices>) -> bool {
         current.is_some_and(|current| {
-            current.identity == self.choices.identity && current.options == self.choices.options
+            current.identity == self.choices.identity
+                && current.options == self.choices.options
+                && current.disabled == self.choices.disabled
         })
+    }
+
+    /// Whether option `value` is disabled in the currently open popup.
+    pub fn is_option_disabled(&self, value: &str) -> bool {
+        self.choices.disabled.iter().any(|d| d == value)
     }
 
     /// The options.
@@ -1224,10 +1251,14 @@ impl MenuCombobox {
     }
 
     /// Picks the option visible row `row` showed and closes: the owner and
-    /// the picked value, for the owner's screen to apply.
+    /// the picked value, for the owner's screen to apply. Disabled options
+    /// cannot be picked and leave the popup open.
     pub fn pick(&mut self, row: usize) -> Option<(ComboOwner, String)> {
         let owner = self.owner?;
         let value = self.shown.get(row).cloned().flatten()?;
+        if self.is_option_disabled(&value) {
+            return None;
+        }
         self.close();
         Some((owner, value))
     }
@@ -1429,6 +1460,7 @@ pub fn close_stale_menu_combobox(
     mut combo: ResMut<MenuCombobox>,
     sources: Option<Res<SourcesForm>>,
     plugins: Option<Res<PluginsPanel>>,
+    discover: Option<Res<DiscoverComboState>>,
 ) {
     let Some(owner) = combo.owner() else {
         return;
@@ -1439,6 +1471,10 @@ pub fn close_stale_menu_combobox(
         ComboOwner::PluginField(index) => {
             plugins.as_deref().map(|panel| panel.field_choices(index))
         }
+        ComboOwner::DiscoverDestination => {
+            discover.as_deref().map(|state| state.destination.clone())
+        }
+        ComboOwner::DiscoverSampler => discover.as_deref().map(|state| state.sampler.clone()),
     };
     if let Some(current) = current {
         if !combo.still_offered(current.as_ref()) {
@@ -1624,10 +1660,10 @@ pub fn update_menu_combobox(
     }
     for (button, mut key) in &mut keys {
         if let ViewerUiButton::MenuComboOption(row) = *button {
-            let selected = combo
-                .row_option(row)
-                .is_some_and(|option| option.value == combo.selected());
-            let next = key.with_selected(selected);
+            let opt = combo.row_option(row);
+            let selected = opt.is_some_and(|option| option.value == combo.selected());
+            let disabled = opt.is_some_and(|option| combo.is_option_disabled(&option.value));
+            let next = key.with_selected(selected).with_disabled(disabled);
             key.set_if_neq(next);
         }
     }
@@ -1638,20 +1674,22 @@ pub struct ComboboxPlugin;
 
 impl Plugin for ComboboxPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<MenuCombobox>().add_systems(
-            Update,
-            (
-                handle_menu_combobox_input,
-                close_stale_menu_combobox,
-                update_menu_combobox,
-                update_combo_tip,
-            )
-                .chain()
-                // Presses on rows resolve first, against the rows as drawn,
-                // before the wheel or typing moves the list this frame.
-                .after(crate::handle_start_menu_buttons)
-                .after(crate::plugins_panel::handle_plugins_buttons),
-        );
+        app.init_resource::<MenuCombobox>()
+            .init_resource::<DiscoverComboState>()
+            .add_systems(
+                Update,
+                (
+                    handle_menu_combobox_input,
+                    close_stale_menu_combobox,
+                    update_menu_combobox,
+                    update_combo_tip,
+                )
+                    .chain()
+                    // Presses on rows resolve first, against the rows as drawn,
+                    // before the wheel or typing moves the list this frame.
+                    .after(crate::handle_start_menu_buttons)
+                    .after(crate::plugins_panel::handle_plugins_buttons),
+            );
     }
 }
 
@@ -1830,6 +1868,7 @@ mod tests {
             title: title.to_owned(),
             options,
             selected: selected.to_owned(),
+            disabled: Vec::new(),
         }
     }
 
@@ -2222,6 +2261,7 @@ mod tip_tests {
                     },
                 ],
                 selected: "a".to_owned(),
+                disabled: Vec::new(),
             },
         );
         app.update();
@@ -2452,6 +2492,7 @@ mod menu_combo_tests {
             title: "Pick".to_owned(),
             options,
             selected: String::new(),
+            disabled: Vec::new(),
         }
     }
 
@@ -2916,6 +2957,7 @@ mod menu_combo_tests {
                 })
                 .collect(),
             selected: "v0".into(),
+            disabled: Vec::new(),
         };
         app.world_mut()
             .resource_mut::<MenuCombobox>()
@@ -3083,4 +3125,86 @@ fn discovery_combo_owners_follow_active_screen() {
         assert!(owner.on_screen(&pause));
         pause.back();
     }
+    for owner in [ComboOwner::DiscoverDestination, ComboOwner::DiscoverSampler] {
+        pause.open_discovery();
+        assert!(owner.on_screen(&pause));
+        pause.open_catalog_options_screen();
+        assert!(!owner.on_screen(&pause));
+        pause.back();
+        assert!(!owner.on_screen(&pause));
+    }
+    assert!(ComboOwner::DiscoverDestination.opened_by(&ViewerUiButton::DiscoverDestinationOpen));
+    assert!(ComboOwner::DiscoverSampler.opened_by(&ViewerUiButton::DiscoverSamplerOpen));
+}
+
+#[test]
+fn close_stale_menu_combobox_closes_discover_owners_when_options_change() {
+    let mut app = App::new();
+    app.init_resource::<MenuCombobox>()
+        .init_resource::<DiscoverComboState>()
+        .add_systems(Update, close_stale_menu_combobox);
+
+    let dest_choices = ComboChoices {
+        identity: "discover::destination".into(),
+        title: "Save to".into(),
+        options: vec![
+            ControlOption {
+                value: "a".into(),
+                label: "Pictures/a".into(),
+                detail: None,
+            },
+            ControlOption {
+                value: "b".into(),
+                label: "Pictures/b".into(),
+                detail: None,
+            },
+            ControlOption {
+                value: "c".into(),
+                label: "Pictures/c".into(),
+                detail: None,
+            },
+        ],
+        selected: "a".into(),
+        disabled: Vec::new(),
+    };
+    app.world_mut()
+        .resource_mut::<DiscoverComboState>()
+        .destination = Some(dest_choices.clone());
+    app.world_mut()
+        .resource_mut::<MenuCombobox>()
+        .toggle(ComboOwner::DiscoverDestination, dest_choices.clone());
+    app.update();
+    assert!(app.world().resource::<MenuCombobox>().is_open());
+
+    // Changing the offered destinations closes the stale popup.
+    let mut updated = dest_choices;
+    updated.options.pop();
+    app.world_mut()
+        .resource_mut::<DiscoverComboState>()
+        .destination = Some(updated);
+    app.update();
+    assert!(!app.world().resource::<MenuCombobox>().is_open());
+
+    // Clearing sampler choices closes an open DiscoverSampler popup.
+    let sampler_choices = ComboChoices {
+        identity: "discover::sampler".into(),
+        title: "Sampler".into(),
+        options: vec![ControlOption {
+            value: "umap".into(),
+            label: "UMAP".into(),
+            detail: None,
+        }],
+        selected: "umap".into(),
+        disabled: Vec::new(),
+    };
+    app.world_mut().resource_mut::<DiscoverComboState>().sampler = Some(sampler_choices.clone());
+    app.world_mut()
+        .resource_mut::<MenuCombobox>()
+        .toggle(ComboOwner::DiscoverSampler, sampler_choices);
+    app.update();
+    assert!(app.world().resource::<MenuCombobox>().is_open());
+
+    app.world_mut().resource_mut::<DiscoverComboState>().sampler = None;
+    app.update();
+    assert!(!app.world().resource::<MenuCombobox>().is_open());
 }

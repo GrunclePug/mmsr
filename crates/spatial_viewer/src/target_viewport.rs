@@ -1,528 +1,1576 @@
-//! Off-screen, orthographic view of the pinned local neighborhood.
-use crate::{create_scene_render_target_image, image_loading::MediaBillboard};
-use bevy::{
-    camera::{visibility::RenderLayers, RenderTarget, ScalingMode},
-    prelude::*,
-    ui::RelativeCursorPosition,
-};
-use spatial_viewer_ui::{
-    discovery_panel::{Panel, TargetView},
-    PauseMenuState,
-};
+//! Dedicated 3D perspective Target Viewport on `RenderLayers::layer(4)`.
+//!
+//! Renders the target sphere, unlit camera-facing backdrop gradient, linear
+//! depth-fogged graticule/axes/locked vectors/neighbor cards, un-fogged seed
+//! image + live vector/handle into an `ImageRenderTarget` whose physical size
+//! and `scale_factor` track the UI container's exact logical box.
+//!
+//! Zero GPU work runs when the Target workspace is hidden or unseeded
+//! (`Camera::is_active == false`). Every color comes strictly from
+//! `spatial_theme::Theme` via `HudTheme`.
 
-const SPAN: f32 = 6.8;
+use std::collections::HashMap;
+use std::f32::consts::FRAC_PI_2;
+
+use bevy::asset::RenderAssetUsages;
+use bevy::camera::visibility::RenderLayers;
+use bevy::camera::{ClearColorConfig, ImageRenderTarget, RenderTarget};
+use bevy::core_pipeline::tonemapping::Tonemapping;
+use bevy::math::primitives::{Capsule3d, Cone, Cylinder, Rectangle, Sphere, Torus};
+use bevy::mesh::{Indices, PrimitiveTopology};
+use bevy::pbr::{DistanceFog, FogFalloff};
+use bevy::prelude::*;
+use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat, TextureUsages};
+use bevy::window::PrimaryWindow;
+use spatial_api::DisplayCoord;
+use spatial_viewer_ui::discovery_panel::math::{
+    fov_y, place_neighbors, v_mul, v_norm, Box2, CameraSnapshot, DEFAULT_NEIGHBOR_CAP,
+    MAX_DIRECTIONS, NEIGHBOR_LONG_SIDE, SEED_LONG_SIDE,
+};
+use spatial_viewer_ui::discovery_panel::target::TargetViewportOverlayLayout;
+use spatial_viewer_ui::discovery_panel::{destination_leaf, Panel, TargetViewportTexture};
+use spatial_viewer_ui::hud_style::{ui_color, HudTheme};
+use spatial_viewer_ui::PauseMenuState;
+
+use crate::image_loading::MediaBillboard;
+use crate::ExplorerScene;
+
+/// Dedicated render layer for the Discover Target 3D viewport (0=scene, 1=axis gizmo,
+/// 2=presentation quad, 3=translate gizmo, 4=Discover Target viewport).
+pub const TARGET_RENDER_LAYER: usize = 4;
+
+const MAX_NEIGHBOR_CARDS: usize = DEFAULT_NEIGHBOR_CAP;
+const INITIAL_TARGET_PX: u32 = 512;
+
+/// Marker on the dedicated Target viewport 3D camera. Excluded from
+/// `disable_camera_msaa` so it preserves `Msaa::Sample4` (§6.1).
 #[derive(Component)]
-pub(crate) enum Part {
-    Camera,
-    Seed,
-    Ring(u8, Handle<StandardMaterial>),
-    Wire,
-    Handle,
-    Arrow,
-    Tip,
-    Neighbor(Vec3),
+pub struct TargetViewportCamera;
+
+#[derive(Component)]
+pub struct TargetViewportSceneEntity;
+
+#[derive(Component)]
+struct TargetBackdropQuad;
+
+#[derive(Component)]
+struct TargetGraticuleRing;
+
+#[derive(Component)]
+struct TargetLimbRing;
+
+#[derive(Component)]
+struct TargetHalfAxis {
+    axis: usize,
+    positive: bool,
 }
+
+#[derive(Component)]
+struct TargetSeedPlane;
+
+#[derive(Component)]
+struct TargetSeedFrame;
+
+#[derive(Component)]
+struct TargetNeighborCard(usize);
+
+#[derive(Component)]
+struct TargetNeighborFrame(usize);
+
+#[derive(Component)]
+struct TargetLockedVector(usize);
+
+#[derive(Component)]
+struct TargetLiveShaft;
+
+#[derive(Component)]
+struct TargetLiveCasing;
+
+#[derive(Component)]
+struct TargetLiveCone;
+
+#[derive(Component)]
+struct TargetLiveHandle;
+
+#[derive(Component)]
+struct TargetLiveHandleRing;
+
+#[derive(Component)]
+struct TargetLiveHalo;
+
 #[derive(Resource, Default)]
-pub(crate) struct Viewport {
-    key: Option<String>,
-    frame: u64,
-    size: UVec2,
-    orbit: Quat,
-    drag: Option<Drag>,
+struct TargetViewportRenderState {
+    physical_size: UVec2,
+    scale_factor: f32,
+    graticule_minor: f32,
+    limb_minor: f32,
+    backdrop_top: [f32; 4],
+    backdrop_bottom: [f32; 4],
+    seed_key: Option<String>,
+    neighbor_textures: HashMap<String, Handle<Image>>,
+    neighbor_aspects: HashMap<String, f32>,
 }
-fn layer() -> RenderLayers {
-    RenderLayers::layer(4)
-}
-#[derive(Clone, Copy)]
-struct Drag {
-    start: Vec2,
-    // A grabbed handle follows the pointer from its original camera-space
-    // position. A click elsewhere in the sphere aims at the front surface.
-    aim: Option<(Vec2, f32)>,
-}
-impl Drag {
-    fn begin(start: Vec2, orbit: Quat, direction: Vec3) -> Self {
-        let handle = orbit.inverse() * direction;
-        let aim = if direction != Vec3::ZERO && start.distance(handle.truncate()) <= 0.15 {
-            Some((handle.truncate() - start, handle.z.signum()))
-        } else if start.length() <= 1.18 {
-            Some((Vec2::ZERO, 1.))
-        } else {
-            None
-        };
-        Self { start, aim }
-    }
-    fn pointing(self, local: Vec2, orbit: Quat) -> Option<Vec3> {
-        let (offset, sign) = self.aim?;
-        let xy = (local + offset).clamp_length_max(1.);
-        Some(orbit * xy.extend(sign * (1. - xy.length_squared()).max(0.).sqrt()))
+
+pub struct TargetViewportPlugin;
+
+impl Plugin for TargetViewportPlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<TargetViewportRenderState>()
+            .add_systems(Startup, setup_target_viewport_scene)
+            .add_systems(
+                Update,
+                (
+                    sync_billboard_textures,
+                    sync_target_viewport_camera_and_target,
+                    sync_backdrop_and_rings,
+                    sync_neighbors_and_locked,
+                    sync_live_vector,
+                )
+                    .chain(),
+            );
     }
 }
 
-fn spawn_scene(
-    commands: &mut Commands,
-    meshes: &mut Assets<Mesh>,
-    materials: &mut Assets<StandardMaterial>,
-    texture: Handle<Image>,
-    output: Handle<Image>,
+fn create_render_target_image(size: UVec2) -> Image {
+    let mut image = Image::new_fill(
+        Extent3d {
+            width: size.x.max(1),
+            height: size.y.max(1),
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        &[0, 0, 0, 255],
+        TextureFormat::Bgra8UnormSrgb,
+        RenderAssetUsages::default(),
+    );
+    image.texture_descriptor.usage =
+        TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST | TextureUsages::RENDER_ATTACHMENT;
+    image
+}
+
+/// Builds an unlit unit quad (`[-0.5, 0.5]^2` in XY, facing +Z) with vertical
+/// vertex colors from `top` (y = +0.5) to `bottom` (y = -0.5).
+fn backdrop_gradient_mesh(top: Color, bottom: Color) -> Mesh {
+    let top_lin = top.to_linear().to_f32_array();
+    let bot_lin = bottom.to_linear().to_f32_array();
+    let mut mesh = Mesh::new(
+        PrimitiveTopology::TriangleList,
+        RenderAssetUsages::default(),
+    );
+    mesh.insert_attribute(
+        Mesh::ATTRIBUTE_POSITION,
+        vec![
+            [-0.5, -0.5, 0.0],
+            [0.5, -0.5, 0.0],
+            [0.5, 0.5, 0.0],
+            [-0.5, 0.5, 0.0],
+        ],
+    );
+    mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0.0, 0.0, 1.0]; 4]);
+    mesh.insert_attribute(
+        Mesh::ATTRIBUTE_UV_0,
+        vec![[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]],
+    );
+    mesh.insert_attribute(
+        Mesh::ATTRIBUTE_COLOR,
+        vec![bot_lin, bot_lin, top_lin, top_lin],
+    );
+    mesh.insert_indices(Indices::U32(vec![0, 1, 2, 0, 2, 3]));
+    mesh
+}
+
+fn ring_torus_mesh(major_radius: f32, minor_radius: f32) -> Mesh {
+    let r = minor_radius.clamp(0.0015, 0.04);
+    let inner = (major_radius - r).max(0.01);
+    let outer = major_radius + r;
+    Torus::new(inner, outer)
+        .mesh()
+        .major_resolution(192)
+        .minor_resolution(6)
+        .build()
+}
+
+fn setup_target_viewport_scene(
+    mut commands: Commands,
+    theme: Res<HudTheme>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut images: ResMut<Assets<Image>>,
+    mut viewport_tex: ResMut<TargetViewportTexture>,
+    mut render_state: ResMut<TargetViewportRenderState>,
 ) {
+    let layer = RenderLayers::layer(TARGET_RENDER_LAYER);
+    let init_size = UVec2::splat(INITIAL_TARGET_PX);
+    let rt_handle = images.add(create_render_target_image(init_size));
+    viewport_tex.handle = Some(rt_handle.clone());
+    render_state.physical_size = init_size;
+    render_state.scale_factor = 1.0;
+    render_state.graticule_minor = 0.006;
+    render_state.limb_minor = 0.007;
+    render_state.backdrop_top = theme.void.background.top.0;
+    render_state.backdrop_bottom = theme.void.background.bottom.0;
+
+    let clear_col = ui_color(theme.void.background.bottom);
+
+    // Dedicated perspective camera (layer 4, order -3, Tonemapping::None, Msaa::Sample4,
+    // opaque solid clear color, linear DistanceFog). Starts inactive until modal opens!
     commands.spawn((
-        Part::Camera,
-        layer(),
         Camera3d::default(),
         Camera {
             order: -3,
-            clear_color: ClearColorConfig::Custom(Color::srgb(0.035, 0.055, 0.075)),
+            is_active: false,
+            clear_color: ClearColorConfig::Custom(clear_col),
             ..default()
         },
-        RenderTarget::Image(output.into()),
-        Projection::Orthographic(OrthographicProjection {
-            scaling_mode: ScalingMode::AutoMin {
-                min_width: SPAN,
-                min_height: SPAN,
-            },
-            ..OrthographicProjection::default_3d()
+        RenderTarget::Image(ImageRenderTarget {
+            handle: rt_handle,
+            scale_factor: 1.0,
         }),
-        Transform::from_xyz(0., 0., 10.),
+        Projection::from(PerspectiveProjection {
+            fov: (35.0_f32).to_radians(),
+            near: 0.05,
+            far: 120.0,
+            ..default()
+        }),
+        Tonemapping::None,
+        Msaa::Sample4,
+        DistanceFog {
+            color: clear_col,
+            falloff: FogFalloff::Linear {
+                start: 2.0,
+                end: 7.0,
+            },
+            ..default()
+        },
+        Transform::from_xyz(0.0, 1.5, 4.5).looking_at(Vec3::ZERO, Vec3::Y),
+        layer.clone(),
+        TargetViewportCamera,
+        TargetViewportSceneEntity,
+        Name::new("discover target viewport camera"),
     ));
-    let seed = materials.add(StandardMaterial {
-        base_color_texture: Some(texture),
+
+    // 1. Unlit camera-facing backdrop gradient quad (fog_enabled: false).
+    let backdrop_mesh = meshes.add(backdrop_gradient_mesh(
+        ui_color(theme.void.background.top),
+        ui_color(theme.void.background.bottom),
+    ));
+    let backdrop_mat = materials.add(StandardMaterial {
+        base_color: Color::WHITE,
         unlit: true,
-        alpha_mode: AlphaMode::Mask(0.1),
+        fog_enabled: false,
+        cull_mode: None,
         ..default()
     });
     commands.spawn((
-        Part::Seed,
-        layer(),
-        Mesh3d(meshes.add(Rectangle::new(1.45, 1.45))),
-        MeshMaterial3d(seed),
+        Mesh3d(backdrop_mesh),
+        MeshMaterial3d(backdrop_mat),
+        Transform::from_xyz(0.0, 0.0, -10.0),
+        layer.clone(),
+        TargetBackdropQuad,
+        TargetViewportSceneEntity,
+        Name::new("discover target backdrop"),
     ));
-    let accent = materials.add(StandardMaterial {
-        base_color: Color::srgb(1., 0.72, 0.18),
+
+    // 2. Three orthogonal 192-segment graticule toruses (fog_enabled: true).
+    let grat_mesh = meshes.add(ring_torus_mesh(1.0, render_state.graticule_minor));
+    let grat_mat = materials.add(StandardMaterial {
+        base_color: ui_color(theme.void.orbital_arc.with_alpha(0.42)),
+        alpha_mode: AlphaMode::Blend,
         unlit: true,
+        fog_enabled: true,
         ..default()
     });
-    for (kind, mesh) in [
-        (Part::Arrow, Mesh::from(Cylinder::new(0.035, 1.))),
-        (Part::Tip, Mesh::from(Cone::new(0.11, 0.24))),
-        (Part::Handle, Mesh::from(Sphere::new(0.135))),
+    for (rot, name) in [
+        (Quat::IDENTITY, "discover graticule xz"),
+        (Quat::from_rotation_x(FRAC_PI_2), "discover graticule xy"),
+        (Quat::from_rotation_z(FRAC_PI_2), "discover graticule yz"),
     ] {
         commands.spawn((
-            kind,
-            layer(),
-            Mesh3d(meshes.add(mesh)),
-            MeshMaterial3d(accent.clone()),
+            Mesh3d(grat_mesh.clone()),
+            MeshMaterial3d(grat_mat.clone()),
+            Transform::from_rotation(rot),
+            layer.clone(),
+            TargetGraticuleRing,
+            TargetViewportSceneEntity,
+            Name::new(name),
         ));
     }
-    let ring = meshes.add(Torus::new(0.994, 1.006));
-    for i in 1..=3 {
-        let mat = materials.add(StandardMaterial {
-            base_color: Color::srgb(0.14, 0.36, 0.41),
-            unlit: true,
-            ..default()
-        });
-        commands.spawn((
-            Part::Ring(i, mat.clone()),
-            layer(),
-            Mesh3d(ring.clone()),
-            MeshMaterial3d(mat),
-            Transform::from_scale(Vec3::splat(i as f32)),
-        ));
-    }
-    for (axis, color) in [
-        (Vec3::X, Color::srgb(0.86, 0.34, 0.29)),
-        (Vec3::Y, Color::srgb(0.36, 0.8, 0.53)),
-        (Vec3::Z, Color::srgb(0.28, 0.56, 0.98)),
-    ] {
-        let mat = materials.add(StandardMaterial {
-            base_color: color,
-            unlit: true,
-            ..default()
-        });
-        commands.spawn((
-            Part::Wire,
-            layer(),
-            Mesh3d(ring.clone()),
-            MeshMaterial3d(mat),
-            Transform::from_rotation(Quat::from_rotation_arc(Vec3::Y, axis)),
-        ));
-    }
-}
-type SceneParts<'w, 's> = Query<
-    'w,
-    's,
-    (
-        Entity,
-        &'static Part,
-        &'static mut Transform,
-        &'static mut Visibility,
-        Option<(&'static mut Camera, &'static mut RenderTarget)>,
-    ),
->;
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn drive(
-    mut commands: Commands,
-    mut viewport: ResMut<Viewport>,
-    mut panel: ResMut<Panel>,
-    pause: Res<PauseMenuState>,
-    mut ui: Query<(&ComputedNode, &RelativeCursorPosition, &mut ImageNode), With<TargetView>>,
-    buttons: spatial_viewer_ui::UiPointerInput,
-    mut parts: SceneParts,
-    billboards: Query<&MediaBillboard>,
-    mut images: ResMut<Assets<Image>>,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
-) {
-    let visible = pause.discovering() && panel.targeting();
-    let Ok((node, cursor, mut image)) = ui.single_mut() else {
-        for (_, _, _, _, camera) in &mut parts {
-            if let Some((mut camera, _)) = camera {
-                camera.is_active = false;
-            }
-        }
-        return;
-    };
-    let size = node.size().as_uvec2();
-    if !visible || size.min_element() == 0 {
-        viewport.drag = None;
-        for (entity, _, _, _, camera) in &mut parts {
-            if let Some((mut camera, _)) = camera {
-                camera.is_active = false;
-            }
-            if !pause.discovering() || panel.target.is_none() {
-                commands.entity(entity).despawn();
-            }
-        }
-        if !pause.discovering() || panel.target.is_none() {
-            image.image = default();
-            *viewport = default();
-        }
-        return;
-    }
-    let editor = panel.target.as_mut().unwrap();
-    let resize = size != viewport.size;
-    if resize {
-        image.image = images.add(create_scene_render_target_image(size));
-        viewport.size = size;
-    }
-    if viewport.key.as_ref() != Some(&editor.point_key) {
-        for (entity, ..) in &parts {
-            commands.entity(entity).despawn();
-        }
-        viewport.key = None;
-        viewport.drag = None;
-        let Some(texture) = billboards
-            .iter()
-            .find(|b| b.point_key.as_deref() == Some(&editor.point_key))
-            .and_then(|b| b.surface_assets.texture_handle.clone())
-        else {
-            editor.waiting_for_texture = true;
-            return;
-        };
-        editor.waiting_for_texture = false;
-        spawn_scene(
-            &mut commands,
-            &mut meshes,
-            &mut materials,
-            texture,
-            image.image.clone(),
-        );
-        viewport.key = Some(editor.point_key.clone());
-        viewport.frame = 0;
-        viewport.orbit = Quat::from_rotation_y(0.42) * Quat::from_rotation_x(-0.23);
-        return;
-    }
-    if buttons.primary_just_released() {
-        viewport.drag = None;
-    }
-    if let Some(p) = cursor.normalized {
-        let local = p * node.size() * Vec2::new(1., -1.) * (SPAN / node.size().min_element());
-        if cursor.cursor_over() && buttons.primary_just_pressed() {
-            let direction =
-                Vec3::from_array(editor.live().direction_xyz.map(|x| x as f32)).normalize_or_zero();
-            viewport.drag = Some(Drag::begin(local, viewport.orbit, direction));
-        }
-        if let Some(drag) = viewport.drag {
-            if let Some(direction) = drag.pointing(local, viewport.orbit) {
-                editor.set_direction(direction.as_dvec3().to_array());
-            } else {
-                let delta = local - drag.start;
-                viewport.orbit = (viewport.orbit
-                    * Quat::from_rotation_y(-delta.x * 0.5)
-                    * Quat::from_rotation_x(delta.y * 0.5))
-                .normalize();
-                viewport.drag = Some(Drag {
-                    start: local,
-                    ..drag
-                });
-            }
-        }
-    }
-    let orbit = viewport.orbit;
-    let direction =
-        Vec3::from_array(editor.live().direction_xyz.map(|x| x as f32)).normalize_or_zero();
-    let revision = editor.info.as_ref().map_or(0, |i| i.frame_revision);
-    for (entity, part, mut transform, mut visibility, camera) in &mut parts {
-        match part {
-            Part::Camera => {
-                if let Some((mut camera, mut output)) = camera {
-                    camera.is_active = true;
-                    if resize {
-                        *output = RenderTarget::Image(image.image.clone().into());
-                    }
-                }
-                *transform =
-                    Transform::from_translation(orbit * (Vec3::Z * 10.)).with_rotation(orbit);
-            }
-            Part::Seed => transform.rotation = orbit,
-            Part::Ring(level, material) => {
-                *visibility = if *level > 1 && node.size().min_element() / SPAN < 32. {
-                    Visibility::Hidden
-                } else {
-                    Visibility::Visible
-                };
-                transform.rotation = orbit * Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);
-                let color = if editor.force >= f64::from(*level) {
-                    Color::srgb(0.21, 0.74, 0.73)
-                } else {
-                    Color::srgb(0.14, 0.36, 0.41)
-                };
-                if materials
-                    .get(material)
-                    .is_some_and(|m| m.base_color != color)
-                {
-                    materials.get_mut(material).unwrap().base_color = color;
-                }
-            }
-            Part::Arrow | Part::Tip | Part::Handle => {
-                *visibility = if direction == Vec3::ZERO {
-                    Visibility::Hidden
-                } else {
-                    Visibility::Visible
-                };
-                if direction != Vec3::ZERO {
-                    transform.rotation = Quat::from_rotation_arc(Vec3::Y, direction);
-                    transform.translation = direction
-                        * match part {
-                            Part::Arrow => 0.5,
-                            Part::Tip => 0.86,
-                            _ => 1.,
-                        };
-                }
-            }
-            Part::Neighbor(position) => {
-                if revision != viewport.frame {
-                    commands.entity(entity).despawn();
-                }
-                transform.translation = *position;
-                *visibility = if editor.show_neighbors {
-                    Visibility::Visible
-                } else {
-                    Visibility::Hidden
-                };
-            }
-            Part::Wire => {}
-        }
-    }
-    if revision != viewport.frame {
-        viewport.frame = revision;
-        if let Some(info) = &editor.info {
-            let mesh = meshes.add(Sphere::new(0.052));
+
+    // 3. Camera-facing 192-segment silhouette limb ring (fog_enabled: false).
+    let limb_mesh = meshes.add(ring_torus_mesh(1.0, render_state.limb_minor));
+    let limb_mat = materials.add(StandardMaterial {
+        base_color: ui_color(theme.border.specular),
+        alpha_mode: AlphaMode::Blend,
+        unlit: true,
+        fog_enabled: false,
+        ..default()
+    });
+    commands.spawn((
+        Mesh3d(limb_mesh),
+        MeshMaterial3d(limb_mat),
+        Transform::IDENTITY,
+        layer.clone(),
+        TargetLimbRing,
+        TargetViewportSceneEntity,
+        Name::new("discover silhouette limb"),
+    ));
+
+    // 4. Six 16-sided half-axis capsules (±0.74..±1.30, never crossing seed; fog_enabled: true).
+    let capsule_mesh = meshes.add(
+        Capsule3d::new(0.009, 0.542)
+            .mesh()
+            .longitudes(16)
+            .latitudes(8)
+            .build(),
+    );
+    let axis_dirs = [Vec3::X, Vec3::Y, Vec3::Z];
+    for (axis, dir) in axis_dirs.iter().enumerate() {
+        for positive in [false, true] {
+            let signed = if positive { *dir } else { -*dir };
+            let col = axis_capsule_color(&theme, axis, positive);
             let mat = materials.add(StandardMaterial {
-                base_color: Color::srgb(0.65, 0.92, 1.),
+                base_color: col,
+                alpha_mode: AlphaMode::Blend,
                 unlit: true,
+                fog_enabled: true,
                 ..default()
             });
-            let positions: Vec<_> = info
+            let rot = Quat::from_rotation_arc(Vec3::Y, signed);
+            commands.spawn((
+                Mesh3d(capsule_mesh.clone()),
+                MeshMaterial3d(mat),
+                Transform::from_translation(signed * 1.02).with_rotation(rot),
+                layer.clone(),
+                TargetHalfAxis { axis, positive },
+                TargetViewportSceneEntity,
+                Name::new("discover half-axis"),
+            ));
+        }
+    }
+
+    // 5. Seed image quad + 1.5 px backing frame (fog_enabled: false).
+    let quad_mesh = meshes.add(Rectangle::new(1.0, 1.0));
+    let seed_frame_mat = materials.add(StandardMaterial {
+        base_color: ui_color(theme.search.highlight),
+        unlit: true,
+        fog_enabled: false,
+        cull_mode: None,
+        ..default()
+    });
+    commands.spawn((
+        Mesh3d(quad_mesh.clone()),
+        MeshMaterial3d(seed_frame_mat),
+        Transform::IDENTITY,
+        layer.clone(),
+        TargetSeedFrame,
+        TargetViewportSceneEntity,
+        Name::new("discover seed frame"),
+    ));
+    let seed_mat = materials.add(StandardMaterial {
+        base_color: ui_color(theme.surface.raised.top),
+        unlit: true,
+        fog_enabled: false,
+        cull_mode: None,
+        ..default()
+    });
+    commands.spawn((
+        Mesh3d(quad_mesh.clone()),
+        MeshMaterial3d(seed_mat),
+        Transform::IDENTITY,
+        layer.clone(),
+        TargetSeedPlane,
+        TargetViewportSceneEntity,
+        Name::new("discover seed plane"),
+    ));
+
+    // 6. Up to 32 pooled neighbor thumbnail cards + backing border frames (fog_enabled: true).
+    for idx in 0..MAX_NEIGHBOR_CARDS {
+        let frame_mat = materials.add(StandardMaterial {
+            base_color: ui_color(theme.border.specular),
+            alpha_mode: AlphaMode::Blend,
+            unlit: true,
+            fog_enabled: true,
+            cull_mode: None,
+            ..default()
+        });
+        commands.spawn((
+            Mesh3d(quad_mesh.clone()),
+            MeshMaterial3d(frame_mat),
+            Transform::IDENTITY,
+            Visibility::Hidden,
+            layer.clone(),
+            TargetNeighborFrame(idx),
+            TargetViewportSceneEntity,
+            Name::new("discover neighbor frame"),
+        ));
+        let card_mat = materials.add(StandardMaterial {
+            base_color: ui_color(theme.surface.raised.top),
+            alpha_mode: AlphaMode::Blend,
+            unlit: true,
+            fog_enabled: true,
+            cull_mode: None,
+            ..default()
+        });
+        commands.spawn((
+            Mesh3d(quad_mesh.clone()),
+            MeshMaterial3d(card_mat),
+            Transform::IDENTITY,
+            Visibility::Hidden,
+            layer.clone(),
+            TargetNeighborCard(idx),
+            TargetViewportSceneEntity,
+            Name::new("discover neighbor card"),
+        ));
+    }
+
+    // 7. Up to 64 pooled locked-direction thin cylinders (fog_enabled: true).
+    let locked_mesh = meshes.add(Cylinder::new(0.008, 1.0).mesh().resolution(12).build());
+    for idx in 0..MAX_DIRECTIONS {
+        let mat = materials.add(StandardMaterial {
+            base_color: ui_color(theme.search.domain.accent.with_alpha(0.5)),
+            alpha_mode: AlphaMode::Blend,
+            unlit: true,
+            fog_enabled: true,
+            ..default()
+        });
+        commands.spawn((
+            Mesh3d(locked_mesh.clone()),
+            MeshMaterial3d(mat),
+            Transform::IDENTITY,
+            Visibility::Hidden,
+            layer.clone(),
+            TargetLockedVector(idx),
+            TargetViewportSceneEntity,
+            Name::new("discover locked vector"),
+        ));
+    }
+
+    // 8. Live vector: 24-sided shaft + ink.inverse casing + 32-sided cone +
+    //    subdivision-5 ico-sphere handle + camera-facing inner ring + halo (ALL fog_enabled: false).
+    let casing_mesh = meshes.add(Cylinder::new(0.025, 0.86).mesh().resolution(24).build());
+    let casing_mat = materials.add(StandardMaterial {
+        base_color: ui_color(theme.ink.inverse),
+        unlit: true,
+        fog_enabled: false,
+        ..default()
+    });
+    commands.spawn((
+        Mesh3d(casing_mesh),
+        MeshMaterial3d(casing_mat.clone()),
+        Transform::IDENTITY,
+        Visibility::Hidden,
+        layer.clone(),
+        TargetLiveCasing,
+        TargetViewportSceneEntity,
+        Name::new("discover live shaft casing"),
+    ));
+
+    let shaft_mesh = meshes.add(Cylinder::new(0.018, 0.86).mesh().resolution(24).build());
+    // Shaft and tip use `search.domain.accent`; handle and seed frame keep `search.highlight` (L2, §6.2).
+    let live_vector_mat = materials.add(StandardMaterial {
+        base_color: ui_color(theme.search.domain.accent),
+        unlit: true,
+        fog_enabled: false,
+        ..default()
+    });
+    commands.spawn((
+        Mesh3d(shaft_mesh),
+        MeshMaterial3d(live_vector_mat.clone()),
+        Transform::IDENTITY,
+        Visibility::Hidden,
+        layer.clone(),
+        TargetLiveShaft,
+        TargetViewportSceneEntity,
+        Name::new("discover live shaft"),
+    ));
+
+    let cone_mesh = meshes.add(Cone::new(0.055, 0.15).mesh().resolution(32).build());
+    commands.spawn((
+        Mesh3d(cone_mesh),
+        MeshMaterial3d(live_vector_mat),
+        Transform::IDENTITY,
+        Visibility::Hidden,
+        layer.clone(),
+        TargetLiveCone,
+        TargetViewportSceneEntity,
+        Name::new("discover live cone"),
+    ));
+
+    let handle_mesh = meshes.add(Sphere::new(0.085).mesh().ico(5).unwrap());
+    let live_handle_mat = materials.add(StandardMaterial {
+        base_color: ui_color(theme.search.highlight),
+        unlit: true,
+        fog_enabled: false,
+        ..default()
+    });
+    commands.spawn((
+        Mesh3d(handle_mesh),
+        MeshMaterial3d(live_handle_mat),
+        Transform::IDENTITY,
+        Visibility::Hidden,
+        layer.clone(),
+        TargetLiveHandle,
+        TargetViewportSceneEntity,
+        Name::new("discover live handle"),
+    ));
+
+    let inner_ring_mesh = meshes.add(
+        Torus::new(0.050, 0.066)
+            .mesh()
+            .major_resolution(64)
+            .minor_resolution(6)
+            .build(),
+    );
+    commands.spawn((
+        Mesh3d(inner_ring_mesh),
+        MeshMaterial3d(casing_mat),
+        Transform::IDENTITY,
+        Visibility::Hidden,
+        layer.clone(),
+        TargetLiveHandleRing,
+        TargetViewportSceneEntity,
+        Name::new("discover live handle ring"),
+    ));
+
+    let halo_tex = images.add(build_radial_halo_image());
+    let halo_mat = materials.add(StandardMaterial {
+        base_color: ui_color(theme.search.domain.glow),
+        base_color_texture: Some(halo_tex),
+        alpha_mode: AlphaMode::Blend,
+        unlit: true,
+        fog_enabled: false,
+        cull_mode: None,
+        ..default()
+    });
+    commands.spawn((
+        Mesh3d(quad_mesh),
+        MeshMaterial3d(halo_mat),
+        Transform::IDENTITY,
+        Visibility::Hidden,
+        layer,
+        TargetLiveHalo,
+        TargetViewportSceneEntity,
+        Name::new("discover live handle halo"),
+    ));
+}
+
+/// Generates a smooth circular radial-glow texture (white RGB, radial alpha
+/// falloff reaching zero strictly inside the quad border) so the aim handle's
+/// halo renders as a soft circular bloom with no square quad edges.
+fn build_radial_halo_image() -> Image {
+    const SIZE: usize = 64;
+    let mut data = Vec::with_capacity(SIZE * SIZE * 4);
+    let half = (SIZE as f32 - 1.0) * 0.5;
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let dx = (x as f32 - half) / half;
+            let dy = (y as f32 - half) / half;
+            let r = (dx * dx + dy * dy).sqrt().min(1.0);
+            let alpha = ((1.0 - r).powf(2.2) * 255.0).round().clamp(0.0, 255.0) as u8;
+            data.extend_from_slice(&[255, 255, 255, alpha]);
+        }
+    }
+    Image::new(
+        Extent3d {
+            width: SIZE as u32,
+            height: SIZE as u32,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        data,
+        TextureFormat::Rgba8UnormSrgb,
+        RenderAssetUsages::RENDER_WORLD,
+    )
+}
+
+fn axis_capsule_color(theme: &HudTheme, axis: usize, positive: bool) -> Color {
+    let base = theme.axes.colors[axis.min(2)];
+    if positive {
+        ui_color(base)
+    } else {
+        let s = theme.axes.neg_axis_scale;
+        let c = ui_color(base).to_srgba();
+        Color::srgba(c.red * s, c.green * s, c.blue * s, c.alpha)
+    }
+}
+
+/// Syncs seed and neighbor textures, aspect ratios, and display names from the
+/// main scene's loaded `MediaBillboard` entities and `ExplorerScene.image_points`
+/// into `TargetViewportTexture`.
+fn sync_billboard_textures(
+    mut panel: ResMut<Panel>,
+    pause: Res<PauseMenuState>,
+    scene: Option<Res<ExplorerScene>>,
+    billboards: Query<&MediaBillboard>,
+    mut viewport_tex: ResMut<TargetViewportTexture>,
+    mut render_state: ResMut<TargetViewportRenderState>,
+) {
+    if !pause.discovering() {
+        return;
+    }
+
+    // 1. Seed texture, aspect, and friendly display name.
+    // Immediately clear stale seed texture whenever `seed_key` changes (M10).
+    if render_state.seed_key != panel.target.seed_key {
+        render_state.seed_key = panel.target.seed_key.clone();
+        viewport_tex.seed_texture = None;
+        viewport_tex.seed_aspect = 0.0;
+        panel.target.seed_texture_loaded = false;
+    }
+
+    if let Some(seed_key) = panel.target.seed_key.clone() {
+        let mut found_tex: Option<Handle<Image>> = None;
+        let mut found_aspect: Option<f32> = None;
+        let mut found_name: Option<String> = None;
+
+        for bb in &billboards {
+            if bb.point_key.as_deref() == Some(seed_key.as_str()) {
+                if let Some(h) = &bb.surface_assets.texture_handle {
+                    found_tex = Some(h.clone());
+                }
+                if let Some(sz) = bb.source_size {
+                    if sz.x > 0 && sz.y > 0 {
+                        found_aspect = Some(sz.x as f32 / sz.y as f32);
+                    }
+                }
+                if !bb.path.is_empty() {
+                    found_name = Some(destination_leaf(&bb.path).to_owned());
+                }
+                break;
+            }
+        }
+        if found_name.is_none() || found_aspect.is_none() {
+            if let Some(scene) = scene.as_deref() {
+                if let Some(pt) = scene
+                    .image_points
+                    .iter()
+                    .find(|p| p.point_key.as_deref() == Some(seed_key.as_str()))
+                {
+                    if found_aspect.is_none() {
+                        if let Some(sz) = pt.source_size {
+                            if sz.x > 0 && sz.y > 0 {
+                                found_aspect = Some(sz.x as f32 / sz.y as f32);
+                            }
+                        }
+                    }
+                    if found_name.is_none() && !pt.path.is_empty() {
+                        found_name = Some(destination_leaf(&pt.path).to_owned());
+                    }
+                }
+            }
+        }
+
+        if let Some(tex) = found_tex {
+            viewport_tex.seed_texture = Some(tex);
+            panel.target.seed_texture_loaded = true;
+        } else {
+            viewport_tex.seed_texture = None;
+            panel.target.seed_texture_loaded = false;
+        }
+        if let Some(asp) = found_aspect {
+            viewport_tex.seed_aspect = asp;
+        }
+        if panel.target.seed_name.is_empty() {
+            if let Some(name) = found_name {
+                panel.target.seed_name = name;
+            }
+        }
+    }
+
+    // 2. Neighbor textures, aspects, and display names (up to 32 placed neighbors).
+    if let Some(session) = &panel.target.session {
+        let placed = place_neighbors(
+            session
                 .neighbors
                 .iter()
-                .map(|n| Vec3::from_array(n.position.map(|x| x as f32)))
-                .collect();
-            let radius = positions
-                .iter()
-                .map(|v| v.length())
-                .fold(1e-6_f32, f32::max);
-            for p in positions {
-                commands.spawn((
-                    Part::Neighbor(p * (3. / radius)),
-                    layer(),
-                    Mesh3d(mesh.clone()),
-                    MeshMaterial3d(mat.clone()),
-                    Visibility::Hidden,
-                ));
+                .map(|n| (n.key.as_str(), n.distance, n.position)),
+            session.mean_neighbor_angle,
+            MAX_NEIGHBOR_CARDS,
+        );
+        if placed.is_empty() {
+            return;
+        }
+        for bb in &billboards {
+            let Some(key) = bb.point_key.as_deref() else {
+                continue;
+            };
+            if !placed.iter().any(|nb| nb.key == key) {
+                continue;
+            }
+            if let Some(h) = &bb.surface_assets.texture_handle {
+                render_state
+                    .neighbor_textures
+                    .insert(key.to_owned(), h.clone());
+            }
+            if let Some(sz) = bb.source_size {
+                if sz.x > 0 && sz.y > 0 {
+                    render_state
+                        .neighbor_aspects
+                        .insert(key.to_owned(), sz.x as f32 / sz.y as f32);
+                }
+            }
+            if !bb.path.is_empty() {
+                viewport_tex
+                    .neighbor_names
+                    .insert(key.to_owned(), destination_leaf(&bb.path).to_owned());
+            }
+        }
+        if let Some(scene) = scene.as_deref() {
+            for nb in &placed {
+                if viewport_tex.neighbor_names.contains_key(&nb.key)
+                    && render_state.neighbor_aspects.contains_key(&nb.key)
+                {
+                    continue;
+                }
+                if let Some(pt) = scene
+                    .image_points
+                    .iter()
+                    .find(|p| p.point_key.as_deref() == Some(nb.key.as_str()))
+                {
+                    if let Some(sz) = pt.source_size {
+                        if sz.x > 0 && sz.y > 0 {
+                            render_state
+                                .neighbor_aspects
+                                .entry(nb.key.clone())
+                                .or_insert(sz.x as f32 / sz.y as f32);
+                        }
+                    }
+                    if !pt.path.is_empty() {
+                        viewport_tex
+                            .neighbor_names
+                            .entry(nb.key.clone())
+                            .or_insert_with(|| destination_leaf(&pt.path).to_owned());
+                    }
+                }
             }
         }
     }
 }
 
-#[test]
-fn target_viewport_isolates_layers_and_disables_the_hidden_camera() {
-    use spatial_api::CrawlerOffer;
-    use spatial_viewer_ui::{Action, ControlBindings, Input};
-    let Input::Mouse(primary) = ControlBindings::default()
-        .chords(Action::Select)
-        .next()
-        .unwrap()
-        .input
-    else {
-        panic!("expected a pointer binding")
-    };
-    let mut app = App::new();
-    app.init_resource::<Viewport>()
-        .init_resource::<Panel>()
-        .init_resource::<PauseMenuState>()
-        .init_resource::<ButtonInput<MouseButton>>()
-        .init_resource::<Assets<Image>>()
-        .init_resource::<Assets<Mesh>>()
-        .init_resource::<Assets<StandardMaterial>>()
-        .add_systems(Update, drive);
-    let w = app.world_mut();
-    w.resource_mut::<PauseMenuState>().open_discovery();
-    let mut panel = w.resource_mut::<Panel>();
-    panel.offer.semantic_target = true;
-    panel.offer.crawlers.push(CrawlerOffer {
-        generation: (1, 1),
-        plugin_id: "gallery".into(),
-        label: "Photos".into(),
-    });
-    panel.open_target("s".into());
-    panel.target.as_mut().unwrap().info = Some(spatial_api::TargetSessionInfo {
-        frame_revision: 1,
-        neighbors: vec![spatial_api::TargetNeighbor {
-            key: "n".into(),
-            position: [1., 0., 0.],
-        }],
-        ..default()
-    });
-    let view = w
-        .spawn((
-            TargetView,
-            ComputedNode {
-                size: Vec2::new(640., 320.),
-                ..default()
-            },
-            RelativeCursorPosition::default(),
-            ImageNode::default(),
-        ))
-        .id();
-    app.update();
-    let w = app.world_mut();
-    assert!(
-        w.resource::<Panel>()
-            .target
-            .as_ref()
-            .unwrap()
-            .waiting_for_texture
-    );
-    w.spawn(MediaBillboard {
-        image_id: 1,
-        point_key: Some("s".into()),
-        primary_rev: 1,
-        settings_key: "s".into(),
-        path: "s".into(),
-        is_video: false,
-        duration_seconds: None,
-        source_size: None,
-        texture_side: 32,
-        surface_assets: crate::image_loading::BillboardSurfaceAssets {
-            texture_handle: Some(default()),
-            ..default()
-        },
-    });
-    app.update();
-    app.update();
-    let w = app.world_mut();
-    assert!(w.query::<&Camera>().single(w).unwrap().is_active);
-    let mut count = 0;
-    for (_, layers) in w.query::<(&Part, Option<&RenderLayers>)>().iter(w) {
-        assert_eq!(layers, Some(&RenderLayers::layer(4)));
-        count += 1;
-    }
-    assert_eq!(count, 12);
-    assert!(
-        !w.resource::<Panel>()
-            .target
-            .as_ref()
-            .unwrap()
-            .waiting_for_texture
-    );
-    w.get_mut::<ComputedNode>(view).unwrap().size = Vec2::splat(160.);
-    app.update();
-    let w = app.world_mut();
-    for (part, visibility) in w.query::<(&Part, &Visibility)>().iter(w) {
-        if let Part::Ring(level, _) = part {
-            assert_eq!(*visibility == Visibility::Hidden, *level > 1);
-        }
-    }
-    let previous = w.get::<ImageNode>(view).unwrap().image.clone();
-    w.get_mut::<ComputedNode>(view).unwrap().size = Vec2::splat(400.);
-    app.update();
-    let w = app.world_mut();
-    assert_ne!(previous, w.get::<ImageNode>(view).unwrap().image);
-    let initial = w.resource::<Viewport>().orbit;
-    *w.get_mut::<RelativeCursorPosition>(view).unwrap() = RelativeCursorPosition {
-        normalized: Some(Vec2::new(0.4, 0.)),
-        cursor_over: true,
-    };
-    w.resource_mut::<ButtonInput<MouseButton>>().press(primary);
-    app.update();
-    let w = app.world_mut();
-    w.resource_mut::<ButtonInput<MouseButton>>().clear();
-    w.get_mut::<RelativeCursorPosition>(view)
-        .unwrap()
-        .normalized = Some(Vec2::new(0.3, 0.1));
-    app.update();
-    let w = app.world_mut();
-    assert_ne!(w.resource::<Viewport>().orbit, initial);
-    assert_eq!(
-        w.resource::<Panel>()
-            .target
-            .as_ref()
-            .unwrap()
-            .live()
-            .direction_xyz,
-        [1., 0., 0.]
-    );
-    w.resource_mut::<ButtonInput<MouseButton>>().reset(primary);
-    w.resource_mut::<ButtonInput<MouseButton>>().press(primary);
-    w.get_mut::<RelativeCursorPosition>(view)
-        .unwrap()
-        .normalized = Some(Vec2::ZERO);
-    app.update();
-    let w = app.world_mut();
-    assert_ne!(
-        w.resource::<Panel>()
-            .target
-            .as_ref()
-            .unwrap()
-            .live()
-            .direction_xyz,
-        [1., 0., 0.]
-    );
-    w.resource_mut::<Panel>().target.as_mut().unwrap().visible = false;
-    app.update();
-    let w = app.world_mut();
-    assert!(!w.query::<&Camera>().single(w).unwrap().is_active);
+/// Computes physical render-target dimensions for logical viewport `(w, h)` and
+/// window `scale_factor`.
+pub fn target_physical_size(logical_size: Vec2, scale_factor: f32) -> UVec2 {
+    let sf = scale_factor.max(0.5);
+    UVec2::new(
+        (logical_size.x * sf).round().max(1.0) as u32,
+        (logical_size.y * sf).round().max(1.0) as u32,
+    )
 }
 
-#[test]
-fn target_viewport_grab_preserves_both_hemispheres() {
-    let orbit = Quat::from_rotation_y(0.42) * Quat::from_rotation_x(-0.23);
-    for direction in [-Vec3::Z, -Vec3::X, -Vec3::Y, Vec3::Z] {
-        let projected = (orbit.inverse() * direction).truncate();
-        for p in [projected, projected + Vec2::splat(0.03)] {
-            let drag = Drag::begin(p, orbit, direction);
-            let aimed = drag.pointing(p, orbit).unwrap();
-            assert!(
-                aimed.distance(direction) < 1e-6,
-                "{direction:?} became {aimed:?}"
-            );
-            assert!(
-                drag.pointing(p + Vec2::X * 0.001, orbit)
-                    .unwrap()
-                    .distance(direction)
-                    < 0.01
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn sync_target_viewport_camera_and_target(
+    panel: Res<Panel>,
+    pause: Res<PauseMenuState>,
+    theme: Res<HudTheme>,
+    overlay_layout: Res<TargetViewportOverlayLayout>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    mut images: ResMut<Assets<Image>>,
+    mut viewport_tex: ResMut<TargetViewportTexture>,
+    mut render_state: ResMut<TargetViewportRenderState>,
+    mut cam_q: Query<
+        (
+            &mut Camera,
+            &mut RenderTarget,
+            &mut Projection,
+            &mut Transform,
+            &mut DistanceFog,
+            &mut Msaa,
+        ),
+        With<TargetViewportCamera>,
+    >,
+) {
+    let Ok((mut camera, mut target, mut projection, mut transform, mut fog, mut msaa)) =
+        cam_q.single_mut()
+    else {
+        return;
+    };
+
+    let live = pause.discovering() && panel.is_target_viewport_live();
+    let vp_size = overlay_layout.viewport_size;
+    let active = live && vp_size.x >= 16.0 && vp_size.y >= 16.0;
+    camera.is_active = active;
+    viewport_tex.active = active;
+    viewport_tex.logical_size = vp_size;
+    *msaa = Msaa::Sample4;
+
+    let clear_col = ui_color(theme.void.background.bottom);
+    camera.clear_color = ClearColorConfig::Custom(clear_col);
+    if !active {
+        return;
+    }
+
+    let scale_factor = windows.single().ok().map_or(1.0, Window::scale_factor);
+    viewport_tex.scale_factor = scale_factor;
+    let phys = target_physical_size(vp_size, scale_factor);
+    if phys != render_state.physical_size || (scale_factor - render_state.scale_factor).abs() > 1e-4
+    {
+        let old_handle = viewport_tex.handle.take();
+        let new_handle = images.add(create_render_target_image(phys));
+        *target = RenderTarget::Image(ImageRenderTarget {
+            handle: new_handle.clone(),
+            scale_factor,
+        });
+        viewport_tex.handle = Some(new_handle);
+        if let Some(old) = old_handle {
+            images.remove(old.id());
+        }
+        render_state.physical_size = phys;
+        render_state.scale_factor = scale_factor;
+    }
+
+    let w = vp_size.x as f64;
+    let h = vp_size.y as f64;
+    let snap = CameraSnapshot::build(panel.target.cam, w, h);
+
+    transform.translation = Vec3::new(snap.pos[0] as f32, snap.pos[1] as f32, snap.pos[2] as f32);
+    transform.look_at(Vec3::ZERO, Vec3::Y);
+
+    let fy = fov_y(w, h) as f32;
+    if let Projection::Perspective(ref mut p) = *projection {
+        p.fov = fy;
+        p.aspect_ratio = (w / h) as f32;
+        p.near = 0.05;
+        p.far = ((snap.d * 5.0) as f32).max(100.0);
+    }
+
+    fog.color = clear_col;
+    fog.falloff = FogFalloff::Linear {
+        start: (snap.d - snap.frame).max(0.05) as f32,
+        end: (snap.d + 2.2 * snap.frame) as f32,
+    };
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn sync_backdrop_and_rings(
+    panel: Res<Panel>,
+    pause: Res<PauseMenuState>,
+    theme: Res<HudTheme>,
+    viewport_tex: Res<TargetViewportTexture>,
+    overlay_layout: Res<TargetViewportOverlayLayout>,
+    mut render_state: ResMut<TargetViewportRenderState>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut backdrop_and_rings: ParamSet<(
+        Query<(&mut Transform, &mut Mesh3d), With<TargetBackdropQuad>>,
+        Query<(&mut Mesh3d, &MeshMaterial3d<StandardMaterial>), With<TargetGraticuleRing>>,
+        Query<
+            (
+                &mut Transform,
+                &mut Mesh3d,
+                &MeshMaterial3d<StandardMaterial>,
+            ),
+            With<TargetLimbRing>,
+        >,
+        Query<(&TargetHalfAxis, &MeshMaterial3d<StandardMaterial>)>,
+        Query<(&mut Transform, &MeshMaterial3d<StandardMaterial>), With<TargetSeedPlane>>,
+        Query<(&mut Transform, &MeshMaterial3d<StandardMaterial>), With<TargetSeedFrame>>,
+    )>,
+) {
+    let active = pause.discovering()
+        && panel.is_target_viewport_live()
+        && overlay_layout.viewport_size.x >= 16.0
+        && overlay_layout.viewport_size.y >= 16.0;
+    if !active {
+        return;
+    }
+
+    let w = overlay_layout.viewport_size.x as f64;
+    let h = overlay_layout.viewport_size.y as f64;
+    let snap = CameraSnapshot::build(panel.target.cam, w, h);
+    let cam_pos = Vec3::new(snap.pos[0] as f32, snap.pos[1] as f32, snap.pos[2] as f32);
+    let cam_rot = Transform::from_translation(cam_pos)
+        .looking_at(Vec3::ZERO, Vec3::Y)
+        .rotation;
+    let cam_v = Vec3::new(snap.v[0] as f32, snap.v[1] as f32, snap.v[2] as f32);
+    let cam_f = -cam_v;
+    let s0 = (snap.focal / snap.d) as f32;
+
+    // 1. Backdrop gradient quad at 2.5 * d behind origin (3.5 * d from camera).
+    let fy = fov_y(w, h) as f32;
+    let dist_from_cam = (3.5 * snap.d) as f32;
+    let quad_h = 2.0 * dist_from_cam * (fy * 0.5).tan() * 1.15;
+    let quad_w = quad_h * (w / h) as f32;
+    let theme_bg_changed = render_state.backdrop_top != theme.void.background.top.0
+        || render_state.backdrop_bottom != theme.void.background.bottom.0;
+    for (mut tf, mut mesh3d) in &mut backdrop_and_rings.p0() {
+        tf.translation = cam_f * (2.5 * snap.d) as f32;
+        tf.rotation = cam_rot;
+        tf.scale = Vec3::new(quad_w, quad_h, 1.0);
+        if theme_bg_changed {
+            let old_id = mesh3d.0.id();
+            mesh3d.0 = meshes.add(backdrop_gradient_mesh(
+                ui_color(theme.void.background.top),
+                ui_color(theme.void.background.bottom),
+            ));
+            meshes.remove(old_id);
+        }
+    }
+    if theme_bg_changed {
+        render_state.backdrop_top = theme.void.background.top.0;
+        render_state.backdrop_bottom = theme.void.background.bottom.0;
+    }
+
+    // 2. Graticule toruses: minor radius `0.625 * d / F` rebuilt only on >5% change.
+    let want_grat_minor = (0.625 * snap.d / snap.focal) as f32;
+    let rebuild_grat = (want_grat_minor - render_state.graticule_minor).abs()
+        / render_state.graticule_minor.max(1e-4)
+        > 0.05;
+    let new_grat_mesh = rebuild_grat.then(|| {
+        render_state.graticule_minor = want_grat_minor;
+        meshes.add(ring_torus_mesh(1.0, want_grat_minor))
+    });
+    let grat_col = ui_color(theme.void.orbital_arc.with_alpha(0.42));
+    for (mut mesh3d, mat_h) in &mut backdrop_and_rings.p1() {
+        if let Some(ref h) = new_grat_mesh {
+            mesh3d.0 = h.clone();
+        }
+        if let Some(mat) = materials.get_mut(&mat_h.0) {
+            mat.base_color = grat_col;
+        }
+    }
+
+    // 3. Camera-facing silhouette limb ring at `v / d`, radius `sqrt(1 - 1/d²)`.
+    let limb_r = (1.0 - 1.0 / (snap.d * snap.d)).max(0.01).sqrt() as f32;
+    let want_limb_minor = (0.75 * snap.d / snap.focal) as f32;
+    let rebuild_limb = (want_limb_minor - render_state.limb_minor).abs()
+        / render_state.limb_minor.max(1e-4)
+        > 0.05;
+    let limb_col = ui_color(theme.border.specular);
+    for (mut tf, mut mesh3d, mat_h) in &mut backdrop_and_rings.p2() {
+        tf.translation = cam_v * (1.0 / snap.d) as f32;
+        tf.rotation = cam_rot * Quat::from_rotation_x(FRAC_PI_2);
+        tf.scale = Vec3::splat(limb_r);
+        if rebuild_limb {
+            render_state.limb_minor = want_limb_minor;
+            let old_id = mesh3d.0.id();
+            mesh3d.0 = meshes.add(ring_torus_mesh(1.0, want_limb_minor / limb_r.max(0.1)));
+            meshes.remove(old_id);
+        }
+        if let Some(mat) = materials.get_mut(&mat_h.0) {
+            mat.base_color = limb_col;
+        }
+    }
+
+    // 4. Half-axis capsule colors synced with live theme.
+    for (ha, mat_h) in &mut backdrop_and_rings.p3() {
+        if let Some(mat) = materials.get_mut(&mat_h.0) {
+            mat.base_color = axis_capsule_color(&theme, ha.axis, ha.positive);
+        }
+    }
+
+    // 5. Seed image quad & 1.5 px backing frame.
+    let aspect = if viewport_tex.seed_aspect > 0.01 {
+        viewport_tex.seed_aspect
+    } else {
+        1.5
+    };
+    let (seed_w, seed_h) = if aspect >= 1.0 {
+        (SEED_LONG_SIDE as f32, (SEED_LONG_SIDE as f32) / aspect)
+    } else {
+        ((SEED_LONG_SIDE as f32) * aspect, SEED_LONG_SIDE as f32)
+    };
+    let border_world = (3.0 / s0.max(1.0)).clamp(0.012, 0.08);
+    for (mut tf, mat_h) in &mut backdrop_and_rings.p4() {
+        tf.translation = Vec3::ZERO;
+        tf.rotation = cam_rot;
+        tf.scale = Vec3::new(seed_w, seed_h, 1.0);
+        if let Some(mat) = materials.get_mut(&mat_h.0) {
+            if let Some(tex) = &viewport_tex.seed_texture {
+                mat.base_color_texture = Some(tex.clone());
+                mat.base_color = Color::WHITE;
+            } else {
+                mat.base_color_texture = None;
+                mat.base_color = ui_color(theme.surface.raised.top);
+            }
+        }
+    }
+    let frame_col = ui_color(theme.search.highlight);
+    for (mut tf, mat_h) in &mut backdrop_and_rings.p5() {
+        tf.translation = cam_f * 0.004;
+        tf.rotation = cam_rot;
+        tf.scale = Vec3::new(seed_w + border_world, seed_h + border_world, 1.0);
+        if let Some(mat) = materials.get_mut(&mat_h.0) {
+            mat.base_color = frame_col;
+        }
+    }
+}
+
+/// Computes neighbor card opacity: drops to 50% ONLY when the card is in front
+/// of the seed AND overlaps the seed's screen-space footprint (L3).
+pub(crate) fn neighbor_card_alpha(
+    outlier: bool,
+    in_front_of_seed: bool,
+    card_box: Box2,
+    seed_box: Box2,
+) -> f32 {
+    let mut alpha = if outlier { 0.55 } else { 1.0 };
+    if in_front_of_seed && card_box.hits(seed_box) {
+        alpha *= 0.50;
+    }
+    alpha
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn sync_neighbors_and_locked(
+    panel: Res<Panel>,
+    pause: Res<PauseMenuState>,
+    theme: Res<HudTheme>,
+    viewport_tex: Res<TargetViewportTexture>,
+    overlay_layout: Res<TargetViewportOverlayLayout>,
+    render_state: Res<TargetViewportRenderState>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut nb_and_locked: ParamSet<(
+        Query<(
+            &TargetNeighborCard,
+            &mut Transform,
+            &mut Visibility,
+            &MeshMaterial3d<StandardMaterial>,
+        )>,
+        Query<(
+            &TargetNeighborFrame,
+            &mut Transform,
+            &mut Visibility,
+            &MeshMaterial3d<StandardMaterial>,
+        )>,
+        Query<(
+            &TargetLockedVector,
+            &mut Transform,
+            &mut Visibility,
+            &MeshMaterial3d<StandardMaterial>,
+        )>,
+    )>,
+) {
+    let active = pause.discovering()
+        && panel.is_target_viewport_live()
+        && overlay_layout.viewport_size.x >= 16.0
+        && overlay_layout.viewport_size.y >= 16.0;
+    if !active {
+        return;
+    }
+
+    let w = overlay_layout.viewport_size.x as f64;
+    let h = overlay_layout.viewport_size.y as f64;
+    let snap = CameraSnapshot::build(panel.target.cam, w, h);
+    let cam_pos = Vec3::new(snap.pos[0] as f32, snap.pos[1] as f32, snap.pos[2] as f32);
+    let cam_rot = Transform::from_translation(cam_pos)
+        .looking_at(Vec3::ZERO, Vec3::Y)
+        .rotation;
+    let cam_v = Vec3::new(snap.v[0] as f32, snap.v[1] as f32, snap.v[2] as f32);
+    let cam_f = -cam_v;
+    let s0 = (snap.focal / snap.d) as f32;
+
+    // 6. Up to 32 neighbor thumbnail cards (fog_enabled: true).
+    let placed_neighbors = if panel.target.show_neighbors {
+        panel
+            .target
+            .session
+            .as_ref()
+            .map(|session| {
+                place_neighbors(
+                    session
+                        .neighbors
+                        .iter()
+                        .map(|n| (n.key.as_str(), n.distance, n.position)),
+                    session.mean_neighbor_angle,
+                    MAX_NEIGHBOR_CARDS,
+                )
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let max_r = (snap.frame - 0.05).max(0.35);
+    let hover_idx = panel.target.hovered_neighbor;
+    let raised_col = theme.surface.raised.top;
+    let nb_border_idle = theme.border.specular;
+    let nb_border_hover = theme.search.highlight;
+
+    let seed_aspect = if viewport_tex.seed_aspect > 0.01 {
+        viewport_tex.seed_aspect as f64
+    } else {
+        1.5
+    };
+    let seed_box = overlay_layout
+        .seed_rect
+        .unwrap_or_else(|| snap.seed_rect(seed_aspect));
+
+    let card_geom = |idx: usize| -> Option<(Vec3, Vec2, f32, bool, &str)> {
+        let nb = placed_neighbors.get(idx)?;
+        let outlier = nb.radius > max_r;
+        let r = nb.radius.min(max_r);
+        let p = v_mul(nb.dir, r);
+        let pos = Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32);
+        let asp = render_state
+            .neighbor_aspects
+            .get(&nb.key)
+            .copied()
+            .filter(|a| *a > 0.01)
+            .unwrap_or(1.25);
+        let long = NEIGHBOR_LONG_SIDE as f32;
+        let size = if asp >= 1.0 {
+            Vec2::new(long, long / asp)
+        } else {
+            Vec2::new(long * asp, long)
+        };
+        let q = snap.project(p);
+        let in_front_of_seed = pos.dot(cam_v) > 0.0 && q.z > 0.05;
+        let card_box = Box2::from_center(q.x, q.y, size.x as f64 * q.s, size.y as f64 * q.s);
+        let alpha = neighbor_card_alpha(outlier, in_front_of_seed, card_box, seed_box);
+        Some((pos, size, alpha, hover_idx == Some(idx), nb.key.as_str()))
+    };
+
+    for (card, mut tf, mut vis, mat_h) in &mut nb_and_locked.p0() {
+        if let Some((pos, size, alpha, _hovered, key)) = card_geom(card.0) {
+            *vis = Visibility::Visible;
+            tf.translation = pos;
+            tf.rotation = cam_rot;
+            tf.scale = Vec3::new(size.x, size.y, 1.0);
+            if let Some(mat) = materials.get_mut(&mat_h.0) {
+                if let Some(tex) = render_state.neighbor_textures.get(key) {
+                    mat.base_color_texture = Some(tex.clone());
+                    mat.base_color = Color::WHITE.with_alpha(alpha);
+                } else {
+                    mat.base_color_texture = None;
+                    mat.base_color = ui_color(raised_col.with_alpha(raised_col.0[3] * alpha));
+                }
+            }
+        } else {
+            *vis = Visibility::Hidden;
+        }
+    }
+    let nb_border_pad = (2.5 / s0.max(1.0)).clamp(0.01, 0.05);
+    for (frame, mut tf, mut vis, mat_h) in &mut nb_and_locked.p1() {
+        if let Some((pos, size, alpha, hovered, _key)) = card_geom(frame.0) {
+            *vis = Visibility::Visible;
+            tf.translation = pos + cam_f * 0.003;
+            tf.rotation = cam_rot;
+            tf.scale = Vec3::new(size.x + nb_border_pad, size.y + nb_border_pad, 1.0);
+            if let Some(mat) = materials.get_mut(&mat_h.0) {
+                let c = if hovered {
+                    nb_border_hover
+                } else {
+                    nb_border_idle
+                };
+                mat.base_color = ui_color(c.with_alpha(c.0[3] * alpha));
+            }
+        } else {
+            *vis = Visibility::Hidden;
+        }
+    }
+
+    // 7. Locked-direction thin cylinders (ONLY DisplayCoord::Available, §6.2).
+    let accent = theme.search.domain.accent;
+    for (lv, mut tf, mut vis, mat_h) in &mut nb_and_locked.p2() {
+        let shown = panel.target.directions.get(lv.0).and_then(|d| {
+            if lv.0 == panel.target.live_index || !d.aimed {
+                return None;
+            }
+            match d.display_coord {
+                DisplayCoord::Available(xyz) => {
+                    let n = v_norm(xyz);
+                    Some((Vec3::new(n[0] as f32, n[1] as f32, n[2] as f32), d.weight))
+                }
+                _ => None,
+            }
+        });
+        if let Some((dir, weight)) = shown {
+            *vis = Visibility::Visible;
+            tf.translation = dir * 0.5;
+            tf.rotation = Quat::from_rotation_arc(Vec3::Y, dir);
+            tf.scale = Vec3::ONE;
+            if let Some(mat) = materials.get_mut(&mat_h.0) {
+                let a = (0.25 + 0.40 * weight).clamp(0.15, 0.85) as f32;
+                mat.base_color = ui_color(accent.with_alpha(a));
+            }
+        } else {
+            *vis = Visibility::Hidden;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn sync_live_vector(
+    panel: Res<Panel>,
+    pause: Res<PauseMenuState>,
+    theme: Res<HudTheme>,
+    overlay_layout: Res<TargetViewportOverlayLayout>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut live_q: ParamSet<(
+        Query<
+            (
+                &mut Transform,
+                &mut Visibility,
+                &MeshMaterial3d<StandardMaterial>,
+            ),
+            With<TargetLiveShaft>,
+        >,
+        Query<
+            (
+                &mut Transform,
+                &mut Visibility,
+                &MeshMaterial3d<StandardMaterial>,
+            ),
+            With<TargetLiveCasing>,
+        >,
+        Query<(&mut Transform, &mut Visibility), With<TargetLiveCone>>,
+        Query<
+            (
+                &mut Transform,
+                &mut Visibility,
+                &MeshMaterial3d<StandardMaterial>,
+            ),
+            With<TargetLiveHandle>,
+        >,
+        Query<(&mut Transform, &mut Visibility), With<TargetLiveHandleRing>>,
+        Query<
+            (
+                &mut Transform,
+                &mut Visibility,
+                &MeshMaterial3d<StandardMaterial>,
+            ),
+            With<TargetLiveHalo>,
+        >,
+    )>,
+) {
+    let active = pause.discovering()
+        && panel.is_target_viewport_live()
+        && overlay_layout.viewport_size.x >= 16.0
+        && overlay_layout.viewport_size.y >= 16.0;
+    if !active {
+        return;
+    }
+
+    let w = overlay_layout.viewport_size.x as f64;
+    let h = overlay_layout.viewport_size.y as f64;
+    let snap = CameraSnapshot::build(panel.target.cam, w, h);
+    let cam_pos = Vec3::new(snap.pos[0] as f32, snap.pos[1] as f32, snap.pos[2] as f32);
+    let cam_rot = Transform::from_translation(cam_pos)
+        .looking_at(Vec3::ZERO, Vec3::Y)
+        .rotation;
+    let cam_v = Vec3::new(snap.v[0] as f32, snap.v[1] as f32, snap.v[2] as f32);
+    let cam_f = -cam_v;
+
+    // 8. Live vector (shaft + casing + cone + ico-sphere handle + inner ring + halo).
+    let live_dir = panel.target.live_row().filter(|r| r.aimed).map(|r| {
+        let n = v_norm(r.display_xyz);
+        Vec3::new(n[0] as f32, n[1] as f32, n[2] as f32)
+    });
+    let vector_col = ui_color(theme.search.domain.accent);
+    let handle_col = ui_color(theme.search.highlight);
+    let casing_col = ui_color(theme.ink.inverse);
+    let halo_col = ui_color(theme.search.domain.glow);
+
+    if let Some(dir) = live_dir {
+        let rot = Quat::from_rotation_arc(Vec3::Y, dir);
+        for (mut tf, mut vis, mat_h) in &mut live_q.p0() {
+            *vis = Visibility::Visible;
+            tf.translation = dir * 0.43;
+            tf.rotation = rot;
+            if let Some(mat) = materials.get_mut(&mat_h.0) {
+                mat.base_color = vector_col;
+            }
+        }
+        for (mut tf, mut vis, mat_h) in &mut live_q.p1() {
+            *vis = Visibility::Visible;
+            tf.translation = dir * 0.43 + cam_f * 0.002;
+            tf.rotation = rot;
+            if let Some(mat) = materials.get_mut(&mat_h.0) {
+                mat.base_color = casing_col;
+            }
+        }
+        for (mut tf, mut vis) in &mut live_q.p2() {
+            *vis = Visibility::Visible;
+            tf.translation = dir * 0.925;
+            tf.rotation = rot;
+        }
+        for (mut tf, mut vis, mat_h) in &mut live_q.p3() {
+            *vis = Visibility::Visible;
+            tf.translation = dir;
+            if let Some(mat) = materials.get_mut(&mat_h.0) {
+                mat.base_color = handle_col;
+            }
+        }
+        for (mut tf, mut vis) in &mut live_q.p4() {
+            *vis = Visibility::Visible;
+            tf.translation = dir + cam_v * 0.088;
+            tf.rotation = cam_rot * Quat::from_rotation_x(FRAC_PI_2);
+        }
+        for (mut tf, mut vis, mat_h) in &mut live_q.p5() {
+            *vis = Visibility::Visible;
+            tf.translation = dir + cam_f * 0.05;
+            tf.rotation = cam_rot;
+            tf.scale = Vec3::splat(0.38);
+            if let Some(mat) = materials.get_mut(&mat_h.0) {
+                mat.base_color = halo_col;
+            }
+        }
+    } else {
+        for (_, mut vis, _) in &mut live_q.p0() {
+            *vis = Visibility::Hidden;
+        }
+        for (_, mut vis, _) in &mut live_q.p1() {
+            *vis = Visibility::Hidden;
+        }
+        for (_, mut vis) in &mut live_q.p2() {
+            *vis = Visibility::Hidden;
+        }
+        for (_, mut vis, _) in &mut live_q.p3() {
+            *vis = Visibility::Hidden;
+        }
+        for (_, mut vis) in &mut live_q.p4() {
+            *vis = Visibility::Hidden;
+        }
+        for (_, mut vis, _) in &mut live_q.p5() {
+            *vis = Visibility::Hidden;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use spatial_api::{TargetAxes, TargetSessionInfo};
+    use spatial_viewer_ui::discovery_panel::DiscoveryWorkspace;
+
+    fn test_app() -> App {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<StandardMaterial>>()
+            .init_resource::<Assets<Image>>()
+            .init_resource::<HudTheme>()
+            .init_resource::<PauseMenuState>()
+            .init_resource::<Panel>()
+            .init_resource::<TargetViewportTexture>()
+            .init_resource::<TargetViewportOverlayLayout>()
+            .add_plugins(TargetViewportPlugin);
+        app
+    }
+
+    #[test]
+    fn target_viewport_camera_inactive_when_hidden_layer_4_opaque_no_tonemapping() {
+        let mut app = test_app();
+        app.update();
+
+        let world = app.world_mut();
+        // Every scene entity must carry RenderLayers::layer(4).
+        let mut scene_q = world.query_filtered::<&RenderLayers, With<TargetViewportSceneEntity>>();
+        let count = scene_q.iter(world).count();
+        assert!(
+            count > 100,
+            "expected pooled viewport entities, got {count}"
+        );
+        for layers in scene_q.iter(world) {
+            assert_eq!(
+                *layers,
+                RenderLayers::layer(TARGET_RENDER_LAYER),
+                "every viewport entity must be isolated on layer 4"
             );
         }
+
+        // Camera properties: inactive when hidden, order -3, Tonemapping::None, Msaa::Sample4, opaque clear.
+        let mut cam_q = world.query_filtered::<
+            (&Camera, &Tonemapping, &Msaa, &RenderLayers),
+            With<TargetViewportCamera>,
+        >();
+        let (cam, tonemap, msaa, layers) = cam_q.single(world).expect("camera spawned");
+        assert!(
+            !cam.is_active,
+            "camera must be inactive while modal is closed"
+        );
+        assert_eq!(cam.order, -3);
+        assert_eq!(*tonemap, Tonemapping::None);
+        assert_eq!(*msaa, Msaa::Sample4);
+        assert_eq!(*layers, RenderLayers::layer(TARGET_RENDER_LAYER));
+        let theme = world.resource::<HudTheme>();
+        assert!(
+            matches!(
+                cam.clear_color,
+                ClearColorConfig::Custom(c) if c == ui_color(theme.void.background.bottom)
+            ),
+            "camera must use opaque void.background.bottom clear color"
+        );
+
+        // Open Discover on Target with seeded session and non-zero viewport -> camera activates!
+        world.resource_mut::<PauseMenuState>().open_discovery();
+        {
+            let mut panel = world.resource_mut::<Panel>();
+            panel.offer.semantic_target = true;
+            panel.workspace = DiscoveryWorkspace::Target;
+            panel.target.seed_key = Some("seed.png".into());
+            panel.target.apply_session_info(
+                TargetSessionInfo {
+                    target_id: "t1".into(),
+                    frame_revision: 1,
+                    target_revision: 1,
+                    space_label: "Image space".into(),
+                    axes: TargetAxes::default(),
+                    mean_neighbor_angle: 0.4,
+                    ..TargetSessionInfo::default()
+                },
+                false,
+            );
+        }
+        world
+            .resource_mut::<TargetViewportOverlayLayout>()
+            .viewport_size = Vec2::new(640.0, 520.0);
+
+        app.update();
+        let mut cam_q = app
+            .world_mut()
+            .query_filtered::<&Camera, With<TargetViewportCamera>>();
+        assert!(
+            cam_q.single(app.world()).unwrap().is_active,
+            "camera must activate when Target workspace is visible and seeded"
+        );
+
+        // Switch to Pools -> camera turns back off!
+        app.world_mut().resource_mut::<Panel>().workspace = DiscoveryWorkspace::Pools;
+        app.update();
+        let mut cam_q = app
+            .world_mut()
+            .query_filtered::<&Camera, With<TargetViewportCamera>>();
+        assert!(
+            !cam_q.single(app.world()).unwrap().is_active,
+            "camera must deactivate when switching away from Target workspace"
+        );
+    }
+
+    #[test]
+    fn physical_render_target_tracks_1x_and_2x_scale_factor() {
+        assert_eq!(
+            target_physical_size(Vec2::new(640.5, 480.0), 1.0),
+            UVec2::new(641, 480)
+        );
+        assert_eq!(
+            target_physical_size(Vec2::new(640.5, 480.0), 2.0),
+            UVec2::new(1281, 960)
+        );
+    }
+
+    #[test]
+    fn orbit_leaves_direction_unchanged_and_yaw_unbounded() {
+        let mut panel = Panel::default();
+        panel.target.apply_session_info(
+            TargetSessionInfo {
+                target_id: "t1".into(),
+                frame_revision: 1,
+                target_revision: 1,
+                space_label: "Image space".into(),
+                axes: TargetAxes::default(),
+                mean_neighbor_angle: 0.4,
+                ..TargetSessionInfo::default()
+            },
+            false,
+        );
+        let dir_before = [0.6, 0.8, 0.0];
+        panel.target.set_live_direction(dir_before);
+        // Simulate orbiting past +-2*PI in yaw.
+        panel.target.cam.yaw += 12.0;
+        panel.target.cam.yaw -= 25.0;
+        assert!(panel.target.cam.yaw.abs() > std::f64::consts::TAU);
+        assert_eq!(panel.target.live_row().unwrap().display_xyz, dir_before);
+    }
+
+    #[test]
+    fn changing_seed_key_immediately_clears_stale_seed_texture() {
+        let mut app = test_app();
+        app.update();
+        let fake_tex = app
+            .world_mut()
+            .resource_mut::<Assets<Image>>()
+            .add(Image::default());
+        app.world_mut()
+            .resource_mut::<PauseMenuState>()
+            .open_discovery();
+        {
+            let mut panel = app.world_mut().resource_mut::<Panel>();
+            panel.offer.semantic_target = true;
+            panel.workspace = DiscoveryWorkspace::Target;
+            panel.target.seed_key = Some("seed-a.png".into());
+            panel.target.seed_texture_loaded = true;
+        }
+        app.world_mut()
+            .resource_mut::<TargetViewportTexture>()
+            .seed_texture = Some(fake_tex.clone());
+        app.update();
+        // Switch seed to seed-b.png (not loaded in billboards): stale seed_texture must clear immediately!
+        app.world_mut().resource_mut::<Panel>().target.seed_key = Some("seed-b.png".into());
+        app.update();
+        let vt = app.world().resource::<TargetViewportTexture>();
+        assert!(
+            vt.seed_texture.is_none(),
+            "stale seed texture leaked across seeds"
+        );
+        assert!(!app.world().resource::<Panel>().target.seed_texture_loaded);
+    }
+
+    #[test]
+    fn live_vector_uses_domain_accent_while_handle_uses_highlight() {
+        let mut app = test_app();
+        app.update();
+        let w = app.world_mut();
+        let theme = w.resource::<HudTheme>().clone();
+        let shaft_mat = w
+            .query_filtered::<&MeshMaterial3d<StandardMaterial>, With<TargetLiveShaft>>()
+            .single(w)
+            .unwrap()
+            .0
+            .clone();
+        let cone_mat = w
+            .query_filtered::<&MeshMaterial3d<StandardMaterial>, With<TargetLiveCone>>()
+            .single(w)
+            .unwrap()
+            .0
+            .clone();
+        let handle_mat = w
+            .query_filtered::<&MeshMaterial3d<StandardMaterial>, With<TargetLiveHandle>>()
+            .single(w)
+            .unwrap()
+            .0
+            .clone();
+        let mats = w.resource::<Assets<StandardMaterial>>();
+        assert_eq!(
+            mats.get(&shaft_mat).unwrap().base_color,
+            ui_color(theme.search.domain.accent)
+        );
+        assert_eq!(
+            mats.get(&cone_mat).unwrap().base_color,
+            ui_color(theme.search.domain.accent)
+        );
+        assert_eq!(
+            mats.get(&handle_mat).unwrap().base_color,
+            ui_color(theme.search.highlight)
+        );
+    }
+
+    #[test]
+    fn neighbor_card_dims_only_when_overlapping_seed_from_in_front() {
+        let seed_box = Box2::from_center(300.0, 250.0, 120.0, 80.0);
+        let overlapping = Box2::from_center(320.0, 260.0, 60.0, 50.0);
+        let side = Box2::from_center(500.0, 250.0, 60.0, 50.0);
+        // Front + overlapping -> 50% alpha
+        assert!((neighbor_card_alpha(false, true, overlapping, seed_box) - 0.50).abs() < 1e-6);
+        // Front + NOT overlapping -> 100% alpha!
+        assert!((neighbor_card_alpha(false, true, side, seed_box) - 1.0).abs() < 1e-6);
+        // Behind seed + overlapping -> 100% alpha!
+        assert!((neighbor_card_alpha(false, false, overlapping, seed_box) - 1.0).abs() < 1e-6);
+        // Outlier + front + overlapping -> 0.55 * 0.50
+        assert!((neighbor_card_alpha(true, true, overlapping, seed_box) - 0.275).abs() < 1e-6);
+    }
+
+    #[test]
+    fn radial_halo_image_has_transparent_corners_and_lit_center() {
+        let img = build_radial_halo_image();
+        let data = img.data.as_ref().expect("rgba pixel data");
+        assert_eq!(data.len(), 64 * 64 * 4);
+        // Corner (0, 0) must be fully transparent so no square quad outline renders.
+        assert_eq!(data[3], 0);
+        // Center (32, 32) must be brightly lit.
+        let center_a = data[(32 * 64 + 32) * 4 + 3];
+        assert!(
+            center_a > 230,
+            "expected bright center alpha, got {center_a}"
+        );
     }
 }

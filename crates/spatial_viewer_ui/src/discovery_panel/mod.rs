@@ -1,0 +1,841 @@
+//! Discover & Semantic Target-Vector modal (`PauseScreen::Discover`), capability-
+//! gated entry point, and three-anchor shell (Header tabs + persistent Undo strip +
+//! fixed-CTA Action bar) hosting the Target, Pools & Search, Review, and In-Modal
+//! Preview workspaces.
+
+pub mod math;
+pub mod pools;
+pub mod preview;
+pub mod review;
+pub mod state;
+pub mod target;
+
+use bevy::prelude::*;
+use bevy::window::PrimaryWindow;
+
+pub use state::{
+    destination_leaf, DiscoverTileCommand, DiscoveryUiAction, DiscoveryWorkspace, HeldDiscardState,
+    OriginalLoadStatus, Panel, PoolsUiState, PreviewKey, PreviewTextureBank, RetrySnapshot,
+    ReviewTileSize, ReviewUiState, SceneSeedSelection, TargetDirectionRow, TargetPhase,
+    TargetUiState, TargetViewportTexture, ViewportDrag,
+};
+
+use crate::choice_control::{ComboOwner, DiscoverComboState, MenuCombobox};
+use crate::context_menu::{ContextMenu, ContextMenuPlugin, ContextMenuSystems};
+use crate::hover_tip::HoverTip;
+use crate::hud_style::{
+    Chassis, HudAccent, HudKey, HudKeyLabel, HudSegmented, HudTheme, LampAnimation, LampTone,
+    StatusLamp, TextRole,
+};
+use crate::input_bindings::{Action as KeyAction, ControlInput};
+use crate::menu_style::{
+    key_node, menu_chassis, spawn_chip_with, spawn_key, spawn_menu_head_slots,
+    spawn_segmented_with, MenuInk, MenuText, SMALL_KEY_HEIGHT,
+};
+use crate::{
+    display_if, ButtonInteractionQuery, ControlPanelState, PauseMenuState, TextEntry,
+    ViewerUiButton, ViewerUiPanel,
+};
+
+pub const MODAL_MAX_WIDTH: f32 = 1640.0;
+pub const MODAL_MAX_HEIGHT: f32 = 900.0;
+pub const PRIMARY_CTA_WIDTH_REGULAR: f32 = 216.0;
+pub const PRIMARY_CTA_WIDTH_COMPACT: f32 = 196.0;
+pub const ACTION_BAR_HEIGHT_REGULAR: f32 = 44.0;
+pub const ACTION_BAR_HEIGHT_COMPACT: f32 = 38.0;
+pub const UNDO_STRIP_HEIGHT: f32 = 28.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    Open,
+}
+
+#[derive(Component)]
+pub struct OpenLabel;
+
+// Shell markers (exported for layout tests in `menu_layout_tests.rs`).
+#[derive(Component)]
+pub struct DiscoverHeaderTabs;
+
+#[derive(Component)]
+pub struct DiscoverTabSegment(pub DiscoveryWorkspace);
+
+#[derive(Component)]
+pub struct DiscoverReviewTabBadge;
+
+#[derive(Component)]
+pub struct DiscoverHeaderJobChip;
+
+#[derive(Component)]
+pub struct DiscoverHeaderJobLamp;
+
+#[derive(Component)]
+pub struct DiscoverHeaderJobText;
+
+#[derive(Component)]
+pub struct DiscoverBody;
+
+#[derive(Component)]
+pub struct DiscoverUndoStrip;
+
+#[derive(Component)]
+pub struct DiscoverUndoText;
+
+#[derive(Component)]
+pub struct DiscoverUndoButton;
+
+#[derive(Component)]
+pub struct DiscoverUndoButtonLabel;
+
+#[derive(Component)]
+pub struct DiscoverActionBar;
+
+#[derive(Component)]
+pub struct DiscoverPrimaryCta;
+
+#[derive(Component)]
+pub struct DiscoverToastChip;
+
+#[derive(Component)]
+pub struct DiscoverToastText;
+
+/// Registers all Discover UI resources, tile context menu, input handlers, and
+/// reactive sync systems.
+pub struct DiscoverPanelPlugin;
+
+impl Plugin for DiscoverPanelPlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<crate::UiInputCapture>()
+            .init_resource::<Panel>()
+            .init_resource::<TargetViewportTexture>()
+            .init_resource::<PreviewTextureBank>()
+            .init_resource::<target::TargetViewportOverlayLayout>()
+            .init_resource::<review::ReviewGridPoolMeta>()
+            .add_plugins(ContextMenuPlugin::<DiscoverTileCommand>::default())
+            .add_systems(
+                Update,
+                (
+                    handle_shell_input,
+                    target::handle_input,
+                    pools::handle_input,
+                    review::handle_input,
+                    preview::handle_input,
+                )
+                    .chain()
+                    .after(ContextMenuSystems::Input)
+                    .before(ContextMenuSystems::Render),
+            )
+            .add_systems(
+                Update,
+                (
+                    sync_shell_header,
+                    sync_shell_bars,
+                    (
+                        target::sync_root_and_viewport,
+                        target::sync_top_chips,
+                        target::sync_bottom_and_phase,
+                        target::sync_samplers,
+                        target::sync_poles,
+                        target::sync_direction,
+                        target::sync_force_and_mix_head,
+                        target::sync_mix_a,
+                        target::sync_mix_b,
+                        target::sync_footer,
+                        target::sync_overlay_poles_and_badges,
+                        target::sync_overlay_reticle,
+                        target::sync_overlay_xray,
+                    )
+                        .chain(),
+                    (
+                        pools::sync_layout_a,
+                        pools::sync_layout_b,
+                        pools::sync_pool_rows,
+                        pools::sync_search,
+                        pools::sync_run_meters,
+                        pools::sync_run_latest,
+                        pools::sync_footer_a,
+                        pools::sync_footer_b,
+                    )
+                        .chain(),
+                    (
+                        review::sync_toolbar,
+                        review::sync_grid_layout,
+                        review::sync_empty_view,
+                        review::sync_tiles_a,
+                        review::sync_tiles_b,
+                        review::sync_footer_dest,
+                        review::sync_footer_summary,
+                        review::sync_footer_keys,
+                    )
+                        .chain(),
+                    (
+                        preview::sync_stage,
+                        preview::sync_score,
+                        preview::sync_details_facts,
+                        preview::sync_details_actions,
+                    )
+                        .chain(),
+                )
+                    .chain()
+                    .after(handle_shell_input)
+                    .after(preview::handle_input),
+            );
+    }
+}
+
+/// Spawns the capability-gated `Discover images…` key in the catalog options row.
+pub(crate) fn spawn_entry(row: &mut ChildSpawnerCommands) {
+    spawn_key(
+        row,
+        HudKey::raised(),
+        Node {
+            display: Display::None,
+            margin: UiRect::left(Val::Px(6.0)),
+            ..key_node()
+        },
+        ViewerUiButton::Discover(Action::Open),
+        (Text::new("Discover images\u{2026}"), OpenLabel),
+    );
+}
+
+/// Spawns the complete Discover modal (`ViewerUiPanel::Discover`).
+pub(crate) fn spawn(overlay: &mut ChildSpawnerCommands) {
+    let (mut panel_node, chassis, shadow, panel_id, interaction, focus_policy) =
+        menu_chassis(ViewerUiPanel::Discover, MODAL_MAX_WIDTH);
+    panel_node.height = Val::Px(MODAL_MAX_HEIGHT);
+    panel_node.max_height = Val::Percent(100.0);
+
+    overlay
+        .spawn((
+            panel_node,
+            chassis,
+            shadow,
+            panel_id,
+            interaction,
+            focus_policy,
+        ))
+        .with_children(|menu| {
+            // Anchor 1: Header (26 px): lamp, DISCOVER, workspace tabs, grille, job chip, ×.
+            spawn_menu_head_slots(
+                menu,
+                "Discover",
+                |middle| {
+                    spawn_segmented_with(
+                        middle,
+                        3,
+                        HudSegmented {
+                            selected: 0,
+                            accent: HudAccent::Hardware,
+                            disabled: false,
+                        },
+                        DiscoverHeaderTabs,
+                        false,
+                        |idx| {
+                            let ws = match idx {
+                                0 => DiscoveryWorkspace::Target,
+                                1 => DiscoveryWorkspace::Pools,
+                                _ => DiscoveryWorkspace::Review,
+                            };
+                            DiscoverTabSegment(ws)
+                        },
+                        |idx, seg| match idx {
+                            0 => {
+                                seg.spawn((
+                                    Text::new("Target"),
+                                    TextLayout::new_with_no_wrap(),
+                                    HudKeyLabel,
+                                ));
+                            }
+                            1 => {
+                                seg.spawn((
+                                    Text::new("Pools & Search"),
+                                    TextLayout::new_with_no_wrap(),
+                                    HudKeyLabel,
+                                ));
+                            }
+                            _ => {
+                                seg.spawn((
+                                    Text::new("Review"),
+                                    TextLayout::new_with_no_wrap(),
+                                    HudKeyLabel,
+                                ));
+                                seg.spawn((
+                                    Text::default(),
+                                    TextLayout::new_with_no_wrap(),
+                                    MenuText::new(TextRole::Label, MenuInk::Highlight),
+                                    DiscoverReviewTabBadge,
+                                ));
+                            }
+                        },
+                    );
+                },
+                |trailing| {
+                    let chip = spawn_chip_with(
+                        trailing,
+                        Some(LampTone::Live),
+                        "",
+                        (
+                            Button,
+                            HoverTip::new("Go to Pools & Search"),
+                            DiscoverHeaderJobChip,
+                        ),
+                        (LampAnimation::LivePulse, DiscoverHeaderJobLamp),
+                        DiscoverHeaderJobText,
+                    );
+                    trailing.commands().entity(chip).insert(Node {
+                        display: Display::None,
+                        height: Val::Px(22.0),
+                        padding: UiRect::horizontal(Val::Px(9.0)),
+                        column_gap: Val::Px(6.0),
+                        align_items: AlignItems::Center,
+                        flex_shrink: 0.0,
+                        overflow: Overflow::clip(),
+                        ..default()
+                    });
+                },
+                &[(ViewerUiButton::PauseResume, "\u{00d7}")],
+            );
+
+            // Flexible workspace body (hosts Target, Pools & Search, Review, Preview overlay, Toast).
+            menu.spawn((
+                Node {
+                    flex_grow: 1.0,
+                    min_height: Val::Px(0.0),
+                    width: Val::Percent(100.0),
+                    min_width: Val::Px(0.0),
+                    position_type: PositionType::Relative,
+                    overflow: Overflow::clip(),
+                    ..default()
+                },
+                DiscoverBody,
+            ))
+            .with_children(|body| {
+                target::spawn(body);
+                pools::spawn(body);
+                review::spawn(body);
+                preview::spawn(body);
+
+                // Transient bottom-center toast chip.
+                let toast =
+                    spawn_chip_with(body, None, "", DiscoverToastChip, (), DiscoverToastText);
+                body.commands().entity(toast).insert((
+                    Node {
+                        display: Display::None,
+                        position_type: PositionType::Absolute,
+                        bottom: Val::Px(14.0),
+                        align_self: AlignSelf::Center,
+                        left: Val::Percent(36.0),
+                        height: Val::Px(28.0),
+                        padding: UiRect::horizontal(Val::Px(12.0)),
+                        align_items: AlignItems::Center,
+                        ..default()
+                    },
+                    ZIndex(25),
+                ));
+            });
+
+            // Persistent 28 px Undo strip (between body and action bar, visible in EVERY workspace, §8.5).
+            menu.spawn((
+                Node {
+                    display: Display::None,
+                    width: Val::Percent(100.0),
+                    min_height: Val::Px(UNDO_STRIP_HEIGHT),
+                    height: Val::Px(UNDO_STRIP_HEIGHT),
+                    padding: UiRect::new(Val::Px(12.0), Val::Px(4.0), Val::Px(2.0), Val::Px(2.0)),
+                    align_items: AlignItems::Center,
+                    column_gap: Val::Px(10.0),
+                    flex_shrink: 0.0,
+                    overflow: Overflow::clip(),
+                    ..default()
+                },
+                Chassis::tray(),
+                DiscoverUndoStrip,
+            ))
+            .with_children(|strip| {
+                strip.spawn((
+                    Node {
+                        width: Val::Px(5.0),
+                        height: Val::Px(5.0),
+                        flex_shrink: 0.0,
+                        ..default()
+                    },
+                    StatusLamp {
+                        tone: LampTone::Ok,
+                        lit: true,
+                    },
+                ));
+                strip.spawn((
+                    Text::default(),
+                    TextLayout::new_with_no_wrap(),
+                    MenuText::body(MenuInk::PRIMARY),
+                    Node {
+                        flex_grow: 1.0,
+                        min_width: Val::Px(0.0),
+                        overflow: Overflow::clip(),
+                        ..default()
+                    },
+                    DiscoverUndoText,
+                ));
+                spawn_key(
+                    strip,
+                    HudKey::raised(),
+                    Node {
+                        height: Val::Px(SMALL_KEY_HEIGHT),
+                        padding: UiRect::horizontal(Val::Px(10.0)),
+                        ..key_node()
+                    },
+                    DiscoverUndoButton,
+                    (
+                        Text::new("Undo discard \u{00b7} 60s"),
+                        TextLayout::new_with_no_wrap(),
+                        DiscoverUndoButtonLabel,
+                    ),
+                );
+            });
+
+            // Anchor 2 & 3: Action bar (44 px regular / 38 px compact) with fixed bottom-right primary CTA.
+            menu.spawn((
+                Node {
+                    width: Val::Percent(100.0),
+                    min_height: Val::Px(ACTION_BAR_HEIGHT_REGULAR),
+                    height: Val::Px(ACTION_BAR_HEIGHT_REGULAR),
+                    padding: UiRect::new(Val::Px(12.0), Val::Px(10.0), Val::Px(6.0), Val::Px(6.0)),
+                    align_items: AlignItems::Center,
+                    column_gap: Val::Px(10.0),
+                    flex_shrink: 0.0,
+                    overflow: Overflow::clip(),
+                    ..default()
+                },
+                Chassis::tray(),
+                DiscoverActionBar,
+            ))
+            .with_children(|foot| {
+                target::spawn_footer(foot);
+                pools::spawn_footer(foot);
+                review::spawn_footer(foot);
+            });
+        });
+}
+
+/// Entry-button handler (kept public for existing callers and tests in `spatial_viewer`).
+pub fn input(
+    mut panel: ResMut<Panel>,
+    mut pause: ResMut<PauseMenuState>,
+    mut entry: ResMut<TextEntry>,
+    mut controls: ResMut<ControlPanelState>,
+    buttons: ButtonInteractionQuery,
+) {
+    let pressed_open = buttons.iter().any(|(interaction, button)| {
+        matches!(
+            (interaction, button),
+            (Interaction::Pressed, ViewerUiButton::Discover(Action::Open))
+        )
+    });
+    if pressed_open && panel.available() {
+        controls.blur_text();
+        entry.cancel();
+        panel.open_plain();
+        pause.open_discovery();
+    }
+}
+
+/// Entry-button visibility and pending count badge (`Discover images…  (128)`).
+pub fn display(
+    panel: Res<Panel>,
+    mut keys: Query<(&mut Node, &mut HudKey, &ViewerUiButton)>,
+    mut labels: Query<&mut Text, With<OpenLabel>>,
+) {
+    if !panel.is_changed() {
+        return;
+    }
+    let available = panel.available();
+    for (mut node, mut key, button) in &mut keys {
+        if matches!(button, ViewerUiButton::Discover(Action::Open)) {
+            key.disabled = !available;
+            node.display = display_if(available);
+        }
+    }
+    let count = panel.effective_pending_count();
+    let text = if count > 0 {
+        format!("Discover images\u{2026}  ({count})")
+    } else {
+        "Discover images\u{2026}".into()
+    };
+    for mut label in &mut labels {
+        if **label != text {
+            **label = text.clone();
+        }
+    }
+}
+
+/// Natural aspect ratio (`width / height`) for `handle`, preferring the decoded
+/// GPU `Image` asset's actual pixel dimensions over item metadata, and falling
+/// back to `1.0` if unknown.
+pub(crate) fn image_aspect(
+    handle: &Handle<Image>,
+    images: Option<&Assets<Image>>,
+    fallback_w: u32,
+    fallback_h: u32,
+) -> f32 {
+    if let Some(img) = images.and_then(|assets| assets.get(handle)) {
+        let sz = img.size();
+        if sz.x > 0 && sz.y > 0 {
+            return sz.x as f32 / sz.y as f32;
+        }
+    }
+    if fallback_w > 0 && fallback_h > 0 {
+        fallback_w as f32 / fallback_h as f32
+    } else {
+        1.0
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn handle_shell_input(
+    mut panel: ResMut<Panel>,
+    pause: Res<PauseMenuState>,
+    time: Option<Res<Time<Real>>>,
+    controls: ControlInput,
+    mut combo: ResMut<MenuCombobox>,
+    combo_state: Res<DiscoverComboState>,
+    mut tile_menu: ResMut<ContextMenu<DiscoverTileCommand>>,
+    combo_buttons: ButtonInteractionQuery,
+    tab_segs: Query<(&Interaction, &DiscoverTabSegment), Changed<Interaction>>,
+    job_chips: Query<&Interaction, (Changed<Interaction>, With<DiscoverHeaderJobChip>)>,
+    undo_btns: Query<&Interaction, (Changed<Interaction>, With<DiscoverUndoButton>)>,
+) {
+    let now = time.as_deref().map_or(0.0, Time::elapsed_secs_f64);
+
+    // Expire local undo hold countdown and transient toasts even while modal is closed.
+    if panel
+        .review
+        .held
+        .as_ref()
+        .is_some_and(|h| h.is_expired(now))
+    {
+        panel.review.held = None;
+    }
+    if panel
+        .review
+        .toast
+        .as_ref()
+        .is_some_and(|(_, until)| now >= *until)
+    {
+        panel.review.toast = None;
+    }
+
+    let open = pause.discovering();
+    if open && !panel.was_open {
+        panel.was_open = true;
+        if panel.offer.semantic_target {
+            panel.target_tab_latched_during_open = true;
+        }
+        panel.push_action(DiscoveryUiAction::RefreshState);
+        if panel.workspace == DiscoveryWorkspace::Review {
+            panel.request_review_reload(true);
+        }
+    } else if !open && panel.was_open {
+        panel.was_open = false;
+        panel.target_tab_latched_during_open = false;
+        panel.review.preview_digest = None;
+        panel.preview_source_focused = false;
+        panel.target.drag = None;
+        if tile_menu.is_open() {
+            tile_menu.close();
+        }
+    }
+
+    if !open {
+        return;
+    }
+
+    // Clamp workspace if Target tab is unavailable.
+    if !panel.show_target_tab() && panel.workspace == DiscoveryWorkspace::Target {
+        panel.workspace = DiscoveryWorkspace::Pools;
+    }
+
+    // 1. Menu combobox pick handling (`DiscoverDestination` & `DiscoverSampler`, H6).
+    if let Some(owner) = combo.owner() {
+        if matches!(
+            owner,
+            ComboOwner::DiscoverDestination | ComboOwner::DiscoverSampler
+        ) {
+            for (interaction, button) in &combo_buttons {
+                if let (Interaction::Pressed, ViewerUiButton::MenuComboOption(row)) =
+                    (interaction, button)
+                {
+                    let current = match owner {
+                        ComboOwner::DiscoverDestination => combo_state.destination.as_ref(),
+                        ComboOwner::DiscoverSampler => combo_state.sampler.as_ref(),
+                        _ => None,
+                    };
+                    if !combo.still_offered(current) {
+                        combo.close();
+                        break;
+                    }
+                    if let Some((picked_owner, value)) = combo.pick(*row) {
+                        match picked_owner {
+                            ComboOwner::DiscoverDestination => {
+                                review::set_destination(&mut panel, value);
+                            }
+                            ComboOwner::DiscoverSampler => {
+                                target::request_sampler_change(&mut panel, &value);
+                            }
+                            _ => {}
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    // 2. Workspace tab clicks.
+    for (interaction, seg) in &tab_segs {
+        if *interaction == Interaction::Pressed {
+            if seg.0 == DiscoveryWorkspace::Target && !panel.show_target_tab() {
+                continue;
+            }
+            if panel.workspace != seg.0 {
+                switch_workspace(&mut panel, seg.0, &mut combo);
+            }
+            break;
+        }
+    }
+
+    // 3. Header Job chip click -> Pools & Search.
+    if job_chips.iter().any(|i| *i == Interaction::Pressed) {
+        switch_workspace(&mut panel, DiscoveryWorkspace::Pools, &mut combo);
+    }
+
+    // 4. Persistent Undo strip button -> E4 undo discard.
+    if undo_btns.iter().any(|i| *i == Interaction::Pressed) && !panel.review.undo_in_flight {
+        if let Some(token) = panel.review.held.as_ref().map(|h| h.undo_token.clone()) {
+            panel.review.undo_in_flight = true;
+            panel.push_action(DiscoveryUiAction::UndoDiscard { undo_token: token });
+        }
+    }
+
+    // 5. Workspace switching keyboard shortcuts in `ActionContext::Discovery` (§12).
+    if !controls.typing() && !combo.is_open() {
+        let workspaces = panel.visible_workspaces();
+        if !workspaces.is_empty() {
+            let cur_idx = workspaces
+                .iter()
+                .position(|&w| w == panel.workspace)
+                .unwrap_or(0);
+            if controls.just_pressed(KeyAction::DiscoverNextWorkspace) {
+                let next = workspaces[(cur_idx + 1) % workspaces.len()];
+                switch_workspace(&mut panel, next, &mut combo);
+            } else if controls.just_pressed(KeyAction::DiscoverPrevWorkspace) {
+                let prev = workspaces[(cur_idx + workspaces.len() - 1) % workspaces.len()];
+                switch_workspace(&mut panel, prev, &mut combo);
+            } else if controls.just_pressed(KeyAction::DiscoverWorkspace1) {
+                if let Some(&ws) = workspaces.first() {
+                    switch_workspace(&mut panel, ws, &mut combo);
+                }
+            } else if controls.just_pressed(KeyAction::DiscoverWorkspace2) {
+                if let Some(&ws) = workspaces.get(1) {
+                    switch_workspace(&mut panel, ws, &mut combo);
+                }
+            } else if controls.just_pressed(KeyAction::DiscoverWorkspace3) {
+                if let Some(&ws) = workspaces.get(2) {
+                    switch_workspace(&mut panel, ws, &mut combo);
+                }
+            }
+        }
+    }
+}
+
+fn switch_workspace(panel: &mut Panel, next: DiscoveryWorkspace, combo: &mut MenuCombobox) {
+    if panel.workspace == next {
+        return;
+    }
+    combo.close();
+    panel.workspace = next;
+    if next != DiscoveryWorkspace::Review {
+        panel.review.preview_digest = None;
+        panel.preview_source_focused = false;
+    } else if panel.review.items.is_empty() && !panel.review.page_in_flight {
+        panel.request_review_reload(true);
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn sync_shell_header(
+    mut panel: ResMut<Panel>,
+    pause: Res<PauseMenuState>,
+    theme: Res<HudTheme>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    mut header_q: ParamSet<(
+        Query<&mut HudSegmented, With<DiscoverHeaderTabs>>,
+        Query<(&DiscoverTabSegment, &mut Node)>,
+        Query<(&mut Node, &mut Text), With<DiscoverReviewTabBadge>>,
+        Query<&mut Node, With<DiscoverHeaderJobChip>>,
+        Query<(&mut StatusLamp, &mut LampAnimation), With<DiscoverHeaderJobLamp>>,
+        Query<&mut Text, With<DiscoverHeaderJobText>>,
+    )>,
+) {
+    if !pause.discovering() {
+        return;
+    }
+    let win_w = windows.single().ok().map_or(1440.0, Window::width);
+    let compact = win_w <= theme.responsive.compact_max_width_px;
+    if panel.compact != compact {
+        panel.compact = compact;
+    }
+
+    let show_target = panel.show_target_tab();
+    let sel_seg = match panel.workspace {
+        DiscoveryWorkspace::Target if show_target => 0,
+        DiscoveryWorkspace::Pools => 1,
+        DiscoveryWorkspace::Review => 2,
+        DiscoveryWorkspace::Target => 1,
+    };
+    for mut seg in &mut header_q.p0() {
+        seg.selected = sel_seg;
+    }
+    for (seg, mut node) in &mut header_q.p1() {
+        if seg.0 == DiscoveryWorkspace::Target {
+            node.display = display_if(show_target);
+        } else {
+            node.display = Display::Flex;
+        }
+    }
+
+    let pending = panel.effective_pending_count();
+    for (mut node, mut text) in &mut header_q.p2() {
+        node.display = display_if(pending > 0);
+        let s = if pending > 0 {
+            pending.to_string()
+        } else {
+            String::new()
+        };
+        if text.0 != s {
+            text.0 = s;
+        }
+    }
+
+    let job_info = panel.pools.job.as_ref().map(|j| {
+        let (tone, lit, anim, status) = if !j.finished {
+            (LampTone::Live, true, LampAnimation::LivePulse, "Searching")
+        } else if j.cancelled {
+            (
+                LampTone::Hardware,
+                false,
+                LampAnimation::Static,
+                "Cancelled",
+            )
+        } else {
+            (LampTone::Ok, true, LampAnimation::Static, "Search finished")
+        };
+        (
+            tone,
+            lit,
+            anim,
+            format!("{status} \u{00b7} {} staged", j.staged),
+        )
+    });
+    for mut n in &mut header_q.p3() {
+        n.display = display_if(job_info.is_some());
+    }
+    if let Some((tone, lit, anim, label)) = job_info {
+        for (mut lamp, mut la) in &mut header_q.p4() {
+            lamp.tone = tone;
+            lamp.lit = lit;
+            *la = anim;
+        }
+        for mut t in &mut header_q.p5() {
+            if t.0 != label {
+                t.0 = label.clone();
+            }
+        }
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn sync_shell_bars(
+    panel: Res<Panel>,
+    pause: Res<PauseMenuState>,
+    time: Option<Res<Time<Real>>>,
+    mut bars_q: ParamSet<(
+        Query<&mut Node, With<DiscoverUndoStrip>>,
+        Query<&mut Text, With<DiscoverUndoText>>,
+        Query<&mut HudKey, With<DiscoverUndoButton>>,
+        Query<&mut Text, With<DiscoverUndoButtonLabel>>,
+        Query<&mut Node, With<DiscoverActionBar>>,
+        Query<&mut Node, With<DiscoverToastChip>>,
+        Query<&mut Text, With<DiscoverToastText>>,
+    )>,
+) {
+    if !pause.discovering() {
+        return;
+    }
+    let compact = panel.compact;
+    let now = time.as_deref().map_or(0.0, Time::elapsed_secs_f64);
+    let held = panel.review.held.clone();
+    for mut n in &mut bars_q.p0() {
+        n.display = display_if(held.is_some());
+    }
+    if let Some(h) = held {
+        let left = h.seconds_left(now);
+        let leaf = destination_leaf(&h.destination_id);
+        let saved_prefix = if h.saved > 0 {
+            format!("Saved {} to {leaf}/ \u{00b7} ", h.saved)
+        } else {
+            String::new()
+        };
+        let suffix = if compact {
+            ""
+        } else {
+            " \u{00b7} held until the timer ends or you save again"
+        };
+        let msg = format!("{saved_prefix}discarded {}{suffix}", h.discarded);
+        for mut t in &mut bars_q.p1() {
+            if t.0 != msg {
+                t.0 = msg.clone();
+            }
+        }
+        for mut k in &mut bars_q.p2() {
+            k.disabled = panel.review.undo_in_flight;
+        }
+        let btn_lbl = if panel.review.undo_in_flight {
+            "Undoing\u{2026}".to_owned()
+        } else {
+            format!("Undo discard \u{00b7} {left}s")
+        };
+        for mut t in &mut bars_q.p3() {
+            if t.0 != btn_lbl {
+                t.0 = btn_lbl.clone();
+            }
+        }
+    }
+
+    let bar_h = if compact {
+        ACTION_BAR_HEIGHT_COMPACT
+    } else {
+        ACTION_BAR_HEIGHT_REGULAR
+    };
+    let bar_pad = if compact {
+        UiRect::new(Val::Px(10.0), Val::Px(8.0), Val::Px(4.0), Val::Px(4.0))
+    } else {
+        UiRect::new(Val::Px(12.0), Val::Px(10.0), Val::Px(6.0), Val::Px(6.0))
+    };
+    for mut n in &mut bars_q.p4() {
+        n.min_height = Val::Px(bar_h);
+        n.height = Val::Px(bar_h);
+        n.padding = bar_pad;
+    }
+
+    let toast_msg = panel.review.toast.as_ref().map(|(m, _)| m.clone());
+    for mut n in &mut bars_q.p5() {
+        n.display = display_if(toast_msg.is_some());
+    }
+    if let Some(msg) = toast_msg {
+        for mut t in &mut bars_q.p6() {
+            if t.0 != msg {
+                t.0 = msg.clone();
+            }
+        }
+    }
+}

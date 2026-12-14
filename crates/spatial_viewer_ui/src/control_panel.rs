@@ -60,8 +60,8 @@ pub use view::{ControlPanelBody, PanelFill, PanelInk, SectionHeading};
 pub(crate) const CONTROL_DROPDOWN_VISIBLE_OPTIONS: usize = COMBO_VISIBLE_ROWS;
 const CONTROL_TEXT_MAX_CHARS: usize = 512;
 /// How long typing must pause before a [`TextCommitMode::BlurOrIdle`] field
-/// commits what it holds.
-pub const TEXT_IDLE_COMMIT_SECS: f32 = 0.55;
+/// commits what it holds. Shared with [`crate::text_entry::TEXT_IDLE_COMMIT_SECS`].
+pub use crate::text_entry::TEXT_IDLE_COMMIT_SECS;
 /// Slice depth granularity and cap, in coordinate cells (multiples of the
 /// projection's coordinate spacing).
 const CONTROL_SLICE_STEP_CELLS: f32 = 0.5;
@@ -2156,7 +2156,7 @@ pub fn handle_control_keyboard(
             FocusOwner::TextField(_) => match text_input.dispatch(&mut state.text_edit, event) {
                 TextKeyOutcome::Edited { text_changed: true } => state.text_edited(),
                 TextKeyOutcome::Enter { .. } => state.commit_text(),
-                TextKeyOutcome::Tab => state.blur_text(),
+                TextKeyOutcome::Tab { .. } => state.blur_text(),
                 TextKeyOutcome::Edited {
                     text_changed: false,
                 }

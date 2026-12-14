@@ -10,14 +10,17 @@
 
 use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
 use bevy::prelude::*;
-use bevy::ui::{FocusPolicy, RelativeCursorPosition, UiSystems};
+use bevy::ui::{FocusPolicy, RelativeCursorPosition, UiGlobalTransform, UiSystems};
+use bevy::window::{CursorIcon, PrimaryWindow, SystemCursorIcon};
 use spatial_theme::Theme;
 
+use crate::choice_control::logical_rect;
 use crate::hud_frame::{HUD_DOCK_HEIGHT, HUD_GAP, HUD_INSET};
 use crate::hud_style::{
-    chassis_drop_shadow, ui_color, Chassis, Corner, DotMatrix, EngravedLabel, GrilleSlot, HudFonts,
-    HudIcon, HudInteraction, HudKey, HudKeyLabel, HudLayoutSystems, HudSegmented, HudTheme,
-    HudToggle, LabelInk, LampTone, StatusLamp, TextRole, MATRIX_PAD, NEEDLE_OVERHANG_PX,
+    chassis_drop_shadow, floating_drop_shadow, ui_color, Chassis, Corner, DotMatrix, EngravedLabel,
+    GrilleSlot, HudAccent, HudFonts, HudIcon, HudInteraction, HudKey, HudKeyLabel,
+    HudLayoutSystems, HudSegment, HudSegmented, HudTheme, HudToggle, LabelInk, LampTone,
+    StatusLamp, TextRole, MATRIX_PAD, NEEDLE_OVERHANG_PX,
 };
 use crate::{PauseMenuState, PauseScreen, Step, ViewerUiButton, ViewerUiPanel, ViewerUiText};
 
@@ -44,44 +47,66 @@ pub(crate) const MENU_AREA_PADDING: UiRect = UiRect {
     bottom: Val::Px(HUD_INSET + HUD_DOCK_HEIGHT + HUD_GAP),
 };
 
-/// Restyles the menus' text, scrims and sliders.
+/// Restyles the menus' text, scrims, sliders, focus rings, tooltips, and cursor.
 pub struct MenuStylePlugin;
 
 impl Plugin for MenuStylePlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Update, scroll_menu_bodies).add_systems(
-            PostUpdate,
-            (style_menu_text, style_scrims, sync_menu_sliders)
-                .before(HudLayoutSystems)
-                .before(UiSystems::Prepare),
-        );
+        app.init_resource::<UiCursor>()
+            .add_systems(
+                Update,
+                (scroll_menu_bodies, crate::hover_tip::update_hover_tip),
+            )
+            .add_systems(
+                PostUpdate,
+                (
+                    (
+                        style_menu_text,
+                        style_scrims,
+                        sync_menu_sliders,
+                        style_focus_rings,
+                    )
+                        .before(HudLayoutSystems)
+                        .before(UiSystems::Prepare),
+                    apply_ui_cursor,
+                ),
+            );
     }
 }
 
 /// Where a menu text's color comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum MenuInk {
+pub enum MenuInk {
     /// One of the engraved label inks.
     Label(LabelInk),
     /// The dot-matrix readout color, for values.
     Readout,
     /// The selection gold, for bound inputs.
     Highlight,
+    /// The success status color.
+    Ok,
+    /// The warning status color.
+    Warning,
+    /// The info status color.
+    Info,
     /// The error status color.
     Error,
 }
 
 impl MenuInk {
-    pub(crate) const PRIMARY: Self = Self::Label(LabelInk::Primary);
-    pub(crate) const SECONDARY: Self = Self::Label(LabelInk::Secondary);
-    pub(crate) const MUTED: Self = Self::Label(LabelInk::Muted);
+    pub const PRIMARY: Self = Self::Label(LabelInk::Primary);
+    pub const SECONDARY: Self = Self::Label(LabelInk::Secondary);
+    pub const MUTED: Self = Self::Label(LabelInk::Muted);
 
     /// The color under `theme`.
-    pub(crate) fn color(self, theme: &Theme) -> Color {
+    pub fn color(self, theme: &Theme) -> Color {
         ui_color(match self {
             Self::Label(ink) => ink.color(theme),
             Self::Readout => theme.meter.matrix.readout,
             Self::Highlight => theme.search.highlight,
+            Self::Ok => theme.status.ok,
+            Self::Warning => theme.status.warning,
+            Self::Info => theme.status.info,
             Self::Error => theme.status.error,
         })
     }
@@ -91,13 +116,13 @@ impl MenuInk {
 /// follows `ink` when it has one. Text another system colors takes no ink.
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
 #[require(Text)]
-pub(crate) struct MenuText {
-    pub(crate) role: TextRole,
-    pub(crate) ink: Option<MenuInk>,
+pub struct MenuText {
+    pub role: TextRole,
+    pub ink: Option<MenuInk>,
 }
 
 impl MenuText {
-    pub(crate) const fn new(role: TextRole, ink: MenuInk) -> Self {
+    pub const fn new(role: TextRole, ink: MenuInk) -> Self {
         Self {
             role,
             ink: Some(ink),
@@ -105,12 +130,12 @@ impl MenuText {
     }
 
     /// Body text in `ink`.
-    pub(crate) const fn body(ink: MenuInk) -> Self {
+    pub const fn body(ink: MenuInk) -> Self {
         Self::new(TextRole::Body, ink)
     }
 
     /// Text whose color another system sets.
-    pub(crate) const fn font_only(role: TextRole) -> Self {
+    pub const fn font_only(role: TextRole) -> Self {
         Self { role, ink: None }
     }
 }
@@ -181,11 +206,135 @@ pub(crate) fn menu_chassis(panel: ViewerUiPanel, width: f32) -> MenuPanel {
     )
 }
 
+/// Keyboard-focus outline styled from `theme.focus` (`width_px`, `offset_px`,
+/// `ring`). Shown while `active` is `true` (keyboard focus, never pointer
+/// presses) and hidden otherwise.
+#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[require(Outline)]
+pub struct FocusRing {
+    pub active: bool,
+}
+
+impl FocusRing {
+    pub const fn new(active: bool) -> Self {
+        Self { active }
+    }
+}
+
+/// Updates [`Outline`] on every [`FocusRing`] from `theme.focus`.
+pub fn style_focus_rings(theme: Res<HudTheme>, mut rings: Query<(Ref<FocusRing>, &mut Outline)>) {
+    let theme_changed = theme.is_changed();
+    for (ring, mut outline) in &mut rings {
+        if !theme_changed && !ring.is_changed() {
+            continue;
+        }
+        let next = if ring.active {
+            Outline {
+                width: Val::Px(theme.focus.width_px),
+                offset: Val::Px(theme.focus.offset_px),
+                color: ui_color(theme.focus.ring),
+            }
+        } else {
+            Outline {
+                width: Val::Px(0.0),
+                offset: Val::Px(0.0),
+                color: Color::NONE,
+            }
+        };
+        outline.set_if_neq(next);
+    }
+}
+
+/// Per-frame hover/drag cursor icon request for HUD widgets.
+///
+/// Systems call [`UiCursor::request`] while a surface wants a custom system
+/// cursor (e.g. `Grab`, `Grabbing`, `Crosshair`, `Pointer`). [`apply_ui_cursor`]
+/// applies the requested [`CursorIcon`] to the primary window and removes it
+/// cleanly when no system requests one (zero writes when idle).
+#[derive(Resource, Default, Debug, Clone, PartialEq, Eq)]
+pub struct UiCursor {
+    requested: Option<SystemCursorIcon>,
+    applied: Option<SystemCursorIcon>,
+}
+
+impl UiCursor {
+    /// Request `icon` for the current frame.
+    pub fn request(&mut self, icon: SystemCursorIcon) {
+        self.requested = Some(icon);
+    }
+
+    /// Clear any pending request for the current frame.
+    pub fn clear(&mut self) {
+        self.requested = None;
+    }
+
+    /// The icon requested during the current frame, if any.
+    pub fn requested(&self) -> Option<SystemCursorIcon> {
+        self.requested
+    }
+
+    /// The icon currently applied to the primary window, if any.
+    pub fn applied(&self) -> Option<SystemCursorIcon> {
+        self.applied
+    }
+}
+
+/// Applies [`UiCursor`] to the primary window, or removes [`CursorIcon`] when
+/// cleared. Performs zero commands when idle.
+pub fn apply_ui_cursor(
+    mut commands: Commands,
+    mut cursor: ResMut<UiCursor>,
+    windows: Query<Entity, With<PrimaryWindow>>,
+) {
+    if cursor.requested.is_none() && cursor.applied.is_none() {
+        return;
+    }
+    let next = cursor.requested.take();
+    if next == cursor.applied {
+        return;
+    }
+    let Ok(window) = windows.single() else {
+        return;
+    };
+    match next {
+        Some(icon) => {
+            commands.entity(window).insert(CursorIcon::System(icon));
+        }
+        None => {
+            commands.entity(window).remove::<CursorIcon>();
+        }
+    }
+    cursor.applied = next;
+}
+
 /// A panel header: a lit lamp, the engraved title, the speaker grille and
 /// any header keys at the right.
 pub(crate) fn spawn_menu_head(
     parent: &mut ChildSpawnerCommands,
     title: &str,
+    keys: &[(ViewerUiButton, &str)],
+) {
+    spawn_menu_head_with(parent, title, |_| {}, keys);
+}
+
+/// A panel header with custom `middle` content placed between the engraved
+/// title and the speaker grille (e.g. workspace tabs).
+pub fn spawn_menu_head_with(
+    parent: &mut ChildSpawnerCommands,
+    title: &str,
+    middle: impl FnOnce(&mut ChildSpawnerCommands),
+    keys: &[(ViewerUiButton, &str)],
+) {
+    spawn_menu_head_slots(parent, title, middle, |_| {}, keys);
+}
+
+/// A panel header with both `middle` content (between the title and grille)
+/// and `trailing` content (between the grille and header keys, e.g. a job chip).
+pub fn spawn_menu_head_slots(
+    parent: &mut ChildSpawnerCommands,
+    title: &str,
+    middle: impl FnOnce(&mut ChildSpawnerCommands),
+    trailing: impl FnOnce(&mut ChildSpawnerCommands),
     keys: &[(ViewerUiButton, &str)],
 ) {
     parent
@@ -212,6 +361,7 @@ pub(crate) fn spawn_menu_head(
                 },
             ));
             head.spawn(EngravedLabel::new(title).with_ink(LabelInk::Primary));
+            middle(head);
             head.spawn((
                 Node {
                     flex_grow: 1.0,
@@ -221,6 +371,7 @@ pub(crate) fn spawn_menu_head(
                 },
                 GrilleSlot { edge_fade: 0.15 },
             ));
+            trailing(head);
             for (action, label) in keys {
                 spawn_key(
                     head,
@@ -242,6 +393,12 @@ pub(crate) fn spawn_menu_head(
 const WHEEL_LINE_PIXELS: f32 = 28.0;
 /// Width of a menu body's scroll thumb.
 const SCROLL_THUMB_WIDTH: f32 = 4.0;
+
+/// Marks a UI region (such as a 3D target viewport) that captures mouse-wheel
+/// input itself: when the pointer is over any visible `WheelCaptureArea`,
+/// [`scroll_menu_bodies`] skips scrolling all [`MenuScrollBody`] nodes.
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct WheelCaptureArea;
 
 /// The part of a pause screen between its header and its footer, which
 /// scrolls when the screen is taller than the room above the dock; the
@@ -328,12 +485,26 @@ type MenuBodyQuery<'w, 's> = Query<
     'w,
     's,
     (
+        Entity,
         &'static MenuScrollBody,
         &'static ComputedNode,
+        &'static UiGlobalTransform,
+        Option<&'static InheritedVisibility>,
         &'static mut ScrollPosition,
         &'static Children,
         &'static ChildOf,
     ),
+>;
+
+type WheelCaptureQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static ComputedNode,
+        &'static UiGlobalTransform,
+        Option<&'static InheritedVisibility>,
+    ),
+    With<WheelCaptureArea>,
 >;
 
 type MenuScrollBarQuery<'w, 's> = Query<
@@ -347,32 +518,96 @@ type MenuScrollBarQuery<'w, 's> = Query<
     Without<MenuScrollContent>,
 >;
 
-/// Scrolls the shown pause screen's body with the mouse wheel, sets its
-/// thumb over the part in view, and returns hidden bodies to the top.
+fn is_visible_rect(computed: &ComputedNode, inherited_vis: Option<&InheritedVisibility>) -> bool {
+    computed.size().x > 0.0 && computed.size().y > 0.0 && inherited_vis.is_none_or(|vis| vis.get())
+}
+
+/// Scrolls only the shown [`MenuScrollBody`] currently under the pointer,
+/// skips wheel scrolling while over any visible [`WheelCaptureArea`] or while
+/// a combobox is open, preserves scroll offsets of zero-sized or hidden bodies
+/// on the active screen (e.g. inactive workspace tabs), and resets offsets when
+/// the screen itself closes.
+#[allow(clippy::too_many_arguments)]
 fn scroll_menu_bodies(
     mut wheel: MessageReader<MouseWheel>,
     pause_menu: Res<PauseMenuState>,
     combo: Option<Res<crate::choice_control::MenuCombobox>>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    captures: WheelCaptureQuery,
     mut bodies: MenuBodyQuery,
     contents: Query<&ComputedNode, With<MenuScrollContent>>,
     frames: Query<&Children>,
     mut bars: MenuScrollBarQuery,
 ) {
-    let pixels: f32 = wheel
+    let raw_pixels: f32 = wheel
         .read()
         .map(|event| match event.unit {
             MouseScrollUnit::Line => event.y * WHEEL_LINE_PIXELS,
             MouseScrollUnit::Pixel => event.y,
         })
         .sum();
-    // An open combobox owns the wheel, so its key stays put under it.
+    let cursor = windows.single().ok().and_then(Window::cursor_position);
+    let top_capture_stack = cursor.and_then(|pos| {
+        captures
+            .iter()
+            .filter(|(computed, transform, vis)| {
+                is_visible_rect(computed, *vis) && logical_rect(computed, transform).contains(pos)
+            })
+            .map(|(computed, ..)| computed.stack_index)
+            .max()
+    });
+    // An open combobox owns the wheel globally; a WheelCaptureArea blocks any
+    // scroll body stacked at or below it while still letting scroll bodies
+    // nested above it (such as an overlay's own detail rail) scroll normally.
     let pixels = if combo.is_some_and(|combo| combo.is_open()) {
         0.0
     } else {
-        pixels
+        raw_pixels
     };
-    for (body, viewport, mut scroll, children, frame) in &mut bodies {
+
+    // Route wheel input to the topmost shown MenuScrollBody under the pointer
+    // that is not behind a WheelCaptureArea.
+    let hovered_body = if pixels != 0.0 {
+        cursor.and_then(|pos| {
+            bodies
+                .iter()
+                .filter(|(_, body, viewport, transform, vis, ..)| {
+                    pause_menu.paused
+                        && pause_menu.screen == body.0
+                        && is_visible_rect(viewport, *vis)
+                        && logical_rect(viewport, transform).contains(pos)
+                        && top_capture_stack.is_none_or(|cap_idx| viewport.stack_index > cap_idx)
+                })
+                .max_by_key(|(_, _, viewport, ..)| viewport.stack_index)
+                .map(|(entity, ..)| entity)
+        })
+    } else {
+        None
+    };
+
+    for (entity, body, viewport, _transform, vis, mut scroll, children, frame) in &mut bodies {
         let shown = pause_menu.paused && pause_menu.screen == body.0;
+        if !shown {
+            if scroll.y != 0.0 {
+                scroll.y = 0.0;
+            }
+            if let Ok(siblings) = frames.get(frame.parent()) {
+                for sibling in siblings.iter() {
+                    if let Ok((MenuScrollBar::Track, mut track, _)) = bars.get_mut(sibling) {
+                        if track.display != Display::None {
+                            track.display = Display::None;
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        // Inactive workspace tabs on the open screen have Display::None (zero
+        // computed size) or hidden visibility: preserve their scroll offset
+        // untouched until the screen itself closes.
+        if !is_visible_rect(viewport, vis) {
+            continue;
+        }
         let Some(content) = children.iter().find_map(|child| contents.get(child).ok()) else {
             continue;
         };
@@ -380,11 +615,12 @@ fn scroll_menu_bodies(
         let view = viewport.size().y * scale;
         let full = content.size().y * scale;
         let max_offset = (full - view).max(0.0);
-        let offset = if shown {
-            (scroll.y - pixels).clamp(0.0, max_offset)
+        let delta = if hovered_body == Some(entity) {
+            pixels
         } else {
             0.0
         };
+        let offset = (scroll.y - delta).clamp(0.0, max_offset);
         if scroll.y != offset {
             scroll.y = offset;
         }
@@ -537,6 +773,155 @@ pub(crate) fn spawn_key_row(
             );
         }
     });
+}
+
+/// Pill corner radius clamped by `CornerShape::fit` to half the node height.
+const PILL_RADIUS_PX: f32 = 999.0;
+
+/// An N-segment [`HudSegmented`] track containing real `HudKey::flat()` +
+/// `HudSegment(i)` + `HudKeyLabel` segments sized to their labels.
+pub fn spawn_segmented<B: Bundle>(
+    parent: &mut ChildSpawnerCommands,
+    labels: &[&str],
+    accent: HudAccent,
+    marker_for: impl Fn(usize) -> B,
+) -> Entity {
+    spawn_segmented_with(
+        parent,
+        labels.len(),
+        HudSegmented {
+            selected: 0,
+            accent,
+            disabled: false,
+        },
+        (),
+        false,
+        marker_for,
+        |index, segment| {
+            segment.spawn((
+                Text::new(labels[index]),
+                TextLayout::new_with_no_wrap(),
+                HudKeyLabel,
+            ));
+        },
+    )
+}
+
+/// An N-segment [`HudSegmented`] track with custom track marker, optional
+/// equal-width stretching, and per-segment content closure (e.g. a label plus
+/// a badge count like `Review 128`).
+pub fn spawn_segmented_with<M: Bundle, B: Bundle>(
+    parent: &mut ChildSpawnerCommands,
+    count: usize,
+    group: HudSegmented,
+    track_marker: M,
+    stretch: bool,
+    marker_for: impl Fn(usize) -> B,
+    content_for: impl Fn(usize, &mut ChildSpawnerCommands),
+) -> Entity {
+    parent
+        .spawn((
+            Node {
+                width: if stretch {
+                    Val::Percent(100.0)
+                } else {
+                    Val::Auto
+                },
+                height: Val::Px(26.0),
+                padding: UiRect::all(Val::Px(3.0)),
+                column_gap: Val::Px(2.0),
+                align_items: AlignItems::Center,
+                flex_shrink: 0.0,
+                ..default()
+            },
+            group,
+            track_marker,
+        ))
+        .with_children(|track| {
+            for index in 0..count {
+                let mut node = Node {
+                    height: Val::Px(20.0),
+                    padding: UiRect::horizontal(Val::Px(if stretch { 8.0 } else { 14.0 })),
+                    column_gap: Val::Px(6.0),
+                    ..key_node()
+                };
+                if stretch {
+                    node.flex_grow = 1.0;
+                    node.flex_basis = Val::Px(0.0);
+                    node.flex_shrink = 1.0;
+                }
+                track
+                    .spawn((
+                        Button,
+                        node,
+                        HudKey::flat(),
+                        HudSegment(index),
+                        marker_for(index),
+                    ))
+                    .with_children(|segment| {
+                        content_for(index, segment);
+                    });
+            }
+        })
+        .id()
+}
+
+/// A floating pill chip (`Chassis::floating().with_radius(pill)` +
+/// `floating_drop_shadow()` + optional [`StatusLamp`] + [`MenuText`]).
+pub fn spawn_chip(
+    parent: &mut ChildSpawnerCommands,
+    tone: Option<LampTone>,
+    text: impl Into<String>,
+) -> Entity {
+    spawn_chip_with(parent, tone, text, (), (), ())
+}
+
+/// A floating pill chip with custom markers on the chip root, optional lamp,
+/// and label text so callers can update or click it dynamically.
+pub fn spawn_chip_with<M: Bundle, L: Bundle, T: Bundle>(
+    parent: &mut ChildSpawnerCommands,
+    tone: Option<LampTone>,
+    text: impl Into<String>,
+    chip_marker: M,
+    lamp_marker: L,
+    text_marker: T,
+) -> Entity {
+    parent
+        .spawn((
+            Node {
+                height: Val::Px(22.0),
+                padding: UiRect::horizontal(Val::Px(9.0)),
+                column_gap: Val::Px(6.0),
+                align_items: AlignItems::Center,
+                flex_shrink: 0.0,
+                overflow: Overflow::clip(),
+                ..default()
+            },
+            Chassis::floating().with_radius(PILL_RADIUS_PX),
+            floating_drop_shadow(),
+            chip_marker,
+        ))
+        .with_children(|chip| {
+            if let Some(tone) = tone {
+                chip.spawn((
+                    Node {
+                        width: Val::Px(5.0),
+                        height: Val::Px(5.0),
+                        flex_shrink: 0.0,
+                        ..default()
+                    },
+                    StatusLamp { tone, lit: true },
+                    lamp_marker,
+                ));
+            }
+            chip.spawn((
+                Text::new(text),
+                TextLayout::new_with_no_wrap(),
+                MenuText::new(TextRole::Control, MenuInk::PRIMARY),
+                text_marker,
+            ));
+        })
+        .id()
 }
 
 /// A labelled on/off switch. The switch is the button; `mark` stays as a
@@ -692,6 +1077,28 @@ pub(crate) fn spawn_slider(
     slider: ViewerUiButton,
     fill: ViewerUiPanel,
 ) {
+    spawn_slider_with_head(
+        parent,
+        |column| {
+            column.spawn((
+                Text::default(),
+                MenuText::new(TextRole::Control, MenuInk::SECONDARY),
+                summary,
+            ));
+        },
+        slider,
+        fill,
+    );
+}
+
+/// A dot-matrix slider with custom `head` content above the track (e.g. an
+/// axis badge + growing ellipsized label + mono readout).
+pub fn spawn_slider_with_head(
+    parent: &mut ChildSpawnerCommands,
+    head: impl FnOnce(&mut ChildSpawnerCommands),
+    slider: impl Bundle,
+    fill: impl Bundle,
+) {
     parent
         .spawn(Node {
             width: Val::Percent(100.0),
@@ -700,11 +1107,7 @@ pub(crate) fn spawn_slider(
             ..default()
         })
         .with_children(|column| {
-            column.spawn((
-                Text::default(),
-                MenuText::new(TextRole::Control, MenuInk::SECONDARY),
-                summary,
-            ));
+            head(column);
             column
                 .spawn((
                     Button,
@@ -954,5 +1357,258 @@ mod tests {
         slider.app.update();
         assert!(slider.hovered());
         assert!(!slider.dimmed());
+    }
+
+    fn computed_rect(
+        size: Vec2,
+        center: Vec2,
+        stack_index: u32,
+    ) -> (ComputedNode, UiGlobalTransform) {
+        let node = ComputedNode {
+            size,
+            inverse_scale_factor: 1.0,
+            stack_index,
+            ..default()
+        };
+        (
+            node,
+            UiGlobalTransform::from(bevy::math::Affine2::from_translation(center)),
+        )
+    }
+
+    fn spawn_test_body(
+        world: &mut World,
+        screen: PauseScreen,
+        view_size: Vec2,
+        center: Vec2,
+        content_height: f32,
+        stack_index: u32,
+    ) -> Entity {
+        let frame = world.spawn(Node::default()).id();
+        let (vp_computed, vp_xform) = computed_rect(view_size, center, stack_index);
+        let body = world
+            .spawn((
+                Node::default(),
+                vp_computed,
+                vp_xform,
+                InheritedVisibility::VISIBLE,
+                ScrollPosition::default(),
+                MenuScrollBody(screen),
+                ChildOf(frame),
+            ))
+            .id();
+        let content_computed = ComputedNode {
+            size: Vec2::new(view_size.x, content_height),
+            inverse_scale_factor: 1.0,
+            ..default()
+        };
+        world.spawn((content_computed, MenuScrollContent, ChildOf(body)));
+        body
+    }
+
+    #[test]
+    fn wheel_routes_only_to_hovered_body_respects_capture_and_preserves_hidden_tab_offsets() {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .add_message::<MouseWheel>()
+            .init_resource::<PauseMenuState>()
+            .add_systems(Update, scroll_menu_bodies);
+        app.world_mut()
+            .resource_mut::<PauseMenuState>()
+            .open_discovery();
+
+        let mut window = Window::default();
+        window.set_cursor_position(Some(Vec2::new(100.0, 200.0)));
+        let win_entity = app.world_mut().spawn((window, PrimaryWindow)).id();
+
+        let body_a = spawn_test_body(
+            app.world_mut(),
+            PauseScreen::Discover,
+            Vec2::new(300.0, 300.0),
+            Vec2::new(150.0, 200.0),
+            900.0,
+            1,
+        );
+        let body_b = spawn_test_body(
+            app.world_mut(),
+            PauseScreen::Discover,
+            Vec2::new(300.0, 300.0),
+            Vec2::new(550.0, 200.0),
+            900.0,
+            1,
+        );
+        // WheelCaptureArea sits at x=800..1100, y=50..350.
+        let (cap_computed, cap_xform) =
+            computed_rect(Vec2::new(300.0, 300.0), Vec2::new(950.0, 200.0), 2);
+        app.world_mut().spawn((
+            WheelCaptureArea,
+            cap_computed,
+            cap_xform,
+            InheritedVisibility::VISIBLE,
+        ));
+
+        // 1. Wheel over body_a scrolls only body_a, not body_b.
+        app.world_mut().write_message(MouseWheel {
+            unit: MouseScrollUnit::Pixel,
+            x: 0.0,
+            y: -120.0,
+            window: win_entity,
+        });
+        app.update();
+        assert_eq!(app.world().get::<ScrollPosition>(body_a).unwrap().y, 120.0);
+        assert_eq!(app.world().get::<ScrollPosition>(body_b).unwrap().y, 0.0);
+
+        // 2. Hide body_a (simulating switching workspace tabs with Display::None -> zero size):
+        //    its ScrollPosition MUST be preserved (neither reset nor clamped to 0).
+        app.world_mut()
+            .get_mut::<ComputedNode>(body_a)
+            .unwrap()
+            .size = Vec2::ZERO;
+        // Scroll body_b while body_a is hidden.
+        app.world_mut()
+            .get_mut::<Window>(win_entity)
+            .unwrap()
+            .set_cursor_position(Some(Vec2::new(500.0, 200.0)));
+        app.world_mut().write_message(MouseWheel {
+            unit: MouseScrollUnit::Pixel,
+            x: 0.0,
+            y: -80.0,
+            window: win_entity,
+        });
+        app.update();
+        assert_eq!(
+            app.world().get::<ScrollPosition>(body_a).unwrap().y,
+            120.0,
+            "hidden workspace body must preserve its scroll offset"
+        );
+        assert_eq!(app.world().get::<ScrollPosition>(body_b).unwrap().y, 80.0);
+
+        // 3. Wheel over WheelCaptureArea scrolls neither body.
+        app.world_mut()
+            .get_mut::<Window>(win_entity)
+            .unwrap()
+            .set_cursor_position(Some(Vec2::new(900.0, 200.0)));
+        app.world_mut().write_message(MouseWheel {
+            unit: MouseScrollUnit::Pixel,
+            x: 0.0,
+            y: -50.0,
+            window: win_entity,
+        });
+        app.update();
+        assert_eq!(app.world().get::<ScrollPosition>(body_a).unwrap().y, 120.0);
+        assert_eq!(app.world().get::<ScrollPosition>(body_b).unwrap().y, 80.0);
+
+        // 4. Closing the Discover screen resets both bodies to 0.
+        app.world_mut().resource_mut::<PauseMenuState>().paused = false;
+        app.update();
+        assert_eq!(app.world().get::<ScrollPosition>(body_a).unwrap().y, 0.0);
+        assert_eq!(app.world().get::<ScrollPosition>(body_b).unwrap().y, 0.0);
+    }
+
+    #[test]
+    fn focus_ring_applies_theme_outline_when_active_and_hides_when_inactive() {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .init_resource::<HudTheme>()
+            .add_systems(Update, style_focus_rings);
+        let entity = app.world_mut().spawn(FocusRing::new(true)).id();
+        app.update();
+        let theme = app.world().resource::<HudTheme>();
+        let outline = *app.world().get::<Outline>(entity).unwrap();
+        assert_eq!(outline.width, Val::Px(theme.focus.width_px));
+        assert_eq!(outline.offset, Val::Px(theme.focus.offset_px));
+        assert_eq!(outline.color, ui_color(theme.focus.ring));
+
+        app.world_mut().get_mut::<FocusRing>(entity).unwrap().active = false;
+        app.update();
+        let hidden = *app.world().get::<Outline>(entity).unwrap();
+        assert_eq!(hidden.width, Val::Px(0.0));
+        assert_eq!(hidden.color, Color::NONE);
+    }
+
+    #[test]
+    fn ui_cursor_applies_and_reverts_cleanly() {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .init_resource::<UiCursor>()
+            .add_systems(Update, apply_ui_cursor);
+        let window = app
+            .world_mut()
+            .spawn((Window::default(), PrimaryWindow))
+            .id();
+
+        // Idle frame: no CursorIcon inserted.
+        app.update();
+        assert!(app.world().get::<CursorIcon>(window).is_none());
+
+        // Request Grab: inserts CursorIcon::System(Grab).
+        app.world_mut()
+            .resource_mut::<UiCursor>()
+            .request(SystemCursorIcon::Grab);
+        app.update();
+        assert_eq!(
+            app.world().get::<CursorIcon>(window),
+            Some(&CursorIcon::System(SystemCursorIcon::Grab))
+        );
+
+        // Next frame with no request: reverts by removing CursorIcon.
+        app.update();
+        assert!(app.world().get::<CursorIcon>(window).is_none());
+        assert_eq!(app.world().resource::<UiCursor>().applied(), None);
+    }
+
+    #[test]
+    fn builder_helpers_spawn_expected_widgets() {
+        #[derive(Component)]
+        struct TabMarker(usize);
+        #[derive(Component)]
+        struct CustomHead;
+        #[derive(Component)]
+        struct CustomFill;
+
+        let mut world = World::new();
+        {
+            let mut commands = world.commands();
+            commands.spawn(Node::default()).with_children(|root| {
+                spawn_menu_head_with(
+                    root,
+                    "Discover",
+                    |head| {
+                        spawn_segmented(
+                            head,
+                            &["Target", "Pools & Search", "Review"],
+                            HudAccent::Hardware,
+                            TabMarker,
+                        );
+                    },
+                    &[(ViewerUiButton::PauseResume, "×")],
+                );
+                spawn_chip(root, Some(LampTone::Live), "Searching · 64 staged");
+                spawn_chip(root, None, "17.6° from seed");
+                spawn_slider_with_head(
+                    root,
+                    |col| {
+                        col.spawn((Text::new("X"), CustomHead));
+                    },
+                    ViewerUiButton::SetAudioVolumeFromSlider,
+                    CustomFill,
+                );
+            });
+        }
+        world.flush();
+
+        assert_eq!(world.query::<&HudSegmented>().iter(&world).count(), 1);
+        assert_eq!(world.query::<&HudSegment>().iter(&world).count(), 3);
+        let mut indices: Vec<usize> = world
+            .query::<&TabMarker>()
+            .iter(&world)
+            .map(|m| m.0)
+            .collect();
+        indices.sort();
+        assert_eq!(indices, vec![0, 1, 2]);
+        assert_eq!(world.query::<&CustomHead>().iter(&world).count(), 1);
+        assert_eq!(world.query::<&CustomFill>().iter(&world).count(), 1);
+        // Header lamp + 1 lit chip lamp = 2 lamps (chip without tone has none).
+        assert_eq!(world.query::<&StatusLamp>().iter(&world).count(), 2);
     }
 }

@@ -1,8 +1,8 @@
 mod animations_panel;
 mod choice_control;
 pub use choice_control::{
-    choice_form, ChoiceForm, ComboList, ComboOwner, ComboboxPlugin, FieldForm, FieldPart,
-    MenuCombobox,
+    choice_form, ChoiceForm, ComboChoices, ComboList, ComboOwner, ComboboxPlugin,
+    DiscoverComboState, FieldForm, FieldPart, MenuCombobox,
 };
 mod context_menu;
 mod control_panel;
@@ -12,8 +12,14 @@ pub use distance_legend::{
     update_distance_legend, DistanceLegend, DistanceMetric, DistanceScale, VIRIDIS,
 };
 mod edit_panel;
+pub mod ellipsize;
+pub use ellipsize::{
+    ellipsize, ellipsize_for_role, ellipsize_with, measure_text_width, EllipsisMode,
+};
 mod experimental_panel;
 mod folder_panel;
+pub mod hover_tip;
+pub use hover_tip::{hover_tip_rect, spawn_hover_tip, update_hover_tip, HoverTip};
 mod hud_chrome;
 pub use hud_chrome::{HudFramePlugin, HudViewCamera};
 mod hud_frame;
@@ -27,7 +33,11 @@ mod look_crosshair;
 #[cfg(test)]
 mod menu_layout_tests;
 mod menu_style;
-pub use menu_style::MenuStylePlugin;
+pub use menu_style::{
+    apply_ui_cursor, spawn_chip, spawn_chip_with, spawn_menu_head_slots, spawn_menu_head_with,
+    spawn_segmented, spawn_segmented_with, spawn_slider_with_head, style_focus_rings, FocusRing,
+    MenuInk, MenuStylePlugin, MenuText, UiCursor, WheelCaptureArea,
+};
 mod notices;
 pub mod plugin_surfaces;
 mod plugins_panel;
@@ -35,12 +45,21 @@ mod score_hud;
 mod session_hud;
 pub use session_hud::{handle_session_hud_buttons, update_session_hud, SessionHudState};
 pub mod discovery_panel;
+pub use discovery_panel::{
+    DiscoverPanelPlugin, DiscoverTileCommand, DiscoveryUiAction, DiscoveryWorkspace,
+    OriginalLoadStatus, PreviewTextureBank, SceneSeedSelection, TargetViewportTexture,
+};
 mod search_panel;
 mod selection_box;
 mod sources_panel;
 mod text_edit;
 mod text_entry;
 mod text_field_view;
+pub mod tile_grid;
+pub use tile_grid::{
+    linear_pool_index, pool_item_for_slot, pool_slot_index, visible_row_range, TileGrid,
+    TileGridLayout, TileVirtualWindow, DEFAULT_OVERSCAN_ROWS,
+};
 mod windows_page;
 
 pub use animations_panel::{
@@ -124,7 +143,8 @@ pub use sources_panel::{
 pub use text_edit::{TextClipboard, TextEditBuffer};
 pub use text_entry::{
     handle_text_entry_keyboard, update_rename_prompt, ActivePluginTextInput, PluginTextEntryBox,
-    RenamePromptPart, TextEntry, TextEntryBox, TextEntryTarget, MAX_PLUGIN_SURFACE_CHARS,
+    PoleDraftState, RenamePromptPart, TextEntry, TextEntryBox, TextEntryTarget,
+    MAX_PLUGIN_SURFACE_CHARS, MAX_TARGET_POLE_CHARS, TARGET_POLE_COUNT,
 };
 pub use text_field_view::{
     handle_text_field_pointer, sync_text_field_scroll, sync_text_field_views, TextFieldBinding,
@@ -156,7 +176,7 @@ use hud_chrome::{
 use hud_style::{CapButton, Chassis, EngravedLabel, HudKey, HudToggle, LabelInk, TextRole};
 use menu_style::{
     key_node, menu_chassis, spawn_key, spawn_key_row, spawn_menu_body, spawn_menu_head,
-    spawn_menu_key, spawn_menu_text, spawn_toggle_row, spawn_tray, KeyRow, MenuInk, MenuScrim,
+    spawn_menu_key, spawn_menu_text, spawn_toggle_row, spawn_tray, KeyRow, MenuScrim,
     MENU_AREA_PADDING,
 };
 use notices::spawn_viewer_notices;
@@ -878,6 +898,10 @@ pub enum ViewerUiButton {
     /// sources screen.
     OpenCatalogSources,
     Discover(discovery_panel::Action),
+    /// Opens the Discover Review workspace's destination picker combobox.
+    DiscoverDestinationOpen,
+    /// Opens the Discover Target workspace's overflow sampler picker combobox.
+    DiscoverSamplerOpen,
     PauseControls,
     PauseAnimations,
     PauseWindows,
@@ -2113,9 +2137,10 @@ pub fn spawn_viewer_ui(commands: &mut Commands) {
             spawn_pause_overlay_at(parent, Some(PAUSE_OVERLAY_Z_INDEX));
             spawn_start_overlay_at(parent, Some(START_OVERLAY_Z_INDEX));
             // Last, above the menus: the menus' combobox and the tooltip
-            // every combobox shares.
+            // chips every combobox and HoverTip shares.
             choice_control::spawn_menu_combobox(parent);
             choice_control::spawn_combo_tip(parent);
+            hover_tip::spawn_hover_tip(parent);
             // Enforce the explicit modal GlobalZIndex hierarchy above
             // PluginHudLayer (0) and strictly below ContextMenu (100).
             parent.commands().queue(|world: &mut World| {
