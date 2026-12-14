@@ -1,4 +1,4 @@
-//! Color the gaps between neighbors by their separation before grid snapping.
+//! Viridis distance indicator rendered overtop images between neighboring points.
 
 use std::{collections::HashMap, time::Duration};
 
@@ -10,7 +10,7 @@ use bevy::{
     pbr::{MaterialPipeline, MaterialPipelineKey},
     prelude::*,
     render::render_resource::{
-        AsBindGroup, RenderPipelineDescriptor, SpecializedMeshPipelineError,
+        AsBindGroup, Face, RenderPipelineDescriptor, SpecializedMeshPipelineError,
     },
     shader::ShaderRef,
 };
@@ -21,6 +21,15 @@ use crate::{
     point_cloud::{update_view_bounds, BoundaryWall, ViewBounds},
     ExplorerScene,
 };
+
+/// Forward depth pull along the view ray, in multiples of `billboard_world_size`.
+/// Clears a billboard's own plane (even angled or hovered) while staying behind
+/// closer layers in 3D grids (`1.25 * size` spacing).
+const DEPTH_PULL_FACTOR: f32 = 0.58;
+/// Soft tint alpha over billboard centers so images remain clearly legible.
+const CENTER_ALPHA: f32 = 0.32;
+/// High-contrast alpha across seams and gaps between adjacent billboards.
+const GAP_ALPHA: f32 = 0.84;
 
 pub(crate) struct DistanceIndicatorPlugin;
 
@@ -56,8 +65,8 @@ impl Material for DistanceFillMaterial {
     }
 
     fn depth_bias(&self) -> f32 {
-        // Sort with the far-plane folder backdrops, before other blended meshes.
-        -1.0e5
+        // Draw after open folder backdrops (-1e5) and before labels/strips (0).
+        -5.0e4
     }
 
     fn specialize(
@@ -66,7 +75,7 @@ impl Material for DistanceFillMaterial {
         _layout: &MeshVertexBufferLayoutRef,
         _key: MaterialPipelineKey<Self>,
     ) -> Result<(), SpecializedMeshPipelineError> {
-        descriptor.primitive.cull_mode = None;
+        descriptor.primitive.cull_mode = Some(Face::Back);
         Ok(())
     }
 }
@@ -86,18 +95,42 @@ fn compute_wall_radius(bounds: &ViewBounds, wall_active: bool) -> f32 {
     bounds.radius
 }
 
-#[cfg(test)]
-fn fragment_wall_depth(frag_z: f32, world_pos: Vec3, camera_pos: Vec3, wall_radius: f32) -> f32 {
-    if wall_radius <= 0. {
+fn depth_pull(billboard_world_size: f32) -> f32 {
+    if !billboard_world_size.is_finite() || billboard_world_size <= 0. {
         return 0.;
     }
-    let delta = (world_pos - camera_pos).abs();
-    let chebyshev = delta.x.max(delta.y.max(delta.z));
-    frag_z.min(frag_z * chebyshev / (0.998 * wall_radius))
+    billboard_world_size * DEPTH_PULL_FACTOR
+}
+
+#[cfg(test)]
+fn fragment_depth(
+    frag_z: f32,
+    world_pos: Vec3,
+    camera_pos: Vec3,
+    wall_radius: f32,
+    pull: f32,
+) -> Option<f32> {
+    let delta = world_pos - camera_pos;
+    if wall_radius > 0. {
+        let abs_delta = delta.abs();
+        let chebyshev = abs_delta.x.max(abs_delta.y.max(abs_delta.z));
+        if chebyshev > wall_radius {
+            return None;
+        }
+    }
+    let dist = delta.length();
+    let denom = dist - pull;
+    let depth = if denom > dist * 1e-4 {
+        (frag_z * (dist / denom)).min(1.)
+    } else {
+        1.
+    };
+    Some(depth)
 }
 
 fn sync_distance_fill_depth(
     debug: Res<DebugSettings>,
+    scene: Res<ExplorerScene>,
     bounds: Option<Res<ViewBounds>>,
     walls: Query<&Visibility, With<BoundaryWall>>,
     assets: Res<DistanceIndicatorAssets>,
@@ -117,11 +150,14 @@ fn sync_distance_fill_depth(
         }
         None => 0.,
     };
+    let pull = depth_pull(scene.billboard_world_size);
     if materials
         .get(handle)
-        .is_some_and(|m| m.depth_params.x != wall_radius)
+        .is_some_and(|m| m.depth_params.x != wall_radius || m.depth_params.y != pull)
     {
-        materials.get_mut(handle).unwrap().depth_params.x = wall_radius;
+        let params = &mut materials.get_mut(handle).unwrap().depth_params;
+        params.x = wall_radius;
+        params.y = pull;
     }
 }
 
@@ -172,7 +208,7 @@ fn sync_distance_indicator(
         (
             meshes.reserve_handle(),
             materials.add(DistanceFillMaterial {
-                depth_params: Vec4::ZERO,
+                depth_params: Vec4::new(0., depth_pull(scene.billboard_world_size), 0., 0.),
             }),
         )
     });
@@ -269,36 +305,54 @@ struct Layout {
     edges: Vec<Edge>,
     quads: Vec<[usize; 4]>,
     normal: Option<Vec3>,
-    width: f32,
-    alpha: f32,
+    radius: f32,
 }
 
 fn lattice(points: &[Sample], size: f32) -> Option<Layout> {
     let mut cells = vec![IVec3::ZERO; points.len()];
     let mut axes = Vec::new();
     let mut step = Vec3::splat(f32::INFINITY);
+    let tol = (size * 1e-3).max(1e-5);
     for axis in 0..3 {
         let mut coordinates: Vec<_> = points.iter().map(|p| p.position[axis]).collect();
         coordinates.sort_unstable_by(f32::total_cmp);
-        coordinates.dedup();
-        let origin = coordinates[0];
-        let span = coordinates.last()? - origin;
-        if span == 0. {
+        let first = coordinates[0];
+        if *coordinates.last()? - first <= tol {
             continue;
         }
-        let gap = coordinates
-            .windows(2)
-            .map(|w| w[1] - w[0])
-            .reduce(f32::min)?;
+        // Cluster coordinates within `tol` so f32 rounding from world offsets
+        // never splits one grid line into a tiny spurious gap.
+        let mut levels = Vec::new();
+        let mut cluster_start = first;
+        let mut cluster_sum = 0.0f64;
+        let mut cluster_count = 0u32;
+        for &coord in &coordinates {
+            if coord - cluster_start <= tol {
+                cluster_sum += coord as f64;
+                cluster_count += 1;
+            } else {
+                levels.push((cluster_sum / cluster_count as f64) as f32);
+                cluster_start = coord;
+                cluster_sum = coord as f64;
+                cluster_count = 1;
+            }
+        }
+        levels.push((cluster_sum / cluster_count as f64) as f32);
+        if levels.len() < 2 {
+            continue;
+        }
+        let origin = levels[0];
+        let span = *levels.last()? - origin;
+        let gap = levels.windows(2).map(|w| w[1] - w[0]).reduce(f32::min)?;
         // Refine the step across the whole extent so rounding error doesn't
         // accumulate along a long row of non-integer world coordinates.
-        let count = (coordinates.len() - 1) as f32;
+        let count = (levels.len() - 1) as f32;
         let intervals = if gap >= 0.95 * span / count {
             count
         } else {
             (span / gap).round()
         };
-        if !intervals.is_finite() || intervals >= i32::MAX as f32 {
+        if !intervals.is_finite() || intervals < 1. || intervals >= i32::MAX as f32 {
             return None;
         }
         step[axis] = span / intervals;
@@ -353,21 +407,25 @@ fn lattice(points: &[Sample], size: f32) -> Option<Layout> {
     if edges.is_empty() {
         return None;
     }
-    let normal = (0..3)
-        .rev()
-        .find(|axis| !axes.contains(axis))
-        .map(|axis| Vec3::AXES[axis]);
-    let (width, alpha) = if normal.is_some() {
-        (0.85, 0.72)
-    } else {
-        (0.75, 0.28)
+    // Only 2D sheets share a single plane normal; 1D and 3D layouts use
+    // convex 3D diamond bridges visible from any camera angle.
+    let normal = (axes.len() == 2)
+        .then(|| {
+            (0..3)
+                .rev()
+                .find(|axis| !axes.contains(axis))
+                .map(|axis| Vec3::AXES[axis])
+        })
+        .flatten();
+    let radius_factor = match axes.len() {
+        1 | 2 => 0.30,
+        _ => 0.24,
     };
     Some(Layout {
         edges,
         quads,
         normal,
-        width: width * step.min_element().min(size),
-        alpha,
+        radius: radius_factor * step.min_element().min(size),
     })
 }
 
@@ -477,8 +535,7 @@ fn irregular(points: &[Sample], size: f32) -> Option<Layout> {
         edges,
         quads: Vec::new(),
         normal: None,
-        width: 0.35 * size,
-        alpha: 0.35,
+        radius: 0.22 * size,
     })
 }
 
@@ -495,17 +552,55 @@ impl Fill {
         self.colors.push(color);
     }
 
-    fn ribbon(&mut self, a: Vec3, b: Vec3, half_width: Vec3, color: [f32; 4]) {
+    fn double_sided_triangle(&mut self, a: u32, b: u32, c: u32) {
+        self.indices.extend([a, b, c, a, c, b]);
+    }
+
+    /// Flat double-sided diamond in a 2D sheet plane, tapering to the image centers.
+    fn flat_diamond(
+        &mut self,
+        a: Vec3,
+        b: Vec3,
+        side: Vec3,
+        center_color: [f32; 4],
+        gap_color: [f32; 4],
+    ) {
         let i = self.positions.len() as u32;
-        for p in [
-            a - half_width,
-            b - half_width,
-            b + half_width,
-            a + half_width,
-        ] {
-            self.vertex(p, color);
+        let mid = a.midpoint(b);
+        self.vertex(a, center_color);
+        self.vertex(mid - side, gap_color);
+        self.vertex(b, center_color);
+        self.vertex(mid + side, gap_color);
+        self.double_sided_triangle(i, i + 1, i + 2);
+        self.double_sided_triangle(i, i + 2, i + 3);
+    }
+
+    /// Convex 4-sided diamond bridge (elongated octahedron) with outward CCW
+    /// winding so back-face culling prevents internal self-overlap from any angle.
+    fn diamond_bridge(
+        &mut self,
+        a: Vec3,
+        b: Vec3,
+        direction: Vec3,
+        radius: f32,
+        center_color: [f32; 4],
+        gap_color: [f32; 4],
+    ) {
+        let u = direction.any_orthonormal_vector();
+        let v = direction.cross(u);
+        let mid = a.midpoint(b);
+        let base = self.positions.len() as u32;
+        self.vertex(a, center_color);
+        self.vertex(b, center_color);
+        for offset in [u * radius, v * radius, -u * radius, -v * radius] {
+            self.vertex(mid + offset, gap_color);
         }
-        self.indices.extend([i, i + 1, i + 2, i, i + 2, i + 3]);
+        let ring = base + 2;
+        for k in 0..4u32 {
+            let next = (k + 1) % 4;
+            self.indices.extend([base + 1, ring + k, ring + next]);
+            self.indices.extend([base, ring + next, ring + k]);
+        }
     }
 
     fn mesh(self) -> Mesh {
@@ -554,7 +649,7 @@ fn build_mesh(input: &[BillboardPoint], size: f32) -> Option<Mesh> {
         }
     }
     let range = DistanceRange::new(distances);
-    let color = |d| viridis(range.normalize(d), layout.alpha);
+    let color = |d, alpha| viridis(range.normalize(d), alpha);
     let mut fill = Fill::default();
     for corners in layout.quads {
         let [a, b, c, d] = corners;
@@ -569,26 +664,41 @@ fn build_mesh(input: &[BillboardPoint], size: f32) -> Option<Mesh> {
             let (total, count) = incident[i];
             let edge = distance(i, j);
             sum += edge;
-            fill.vertex(points[i].position, color(total / count as f32));
-            fill.vertex(points[i].position.midpoint(points[j].position), color(edge));
+            fill.vertex(
+                points[i].position,
+                color(total / count as f32, CENTER_ALPHA),
+            );
+            fill.vertex(
+                points[i].position.midpoint(points[j].position),
+                color(edge, GAP_ALPHA),
+            );
         }
-        fill.vertex(center, color(sum / 6.));
+        fill.vertex(center, color(sum / 6., GAP_ALPHA));
         for i in 0..8 {
-            fill.indices
-                .extend([start + i, start + (i + 1) % 8, start + 8]);
+            fill.double_sided_triangle(start + i, start + (i + 1) % 8, start + 8);
         }
     }
-    let radius = layout.width * 0.5;
     for edge in layout.edges.into_iter().filter(|edge| !edge.covered) {
         let (a, b) = (points[edge.a].position, points[edge.b].position);
-        let direction = (b - a).normalize();
-        let shade = color(distance(edge.a, edge.b));
+        let delta = b - a;
+        let edge_len = delta.length();
+        let Some(direction) = delta.try_normalize() else {
+            continue;
+        };
+        let radius = layout.radius.min(edge_len * 0.35);
+        let d = distance(edge.a, edge.b);
+        let center_color = color(d, CENTER_ALPHA);
+        let gap_color = color(d, GAP_ALPHA);
         if let Some(normal) = layout.normal {
-            fill.ribbon(a, b, normal.cross(direction) * radius, shade);
+            fill.flat_diamond(
+                a,
+                b,
+                normal.cross(direction) * radius,
+                center_color,
+                gap_color,
+            );
         } else {
-            let (u, v) = direction.any_orthonormal_pair();
-            fill.ribbon(a, b, u * radius, shade);
-            fill.ribbon(a, b, v * radius, shade);
+            fill.diamond_bridge(a, b, direction, radius, center_color, gap_color);
         }
     }
     Some(fill.mesh())
@@ -636,13 +746,41 @@ mod tests {
         colors
     }
 
-    fn check_mesh(mesh: &Mesh, vertices: usize, triangles: usize, alpha: f32) {
+    fn check_mesh(mesh: &Mesh, vertices: usize, triangles: usize) {
         assert_eq!(positions(mesh).len(), vertices);
         assert_eq!(colors(mesh).len(), vertices);
-        assert!(colors(mesh).iter().all(|c| c[3] == alpha));
+        assert!(colors(mesh)
+            .iter()
+            .all(|c| c[3] == CENTER_ALPHA || c[3] == GAP_ALPHA));
         let indices = mesh.indices().unwrap();
         assert_eq!(indices.len(), triangles * 3);
         assert!(indices.iter().all(|i| i < vertices));
+    }
+
+    fn assert_outward_diamond_bridges(mesh: &Mesh, bridge_count: usize) {
+        let verts = positions(mesh);
+        let Indices::U32(indices) = mesh.indices().unwrap() else {
+            panic!("expected u32 indices");
+        };
+        assert_eq!(verts.len(), bridge_count * 6);
+        assert_eq!(indices.len(), bridge_count * 8 * 3);
+        for b in 0..bridge_count {
+            let a = Vec3::from_array(verts[b * 6]);
+            let end = Vec3::from_array(verts[b * 6 + 1]);
+            let mid = a.midpoint(end);
+            for t in 0..8 {
+                let tri = &indices[(b * 8 + t) * 3..(b * 8 + t + 1) * 3];
+                let v0 = Vec3::from_array(verts[tri[0] as usize]);
+                let v1 = Vec3::from_array(verts[tri[1] as usize]);
+                let v2 = Vec3::from_array(verts[tri[2] as usize]);
+                let normal = (v1 - v0).cross(v2 - v0);
+                let centroid = (v0 + v1 + v2) / 3.;
+                assert!(
+                    normal.dot(centroid - mid) > 0.,
+                    "bridge {b} triangle {t} is wound inward"
+                );
+            }
+        }
     }
 
     #[test]
@@ -657,10 +795,10 @@ mod tests {
         }
         let mut last = 0.;
         for i in 0..=256 {
-            let color = viridis(i as f32 / 256., 0.28);
+            let color = viridis(i as f32 / 256., GAP_ALPHA);
             assert!(color.iter().all(|v| (0.0..=1.0).contains(v)));
             let [r, g, b, a] = color;
-            assert_eq!(a, 0.28);
+            assert_eq!(a, GAP_ALPHA);
             let luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b;
             assert!(luminance > last);
             last = luminance;
@@ -689,8 +827,9 @@ mod tests {
         points[1].metric_position = Some(Vec3::X * 2.);
         points[2].metric_position = Some(Vec3::NAN);
         let mesh = build_mesh(&points, 1.).unwrap();
-        check_mesh(&mesh, 4, 2, 0.72);
-        assert_eq!(colors(&mesh)[0], viridis(0.5, 0.72));
+        check_mesh(&mesh, 6, 8);
+        assert_eq!(colors(&mesh)[0], viridis(0.5, CENTER_ALPHA));
+        assert_eq!(colors(&mesh)[2], viridis(0.5, GAP_ALPHA));
         points[1].metric_position = None;
         assert!(build_mesh(&points, 1.).is_none());
         points[0].position = Vec3::NAN;
@@ -709,7 +848,7 @@ mod tests {
     fn dock_and_folder_previews_preserve_the_grid_quad_and_its_metric_colors() {
         let mut points = Vec::from(metric_grid());
         let grid = build_mesh(&points, 1.).unwrap();
-        check_mesh(&grid, 9, 8, 0.72);
+        check_mesh(&grid, 9, 16);
         points.push(point(Vec3::new(0.3, 2., 0.7)));
         let mut preview = point(Vec3::new(0.45, 0., 0.6));
         preview.scale = 0.25;
@@ -717,7 +856,7 @@ mod tests {
         points.push(preview);
         for input in [&points[..5], &points[..]] {
             let mesh = build_mesh(input, 1.).unwrap();
-            check_mesh(&mesh, 9, 8, 0.72);
+            check_mesh(&mesh, 9, 16);
             assert_eq!(positions(&mesh), positions(&grid));
             assert_eq!(colors(&mesh), colors(&grid));
         }
@@ -730,13 +869,13 @@ mod tests {
         points[2].metric_position = Some(Vec3::Y);
         points[3].scale = 0.5;
         points[3].metric_position = Some(Vec3::Z);
-        check_mesh(&build_mesh(&points, 1.).unwrap(), 4, 2, 0.72);
+        check_mesh(&build_mesh(&points, 1.).unwrap(), 6, 8);
     }
 
     #[test]
-    fn sheet_uses_continuous_edge_corner_and_diagonal_distances() {
+    fn sheet_uses_continuous_edge_corner_and_diagonal_distances_with_center_gap_alpha() {
         let mesh = build_mesh(&metric_grid(), 1.).unwrap();
-        check_mesh(&mesh, 9, 8, 0.72);
+        check_mesh(&mesh, 9, 16);
         let at = |position: Vec3| {
             let i = positions(&mesh)
                 .iter()
@@ -744,29 +883,40 @@ mod tests {
                 .unwrap();
             colors(&mesh)[i]
         };
-        assert_eq!(at(Vec3::X * 0.5), viridis(0., 0.72));
-        assert_eq!(at(Vec3::Z * 0.5), viridis(1., 0.72));
-        assert_eq!(at(Vec3::ZERO), viridis(0.5, 0.72));
+        assert_eq!(at(Vec3::X * 0.5), viridis(0., GAP_ALPHA));
+        assert_eq!(at(Vec3::Z * 0.5), viridis(1., GAP_ALPHA));
+        assert_eq!(at(Vec3::ZERO), viridis(0.5, CENTER_ALPHA));
         let mean = (1. + 8. + 65_f32.sqrt()) / 3.;
         assert_eq!(
             at((Vec3::X + Vec3::Z) * 0.5),
-            viridis((mean - 1.) / 7., 0.72)
+            viridis((mean - 1.) / 7., GAP_ALPHA)
         );
     }
 
     #[test]
-    fn strip_and_unpaired_row_edge_get_only_single_ribbons() {
-        let mut points: Vec<_> = (0..8).map(|i| point(Vec3::X * i as f32)).collect();
-        let mesh = build_mesh(&points, 0.5).unwrap();
-        check_mesh(&mesh, 7 * 4, 7 * 2, 0.72);
-        assert!(positions(&mesh).iter().all(|p| p[1].abs() == 0.85 * 0.25));
-        points.truncate(3);
-        points.extend([Vec3::Y, Vec3::X + Vec3::Y].map(point));
-        check_mesh(&build_mesh(&points, 1.).unwrap(), 9 + 4, 8 + 2, 0.72);
+    fn lattice_tolerates_float_rounding_on_grid_lines_and_flat_axes() {
+        let mut points = Vec::from(metric_grid());
+        // Simulate 1-ULP / small world-offset float jitter along grid columns and flat Y axis.
+        points[1].position.y = 1e-5;
+        points[2].position.x += 5e-5;
+        points[3].position.z -= 5e-5;
+        let mesh = build_mesh(&points, 1.).unwrap();
+        check_mesh(&mesh, 9, 16);
     }
 
     #[test]
-    fn cube_has_twelve_crossed_bridges() {
+    fn strip_gets_3d_diamond_bridges_and_unpaired_2d_edge_gets_flat_diamond() {
+        let mut points: Vec<_> = (0..8).map(|i| point(Vec3::X * i as f32)).collect();
+        let mesh = build_mesh(&points, 0.5).unwrap();
+        check_mesh(&mesh, 7 * 6, 7 * 8);
+        assert_outward_diamond_bridges(&mesh, 7);
+        points.truncate(3);
+        points.extend([Vec3::Y, Vec3::X + Vec3::Y].map(point));
+        check_mesh(&build_mesh(&points, 1.).unwrap(), 9 + 4, 16 + 4);
+    }
+
+    #[test]
+    fn cube_has_twelve_outward_diamond_bridges() {
         let points: Vec<_> = (0..8)
             .map(|i| {
                 point(Vec3::new(
@@ -776,7 +926,9 @@ mod tests {
                 ))
             })
             .collect();
-        check_mesh(&build_mesh(&points, 1.).unwrap(), 12 * 8, 12 * 4, 0.28);
+        let mesh = build_mesh(&points, 1.).unwrap();
+        check_mesh(&mesh, 12 * 6, 12 * 8);
+        assert_outward_diamond_bridges(&mesh, 12);
     }
 
     #[test]
@@ -790,7 +942,8 @@ mod tests {
         ]
         .map(point);
         let mesh = build_mesh(&points, 1.).unwrap();
-        check_mesh(&mesh, 6 * 8, 6 * 4, 0.35);
+        check_mesh(&mesh, 6 * 6, 6 * 8);
+        assert_outward_diamond_bridges(&mesh, 6);
         assert!(positions(&mesh).iter().flatten().all(|v| v.abs() < 2.));
         assert_eq!(
             positions(&mesh),
@@ -850,7 +1003,7 @@ mod tests {
     }
 
     #[test]
-    fn depth_matches_cube_wall_at_head_on_and_oblique_angles() {
+    fn depth_pull_draws_over_own_layer_occludes_deeper_layers_and_clips_wall() {
         let mut bounds = ViewBounds::default();
         assert_eq!(compute_wall_radius(&bounds, true), 0.);
         bounds.radius = 40.;
@@ -858,58 +1011,58 @@ mod tests {
         let wall_radius = compute_wall_radius(&bounds, true);
         assert_eq!(wall_radius, 40.);
 
+        let size = crate::BILLBOARD_WORLD_SIZE;
+        let pull = depth_pull(size);
+        assert!(pull > 0.5 * size && pull < 0.7 * size);
+        assert_eq!(depth_pull(0.), 0.);
+        assert_eq!(depth_pull(f32::NAN), 0.);
+
         let near = PerspectiveProjection::default().near;
-        let cam = Vec3::new(3., -2., 5.);
-        // Test head-on, oblique yaw, oblique yaw+pitch, and cube-corner rays.
-        for (forward, ray_dir) in [
-            (Vec3::NEG_Z, Vec3::NEG_Z),
-            (
-                Quat::from_rotation_y(0.6) * Vec3::NEG_Z,
-                Quat::from_rotation_y(0.6) * Vec3::NEG_Z,
-            ),
-            (
-                Quat::from_euler(EulerRot::YXZ, 0.78, 0.35, 0.) * Vec3::NEG_Z,
-                Vec3::new(1., 0.85, -1.).normalize(),
-            ),
-            (
-                Vec3::new(1., 1., 1.).normalize(),
-                Vec3::new(1., 1., 1.).normalize(),
-            ),
-        ] {
-            let ray = ray_dir.normalize();
-            let cos_theta = ray.dot(forward.normalize()).max(0.2);
-            let max_comp = ray.x.abs().max(ray.y.abs().max(ray.z.abs()));
-            let t_wall = wall_radius / max_comp;
-            let wall_z = near / (t_wall * cos_theta);
+        let cam = Vec3::new(0., 0., 20.);
+        let layer0_dist = 20.;
+        let layer1_dist = 20. + 1.25 * size;
 
-            // A fill fragment halfway out along the ray beats the cube wall and loses
-            // to a billboard near the cube corner (0.95 * t_wall).
-            let t_frag = 0.5 * t_wall;
-            let frag_z = near / (t_frag * cos_theta);
-            let fill_z = fragment_wall_depth(frag_z, cam + ray * t_frag, cam, wall_radius);
-            let corner_billboard_z = near / (0.95 * t_wall * cos_theta);
-            assert!(
-                fill_z > wall_z,
-                "fill ({fill_z}) must beat cube wall ({wall_z}) along ray {ray:?}"
-            );
-            assert!(
-                fill_z < corner_billboard_z,
-                "fill ({fill_z}) must stay behind corner billboard ({corner_billboard_z}) along ray {ray:?}"
-            );
+        // Front layer fill beats front layer billboard (even hovered & rotated 45 deg).
+        let layer0_billboard_z =
+            near / (layer0_dist - 0.5 * 1.15 * size * std::f32::consts::FRAC_1_SQRT_2);
+        let layer0_frag_z = near / layer0_dist;
+        let layer0_fill_z =
+            fragment_depth(layer0_frag_z, Vec3::ZERO, cam, wall_radius, pull).unwrap();
+        assert!(
+            layer0_fill_z > layer0_billboard_z,
+            "front fill ({layer0_fill_z}) must draw overtop front billboard ({layer0_billboard_z})"
+        );
 
-            // A fill fragment beyond the wall stays behind the wall.
-            let t_beyond = 1.1 * t_wall;
-            let beyond_z = near / (t_beyond * cos_theta);
-            let beyond_fill = fragment_wall_depth(beyond_z, cam + ray * t_beyond, cam, wall_radius);
-            assert!(beyond_fill < wall_z);
-        }
+        // Second layer fill stays behind front layer billboard, but draws overtop second layer billboard.
+        let layer0_flat_z = near / layer0_dist;
+        let layer1_billboard_z = near / layer1_dist;
+        let layer1_pos = Vec3::new(0., 0., -1.25 * size);
+        let layer1_fill_z =
+            fragment_depth(layer1_billboard_z, layer1_pos, cam, wall_radius, pull).unwrap();
+        assert!(
+            layer1_fill_z < layer0_flat_z,
+            "layer 1 fill ({layer1_fill_z}) must be occluded by layer 0 billboard ({layer0_flat_z})"
+        );
+        assert!(
+            layer1_fill_z > layer1_billboard_z,
+            "layer 1 fill ({layer1_fill_z}) must draw overtop layer 1 billboard ({layer1_billboard_z})"
+        );
 
-        // Inactive wall keeps reverse-Z far plane (0.0).
-        assert_eq!(fragment_wall_depth(0.2, Vec3::ONE, Vec3::ZERO, 0.), 0.);
+        // Fragments outside an active boundary wall are discarded; inactive wall keeps them.
+        let outside = cam + Vec3::new(wall_radius + 1., 0., -5.);
+        assert!(fragment_depth(0.01, outside, cam, wall_radius, pull).is_none());
+        assert!(fragment_depth(0.01, outside, cam, 0., pull).is_some());
+
+        // Camera inside pull distance clamps cleanly to near plane (1.0).
+        let very_close = cam + Vec3::NEG_Z * (0.5 * pull);
+        assert_eq!(
+            fragment_depth(0.5, very_close, cam, wall_radius, pull),
+            Some(1.)
+        );
     }
 
     #[test]
-    fn depth_tracks_wall_visibility_without_scene_edits() {
+    fn depth_tracks_wall_visibility_and_pull_without_scene_edits() {
         let mut app = overlay_app();
         app.world_mut()
             .resource_mut::<DebugSettings>()
@@ -924,18 +1077,22 @@ mod tests {
             None,
         );
         app.world_mut().flush();
-        let radius = |app: &App| {
+        let params = |app: &App| {
             let materials = app.world().resource::<Assets<DistanceFillMaterial>>();
-            materials.iter().next().unwrap().1.depth_params.x
+            materials.iter().next().unwrap().1.depth_params
         };
+        let expected_pull =
+            depth_pull(app.world().resource::<ExplorerScene>().billboard_world_size);
         app.update();
-        assert_eq!(radius(&app), 0.);
+        assert_eq!(params(&app).x, 0.);
+        assert_eq!(params(&app).y, expected_pull);
         let mut walls = app
             .world_mut()
             .query_filtered::<&mut Visibility, With<BoundaryWall>>();
         *walls.iter_mut(app.world_mut()).next().unwrap() = Visibility::Visible;
         app.update();
-        assert_eq!(radius(&app), 20.);
+        assert_eq!(params(&app).x, 20.);
+        assert_eq!(params(&app).y, expected_pull);
     }
 
     #[test]
