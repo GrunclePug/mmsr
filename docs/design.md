@@ -247,8 +247,10 @@ and default binding; an action that uses another's input with a different
 gesture (a drag of the button that selects on a click) names that action. The
 viewer reads input only as actions, and a test fails if any source reads a key
 or mouse button directly, so the controls sheet, which lists the table, cannot
-fall out of step with what the keys do. Keys stand down while text is being
-typed, except the key that ends the typing.
+fall out of step with what the keys do. World keys stand down while text is
+being typed, leaving only the key that ends the typing and the `Text editing`
+actions (`ActionContext::TextEntry`) that handle selection, clipboard,
+undo/redo, cursor navigation, and deletion inside text fields.
 
 Each action that owns its binding has two slots, each holding a chord: an
 input, the modifiers held with it (either side of `Ctrl`, `Shift`, `Alt`),
@@ -260,8 +262,9 @@ selection again. Actions that only change what another does while held
 (moving faster, stepping through depth) never take a press this way: they
 add to it. A held action can toggle instead; its on state
 is kept frame to frame, with the taps a double-tap needs. The controls sheet
-rebinds a slot by capturing the next input (`Esc` cancels, `Backspace`
-empties the slot; a press waits the double-tap window for a second one), and
+rebinds a slot by capturing the next input (`Esc` cancels, plain `Backspace`
+empties the slot while modified `Backspace` such as `Ctrl+Backspace` binds; a
+press waits the double-tap window for a second one), and
 nothing else reads input meanwhile. It flags conflicts: two actions read at
 the same time on one chord, unless both only change what another action does
 while held (moving faster, stepping through depth), which may share a key.

@@ -22,6 +22,7 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 
 use bevy::ecs::message::MessageCursor;
 use bevy::ecs::system::SystemParam;
+#[cfg(test)]
 use bevy::input::keyboard::Key;
 use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
 use bevy::prelude::*;
@@ -34,7 +35,8 @@ use spatial_api::{
 };
 
 use crate::choice_control::{
-    combo_bounds, popup_rect, popup_width, trigger_min_width, ComboList, COMBO_VISIBLE_ROWS,
+    combo_bounds, popup_rect, popup_width, trigger_min_width, ComboList, MenuCombobox,
+    COMBO_VISIBLE_ROWS,
 };
 use crate::hud_frame::{
     hud_dock_rect, hud_gizmo_rect, hud_safe_frame, HudRightColumn, HUD_GAP, HUD_INSET,
@@ -44,6 +46,7 @@ use crate::hud_style::{
     set_slider_fraction, DotMatrix, EngravedLabel, HudFonts, HudKey, HudSegmented, HudTheme,
     HudToggle,
 };
+use crate::text_edit::{TextEditBuffer, TextKeyOutcome, TextShortcutInput};
 use crate::{display_if, truncate_ui_label, ViewerUiButton, ViewerUiPanel, ViewerUiText};
 
 mod view;
@@ -55,7 +58,7 @@ pub use view::{ControlPanelBody, PanelFill, PanelInk, SectionHeading};
 
 /// Option rows the dropdown menu can show at once.
 pub(crate) const CONTROL_DROPDOWN_VISIBLE_OPTIONS: usize = COMBO_VISIBLE_ROWS;
-const CONTROL_TEXT_MAX_CHARS: usize = 64;
+const CONTROL_TEXT_MAX_CHARS: usize = 512;
 /// How long typing must pause before a [`TextCommitMode::BlurOrIdle`] field
 /// commits what it holds.
 pub const TEXT_IDLE_COMMIT_SECS: f32 = 0.55;
@@ -259,7 +262,7 @@ pub struct ControlPanelState {
     focus: FocusOwner,
     /// The open dropdown's filter and scroll.
     combo: ComboList,
-    text_buffer: String,
+    text_edit: TextEditBuffer,
     /// The value the focused text field's edits start from: what it last
     /// committed, or the control's value when that changed since.
     text_last_committed: String,
@@ -305,7 +308,7 @@ impl ControlPanelState {
             pending_submits: VecDeque::new(),
             focus: FocusOwner::None,
             combo: ComboList::default(),
-            text_buffer: String::new(),
+            text_edit: TextEditBuffer::new("", CONTROL_TEXT_MAX_CHARS, false),
             text_last_committed: String::new(),
             text_idle_elapsed: None,
             dragging_slider: None,
@@ -432,8 +435,9 @@ impl ControlPanelState {
         if preserve_trimmed && value.trim() == self.text_last_committed.trim() {
             return;
         }
-        if !self.has_uncommitted_text() {
-            self.text_buffer.clone_from(&value);
+        if !self.has_uncommitted_text() && self.text_edit.text() != value {
+            self.text_edit
+                .reset_preserving_initial(&value, CONTROL_TEXT_MAX_CHARS, false);
         }
         self.text_last_committed = value;
     }
@@ -791,7 +795,7 @@ impl ControlPanelState {
                 None => pressed_button,
             };
             if applies {
-                let typed = ControlValue::Text(self.text_buffer.clone());
+                let typed = ControlValue::Text(self.text_edit.text().to_owned());
                 self.set_draft_value(&control_id, typed);
             }
         }
@@ -961,7 +965,7 @@ impl ControlPanelState {
             .to_owned();
         let typed = self
             .has_uncommitted_text()
-            .then(|| ControlValue::Text(self.text_buffer.clone()));
+            .then(|| ControlValue::Text(self.text_edit.text().to_owned()));
         self.clear_focus();
         typed.map(|value| (control_id, value))
     }
@@ -1047,7 +1051,7 @@ impl ControlPanelState {
             self.effective_scope(id).as_deref() == Some(scope)
                 && !drafts.is_some_and(|entries| entries.contains_key(id))
                 && self.values.get(id).map(ControlValue::as_text).as_deref()
-                    != Some(self.text_buffer.as_str())
+                    != Some(self.text_edit.text())
         });
         settled + usize::from(typing)
     }
@@ -1074,7 +1078,7 @@ impl ControlPanelState {
     pub fn clear_focus(&mut self) {
         self.focus = FocusOwner::None;
         self.combo.reset();
-        self.text_buffer.clear();
+        self.text_edit.clear();
         self.text_last_committed.clear();
         self.text_idle_elapsed = None;
     }
@@ -1104,12 +1108,28 @@ impl ControlPanelState {
     }
 
     fn has_uncommitted_text(&self) -> bool {
-        self.focused_text_id().is_some() && self.text_buffer != self.text_last_committed
+        self.focused_text_id().is_some() && self.text_edit.text() != self.text_last_committed
+    }
+
+    /// The focused text field's [`TextEditBuffer`], if `control_id` is focused.
+    pub fn focused_text_buffer(&self, control_id: &str) -> Option<&TextEditBuffer> {
+        (self.focused_text_id() == Some(control_id)).then_some(&self.text_edit)
+    }
+
+    /// Mutable access to the focused text field's [`TextEditBuffer`], if
+    /// `control_id` is focused.
+    pub fn focused_text_buffer_mut(&mut self, control_id: &str) -> Option<&mut TextEditBuffer> {
+        (self.focused_text_id() == Some(control_id)).then_some(&mut self.text_edit)
     }
 
     /// The open dropdown's filter and scroll.
     pub(crate) fn combo_list(&self) -> &ComboList {
         &self.combo
+    }
+
+    /// Mutable access to the open dropdown's filter and scroll.
+    pub(crate) fn combo_list_mut(&mut self) -> &mut ComboList {
+        &mut self.combo
     }
 
     pub fn dropdown_active(&self) -> bool {
@@ -1147,20 +1167,22 @@ impl ControlPanelState {
         self.center_dropdown_on_selection();
     }
 
-    /// Moves typing to this text field, or ends it when the field already has
-    /// the keyboard. Either way the field being left is blurred first.
+    /// Moves typing to this text field. Clicking a field that already has the
+    /// keyboard keeps focus so pointer clicks reposition the caret and
+    /// double-clicks select words.
     pub(crate) fn focus_text(&mut self, control_id: &str) {
-        let already_focused = self.focused_text_id() == Some(control_id);
-        self.blur_text();
-        if already_focused {
+        if self.focused_text_id() == Some(control_id) {
             return;
         }
-        self.text_buffer = self
+        self.blur_text();
+        let current = self
             .values
             .get(control_id)
             .map(ControlValue::as_text)
             .unwrap_or_default();
-        self.text_last_committed = self.text_buffer.clone();
+        self.text_edit
+            .reset_preserving_initial(&current, CONTROL_TEXT_MAX_CHARS, false);
+        self.text_last_committed = self.text_edit.text().to_owned();
         self.focus = FocusOwner::TextField(control_id.to_owned());
     }
 
@@ -1185,7 +1207,7 @@ impl ControlPanelState {
             return;
         };
         let action = self.text_commit_action(&control_id);
-        let value = ControlValue::Text(self.text_buffer.clone());
+        let value = ControlValue::Text(self.text_edit.text().to_owned());
         self.clear_focus();
         self.set_value(&control_id, value);
         if action.is_some() {
@@ -1204,8 +1226,8 @@ impl ControlPanelState {
         let Some(control_id) = self.focused_text_id().map(str::to_owned) else {
             return;
         };
-        self.text_last_committed = self.text_buffer.clone();
-        let value = ControlValue::Text(self.text_buffer.clone());
+        self.text_last_committed = self.text_edit.text().to_owned();
+        let value = ControlValue::Text(self.text_edit.text().to_owned());
         if self.values.get(&control_id) == Some(&value) {
             return;
         }
@@ -1368,12 +1390,12 @@ impl ControlPanelState {
         (((value - minimum) / span) as f32).clamp(0.0, 1.0) * 100.0
     }
 
+    #[cfg(test)]
     pub(crate) fn push_filter_char(&mut self, character: char) {
         match &self.focus {
             FocusOwner::Dropdown(_) => self.combo.push_char(character),
             FocusOwner::TextField(_) => {
-                if self.text_buffer.chars().count() < CONTROL_TEXT_MAX_CHARS {
-                    self.text_buffer.push(character);
+                if self.text_edit.insert_char(character) {
                     self.text_edited();
                 }
             }
@@ -1381,11 +1403,12 @@ impl ControlPanelState {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn pop_filter_char(&mut self) {
         match &self.focus {
             FocusOwner::Dropdown(_) => self.combo.pop_char(),
             FocusOwner::TextField(_) => {
-                if self.text_buffer.pop().is_some() {
+                if self.text_edit.backspace() {
                     self.text_edited();
                 }
             }
@@ -1393,7 +1416,9 @@ impl ControlPanelState {
         }
     }
 
-    /// Applies a key press to the open dropdown or focused text field.
+    /// Applies a key press directly (used by unit tests); runtime keyboard
+    /// input flows through [`handle_control_keyboard`] and [`ControlBindings`].
+    #[cfg(test)]
     fn press_key(&mut self, key: &Key) {
         match key {
             Key::Character(characters) => {
@@ -1464,7 +1489,7 @@ impl ControlPanelState {
     /// Text shown on a widget's value button.
     fn display_value(&self, control_id: &str) -> String {
         if self.focused_text_id() == Some(control_id) {
-            return format!("{}_", self.text_buffer);
+            return self.text_edit.text().to_owned();
         }
         let Some(value) = self.values.get(control_id) else {
             return String::new();
@@ -1579,17 +1604,18 @@ pub(crate) fn control_stat_slice_value(state: &ControlPanelState) -> String {
     }
 }
 
-/// Always two lines: range summary plus the live filter prompt.
+/// Heading line: choice label and visible range. The live filter renders in
+/// its own clipped viewport row beneath this heading.
 pub(crate) fn control_dropdown_title(state: &ControlPanelState) -> String {
     let Some(control_id) = state.open_dropdown_id() else {
-        return "Select value\n ".to_owned();
+        return "Select value".to_owned();
     };
     let label = state
         .panel
         .find(control_id)
         .map(|widget| widget.label().to_owned())
         .unwrap_or_else(|| control_id.to_owned());
-    state.combo.title(&label, state.open_options())
+    state.combo.heading(&label, state.open_options())
 }
 
 pub(crate) fn control_dropdown_option_label(state: &ControlPanelState, row_index: usize) -> String {
@@ -1719,7 +1745,15 @@ pub(crate) fn control_widget_label(state: &ControlPanelState, control_id: &str) 
 const CONTROL_VALUE_MAX_CHARS: usize = 48;
 
 pub(crate) fn control_widget_value(state: &ControlPanelState, control_id: &str) -> String {
-    truncate_ui_label(&state.display_value(control_id), CONTROL_VALUE_MAX_CHARS)
+    let value = state.display_value(control_id);
+    if matches!(
+        state.panel.find(control_id),
+        Some(ControlWidget::Text { .. })
+    ) {
+        value
+    } else {
+        truncate_ui_label(&value, CONTROL_VALUE_MAX_CHARS)
+    }
 }
 
 pub(crate) fn control_widget_detail(state: &ControlPanelState, control_id: &str) -> String {
@@ -1799,7 +1833,9 @@ pub(crate) fn control_widget_text(
             Some(ControlWidget::Text {
                 placeholder: Some(placeholder),
                 ..
-            }) if state.display_value(control_id).is_empty() => {
+            }) if state.focused_text_id() != Some(control_id)
+                && state.display_value(control_id).is_empty() =>
+            {
                 truncate_ui_label(placeholder, CONTROL_VALUE_MAX_CHARS)
             }
             _ => String::new(),
@@ -2023,22 +2059,57 @@ pub fn handle_control_buttons(
     }
 }
 
-/// While a dropdown is open or a text field focused, typing edits it.
-/// Escape/enter handling stays with the pause menu system so a single
-/// keypress cannot both close a control and open the pause menu.
+/// While a dropdown is open or a text field focused, typing and shortcuts edit
+/// it through [`ControlBindings`]. Escape handling stays with the pause menu
+/// system so a single keypress cannot both close a control and open the pause
+/// menu.
 pub fn handle_control_keyboard(
     mut state: ResMut<ControlPanelState>,
-    mut keyboard_events: MessageReader<bevy::input::keyboard::KeyboardInput>,
+    text_entry: Option<Res<crate::text_entry::TextEntry>>,
+    menu_combo: Option<Res<MenuCombobox>>,
+    mut text_input: TextShortcutInput,
 ) {
-    if !state.input_focused() {
-        keyboard_events.clear();
+    let events = text_input.drain_events();
+    let superseded = text_entry
+        .as_deref()
+        .is_some_and(crate::text_entry::TextEntry::is_active)
+        || menu_combo.as_deref().is_some_and(MenuCombobox::is_open);
+    if superseded {
+        // Another text owner (e.g. Search, FolderName rename, or MenuCombobox)
+        // is active, so skip dispatching keystrokes to the control panel.
+        // `handle_text_field_pointer` clears stale control-panel focus in the
+        // full app; this also blurs it in standalone schedules where no button
+        // mutated `state` this frame.
+        if state.input_focused() && !state.is_changed() {
+            state.blur_text();
+        }
+        text_input.observe_inactive(&events);
         return;
     }
-    for event in keyboard_events.read() {
-        if !event.state.is_pressed() {
-            continue;
+    if !state.input_focused() || text_input.capturing_binding() {
+        text_input.observe_inactive(&events);
+        return;
+    }
+    for event in &events {
+        match state.focus {
+            FocusOwner::TextField(_) => match text_input.dispatch(&mut state.text_edit, event) {
+                TextKeyOutcome::Edited { text_changed: true } => state.text_edited(),
+                TextKeyOutcome::Enter { .. } => state.commit_text(),
+                TextKeyOutcome::Tab => state.blur_text(),
+                TextKeyOutcome::Edited {
+                    text_changed: false,
+                }
+                | TextKeyOutcome::Ignored => {}
+            },
+            FocusOwner::Dropdown(_) => {
+                if let TextKeyOutcome::Edited { text_changed: true } =
+                    text_input.dispatch(state.combo.filter_buffer_mut(), event)
+                {
+                    state.combo.reset_scroll();
+                }
+            }
+            FocusOwner::None => text_input.observe_one(event),
         }
-        state.press_key(&event.logical_key);
     }
 }
 
@@ -2154,10 +2225,16 @@ pub fn update_control_text(
         set_text(&mut text, value);
     }
     for (mut text, widget) in &mut widget_text {
-        set_text(
-            &mut text,
-            control_widget_text(&state, &widget.control_id, widget.role),
-        );
+        let value = if widget.role == ControlTextRole::Value {
+            if let Some(buffer) = state.focused_text_buffer(&widget.control_id) {
+                buffer.before_part().to_owned()
+            } else {
+                control_widget_text(&state, &widget.control_id, widget.role)
+            }
+        } else {
+            control_widget_text(&state, &widget.control_id, widget.role)
+        };
+        set_text(&mut text, value);
     }
     for (heading, mut label) in &mut headings {
         if let Some(section) = find_section(&state.panel.widgets, &heading.0) {
@@ -2976,8 +3053,8 @@ mod tests {
         for character in "99".chars() {
             state.push_filter_char(character);
         }
-        // The buffer shows a cursor while focused.
-        assert_eq!(control_widget_value(&state, "seed"), "99_");
+        // Focused fields keep the live buffer text (caret renders separately).
+        assert_eq!(control_widget_value(&state, "seed"), "99");
 
         state.commit_text();
 
@@ -3961,10 +4038,9 @@ mod tests {
     fn an_enter_field_commits_on_enter_alone() {
         // A mode this viewer does not know falls back to Enter.
         for mode in ["enter", "from_the_future"] {
-            let leave: [fn(&mut ControlPanelState); 6] = [
+            let leave: [fn(&mut ControlPanelState); 5] = [
                 |state| state.clear_focus(),
                 |state| state.focus_text("pos"),
-                |state| state.focus_text("neg"),
                 |state| state.toggle_dropdown("source"),
                 |state| state.press_key(&Key::Tab),
                 |state| {
@@ -3992,7 +4068,7 @@ mod tests {
             click(&mut state, None);
             click(&mut state, Some(("axes", ControlAction::ToggleGroup)));
             assert_eq!(state.focus(), &typing_in("neg"));
-            assert_eq!(control_widget_value(&state, "neg"), "darker_");
+            assert_eq!(control_widget_value(&state, "neg"), "darker");
             assert!(state.take_pending_submit().is_none());
             state.press_key(&Key::Enter);
             assert!(!state.input_focused());
@@ -4018,9 +4094,8 @@ mod tests {
     #[test]
     fn a_blur_field_commits_whenever_focus_leaves_it() {
         type Leave = fn(&mut ControlPanelState);
-        let leave: [(Leave, FocusOwner); 8] = [
+        let leave: [(Leave, FocusOwner); 7] = [
             (|state| state.focus_text("pos"), typing_in("pos")),
-            (|state| state.focus_text("neg"), FocusOwner::None),
             (
                 |state| state.toggle_dropdown("source"),
                 FocusOwner::Dropdown("source".to_owned()),
@@ -4100,12 +4175,16 @@ mod tests {
         let other = ("pos", ControlAction::FocusText);
         click(&mut state, Some(other));
         assert_eq!(state.focus(), &typing_in("pos"));
-        assert_eq!(control_widget_value(&state, "pos"), "bright_");
+        assert_eq!(control_widget_value(&state, "pos"), "bright");
         assert_eq!(next_submit(&mut state, "neg"), sent("neg", "darker"));
 
         let same = ("pos", ControlAction::FocusText);
         click(&mut state, Some(same));
-        assert!(!state.input_focused(), "a second click ends typing");
+        assert_eq!(
+            state.focus(),
+            &typing_in("pos"),
+            "clicking inside the focused field keeps typing so caret placement and double-click work"
+        );
     }
 
     #[test]
@@ -4171,7 +4250,7 @@ mod tests {
         assert_eq!(submit.activated.as_deref(), Some("neg"));
         assert_eq!(submit.values["neg"], text("darker"));
         assert_eq!(state.focus(), &typing_in("neg"));
-        assert_eq!(control_widget_value(&state, "neg"), "darker_");
+        assert_eq!(control_widget_value(&state, "neg"), "darker");
 
         state.tick_text_idle(10.0);
         assert!(state.take_pending_submit().is_none(), "sent once");
@@ -4190,7 +4269,7 @@ mod tests {
         answer.revision += 1;
         state.apply_submit_response(submit.seq, answer, 0, 0);
         assert_eq!(state.focus(), &typing_in("neg"));
-        assert_eq!(control_widget_value(&state, "neg"), "darker red_");
+        assert_eq!(control_widget_value(&state, "neg"), "darker red");
         assert!(state.take_pending_submit().is_none());
 
         state.blur_text();
@@ -4232,7 +4311,7 @@ mod tests {
         let rejected = state.take_pending_submit().unwrap().seq;
         type_text(&mut state, " red");
         state.reject_submit(rejected, "No such word", false);
-        assert_eq!(control_widget_value(&state, "neg"), "darker red_");
+        assert_eq!(control_widget_value(&state, "neg"), "darker red");
         state.tick_text_idle(TEXT_IDLE_COMMIT_SECS);
         assert_eq!(next_submit(&mut state, "neg"), sent("neg", "darker red"));
         assert!(!state.is_edited("neg"));
@@ -4246,7 +4325,7 @@ mod tests {
             state.push_filter_char(character);
             assert_eq!(next_submit(&mut state, "neg"), sent("neg", shown));
             assert_eq!(state.focus(), &typing_in("neg"));
-            assert_eq!(control_widget_value(&state, "neg"), format!("{shown}_"));
+            assert_eq!(control_widget_value(&state, "neg"), shown);
         }
         state.pop_filter_char();
         assert_eq!(next_submit(&mut state, "neg"), sent("neg", "darke"));
@@ -4479,7 +4558,7 @@ mod tests {
             let mut state = live_state(mode);
             state.focus_text("neg");
             state.apply_panel(live_panel_with(mode, "neg", "gloomy"), 0, 0);
-            assert_eq!(control_widget_value(&state, "neg"), "gloomy_");
+            assert_eq!(control_widget_value(&state, "neg"), "gloomy");
             state.press_key(&Key::Enter);
             assert!(state.take_pending_submit().is_none());
             assert_eq!(state.value("neg"), Some(&text("gloomy")));
@@ -4490,7 +4569,7 @@ mod tests {
         state.focus_text("neg");
         type_text(&mut state, "er");
         state.apply_panel(live_panel_with("blur", "neg", "darke"), 0, 0);
-        assert_eq!(control_widget_value(&state, "neg"), "darker_");
+        assert_eq!(control_widget_value(&state, "neg"), "darker");
         state.pop_filter_char();
         state.blur_text();
         assert!(state.take_pending_submit().is_none());
@@ -4507,7 +4586,7 @@ mod tests {
         state.apply_submit_response(seq, answer.clone(), 0, 0);
         state.apply_panel(answer, 0, 0);
         type_text(&mut state, "red");
-        assert_eq!(control_widget_value(&state, "neg"), "darker red_");
+        assert_eq!(control_widget_value(&state, "neg"), "darker red");
     }
 
     #[test]
@@ -4529,7 +4608,7 @@ mod tests {
                     state.reject_submit(seq, "No such word", true);
                 }
                 assert_eq!(state.value("neg"), Some(&text("dark")));
-                let shown = if edited { "darker!_" } else { "dark_" };
+                let shown = if edited { "darker!" } else { "dark" };
                 assert_eq!(control_widget_value(&state, "neg"), shown);
                 state.press_key(&Key::Enter);
                 let expected = edited.then(|| sent("neg", "darker!").unwrap());
@@ -4867,7 +4946,7 @@ mod tests {
         state.push_filter_char('q');
         state.discard_scope(Some("apply_axes"));
         assert_eq!(state.staged_count("apply_search"), 1);
-        assert_eq!(control_widget_value(&state, "query"), "q_");
+        assert_eq!(control_widget_value(&state, "query"), "q");
     }
 
     #[test]
@@ -6053,7 +6132,7 @@ mod tests {
         state.set_value("mode", ControlValue::Text("filter".into()));
         let _ = state.take_pending_submit().expect("mode submitted");
         assert_eq!(state.focus(), &FocusOwner::TextField("query".into()));
-        assert_eq!(state.display_value("query"), "sunset_");
+        assert_eq!(state.display_value("query"), "sunset");
     }
 
     #[test]
@@ -6079,9 +6158,9 @@ mod tests {
         state.focus_text("neg");
         state.push_filter_char(' ');
         let submit = state.take_pending_submit().expect("space submitted");
-        assert_eq!(state.display_value("neg"), "dark _");
+        assert_eq!(state.display_value("neg"), "dark ");
         state.reject_deferred_submit(submit.seq, "invalid".into(), true);
-        assert_eq!(state.display_value("neg"), "dark_");
+        assert_eq!(state.display_value("neg"), "dark");
     }
 
     #[test]

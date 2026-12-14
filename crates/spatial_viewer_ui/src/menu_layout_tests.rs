@@ -706,6 +706,78 @@ fn task_popover_keeps_width_and_x_position_when_pill_text_and_rows_change() {
     }
 }
 
+#[test]
+fn long_text_in_source_and_plugin_wells_stays_clipped_inside_the_panel() {
+    use crate::choice_control::FieldPart;
+
+    let size = UVec2::new(960, 540);
+    let mut app = layout_app(size);
+    let long_value = "https://catalog.example.test/very/deep/nested/collection/with/many/segments/and/parameters?token=abcdef0123456789";
+
+    {
+        let world = app.world_mut();
+        for (mut node, panel) in world.query::<(&mut Node, &ViewerUiPanel)>().iter_mut(world) {
+            if matches!(
+                panel,
+                ViewerUiPanel::SourceFieldPart(0, FieldPart::Well)
+                    | ViewerUiPanel::PluginFieldPart(0, FieldPart::Well)
+            ) {
+                node.display = Display::Flex;
+            }
+        }
+        for (mut text, kind) in world.query::<(&mut Text, &ViewerUiText)>().iter_mut(world) {
+            if matches!(
+                kind,
+                ViewerUiText::SourceFieldValue(0) | ViewerUiText::PluginFieldValue(0)
+            ) {
+                text.0 = long_value.to_owned();
+            }
+        }
+    }
+
+    for (name, screen, is_well) in [
+        (
+            "sources",
+            ViewerUiPanel::StartOverlay,
+            (|panel: &ViewerUiPanel| {
+                matches!(panel, ViewerUiPanel::SourceFieldPart(0, FieldPart::Well))
+            }) as fn(&ViewerUiPanel) -> bool,
+        ),
+        (
+            "plugins",
+            ViewerUiPanel::PausePlugins,
+            (|panel: &ViewerUiPanel| {
+                matches!(panel, ViewerUiPanel::PluginFieldPart(0, FieldPart::Well))
+            }) as fn(&ViewerUiPanel) -> bool,
+        ),
+    ] {
+        show(&mut app, screen);
+        let world = app.world_mut();
+        let panel_entity = world
+            .query_filtered::<(Entity, &ViewerUiPanel), With<Chassis>>()
+            .iter(world)
+            .find(|(_, panel)| same(*panel, &screen))
+            .map(|(entity, _)| entity)
+            .expect("screen chassis");
+        let well_entity = world
+            .query::<(Entity, &ViewerUiPanel)>()
+            .iter(world)
+            .find(|(_, panel)| is_well(panel))
+            .map(|(entity, _)| entity)
+            .expect("field well");
+        let panel_rect = rect(world, panel_entity);
+        let well_rect = rect(world, well_entity);
+        assert!(
+            well_rect.width() <= 260.0,
+            "{name}: well expanded with long text to {well_rect:?}"
+        );
+        assert!(
+            well_rect.max.x <= panel_rect.max.x + 0.5,
+            "{name}: well {well_rect:?} spilled outside panel {panel_rect:?}"
+        );
+    }
+}
+
 fn mark_drawn(mut nodes: Query<(&Visibility, &mut InheritedVisibility), With<Node>>) {
     for (visibility, mut inherited) in &mut nodes {
         let next = if *visibility == Visibility::Hidden {

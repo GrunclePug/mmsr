@@ -19,8 +19,8 @@ use super::{
     CONTROL_STAT_LINES,
 };
 use crate::choice_control::{
-    choice_form, option_measure, spawn_combo_row, ChoiceForm, ComboPopup, ComboRow, ComboSource,
-    DROPDOWN_MIN_WIDTH, DROPDOWN_Z_INDEX, NO_OPTIONS,
+    choice_form, option_measure, spawn_combo_filter_row, spawn_combo_row, ChoiceForm, ComboPopup,
+    ComboRow, ComboSource, DROPDOWN_MIN_WIDTH, DROPDOWN_Z_INDEX, NO_OPTIONS,
 };
 use crate::hud_chrome::{spawn_expand_arrow, spawn_hud_icon, ExpandArrowTarget};
 use crate::hud_style::{
@@ -28,6 +28,7 @@ use crate::hud_style::{
     EngravedLabel, GrilleSlot, HudAccent, HudFonts, HudIcon, HudInteraction, HudKey, HudKeyLabel,
     HudSegment, HudSegmented, HudToggle, LabelInk, TextRole, MAX_LEVEL_COLUMNS, NEEDLE_OVERHANG_PX,
 };
+use crate::text_field_view::{spawn_text_field_viewport_with_extra, TextFieldBinding};
 use crate::{ViewerUiButton, ViewerUiPanel, ViewerUiText};
 
 /// Indent per group nesting level, in pixels.
@@ -563,11 +564,18 @@ fn spawn_control_dropdown_menu(pill: &mut ChildSpawnerCommands) {
         dropdown.spawn((
             text("", PanelInk::new(TextRole::Label, PanelTone::Secondary)),
             Node {
-                margin: UiRect::new(Val::Px(4.0), Val::Px(4.0), Val::Px(2.0), Val::Px(4.0)),
+                margin: UiRect::new(Val::Px(4.0), Val::Px(4.0), Val::Px(2.0), Val::Px(1.0)),
                 ..default()
             },
             ViewerUiText::ControlDropdownTitle,
         ));
+        spawn_combo_filter_row(
+            dropdown,
+            ComboSource::Control,
+            PanelInk::new(TextRole::Label, PanelTone::Secondary),
+            PanelInk::new(TextRole::Label, PanelTone::Primary),
+            PanelInk::new(TextRole::Label, PanelTone::Muted),
+        );
         for row_index in 0..CONTROL_DROPDOWN_VISIBLE_OPTIONS {
             // The full label: a description shows in the row's tooltip, so
             // nothing crowds the name.
@@ -1334,25 +1342,41 @@ pub(super) fn spawn_text_row(
                         widget_button(control_id, ControlAction::FocusText),
                     ))
                     .with_children(|well| {
-                        for (role, ink) in [
-                            (
+                        well.spawn((
+                            widget_text(
+                                control_id,
                                 ControlTextRole::Prefix,
                                 PanelInk::new(TextRole::Mono, PanelTone::Muted),
                             ),
-                            (
+                            TextLayout::new_with_no_wrap(),
+                            Node {
+                                flex_shrink: 0.0,
+                                ..default()
+                            },
+                        ));
+                        spawn_text_field_viewport_with_extra(
+                            well,
+                            TextFieldBinding::ControlPanel(control_id.to_owned()),
+                            widget_text(
+                                control_id,
                                 ControlTextRole::Value,
                                 PanelInk::new(TextRole::Body, PanelTone::Primary),
                             ),
-                            (
-                                ControlTextRole::Placeholder,
-                                PanelInk::new(TextRole::Body, PanelTone::Muted),
-                            ),
-                        ] {
-                            well.spawn((
-                                widget_text(control_id, role, ink),
-                                TextLayout::new_with_no_wrap(),
-                            ));
-                        }
+                            |viewport| {
+                                viewport.spawn((
+                                    widget_text(
+                                        control_id,
+                                        ControlTextRole::Placeholder,
+                                        PanelInk::new(TextRole::Body, PanelTone::Muted),
+                                    ),
+                                    TextLayout::new_with_no_wrap(),
+                                    Node {
+                                        flex_shrink: 0.0,
+                                        ..default()
+                                    },
+                                ));
+                            },
+                        );
                     });
                 });
             spawn_widget_detail(column, control_id);

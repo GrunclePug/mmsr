@@ -111,12 +111,14 @@ pub fn capture_binding(
         editor.end();
         return;
     }
-    if keys.just_pressed(CLEAR_KEY) {
+    let now = real_time.elapsed_secs_f64();
+    let held = Modifiers::held(&keys);
+    // Plain Backspace empties the slot; modified Backspace (e.g. Ctrl+Backspace)
+    // can still be captured as a binding.
+    if held.is_empty() && keys.just_pressed(CLEAR_KEY) {
         editor.finish(&mut bindings, None);
         return;
     }
-    let now = real_time.elapsed_secs_f64();
-    let held = Modifiers::held(&keys);
     let pressed = newly_pressed(&keys, &mouse, held);
     if let Some((first, at)) = editor.pending {
         match pressed {
@@ -162,7 +164,7 @@ fn newly_pressed(
             keys.just_pressed(key)
                 && Modifier::of_key(key).is_none()
                 && key != CANCEL_KEY
-                && key != CLEAR_KEY
+                && (key != CLEAR_KEY || !held.is_empty())
         })
         .map(Input::Key);
     let button = || {
@@ -291,5 +293,14 @@ mod tests {
         press(&mut app, KeyCode::Backspace);
         assert_eq!(label(&app, Action::PauseMenu), "Esc");
         assert!(app.world().resource::<BindingEditor>().notice().is_some());
+
+        // Modified Backspace (Ctrl+Backspace) captures instead of clearing.
+        begin(&mut app, Action::TextDeleteWordBack, 1);
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::ControlLeft);
+        press(&mut app, KeyCode::Backspace);
+        wait(&mut app, DOUBLE_TAP_SECONDS + 0.1);
+        assert_eq!(label(&app, Action::TextDeleteWordBack), "Ctrl+Backspace");
     }
 }

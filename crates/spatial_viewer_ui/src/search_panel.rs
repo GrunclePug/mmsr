@@ -4,9 +4,10 @@
 
 use bevy::prelude::*;
 
-use crate::hud_chrome::{spawn_hud_key_row, spawn_hud_text};
+use crate::hud_chrome::{spawn_hud_key_row, spawn_hud_text, HudInk};
 use crate::hud_style::{ui_color, Chassis, HudKey, HudTheme, LabelInk, TextRole};
 use crate::text_entry::{TextEntry, TextEntryBox, TextEntryTarget};
+use crate::text_field_view::{spawn_text_field_viewport, TextFieldBinding};
 use crate::{
     display_if, expanded_panel, pill_node, spawn_pill_button, ButtonInteractionQuery, UiPanelQuery,
     UiTextQuery, ViewerUiButton, ViewerUiPanel, ViewerUiText,
@@ -14,7 +15,6 @@ use crate::{
 
 const COLLAPSED_WIDTH: f32 = 190.0;
 const EXPANDED_WIDTH: f32 = 260.0;
-const QUERY_SHOWN_CHARS: usize = 28;
 
 /// A button press waiting for the viewer, which finds the matches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,6 +66,7 @@ pub(crate) fn spawn_search_pill(parent: &mut ChildSpawnerCommands) {
                                 min_height: Val::Px(28.0),
                                 padding: UiRect::horizontal(Val::Px(8.0)),
                                 align_items: AlignItems::Center,
+                                overflow: Overflow::clip(),
                                 ..default()
                             },
                             Chassis::well(),
@@ -74,11 +75,15 @@ pub(crate) fn spawn_search_pill(parent: &mut ChildSpawnerCommands) {
                             TextEntryBox(TextEntryTarget::Search),
                         ))
                         .with_children(|field| {
-                            spawn_hud_text(
+                            spawn_text_field_viewport(
                                 field,
-                                ViewerUiText::SearchQuery,
-                                TextRole::Body,
-                                LabelInk::Primary,
+                                TextFieldBinding::Entry(TextEntryTarget::Search),
+                                (
+                                    Text::default(),
+                                    TextColor::default(),
+                                    HudInk::new(TextRole::Body, LabelInk::Primary),
+                                    ViewerUiText::SearchQuery,
+                                ),
                             );
                         });
                     spawn_hud_text(
@@ -110,9 +115,7 @@ pub fn handle_search_buttons(
         match *button {
             ViewerUiButton::ToggleSearchPill => controls.pill_expanded = !controls.pill_expanded,
             ViewerUiButton::FocusSearch => {
-                if text_entry.editing() == Some(TextEntryTarget::Search) {
-                    text_entry.cancel();
-                } else {
+                if text_entry.editing() != Some(TextEntryTarget::Search) {
                     text_entry.begin(TextEntryTarget::Search, &controls.query);
                 }
             }
@@ -147,11 +150,14 @@ pub fn update_search_text(
     text_entry: Res<TextEntry>,
     mut text_query: UiTextQuery,
 ) {
-    let editing = text_entry.editing() == Some(TextEntryTarget::Search);
+    let editing = text_entry.before_text(TextEntryTarget::Search);
     for (mut text, text_kind) in &mut text_query {
         let shown = match *text_kind {
             ViewerUiText::SearchSummary => search_summary(&controls),
-            ViewerUiText::SearchQuery => query_line(&controls.query, editing),
+            ViewerUiText::SearchQuery => match editing {
+                Some(before) => before.to_owned(),
+                None => query_line(&controls.query, false),
+            },
             ViewerUiText::SearchResults => results_line(&controls),
             _ => continue,
         };
@@ -220,17 +226,10 @@ fn search_summary(controls: &SearchControls) -> String {
 }
 
 fn query_line(query: &str, editing: bool) -> String {
-    let tail: String = {
-        let count = query.chars().count();
-        query
-            .chars()
-            .skip(count.saturating_sub(QUERY_SHOWN_CHARS))
-            .collect()
-    };
     match (editing, query.is_empty()) {
-        (true, _) => format!("{tail}|"),
+        (true, _) => query.to_owned(),
         (false, true) => "Click to type a file name".to_owned(),
-        (false, false) => tail,
+        (false, false) => query.to_owned(),
     }
 }
 
@@ -267,9 +266,11 @@ mod tests {
     }
 
     #[test]
-    fn a_long_query_shows_its_end() {
+    fn a_long_query_is_not_truncated_for_scrolling_viewport() {
         let query = "a".repeat(40) + "end";
-        assert!(query_line(&query, false).ends_with("end"));
-        assert_eq!(query_line(&query, false).chars().count(), QUERY_SHOWN_CHARS);
+        assert_eq!(query_line(&query, false), query);
+        assert_eq!(query_line(&query, true), query);
+        assert_eq!(query_line("", false), "Click to type a file name");
+        assert_eq!(query_line("", true), "");
     }
 }

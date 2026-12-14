@@ -31,6 +31,7 @@ use crate::menu_style::{
     spawn_small_key, spawn_small_key_content, KeyRow, MenuInk, MenuText, SMALL_KEY_HEIGHT,
 };
 use crate::text_entry::{TextEntry, TextEntryBox, TextEntryTarget};
+use crate::text_field_view::{spawn_text_field_viewport, TextFieldBinding};
 use crate::{
     display_if, set_button_color, set_disabled_button_color, set_disabled_switch,
     ButtonInteractionQuery, PauseMenuState, PauseScreen, Step, UiButtonColorQuery, UiPanelQuery,
@@ -1284,6 +1285,10 @@ impl PluginsPanel {
         &self.spec
     }
 
+    pub(crate) fn editing_field_index(&self) -> Option<usize> {
+        self.editing_field
+    }
+
     /// The install bar's box was edited.
     pub fn set_spec(&mut self, spec: String) {
         self.spec = spec.trim().to_owned();
@@ -2109,11 +2114,17 @@ fn spawn_install_bar(body: &mut ChildSpawnerCommands) {
             ViewerUiButton::PluginSpecEdit,
             TextEntryBox(TextEntryTarget::PluginSpec),
         ))
-        .with_child((
-            Text::default(),
-            MenuText::new(TextRole::Mono, MenuInk::PRIMARY),
-            ViewerUiText::PluginSpecValue,
-        ));
+        .with_children(|well| {
+            spawn_text_field_viewport(
+                well,
+                TextFieldBinding::Entry(TextEntryTarget::PluginSpec),
+                (
+                    Text::default(),
+                    MenuText::new(TextRole::Mono, MenuInk::PRIMARY),
+                    ViewerUiText::PluginSpecValue,
+                ),
+            );
+        });
         bar.spawn(Node {
             flex_wrap: FlexWrap::Wrap,
             column_gap: Val::Px(6.0),
@@ -2406,6 +2417,8 @@ fn spawn_plugin_field(parent: &mut ChildSpawnerCommands, field_index: usize) {
             row.spawn(Node {
                 align_items: AlignItems::Center,
                 column_gap: Val::Px(4.0),
+                min_width: Val::Px(0.0),
+                flex_shrink: 1.0,
                 ..default()
             })
             .with_children(|controls| {
@@ -2414,7 +2427,9 @@ fn spawn_plugin_field(parent: &mut ChildSpawnerCommands, field_index: usize) {
                         Button,
                         Node {
                             display: Display::None,
-                            min_width: Val::Px(200.0),
+                            width: Val::Px(240.0),
+                            min_width: Val::Px(160.0),
+                            flex_shrink: 1.0,
                             min_height: Val::Px(SMALL_KEY_HEIGHT),
                             padding: UiRect::horizontal(Val::Px(10.0)),
                             align_items: AlignItems::Center,
@@ -2426,11 +2441,17 @@ fn spawn_plugin_field(parent: &mut ChildSpawnerCommands, field_index: usize) {
                         TextEntryBox(TextEntryTarget::PluginField),
                         ViewerUiPanel::PluginFieldPart(field_index, FieldPart::Well),
                     ))
-                    .with_child((
-                        Text::default(),
-                        MenuText::new(TextRole::Mono, MenuInk::PRIMARY),
-                        ViewerUiText::PluginFieldValue(field_index),
-                    ));
+                    .with_children(|well| {
+                        spawn_text_field_viewport(
+                            well,
+                            TextFieldBinding::PluginField(field_index),
+                            (
+                                Text::default(),
+                                MenuText::new(TextRole::Mono, MenuInk::PRIMARY),
+                                ViewerUiText::PluginFieldValue(field_index),
+                            ),
+                        );
+                    });
                 controls
                     .spawn((
                         Node {
@@ -2535,8 +2556,10 @@ pub fn handle_plugins_buttons(
             ViewerUiButton::PluginResetConfig => panel.reset_config(),
             ViewerUiButton::PluginRefreshLogs => panel.refresh_logs(),
             ViewerUiButton::PluginSpecEdit => {
-                let current = panel.spec().to_owned();
-                text_entry.begin(TextEntryTarget::PluginSpec, &current);
+                if text_entry.editing() != Some(TextEntryTarget::PluginSpec) {
+                    let current = panel.spec().to_owned();
+                    text_entry.begin(TextEntryTarget::PluginSpec, &current);
+                }
             }
             ViewerUiButton::PluginResolve => {
                 // A press that ends the edit may land before its text does.
@@ -2561,6 +2584,11 @@ pub fn handle_plugins_buttons(
 }
 
 fn begin_text_edit(panel: &mut PluginsPanel, text_entry: &mut TextEntry, field_index: usize) {
+    if panel.editing_field == Some(field_index)
+        && text_entry.editing() == Some(TextEntryTarget::PluginField)
+    {
+        return;
+    }
     let Some((plugin, fields)) = panel.open_config() else {
         return;
     };
@@ -2645,20 +2673,12 @@ pub fn update_plugins_text(
                     .unwrap_or_default();
             }
             ViewerUiText::PluginSpecValue => {
-                **text = if text_entry.text(TextEntryTarget::PluginSpec).is_some() {
-                    format!(
-                        "{}|",
-                        truncated(
-                            text_entry
-                                .text(TextEntryTarget::PluginSpec)
-                                .unwrap_or_default(),
-                            PLAN_LINE_CHARS
-                        )
-                    )
+                **text = if let Some(before) = text_entry.before_text(TextEntryTarget::PluginSpec) {
+                    before.to_owned()
                 } else if panel.spec.is_empty() {
                     "owner/repo, owner/repo//subdir@1.2.0 or path:/abs/dir".to_owned()
                 } else {
-                    truncated(&panel.spec, PLAN_LINE_CHARS)
+                    panel.spec.clone()
                 };
             }
             ViewerUiText::PluginRollbackText => {
@@ -2757,17 +2777,22 @@ pub fn update_plugins_text(
                     Some((plugin, fields)) => match fields.get(index) {
                         Some(_)
                             if panel.editing_field == Some(index)
-                                && text_entry.text(TextEntryTarget::PluginField).is_some() =>
+                                && text_entry
+                                    .before_text(TextEntryTarget::PluginField)
+                                    .is_some() =>
                         {
-                            let typed = text_entry
-                                .text(TextEntryTarget::PluginField)
-                                .unwrap_or_default();
-                            format!("{}|", crate::truncate_path_label(typed, DETAIL_VALUE_CHARS))
+                            text_entry
+                                .before_text(TextEntryTarget::PluginField)
+                                .unwrap_or_default()
+                                .to_owned()
                         }
                         Some(field)
                             if field_form(field) == FieldForm::Choice(ChoiceForm::Unavailable) =>
                         {
                             NO_OPTIONS.to_owned()
+                        }
+                        Some(field) if field.kind == FieldKind::Text => {
+                            field_text(field, &panel.effective(&plugin.id, field))
                         }
                         Some(field) => truncated(
                             &field_text(field, &panel.effective(&plugin.id, field)),

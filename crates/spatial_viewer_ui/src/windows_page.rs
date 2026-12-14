@@ -11,6 +11,7 @@ use crate::menu_style::{
     key_node, menu_chassis, spawn_key, spawn_key_row, spawn_menu_body, spawn_menu_head,
     spawn_menu_text, well_row, KeyRow, MenuInk, MenuText, SMALL_KEY_HEIGHT,
 };
+use crate::text_field_view::{spawn_text_field_viewport, TextFieldBinding};
 use crate::{
     set_button_color, Action, ButtonInteractionQuery, ControlBindings, PauseMenuState, PauseScreen,
     TextEntry, TextEntryBox, TextEntryTarget, UiButtonColorQuery, UiPanelQuery, UiTextQuery,
@@ -155,11 +156,17 @@ fn spawn_session_bar(parent: &mut ChildSpawnerCommands) {
                 ViewerUiButton::SessionCommandEdit,
                 TextEntryBox(TextEntryTarget::SessionCommand),
             ))
-            .with_child((
-                Text::default(),
-                MenuText::new(TextRole::Mono, MenuInk::PRIMARY),
-                ViewerUiText::WindowSessionCommandValue,
-            ));
+            .with_children(|well| {
+                spawn_text_field_viewport(
+                    well,
+                    TextFieldBinding::Entry(TextEntryTarget::SessionCommand),
+                    (
+                        Text::default(),
+                        MenuText::new(TextRole::Mono, MenuInk::PRIMARY),
+                        ViewerUiText::WindowSessionCommandValue,
+                    ),
+                );
+            });
             bar.spawn(Node {
                 flex_wrap: FlexWrap::Wrap,
                 column_gap: Val::Px(6.0),
@@ -300,8 +307,10 @@ pub fn handle_window_picker_buttons(
                 pause_menu.resume();
             }
             ViewerUiButton::SessionCommandEdit => {
-                let current = picker.session_command.clone();
-                text_entry.begin(TextEntryTarget::SessionCommand, &current);
+                if text_entry.editing() != Some(TextEntryTarget::SessionCommand) {
+                    let current = picker.session_command.clone();
+                    text_entry.begin(TextEntryTarget::SessionCommand, &current);
+                }
             }
             ViewerUiButton::LaunchSessionApp(placement) => {
                 if text_entry.editing() == Some(TextEntryTarget::SessionCommand) {
@@ -331,7 +340,7 @@ pub fn update_window_picker_text(
     bindings: Res<ControlBindings>,
     mut text_query: UiTextQuery,
 ) {
-    let editing_command = text_entry.text(TextEntryTarget::SessionCommand);
+    let editing_command = text_entry.before_text(TextEntryTarget::SessionCommand);
     for (mut text, text_kind) in &mut text_query {
         match *text_kind {
             ViewerUiText::WindowListStatus => {
@@ -347,7 +356,7 @@ pub fn update_window_picker_text(
             }
             ViewerUiText::WindowSessionCommandValue => {
                 **text = if let Some(editing) = editing_command {
-                    format!("{editing}|")
+                    editing.to_owned()
                 } else if picker.session_command.is_empty() {
                     "Click to type a command (e.g. foot, firefox, krita)…".to_owned()
                 } else {

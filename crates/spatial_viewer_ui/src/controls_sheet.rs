@@ -16,6 +16,7 @@ use crate::menu_style::{
     key_node, menu_chassis, spawn_key, spawn_menu_head, spawn_menu_key, MenuInk, MenuText,
 };
 use crate::text_entry::{TextEntry, TextEntryBox, TextEntryTarget};
+use crate::text_field_view::{spawn_text_field_viewport, TextFieldBinding};
 use crate::{
     display_if, set_button_color, set_disabled_button_color, ButtonFace, PauseMenuState,
     PauseScreen, ViewerUiButton, ViewerUiPanel,
@@ -137,17 +138,24 @@ pub(crate) fn spawn_controls_sheet(overlay: &mut ChildSpawnerCommands) {
                     min_height: Val::Px(30.0),
                     padding: UiRect::horizontal(Val::Px(12.0)),
                     align_items: AlignItems::Center,
+                    overflow: Overflow::clip(),
                     ..default()
                 },
                 Chassis::well(),
                 ControlsSheetButton::Filter,
                 TextEntryBox(TextEntryTarget::ControlsFilter),
             ))
-            .with_child((
-                Text::default(),
-                MenuText::body(TEXT_INK),
-                ControlsSheetText::Filter,
-            ));
+            .with_children(|well| {
+                spawn_text_field_viewport(
+                    well,
+                    TextFieldBinding::Entry(TextEntryTarget::ControlsFilter),
+                    (
+                        Text::default(),
+                        MenuText::body(TEXT_INK),
+                        ControlsSheetText::Filter,
+                    ),
+                );
+            });
         sheet.spawn((
             Text::default(),
             MenuText::body(CONFLICT_INK),
@@ -715,7 +723,7 @@ fn slot_text(
 
 fn filter_text(filter: &str, editing: bool) -> String {
     match (editing, filter.is_empty()) {
-        (true, _) => format!("{filter}|"),
+        (true, _) => filter.to_owned(),
         (false, true) => "Click to search the controls".to_owned(),
         (false, false) => filter.to_owned(),
     }

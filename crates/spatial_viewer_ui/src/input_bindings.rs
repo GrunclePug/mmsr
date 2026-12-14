@@ -24,6 +24,7 @@ pub use capture::{capture_binding, BindingEditor, BindingSlot};
 use std::collections::{HashMap, HashSet};
 
 use bevy::ecs::system::SystemParam;
+use bevy::input::keyboard::{Key, KeyboardInput};
 use bevy::prelude::*;
 
 use crate::{ControlPanelState, TextEntry};
@@ -35,7 +36,7 @@ pub const SLOT_COUNT: usize = 2;
 pub type Slots = [Option<Chord>; SLOT_COUNT];
 
 /// Longest gap between the two presses of a double-tap.
-const DOUBLE_TAP_SECONDS: f64 = 0.3;
+pub(crate) const DOUBLE_TAP_SECONDS: f64 = 0.3;
 
 /// Whether text is being typed somewhere (into a control panel field or a
 /// [`TextEntry`]), a binding is being captured, or a live window / sandboxed
@@ -45,6 +46,9 @@ const DOUBLE_TAP_SECONDS: f64 = 0.3;
 #[derive(Resource, Default)]
 pub struct TypingFocus {
     typing: bool,
+    /// Specifically typing inside a viewer text field or combobox filter (not
+    /// a captured live window or non-text plugin navigation focus).
+    text_typing: bool,
     capturing: bool,
     /// The keyboard belongs to a window in the world: even the keys that
     /// end typing go to it, except the one that takes the keyboard back.
@@ -113,12 +117,15 @@ pub fn update_typing_focus(
             .is_some_and(|holder| holder.holder.is_some());
     let typing = text_typing || window_keyboard || plugin_keyboard;
     let capturing = editor.holds_input();
+    let text_entry_active = !window_keyboard && text_typing;
     if focus.typing != typing
+        || focus.text_typing != text_entry_active
         || focus.capturing != capturing
         || focus.window_keyboard != window_keyboard
         || focus.plugin_keyboard != plugin_keyboard
     {
         focus.typing = typing;
+        focus.text_typing = text_entry_active;
         focus.capturing = capturing;
         focus.window_keyboard = window_keyboard;
         focus.plugin_keyboard = plugin_keyboard;
@@ -173,6 +180,7 @@ pub struct Modifiers(u8);
 impl Modifiers {
     pub const NONE: Self = Self(0);
     const CTRL: Self = Self(Modifier::Ctrl.bit());
+    const SHIFT: Self = Self(Modifier::Shift.bit());
     const CTRL_SHIFT: Self = Self(Modifier::Ctrl.bit() | Modifier::Shift.bit());
 
     pub fn with(self, modifier: Modifier) -> Self {
@@ -198,11 +206,121 @@ impl Modifiers {
     }
 
     /// The modifiers held on `keys` now.
-    fn held(keys: &ButtonInput<KeyCode>) -> Self {
+    pub(crate) fn held(keys: &ButtonInput<KeyCode>) -> Self {
         Modifier::ALL
             .into_iter()
             .filter(|modifier| keys.any_pressed(modifier.keys()))
             .fold(Self::NONE, Self::with)
+    }
+}
+
+/// Tracks left/right modifier keys across a [`KeyboardInput`] event stream so
+/// shortcut chords work even when a modifier is pressed and released in the
+/// same frame, and Right Alt (`AltGr`) stays distinct from Left Alt shortcuts.
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct TextModifierState {
+    ctrl_left: bool,
+    ctrl_right: bool,
+    shift_left: bool,
+    shift_right: bool,
+    alt_left: bool,
+    alt_right: bool,
+}
+
+impl TextModifierState {
+    pub(crate) fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Updates held state if `event` is a modifier press/release and returns
+    /// whether the event was a modifier key.
+    pub(crate) fn observe_key_event(&mut self, event: &KeyboardInput) -> bool {
+        let pressed = event.state.is_pressed();
+        match event.key_code {
+            KeyCode::ControlLeft => {
+                self.ctrl_left = pressed;
+                return true;
+            }
+            KeyCode::ControlRight => {
+                self.ctrl_right = pressed;
+                return true;
+            }
+            KeyCode::ShiftLeft => {
+                self.shift_left = pressed;
+                return true;
+            }
+            KeyCode::ShiftRight => {
+                self.shift_right = pressed;
+                return true;
+            }
+            KeyCode::AltLeft => {
+                self.alt_left = pressed;
+                return true;
+            }
+            KeyCode::AltRight => {
+                self.alt_right = pressed;
+                return true;
+            }
+            _ => {}
+        }
+        match event.logical_key {
+            Key::Control => {
+                self.ctrl_left = pressed;
+                if !pressed {
+                    self.ctrl_right = false;
+                }
+                true
+            }
+            Key::Shift => {
+                self.shift_left = pressed;
+                if !pressed {
+                    self.shift_right = false;
+                }
+                true
+            }
+            Key::Alt => {
+                self.alt_left = pressed;
+                if !pressed {
+                    self.alt_right = false;
+                }
+                true
+            }
+            Key::AltGraph => {
+                self.alt_right = pressed;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Effective modifiers held at this point in the event stream, combined
+    /// with `ButtonInput<KeyCode>` for callers/tests that set keys directly.
+    pub(crate) fn effective_modifiers(&self, keys: Option<&ButtonInput<KeyCode>>) -> Modifiers {
+        let mut mods = keys.map_or(Modifiers::NONE, Modifiers::held);
+        if self.ctrl_left || self.ctrl_right {
+            mods = mods.with(Modifier::Ctrl);
+        }
+        if self.shift_left || self.shift_right {
+            mods = mods.with(Modifier::Shift);
+        }
+        if self.alt_left || self.alt_right {
+            mods = mods.with(Modifier::Alt);
+        }
+        mods
+    }
+
+    /// Whether currently held modifiers indicate an unbound command chord
+    /// rather than printable text entry. Allows `AltGr` (Right Alt, or
+    /// Left Ctrl + Right Alt on Windows) so international characters still type.
+    pub(crate) fn blocks_character_input(&self, keys: Option<&ButtonInput<KeyCode>>) -> bool {
+        let ctrl = self.ctrl_left
+            || self.ctrl_right
+            || keys.is_some_and(|keys| keys.any_pressed(Modifier::Ctrl.keys()));
+        let alt_left = self.alt_left || keys.is_some_and(|keys| keys.pressed(KeyCode::AltLeft));
+        let alt_right = self.alt_right || keys.is_some_and(|keys| keys.pressed(KeyCode::AltRight));
+        let ctrl_without_alt = ctrl && !alt_left && !alt_right;
+        let left_alt_only = alt_left && !alt_right;
+        ctrl_without_alt || left_alt_only
     }
 }
 
@@ -371,6 +489,7 @@ pub enum ActionCategory {
     Movement,
     Selection,
     Editing,
+    TextEntry,
     Folders,
     Video,
     Session,
@@ -379,10 +498,11 @@ pub enum ActionCategory {
 }
 
 impl ActionCategory {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Movement,
         Self::Selection,
         Self::Editing,
+        Self::TextEntry,
         Self::Folders,
         Self::Video,
         Self::Session,
@@ -395,6 +515,7 @@ impl ActionCategory {
             Self::Movement => "Movement",
             Self::Selection => "Selection",
             Self::Editing => "Editing",
+            Self::TextEntry => "Text editing",
             Self::Folders => "Folders",
             Self::Video => "Video",
             Self::Session => "Session",
@@ -410,6 +531,8 @@ impl ActionCategory {
 pub enum ActionContext {
     /// In the scene, while no menu is open and nothing is being typed.
     World,
+    /// While typing in a text field or filter box.
+    TextEntry,
     /// In menus and while typing too: the keys that leave them.
     Everywhere,
     /// While a window in the world has the keyboard, when nothing else is
@@ -423,7 +546,8 @@ impl ActionContext {
             (Self::WindowKeyboard, other) | (other, Self::WindowKeyboard) => {
                 other == Self::WindowKeyboard
             }
-            _ => self == other || self == Self::Everywhere || other == Self::Everywhere,
+            (Self::Everywhere, _) | (_, Self::Everywhere) => true,
+            _ => self == other,
         }
     }
 }
@@ -483,6 +607,14 @@ const fn button(button: MouseButton) -> Chord {
     Chord::plain(Input::Mouse(button))
 }
 
+const fn double_click(button: MouseButton) -> Chord {
+    Chord {
+        modifiers: Modifiers::NONE,
+        input: Input::Mouse(button),
+        double_tap: true,
+    }
+}
+
 /// Declares [`Action`] together with [`Action::ALL`], so no action can be
 /// left out of the list the controls sheet shows, and with the stable name
 /// each is saved under.
@@ -537,6 +669,29 @@ actions! {
     ClearSelection,
     Undo,
     Redo,
+    TextSelectAll,
+    TextCopy,
+    TextCut,
+    TextPaste,
+    TextUndo,
+    TextRedo,
+    TextSelectWord,
+    TextMoveLeft,
+    TextMoveRight,
+    TextMoveWordLeft,
+    TextMoveWordRight,
+    TextMoveLineStart,
+    TextMoveLineEnd,
+    TextSelectLeft,
+    TextSelectRight,
+    TextSelectWordLeft,
+    TextSelectWordRight,
+    TextSelectLineStart,
+    TextSelectLineEnd,
+    TextBackspace,
+    TextDelete,
+    TextDeleteWordBack,
+    TextDeleteWordForward,
     OpenFolder,
     CloseFolder,
     DeleteFolder,
@@ -589,6 +744,29 @@ impl Action {
             | Self::PrevScoreMatch
             | Self::ClearSelection => ActionCategory::Selection,
             Self::Undo | Self::Redo => ActionCategory::Editing,
+            Self::TextSelectAll
+            | Self::TextCopy
+            | Self::TextCut
+            | Self::TextPaste
+            | Self::TextUndo
+            | Self::TextRedo
+            | Self::TextSelectWord
+            | Self::TextMoveLeft
+            | Self::TextMoveRight
+            | Self::TextMoveWordLeft
+            | Self::TextMoveWordRight
+            | Self::TextMoveLineStart
+            | Self::TextMoveLineEnd
+            | Self::TextSelectLeft
+            | Self::TextSelectRight
+            | Self::TextSelectWordLeft
+            | Self::TextSelectWordRight
+            | Self::TextSelectLineStart
+            | Self::TextSelectLineEnd
+            | Self::TextBackspace
+            | Self::TextDelete
+            | Self::TextDeleteWordBack
+            | Self::TextDeleteWordForward => ActionCategory::TextEntry,
             Self::OpenFolder | Self::CloseFolder | Self::DeleteFolder | Self::ContextMenu => {
                 ActionCategory::Folders
             }
@@ -633,6 +811,29 @@ impl Action {
             Self::ClearSelection => "Clear the selection, before the pause menu",
             Self::Undo => "Undo the last arrangement change",
             Self::Redo => "Redo",
+            Self::TextSelectAll => "Select all text",
+            Self::TextCopy => "Copy selected text",
+            Self::TextCut => "Cut selected text",
+            Self::TextPaste => "Paste from clipboard",
+            Self::TextUndo => "Undo text edit",
+            Self::TextRedo => "Redo text edit",
+            Self::TextSelectWord => "Select word under pointer",
+            Self::TextMoveLeft => "Move cursor left",
+            Self::TextMoveRight => "Move cursor right",
+            Self::TextMoveWordLeft => "Move cursor one word left",
+            Self::TextMoveWordRight => "Move cursor one word right",
+            Self::TextMoveLineStart => "Move cursor to start",
+            Self::TextMoveLineEnd => "Move cursor to end",
+            Self::TextSelectLeft => "Select one character left",
+            Self::TextSelectRight => "Select one character right",
+            Self::TextSelectWordLeft => "Select one word left",
+            Self::TextSelectWordRight => "Select one word right",
+            Self::TextSelectLineStart => "Select to start",
+            Self::TextSelectLineEnd => "Select to end",
+            Self::TextBackspace => "Delete character before cursor",
+            Self::TextDelete => "Delete character after cursor",
+            Self::TextDeleteWordBack => "Delete word before cursor",
+            Self::TextDeleteWordForward => "Delete word after cursor",
             Self::OpenFolder => "Open a closed folder",
             Self::CloseFolder => "Close an open folder, on a corner icon",
             Self::DeleteFolder => "Delete the selected folders and windows",
@@ -678,6 +879,29 @@ impl Action {
         match self {
             Self::PauseMenu | Self::ShowControls => ActionContext::Everywhere,
             Self::ReleaseWindowKeyboard => ActionContext::WindowKeyboard,
+            Self::TextSelectAll
+            | Self::TextCopy
+            | Self::TextCut
+            | Self::TextPaste
+            | Self::TextUndo
+            | Self::TextRedo
+            | Self::TextSelectWord
+            | Self::TextMoveLeft
+            | Self::TextMoveRight
+            | Self::TextMoveWordLeft
+            | Self::TextMoveWordRight
+            | Self::TextMoveLineStart
+            | Self::TextMoveLineEnd
+            | Self::TextSelectLeft
+            | Self::TextSelectRight
+            | Self::TextSelectWordLeft
+            | Self::TextSelectWordRight
+            | Self::TextSelectLineStart
+            | Self::TextSelectLineEnd
+            | Self::TextBackspace
+            | Self::TextDelete
+            | Self::TextDeleteWordBack
+            | Self::TextDeleteWordForward => ActionContext::TextEntry,
             _ => ActionContext::World,
         }
     }
@@ -747,6 +971,64 @@ impl Action {
                     ]
                 },
             ),
+            Self::TextSelectAll => own(Press, const { &[with(Modifiers::CTRL, KeyCode::KeyA)] }),
+            Self::TextCopy => own(Press, const { &[with(Modifiers::CTRL, KeyCode::KeyC)] }),
+            Self::TextCut => own(Press, const { &[with(Modifiers::CTRL, KeyCode::KeyX)] }),
+            Self::TextPaste => own(Press, const { &[with(Modifiers::CTRL, KeyCode::KeyV)] }),
+            Self::TextUndo => own(Press, const { &[with(Modifiers::CTRL, KeyCode::KeyZ)] }),
+            Self::TextRedo => own(
+                Press,
+                const {
+                    &[
+                        with(Modifiers::CTRL_SHIFT, KeyCode::KeyZ),
+                        with(Modifiers::CTRL, KeyCode::KeyY),
+                    ]
+                },
+            ),
+            Self::TextSelectWord => own(Press, const { &[double_click(MouseButton::Left)] }),
+            Self::TextMoveLeft => own(Press, const { &[key(KeyCode::ArrowLeft)] }),
+            Self::TextMoveRight => own(Press, const { &[key(KeyCode::ArrowRight)] }),
+            Self::TextMoveWordLeft => own(
+                Press,
+                const { &[with(Modifiers::CTRL, KeyCode::ArrowLeft)] },
+            ),
+            Self::TextMoveWordRight => own(
+                Press,
+                const { &[with(Modifiers::CTRL, KeyCode::ArrowRight)] },
+            ),
+            Self::TextMoveLineStart => own(Press, const { &[key(KeyCode::Home)] }),
+            Self::TextMoveLineEnd => own(Press, const { &[key(KeyCode::End)] }),
+            Self::TextSelectLeft => own(
+                Press,
+                const { &[with(Modifiers::SHIFT, KeyCode::ArrowLeft)] },
+            ),
+            Self::TextSelectRight => own(
+                Press,
+                const { &[with(Modifiers::SHIFT, KeyCode::ArrowRight)] },
+            ),
+            Self::TextSelectWordLeft => own(
+                Press,
+                const { &[with(Modifiers::CTRL_SHIFT, KeyCode::ArrowLeft)] },
+            ),
+            Self::TextSelectWordRight => own(
+                Press,
+                const { &[with(Modifiers::CTRL_SHIFT, KeyCode::ArrowRight)] },
+            ),
+            Self::TextSelectLineStart => {
+                own(Press, const { &[with(Modifiers::SHIFT, KeyCode::Home)] })
+            }
+            Self::TextSelectLineEnd => {
+                own(Press, const { &[with(Modifiers::SHIFT, KeyCode::End)] })
+            }
+            Self::TextBackspace => own(Press, const { &[key(KeyCode::Backspace)] }),
+            Self::TextDelete => own(Press, const { &[key(KeyCode::Delete)] }),
+            Self::TextDeleteWordBack => own(
+                Press,
+                const { &[with(Modifiers::CTRL, KeyCode::Backspace)] },
+            ),
+            Self::TextDeleteWordForward => {
+                own(Press, const { &[with(Modifiers::CTRL, KeyCode::Delete)] })
+            }
             Self::OpenFolder => shared(Click, Self::Select),
             Self::CloseFolder => shared(Click, Self::Select),
             Self::DeleteFolder => own(Press, const { &[key(KeyCode::Delete)] }),
@@ -1011,6 +1293,54 @@ impl ControlBindings {
         })
     }
 
+    /// Resolves which [`ActionContext::TextEntry`] action (if any) a keyboard
+    /// press event triggers under the current bindings, honoring modifier
+    /// specificity (`outranked`) and double-taps.
+    pub fn text_action_for_key(
+        &self,
+        key_code: KeyCode,
+        held: Modifiers,
+        doubled: bool,
+    ) -> Option<Action> {
+        let input = Input::Key(key_code);
+        Action::ALL.iter().copied().find(|&action| {
+            action.context() == ActionContext::TextEntry
+                && self.chords(action).any(|chord| {
+                    chord.input.overlaps(input)
+                        && (!chord.double_tap || doubled)
+                        && chord.modifiers.is_within(held)
+                        && !self.outranked(action, chord, held, doubled)
+                })
+        })
+    }
+
+    /// Resolves whether a [`ActionContext::TextEntry`] pointer action (such as
+    /// `Action::TextSelectWord`, default `Double-click Left mouse`) fired on
+    /// this frame's mouse presses, returning the matching [`Chord`].
+    pub(crate) fn text_pointer_action_match(
+        &self,
+        action: Action,
+        keys: Option<&ButtonInput<KeyCode>>,
+        mouse: Option<&ButtonInput<MouseButton>>,
+        state: Option<&ControlInputState>,
+    ) -> Option<Chord> {
+        if action.context() != ActionContext::TextEntry {
+            return None;
+        }
+        let mouse = mouse?;
+        let held = keys.map_or(Modifiers::NONE, Modifiers::held);
+        self.chords(action).find(|&chord| {
+            let Input::Mouse(button) = chord.input else {
+                return false;
+            };
+            let doubled = state.is_some_and(|state| state.taps.doubled(chord.input));
+            mouse.just_pressed(button)
+                && (!chord.double_tap || doubled)
+                && chord.modifiers.is_within(held)
+                && !self.outranked(action, chord, held, doubled)
+        })
+    }
+
     /// How the controls sheet writes `action`'s binding: its chords, then
     /// how they are used.
     pub fn label(&self, action: Action) -> String {
@@ -1080,6 +1410,12 @@ pub struct ControlInputState {
     toggles: ActionToggles,
 }
 
+impl ControlInputState {
+    pub(crate) fn is_key_doubled(&self, key_code: KeyCode) -> bool {
+        self.taps.doubled(Input::Key(key_code))
+    }
+}
+
 /// Records this frame's presses as taps and switches the toggling actions
 /// pressed. Runs after the input update and before anything reads
 /// [`ControlInput`].
@@ -1138,9 +1474,16 @@ struct InputReading<'a> {
 
 impl InputReading<'_> {
     /// Whether any chord of `action` is in `phase`. Nothing is while a
-    /// binding is being captured; keys stand down while text is typed.
+    /// binding is being captured; keys stand down while text is typed, and
+    /// [`ActionContext::TextEntry`] actions answer only while typing in a text
+    /// field.
     fn action(&self, action: Action, phase: Phase) -> bool {
         if self.focus.capturing {
+            return false;
+        }
+        if action.context() == ActionContext::TextEntry
+            && (!self.focus.text_typing || self.focus.window_keyboard || self.focus.plugin_keyboard)
+        {
             return false;
         }
         let reads_anyway = if self.focus.window_keyboard {
@@ -1148,7 +1491,7 @@ impl InputReading<'_> {
         } else if self.focus.plugin_keyboard {
             action.reads_while_plugin_has_keyboard()
         } else {
-            action.reads_while_typing()
+            action.reads_while_typing() || action.context() == ActionContext::TextEntry
         };
         let keys_stand_down = self.focus.typing && !reads_anyway;
         let held = Modifiers::held(self.keys);
@@ -1330,6 +1673,10 @@ impl UiPointerInput<'_> {
         self.mouse
             .as_deref()
             .is_some_and(|mouse| mouse.just_released(MouseButton::Right))
+    }
+
+    pub(crate) fn buttons(&self) -> Option<&ButtonInput<MouseButton>> {
+        self.mouse.as_deref()
     }
 }
 
@@ -1703,5 +2050,97 @@ mod tests {
         assert!(!snap.plugin_keyboard);
         assert!(!snap.step_up);
         assert!(snap.nav.is_empty());
+    }
+
+    #[test]
+    fn text_entry_actions_live_in_their_own_context_and_respect_specificity() {
+        let mut bindings = ControlBindings::default();
+        assert!(ActionCategory::ALL.contains(&ActionCategory::TextEntry));
+        assert_eq!(ActionCategory::TextEntry.title(), "Text editing");
+        assert_eq!(
+            bindings.label(Action::TextSelectWord),
+            "Double-click Left mouse"
+        );
+        assert_eq!(bindings.label(Action::TextSelectAll), "Ctrl+A");
+        assert_eq!(bindings.label(Action::TextCopy), "Ctrl+C");
+        assert_eq!(bindings.label(Action::TextCut), "Ctrl+X");
+        assert_eq!(bindings.label(Action::TextPaste), "Ctrl+V");
+        assert_eq!(bindings.label(Action::TextUndo), "Ctrl+Z");
+        assert_eq!(bindings.label(Action::TextRedo), "Ctrl+Shift+Z / Ctrl+Y");
+
+        // TextEntry chords resolve with modifier specificity (outranked).
+        assert_eq!(
+            bindings.text_action_for_key(KeyCode::ArrowLeft, Modifiers::NONE, false),
+            Some(Action::TextMoveLeft)
+        );
+        assert_eq!(
+            bindings.text_action_for_key(KeyCode::ArrowLeft, Modifiers::SHIFT, false),
+            Some(Action::TextSelectLeft)
+        );
+        assert_eq!(
+            bindings.text_action_for_key(KeyCode::ArrowLeft, Modifiers::CTRL, false),
+            Some(Action::TextMoveWordLeft)
+        );
+        assert_eq!(
+            bindings.text_action_for_key(KeyCode::ArrowLeft, Modifiers::CTRL_SHIFT, false),
+            Some(Action::TextSelectWordLeft)
+        );
+        assert_eq!(
+            bindings.text_action_for_key(KeyCode::KeyZ, Modifiers::CTRL, false),
+            Some(Action::TextUndo)
+        );
+        assert_eq!(
+            bindings.text_action_for_key(KeyCode::KeyZ, Modifiers::CTRL_SHIFT, false),
+            Some(Action::TextRedo)
+        );
+        assert_eq!(
+            bindings.text_action_for_key(KeyCode::Backspace, Modifiers::NONE, false),
+            Some(Action::TextBackspace)
+        );
+        assert_eq!(
+            bindings.text_action_for_key(KeyCode::Backspace, Modifiers::CTRL, false),
+            Some(Action::TextDeleteWordBack)
+        );
+
+        // World actions sharing Ctrl+A / Ctrl+Z / Delete never conflict with TextEntry,
+        // while two TextEntry actions sharing a chord do conflict.
+        assert!(bindings.conflicts().is_empty());
+        bindings
+            .set_slot(
+                Action::TextCopy,
+                0,
+                Some(with(Modifiers::CTRL, KeyCode::KeyA)),
+            )
+            .unwrap();
+        assert_eq!(
+            bindings.conflicts(),
+            vec![BindingConflict {
+                chord: with(Modifiers::CTRL, KeyCode::KeyA),
+                actions: [Action::TextSelectAll, Action::TextCopy],
+            }]
+        );
+    }
+
+    #[test]
+    fn altgr_does_not_block_character_input_while_ctrl_and_left_alt_do() {
+        let mut mods = TextModifierState::default();
+        assert!(!mods.blocks_character_input(None));
+
+        // Ctrl alone blocks unbound command chords.
+        mods.ctrl_left = true;
+        assert!(mods.blocks_character_input(None));
+        // Windows AltGr (Left Ctrl + Right Alt) must still allow typing characters.
+        mods.alt_right = true;
+        assert!(!mods.blocks_character_input(None));
+
+        // Linux AltGr (Right Alt alone) must still allow typing characters.
+        mods.clear();
+        mods.alt_right = true;
+        assert!(!mods.blocks_character_input(None));
+
+        // Left Alt alone blocks unbound Alt chords.
+        mods.clear();
+        mods.alt_left = true;
+        assert!(mods.blocks_character_input(None));
     }
 }

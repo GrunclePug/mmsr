@@ -16,7 +16,6 @@
 //! without a window.
 
 use bevy::ecs::system::SystemParam;
-use bevy::input::keyboard::{Key, KeyboardInput};
 use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
 use bevy::prelude::*;
 use bevy::ui::{FocusPolicy, UiGlobalTransform};
@@ -34,6 +33,8 @@ use crate::hud_style::{
 };
 use crate::menu_style::{MenuInk, MenuText, SMALL_KEY_HEIGHT};
 use crate::plugins_panel::{ConfigField, FieldKind, PluginsPanel};
+use crate::text_edit::{TextEditBuffer, TextKeyOutcome, TextShortcutInput};
+use crate::text_field_view::{spawn_text_field_viewport_with_extra, TextFieldBinding};
 use crate::{
     display_if, set_field, HudVisibility, PauseMenuState, PauseScreen, SourcesForm, ViewerUiButton,
     ViewerUiPanel, ViewerUiText,
@@ -244,16 +245,40 @@ pub const NO_OPTIONS: &str = "No options";
 
 /// The filter and scroll position of an open combobox list. The options
 /// themselves stay with their owner, so a list never holds stale copies.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ComboList {
-    filter: String,
+    filter: TextEditBuffer,
     start: usize,
+}
+
+impl Default for ComboList {
+    fn default() -> Self {
+        Self {
+            filter: TextEditBuffer::new("", COMBO_FILTER_MAX_CHARS, false),
+            start: 0,
+        }
+    }
 }
 
 impl ComboList {
     /// What has been typed to narrow the list.
     pub fn filter(&self) -> &str {
+        self.filter.text()
+    }
+
+    /// The filter's [`TextEditBuffer`].
+    pub(crate) fn filter_buffer(&self) -> &TextEditBuffer {
         &self.filter
+    }
+
+    /// Mutable access to the filter's [`TextEditBuffer`] for shortcut dispatch.
+    pub(crate) fn filter_buffer_mut(&mut self) -> &mut TextEditBuffer {
+        &mut self.filter
+    }
+
+    /// Scrolls back to the top after a filter text change.
+    pub(crate) fn reset_scroll(&mut self) {
+        self.start = 0;
     }
 
     /// Index, among the filtered options, of the first row shown.
@@ -263,16 +288,17 @@ impl ComboList {
 
     /// Back to no filter, scrolled to the top.
     pub fn reset(&mut self) {
-        self.filter.clear();
+        self.filter.reset("", COMBO_FILTER_MAX_CHARS, false);
         self.start = 0;
     }
 
     /// Whether `option` passes the filter, by label or by value.
     pub fn matches(&self, option: &ControlOption) -> bool {
-        if self.filter.is_empty() {
+        let filter = self.filter.text();
+        if filter.is_empty() {
             return true;
         }
-        let needle = self.filter.to_lowercase();
+        let needle = filter.to_lowercase();
         option.label.to_lowercase().contains(&needle)
             || option.value.to_lowercase().contains(&needle)
     }
@@ -298,15 +324,14 @@ impl ComboList {
 
     /// Types `character` into the filter, back at the top of the list.
     pub fn push_char(&mut self, character: char) {
-        if self.filter.chars().count() < COMBO_FILTER_MAX_CHARS {
-            self.filter.push(character);
+        if self.filter.insert_char(character) {
             self.start = 0;
         }
     }
 
     /// Deletes the filter's last character, back at the top of the list.
     pub fn pop_char(&mut self) {
-        self.filter.pop();
+        self.filter.backspace();
         self.start = 0;
     }
 
@@ -351,19 +376,31 @@ impl ComboList {
         format!("{first}-{last} of {count}")
     }
 
-    /// The popup's two title lines: the choice's name and range, then the
-    /// filter or how to use it.
-    pub fn title(&self, label: &str, options: &[ControlOption]) -> String {
-        let filter_line = if self.filter.is_empty() {
-            "type to filter, scroll to browse".to_owned()
-        } else {
-            format!("filter: {}_", self.filter)
-        };
+    /// The popup's heading line: the choice's name and visible range.
+    pub fn heading(&self, label: &str, options: &[ControlOption]) -> String {
         format!(
-            "{}  {}\n{filter_line}",
+            "{}  {}",
             crate::truncate_ui_label(label, 14),
             self.range_label(options)
         )
+    }
+
+    /// The popup's two title lines: the choice's name and range, then the
+    /// filter or how to use it.
+    pub fn title(&self, label: &str, options: &[ControlOption]) -> String {
+        let filter_line = if self.filter.text().is_empty() {
+            "type to filter, scroll to browse".to_owned()
+        } else {
+            let (before, selected, after) = self.filter.display_parts();
+            if !selected.is_empty() {
+                format!("filter: {before}[{selected}]{after}")
+            } else if !after.is_empty() {
+                format!("filter: {before}|{after}")
+            } else {
+                format!("filter: {before}_")
+            }
+        };
+        format!("{}\n{filter_line}", self.heading(label, options))
     }
 }
 
@@ -497,6 +534,66 @@ pub struct ComboRowLabel(pub ComboRow);
 /// A popup: its rect places the tooltip.
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ComboPopup(pub ComboSource);
+
+/// Parts of a combobox popup's live filter line toggled by whether filter text
+/// is present.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ComboFilterPart {
+    Prefix(ComboSource),
+    Placeholder(ComboSource),
+}
+
+/// Spawns the clipped, scrollable filter row shared by both menu and
+/// control-panel combobox popups so cursor movement and selection highlight
+/// are always visible.
+pub(crate) fn spawn_combo_filter_row(
+    popup: &mut ChildSpawnerCommands,
+    source: ComboSource,
+    prefix_style: impl Bundle,
+    value_style: impl Bundle,
+    placeholder_style: impl Bundle,
+) {
+    popup
+        .spawn(Node {
+            width: Val::Percent(100.0),
+            height: Val::Px(18.0),
+            padding: UiRect::horizontal(Val::Px(4.0)),
+            margin: UiRect::bottom(Val::Px(3.0)),
+            align_items: AlignItems::Center,
+            overflow: Overflow::clip(),
+            ..default()
+        })
+        .with_children(|row| {
+            row.spawn((
+                Text::new("filter: "),
+                prefix_style,
+                TextLayout::new_with_no_wrap(),
+                Node {
+                    display: Display::None,
+                    flex_shrink: 0.0,
+                    ..default()
+                },
+                ComboFilterPart::Prefix(source),
+            ));
+            spawn_text_field_viewport_with_extra(
+                row,
+                TextFieldBinding::ComboFilter(source),
+                (Text::default(), value_style),
+                |viewport| {
+                    viewport.spawn((
+                        Text::new("type to filter, scroll to browse"),
+                        placeholder_style,
+                        TextLayout::new_with_no_wrap(),
+                        Node {
+                            flex_shrink: 0.0,
+                            ..default()
+                        },
+                        ComboFilterPart::Placeholder(source),
+                    ));
+                },
+            );
+        });
+}
 
 /// A hidden single-line text holding every option label, one per line, so
 /// its laid-out width is the widest label's.
@@ -1104,6 +1201,11 @@ impl MenuCombobox {
         &self.list
     }
 
+    /// Mutable access to the filter and scroll.
+    pub(crate) fn list_mut(&mut self) -> &mut ComboList {
+        &mut self.list
+    }
+
     /// The option on visible row `row`, as the list stands now.
     pub fn row_option(&self, row: usize) -> Option<&ControlOption> {
         self.list.row(&self.choices.options, row)
@@ -1145,6 +1247,12 @@ impl MenuCombobox {
     /// Scrolls the list.
     pub fn scroll(&mut self, rows: i32) {
         self.list.scroll(rows, &self.choices.options);
+    }
+
+    /// The popup's heading line.
+    pub fn heading_text(&self) -> String {
+        self.list
+            .heading(&self.choices.title, &self.choices.options)
     }
 
     /// The popup's two title lines.
@@ -1206,11 +1314,18 @@ pub(crate) fn spawn_menu_combobox(parent: &mut ChildSpawnerCommands) {
                 Text::default(),
                 MenuText::new(TextRole::Label, MenuInk::SECONDARY),
                 Node {
-                    margin: UiRect::new(Val::Px(4.0), Val::Px(4.0), Val::Px(2.0), Val::Px(4.0)),
+                    margin: UiRect::new(Val::Px(4.0), Val::Px(4.0), Val::Px(2.0), Val::Px(1.0)),
                     ..default()
                 },
                 ViewerUiText::MenuComboTitle,
             ));
+            spawn_combo_filter_row(
+                popup,
+                ComboSource::Menu,
+                MenuText::new(TextRole::Label, MenuInk::SECONDARY),
+                MenuText::new(TextRole::Label, MenuInk::PRIMARY),
+                MenuText::new(TextRole::Label, MenuInk::SECONDARY),
+            );
             popup.spawn(option_measure((
                 MenuText::font_only(TextRole::Control),
                 ComboSource::Menu,
@@ -1240,7 +1355,7 @@ pub(crate) fn spawn_menu_combobox(parent: &mut ChildSpawnerCommands) {
 #[allow(clippy::too_many_arguments)]
 pub fn handle_menu_combobox_input(
     mut combo: ResMut<MenuCombobox>,
-    mut keyboard: MessageReader<KeyboardInput>,
+    mut text_input: TextShortcutInput,
     mut wheel: MessageReader<MouseWheel>,
     mouse: Option<Res<ButtonInput<MouseButton>>>,
     windows: Query<&Window, With<PrimaryWindow>>,
@@ -1249,8 +1364,9 @@ pub fn handle_menu_combobox_input(
     scrims: Query<&Interaction, With<ComboScrim>>,
     mut accumulated: Local<f32>,
 ) {
-    if !combo.is_open() {
-        keyboard.clear();
+    let events = text_input.drain_events();
+    if !combo.is_open() || text_input.capturing_binding() {
+        text_input.observe_inactive(&events);
         wheel.clear();
         *accumulated = 0.0;
         return;
@@ -1279,24 +1395,16 @@ pub fn handle_menu_combobox_input(
     };
     if clicked && (on_scrim || beside) {
         combo.close();
-        keyboard.clear();
+        text_input.observe_inactive(&events);
         wheel.clear();
         *accumulated = 0.0;
         return;
     }
-    for event in keyboard.read() {
-        if !event.state.is_pressed() {
-            continue;
-        }
-        match &event.logical_key {
-            Key::Character(characters) => {
-                for character in characters.chars().filter(|c| !c.is_control()) {
-                    combo.push_char(character);
-                }
-            }
-            Key::Space => combo.push_char(' '),
-            Key::Backspace => combo.pop_char(),
-            _ => {}
+    for event in &events {
+        if let TextKeyOutcome::Edited { text_changed: true } =
+            text_input.dispatch(combo.list.filter_buffer_mut(), event)
+        {
+            combo.list.reset_scroll();
         }
     }
     for event in wheel.read() {
@@ -1491,7 +1599,7 @@ pub fn update_menu_combobox(
     }
     for (kind, mut text) in &mut texts {
         let value = match *kind {
-            ViewerUiText::MenuComboTitle => combo.title_text(),
+            ViewerUiText::MenuComboTitle => combo.heading_text(),
             ViewerUiText::MenuComboOption(row) => combo
                 .row_option(row)
                 .map(|option| option.label.clone())
@@ -2361,7 +2469,7 @@ mod menu_combo_tests {
     fn combo_app() -> App {
         let mut app = App::new();
         app.add_plugins(MinimalPlugins)
-            .add_message::<KeyboardInput>()
+            .add_message::<bevy::input::keyboard::KeyboardInput>()
             .add_message::<MouseWheel>()
             .init_resource::<ButtonInput<MouseButton>>()
             .init_resource::<MenuCombobox>()

@@ -30,32 +30,53 @@ const EXPAND_ARROW_DURATION_SECS: f32 = 0.15;
 
 impl Plugin for HudFramePlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(
-            PostUpdate,
-            (
-                fit_dock,
-                (sync_caps, fit_drawers).chain(),
-                sync_readout,
-                (sync_expand_arrows, animate_expand_arrows).chain(),
-                crate::control_panel::animate_dropdown_option_marquee,
-                crate::session_hud::fit_session_popover,
-                (crate::session_hud::style_viewer_notices, style_ink).chain(),
+        app.init_non_send_resource::<crate::text_edit::TextClipboard>()
+            .add_systems(
+                PostUpdate,
+                (
+                    fit_dock,
+                    (sync_caps, fit_drawers).chain(),
+                    sync_readout,
+                    (sync_expand_arrows, animate_expand_arrows).chain(),
+                    crate::control_panel::animate_dropdown_option_marquee,
+                    crate::session_hud::fit_session_popover,
+                    (crate::session_hud::style_viewer_notices, style_ink).chain(),
+                )
+                    .before(HudLayoutSystems)
+                    .before(UiSystems::Prepare),
             )
-                .before(HudLayoutSystems)
-                .before(UiSystems::Prepare),
-        )
-        .add_systems(
-            Update,
-            (
-                crate::session_hud::scroll_session_tasks,
-                // After this frame's typing and before anything takes the
-                // submits it queues.
-                crate::tick_control_text_idle
-                    .run_if(resource_exists::<ControlPanelState>)
-                    .after(crate::handle_control_keyboard)
-                    .before(crate::rebuild_control_widgets),
-            ),
-        );
+            .add_systems(
+                PostUpdate,
+                (
+                    crate::text_field_view::sync_text_field_views
+                        .in_set(HudLayoutSystems)
+                        .before(UiSystems::Prepare),
+                    crate::text_field_view::sync_text_field_scroll.after(UiSystems::PostLayout),
+                ),
+            )
+            .add_systems(
+                Update,
+                (
+                    crate::session_hud::scroll_session_tasks,
+                    // After this frame's typing and before anything takes the
+                    // submits it queues.
+                    crate::tick_control_text_idle
+                        .run_if(resource_exists::<ControlPanelState>)
+                        .after(crate::handle_control_keyboard)
+                        .before(crate::rebuild_control_widgets),
+                    // Runs after every text-box button handler so a click that
+                    // focuses a field also places the caret and tracks double-clicks.
+                    crate::text_field_view::handle_text_field_pointer
+                        .after(crate::handle_control_buttons)
+                        .after(crate::handle_search_buttons)
+                        .after(crate::handle_window_picker_buttons)
+                        .after(crate::handle_start_menu_buttons)
+                        .after(crate::handle_controls_sheet_buttons)
+                        .after(crate::plugins_panel::handle_plugins_buttons)
+                        .after(crate::plugin_surfaces::handle_plugin_ui_interactions)
+                        .after(crate::choice_control::handle_menu_combobox_input),
+                ),
+            );
     }
 }
 

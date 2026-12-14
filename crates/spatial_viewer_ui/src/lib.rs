@@ -33,7 +33,9 @@ pub use session_hud::{handle_session_hud_buttons, update_session_hud, SessionHud
 mod search_panel;
 mod selection_box;
 mod sources_panel;
+mod text_edit;
 mod text_entry;
+mod text_field_view;
 mod windows_page;
 
 pub use animations_panel::{
@@ -113,9 +115,14 @@ pub use sources_panel::{
     apply_source_typing, describe_source, local_folder_entry, local_folder_path, SourcesForm,
     SourcesRequest, LOCAL_FS_PATH_KEY, LOCAL_FS_PLUGIN_ID, SOURCE_FIELD_ROWS, SOURCE_ROWS,
 };
+pub use text_edit::{TextClipboard, TextEditBuffer};
 pub use text_entry::{
     handle_text_entry_keyboard, update_rename_prompt, ActivePluginTextInput, PluginTextEntryBox,
     RenamePromptPart, TextEntry, TextEntryBox, TextEntryTarget, MAX_PLUGIN_SURFACE_CHARS,
+};
+pub use text_field_view::{
+    handle_text_field_pointer, sync_text_field_scroll, sync_text_field_views, TextFieldBinding,
+    TextFieldCaret, TextFieldSelectedSpan, TextFieldSuffixSpan, TextFieldText, TextFieldViewport,
 };
 pub use windows_page::{
     handle_window_picker_buttons, update_window_picker_button_colors, update_window_picker_panels,

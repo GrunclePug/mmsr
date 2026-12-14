@@ -8,11 +8,11 @@
 //! escape handling), and so does a press anywhere outside the box it is
 //! typed into ([`TextEntryBox`]). Ctrl+V pastes the clipboard's text.
 
-use bevy::input::keyboard::{Key, KeyboardFocusLost, KeyboardInput};
 use bevy::prelude::*;
 use bevy::ui::FocusPolicy;
 
-use crate::Modifier;
+use crate::text_edit::{TextEditBuffer, TextKeyOutcome, TextShortcutInput};
+use crate::text_field_view::{spawn_text_field_viewport, TextFieldBinding};
 
 /// Enough for any name or filter; addresses get [`MAX_LONG_CHARS`].
 const MAX_CHARS: usize = 80;
@@ -111,9 +111,7 @@ pub struct TextEntryBox(pub TextEntryTarget);
 #[derive(Resource, Default)]
 pub struct TextEntry {
     editing: Option<TextEntryTarget>,
-    multiline: bool,
-    max_chars_override: Option<usize>,
-    text: String,
+    buffer: TextEditBuffer,
     submitted: Option<(TextEntryTarget, String)>,
 }
 
@@ -121,9 +119,7 @@ impl TextEntry {
     /// Starts editing `initial` for `target`, replacing any other edit.
     pub fn begin(&mut self, target: TextEntryTarget, initial: &str) {
         self.editing = Some(target);
-        self.multiline = false;
-        self.max_chars_override = None;
-        self.text = initial.chars().take(target.max_chars()).collect();
+        self.buffer.reset(initial, target.max_chars(), false);
     }
 
     /// Starts editing `initial` for `target` with a tighter character cap
@@ -131,26 +127,19 @@ impl TextEntry {
     pub fn begin_with_limit(&mut self, target: TextEntryTarget, initial: &str, max_chars: usize) {
         let limit = max_chars.clamp(1, target.max_chars());
         self.editing = Some(target);
-        self.multiline = false;
-        self.max_chars_override = Some(limit);
-        self.text = initial.chars().take(limit).collect();
+        self.buffer.reset(initial, limit, false);
     }
 
     /// Allows line breaks from paste or Shift+Enter; Enter commits the field.
     pub(crate) fn begin_multiline(&mut self, target: TextEntryTarget, initial: &str) {
-        self.begin(target, initial);
-        self.multiline = true;
+        self.editing = Some(target);
+        self.buffer.reset(initial, target.max_chars(), true);
     }
 
     /// Ends the edit without submitting it.
     pub fn cancel(&mut self) {
         self.editing = None;
-        self.max_chars_override = None;
-    }
-
-    fn active_limit(&self, target: TextEntryTarget) -> usize {
-        self.max_chars_override
-            .map_or(target.max_chars(), |limit| limit.min(target.max_chars()))
+        self.buffer.clear();
     }
 
     pub fn is_active(&self) -> bool {
@@ -163,7 +152,22 @@ impl TextEntry {
 
     /// The text being typed for `target`, while it is being edited.
     pub fn text(&self, target: TextEntryTarget) -> Option<&str> {
-        (self.editing == Some(target)).then_some(self.text.as_str())
+        (self.editing == Some(target)).then_some(self.buffer.text())
+    }
+
+    /// The root-span prefix text for `target`, while it is being edited.
+    pub(crate) fn before_text(&self, target: TextEntryTarget) -> Option<&str> {
+        (self.editing == Some(target)).then_some(self.buffer.before_part())
+    }
+
+    /// The active [`TextEditBuffer`] if `target` is currently being edited.
+    pub fn buffer_for(&self, target: TextEntryTarget) -> Option<&TextEditBuffer> {
+        (self.editing == Some(target)).then_some(&self.buffer)
+    }
+
+    /// Mutable access to the active [`TextEditBuffer`] if `target` is being edited.
+    pub fn buffer_for_mut(&mut self, target: TextEntryTarget) -> Option<&mut TextEditBuffer> {
+        (self.editing == Some(target)).then_some(&mut self.buffer)
     }
 
     /// What Enter submitted for `target` since this was last called.
@@ -178,39 +182,23 @@ impl TextEntry {
         None
     }
 
+    #[cfg(test)]
     fn push(&mut self, character: char) {
-        let Some(target) = self.editing else {
-            return;
-        };
-        if self.text.chars().count() < self.active_limit(target) {
-            self.text.push(character);
+        if self.editing.is_some() {
+            self.buffer.insert_char(character);
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn paste(&mut self, text: &str) {
-        let Some(target) = self.editing else {
-            return;
-        };
-        let remaining = self
-            .active_limit(target)
-            .saturating_sub(self.text.chars().count());
-        let text = if self.multiline {
-            text
-        } else {
-            text.lines().next().unwrap_or_default().trim()
-        };
-        self.text.extend(
-            text.chars()
-                .filter(|character| {
-                    !character.is_control() || (self.multiline && *character == '\n')
-                })
-                .take(remaining),
-        );
+        if self.editing.is_some() {
+            self.buffer.paste(text);
+        }
     }
 
     fn enter(&mut self, shift_held: bool) {
-        if self.multiline && shift_held {
-            self.push('\n');
+        if self.buffer.multiline() && shift_held {
+            self.buffer.insert_char('\n');
         } else {
             self.submit();
         }
@@ -221,11 +209,11 @@ impl TextEntry {
             return;
         };
         if target.submits() {
-            self.submitted = Some((target, self.text.clone()));
+            self.submitted = Some((target, self.buffer.text().to_owned()));
         }
         if target.ends_on_submit() {
             self.editing = None;
-            self.max_chars_override = None;
+            self.buffer.clear();
         }
     }
 
@@ -235,30 +223,23 @@ impl TextEntry {
     }
 }
 
-/// Types into the edit in progress, and ends it when a press lands outside
-/// its box.
-///
-/// Ctrl is followed through the key events themselves, as every other key
-/// here is: whether it is held is read from its presses and releases even
-/// between edits, and forgotten when the window loses the keyboard.
-#[allow(clippy::too_many_arguments)]
+/// Types into the edit in progress using [`ControlBindings`] for all text
+/// editing shortcuts, and ends the edit when a press lands outside its box.
 pub fn handle_text_entry_keyboard(
     mut entry: ResMut<TextEntry>,
     mut active_plugin: Option<ResMut<ActivePluginTextInput>>,
-    mut keyboard_events: MessageReader<KeyboardInput>,
-    mut focus_lost: MessageReader<KeyboardFocusLost>,
-    mut control_held: Local<bool>,
+    mut text_input: TextShortcutInput,
     mouse_buttons: Res<ButtonInput<MouseButton>>,
-    keys: Res<ButtonInput<KeyCode>>,
     boxes: Query<(&Interaction, &TextEntryBox)>,
     plugin_boxes: Query<(&Interaction, &PluginTextEntryBox)>,
 ) {
-    if focus_lost.read().count() > 0 {
-        *control_held = false;
+    let events = text_input.drain_events();
+    if text_input.capturing_binding() {
+        text_input.observe_inactive(&events);
+        return;
     }
-    let events: Vec<&KeyboardInput> = keyboard_events.read().collect();
     let Some(editing) = entry.editing else {
-        follow_control(&events, &mut control_held);
+        text_input.observe_inactive(&events);
         return;
     };
     let pressed = [MouseButton::Left, MouseButton::Right]
@@ -289,58 +270,19 @@ pub fn handle_text_entry_keyboard(
                 owner.0 = None;
             }
         }
-        follow_control(&events, &mut control_held);
+        text_input.observe_inactive(&events);
         return;
     }
-    for event in events {
-        if event.logical_key == Key::Control {
-            *control_held = event.state.is_pressed();
+    for event in &events {
+        if entry.editing.is_none() {
+            text_input.observe_one(event);
             continue;
         }
-        if !event.state.is_pressed() {
-            continue;
-        }
-        // A held Ctrl turns letters into shortcuts; only paste is one here.
-        if *control_held {
-            if is_letter(&event.logical_key, "v") {
-                match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.get_text()) {
-                    Ok(text) => entry.paste(&text),
-                    Err(error) => warn!("Could not paste: {error}"),
-                }
-            }
-            continue;
-        }
-        match &event.logical_key {
-            Key::Character(characters) => {
-                for character in characters
-                    .chars()
-                    .filter(|character| !character.is_control())
-                {
-                    entry.push(character);
-                }
-            }
-            Key::Space => entry.push(' '),
-            Key::Backspace => {
-                entry.text.pop();
-            }
-            Key::Enter => entry.enter(keys.any_pressed(Modifier::Shift.keys())),
-            _ => {}
+        match text_input.dispatch(&mut entry.buffer, event) {
+            TextKeyOutcome::Enter { shift } => entry.enter(shift),
+            TextKeyOutcome::Edited { .. } | TextKeyOutcome::Tab | TextKeyOutcome::Ignored => {}
         }
     }
-}
-
-/// Keeps track of Ctrl through events that type nothing.
-fn follow_control(events: &[&KeyboardInput], control_held: &mut bool) {
-    for event in events {
-        if event.logical_key == Key::Control {
-            *control_held = event.state.is_pressed();
-        }
-    }
-}
-
-/// Whether `key` is the letter `letter` (lowercase), in either case.
-fn is_letter(key: &Key, letter: &str) -> bool {
-    matches!(key, Key::Character(characters) if characters.eq_ignore_ascii_case(letter))
 }
 
 /// The rename prompt's parts.
@@ -391,6 +333,7 @@ pub(crate) fn spawn_rename_prompt(parent: &mut ChildSpawnerCommands) {
                         min_height: Val::Px(30.0),
                         padding: UiRect::horizontal(Val::Px(8.0)),
                         align_items: AlignItems::Center,
+                        overflow: Overflow::clip(),
                         border: UiRect::all(Val::Px(1.0)),
                         border_radius: BorderRadius::all(Val::Px(6.0)),
                         ..default()
@@ -398,15 +341,21 @@ pub(crate) fn spawn_rename_prompt(parent: &mut ChildSpawnerCommands) {
                     BorderColor::all(Color::srgb(0.22, 0.68, 1.0)),
                     BackgroundColor(Color::srgba(0.06, 0.07, 0.09, 0.95)),
                 ))
-                .with_child((
-                    Text::new(""),
-                    TextFont {
-                        font_size: 13.0,
-                        ..default()
-                    },
-                    TextColor(Color::srgb(0.94, 0.96, 0.98)),
-                    RenamePromptPart::Text,
-                ));
+                .with_children(|well| {
+                    spawn_text_field_viewport(
+                        well,
+                        TextFieldBinding::Entry(TextEntryTarget::FolderName),
+                        (
+                            Text::new(""),
+                            TextFont {
+                                font_size: 13.0,
+                                ..default()
+                            },
+                            TextColor(Color::srgb(0.94, 0.96, 0.98)),
+                            RenamePromptPart::Text,
+                        ),
+                    );
+                });
             prompt.spawn((
                 Text::new("Enter to save, Esc to cancel. Empty restores the default name."),
                 TextFont {
@@ -423,7 +372,7 @@ pub fn update_rename_prompt(
     mut panels: Query<(&mut Node, &RenamePromptPart)>,
     mut texts: Query<(&mut Text, &RenamePromptPart)>,
 ) {
-    let text = entry.text(TextEntryTarget::FolderName);
+    let text = entry.before_text(TextEntryTarget::FolderName);
     for (mut node, part) in &mut panels {
         if *part == RenamePromptPart::Panel {
             node.display = crate::display_if(text.is_some());
@@ -433,11 +382,9 @@ pub fn update_rename_prompt(
         return;
     };
     for (mut shown, part) in &mut texts {
-        if *part == RenamePromptPart::Text {
-            let with_caret = format!("{text}|");
-            if **shown != with_caret {
-                **shown = with_caret;
-            }
+        if *part == RenamePromptPart::Text && shown.0 != text {
+            shown.0.clear();
+            shown.0.push_str(text);
         }
     }
 }
@@ -445,6 +392,7 @@ pub fn update_rename_prompt(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bevy::input::keyboard::{KeyboardFocusLost, KeyboardInput};
 
     #[test]
     fn a_folder_name_ends_on_submit_and_search_keeps_editing() {

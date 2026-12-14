@@ -36,6 +36,7 @@ use crate::text_entry::{
     ActivePluginTextInput, PluginTextEntryBox, TextEntry, TextEntryBox, TextEntryTarget,
     MAX_PLUGIN_SURFACE_CHARS,
 };
+use crate::text_field_view::{spawn_text_field_viewport, TextFieldBinding};
 use crate::{
     cursor_fraction, display_if, set_field, HudVisibility, PauseMenuState, UiInputCapture,
     ViewerUiPanel, PLUGIN_HUD_Z_INDEX,
@@ -2485,9 +2486,9 @@ pub fn sync_active_plugin_text_display(
     }
 
     if let Some((module_key, node_id)) = live_owner {
-        if let Some(live_text) = text_entry
+        if let Some(before) = text_entry
             .as_deref()
-            .and_then(|entry| entry.text(TextEntryTarget::PluginSurface))
+            .and_then(|entry| entry.before_text(TextEntryTarget::PluginSurface))
         {
             if let Some(record) = runtime
                 .panels
@@ -2496,9 +2497,9 @@ pub fn sync_active_plugin_text_display(
             {
                 if let NodePartEntities::TextInput { text, .. } = record.parts {
                     if let Ok((mut t, mut c)) = texts_q.get_mut(text) {
-                        let shown = format!("{live_text}|");
-                        if t.0 != shown {
-                            t.0 = shown;
+                        if t.0 != before {
+                            t.0.clear();
+                            t.0.push_str(before);
                         }
                         let ink = resolve_tone_color(
                             PluginUiTone::Primary,
@@ -3414,13 +3415,18 @@ fn spawn_widget_node(
                     },
                 ))
                 .with_children(|well| {
-                    text_entity = well
-                        .spawn((
+                    text_entity = spawn_text_field_viewport(
+                        well,
+                        TextFieldBinding::PluginSurface {
+                            module_key: module_key.to_owned(),
+                            node_id: node.id.clone(),
+                        },
+                        (
                             Text::new(shown_text),
                             fonts.text_font(theme, TextRole::Mono),
                             TextColor(ui_color(ink)),
-                        ))
-                        .id();
+                        ),
+                    );
                 })
                 .id();
             records.insert(
@@ -5293,13 +5299,14 @@ mod tests {
             Val::Px(READOUT_WIDTH - 20.0)
         );
 
-        // Live typing renders `<draft>|` into the TextInput node and restores on cancel.
+        // Live typing renders `<draft>` into the TextInput node (caret renders
+        // in the viewport bar) and restores on cancel.
         *app.world_mut().get_mut::<Interaction>(inp_btn).unwrap() = Interaction::Pressed;
         app.update();
         app.world_mut().resource_mut::<TextEntry>().paste("x");
         *app.world_mut().get_mut::<Interaction>(inp_btn).unwrap() = Interaction::None;
         app.update();
-        assert_eq!(app.world().get::<Text>(inp_text).unwrap().0, "x|");
+        assert_eq!(app.world().get::<Text>(inp_text).unwrap().0, "x");
 
         // Patch layout gap, canvas surface_id/interactive, BiDi-only TextInput value, and theme.
         app.world_mut().resource_mut::<TextEntry>().cancel();

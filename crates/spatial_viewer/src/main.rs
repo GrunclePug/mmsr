@@ -3357,6 +3357,10 @@ mod tests {
         initialize(&mut world, handle_axis_gizmo_clicks);
         initialize(&mut world, release_slider_drag);
         initialize(&mut world, handle_text_entry_keyboard);
+        initialize(&mut world, handle_control_keyboard);
+        initialize(&mut world, spatial_viewer_ui::handle_text_field_pointer);
+        initialize(&mut world, spatial_viewer_ui::sync_text_field_views);
+        initialize(&mut world, spatial_viewer_ui::sync_text_field_scroll);
         initialize(&mut world, update_typing_focus);
         initialize(&mut world, spatial_viewer_ui::handle_search_buttons);
         initialize(&mut world, apply_search_typing);

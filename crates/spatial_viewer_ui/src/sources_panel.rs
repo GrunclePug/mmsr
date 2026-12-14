@@ -33,6 +33,7 @@ use crate::menu_style::{
 };
 use crate::plugins_panel::{config_fields, field_text, stepped, ConfigField, FieldKind};
 use crate::text_entry::{TextEntry, TextEntryBox, TextEntryTarget};
+use crate::text_field_view::{spawn_text_field_viewport, TextFieldBinding};
 use crate::{
     display_if, truncate_path_label, StartMenuState, Step, ViewerUiButton, ViewerUiPanel,
     ViewerUiText,
@@ -132,6 +133,10 @@ impl SourcesForm {
 
     pub fn connected(&self) -> bool {
         self.connected
+    }
+
+    pub(crate) fn editing_field_index(&self) -> Option<usize> {
+        self.editing_field
     }
 
     /// A request is out, or the schemas are not known yet.
@@ -739,6 +744,8 @@ fn spawn_source_field(parent: &mut ChildSpawnerCommands, field_index: usize) {
             row.spawn(Node {
                 align_items: AlignItems::Center,
                 column_gap: Val::Px(4.0),
+                min_width: Val::Px(0.0),
+                flex_shrink: 1.0,
                 ..default()
             })
             .with_children(|controls| {
@@ -747,7 +754,9 @@ fn spawn_source_field(parent: &mut ChildSpawnerCommands, field_index: usize) {
                         Button,
                         Node {
                             display: Display::None,
-                            min_width: Val::Px(180.0),
+                            width: Val::Px(200.0),
+                            min_width: Val::Px(140.0),
+                            flex_shrink: 1.0,
                             min_height: Val::Px(SMALL_KEY_HEIGHT),
                             padding: UiRect::horizontal(Val::Px(10.0)),
                             align_items: AlignItems::Center,
@@ -759,11 +768,17 @@ fn spawn_source_field(parent: &mut ChildSpawnerCommands, field_index: usize) {
                         TextEntryBox(TextEntryTarget::SourceField),
                         ViewerUiPanel::SourceFieldPart(field_index, FieldPart::Well),
                     ))
-                    .with_child((
-                        Text::default(),
-                        MenuText::new(TextRole::Mono, MenuInk::PRIMARY),
-                        ViewerUiText::SourceFieldValue(field_index),
-                    ));
+                    .with_children(|well| {
+                        spawn_text_field_viewport(
+                            well,
+                            TextFieldBinding::SourceField(field_index),
+                            (
+                                Text::default(),
+                                MenuText::new(TextRole::Mono, MenuInk::PRIMARY),
+                                ViewerUiText::SourceFieldValue(field_index),
+                            ),
+                        );
+                    });
                 controls
                     .spawn((
                         Node {
@@ -857,6 +872,11 @@ pub(crate) fn handle_source_press(
 }
 
 fn begin_text_edit(form: &mut SourcesForm, text_entry: &mut TextEntry, index: usize) {
+    if form.editing_field == Some(index)
+        && text_entry.editing() == Some(TextEntryTarget::SourceField)
+    {
+        return;
+    }
     let visible = form.visible_fields();
     let Some(field) = visible
         .get(index)
@@ -960,14 +980,9 @@ pub(crate) fn source_form_text(
             let visible = form.visible_fields();
             match visible.get(index) {
                 Some(field) if form.editing_field == Some(index) => {
-                    match text_entry.text(TextEntryTarget::SourceField) {
-                        Some(typed) => {
-                            format!("{}|", truncate_path_label(typed, VALUE_CHARS))
-                        }
-                        None => truncate_path_label(
-                            &field_text(field, &form.effective(field)),
-                            VALUE_CHARS,
-                        ),
+                    match text_entry.before_text(TextEntryTarget::SourceField) {
+                        Some(before) => before.to_owned(),
+                        None => field_text(field, &form.effective(field)),
                     }
                 }
                 Some(field) if field_form(field) == FieldForm::Choice(ChoiceForm::Unavailable) => {
@@ -977,6 +992,8 @@ pub(crate) fn source_form_text(
                     let text = field_text(field, &form.effective(field));
                     if text.is_empty() && field.kind == FieldKind::Text {
                         "Click, then type or paste".to_owned()
+                    } else if field.kind == FieldKind::Text {
+                        text
                     } else {
                         truncate_path_label(&text, VALUE_CHARS)
                     }

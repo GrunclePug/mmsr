@@ -175,4 +175,29 @@ mod tests {
             spatial_viewer_ui::HoldMode::Toggle
         );
     }
+
+    #[test]
+    fn rebound_text_editing_shortcuts_round_trip_through_saved_controls() {
+        let mut bindings = ControlBindings::default();
+        let fit = bindings.slots(Action::FitSelection)[0];
+        let double_click = bindings.slots(Action::TextSelectWord)[0];
+        assert_eq!(
+            double_click.and_then(Chord::to_saved).as_deref(),
+            Some("Double+MouseLeft")
+        );
+        bindings.set_slot(Action::TextCopy, 1, fit).unwrap();
+        bindings.set_slot(Action::TextSelectWord, 0, None).unwrap();
+        bindings
+            .set_slot(Action::TextSelectWord, 1, double_click)
+            .unwrap();
+
+        let saved = SavedControls::of(&bindings);
+        assert_eq!(
+            saved.bindings["TextSelectWord"],
+            vec![None, Some("Double+MouseLeft".to_owned())]
+        );
+        let json = serde_json::to_string(&saved).unwrap();
+        let read: SavedControls = serde_json::from_str(&json).unwrap();
+        assert_eq!(read.bindings(), bindings);
+    }
 }
