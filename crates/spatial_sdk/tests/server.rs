@@ -169,6 +169,7 @@ mod unix {
                 uses_query: false,
                 error: None,
                 summary: String::new(),
+                display_identity: String::new(),
             })
         }
         fn enumerate(

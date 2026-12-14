@@ -213,6 +213,8 @@ impl Baseline {
 
 pub(crate) struct Fitted {
     pub id: u64,
+    #[cfg(unix)]
+    pca_digest: Option<[u8; 32]>,
     frame: Arc<PcaFrame>,
     /// Cohort in layout space (aligned via `aligner` when `balance_media` is true).
     pub cohort: Cohort,
@@ -291,9 +293,13 @@ impl AxisCalibration {
 #[derive(Clone)]
 struct CachedEmbeddingFrame {
     #[cfg(unix)]
+    pca_digest: Option<[u8; 32]>,
+    #[cfg(unix)]
     aligner: Option<Arc<ModalityAligner>>,
     #[cfg(unix)]
     sampler: String,
+    #[cfg(unix)]
+    target_catalog: Arc<target::PinnedCatalog>,
     #[cfg(unix)]
     owned: Arc<Vec<(u64, Arc<Vector>, MediaKind)>>,
     #[cfg(unix)]
@@ -1534,8 +1540,24 @@ fn project(
         );
         #[cfg(unix)]
         {
+            frame.pca_digest = fit.as_ref().and_then(|fit| fit.pca_digest);
             frame.aligner = active_aligner.cloned();
             frame.owned = Arc::new(owned);
+            frame.target_catalog = Arc::new(target::PinnedCatalog {
+                manifold_project: backend.fits_manifolds,
+                manifold_2d: backend.fits_manifolds_2d,
+                catalog: params.catalog_id.clone(),
+                paths: search_paths
+                    .into_iter()
+                    .map(|(id, (path, _))| (id, path.path))
+                    .collect(),
+                align_modalities: controls.balance_media
+                    && runtime
+                        .daemon
+                        .offer()
+                        .capabilities
+                        .is_some_and(|c| c.modality_alignment),
+            });
             frame.cache_native_geometry(&calibration, native_poles);
         }
         frame.manifold = manifold.clone();
@@ -1931,6 +1953,15 @@ impl Fitted {
         )?;
         Ok(Self {
             id,
+            // PCA uses the vectors directly and never looks items up by path.
+            #[cfg(unix)]
+            pca_digest: (raw_items.len() <= crate::manifold::TARGET_COHORT_LIMIT).then(|| {
+                crate::manifold::cohort_digest(
+                    raw_items
+                        .iter()
+                        .map(|(id, v)| (*id, None, v.as_ref(), fitted_kinds[id])),
+                )
+            }),
             frame: Arc::new(frame),
             cohort,
             kinds: fitted_kinds,
@@ -2735,9 +2766,18 @@ fn build_cached_embedding_frame(
 
     CachedEmbeddingFrame {
         #[cfg(unix)]
+        pca_digest: None,
+        #[cfg(unix)]
         aligner: None,
         #[cfg(unix)]
-        sampler: controls.sampler.label().into(),
+        sampler: if !controls.shows_manifold && controls.blank_axes().next().is_some() {
+            crate::panel::Sampler::Pca.label()
+        } else {
+            controls.sampler.label()
+        }
+        .into(),
+        #[cfg(unix)]
+        target_catalog: Default::default(),
         #[cfg(unix)]
         owned: Arc::default(),
         #[cfg(unix)]

@@ -287,6 +287,21 @@ impl ApprovalIntent {
         }
     }
 }
+/// A failure that trying again cannot change.
+#[derive(Debug)]
+pub(super) struct Terminal(&'static str);
+impl std::fmt::Display for Terminal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for Terminal {}
+
+pub(super) struct Approved {
+    pub decision: ReviewDecision,
+    /// Saved by this request to this destination, not by an earlier one.
+    pub fresh: bool,
+}
 impl Discovery {
     pub(super) fn intent(&self, id: &str) -> PathBuf {
         self.root.join("intents").join(format!("{id}.json"))
@@ -314,7 +329,7 @@ impl Discovery {
         intent.phase = ApprovalPhase::Indexed;
         save(&path, &intent)?;
         save(&self.provenance(id), &intent)?;
-        self.clear(&intent.item)?;
+        self.clear(&mut self.review_index.lock().unwrap(), &intent.item)?;
         fs::remove_file(&path)?;
         sync_dir(path.parent().unwrap())?;
         Ok(intent.decision())
@@ -404,34 +419,87 @@ impl Discovery {
         }
         Ok(())
     }
+    pub(super) fn saved_decision(&self, id: &str) -> Result<Option<ReviewDecision>> {
+        let path = self.provenance(id);
+        if !path.try_exists()? {
+            return Ok(None);
+        }
+        Ok(Some(load::<ApprovalIntent>(&path)?.decision()))
+    }
     pub fn approve(&self, sessions: &Sessions, req: ApproveRequest) -> Result<ReviewDecision> {
-        ensure!(
-            valid_digest(&req.digest) && !req.request_id.is_empty(),
-            "Invalid approval"
-        );
-        let root = PathBuf::from(&req.destination_id);
-        let lock = self.candidate_lock(&req.digest);
+        ensure!(!req.request_id.is_empty(), "Invalid approval");
+        Ok(self
+            .approve_one(
+                sessions,
+                &req.session_id,
+                &req.digest,
+                Path::new(&req.destination_id),
+                &req.request_id,
+            )?
+            .decision)
+    }
+    pub(super) fn approve_one(
+        &self,
+        sessions: &Sessions,
+        session: &str,
+        id: &str,
+        root: &Path,
+        request_id: &str,
+    ) -> Result<Approved> {
+        if !valid_digest(id) {
+            return Err(Terminal("Invalid digest").into());
+        }
+        let lock = self.candidate_lock(id);
         let _guard = lock.lock().unwrap();
-        let ctx = sessions.discovery_context(&req.session_id)?;
-        ensure!(ctx.roots.contains(&root), "Unknown destination");
-        let index = |r: &Path, p: &Path, identity| {
-            sessions.index_discovery(&req.session_id, r, p, identity, Box::new(|| Ok(())))
-        };
-        let path = self.intent(&req.digest);
+        let ctx = sessions.discovery_context(session)?;
+        ensure!(
+            ctx.roots.iter().any(|known| known == root),
+            "Unknown destination"
+        );
+        let path = self.intent(id);
         if path.try_exists()? {
-            self.reconcile(&path, &ctx.roots, index)?;
+            self.reconcile(&path, &ctx.roots, |r, p, identity| {
+                sessions.index_discovery(session, r, p, identity, Box::new(|| Ok(())))
+            })?;
             ensure!(!path.try_exists()?, "Approval pending for another root");
         }
-        let provenance = self.provenance(&req.digest);
+        self.save_to(id, root, request_id, |r, p, id, publish| {
+            sessions.index_discovery(session, r, p, id, publish)
+        })
+    }
+    fn save_to(
+        &self,
+        id: &str,
+        root: &Path,
+        request_id: &str,
+        index: impl FnOnce(&Path, &Path, DirIdentity, Publish) -> Result<()>,
+    ) -> Result<Approved> {
+        let provenance = self.provenance(id);
         if provenance.try_exists()? {
-            return Ok(load::<ApprovalIntent>(&provenance)?.decision());
+            let saved: ApprovalIntent = load(&provenance)?;
+            return Ok(Approved {
+                fresh: saved.request_id == request_id && saved.root == root,
+                decision: saved.decision(),
+            });
         }
-        self.promote(
-            self.item(&req.digest)?,
-            root,
-            req.request_id,
-            |r, p, id, publish| sessions.index_discovery(&req.session_id, r, p, id, publish),
-        )
+        let item = self
+            .review_index
+            .lock()
+            .unwrap()
+            .pending
+            .get(id)
+            .cloned()
+            .ok_or(Terminal(staging::NOT_STAGED))?;
+        let decision = self.promote(item, root.to_owned(), request_id.to_owned(), index)?;
+        Ok(Approved {
+            decision,
+            fresh: true,
+        })
+    }
+    /// Approves without a catalog session.
+    #[cfg(test)]
+    pub(super) fn approve_into(&self, root: &Path, id: &str, request_id: &str) -> Result<Approved> {
+        self.save_to(id, root, request_id, |_, _, _, publish| publish())
     }
     fn promote(
         &self,
@@ -452,33 +520,29 @@ impl Discovery {
             item,
             request_id,
         };
-        save(&path, &intent)?;
-        let staged = Directory::open(&self.root.join("pending"))?.file(&intent.name, false)?;
-        let bytes = staging::read_original(staged)?;
-        ensure!(digest(&bytes) == intent.item.digest, "Staged bytes changed");
-        let mut prepared = dir.prepare(&intent.temp)?;
-        intent.prepared = Some(fs_watch::file_identity(&prepared.file)?);
-        save(&path, &intent)?;
-        prepared.file.write_all(&bytes)?;
-        prepared.file.sync_all()?;
-        drop(bytes);
-        use std::io::Seek;
-        prepared.file.rewind()?;
-        let mut hash = Sha256::new();
-        let mut buf = [0; 16384];
-        loop {
-            let n = prepared.file.read(&mut buf)?;
-            if n == 0 {
-                break;
+        {
+            // A batch discard reads intents under this lock, so an image is
+            // either claimed here first or already held.
+            let index = self.decide()?;
+            if !index.is_visible(&intent.item.digest) {
+                return Err(Terminal(staging::NOT_STAGED).into());
             }
-            hash.update(&buf[..n]);
+            save(&path, &intent)?;
         }
-        ensure!(
-            hex::encode(hash.finalize()) == intent.item.digest,
-            "Prepared file changed"
-        );
-        intent.phase = ApprovalPhase::Prepared;
-        save(&path, &intent)?;
+        let prepared = match self.copy_staged(&dir, &path, &mut intent) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                // Nothing is visible yet. Leave the image free for another
+                // decision.
+                #[cfg(windows)]
+                if intent.prepared.is_some() {
+                    let _ = dir.remove(&intent.temp);
+                }
+                fs::remove_file(&path)?;
+                sync_dir(path.parent().unwrap())?;
+                return Err(error);
+            }
+        };
         let name = intent.name.clone();
         if let Err(error) = index(
             &intent.root,
@@ -503,11 +567,56 @@ impl Discovery {
         }
         self.finish(intent, |_, _, _| Ok(()))
     }
+    /// Copies the staged original to an unpublished file in the destination.
+    fn copy_staged(
+        &self,
+        dir: &Directory,
+        path: &Path,
+        intent: &mut ApprovalIntent,
+    ) -> Result<Prepared> {
+        let staged = Directory::open(&self.root.join("pending"))
+            .and_then(|dir| dir.file(&intent.name, false))
+            .map_err(|error| {
+                if staging::is_missing(&error) {
+                    Terminal(staging::NOT_STAGED).into()
+                } else {
+                    error
+                }
+            })?;
+        let bytes = staging::read_original(staged)?;
+        if digest(&bytes) != intent.item.digest {
+            return Err(Terminal("Staged bytes changed").into());
+        }
+        let mut prepared = dir.prepare(&intent.temp)?;
+        intent.prepared = Some(fs_watch::file_identity(&prepared.file)?);
+        save(path, intent)?;
+        prepared.file.write_all(&bytes)?;
+        prepared.file.sync_all()?;
+        drop(bytes);
+        use std::io::Seek;
+        prepared.file.rewind()?;
+        let mut hash = Sha256::new();
+        let mut buf = [0; 16384];
+        loop {
+            let n = prepared.file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hash.update(&buf[..n]);
+        }
+        ensure!(
+            hex::encode(hash.finalize()) == intent.item.digest,
+            "Prepared file changed"
+        );
+        intent.phase = ApprovalPhase::Prepared;
+        save(path, intent)?;
+        Ok(prepared)
+    }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn fixture() -> (tempfile::TempDir, Discovery, ApprovalIntent, Vec<u8>) {
+    fn fixture() -> (tempfile::TempDir, Arc<Discovery>, ApprovalIntent, Vec<u8>) {
         let scratch = tempfile::tempdir().unwrap();
         let state = scratch.path().join("state");
         fs::create_dir_all(&state).unwrap();

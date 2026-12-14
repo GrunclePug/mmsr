@@ -5,9 +5,10 @@
 
 pub use content::PLUGIN_CAPABILITY_SEMANTIC_TARGET as CAPABILITY_SEMANTIC_TARGET;
 pub use spatial_api::{
-    CandidateScore, DirectionStatus, ScoreCandidateInput, TargetAxes, TargetClose,
-    TargetDirectionSpec, TargetNeighbor, TargetOpen, TargetOpenParams, TargetRecipe, TargetRunRef,
-    TargetScore, TargetSessionInfo, TargetSet, TargetStateSummary, TargetUpdateAxes,
+    CandidateScore, DirectionStatus, DisplayCoord, FitProgress, SamplerOption, SamplerState,
+    ScoreCandidateInput, TargetAxes, TargetClose, TargetDirectionSpec, TargetDisplay, TargetFit,
+    TargetNeighbor, TargetOpen, TargetOpenParams, TargetRecipe, TargetRunRef, TargetScore,
+    TargetSessionInfo, TargetSet, TargetStateSummary, TargetUpdateAxes,
 };
 pub mod content;
 pub mod framing;

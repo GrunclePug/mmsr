@@ -2096,6 +2096,14 @@ impl Actor {
                 match call.reply {
                     Reply::Hello => match result.and_then(decode::<PluginHelloResult>) {
                         Ok(hello) if hello.protocol_version == PROTOCOL_VERSION => {
+                            let crawler = hello.capabilities.iter().any(|capability| {
+                                capability
+                                    == spatial_plugin_protocol::PLUGIN_CAPABILITY_IMAGE_CRAWLER
+                            });
+                            let data = &self.registry.plugins[id].data_dir;
+                            if let Err(error) = crate::discovery::mark_crawler(data, crawler) {
+                                eprintln!("Cannot remember crawler capability of {id}: {error}");
+                            }
                             if let Some(active) = self.active(id) {
                                 active.capabilities = hello.capabilities.into_iter().collect();
                             }

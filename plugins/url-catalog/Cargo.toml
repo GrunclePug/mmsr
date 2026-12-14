@@ -25,4 +25,5 @@ spatial_api = { path = "../../crates/spatial_api" }
 spatial_plugin_protocol = { path = "../../crates/spatial_plugin_protocol" }
 spatial_sdk = { path = "../../crates/spatial_sdk" }
 tempfile = "3.27.0"
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "time"] }
 url_catalog = { path = "../../crates/url_catalog" }

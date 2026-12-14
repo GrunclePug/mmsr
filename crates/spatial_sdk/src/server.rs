@@ -647,6 +647,9 @@ impl PluginServer {
                 cancel,
                 params(input)?,
             )?),
+            TARGET_FIT => {
+                value(handler(&self.target, method)?.target_fit(ctx, cancel, params(input)?)?)
+            }
             TARGET_SET => {
                 value(handler(&self.target, method)?.target_set(ctx, cancel, params(input)?)?)
             }

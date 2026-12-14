@@ -76,6 +76,33 @@ pub(crate) fn barycentric_with_temperature<'a>(
     Some(sum.map(|coordinate| coordinate / total))
 }
 
+#[cfg(unix)]
+pub(crate) const TARGET_COHORT_LIMIT: usize = 4096;
+
+/// Both callers supply ascending item ids. Hash the actual f32 vectors, not
+/// file metadata, so re-embedding an unchanged path invalidates reuse.
+#[cfg(unix)]
+pub(crate) fn cohort_digest<'a>(
+    items: impl IntoIterator<Item = (u64, Option<&'a str>, &'a Vector, MediaKind)>,
+) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    let mut bytes = Vec::new();
+    for (id, path, vector, kind) in items {
+        hash.update(id.to_le_bytes());
+        hash.update([kind as u8]);
+        for value in [path.unwrap_or_default(), &vector.space.id] {
+            hash.update((value.len() as u64).to_le_bytes());
+            hash.update(value.as_bytes());
+        }
+        bytes.clear();
+        bytes.extend(vector.values.iter().flat_map(|x| x.to_le_bytes()));
+        hash.update((bytes.len() as u64).to_le_bytes());
+        hash.update(&bytes);
+    }
+    hash.finalize().into()
+}
+
 type Placement = (Arc<Vector>, [f64; 3]);
 
 struct Anchor {
@@ -90,6 +117,8 @@ struct Anchor {
 /// A fitted layout with the vectors it was fitted on.
 pub(crate) struct Manifold {
     pub id: u64,
+    #[cfg(unix)]
+    pub cohort_digest: Option<[u8; 32]>,
     anchors: Vec<Anchor>,
     by_path: HashMap<String, usize>,
     /// Frozen modality alignment fitted on the exact anchor set when the daemon
@@ -149,6 +178,8 @@ impl Manifold {
         }
         Ok(Self {
             id,
+            #[cfg(unix)]
+            cohort_digest: None,
             anchors,
             by_path,
             aligner,
@@ -172,7 +203,7 @@ impl Manifold {
     }
 
     /// The fitted position of an item, unless its raw file vector changed since the fit.
-    fn fitted(&self, path: &str, raw_vector: &Arc<Vector>) -> Option<[f64; 3]> {
+    pub(crate) fn fitted(&self, path: &str, raw_vector: &Arc<Vector>) -> Option<[f64; 3]> {
         let anchor = &self.anchors[*self.by_path.get(path)?];
         (Arc::ptr_eq(&anchor.raw, raw_vector) || anchor.raw.values == raw_vector.values)
             .then_some(anchor.position)
@@ -345,6 +376,18 @@ pub(crate) struct Manifolds {
 }
 
 impl Manifolds {
+    #[cfg(unix)]
+    pub fn exact(
+        &self,
+        key: &ManifoldKey,
+        count: usize,
+        digest: [u8; 32],
+    ) -> Option<Arc<Manifold>> {
+        let (requested, fit) = self.entries.iter().find(|e| e.key == *key)?.fit.as_ref()?;
+        (requested.count == count && fit.len() == count && fit.cohort_digest == Some(digest))
+            .then(|| fit.clone())
+    }
+
     /// Takes in a finished fit and starts the next one when it is due.
     ///
     /// `run` receives the ID of the new fit, and must send its outcome from

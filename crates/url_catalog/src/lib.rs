@@ -18,7 +18,7 @@
 
 mod cookies;
 mod download;
-pub use html::{gallery_originals, gallery_originals_page};
+pub use html::{gallery_page, GalleryPage};
 mod html;
 mod page_source;
 pub use page_source::USER_AGENT;

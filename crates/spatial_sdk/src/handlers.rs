@@ -78,6 +78,14 @@ pub trait SemanticTargetHandler: Send + Sync + 'static {
         cancel: &CancelToken,
         params: TargetUpdateAxes,
     ) -> Result<TargetSessionInfo>;
+    fn target_fit(
+        &self,
+        _ctx: &PluginContext,
+        _cancel: &CancelToken,
+        _params: TargetFit,
+    ) -> Result<TargetSessionInfo> {
+        unsupported(methods::TARGET_FIT)
+    }
     fn target_set(
         &self,
         ctx: &PluginContext,

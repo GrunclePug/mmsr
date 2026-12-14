@@ -385,6 +385,7 @@ impl Fitter<'_> {
                     let daemon = Arc::clone(&self.runtime.daemon);
                     let mix = self.mix.clone();
                     let params = params.clone();
+                    let ids: Vec<_> = self.cohort.iter().map(|(id, _)| *id).collect();
                     let cohort: Vec<_> = self
                         .cohort
                         .iter()
@@ -414,13 +415,25 @@ impl Fitter<'_> {
                                 align_modalities,
                             )
                             .and_then(|fitted| {
-                                Manifold::new(
+                                let mut fit = Manifold::new(
                                     id,
                                     &cohort,
                                     fitted.paths,
                                     fitted.coords,
                                     align_modalities,
-                                )
+                                )?;
+                                if ids.len() == fit.len()
+                                    && ids.len() <= crate::manifold::TARGET_COHORT_LIMIT
+                                {
+                                    fit.cohort_digest = Some(crate::manifold::cohort_digest(
+                                        ids.into_iter().zip(&cohort).map(
+                                            |(id, (path, vector, kind))| {
+                                                (id, Some(path.as_str()), vector.as_ref(), *kind)
+                                            },
+                                        ),
+                                    ));
+                                }
+                                Ok(fit)
                             })
                             .map_err(|error| FitFailure {
                                 is_passing: is_retryable(&error),

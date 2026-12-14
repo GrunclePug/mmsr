@@ -253,16 +253,22 @@ fn link_previews(document: &Html, base: &Url, page_url: &Url) -> (Vec<LinkPrevie
     (previews, claimed)
 }
 
-/// Reads every link of `html`, resolved against `page_url` (or the page's
-/// own `<base>`).
-pub(crate) fn page_links(html: &str, page_url: &Url) -> PageLinks {
-    let document = Html::parse_document(html);
-    let base = document
+/// The address a page's relative links resolve against: its own `<base>`,
+/// else where it was read from.
+fn document_base(document: &Html, page_url: &Url) -> Url {
+    document
         .select(&selector("base[href]"))
         .next()
         .and_then(|element| element.value().attr("href"))
         .and_then(|href| page_url.join(href).ok())
-        .unwrap_or_else(|| page_url.clone());
+        .unwrap_or_else(|| page_url.clone())
+}
+
+/// Reads every link of `html`, resolved against `page_url` (or the page's
+/// own `<base>`).
+pub(crate) fn page_links(html: &str, page_url: &Url) -> PageLinks {
+    let document = Html::parse_document(html);
+    let base = document_base(&document, page_url);
     let (previews, claimed) = link_previews(&document, &base, page_url);
     let mut collector = Collector {
         claimed,
@@ -506,22 +512,39 @@ mod tests {
     }
 }
 
-/// Extract originals from a bounded page without invoking catalog traversal.
-pub fn gallery_originals(html: &str, base: &Url, limit: usize) -> Vec<Url> {
-    gallery_originals_page(html, base, 0, limit.min(500))
+/// The largest page read, which also bounds the text of the addresses taken
+/// from it: a long `<base>` would otherwise multiply a page's short links.
+const MAX_GALLERY_BYTES: usize = 4 << 20;
+const MAX_ADDRESS_BYTES: usize = 8192;
+
+/// What an anonymous gallery crawl reads from one page.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GalleryPage {
+    /// The largest known version of every image, in page order without repeats.
+    pub originals: Vec<Url>,
+    /// The page that continues this one.
+    pub next: Option<Url>,
 }
 
-/// A bounded window of unique gallery links, including one look-ahead link
-/// when requested so a crawler can resume within a large HTML document.
-pub fn gallery_originals_page(html: &str, base: &Url, offset: usize, limit: usize) -> Vec<Url> {
-    if html.len() > 4 * 1024 * 1024 {
-        return vec![];
+/// Reads the images of a gallery page and the link to the page after it,
+/// without invoking catalog traversal.
+pub fn gallery_page(html: &str, page_url: &Url) -> GalleryPage {
+    if html.len() > MAX_GALLERY_BYTES {
+        return GalleryPage::default();
     }
     let document = Html::parse_document(html);
-    let selector = Selector::parse("a[href],img,picture source").unwrap();
+    let base = document_base(&document, page_url);
+    GalleryPage {
+        originals: gallery_originals(&document, &base),
+        next: next_page(&document, &base, page_url),
+    }
+}
+
+fn gallery_originals(document: &Html, base: &Url) -> Vec<Url> {
     let mut seen = HashSet::new();
+    let mut total = 0;
     document
-        .select(&selector)
+        .select(&selector("a[href],img,picture source"))
         .filter_map(|el| {
             let attr = |k| el.value().attr(k);
             if el.value().name() == "a" {
@@ -553,27 +576,339 @@ pub fn gallery_originals_page(html: &str, base: &Url, offset: usize, limit: usiz
             .filter(|s| !is_vector_image(s))
             .find_map(|s| resolve(base, s))
         })
-        .filter(|url| url.as_str().len() <= 8192 && seen.insert(url.clone()))
-        .skip(offset)
-        .take(limit.min(501))
+        .filter(|url| url.as_str().len() <= MAX_ADDRESS_BYTES && seen.insert(url.clone()))
+        .take_while(|url| {
+            total += url.as_str().len();
+            total <= MAX_GALLERY_BYTES
+        })
         .collect()
 }
 
-#[test]
-fn discovery_gallery_prefers_originals_and_limits_output() {
-    let base = Url::parse("https://example.org/gallery/").unwrap();
-    let gallery = (0..502)
-        .map(|i| format!("<img src='/{i}.png'>"))
-        .collect::<String>();
-    let page = gallery_originals_page(&gallery, &base, 500, 501);
-    assert_eq!(page.len(), 2);
-    assert_eq!(page[0].path(), "/500.png");
-    let html = r#"<a href="full.png"><img src="thumb.png"></a>
+/// What sites write on the link to the following page, once reduced to its
+/// lowercase words.
+const NEXT_LABELS: [&str; 8] = [
+    "next",
+    "next page",
+    "go to next page",
+    "next posts",
+    "older",
+    "older posts",
+    "older entries",
+    "load more",
+];
+/// Classes of that link or of the element around it.
+const NEXT_CLASSES: [&str; 9] = [
+    "next",
+    "next-page",
+    "next_page",
+    "nextpage",
+    "page-next",
+    "pager-next",
+    "pager__item--next",
+    "pagination-next",
+    "pagination__next",
+];
+/// Query fields that number the pages of a listing.
+const PAGE_FIELDS: [&str; 7] = ["page", "p", "pg", "paged", "pageno", "pagenum", "pn"];
+
+/// The same-site link that continues `page_url`: what the page declares with
+/// `rel="next"`, else the pagination link most clearly meant as the next one.
+fn next_page(document: &Html, base: &Url, page_url: &Url) -> Option<Url> {
+    let mut current = page_url.clone();
+    current.set_fragment(None);
+    document
+        .select(&selector("link[rel][href], a[href]"))
+        .filter(|element| !is_disabled(*element))
+        .filter_map(|element| {
+            let target = resolve(base, element.value().attr("href")?)?;
+            let follows = target != current
+                && target.as_str().len() <= MAX_ADDRESS_BYTES
+                && link_kind(&target) == LinkKind::Page
+                && same_site(&current, &target)
+                && safe_to_follow(&target);
+            let rank = follows.then(|| next_link_rank(element, &target, &current))??;
+            Some((rank, target))
+        })
+        // The first of equally ranked links wins, in page order.
+        .min_by_key(|(rank, _)| *rank)
+        .map(|(_, target)| target)
+}
+
+/// How clearly `element` is the link to the next page, the clearest first.
+fn next_link_rank(element: ElementRef, target: &Url, current: &Url) -> Option<u8> {
+    let attributes = element.value();
+    let declared = attributes.attr("rel").is_some_and(|rel| {
+        rel.split_ascii_whitespace()
+            .any(|token| token.eq_ignore_ascii_case("next"))
+    });
+    if attributes.name() == "link" {
+        return declared.then_some(0);
+    }
+    if declared {
+        return Some(1);
+    }
+
+    let text = element.text().collect::<String>();
+    let text = text.trim();
+    let labels: Vec<String> = ["aria-label", "title", "alt"]
+        .into_iter()
+        .filter_map(|name| attributes.attr(name))
+        .chain(
+            element
+                .descendants()
+                .filter_map(ElementRef::wrap)
+                .filter_map(|inner| inner.value().attr("alt")),
+        )
+        .chain([text])
+        .map(label_words)
+        .collect();
+    if labels
+        .iter()
+        .any(|label| NEXT_LABELS.contains(&label.as_str()))
+    {
+        return Some(2);
+    }
+    if with_parent(element).any(|element| has_class(element, &NEXT_CLASSES)) {
+        return Some(3);
+    }
+    if is_numbered_successor(text, target, current) {
+        return Some(5);
+    }
+    // Sites also draw "last page" and "previous" as arrows, and say so in a label.
+    let points_elsewhere = labels.iter().any(|label| {
+        label
+            .split(' ')
+            .any(|word| matches!(word, "last" | "first" | "previous" | "prev"))
+    });
+    match text {
+        _ if points_elsewhere => None,
+        "›" | "→" | "❯" | ">" => Some(4),
+        "»" | ">>" => Some(6),
+        _ => None,
+    }
+}
+
+/// The lowercase words of a label, without the arrows and counts around them.
+fn label_words(label: &str) -> String {
+    label
+        .to_lowercase()
+        .split(|character: char| !character.is_alphabetic())
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn with_parent(element: ElementRef<'_>) -> impl Iterator<Item = ElementRef<'_>> {
+    std::iter::once(element).chain(element.parent().and_then(ElementRef::wrap))
+}
+
+fn has_class(element: ElementRef, names: &[&str]) -> bool {
+    element
+        .value()
+        .classes()
+        .any(|class| names.iter().any(|name| name.eq_ignore_ascii_case(class)))
+}
+
+/// Whether a pagination control is drawn but leads nowhere, as on the last page.
+fn is_disabled(element: ElementRef) -> bool {
+    with_parent(element).any(|element| {
+        element.value().attr("aria-disabled") == Some("true") || has_class(element, &["disabled"])
+    })
+}
+
+/// Whether a link reading `text` opens the page numbered one after `current`,
+/// the rest of the address being the same. A listing's addresses count from
+/// zero or from one, and its first page is often left unnumbered.
+fn is_numbered_successor(text: &str, target: &Url, current: &Url) -> bool {
+    let Ok(shown) = text.parse::<u64>() else {
+        return false;
+    };
+    let (listing, Some(number)) = split_page_number(target) else {
+        return false;
+    };
+    let (current_listing, current_number) = split_page_number(current);
+    listing == current_listing
+        && (shown == number || number.checked_add(1) == Some(shown))
+        && match current_number {
+            Some(current) => current.checked_add(1) == Some(number),
+            None => shown == 2,
+        }
+}
+
+/// The path segments and query fields of `url` without its page number, and
+/// that number.
+fn split_page_number(url: &Url) -> (Vec<String>, Option<u64>) {
+    let mut number = None;
+    let mut listing: Vec<String> = Vec::new();
+    for segment in url.path().split('/').filter(|segment| !segment.is_empty()) {
+        if listing.last().is_some_and(|last| last == "page") {
+            if let Ok(page) = segment.parse() {
+                listing.pop();
+                number = Some(page);
+                continue;
+            }
+        }
+        listing.push(segment.to_owned());
+    }
+    for (name, value) in url.query_pairs() {
+        match value.parse() {
+            Ok(page) if PAGE_FIELDS.contains(&name.as_ref()) => number = Some(page),
+            // A path segment never holds a question mark, so fields stay apart.
+            _ => listing.push(format!("?{name}={value}")),
+        }
+    }
+    (listing, number)
+}
+
+#[cfg(test)]
+mod gallery_tests {
+    use super::*;
+
+    const PAGE: &str = "https://example.org/gallery/";
+
+    fn next_of(html: &str, page: &str) -> Option<String> {
+        gallery_page(html, &Url::parse(page).unwrap())
+            .next
+            .map(String::from)
+    }
+
+    #[test]
+    fn prefers_originals_and_keeps_every_image() {
+        let base = Url::parse(PAGE).unwrap();
+        let gallery = (0..502)
+            .map(|i| format!("<img src='/{i}.png'>"))
+            .collect::<String>();
+        let page = gallery_page(&gallery, &base);
+        assert_eq!(page.originals.len(), 502);
+        assert_eq!(page.originals[501].path(), "/501.png");
+        assert_eq!(page.next, None);
+        let html = r#"<a href="full.png"><img src="thumb.png"></a>
  <img src="thumb.jpg" data-original="/big.jpg" srcset="small.jpg 1x">
  <img data-lazy-src="lazy.webp" src="placeholder.png">
  <img srcset="small.png 200w, large.png 1200w"><img src="more.png">"#;
-    assert_eq!(
-        gallery_originals(html, &base, 4),
-        ["full.png", "/big.jpg", "lazy.webp", "large.png"].map(|s| base.join(s).unwrap())
-    );
+        assert_eq!(
+            gallery_page(html, &base).originals,
+            ["full.png", "/big.jpg", "lazy.webp", "large.png", "more.png"]
+                .map(|s| base.join(s).unwrap())
+        );
+    }
+
+    #[test]
+    fn a_long_base_cannot_multiply_the_addresses_of_a_page() {
+        let html = format!(
+            "<base href='/{}/'>{}",
+            "a".repeat(8000),
+            (0..2000)
+                .map(|i| format!("<img src='{i}.png'>"))
+                .collect::<String>()
+        );
+        let page = gallery_page(&html, &Url::parse(PAGE).unwrap());
+        let total: usize = page.originals.iter().map(|url| url.as_str().len()).sum();
+        assert!(!page.originals.is_empty() && total <= MAX_GALLERY_BYTES);
+    }
+
+    #[test]
+    fn finds_the_next_page_however_the_site_marks_it() {
+        for (html, expected) in [
+            (r#"<link rel="next" href="?page=2">"#, "?page=2"),
+            (r#"<link rel="prefetch NEXT" href="/g/2#top">"#, "/g/2"),
+            (r#"<a rel="nofollow next" href="/g/2">more</a>"#, "/g/2"),
+            (r#"<a href="/g/2">Next &raquo;</a>"#, "/g/2"),
+            (
+                r#"<a href="/g/2" aria-label="Next page"><svg/></a>"#,
+                "/g/2",
+            ),
+            (r#"<a href="/g/2"><img alt="Next" src="a.svg"></a>"#, "/g/2"),
+            (
+                r#"<li class="pager-next"><a href="/g/2">+</a></li>"#,
+                "/g/2",
+            ),
+            (r#"<a href="/g/2">&rsaquo;</a>"#, "/g/2"),
+            (r#"<base href="/b/"><a rel="next" href="2">x</a>"#, "/b/2"),
+            // A declared link outranks an earlier, less certain one.
+            (
+                r#"<a class="next" href="/slide">x</a><link rel="next" href="/g/2">"#,
+                "/g/2",
+            ),
+            // The last page, also drawn as an arrow, is not the next one.
+            (
+                r#"<a href="?pid=99" alt="last page">&rsaquo;</a><a href="?pid=42" alt="next">&gt;</a>"#,
+                "?pid=42",
+            ),
+            (
+                r#"<a href="?page=2">2</a><a href="?page=3">3</a><a href="?page=9">&raquo;</a>"#,
+                "?page=2",
+            ),
+        ] {
+            let base = Url::parse(PAGE).unwrap();
+            assert_eq!(
+                next_of(html, PAGE),
+                Some(base.join(expected).unwrap().into()),
+                "{html}"
+            );
+        }
+    }
+
+    #[test]
+    fn numbered_links_continue_the_same_listing() {
+        let links = r#"<a href="/g?q=a&page=1">1</a><a href="/g?q=a&page=3">3</a>
+            <a href="/other?q=a&page=3">3</a><a href="/g?q=b&page=3">3</a>
+            <a href="/g?q=a&page=4">4</a>"#;
+        assert_eq!(
+            next_of(links, "https://example.org/g?q=a&page=2").as_deref(),
+            Some("https://example.org/g?q=a&page=3")
+        );
+        // Counting from zero: the link reading 2 opens page=1.
+        assert_eq!(
+            next_of(
+                r#"<a href="/g?page=2">3</a><a href="/g?page=1">2</a>"#,
+                "https://example.org/g"
+            )
+            .as_deref(),
+            Some("https://example.org/g?page=1")
+        );
+        assert_eq!(
+            next_of(
+                r#"<a href="/g/page/4/">4</a>"#,
+                "https://example.org/g/page/3"
+            )
+            .as_deref(),
+            Some("https://example.org/g/page/4/")
+        );
+        // A neighbouring post is not a page of this listing.
+        assert_eq!(
+            next_of(
+                r#"<a href="/?p=124">A day out</a><a href="/?p=124">7</a>"#,
+                "https://example.org/?p=123"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn never_follows_unsafe_foreign_or_inert_next_links() {
+        for html in [
+            r#"<a rel="next" href="https://elsewhere.example/2">Next</a>"#,
+            r#"<a rel="next" href="/logout?page=2">Next</a>"#,
+            r#"<a rel="next" href="javascript:go(2)">Next</a>"#,
+            r##"<a class="next" href="#">Next</a>"##,
+            r#"<a rel="next" href="/gallery/">Next</a>"#,
+            r#"<a rel="next" href="/photo.jpg">Next</a>"#,
+            r#"<li class="next disabled"><a href="/g/2">Next</a></li>"#,
+            r#"<a href="/g/2" aria-disabled="true">Next</a>"#,
+            r#"<a href="/g/0">&lsaquo; Previous</a><a href="/about">About</a>"#,
+            r#"<link rel="prev" href="/g/0"><link rel="stylesheet" href="/next">"#,
+        ] {
+            assert_eq!(next_of(html, PAGE), None, "{html}");
+        }
+        // An unusable declaration does not hide a usable link.
+        assert_eq!(
+            next_of(
+                r#"<link rel="next" href="https://elsewhere.example/2"><a href="/g/2">Next</a>"#,
+                PAGE
+            )
+            .as_deref(),
+            Some("https://example.org/g/2")
+        );
+    }
 }

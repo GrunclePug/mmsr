@@ -1,4 +1,18 @@
 use super::*;
+use crawl::{Crawl, Fetch, Resolved};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+
+/// Pools listed at once and images fetched at once.
+const POOLS: usize = 4;
+const FETCHES: usize = 6;
+/// Candidates asked for per listing, small enough for every pool to hold a
+/// reservation at once. Longer pages continue for free.
+const LISTING: u32 = 100;
+const BATCH: usize = 8;
+/// How long a partial scoring batch waits for more images.
+const LINGER: Duration = Duration::from_millis(250);
+const KNOWN: &str = "Already reviewed or pending";
+
 #[derive(Clone)]
 pub(super) struct Plan {
     pub run: DiscoveryRun,
@@ -9,12 +23,24 @@ pub(super) struct Plan {
 pub(super) struct Runs {
     previews: std::collections::VecDeque<(String, Plan)>,
     finished: std::collections::VecDeque<(String, String)>,
-    jobs: BTreeMap<(String, String), DiscoveryJob>,
+    jobs: BTreeMap<(String, String), Job>,
+}
+enum Job {
+    Running(Arc<Crawl>),
+    Finished(DiscoveryJob),
+}
+impl Job {
+    fn progress(&self) -> DiscoveryJob {
+        match self {
+            Self::Running(crawl) => crawl.snapshot(false),
+            Self::Finished(job) => job.clone(),
+        }
+    }
 }
 impl Runs {
     fn finish(&mut self, key: (String, String), job: DiscoveryJob) {
         self.finished.push_back(key.clone());
-        self.jobs.insert(key, job);
+        self.jobs.insert(key, Job::Finished(job));
         if self.finished.len() > 32 {
             self.jobs.remove(&self.finished.pop_front().unwrap());
         }
@@ -29,82 +55,21 @@ impl Runs {
         self.jobs
             .iter()
             .filter(|((s, _), _)| s == id)
-            .map(|(_, job)| job.clone())
+            .map(|(_, job)| job.progress())
             .collect()
     }
 }
-struct Budget {
-    deadline: Instant,
-    remaining: CrawlBudget,
+struct Download {
+    pool: usize,
+    image: staging::Prepared,
 }
-impl Budget {
-    fn next(&self) -> Result<CrawlBudget> {
-        let millis = self
-            .deadline
-            .saturating_duration_since(Instant::now())
-            .as_millis() as u64;
-        ensure!(millis > 0, "Discovery timed out");
-        Ok(CrawlBudget {
-            millis,
-            ..self.remaining
-        })
-    }
-    fn debit(&mut self, job: &mut DiscoveryJob, usage: CrawlUsage) -> Result<()> {
-        let r = &mut self.remaining;
-        ensure!(
-            usage.pages <= r.pages && usage.candidates <= r.candidates && usage.bytes <= r.bytes,
-            "Crawler exceeded budget"
-        );
-        r.pages -= usage.pages;
-        r.candidates -= usage.candidates;
-        r.bytes -= usage.bytes;
-        job.usage.pages += usage.pages;
-        job.usage.candidates += usage.candidates;
-        job.usage.bytes += usage.bytes;
-        Ok(())
-    }
-}
-fn prepare_catalog(
-    info: CatalogInfo,
-    limit: Duration,
-    cancel: impl Fn() -> bool,
-    mut progress: impl FnMut(String),
-) -> Result<(CatalogHashes, Budget)> {
-    let catalog = info
-        .fingerprints
-        .compare(info.files, limit, cancel, |k, n| {
-            progress(format!("Comparing catalog images ({k}/{n})…"))
-        })?;
-    Ok((
-        catalog,
-        Budget {
-            deadline: Instant::now() + Duration::from_millis(CrawlBudget::default().millis),
-            remaining: Default::default(),
-        },
-    ))
+/// What every worker of one run shares.
+struct Run<'a> {
+    crawl: &'a Crawl,
+    plan: &'a Plan,
+    catalog: &'a CatalogHashes,
 }
 
-#[test]
-fn discovery_catalog_comparison_is_bounded_before_crawl_deadline() {
-    let info = CatalogInfo {
-        files: vec!["missing".into(); 100_000],
-        ..Default::default()
-    };
-    let mut messages = vec![];
-    let start = Instant::now();
-    let (catalog, budget) = prepare_catalog(
-        info,
-        Duration::from_millis(20),
-        || false,
-        |m| messages.push(m),
-    )
-    .unwrap();
-    assert!(messages[0].contains("Comparing catalog images (0/100000)"));
-    assert!(catalog.partial);
-    assert!(start.elapsed() < Duration::from_secs(2));
-    assert!(budget.deadline >= start + Duration::from_millis(CrawlBudget::default().millis + 15));
-    assert!(budget.next().unwrap().millis > 119_000);
-}
 impl Discovery {
     pub fn start(
         self: &Arc<Self>,
@@ -114,17 +79,18 @@ impl Discovery {
         let ctx = sessions.discovery_context(&req.session_id)?;
         ensure!(!req.request_id.is_empty(), "Missing request id");
         let key = (req.session_id.clone(), req.request_id);
-        let mut runs = self.runs.lock().unwrap();
-        if let Some(job) = runs.jobs.get(&key) {
-            return Ok(job.clone());
-        }
-        let plan = runs
-            .previews
-            .iter()
-            .find(|(id, p)| id == &req.preview_id && p.run.session_id == req.session_id)
-            .context("Preview again")?
-            .1
-            .clone();
+        let plan = {
+            let runs = self.runs.lock().unwrap();
+            if let Some(job) = runs.jobs.get(&key) {
+                return Ok(job.progress());
+            }
+            runs.previews
+                .iter()
+                .find(|(id, p)| id == &req.preview_id && p.run.session_id == req.session_id)
+                .context("Preview again")?
+                .1
+                .clone()
+        };
         ensure!(
             !plan.pools.is_empty() && plan.revision == self.revision()?,
             "Preview again"
@@ -143,6 +109,8 @@ impl Discovery {
                 );
             }
         }
+        // Acquire target lease and catalog files OUTSIDE `self.runs` so a
+        // second ranked start waiting on a scorer cannot block Cancel.
         let target = plan
             .run
             .target
@@ -150,403 +118,508 @@ impl Discovery {
             .map(|target| self.lease(&req.session_id, target))
             .transpose()?;
         let files = sessions.discovery_catalog(&req.session_id, None)?;
-        let task_id = format!("discovery:{}", self.supervisor.id());
-        let permit = self
-            .scheduler
-            .try_permit(ctx.session, &task_id, "Discover images", Lane::Source, 0)
-            .context("Discovery is busy")?;
-        let job = DiscoveryJob {
-            task_id,
-            usage: Default::default(),
-            staged: 0,
-            skipped: 0,
-            message: "Starting".into(),
-            finished: false,
-            error: None,
-        };
-        runs.jobs.insert(key.clone(), job.clone());
-        let service = self.clone();
-        let mut progress = job.clone();
-        std::thread::spawn(move || {
-            let update = |j: &DiscoveryJob| {
-                service
-                    .scheduler
-                    .progress(ctx.session, &j.task_id, j.usage.candidates.into(), 500);
-                service
-                    .runs
-                    .lock()
-                    .unwrap()
-                    .jobs
-                    .insert(key.clone(), j.clone());
-            };
-            let result =
-                service.execute(plan, &permit, &mut progress, update, target.as_ref(), files);
-            drop(target);
-            progress.finished = true;
-            if let Err(e) = result {
-                progress.error = Some(e.to_string());
-                service
-                    .scheduler
-                    .failed(ctx.session, &progress.task_id, e.to_string())
-            } else {
-                service.scheduler.finished(ctx.session, &progress.task_id)
+        let (crawl, job, permit) = {
+            let mut runs = self.runs.lock().unwrap();
+            if let Some(job) = runs.jobs.get(&key) {
+                return Ok(job.progress());
             }
-            service.runs.lock().unwrap().finish(key, progress);
+            ensure!(plan.revision == self.revision()?, "Preview again");
+            let task_id = format!("discovery:{}", self.supervisor.id());
+            let permit = self
+                .scheduler
+                .try_permit(ctx.session, &task_id, "Discover images", Lane::Source, 0)
+                .context("Discovery is busy")?;
+            let crawl = Arc::new(Crawl::new(
+                task_id,
+                CrawlBudget::default(),
+                permit.cancellation(),
+                plan.pools
+                    .iter()
+                    .map(|(_, entry, _)| entry.entry_id.clone()),
+            ));
+            let job = crawl.snapshot(false);
+            runs.jobs.insert(key.clone(), Job::Running(crawl.clone()));
+            (crawl, job, permit)
+        };
+        let service = self.clone();
+        std::thread::spawn(move || {
+            let _permit = permit;
+            if let Err(error) = service.execute(ctx.session, &crawl, &plan, target.as_ref(), files)
+            {
+                crawl.fail(&error);
+            }
+            drop(target);
+            let job = {
+                // Nobody may see the run between its final state and the end
+                // of its registration.
+                let mut runs = service.runs.lock().unwrap();
+                let job = crawl.finish();
+                runs.finish(key, job.clone());
+                job
+            };
+            match &job.error {
+                Some(error) => service
+                    .scheduler
+                    .failed(ctx.session, &job.task_id, error.clone()),
+                None => service.scheduler.finished(ctx.session, &job.task_id),
+            }
         });
         Ok(job)
     }
-    fn check_run(
-        &self,
-        permit: &Permit,
-        budget: &Budget,
-        entry: &SourceEntry,
-        provider: &Provider,
-    ) -> Result<()> {
-        ensure!(!permit.cancelled(), "Cancelled");
-        budget.next()?;
-        ensure!(
-            self.providers()?.get(&entry.plugin_id) == Some(provider),
-            "Crawler changed. Preview again."
-        );
-        Ok(())
+    /// Stops a search of this session. Once this returns true nothing more is
+    /// sent or staged and the search ends as cancelled. It returns false when
+    /// the search had already ended, and nothing for an unknown task.
+    pub fn cancel(&self, session: &str, task: &str) -> Option<bool> {
+        let crawl = {
+            let runs = self.runs.lock().unwrap();
+            runs.jobs
+                .iter()
+                .filter(|((owner, _), _)| owner == session)
+                .find_map(|(_, job)| match job {
+                    Job::Running(crawl) => (crawl.task_id == task).then(|| Ok(crawl.clone())),
+                    Job::Finished(job) => (job.task_id == task).then_some(Err(job.cancelled)),
+                })?
+        };
+        // The wait for a publisher must not hold up progress requests.
+        Some(crawl.map_or_else(|cancelled| cancelled, |crawl| crawl.cancel()))
     }
     fn execute(
         &self,
-        plan: Plan,
-        permit: &Permit,
-        job: &mut DiscoveryJob,
-        update: impl Fn(&DiscoveryJob),
+        session: u64,
+        crawl: &Crawl,
+        plan: &Plan,
         target: Option<&targets::Lease>,
         files: CatalogInfo,
     ) -> Result<()> {
-        let (catalog, mut budget) = prepare_catalog(
-            files,
-            Duration::from_secs(2),
-            || permit.cancelled(),
-            |message| {
-                job.message = message;
-                update(job);
-            },
-        )?;
-        job.message = if catalog.partial {
-            "Partial catalog comparison".into()
-        } else {
-            "Starting".into()
+        let catalog = prepare_catalog(crawl, files, Duration::from_secs(2))?;
+        let run = Run {
+            crawl,
+            plan,
+            catalog: &catalog,
         };
-        update(job);
-        for (label, entry, provider) in plan.pools {
-            let mut cursor = None;
-            while budget.remaining.pages > 0
-                && budget.remaining.candidates > 0
-                && budget.remaining.bytes > 0
-            {
-                if let Err(e) = self.review_index.lock().unwrap().capacity(1) {
-                    job.message = e.to_string();
-                    return Ok(());
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..POOLS.min(plan.pools.len()) {
+                scope.spawn(|| loop {
+                    let pool = next.fetch_add(1, Ordering::Relaxed);
+                    if pool >= plan.pools.len() {
+                        return;
+                    }
+                    let end = self.list(&run, pool, session).unwrap_or_else(|end| end);
+                    crawl.listed(pool, end);
+                });
+            }
+            let scoring = target.map(|target| {
+                let (tx, rx) = sync_channel(BATCH);
+                let run = &run;
+                scope.spawn(move || self.score(run, target, &rx));
+                tx
+            });
+            for _ in 0..FETCHES {
+                let (run, scoring) = (&run, scoring.clone());
+                scope.spawn(move || {
+                    while let Some(fetch) = crawl.next(|count, bytes| {
+                        self.review_index.lock().unwrap().capacity_for(count, bytes)
+                    }) {
+                        self.fetch(run, fetch, scoring.as_ref());
+                    }
+                });
+            }
+        });
+        Ok(())
+    }
+    /// Lists one pool page by page. Both variants carry why it ended.
+    fn list(&self, run: &Run, pool: usize, session: u64) -> Result<PoolEnd, PoolEnd> {
+        let crawl = run.crawl;
+        let (label, entry, provider) = &run.plan.pools[pool];
+        let skipped = |error: anyhow::Error| {
+            if let Some(end) = crawl.stopped() {
+                return end;
+            }
+            crawl.pool(pool, |progress| progress.skipped += 1);
+            crawl.say(format!("Pool {label} skipped: {error}"));
+            PoolEnd::Error(error.to_string())
+        };
+        let mut cursor: Option<String> = None;
+        // The cursor points into a page that was already paid for.
+        let mut continuation = false;
+        // That page is gone and must be paid for again, as the same page.
+        let mut reread = false;
+        loop {
+            if crawl.is_cut(pool) {
+                return Ok(PoolEnd::Done);
+            }
+            let room = self.review_index.lock().unwrap().capacity_for(1, 1);
+            match room {
+                Ok(true) => {}
+                Ok(false) => {
+                    crawl.fill();
+                    return Err(PoolEnd::QueueFull);
                 }
-                let page = self.rpc::<CrawlerEnumerateResult>(
-                    &entry.plugin_id,
-                    &provider,
-                    CRAWLER_ENUMERATE,
-                    &CrawlerEnumerateParams {
-                        pool: entry.clone(),
-                        query: plan.run.query.clone(),
-                        cursor,
-                        limit: budget.remaining.candidates,
-                        budget: budget.next()?,
-                        preview_only: false,
-                    },
-                    budget.deadline,
-                    Some(permit),
-                );
-                let page = match page.and_then(|mut page| {
-                    ensure!(
-                        page.candidates.len() <= budget.remaining.candidates as usize
-                            && page.usage.bytes <= MAX_PAGE_BYTES,
-                        "Invalid crawler page"
-                    );
-                    // Already reviewed URLs cost page bandwidth, but do not
-                    // consume the run's allowance for new image candidates.
+                Err(error) => {
+                    crawl.fail(&error);
+                    return Err(PoolEnd::Error(error.to_string()));
+                }
+            }
+            let reservation = crawl.reserve(CrawlUsage {
+                pages: u32::from(!continuation),
+                candidates: LISTING,
+                bytes: if continuation { 0 } else { MAX_PAGE_BYTES },
+            })?;
+            let grant = reservation.grant;
+            if !continuation && !reread {
+                crawl.pool(pool, |progress| progress.page += 1);
+            }
+            let reply = self.request::<CrawlerEnumerateResult>(
+                &entry.plugin_id,
+                provider,
+                CRAWLER_ENUMERATE,
+                &CrawlerEnumerateParams {
+                    pool: entry.clone(),
+                    query: run.plan.run.query.clone(),
+                    cursor: cursor.clone(),
+                    limit: grant.candidates,
+                    budget: reservation.budget(),
+                    preview_only: false,
+                },
+                crawl.deadline(),
+                Some(crawl),
+            );
+            let page = match reply {
+                Ok(mut page) => {
                     let count = page.candidates.len() as u32;
-                    page.candidates
-                        .retain(|candidate| !self.seen(&candidate.url));
+                    let malformed = page.next_is_continuation && page.next_cursor.is_none();
+                    let stuck = continuation
+                        && page.next_cursor.is_some()
+                        && (page.next_cursor == cursor
+                            || (page.next_is_continuation && count == 0));
+                    if malformed || stuck {
+                        // Malformed or stuck continuation: consume the full
+                        // reservation rather than refunding it.
+                        drop(reservation);
+                        self.scheduler.progress(
+                            session,
+                            &crawl.task_id,
+                            crawl.usage().candidates.into(),
+                            CrawlBudget::default().candidates.into(),
+                        );
+                        let message = if malformed {
+                            "Crawler returned a malformed continuation"
+                        } else {
+                            "Crawler repeated a page"
+                        };
+                        return Err(skipped(anyhow::anyhow!(message)));
+                    }
+                    let result = reservation.settle(CrawlUsage {
+                        pages: page.usage.pages.max(grant.pages),
+                        candidates: page.usage.candidates.max(count),
+                        bytes: page.usage.bytes,
+                    });
+                    self.scheduler.progress(
+                        session,
+                        &crawl.task_id,
+                        crawl.usage().candidates.into(),
+                        CrawlBudget::default().candidates.into(),
+                    );
+                    result.map_err(skipped)?;
+                    page.candidates.retain(|c| !self.seen(&c.url));
+                    crawl.claim(&mut page.candidates);
                     let known = count - page.candidates.len() as u32;
-                    job.skipped += known;
-                    if known > 0 && job.message == "Starting" {
-                        job.message = "Already reviewed or pending".into();
+                    crawl.pool(pool, |progress| {
+                        progress.pages_total = page.pages_total;
+                        progress.enumerated += count;
+                        progress.skipped += known;
+                    });
+                    if known > 0 {
+                        crawl.mention(KNOWN);
                     }
-                    budget.debit(
-                        job,
-                        CrawlUsage {
-                            pages: page.usage.pages.max(1),
-                            candidates: page.usage.candidates.max(count) - known,
-                            bytes: page.usage.bytes,
-                        },
-                    )?;
-                    Ok(page)
-                }) {
-                    Ok(page) => page,
-                    Err(e) => {
-                        self.check_run(permit, &budget, &entry, &provider)?;
-                        budget.debit(
-                            job,
-                            CrawlUsage {
-                                pages: 1,
-                                ..Default::default()
-                            },
-                        )?;
-                        job.skipped += 1;
-                        job.message = format!("Pool {label} skipped: {e}");
-                        update(job);
-                        break;
-                    }
-                };
-                update(job);
-                for chunk in page.candidates.chunks(8) {
-                    let mut batch: BTreeMap<String, staging::Prepared> = BTreeMap::new();
-                    let mut batch_bytes = 0u64;
-                    let mut queue_full = false;
-                    let mut abort: Option<anyhow::Error> = None;
-                    for candidate in chunk {
-                        if budget.remaining.bytes == 0 {
-                            break;
-                        }
-                        if !self
-                            .review_index
-                            .lock()
-                            .unwrap()
-                            .capacity_for(batch.len() + 1, batch_bytes.saturating_add(1))?
-                        {
-                            queue_full = true;
-                            break;
-                        }
-                        if self.seen(&candidate.url) {
-                            job.skipped += 1;
-                            job.message = "Already reviewed or pending".into();
-                            continue;
-                        }
-                        let result = (|| -> Result<Option<staging::Prepared>> {
-                            let transfer = staging::Transfer::new(&provider.data)?;
-                            let reply: CrawlerFetchResult = self.rpc(
-                                &entry.plugin_id,
-                                &provider,
-                                CRAWLER_FETCH,
-                                &CrawlerFetchParams {
-                                    transfer_id: transfer.id(),
-                                    pool: entry.clone(),
-                                    candidate: candidate.clone(),
-                                    variant: FetchVariant::Original,
-                                    budget: budget.next()?,
-                                },
-                                budget.deadline,
-                                Some(permit),
-                            )?;
-                            match reply {
-                                CrawlerFetchResult::Skipped { usage, reason } => {
-                                    budget.debit(job, usage)?;
-                                    anyhow::bail!("{reason}")
-                                }
-                                CrawlerFetchResult::Fetched {
-                                    artifact,
-                                    mut usage,
-                                } => {
-                                    let bytes = transfer.read(&artifact)?;
-                                    usage.bytes = usage.bytes.max(bytes.len() as u64);
-                                    budget.debit(job, usage)?;
-                                    self.prepare(
-                                        &bytes,
-                                        &candidate.url,
-                                        &entry.plugin_id,
-                                        &catalog,
-                                        || permit.cancelled() || Instant::now() >= budget.deadline,
-                                    )
-                                }
-                            }
-                        })();
-                        match result {
-                            Ok(Some(prepared)) => {
-                                if target.is_none() {
-                                    match self.publish(prepared, &catalog, || false)? {
-                                        staging::PublishOutcome::Staged => {
-                                            job.staged += 1;
-                                            if job.message == "Starting" {
-                                                job.message.clear();
-                                            }
-                                        }
-                                        staging::PublishOutcome::Duplicate => {
-                                            job.skipped += 1;
-                                            job.message = "Already reviewed or pending".into();
-                                        }
-                                        staging::PublishOutcome::QueueFull => {
-                                            queue_full = true;
-                                            break;
-                                        }
-                                    }
-                                } else {
-                                    let size = prepared.item.bytes;
-                                    if batch
-                                        .insert(prepared.item.digest.clone(), prepared)
-                                        .is_some()
-                                    {
-                                        job.skipped += 1;
-                                    } else {
-                                        batch_bytes = batch_bytes.saturating_add(size);
-                                    }
-                                }
-                            }
-                            Ok(None) => {
-                                job.skipped += 1;
-                                job.message = "Already reviewed or pending".into();
-                            }
-                            Err(error) => {
-                                if let Err(fatal) =
-                                    self.check_run(permit, &budget, &entry, &provider)
-                                {
-                                    abort = Some(fatal);
-                                    break;
-                                }
-                                job.skipped += 1;
-                                job.message = error.to_string();
-                            }
-                        }
-                        if permit.cancelled() {
-                            abort = Some(anyhow::anyhow!("Cancelled"));
-                            break;
-                        }
-                        if Instant::now() >= budget.deadline {
-                            abort = Some(anyhow::anyhow!("Discovery timed out"));
-                            break;
-                        }
-                        update(job);
-                    }
-                    if let Some(target) = target.filter(|_| !batch.is_empty()) {
-                        let can_score = !permit.cancelled() && Instant::now() < budget.deadline;
-                        if can_score {
-                            let inputs: Vec<_> = batch
-                                .iter()
-                                .map(|(digest, c)| ScoreCandidateInput {
-                                    digest: digest.clone(),
-                                    staged_path: c.file.path().to_string_lossy().into_owned(),
-                                })
-                                .collect();
-                            let check = || -> Result<()> {
-                                if abort.is_none() {
-                                    self.check_run(permit, &budget, &entry, &provider)?;
-                                } else {
-                                    ensure!(!permit.cancelled(), "Cancelled");
-                                    budget.next()?;
-                                }
-                                target.check_available()
-                            };
-                            // A failed encoder batch can contain healthy images.
-                            // Retry individually only after a batch error.
-                            let scores = match target.score(inputs.clone(), permit, budget.deadline)
-                            {
-                                Ok(scores) => Some(scores),
-                                Err(error) => {
-                                    if let Err(fatal) = check() {
-                                        if abort.is_none() {
-                                            abort = Some(fatal);
-                                        }
-                                        None
-                                    } else {
-                                        let mut scores = Vec::new();
-                                        let mut failed_fatal = false;
-                                        if inputs.len() == 1 {
-                                            job.message = format!("Scoring skipped: {error}");
-                                        } else {
-                                            for input in inputs {
-                                                match target.score(
-                                                    vec![input],
-                                                    permit,
-                                                    budget.deadline,
-                                                ) {
-                                                    Ok(single) => scores.extend(single),
-                                                    Err(error) => {
-                                                        if let Err(fatal) = check() {
-                                                            if abort.is_none() {
-                                                                abort = Some(fatal);
-                                                            }
-                                                            failed_fatal = true;
-                                                            break;
-                                                        }
-                                                        job.message =
-                                                            format!("Scoring skipped: {error}");
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        (!failed_fatal).then_some(scores)
-                                    }
-                                }
-                            };
-                            if let Some(scores) = scores {
-                                job.skipped += (batch.len() - scores.len()) as u32;
-                                for score in scores {
-                                    let candidate = batch
-                                        .get_mut(&score.digest)
-                                        .context("Unknown scored image")?;
-                                    candidate.item.score = Some(score);
-                                }
-                                batch.retain(|_, c| c.item.score.is_some());
-                            }
-                        }
-                    }
-                    for prepared in batch.into_values() {
-                        match self.publish(prepared, &catalog, || false)? {
-                            staging::PublishOutcome::Staged => {
-                                job.staged += 1;
-                                if job.message == "Starting" {
-                                    job.message.clear();
-                                }
-                            }
-                            staging::PublishOutcome::Duplicate => {
-                                job.skipped += 1;
-                            }
-                            staging::PublishOutcome::QueueFull => {
-                                queue_full = true;
-                                break;
-                            }
-                        }
-                    }
-                    if queue_full && abort.is_none() {
-                        job.message = staging::QUEUE_FULL.into();
-                        update(job);
-                        return Ok(());
-                    }
-                    update(job);
-                    if let Some(fatal) = abort {
-                        return Err(fatal);
-                    }
+                    page
                 }
-                self.check_run(permit, &budget, &entry, &provider)?;
-                update(job);
-                cursor = page.next_cursor;
-                if cursor.is_none() {
+                Err(error) => {
+                    reservation
+                        .settle(error.listing_cost(grant))
+                        .expect("within the reservation");
+                    self.check_provider(run, pool)?;
+                    return Err(skipped(error.into_inner()));
+                }
+            };
+            self.check_provider(run, pool)?;
+            reread = continuation && !page.next_is_continuation && page.candidates.is_empty();
+            for candidate in page.candidates {
+                if !crawl.push(Fetch { pool, candidate }) {
                     break;
                 }
             }
+            cursor = page.next_cursor;
+            continuation = page.next_is_continuation;
+            if cursor.is_none() {
+                return Ok(PoolEnd::Done);
+            }
         }
-        Ok(())
     }
+    /// Ends the pool when its provider restarted or went away.
+    fn check_provider(&self, run: &Run, pool: usize) -> Result<(), PoolEnd> {
+        let (_, entry, provider) = &run.plan.pools[pool];
+        self.current(&entry.plugin_id, provider).map_err(|error| {
+            run.crawl.fail_pool(pool, &error);
+            PoolEnd::Error(error.to_string())
+        })
+    }
+    fn fetch(&self, run: &Run, fetch: Fetch, scoring: Option<&SyncSender<Download>>) {
+        let Fetch { pool, candidate } = fetch;
+        match self.download(run, pool, &candidate) {
+            Ok(image) => {
+                let download = Download { pool, image };
+                match scoring {
+                    Some(queue) => {
+                        run.crawl.downloaded(download.image.item.bytes);
+                        // The scorer empties the queue until every sender is
+                        // gone.
+                        queue.send(download).expect("running scorer");
+                    }
+                    None => self.deliver(run, download, 0),
+                }
+            }
+            Err(outcome) => run.crawl.resolve(pool, 0, outcome),
+        }
+    }
+    fn download(
+        &self,
+        run: &Run,
+        pool: usize,
+        candidate: &CrawlCandidate,
+    ) -> Result<staging::Prepared, Resolved> {
+        let crawl = run.crawl;
+        let (_, entry, provider) = &run.plan.pools[pool];
+        let skip = |error: anyhow::Error| match crawl.stopped() {
+            Some(end) => Resolved::Dropped(end),
+            None => Resolved::Skipped(error.to_string()),
+        };
+        if self.seen(&candidate.url) {
+            return Err(Resolved::Skipped(KNOWN.into()));
+        }
+        let transfer = staging::Transfer::new(&provider.data).map_err(skip)?;
+        let reservation = crawl
+            .reserve(CrawlUsage {
+                bytes: MAX_ORIGINAL_BYTES,
+                ..Default::default()
+            })
+            .map_err(Resolved::Dropped)?;
+        let grant = reservation.grant;
+        let reply = self.request::<CrawlerFetchResult>(
+            &entry.plugin_id,
+            provider,
+            CRAWLER_FETCH,
+            &CrawlerFetchParams {
+                transfer_id: transfer.id(),
+                pool: entry.clone(),
+                candidate: candidate.clone(),
+                variant: FetchVariant::Original,
+                budget: reservation.budget(),
+            },
+            crawl.deadline(),
+            Some(crawl),
+        );
+        let bytes = match reply {
+            Ok(CrawlerFetchResult::Skipped { usage, reason }) => {
+                reservation.settle(usage).map_err(skip)?;
+                return Err(skip(anyhow::anyhow!(reason)));
+            }
+            Ok(CrawlerFetchResult::Fetched {
+                artifact,
+                mut usage,
+            }) => {
+                let bytes = transfer.read(&artifact);
+                if let Ok(bytes) = &bytes {
+                    usage.bytes = usage.bytes.max(bytes.len() as u64);
+                }
+                reservation.settle(usage).map_err(skip)?;
+                bytes.map_err(skip)?
+            }
+            Err(error) => {
+                if matches!(error, CallError::Unsent(_)) {
+                    reservation
+                        .settle(CrawlUsage::default())
+                        .expect("within the reservation");
+                } else {
+                    drop(reservation);
+                }
+                self.check_provider(run, pool).map_err(Resolved::Dropped)?;
+                if grant.bytes < MAX_ORIGINAL_BYTES && crawl.stopped().is_none() {
+                    // The download may have failed only for lack of budget.
+                    return Err(Resolved::Dropped(PoolEnd::Budget));
+                }
+                return Err(skip(error.into_inner()));
+            }
+        };
+        crawl.pool(pool, |progress| progress.fetched += 1);
+        let image = self
+            .prepare(
+                &bytes,
+                &candidate.url,
+                &entry.plugin_id,
+                run.catalog,
+                || crawl.stopped().is_some(),
+            )
+            .map_err(skip)?;
+        image.ok_or_else(|| Resolved::Skipped(KNOWN.into()))
+    }
+    /// Stages a downloaded image, unless the run was cancelled meanwhile.
+    fn deliver(&self, run: &Run, download: Download, counted: u64) {
+        let Download { pool, image } = download;
+        let outcome = run
+            .crawl
+            .admit(|| self.publish(image, run.catalog, || false));
+        let outcome = match outcome {
+            None => Resolved::Dropped(PoolEnd::Cancelled),
+            Some(Ok(staging::PublishOutcome::Staged)) => Resolved::Staged,
+            Some(Ok(staging::PublishOutcome::Duplicate)) => Resolved::Skipped(KNOWN.into()),
+            Some(Ok(staging::PublishOutcome::QueueFull)) => Resolved::QueueFull,
+            Some(Err(error)) => {
+                run.crawl.fail(&error);
+                Resolved::Dropped(PoolEnd::Error(error.to_string()))
+            }
+        };
+        run.crawl.resolve(pool, counted, outcome);
+    }
+    /// Scores and stages downloads in batches until every fetch is done.
+    fn score(&self, run: &Run, target: &targets::Lease, downloads: &Receiver<Download>) {
+        while let Ok(first) = downloads.recv() {
+            let until = Instant::now() + LINGER;
+            let mut batch = vec![first];
+            while batch.len() < BATCH {
+                let wait = until.saturating_duration_since(Instant::now());
+                match downloads.recv_timeout(wait) {
+                    Ok(download) => batch.push(download),
+                    Err(_) => break,
+                }
+            }
+            self.score_batch(run, target, batch);
+        }
+    }
+    fn score_batch(&self, run: &Run, target: &targets::Lease, downloads: Vec<Download>) {
+        let crawl = run.crawl;
+        let stop = || crawl.stopped().is_some();
+        let mut batch: BTreeMap<String, Download> = BTreeMap::new();
+        for download in downloads {
+            let item = &download.image.item;
+            if batch.contains_key(&item.digest) {
+                crawl.resolve(download.pool, item.bytes, Resolved::Skipped(KNOWN.into()));
+            } else {
+                batch.insert(item.digest.clone(), download);
+            }
+        }
+        let inputs: Vec<_> = batch
+            .iter()
+            .map(|(digest, download)| ScoreCandidateInput {
+                digest: digest.clone(),
+                staged_path: download.image.file.path().to_string_lossy().into_owned(),
+            })
+            .collect();
+        let mut scores = BTreeMap::new();
+        let mut failures = BTreeMap::new();
+        let mut keep = |scored: Vec<CandidateScore>| {
+            scores.extend(
+                scored
+                    .into_iter()
+                    .map(|score| (score.digest.clone(), score)),
+            );
+        };
+        match target.score(inputs.clone(), crawl, &stop) {
+            Ok(scored) => keep(scored),
+            Err(error) if inputs.len() == 1 => {
+                failures.insert(inputs[0].digest.clone(), error);
+            }
+            // A failed encoder batch can contain healthy images. Retry them
+            // one by one while the target can still answer.
+            Err(_) => {
+                for input in inputs {
+                    if stop() || target.check_available(Some(crawl)).is_err() {
+                        break;
+                    }
+                    let digest = input.digest.clone();
+                    match target.score(vec![input], crawl, &stop) {
+                        Ok(scored) => keep(scored),
+                        Err(error) => {
+                            failures.insert(digest, error);
+                        }
+                    }
+                }
+            }
+        }
+        if !stop() {
+            if let Err(error) = target.check_available(Some(crawl)) {
+                crawl.fail(&error);
+            }
+        }
+        // Images that were never judged, because the run ended or the target
+        // went away, are staged unscored rather than lost.
+        let judged = !stop();
+        for (digest, mut download) in batch {
+            let bytes = download.image.item.bytes;
+            download.image.item.score = scores.remove(&digest);
+            match failures.remove(&digest).filter(|_| judged) {
+                Some(error) => crawl.resolve(
+                    download.pool,
+                    bytes,
+                    Resolved::Skipped(format!("Scoring skipped: {error}")),
+                ),
+                None => self.deliver(run, download, bytes),
+            }
+        }
+    }
+}
+fn prepare_catalog(crawl: &Crawl, info: CatalogInfo, limit: Duration) -> Result<CatalogHashes> {
+    let catalog = info.fingerprints.compare(
+        info.files,
+        limit,
+        || crawl.cancelled(),
+        |k, n| crawl.say(format!("Comparing catalog images ({k}/{n})…")),
+    )?;
+    crawl.begin(if catalog.partial {
+        "Partial catalog comparison"
+    } else {
+        ""
+    });
+    Ok(catalog)
+}
+
+#[test]
+fn discovery_catalog_comparison_is_bounded_before_crawl_deadline() {
+    let info = CatalogInfo {
+        files: vec!["missing".into(); 100_000],
+        ..Default::default()
+    };
+    let crawl = Crawl::new(
+        "t".into(),
+        CrawlBudget::default(),
+        Arc::default(),
+        ["pool".into()],
+    );
+    let start = Instant::now();
+    let catalog = prepare_catalog(&crawl, info, Duration::from_millis(20)).unwrap();
+    assert!(catalog.partial);
+    assert!(start.elapsed() < Duration::from_secs(2));
+    // The comparison took none of the crawl's own time.
+    assert!(crawl.deadline() >= start + Duration::from_millis(CrawlBudget::default().millis + 15));
+    let job = crawl.snapshot(false);
+    assert_eq!(job.message, "Partial catalog comparison");
+    assert!(job.elapsed_ms < 1_000 && job.budget == CrawlBudget::default());
 }
 
 #[test]
 fn discovery_job_history_evicts_only_oldest_terminal_jobs() {
     let mut runs = Runs::default();
-    let mut job = DiscoveryJob {
-        task_id: "t".into(),
-        usage: Default::default(),
-        staged: 0,
-        skipped: 0,
-        message: String::new(),
-        finished: false,
-        error: None,
-    };
-    runs.jobs.insert(("s".into(), "live".into()), job.clone());
-    job.finished = true;
+    let crawl = Arc::new(Crawl::new(
+        "t".into(),
+        CrawlBudget::default(),
+        Arc::default(),
+        [],
+    ));
+    runs.jobs
+        .insert(("s".into(), "live".into()), Job::Running(crawl.clone()));
     for i in 0..80 {
-        runs.finish(("s".into(), i.to_string()), job.clone());
+        runs.finish(("s".into(), i.to_string()), crawl.finish());
     }
     assert_eq!(runs.jobs.len(), 33);
     assert!(!runs.jobs.contains_key(&("s".into(), "47".into())));

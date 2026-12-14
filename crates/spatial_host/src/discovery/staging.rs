@@ -342,12 +342,15 @@ const MAX_PENDING: usize = 1024;
 const MAX_STAGED_BYTES: u64 = 4 << 30;
 
 #[derive(Serialize, Deserialize)]
-struct Rejection {
+pub(super) struct Rejection {
     #[serde(flatten)]
-    request: RejectRequest,
+    pub request: RejectRequest,
     #[serde(default)]
-    source_url: String,
+    pub source_url: String,
 }
+/// Arrival numbers are reserved on disk in blocks, so one is never reused
+/// after a restart even when its image is gone.
+const SEQ_BLOCK: u64 = 1024;
 
 #[derive(Default)]
 pub(super) struct ReviewIndex {
@@ -356,6 +359,13 @@ pub(super) struct ReviewIndex {
     rejected: BTreeSet<String>,
     seen: BTreeSet<[u8; 32]>,
     error: Option<String>,
+    last_seq: u64,
+    reserved_seq: u64,
+    pub commits: commit::Records,
+    /// Requests whose last journal write failed without saying how far it
+    /// got.
+    pub unsettled: BTreeSet<String>,
+    pub hold: Option<commit::Hold>,
 }
 pub(super) fn canonical(raw: &str) -> String {
     match url::Url::parse(raw) {
@@ -379,7 +389,143 @@ impl ReviewIndex {
         }
         index
     }
+    pub fn available(&self) -> Result<()> {
+        if let Some(error) = &self.error {
+            anyhow::bail!("Discovery index unavailable: {error}")
+        }
+        Ok(())
+    }
+    /// Everything waiting for a decision.
+    pub fn visible(&self) -> impl Iterator<Item = &ReviewItem> {
+        self.pending
+            .values()
+            .filter(|item| self.is_visible(&item.digest))
+    }
+    /// Held discards are already decided, and so is everything in the
+    /// rejection log, even while its files are still on disk.
+    pub fn is_visible(&self, id: &str) -> bool {
+        self.pending.contains_key(id)
+            && !self.rejected.contains(id)
+            && self
+                .hold
+                .as_ref()
+                .is_none_or(|hold| !hold.digests.contains(id))
+    }
+    fn next_seq(&mut self, root: &Path) -> Result<u64> {
+        let next = self.last_seq + 1;
+        if next > self.reserved_seq {
+            let reserved = next + SEQ_BLOCK;
+            save(&root.join("staged_seq.json"), &reserved)?;
+            self.reserved_seq = reserved;
+        }
+        self.last_seq = next;
+        Ok(next)
+    }
+    /// Continues the numbering and numbers images staged before it existed,
+    /// in the order they were written.
+    fn restore_seq(&mut self, root: &Path) -> Result<()> {
+        let path = root.join("staged_seq.json");
+        if path.try_exists()? {
+            self.last_seq = load(&path)?;
+        }
+        let staged = self.pending.values().map(|item| item.staged_seq).max();
+        self.last_seq = self.last_seq.max(staged.unwrap_or(0));
+        let mut unnumbered = vec![];
+        for item in self.pending.values().filter(|item| item.staged_seq == 0) {
+            let path = root.join("pending").join(format!("{}.json", item.digest));
+            unnumbered.push((path.metadata()?.modified()?, item.digest.clone(), path));
+        }
+        unnumbered.sort();
+        for (_, id, path) in unnumbered {
+            let staged_seq = self.next_seq(root)?;
+            let item = self.pending.get_mut(&id).expect("pending item");
+            item.staged_seq = staged_seq;
+            save(&path, item)?;
+        }
+        Ok(())
+    }
+    pub fn append_rejections(
+        &mut self,
+        root: &Path,
+        records: impl IntoIterator<Item = Rejection>,
+    ) -> Result<()> {
+        use std::io::{Seek, SeekFrom};
+        let mut lines = String::new();
+        let mut digests = vec![];
+        for record in records {
+            if !self.rejected.contains(&record.request.digest) {
+                lines.push_str(&serde_json::to_string(&record)?);
+                lines.push('\n');
+                digests.push(record.request.digest);
+            }
+        }
+        if digests.is_empty() {
+            return Ok(());
+        }
+        let mut file = File::options()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(root.join("rejected.jsonl"))?;
+        let prev_len = file.metadata()?.len();
+        file.seek(SeekFrom::End(0))?;
+        if let Err(err) = file
+            .write_all(lines.as_bytes())
+            .and_then(|()| file.sync_all())
+        {
+            let _ = file.set_len(prev_len);
+            let _ = file.sync_all();
+            return Err(err.into());
+        }
+        self.rejected.extend(digests);
+        Ok(())
+    }
+    /// Deletes staged files. The metadata goes last, so an interrupted
+    /// removal is found again on the next start.
+    pub fn remove(&mut self, root: &Path, items: &[ReviewItem]) -> Result<()> {
+        let pending = root.join("pending");
+        for item in items {
+            let id = &item.digest;
+            for path in [
+                pending.join(format!("{id}.{}", item.format)),
+                root.join("thumbnails").join(id),
+                pending.join(format!("{id}.json")),
+            ] {
+                if path.try_exists()? {
+                    fs::remove_file(path)?;
+                }
+            }
+            if let Some(removed) = self.pending.remove(id) {
+                self.bytes -= removed.bytes;
+            }
+        }
+        if !items.is_empty() {
+            sync_dir(&pending)?;
+        }
+        Ok(())
+    }
     fn restore(&mut self, root: &Path) -> Result<()> {
+        self.restore_items(root)?;
+        self.restore_rejections(root)?;
+        self.sweep_rejected(root);
+        self.restore_seq(root)?;
+        self.recover_commits(root)
+    }
+    /// Finishes rejections that a crash interrupted after they were logged.
+    /// Files that cannot be deleted stay hidden until the next start.
+    fn sweep_rejected(&mut self, root: &Path) {
+        let items: Vec<_> = self
+            .pending
+            .values()
+            .filter(|item| self.rejected.contains(&item.digest))
+            .cloned()
+            .collect();
+        if let Err(error) = self.remove(root, &items) {
+            eprintln!("Discovery rejection cleanup failed: {error}");
+        }
+    }
+    fn restore_items(&mut self, root: &Path) -> Result<()> {
         #[derive(Deserialize)]
         struct Provenance {
             item: ReviewItem,
@@ -425,6 +571,9 @@ impl ReviewIndex {
                 }
             }
         }
+        Ok(())
+    }
+    fn restore_rejections(&mut self, root: &Path) -> Result<()> {
         use std::io::{BufRead, BufReader};
         let path = root.join("rejected.jsonl");
         if !path.try_exists()? {
@@ -461,24 +610,51 @@ impl ReviewIndex {
         self.pending.insert(item.digest.clone(), item);
     }
     pub fn capacity_for(&self, extra_count: usize, extra_bytes: u64) -> Result<bool> {
-        if let Some(error) = &self.error {
-            anyhow::bail!("Discovery index unavailable: {error}")
-        }
+        self.available()?;
         Ok(
             self.pending.len().saturating_add(extra_count) <= MAX_PENDING
                 && self.bytes.saturating_add(extra_bytes) <= MAX_STAGED_BYTES,
         )
     }
-    pub fn capacity(&self, extra: u64) -> Result<()> {
-        ensure!(self.capacity_for(1, extra)?, "{QUEUE_FULL}");
-        Ok(())
+    fn page(
+        &self,
+        cursor: &str,
+        limit: usize,
+        target: Option<&TargetRunRef>,
+        order: ReviewOrder,
+    ) -> ReviewPage {
+        match target {
+            Some(target) if order == ReviewOrder::BestMatch => {
+                self.ranked_page(cursor, limit, target)
+            }
+            _ => self.newest_page(cursor, limit),
+        }
     }
-    fn page(&self, cursor: &str, limit: usize, target: Option<&TargetRunRef>) -> ReviewPage {
-        let mut rows: Vec<_> = self.pending.values().collect();
+    fn newest_page(&self, cursor: &str, limit: usize) -> ReviewPage {
+        const PREFIX: &str = "newest:";
+        let mut rows: Vec<_> = self.visible().collect();
+        let key = |item: &ReviewItem| (std::cmp::Reverse(item.staged_seq), item.digest.clone());
+        rows.sort_by_cached_key(|item| key(item));
+        // The cursor names a position, not an image, so it survives the
+        // removal of that image. A cursor from another order starts over.
+        let start = cursor
+            .strip_prefix(PREFIX)
+            .and_then(|cursor| cursor.split_once(':'))
+            .and_then(|(seq, digest)| Some((seq.parse().ok()?, digest.to_owned())))
+            .map_or(0, |(seq, digest)| {
+                let last = (std::cmp::Reverse(seq), digest);
+                rows.partition_point(|item| key(item) <= last)
+            });
+        paged(&rows, start, limit, |last| {
+            format!("{PREFIX}{}:{}", last.staged_seq, last.digest)
+        })
+    }
+    fn ranked_page(&self, cursor: &str, limit: usize, target: &TargetRunRef) -> ReviewPage {
+        let mut rows: Vec<_> = self.visible().collect();
         let rank = |i: &ReviewItem| {
             i.score
                 .as_ref()
-                .filter(|s| Some(&s.target) == target)
+                .filter(|s| &s.target == target)
                 .map(|s| s.match_score)
         };
         let compare = |a: Option<f64>, b: Option<f64>| match (a, b) {
@@ -489,17 +665,10 @@ impl ReviewIndex {
         };
         rows.sort_by(|a, b| compare(rank(a), rank(b)).then_with(|| a.digest.cmp(&b.digest)));
         // Carry both ordering keys so removing a reviewed item between pages
-        // does not restart pagination. Plain queues retain digest cursors.
-        // Reset pagination when the active target changes, including in
-        // the digest-only tail of a ranked queue.
-        let prefix = target
-            .map(|t| format!("{}:{}:", hex::encode(&t.target_id), t.revision))
-            .unwrap_or_default();
-        let cursor = if target.is_none() && cursor.contains(':') {
-            ""
-        } else {
-            cursor.strip_prefix(&prefix).unwrap_or_default()
-        };
+        // does not restart pagination. Reset it when the active target
+        // changes, including in the digest-only tail of a ranked queue.
+        let prefix = format!("{}:{}:", hex::encode(&target.target_id), target.revision);
+        let cursor = cursor.strip_prefix(&prefix).unwrap_or_default();
         let start = if cursor.is_empty() {
             0
         } else {
@@ -512,16 +681,25 @@ impl ReviewIndex {
                     .is_le()
             })
         };
-        let end = (start + limit.clamp(1, 100)).min(rows.len());
-        let items = rows[start..end].iter().copied().cloned().collect();
-        let next_cursor = (end < rows.len()).then(|| {
-            let last = rows[end - 1];
+        paged(&rows, start, limit, |last| {
             rank(last).map_or_else(
                 || format!("{prefix}{}", last.digest),
                 |score| format!("{prefix}{score}:{}", last.digest),
             )
-        });
-        ReviewPage { items, next_cursor }
+        })
+    }
+}
+fn paged(
+    rows: &[&ReviewItem],
+    start: usize,
+    limit: usize,
+    cursor: impl Fn(&ReviewItem) -> String,
+) -> ReviewPage {
+    let end = (start + limit.clamp(1, 100)).min(rows.len());
+    ReviewPage {
+        items: rows[start..end].iter().copied().cloned().collect(),
+        next_cursor: (end < rows.len()).then(|| cursor(rows[end - 1])),
+        total: rows.len() as u32,
     }
 }
 pub(super) const QUEUE_FULL: &str = "Review queue full. Approve or reject images to continue.";
@@ -586,6 +764,7 @@ impl Discovery {
             height,
             format: format.into(),
             bytes: bytes.len() as u64,
+            staged_seq: 0,
             score: None,
             dhash: Some(hash),
             perceptual_duplicate: false,
@@ -635,6 +814,7 @@ impl Discovery {
                 .chain(index.pending.values().filter_map(|i| i.dhash))
                 .any(|other| (other ^ hash).count_ones() <= 4)
         });
+        item.staged_seq = index.next_seq(&self.root)?;
         let original = self.pending(&id, &item.format);
         let thumbnail = self.root.join("thumbnails").join(&id);
         let metadata = self.pending(&id, "json");
@@ -642,7 +822,7 @@ impl Discovery {
         let result = atomic(&thumbnail, &thumb).and_then(|_| save(&metadata, &item));
         if result.is_ok() || metadata.try_exists()? {
             index.insert(item);
-            self.pending.store(index.pending.len(), Ordering::Release);
+            self.count(&index);
         } else {
             let _ = fs::remove_file(original);
             let _ = fs::remove_file(thumbnail);
@@ -664,23 +844,24 @@ impl Discovery {
         );
         Ok(item)
     }
-    pub(super) fn clear(&self, item: &ReviewItem) -> Result<()> {
-        let mut index = self.review_index.lock().unwrap();
-        let id = &item.digest;
-        for path in [
-            self.pending(id, &item.format),
-            self.root.join("thumbnails").join(id),
-            self.pending(id, "json"),
-        ] {
-            if path.try_exists()? {
-                fs::remove_file(path)?;
+    /// Publishes how many images wait for a decision.
+    pub(super) fn count(&self, index: &ReviewIndex) {
+        self.pending
+            .store(index.visible().count(), Ordering::Release);
+    }
+    pub(super) fn clear(&self, index: &mut ReviewIndex, item: &ReviewItem) -> Result<()> {
+        index.remove(&self.root, std::slice::from_ref(item))?;
+        self.forget_thumbnails([&item.digest]);
+        self.count(index);
+        Ok(())
+    }
+    pub(super) fn forget_thumbnails<'a>(&self, digests: impl IntoIterator<Item = &'a String>) {
+        let mut cache = self.thumbnails.lock().unwrap();
+        for digest in digests {
+            for side in THUMBNAIL_BUCKETS {
+                cache.remove(&(digest.clone(), side));
             }
         }
-        if let Some(removed) = index.pending.remove(id) {
-            index.bytes -= removed.bytes;
-        }
-        self.pending.store(index.pending.len(), Ordering::Release);
-        sync_dir(&self.root.join("pending"))
     }
     pub fn review(
         &self,
@@ -689,69 +870,129 @@ impl Discovery {
         cursor: &str,
         limit: usize,
         target: Option<TargetRunRef>,
+        order: ReviewOrder,
     ) -> Result<ReviewPage> {
         sessions.discovery_context(id)?;
-        let index = self.review_index.lock().unwrap();
-        if let Some(error) = &index.error {
-            anyhow::bail!("Discovery index unavailable: {error}")
-        }
-        Ok(index.page(cursor, limit, target.as_ref()))
+        let index = self.view()?;
+        Ok(index.page(cursor, limit, target.as_ref(), order))
     }
-    pub fn thumbnail(&self, sessions: &Sessions, id: &str, digest: &str) -> Result<Vec<u8>> {
+    pub fn thumbnail(
+        &self,
+        sessions: &Sessions,
+        id: &str,
+        digest: &str,
+        max_side: Option<&str>,
+    ) -> Result<Arc<Vec<u8>>> {
         sessions.discovery_context(id)?;
+        self.sized_thumbnail(digest, max_side.and_then(bucket))
+    }
+    fn sized_thumbnail(&self, digest: &str, bucket: Option<u32>) -> Result<Arc<Vec<u8>>> {
         self.item(digest)?;
-        let mut bytes = vec![];
+        ensure!(
+            !self.review_index.lock().unwrap().rejected.contains(digest),
+            NOT_STAGED
+        );
+        let key = bucket.map(|side| (digest.to_owned(), side));
+        if let Some(hit) = key
+            .as_ref()
+            .and_then(|key| self.thumbnails.lock().unwrap().get(key))
+        {
+            return Ok(hit);
+        }
+        let mut stored = vec![];
         File::open(self.root.join("thumbnails").join(digest))?
             .take(MAX_PREVIEW_BYTES + 1)
-            .read_to_end(&mut bytes)?;
-        ensure!(bytes.len() as u64 <= MAX_PREVIEW_BYTES, "Preview too large");
-        Ok(bytes)
+            .read_to_end(&mut stored)?;
+        ensure!(
+            stored.len() as u64 <= MAX_PREVIEW_BYTES,
+            "Preview too large"
+        );
+        let Some(key) = key else {
+            return Ok(Arc::new(stored));
+        };
+        let sized = Arc::new(shrink(stored, key.1)?);
+        // A decision made while this was resized has already evicted the
+        // image, so only a still pending one may be cached.
+        let index = self.review_index.lock().unwrap();
+        if index.pending.contains_key(digest) {
+            self.thumbnails
+                .lock()
+                .unwrap()
+                .insert(key, sized.clone(), sized.len());
+        }
+        Ok(sized)
+    }
+    /// Opens the staged original for streaming. The decision locks are held
+    /// only until the handle exists; it then outlives any decision.
+    pub fn original(
+        &self,
+        sessions: &Sessions,
+        id: &str,
+        digest: &str,
+    ) -> Result<(File, u64, &'static str)> {
+        sessions.discovery_context(id)?;
+        self.open_original(digest)
+    }
+    pub(super) fn open_original(&self, digest: &str) -> Result<(File, u64, &'static str)> {
+        let decided = || Refusal::new(410, "Image is no longer staged (already decided)");
+        let lock = self.candidate_lock(digest);
+        let _candidate = lock.lock().unwrap();
+        let index = self.view()?;
+        if !index.is_visible(digest) {
+            return Err(decided().into());
+        }
+        let format = &index.pending[digest].format;
+        let mime = match format.as_str() {
+            "png" => "image/png",
+            "jpg" => "image/jpeg",
+            "webp" => "image/webp",
+            _ => "application/octet-stream",
+        };
+        let file = approval::Directory::open(&self.root.join("pending"))
+            .and_then(|dir| dir.file(&format!("{digest}.{format}"), false))
+            .map_err(|error| {
+                if is_missing(&error) {
+                    decided().into()
+                } else {
+                    error
+                }
+            })?;
+        let meta = file.metadata()?;
+        ensure!(meta.is_file(), "Expected a regular file");
+        if meta.len() > MAX_ORIGINAL_BYTES {
+            return Err(Refusal::new(413, "Original image exceeds 32 MiB limit").into());
+        }
+        Ok((file, meta.len(), mime))
     }
     pub fn reject(&self, sessions: &Sessions, req: RejectRequest) -> Result<ReviewDecision> {
         sessions.discovery_context(&req.session_id)?;
+        self.reject_one(req)
+    }
+    pub(super) fn reject_one(&self, req: RejectRequest) -> Result<ReviewDecision> {
         let lock = self.candidate_lock(&req.digest);
         let _candidate = lock.lock().unwrap();
         ensure!(
             valid_digest(&req.digest) && !req.request_id.is_empty(),
             "Invalid rejection"
         );
+        let mut index = self.decide()?;
         ensure!(
             !self.intent(&req.digest).try_exists()?,
             "Approval in progress"
         );
-        let mut index = self.review_index.lock().unwrap();
-        if let Some(error) = &index.error {
-            anyhow::bail!("Discovery index unavailable: {error}")
-        }
+        let item = index.pending.get(&req.digest).cloned();
         if !index.rejected.contains(&req.digest) {
-            use std::io::{Seek, SeekFrom};
-            let item = self.item(&req.digest)?;
-            let mut file = File::options()
-                .create(true)
-                .truncate(false)
-                .read(true)
-                .write(true)
-                .open(self.root.join("rejected.jsonl"))?;
-            let prev_len = file.metadata()?.len();
-            file.seek(SeekFrom::End(0))?;
-            let record = Rejection {
-                request: req.clone(),
-                source_url: item.source_url,
-            };
-            let line = format!("{}\n", serde_json::to_string(&record)?);
-            if let Err(err) = file
-                .write_all(line.as_bytes())
-                .and_then(|()| file.sync_all())
-            {
-                let _ = file.set_len(prev_len);
-                let _ = file.sync_all();
-                return Err(err.into());
-            }
-            index.rejected.insert(req.digest.clone());
+            ensure!(index.is_visible(&req.digest), NOT_STAGED);
+            index.append_rejections(
+                &self.root,
+                item.iter().map(|item| Rejection {
+                    request: req.clone(),
+                    source_url: item.source_url.clone(),
+                }),
+            )?;
         }
-        drop(index);
-        if self.pending(&req.digest, "json").try_exists()? {
-            self.clear(&self.item(&req.digest)?)?
+        if let Some(item) = item {
+            self.clear(&mut index, &item)?;
         }
         Ok(ReviewDecision {
             digest: req.digest,
@@ -759,9 +1000,45 @@ impl Discovery {
         })
     }
 }
+/// Resized previews by digest and bucket.
+pub(super) type Thumbnails = lru::Lru<(String, u32), Arc<Vec<u8>>>;
+pub(super) const NOT_STAGED: &str = "No longer staged";
+pub(super) fn is_missing(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+}
+/// Rounds a requested side up to a size the host keeps. Anything that is not
+/// a positive number means the stored preview.
+fn bucket(max_side: &str) -> Option<u32> {
+    let side = max_side.parse::<u32>().ok().filter(|side| *side > 0)?;
+    let largest = THUMBNAIL_BUCKETS[THUMBNAIL_BUCKETS.len() - 1];
+    Some(
+        THUMBNAIL_BUCKETS
+            .into_iter()
+            .find(|bucket| side <= *bucket)
+            .unwrap_or(largest),
+    )
+}
+fn shrink(stored: Vec<u8>, side: u32) -> Result<Vec<u8>> {
+    let image = image::load_from_memory_with_format(&stored, ImageFormat::Jpeg)?;
+    if image.width().max(image.height()) <= side {
+        return Ok(stored);
+    }
+    let mut sized = Cursor::new(Vec::new());
+    image
+        .thumbnail(side, side)
+        .to_rgb8()
+        .write_to(&mut sized, ImageFormat::Jpeg)?;
+    ensure!(
+        sized.get_ref().len() as u64 <= MAX_PREVIEW_BYTES,
+        "Preview too large"
+    );
+    Ok(sized.into_inner())
+}
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     fn encoded(format: ImageFormat) -> Vec<u8> {
         let mut data = Cursor::new(vec![]);
@@ -874,6 +1151,14 @@ mod tests {
         assert!(peak() <= MEMORY);
         assert_eq!(*DECODE.0.lock().unwrap(), 0);
     }
+    fn ranked(
+        index: &ReviewIndex,
+        cursor: &str,
+        limit: usize,
+        target: &TargetRunRef,
+    ) -> ReviewPage {
+        index.page(cursor, limit, Some(target), ReviewOrder::BestMatch)
+    }
     #[test]
     fn discovery_ranked_cursor_survives_removal_and_ties() {
         let mut index = ReviewIndex::default();
@@ -891,6 +1176,7 @@ mod tests {
                 width: 1,
                 height: 1,
                 bytes: 1,
+                staged_seq: 0,
                 score: score.map(|match_score| CandidateScore {
                     match_score,
                     ..Default::default()
@@ -900,11 +1186,11 @@ mod tests {
             });
         }
         let active = TargetRunRef::default();
-        let first = index.page("", 2, Some(&active));
+        let first = ranked(&index, "", 2, &active);
         assert_eq!(first.items[0].digest, "d");
         assert_eq!(first.items[1].digest, "b");
         index.pending.remove("b");
-        let second = index.page(&first.next_cursor.unwrap(), 2, Some(&active));
+        let second = ranked(&index, &first.next_cursor.unwrap(), 2, &active);
         assert_eq!(second.items[0].digest, "c");
         assert_eq!(second.items[1].digest, "a");
         let rev2 = TargetRunRef {
@@ -929,10 +1215,10 @@ mod tests {
             });
             index.pending.insert(id.into(), item);
         }
-        let first = index.page("", 1, Some(&rev2));
+        let first = ranked(&index, "", 1, &rev2);
         assert_eq!(first.items[0].digest, "c");
         let cursor = first.next_cursor.unwrap();
-        let tail = index.page(&cursor, 2, Some(&rev2));
+        let tail = ranked(&index, &cursor, 2, &rev2);
         assert_eq!(
             tail.items
                 .iter()
@@ -941,11 +1227,13 @@ mod tests {
             ["a", "d"]
         );
         assert_eq!(
-            index.page(&tail.next_cursor.unwrap(), 1, Some(&rev2)).items[0].digest,
+            ranked(&index, &tail.next_cursor.unwrap(), 1, &rev2).items[0].digest,
             "e"
         );
-        assert_eq!(index.page(&cursor, 1, Some(&rev1)).items[0].digest, "d");
-        assert_eq!(index.page(&cursor, 1, None).items[0].digest, "a");
+        assert_eq!(ranked(&index, &cursor, 1, &rev1).items[0].digest, "d");
+        // Without a target the arrival order applies from its start.
+        let plain = index.page(&cursor, 1, None, ReviewOrder::BestMatch);
+        assert_eq!((plain.items[0].digest.as_str(), plain.total), ("a", 4));
     }
     #[test]
     fn discovery_index_restores_urls_torn_log_and_bounded_pages() {
@@ -972,6 +1260,7 @@ mod tests {
                 width: 1,
                 height: 1,
                 bytes: 1,
+                staged_seq: 0,
                 score: None,
                 dhash: None,
                 perceptual_duplicate: false,
@@ -995,20 +1284,299 @@ mod tests {
                 .contains(&url_key(&format!("https://example.org/{path}"))));
         }
         fs::remove_dir_all(root.join("pending")).unwrap();
-        let page = index.page("", 1, None);
-        assert_eq!(page.items[0].digest, "b".repeat(64));
-        let second = index.page(&page.next_cursor.unwrap(), 1, None);
-        assert_eq!(second.items[0].digest, "c".repeat(64));
+        let page = index.page("", 1, None, ReviewOrder::Newest);
+        assert_eq!(page.total, 2);
+        let second = index.page(&page.next_cursor.unwrap(), 1, None, ReviewOrder::Newest);
         assert!(second.next_cursor.is_none());
+        let mut ids = [&page.items[0].digest, &second.items[0].digest];
+        ids.sort();
+        assert_eq!(ids, [&"b".repeat(64), &"c".repeat(64)]);
         index.bytes = MAX_STAGED_BYTES;
-        assert!(index.capacity(1).is_err());
+        assert!(!index.capacity_for(1, 1).unwrap());
         index.bytes = 0;
         for n in 2..MAX_PENDING {
             index.pending.insert(n.to_string(), page.items[0].clone());
         }
-        assert!(index.capacity(1).is_err());
+        assert!(!index.capacity_for(1, 1).unwrap());
     }
 
+    pub(in super::super) fn png(size: u32) -> Vec<u8> {
+        let mut data = Cursor::new(vec![]);
+        image::DynamicImage::new_rgb8(size, size)
+            .write_to(&mut data, ImageFormat::Png)
+            .unwrap();
+        data.into_inner()
+    }
+    pub(in super::super) fn service(root: &Path) -> Arc<Discovery> {
+        fs::create_dir_all(root).unwrap();
+        Discovery::new(
+            root,
+            Supervisor::start(root, None, &[]).unwrap(),
+            Scheduler::default(),
+        )
+    }
+    /// Stages one image per size and returns their digests.
+    pub(in super::super) fn staged(service: &Discovery, sizes: &[u32]) -> Vec<String> {
+        sizes
+            .iter()
+            .map(|size| {
+                let bytes = png(*size);
+                let url = format!("https://example.org/{size}.png");
+                assert!(service.stage(&bytes, &url, "test", || false).unwrap());
+                digest(&bytes)
+            })
+            .collect()
+    }
+    fn widths(page: &ReviewPage) -> Vec<u32> {
+        page.items.iter().map(|item| item.width).collect()
+    }
+    #[test]
+    fn discovery_newest_order_is_persisted_and_pages_survive_removals() {
+        let tmp = tempfile::tempdir().unwrap();
+        let newest = |service: &Discovery, cursor: &str, limit| {
+            let index = service.review_index.lock().unwrap();
+            index.page(cursor, limit, None, ReviewOrder::Newest)
+        };
+        let first = service(tmp.path());
+        let ids = staged(&first, &[10, 11, 12, 13, 14]);
+        let page = newest(&first, "", 2);
+        assert_eq!((widths(&page), page.total), (vec![14, 13], 5));
+        // The image under the cursor and the next one are both decided.
+        for id in &ids[2..4] {
+            first
+                .reject_one(RejectRequest {
+                    session_id: "s".into(),
+                    digest: id.clone(),
+                    request_id: "r".into(),
+                })
+                .unwrap();
+        }
+        staged(&first, &[15]);
+        let cursor = page.next_cursor.unwrap();
+        let rest = newest(&first, &cursor, 2);
+        assert_eq!((widths(&rest), rest.total), (vec![11, 10], 4));
+        assert!(rest.next_cursor.is_none());
+        // Removing the newest image must not free its number.
+        let last = newest(&first, "", 1).items[0].clone();
+        first
+            .clear(&mut first.review_index.lock().unwrap(), &last)
+            .unwrap();
+        drop(first);
+        let second = service(tmp.path());
+        staged(&second, &[16]);
+        let page = newest(&second, "", 10);
+        assert_eq!(widths(&page), [16, 14, 11, 10]);
+        assert!(page.items[0].staged_seq > last.staged_seq);
+        // A cursor that belongs to the other order starts over.
+        assert_eq!(widths(&newest(&second, "abc:1:0.5:digest", 1)), [16]);
+    }
+    #[test]
+    fn discovery_images_staged_before_numbering_get_arrival_numbers_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let first = service(tmp.path());
+        let ids = staged(&first, &[10, 11, 12]);
+        drop(first);
+        let pending = tmp.path().join("discovery/pending");
+        let start = std::time::SystemTime::now();
+        // Written in an order unlike both their digests and their names.
+        for (age, id) in [(30, &ids[1]), (20, &ids[2]), (10, &ids[0])] {
+            let path = pending.join(format!("{id}.json"));
+            let mut item: serde_json::Value = load(&path).unwrap();
+            item.as_object_mut().unwrap().remove("staged_seq");
+            save(&path, &item).unwrap();
+            let file = File::options().write(true).open(path).unwrap();
+            file.set_modified(start - Duration::from_secs(age)).unwrap();
+        }
+        let numbers = || {
+            let service = service(tmp.path());
+            let index = service.review_index.lock().unwrap();
+            let page = index.page("", 10, None, ReviewOrder::Newest);
+            assert_eq!(widths(&page), [10, 12, 11]);
+            page.items.iter().map(|i| i.staged_seq).collect::<Vec<_>>()
+        };
+        let assigned = numbers();
+        assert!(assigned.windows(2).all(|pair| pair[0] > pair[1]) && assigned[2] > 0);
+        assert_eq!(numbers(), assigned);
+    }
+    #[test]
+    fn discovery_thumbnail_buckets_round_up_and_reuse_the_cache() {
+        for (asked, side) in [
+            ("1", Some(256)),
+            ("200", Some(256)),
+            ("256", Some(256)),
+            ("300", Some(384)),
+            ("384", Some(384)),
+            ("385", Some(448)),
+            ("500", Some(448)),
+            ("0", None),
+            ("-5", None),
+            ("", None),
+            ("big", None),
+        ] {
+            assert_eq!(bucket(asked), side, "{asked}");
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let service = service(tmp.path());
+        let mut wide = Cursor::new(vec![]);
+        image::DynamicImage::new_rgb8(900, 600)
+            .write_to(&mut wide, ImageFormat::Png)
+            .unwrap();
+        let wide = wide.into_inner();
+        service
+            .stage(&wide, "https://example.org/wide", "test", || false)
+            .unwrap();
+        let id = digest(&wide);
+        let size = |side| {
+            let bytes = service.sized_thumbnail(&id, side).unwrap();
+            let image = image::load_from_memory_with_format(&bytes, ImageFormat::Jpeg).unwrap();
+            (image.width(), image.height())
+        };
+        let stored = fs::read(service.root.join("thumbnails").join(&id)).unwrap();
+        assert_eq!(*service.sized_thumbnail(&id, None).unwrap(), stored);
+        assert_eq!(*service.sized_thumbnail(&id, Some(448)).unwrap(), stored);
+        assert_eq!(size(Some(256)), (256, 171));
+        assert_eq!(size(Some(384)), (384, 256));
+        assert_eq!(service.thumbnails.lock().unwrap().len(), 3);
+        let again = service.sized_thumbnail(&id, Some(256)).unwrap();
+        assert!(Arc::ptr_eq(
+            &again,
+            &service.sized_thumbnail(&id, Some(256)).unwrap()
+        ));
+        let small = staged(&service, &[20]).remove(0);
+        service.sized_thumbnail(&small, Some(256)).unwrap();
+        for id in [id, small] {
+            service
+                .reject_one(RejectRequest {
+                    session_id: "s".into(),
+                    digest: id.clone(),
+                    request_id: "r".into(),
+                })
+                .unwrap();
+            assert!(service.sized_thumbnail(&id, Some(256)).is_err());
+        }
+        assert_eq!(service.thumbnails.lock().unwrap().len(), 0);
+    }
+    /// A crash after the rejection was logged but before its files were gone.
+    #[test]
+    fn discovery_logged_rejection_wins_over_files_left_on_disk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("out");
+        fs::create_dir(&out).unwrap();
+        let state = tmp.path().join("state");
+        let first = service(&state);
+        let ids = staged(&first, &[10, 11]);
+        let (rejected, kept) = (&ids[0], &ids[1]);
+        let item = first.item(rejected).unwrap();
+        first
+            .review_index
+            .lock()
+            .unwrap()
+            .append_rejections(
+                &first.root,
+                [Rejection {
+                    request: RejectRequest {
+                        session_id: "s".into(),
+                        digest: rejected.clone(),
+                        request_id: "r".into(),
+                    },
+                    source_url: item.source_url,
+                }],
+            )
+            .unwrap();
+        let refused = |service: &Discovery| {
+            assert!(service.approve_into(&out, rejected, "approve").is_err());
+            assert_eq!(status(service.open_original(rejected).unwrap_err()), 410);
+            assert!(service.sized_thumbnail(rejected, None).is_err());
+            assert!(!service.intent(rejected).exists());
+            let index = service.review_index.lock().unwrap();
+            let page = index.page("", 10, None, ReviewOrder::Newest);
+            assert_eq!((page.total, &page.items[0].digest), (1, kept));
+        };
+        // Already before the restart, while the files are still there.
+        assert!(first.pending(rejected, "png").exists());
+        refused(&first);
+        drop(first);
+        let second = service(&state);
+        refused(&second);
+        assert_eq!(second.pending_count(), 1);
+        for file in [
+            second.pending(rejected, "png"),
+            second.pending(rejected, "json"),
+            second.root.join("thumbnails").join(rejected),
+        ] {
+            assert!(!file.exists(), "{}", file.display());
+        }
+        assert!(second.approve_into(&out, kept, "approve").unwrap().fresh);
+        assert_eq!(out.read_dir().unwrap().count(), 1);
+    }
+    #[test]
+    fn discovery_missing_staging_directory_reads_as_decided() {
+        let tmp = tempfile::tempdir().unwrap();
+        let service = service(tmp.path());
+        let id = staged(&service, &[10]).remove(0);
+        fs::remove_file(service.pending(&id, "png")).unwrap();
+        assert_eq!(status(service.open_original(&id).unwrap_err()), 410);
+        fs::remove_dir_all(service.root.join("pending")).unwrap();
+        assert_eq!(status(service.open_original(&id).unwrap_err()), 410);
+        let out = tmp.path().join("out");
+        fs::create_dir(&out).unwrap();
+        let error = service.approve_into(&out, &id, "r").err().unwrap();
+        assert!(error.is::<approval::Terminal>(), "{error}");
+    }
+    fn status(error: anyhow::Error) -> u16 {
+        error.downcast_ref::<Refusal>().expect("typed error").status
+    }
+    #[test]
+    fn discovery_original_is_complete_or_already_decided() {
+        let tmp = tempfile::tempdir().unwrap();
+        let service = service(tmp.path());
+        let read = |id: &str| -> Result<Vec<u8>> {
+            let (file, length, mime) = service.open_original(id)?;
+            assert_eq!(mime, "image/png");
+            let mut bytes = vec![];
+            file.take(length).read_to_end(&mut bytes)?;
+            Ok(bytes)
+        };
+        for size in 10..30 {
+            let id = staged(&service, &[size]).remove(0);
+            assert_eq!(read(&id).unwrap(), png(size));
+            std::thread::scope(|scope| {
+                let reader = scope.spawn(|| read(&id));
+                service
+                    .reject_one(RejectRequest {
+                        session_id: "s".into(),
+                        digest: id.clone(),
+                        request_id: "r".into(),
+                    })
+                    .unwrap();
+                match reader.join().unwrap() {
+                    Ok(bytes) => assert_eq!(bytes, png(size)),
+                    Err(error) => assert_eq!(status(error), 410),
+                }
+            });
+            assert_eq!(status(read(&id).unwrap_err()), 410);
+        }
+        assert_eq!(status(read("../pools").unwrap_err()), 410);
+        // An open handle outlives the decision.
+        let id = staged(&service, &[40]).remove(0);
+        let (mut file, ..) = service.open_original(&id).unwrap();
+        let item = service.item(&id).unwrap();
+        let large = service.pending(&id, "png");
+        File::options()
+            .write(true)
+            .open(&large)
+            .unwrap()
+            .set_len(MAX_ORIGINAL_BYTES + 1)
+            .unwrap();
+        assert_eq!(status(read(&id).unwrap_err()), 413);
+        fs::write(&large, png(40)).unwrap();
+        service
+            .clear(&mut service.review_index.lock().unwrap(), &item)
+            .unwrap();
+        let mut bytes = vec![];
+        file.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, png(40));
+    }
     #[test]
     fn discovery_aggregate_memory_high_water_and_release() {
         use std::sync::{atomic::AtomicU64, Barrier};

@@ -3309,6 +3309,7 @@ mod fixture_crawler;
 #[cfg(unix)]
 mod discovery {
     use super::*;
+    use anyhow::Context;
     use spatial_api::*;
     use spatial_sdk::{CancelToken, CrawlerHandler, PluginContext};
     use std::os::unix::fs::PermissionsExt;
@@ -3358,6 +3359,25 @@ mod discovery {
                 }
                 cancel.check()?;
             }
+            if p.pool.config.contains_key("evict") && !p.preview_only {
+                return evicting_gallery(p);
+            }
+            if p.pool.config.contains_key("endless") && !p.preview_only {
+                return Ok(endless_gallery(&p));
+            }
+            if p.pool.config.contains_key("oversized") && !p.preview_only {
+                let mut page = endless_gallery(&p);
+                page.resolved_urls = vec!["x".repeat(65 << 20)];
+                return Ok(page);
+            }
+            if p.pool.config.contains_key("malformed_continuation") && !p.preview_only {
+                let mut page = endless_gallery(&p);
+                page.candidates.clear();
+                page.next_cursor = None;
+                page.next_is_continuation = true;
+                page.usage.candidates = 0;
+                return Ok(page);
+            }
             fixture_crawler::enumerate(p, cancel)
         }
         fn fetch(
@@ -3367,6 +3387,7 @@ mod discovery {
             p: CrawlerFetchParams,
         ) -> anyhow::Result<CrawlerFetchResult> {
             assert_eq!(p.pool.config["opaque"].as_text(), "provider-owned");
+            anyhow::ensure!(!p.pool.config.contains_key("broken_fetch"), "No usage here");
             let wait = p.pool.config.contains_key("wait_after_keep");
             let reply = fixture_crawler::fetch(ctx.data_dir(), p, cancel)?;
             if wait {
@@ -3378,6 +3399,67 @@ mod discovery {
             }
             Ok(reply)
         }
+    }
+    /// Every page has one image and a next page.
+    fn endless_gallery(p: &CrawlerEnumerateParams) -> CrawlerEnumerateResult {
+        let page: u32 = p.cursor.as_deref().map_or(0, |page| page.parse().unwrap());
+        let base = p.pool.config["url"].as_text();
+        CrawlerEnumerateResult {
+            resolved_urls: vec![base.to_owned()],
+            candidates: vec![CrawlCandidate {
+                url: format!("{base}/{page}.png"),
+                preview_url: None,
+                provider_data: Default::default(),
+            }],
+            next_cursor: Some((page + 1).to_string()),
+            next_is_continuation: false,
+            pages_total: None,
+            usage: CrawlUsage {
+                pages: 1,
+                candidates: 1,
+                bytes: 10,
+            },
+        }
+    }
+    /// One page of four images whose second half was dropped from the
+    /// provider's cache before the host asked for it.
+    fn evicting_gallery(p: CrawlerEnumerateParams) -> anyhow::Result<CrawlerEnumerateResult> {
+        let allowance = (p.budget.pages, p.budget.bytes);
+        let (images, next_cursor, next_is_continuation, pages) = match p.cursor.as_deref() {
+            None => {
+                anyhow::ensure!(allowance == (1, MAX_PAGE_BYTES), "{allowance:?}");
+                (0..2, Some("kept"), true, 1)
+            }
+            Some("kept") => {
+                anyhow::ensure!(allowance == (0, 0), "{allowance:?}");
+                (0..0, Some("again"), false, 0)
+            }
+            Some("again") => {
+                anyhow::ensure!(allowance == (1, MAX_PAGE_BYTES), "{allowance:?}");
+                (2..4, None, false, 1)
+            }
+            other => anyhow::bail!("Unexpected cursor {other:?}"),
+        };
+        let base = p.pool.config["url"].as_text();
+        let candidates: Vec<_> = images
+            .map(|n| CrawlCandidate {
+                url: format!("{base}/{n}.png"),
+                preview_url: None,
+                provider_data: Default::default(),
+            })
+            .collect();
+        Ok(CrawlerEnumerateResult {
+            resolved_urls: vec![base.to_owned()],
+            usage: CrawlUsage {
+                pages,
+                candidates: candidates.len() as u32,
+                bytes: u64::from(pages) * 10,
+            },
+            candidates,
+            next_cursor: next_cursor.map(Into::into),
+            next_is_continuation,
+            pages_total: Some(1),
+        })
     }
     #[test]
     fn worker() {
@@ -3466,13 +3548,68 @@ mod discovery {
             p: TargetUpdateAxes,
         ) -> anyhow::Result<TargetSessionInfo> {
             let mut lock = self.0.lock().unwrap();
-            let recipe = lock.last_entry().unwrap().into_mut();
-            recipe.frames.push(p.axes.clone());
+            let mut entry = lock.last_entry().context("Unknown target handle")?;
+            let recipe = entry.get_mut();
+            anyhow::ensure!(
+                recipe.frames.len() as u64 == p.frame_revision,
+                "Stale frame"
+            );
+            let fitting = p.axes.sampler == "UMAP";
+            if !fitting && p.axes != recipe.frames[p.frame_revision as usize - 1] {
+                recipe.frames.push(p.axes.clone());
+            }
             Ok(TargetSessionInfo {
                 target_id: p.target_id,
-                frame_revision: 2,
+                frame_revision: recipe.frames.len() as u64,
+                target_revision: recipe.revision,
+                fit: fitting.then(|| FitProgress {
+                    fit_id: "fit".into(),
+                    sampler: p.axes.sampler.clone(),
+                    expected_frame_revision: p.frame_revision + 1,
+                    elapsed_ms: 1,
+                }),
                 axes: p.axes,
                 recipe: recipe.clone(),
+                ..Default::default()
+            })
+        }
+        fn target_fit(
+            &self,
+            ctx: &PluginContext,
+            _: &CancelToken,
+            p: TargetFit,
+        ) -> anyhow::Result<TargetSessionInfo> {
+            let mut lock = self.0.lock().unwrap();
+            let mut entry = lock.last_entry().context("Unknown target handle")?;
+            let recipe = entry.get_mut();
+            let fit = match p.fit_id.as_str() {
+                "fit" => Some(FitProgress {
+                    fit_id: "fit".into(),
+                    sampler: "UMAP".into(),
+                    expected_frame_revision: recipe.frames.len() as u64 + 1,
+                    elapsed_ms: 2,
+                }),
+                // The same fit once it has finished.
+                "finished" => {
+                    recipe.frames.push(TargetAxes {
+                        sampler: "UMAP".into(),
+                        ..Default::default()
+                    });
+                    None
+                }
+                // A cancel, which leaves the frames alone.
+                "" => {
+                    fs::write(ctx.data_dir().join("fit-cancelled"), p.target_id.as_bytes())?;
+                    None
+                }
+                _ => anyhow::bail!("Stale target fit"),
+            };
+            Ok(TargetSessionInfo {
+                target_id: p.target_id,
+                frame_revision: recipe.frames.len() as u64,
+                target_revision: recipe.revision,
+                recipe: recipe.clone(),
+                fit,
                 ..Default::default()
             })
         }
@@ -3497,10 +3634,19 @@ mod discovery {
         }
         fn target_score(
             &self,
-            _: &PluginContext,
-            _: &CancelToken,
+            ctx: &PluginContext,
+            cancel: &CancelToken,
             p: TargetScore,
         ) -> anyhow::Result<Vec<CandidateScore>> {
+            if p.target_revision == 21 {
+                fs::write(ctx.data_dir().join("score-occupied"), b"")?;
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !ctx.data_dir().join("release-score").exists() && Instant::now() < deadline {
+                    cancel.check()?;
+                    thread::sleep(Duration::from_millis(10));
+                }
+                anyhow::bail!("score probe ended");
+            }
             let lock = self.0.lock().unwrap();
             let recipe = lock.get(&p.target_revision).expect("lease or replay");
             anyhow::ensure!(
@@ -3523,20 +3669,25 @@ mod discovery {
                     "Unsupported candidate"
                 );
             }
-            Ok(p.candidates
+            p.candidates
                 .into_iter()
-                .enumerate()
-                .map(|(i, c)| CandidateScore {
-                    target: TargetRunRef {
-                        target_id: p.target_id.clone(),
-                        revision: p.target_revision,
-                    },
-                    digest: c.digest,
-                    match_score: 0.4 + 0.5 * i as f64,
-                    near_duplicate_cosine: Some(0.999),
-                    ..Default::default()
+                .map(|c| {
+                    Ok(CandidateScore {
+                        target: TargetRunRef {
+                            target_id: p.target_id.clone(),
+                            revision: p.target_revision,
+                        },
+                        match_score: if fs::read(&c.staged_path)? == test_png(12) {
+                            0.4
+                        } else {
+                            0.9
+                        },
+                        digest: c.digest,
+                        near_duplicate_cosine: Some(0.999),
+                        ..Default::default()
+                    })
                 })
-                .collect())
+                .collect()
         }
         fn target_close(
             &self,
@@ -3688,7 +3839,7 @@ label = "Map""#,
         target_crawl(true);
     }
     fn target_crawl(bad: bool) {
-        let (_scratch, h, id, point_key, _rx) = target_fixture();
+        let (scratch, h, id, point_key, _rx) = target_fixture();
         let api = &h.api;
         let deadline = Instant::now() + Duration::from_secs(15);
         let target_id = api
@@ -3781,6 +3932,24 @@ label = "Map""#,
             target_id,
         })
         .unwrap();
+        let marked = |name: &str| {
+            walkdir::WalkDir::new(scratch.path())
+                .into_iter()
+                .flatten()
+                .any(|entry| entry.file_name() == name)
+        };
+        let until_marked = |name: &str| {
+            while !marked(name) {
+                assert!(Instant::now() < deadline, "missing {name}");
+                thread::sleep(Duration::from_millis(15));
+            }
+        };
+        // The running job keeps the target, but nobody waits for a fit. A
+        // restarted worker has none to cancel.
+        if bad {
+            until_marked("fit-cancelled");
+        }
+        assert!(!marked("closed"));
         for data in (11..=if bad { 14 } else { 13 }).map(test_png) {
             http.recv_timeout(Duration::from_secs(5))
                 .unwrap()
@@ -3793,6 +3962,7 @@ label = "Map""#,
             (done.staged, done.skipped, done.error),
             (2, if bad { 2 } else { 1 }, None)
         );
+        until_marked("closed");
         if bad {
             assert!(
                 done.message.contains("Unsupported candidate"),
@@ -3939,6 +4109,58 @@ label = "Map""#,
             thread::sleep(Duration::from_millis(40));
         }
     }
+    fn assert_cancelled(job: &DiscoveryJob) {
+        assert!(job.finished && job.cancelled, "{job:?}");
+        assert_eq!(job.error, None);
+        assert!(job
+            .pools
+            .iter()
+            .all(|pool| pool.terminal == Some(PoolEnd::Cancelled)));
+    }
+    fn start(api: &SpatialApiClient, run: &DiscoveryRun, request: &str) -> DiscoveryJob {
+        let preview = api.discovery_preview(run).unwrap();
+        api.discovery_jobs(&StartDiscovery {
+            session_id: run.session_id.clone(),
+            preview_id: preview.preview_id,
+            request_id: request.into(),
+        })
+        .unwrap()
+    }
+    /// Answers every listed path once, in whatever order they are asked for.
+    fn serve(
+        http: impl Into<Arc<Server>>,
+        routes: impl IntoIterator<Item = (&'static str, u16, Vec<u8>)>,
+    ) -> thread::JoinHandle<()> {
+        let mut routes: std::collections::BTreeMap<_, _> = routes
+            .into_iter()
+            .map(|(path, code, data)| (path.to_owned(), (code, data)))
+            .collect();
+        let http = http.into();
+        thread::spawn(move || {
+            while !routes.is_empty() {
+                let request = http
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap()
+                    .unwrap_or_else(|| panic!("never asked for {:?}", routes.keys()));
+                assert!(request
+                    .headers()
+                    .iter()
+                    .any(|h| h.field.equiv("User-Agent") && !h.value.as_str().is_empty()));
+                let (code, data) = routes
+                    .remove(request.url())
+                    .unwrap_or_else(|| panic!("unexpected {}", request.url()));
+                request
+                    .respond(tiny_http::Response::from_data(data).with_status_code(code))
+                    .unwrap();
+            }
+        })
+    }
+    fn gallery(images: std::ops::Range<u32>) -> Vec<u8> {
+        images
+            .map(|n| format!("<img src='/{n}.png'>"))
+            .collect::<String>()
+            .into_bytes()
+    }
     fn test_png(size: u32) -> Vec<u8> {
         let mut bytes = std::io::Cursor::new(vec![]);
         image::DynamicImage::new_rgb8(size, size)
@@ -3950,7 +4172,7 @@ label = "Map""#,
     fn discovery_two_pools_skip_404_then_advance_past_seen_urls() {
         let (scratch, h, id, _offers) = fixture();
         let api = &h.api;
-        let http = Server::http("127.0.0.1:0").unwrap();
+        let http = Arc::new(Server::http("127.0.0.1:0").unwrap());
         let base = format!("http://{}", http.server_addr());
         let first = pool(format!("{base}/one"));
         let mut second = pool(format!("{base}/two"));
@@ -3965,37 +4187,45 @@ label = "Map""#,
                 pools: vec![first.clone(), second.clone()],
             })
             .unwrap();
-        let server = thread::spawn(move || {
-            for (path,code,data) in [
-                ("/one",200,b"<img src='/a.png'><img src='/404.png'><img src='/b.png'>".to_vec()),
-                ("/a.png",200,test_png(11)),
-                ("/404.png",404,vec![]),
-                ("/b.png",200,test_png(12)),
-                ("/two",200,b"<img src='/c.png'>".to_vec()),
-                ("/c.png",200,test_png(13)),
-                ("/one",503,vec![]),
-                ("/two",200,b"<img src='/a.png#again'><img src='/b.png'><img src='/c.png'><img src='/d.png'>".to_vec()),
-                ("/d.png",200,test_png(14)),
-            ] {
-                let request=http.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
-                assert_eq!(request.url(),path);
-                assert!(request.headers().iter().any(|h|h.field.equiv("User-Agent") && !h.value.as_str().is_empty()));
-                request.respond(tiny_http::Response::from_data(data).with_status_code(code)).unwrap();
-            }
-        });
         let start = |request: &str| {
-            let preview = api.discovery_preview(&run).unwrap();
-            let task = api
-                .discovery_jobs(&StartDiscovery {
-                    session_id: id.clone(),
-                    preview_id: preview.preview_id,
-                    request_id: request.into(),
-                })
-                .unwrap();
+            let task = start(api, &run, request);
             job(api, &id, &task.task_id)
         };
+        let server = serve(
+            http.clone(),
+            [
+                (
+                    "/one",
+                    200,
+                    b"<img src='/a.png'><img src='/404.png'><img src='/b.png'>".to_vec(),
+                ),
+                ("/a.png", 200, test_png(11)),
+                ("/404.png", 404, vec![]),
+                ("/b.png", 200, test_png(12)),
+                ("/two", 200, b"<img src='/c.png'>".to_vec()),
+                ("/c.png", 200, test_png(13)),
+            ],
+        );
         let done = start("first");
         assert_eq!((done.staged, done.skipped, done.error), (3, 1, None));
+        server.join().unwrap();
+        let rows: Vec<_> = done
+            .pools
+            .iter()
+            .map(|p| {
+                (
+                    p.entry_id.as_str(),
+                    p.page,
+                    p.enumerated,
+                    p.fetched,
+                    p.staged,
+                    p.skipped,
+                )
+            })
+            .collect();
+        assert_eq!(rows, [("test", 1, 3, 2, 2, 1), ("two", 1, 1, 1, 1, 0)]);
+        assert!(done.pools.iter().all(|p| p.terminal == Some(PoolEnd::Done)));
+        assert_eq!(done.budget, CrawlBudget::default());
         let mut items = api.discovery_review(&id, None, 10).unwrap().items;
         items.sort_by_key(|i| i.width);
         assert_eq!(
@@ -4020,9 +4250,27 @@ label = "Map""#,
                 .unwrap()
                 .contains("/b.png")
         );
+        let server = serve(
+            http,
+            [
+                ("/one", 503, vec![]),
+                (
+                    "/two",
+                    200,
+                    b"<img src='/a.png#again'><img src='/b.png'><img src='/c.png'><img src='/d.png'>"
+                        .to_vec(),
+                ),
+                ("/d.png", 200, test_png(14)),
+            ],
+        );
         let done = start("second");
-        assert_eq!(done.usage.candidates, 1);
+        // Images known from before are listed, and so paid for, all the same.
+        assert_eq!((done.usage.pages, done.usage.candidates), (2, 4));
+        // The failed page did not say how much of it was downloaded.
+        assert!(done.usage.bytes >= MAX_PAGE_BYTES);
         assert_eq!((done.staged, done.skipped, done.error), (1, 4, None));
+        assert!(matches!(done.pools[0].terminal, Some(PoolEnd::Error(_))));
+        assert_eq!(done.pools[1].terminal, Some(PoolEnd::Done));
         server.join().unwrap();
         let updated = api
             .discovery_pools(&SavePools {
@@ -4086,10 +4334,7 @@ label = "Map""#,
             action: TaskControlAction::Cancel,
         })
         .unwrap();
-        assert!(job(api, &id, &task.task_id)
-            .error
-            .unwrap()
-            .contains("Cancelled"));
+        assert_cancelled(&job(api, &id, &task.task_id));
         assert_eq!(transfers.read_dir().unwrap().count(), 0);
         api.cancel_catalog(&id).unwrap();
     }
@@ -4201,22 +4446,17 @@ label = "Map""#,
                 .to_vec();
         let total = html.len() + small.len() + original.len() + other.len() + bad.len();
         let large = original.clone();
-        let server = thread::spawn(move || {
-            for (path, data) in [
-                ("/gallery?q=sea%20%26%20sky", html),
-                ("/large.png", large),
-                ("/other.png", other),
-                ("/bad.png", bad),
-                ("/tiny.png", small),
-            ] {
-                let request = http.recv_timeout(Duration::from_secs(8)).unwrap().unwrap();
-                assert_eq!(request.url(), path);
-                request
-                    .respond(tiny_http::Response::from_data(data))
-                    .unwrap();
-            }
-            // Dropping the server makes a refetch impossible.
-        });
+        // Dropping the server makes a refetch impossible.
+        let server = serve(
+            http,
+            [
+                ("/gallery?q=sea%20%26%20sky", 200, html),
+                ("/large.png", 200, large),
+                ("/other.png", 200, other),
+                ("/bad.png", 200, bad),
+                ("/tiny.png", 200, small),
+            ],
+        );
         let start = StartDiscovery {
             session_id: id.clone(),
             preview_id: preview.preview_id,
@@ -4231,7 +4471,13 @@ label = "Map""#,
             (done.staged, done.skipped, done.usage.bytes),
             (2, 2, total as u64)
         );
-        assert!(done.message.contains("below"));
+        assert!(
+            ["below", "Unsupported"]
+                .iter()
+                .any(|reason| done.message.contains(reason)),
+            "{}",
+            done.message
+        );
         wait(&offers, true, 2);
         let first = api.discovery_review(&id, None, 1).unwrap();
         let second = api
@@ -4312,10 +4558,7 @@ label = "Map""#,
             action: TaskControlAction::Cancel,
         })
         .unwrap();
-        assert!(job(api, &id, &task.task_id)
-            .error
-            .unwrap()
-            .contains("Cancelled"));
+        assert_cancelled(&job(api, &id, &task.task_id));
         api.disable_plugin(ID, false).unwrap();
         wait(&rx, false, 0);
         assert_eq!(
@@ -4374,32 +4617,40 @@ label = "Map""#,
                 request_id: "cancel-after-3".into(),
             })
             .unwrap();
-        let (fourth_seen_tx, fourth_seen_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let server = thread::spawn(move || {
-            for (path, data) in [
-                (
-                    "/gallery",
-                    b"<img src='/a.png'><img src='/b.png'><img src='/c.png'><img src='/d.png'>"
-                        .to_vec(),
-                ),
-                ("/a.png", test_png(31)),
-                ("/b.png", test_png(32)),
-                ("/c.png", test_png(33)),
-            ] {
-                let req = http.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
-                assert_eq!(req.url(), path);
-                req.respond(tiny_http::Response::from_data(data)).unwrap();
+            let mut held = vec![];
+            for _ in 0..7 {
+                let request = http.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+                let size = match request.url() {
+                    "/gallery" => {
+                        let data = tiny_http::Response::from_data(gallery(30..36));
+                        request.respond(data).unwrap();
+                        continue;
+                    }
+                    image => image[1..3].parse().unwrap(),
+                };
+                if size < 33 {
+                    let data = tiny_http::Response::from_data(test_png(size));
+                    request.respond(data).unwrap();
+                } else {
+                    held.push((size, request));
+                }
             }
-            let fourth = http.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
-            assert_eq!(fourth.url(), "/d.png");
-            let _ = fourth_seen_tx.send(());
-            let _ = release_rx.recv_timeout(Duration::from_secs(10));
-            let _ = fourth.respond(tiny_http::Response::from_data(test_png(34)));
+            release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            for (size, request) in held {
+                let _ = request.respond(tiny_http::Response::from_data(test_png(size)));
+            }
         });
-        fourth_seen_rx
-            .recv_timeout(Duration::from_secs(10))
-            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while api.discovery_state(&id).unwrap().jobs[0].staged < 3 {
+            assert!(
+                Instant::now() < deadline,
+                "{:?}",
+                api.discovery_state(&id).unwrap().jobs
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
         api.control_task(&TaskControlRequest {
             session_id: id.clone(),
             task_id: task.task_id.clone(),
@@ -4409,9 +4660,10 @@ label = "Map""#,
         let _ = release_tx.send(());
         let done = job(api, &id, &task.task_id);
         server.join().unwrap();
-        assert!(done.error.as_deref().unwrap_or("").contains("Cancelled"));
+        assert_cancelled(&done);
         assert_eq!(done.staged, 3);
-        assert_eq!(api.discovery_review(&id, None, 10).unwrap().items.len(), 3);
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(api.discovery_review(&id, None, 10).unwrap().total, 3);
         api.cancel_catalog(&id).unwrap();
     }
     #[test]
@@ -4442,6 +4694,7 @@ label = "Map""#,
                 width: 1,
                 height: 1,
                 bytes: 1,
+                staged_seq: 0,
                 score: None,
                 dhash: None,
                 perceptual_duplicate: false,
@@ -4525,11 +4778,739 @@ label = "Map""#,
         assert_eq!(fetches, 1);
         assert_eq!(done.error, None);
         assert_eq!(done.staged, 1);
+        assert_eq!(done.pools[0].terminal, Some(PoolEnd::QueueFull));
         assert!(
             done.message.contains("Review queue full"),
             "{}",
             done.message
         );
+        api.cancel_catalog(&id).unwrap();
+    }
+
+    #[test]
+    fn discovery_http_commit_holds_undoes_and_conflicts() {
+        let (scratch, h, id, offers) = fixture();
+        let api = &h.api;
+        let http = Server::http("127.0.0.1:0").unwrap();
+        let state = api
+            .discovery_pools(&SavePools {
+                remove_id: None,
+                session_id: id.clone(),
+                revision: 0,
+                pools: vec![pool(format!("http://{}/gallery", http.server_addr()))],
+            })
+            .unwrap();
+        let server = serve(
+            http,
+            [
+                ("/gallery", 200, gallery(300..303)),
+                ("/300.png", 200, test_png(300)),
+                ("/301.png", 200, test_png(301)),
+                ("/302.png", 200, test_png(302)),
+            ],
+        );
+        let task = start(api, &run(&id), "search");
+        assert_eq!(job(api, &id, &task.task_id).staged, 3);
+        server.join().unwrap();
+        wait(&offers, true, 3);
+        let newest = |cursor: Option<&str>, limit| {
+            api.discovery_review_ordered(&id, cursor, limit, None, ReviewOrder::Newest)
+                .unwrap()
+        };
+        let first = newest(None, 2);
+        assert_eq!((first.total, first.items.len()), (3, 2));
+        let rest = newest(first.next_cursor.as_deref(), 2);
+        let mut items = first.items;
+        items.extend(rest.items);
+        assert!(items.windows(2).all(|w| w[0].staged_seq > w[1].staged_seq));
+        items.sort_by_key(|item| item.width);
+        let [keep, drop_a, drop_b] = &items[..] else {
+            panic!("{items:?}")
+        };
+
+        let original = api.discovery_original(&id, &keep.digest).unwrap();
+        assert_eq!(original.bytes, test_png(300));
+        assert_eq!(original.content_type.as_deref(), Some("image/png"));
+        assert_eq!(original.extension, "png");
+        let side = |max_side| {
+            let bytes = api
+                .discovery_thumbnail_sized(&id, &keep.digest, max_side)
+                .unwrap();
+            imagesize::blob_size(&bytes).unwrap().width
+        };
+        let stored = side(None);
+        assert_eq!((side(Some(200)), side(Some(0))), (256, stored));
+        assert_eq!(side(Some(9999)), stored);
+
+        let commit = CommitSelection {
+            session_id: id.clone(),
+            request_id: "commit".into(),
+            destination_id: state.destinations[0].clone(),
+            approve: vec![keep.digest.clone()],
+            reject: vec![drop_a.digest.clone(), drop_b.digest.clone()],
+            grace_ms: 1,
+        };
+        let mut twice = commit.clone();
+        twice.reject.push(keep.digest.clone());
+        assert!(api.discovery_commit(&twice).is_err());
+        let mut nowhere = commit.clone();
+        nowhere.destination_id = "/nowhere".into();
+        assert!(api.discovery_commit(&nowhere).is_err());
+        let result = api.discovery_commit(&commit).unwrap();
+        assert_eq!(result.saved.len(), 1);
+        assert!(result.failed.is_empty() && result.skipped.is_empty());
+        let saved = result.saved[0].path.clone().unwrap();
+        assert_eq!(fs::read(saved).unwrap(), test_png(300));
+        assert_eq!(result.discarded.len(), 2);
+        assert!(result.remaining_ms.unwrap() > 50_000);
+        let replay = api.discovery_commit(&commit).unwrap();
+        assert_eq!(replay.undo_token, result.undo_token);
+        let mut other = commit.clone();
+        other.reject.pop();
+        let url = format!("{}/discovery/commit", h.url);
+        let conflict = h
+            .client
+            .post(url)
+            .header(AUTH_TOKEN_HEADER, TOKEN)
+            .json(&other)
+            .send()
+            .unwrap();
+        assert_eq!(conflict.status().as_u16(), 409);
+
+        wait(&offers, true, 0);
+        assert_eq!(newest(None, 10).total, 0);
+        for digest in [&keep.digest, &drop_a.digest] {
+            assert!(matches!(
+                api.discovery_original(&id, digest),
+                Err(OriginalReadError::Unavailable(message)) if message.contains("no longer staged")
+            ));
+        }
+        let held = api.discovery_state(&id).unwrap().held.unwrap();
+        assert_eq!((held.saved, held.discarded), (1, 2));
+        assert_eq!(held.destination_id, state.destinations[0]);
+        let undo = UndoDiscardRequest {
+            session_id: id.clone(),
+            undo_token: held.undo_token,
+        };
+        let restored = api.discovery_commit_undo(&undo).unwrap();
+        assert_eq!((restored.restored.len(), restored.expired), (2, false));
+        wait(&offers, true, 2);
+        assert_eq!(newest(None, 10).total, 2);
+        assert!(api.discovery_state(&id).unwrap().held.is_none());
+        assert!(!scratch
+            .path()
+            .join("state/discovery/rejected.jsonl")
+            .exists());
+        // A conflict is reported as one even for a destination that is gone.
+        other.destination_id = "/nowhere".into();
+        let conflict = h
+            .client
+            .post(format!("{}/discovery/commit", h.url))
+            .header(AUTH_TOKEN_HEADER, TOKEN)
+            .json(&other)
+            .send()
+            .unwrap();
+        assert_eq!(conflict.status().as_u16(), 409);
+        fs::remove_dir_all(scratch.path().join("state/discovery/pending")).unwrap();
+        let url = format!("/discovery/original/{}?session_id={id}", drop_a.digest);
+        let gone = h
+            .client
+            .get(format!("{}{url}", h.url))
+            .header(AUTH_TOKEN_HEADER, TOKEN)
+            .send()
+            .unwrap();
+        assert_eq!(gone.status().as_u16(), 410);
+        assert!(matches!(
+            api.discovery_original(&id, &drop_a.digest),
+            Err(OriginalReadError::Unavailable(_))
+        ));
+        api.cancel_catalog(&id).unwrap();
+        // An expired session says nothing about the image.
+        assert!(matches!(
+            api.discovery_original(&id, &drop_a.digest),
+            Err(OriginalReadError::Other(message)) if message.contains("session_expired")
+        ));
+    }
+    #[test]
+    fn discovery_runs_pools_and_fetches_together_within_bounds() {
+        let (_scratch, h, id, _offers) = fixture();
+        let api = &h.api;
+        let http = Server::http("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", http.server_addr());
+        let mut run = run(&id);
+        run.pool_ids.clear();
+        let pools = (0..5)
+            .map(|n| {
+                let mut pool = pool(format!("{base}/pool{n}"));
+                pool.entry.entry_id = n.to_string();
+                run.pool_ids.push(n.to_string());
+                pool
+            })
+            .collect();
+        api.discovery_pools(&SavePools {
+            remove_id: None,
+            session_id: id.clone(),
+            revision: 0,
+            pools,
+        })
+        .unwrap();
+        let server = thread::spawn(move || {
+            let next = |wait| http.recv_timeout(Duration::from_millis(wait)).unwrap();
+            // Four pools list at once, and no fifth.
+            let listings: Vec<_> = (0..4).map(|_| next(10_000).unwrap()).collect();
+            assert!(next(200).is_none());
+            for request in listings {
+                // Every pool lists the same images.
+                let page = tiny_http::Response::from_data(gallery(20..30));
+                request.respond(page).unwrap();
+            }
+            // Six images download at once while the fifth pool lists.
+            let mut seen = std::collections::BTreeSet::new();
+            let mut fetches = vec![];
+            while fetches.len() < 6 || seen.len() < 7 {
+                let request = next(10_000).unwrap();
+                assert!(seen.insert(request.url().to_owned()), "{}", request.url());
+                if request.url() == "/pool4" {
+                    let page = tiny_http::Response::from_data(gallery(28..32));
+                    request.respond(page).unwrap();
+                } else {
+                    fetches.push(request);
+                }
+            }
+            assert!(next(200).is_none());
+            while seen.len() < 13 || !fetches.is_empty() {
+                let request = fetches.pop().unwrap_or_else(|| next(10_000).unwrap());
+                seen.insert(request.url().to_owned());
+                let size = request.url()[1..3].parse().unwrap();
+                let image = tiny_http::Response::from_data(test_png(size));
+                request.respond(image).unwrap();
+            }
+            assert!(next(200).is_none());
+        });
+        let task = start(api, &run, "together");
+        let done = job(api, &id, &task.task_id);
+        server.join().unwrap();
+        assert_eq!((done.staged, done.error), (12, None));
+        // 4 × 10 + 4 listed, of which 12 differ. All of them are paid for.
+        assert_eq!((done.skipped, done.usage.candidates), (32, 44));
+        assert_eq!(done.usage.pages, 5);
+        assert!(done.pools.iter().all(|p| p.terminal == Some(PoolEnd::Done)));
+        api.cancel_catalog(&id).unwrap();
+    }
+    #[test]
+    fn discovery_evicted_continuation_is_reread_and_charged_once() {
+        let (_scratch, h, id, _offers) = fixture();
+        let api = &h.api;
+        let http = Server::http("127.0.0.1:0").unwrap();
+        let mut row = pool(format!("http://{}", http.server_addr()));
+        row.entry
+            .config
+            .insert("evict".into(), ControlValue::Bool(true));
+        api.discovery_pools(&SavePools {
+            remove_id: None,
+            session_id: id.clone(),
+            revision: 0,
+            pools: vec![row],
+        })
+        .unwrap();
+        let images = [
+            ("/0.png", 20),
+            ("/1.png", 21),
+            ("/2.png", 22),
+            ("/3.png", 23),
+        ]
+        .map(|(path, size)| (path, 200, test_png(size)));
+        let bytes: usize = images.iter().map(|image| image.2.len()).sum();
+        let server = serve(http, images);
+        let task = start(api, &run(&id), "evict");
+        let done = job(api, &id, &task.task_id);
+        assert_eq!((done.staged, done.error.clone()), (4, None), "{done:?}");
+        server.join().unwrap();
+        assert_eq!(
+            done.usage,
+            CrawlUsage {
+                pages: 2,
+                candidates: 4,
+                bytes: bytes as u64 + 20
+            }
+        );
+        let pool = &done.pools[0];
+        assert_eq!((pool.page, pool.pages_total), (1, Some(1)));
+        assert_eq!(pool.terminal, Some(PoolEnd::Done));
+        api.cancel_catalog(&id).unwrap();
+    }
+    fn special_pool(api: &SpatialApiClient, id: &str, http: &Server, key: &str) {
+        let mut row = pool(format!("http://{}", http.server_addr()));
+        row.entry
+            .config
+            .insert(key.into(), ControlValue::Bool(true));
+        api.discovery_pools(&SavePools {
+            remove_id: None,
+            session_id: id.into(),
+            revision: 0,
+            pools: vec![row],
+        })
+        .unwrap();
+    }
+    #[test]
+    fn discovery_exhausted_listing_budget_still_fetches_what_is_queued() {
+        let (_scratch, h, id, _offers) = fixture();
+        let api = &h.api;
+        let http = Server::http("127.0.0.1:0").unwrap();
+        special_pool(api, &id, &http, "endless");
+        let task = start(api, &run(&id), "endless");
+        let budget = CrawlBudget::default();
+        for _ in 0..budget.pages {
+            let request = http
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap()
+                .expect("a queued image was dropped");
+            let page: u32 = request.url()[1..]
+                .strip_suffix(".png")
+                .unwrap()
+                .parse()
+                .unwrap();
+            // One at a time, so the queue outlives the listing.
+            thread::sleep(Duration::from_millis(10));
+            request
+                .respond(tiny_http::Response::from_data(test_png(20 + page)))
+                .unwrap();
+        }
+        let done = job(api, &id, &task.task_id);
+        assert_eq!((done.staged, done.error), (budget.pages, None));
+        assert_eq!(done.usage.pages, budget.pages);
+        assert_eq!(done.pools[0].terminal, Some(PoolEnd::Budget));
+        api.cancel_catalog(&id).unwrap();
+    }
+    #[test]
+    fn discovery_oversized_listing_is_charged_in_full() {
+        let (_scratch, h, id, _offers) = fixture();
+        let api = &h.api;
+        let http = Server::http("127.0.0.1:0").unwrap();
+        special_pool(api, &id, &http, "oversized");
+        let task = start(api, &run(&id), "oversized");
+        let done = job(api, &id, &task.task_id);
+        assert_eq!(
+            done.usage,
+            CrawlUsage {
+                pages: 1,
+                candidates: 100,
+                bytes: MAX_PAGE_BYTES
+            },
+            "{done:?}"
+        );
+        assert!(matches!(done.pools[0].terminal, Some(PoolEnd::Error(_))));
+        api.cancel_catalog(&id).unwrap();
+    }
+    #[test]
+    fn discovery_continuation_without_cursor_is_charged_in_full() {
+        let (_scratch, h, id, _offers) = fixture();
+        let api = &h.api;
+        let http = Server::http("127.0.0.1:0").unwrap();
+        special_pool(api, &id, &http, "malformed_continuation");
+        let task = start(api, &run(&id), "malformed_continuation");
+        let done = job(api, &id, &task.task_id);
+        assert_eq!(
+            done.usage,
+            CrawlUsage {
+                pages: 1,
+                candidates: 100,
+                bytes: MAX_PAGE_BYTES
+            },
+            "{done:?}"
+        );
+        assert!(matches!(done.pools[0].terminal, Some(PoolEnd::Error(_))));
+        api.cancel_catalog(&id).unwrap();
+    }
+    #[test]
+    fn discovery_cancel_remains_prompt_during_another_ranked_start() {
+        let (scratch, h, id, point_key, _rx) = target_fixture();
+        let api = &h.api;
+        let target_id = api
+            .target_open(&TargetOpen {
+                session_id: id.clone(),
+                point_key,
+                space: None,
+            })
+            .unwrap()
+            .target_id;
+        api.target_set(&TargetSet {
+            session_id: id.clone(),
+            target_id: target_id.clone(),
+            revision: 21,
+            force: 1.,
+            ..Default::default()
+        })
+        .unwrap();
+        let http = Server::http("127.0.0.1:0").unwrap();
+        api.discovery_pools(&SavePools {
+            session_id: id.clone(),
+            revision: 0,
+            pools: vec![pool(format!("http://{}/one.png", http.server_addr()))],
+            remove_id: None,
+        })
+        .unwrap();
+        let mut r = run(&id);
+        r.target = Some(TargetRunRef {
+            target_id,
+            revision: 21,
+        });
+        let preview = api.discovery_preview(&r).unwrap();
+        let original = StartDiscovery {
+            session_id: id.clone(),
+            preview_id: preview.preview_id,
+            request_id: "started".into(),
+        };
+        let task = api.discovery_jobs(&original).unwrap();
+        http.recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap()
+            .respond(tiny_http::Response::from_data(test_png(17)))
+            .unwrap();
+
+        let marker = |name: &str| {
+            let until = Instant::now() + Duration::from_secs(3);
+            loop {
+                if let Some(entry) = walkdir::WalkDir::new(scratch.path())
+                    .into_iter()
+                    .flatten()
+                    .find(|entry| entry.file_name() == name)
+                {
+                    return entry.into_path();
+                }
+                assert!(Instant::now() < until, "missing {name}");
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let score = marker("score-occupied");
+        let second = {
+            let api = api.clone();
+            thread::spawn(move || {
+                api.discovery_jobs(&StartDiscovery {
+                    request_id: "during-score".into(),
+                    ..original
+                })
+            })
+        };
+        thread::sleep(Duration::from_millis(40));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let cancel = {
+            let api = api.clone();
+            let id = id.clone();
+            thread::spawn(move || {
+                tx.send(api.control_task(&TaskControlRequest {
+                    session_id: id,
+                    task_id: task.task_id,
+                    action: TaskControlAction::Cancel,
+                }))
+                .unwrap();
+            })
+        };
+        let before_release = rx.recv_timeout(Duration::from_millis(450));
+        fs::write(score.with_file_name("release-score"), b"").unwrap();
+        let _ = second.join().unwrap();
+        cancel.join().unwrap();
+        let _ = api.cancel_catalog(&id);
+        assert!(
+            matches!(before_release, Ok(Ok(()))),
+            "cancel waited for the score while a second Start awaited the target lease: {before_release:?}"
+        );
+    }
+    #[test]
+    fn discovery_target_fit_cancel_bypasses_scoring_lock() {
+        let (scratch, h, id, point_key, _rx) = target_fixture();
+        let api = &h.api;
+        let target_id = api
+            .target_open(&TargetOpen {
+                session_id: id.clone(),
+                point_key,
+                space: None,
+            })
+            .unwrap()
+            .target_id;
+        api.target_set(&TargetSet {
+            session_id: id.clone(),
+            target_id: target_id.clone(),
+            revision: 21,
+            force: 1.,
+            ..Default::default()
+        })
+        .unwrap();
+        let http = Server::http("127.0.0.1:0").unwrap();
+        api.discovery_pools(&SavePools {
+            session_id: id.clone(),
+            revision: 0,
+            pools: vec![pool(format!("http://{}/one.png", http.server_addr()))],
+            remove_id: None,
+        })
+        .unwrap();
+        let mut r = run(&id);
+        r.target = Some(TargetRunRef {
+            target_id: target_id.clone(),
+            revision: 21,
+        });
+        let preview = api.discovery_preview(&r).unwrap();
+        let _task = api
+            .discovery_jobs(&StartDiscovery {
+                session_id: id.clone(),
+                preview_id: preview.preview_id,
+                request_id: "score-hold".into(),
+            })
+            .unwrap();
+        http.recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap()
+            .respond(tiny_http::Response::from_data(test_png(19)))
+            .unwrap();
+        let until = Instant::now() + Duration::from_secs(3);
+        let score = loop {
+            if let Some(entry) = walkdir::WalkDir::new(scratch.path())
+                .into_iter()
+                .flatten()
+                .find(|entry| entry.file_name() == "score-occupied")
+            {
+                break entry.into_path();
+            }
+            assert!(Instant::now() < until, "missing score-occupied");
+            thread::sleep(Duration::from_millis(10));
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let cancel_fit = {
+            let api = api.clone();
+            let id = id.clone();
+            let target_id = target_id.clone();
+            thread::spawn(move || {
+                tx.send(api.target_fit(&TargetFit {
+                    session_id: id,
+                    target_id,
+                    fit_id: String::new(),
+                }))
+                .unwrap();
+            })
+        };
+        let before_release = rx.recv_timeout(Duration::from_millis(450));
+        fs::write(score.with_file_name("release-score"), b"").unwrap();
+        cancel_fit.join().unwrap();
+        let _ = api.cancel_catalog(&id);
+        let reply = before_release
+            .expect("empty-fit_id cancel waited for the scoring lock")
+            .expect("empty-fit_id cancel failed");
+        assert_eq!(reply.target_id, target_id);
+        assert!(reply.fit.is_none());
+    }
+    #[test]
+    fn discovery_finished_search_cannot_be_cancelled() {
+        let (_scratch, h, id, _offers) = fixture();
+        let api = &h.api;
+        let http = Server::http("127.0.0.1:0").unwrap();
+        special_pool(api, &id, &http, "oversized");
+        let task = start(api, &run(&id), "done");
+        assert!(!job(api, &id, &task.task_id).cancelled);
+        let cancel = api.control_task(&TaskControlRequest {
+            session_id: id.clone(),
+            task_id: task.task_id.clone(),
+            action: TaskControlAction::Cancel,
+        });
+        assert!(cancel.is_err());
+        assert!(!job(api, &id, &task.task_id).cancelled);
+        api.cancel_catalog(&id).unwrap();
+    }
+    #[test]
+    fn discovery_fetches_without_usage_stop_at_the_byte_budget() {
+        let (_scratch, h, id, _offers) = fixture();
+        let api = &h.api;
+        let http = Server::http("127.0.0.1:0").unwrap();
+        let mut row = pool(format!("http://{}/gallery", http.server_addr()));
+        row.entry
+            .config
+            .insert("broken_fetch".into(), ControlValue::Bool(true));
+        api.discovery_pools(&SavePools {
+            remove_id: None,
+            session_id: id.clone(),
+            revision: 0,
+            pools: vec![row],
+        })
+        .unwrap();
+        let server = serve(http, [("/gallery", 200, gallery(0..60))]);
+        let task = start(api, &run(&id), "broken");
+        let done = job(api, &id, &task.task_id);
+        server.join().unwrap();
+        assert_eq!((done.staged, done.error), (0, None));
+        assert_eq!(done.usage.bytes, done.budget.bytes);
+        assert_eq!(done.pools[0].terminal, Some(PoolEnd::Budget));
+        assert!(done.skipped < 60);
+        api.cancel_catalog(&id).unwrap();
+    }
+    #[test]
+    fn discovery_worker_lost_during_a_fetch_keeps_its_reservation_charged() {
+        let (_scratch, h, id, rx) = fixture();
+        let api = &h.api;
+        let http = Server::http("127.0.0.1:0").unwrap();
+        api.discovery_pools(&SavePools {
+            remove_id: None,
+            session_id: id.clone(),
+            revision: 0,
+            pools: vec![pool(format!("http://{}/gallery", http.server_addr()))],
+        })
+        .unwrap();
+        let task = start(api, &run(&id), "lost");
+        let next = || http.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+        next()
+            .respond(tiny_http::Response::from_data(gallery(20..21)))
+            .unwrap();
+        let _unanswered = next();
+        api.restart_plugin(ID).unwrap();
+        let done = job(api, &id, &task.task_id);
+        assert_eq!((done.staged, done.cancelled), (0, false));
+        assert!(done.usage.bytes > MAX_ORIGINAL_BYTES);
+        assert!(done.error.unwrap().contains("Crawler changed"));
+        assert!(matches!(done.pools[0].terminal, Some(PoolEnd::Error(_))));
+        wait(&rx, true, 0);
+        api.cancel_catalog(&id).unwrap();
+    }
+    /// Opens a catalog whose only source can be crawled.
+    fn crawlable_catalog(scratch: &Path, api: &SpatialApiClient, url: &str) -> String {
+        let mut source = pool(url.into()).entry;
+        source.entry_id = "source".into();
+        let (tx, sessions) = std::sync::mpsc::channel();
+        let request = projection()
+            .with_roots(vec![scratch.join("images").display().to_string()])
+            .with_sources(vec![source])
+            .with_client_capabilities(vec![
+                CAPABILITY_PANEL_V2.into(),
+                CAPABILITY_SEMANTIC_DISCOVERY.into(),
+                CAPABILITY_DYNAMIC_SOURCES_V1.into(),
+            ]);
+        let stream = api.clone();
+        thread::spawn(move || {
+            let _ = stream.stream_catalog(&request, |event| match event {
+                CatalogStreamEvent::DiscoveryOffer { session_id, .. } => {
+                    tx.send(session_id).is_ok()
+                }
+                _ => true,
+            });
+        });
+        sessions.recv_timeout(Duration::from_secs(12)).unwrap()
+    }
+    #[test]
+    fn discovery_crawler_offline_since_startup_keeps_its_catalog_pool() {
+        let (scratch, h, id, rx) = fixture();
+        h.api.disable_plugin(ID, false).unwrap();
+        wait(&rx, false, 0);
+        h.api.cancel_catalog(&id).unwrap();
+        drop(h);
+        // Nothing about the source was ever asked or cached.
+        let plugins = scratch.path().join("workers");
+        let h = Harness::new(&scratch.path().join("state"), Some(&plugins));
+        let api = &h.api;
+        let catalog = crawlable_catalog(scratch.path(), api, "https://gallery.example/night");
+        let rows = api.discovery_state(&catalog).unwrap().pools;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        let row = &rows[0];
+        assert!(row.from_catalog && !row.provider_available);
+        assert_eq!(row.label, "From this catalog");
+        assert!(row.summary.is_empty() && row.display_identity.is_empty());
+        api.cancel_catalog(&catalog).unwrap();
+    }
+    #[test]
+    fn discovery_pool_rows_describe_themselves_and_survive_an_offline_provider() {
+        let (scratch, h, id, rx) = fixture();
+        let api = &h.api;
+        let url = "https://gallery.example/night/{query}";
+        let saved = api
+            .discovery_pools(&SavePools {
+                remove_id: None,
+                session_id: id.clone(),
+                revision: 0,
+                pools: vec![pool(url.into())],
+            })
+            .unwrap();
+        let row = &saved.pools[0];
+        assert_eq!(row.label, "gallery.example · night");
+        assert_eq!(row.display_identity, url);
+        assert_eq!(
+            row.summary,
+            "follows \"next page\" links · short side ≥ 8 px"
+        );
+        assert!(row.uses_query && row.provider_available);
+        // The same source in a catalog is described the same way.
+        let catalog = crawlable_catalog(scratch.path(), api, url);
+        let rows = api.discovery_state(&catalog).unwrap().pools;
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        let derived = &rows[1];
+        assert!(derived.from_catalog && !derived.pool.enabled);
+        let described = |row: &PoolRow| {
+            [&row.label, &row.summary, &row.display_identity].map(ToOwned::to_owned)
+        };
+        assert_eq!(described(derived), described(row));
+        assert!(derived.uses_query && derived.provider_available);
+
+        api.disable_plugin(ID, false).unwrap();
+        wait(&rx, false, 0);
+        let offline = api.discovery_state(&catalog).unwrap().pools;
+        assert_eq!(offline.len(), 2);
+        for (before, after) in rows.iter().zip(&offline) {
+            assert!(!after.provider_available);
+            assert_eq!(
+                PoolRow {
+                    provider_available: true,
+                    ..after.clone()
+                },
+                *before
+            );
+        }
+        for id in [&id, &catalog] {
+            api.cancel_catalog(id).unwrap();
+        }
+    }
+    #[test]
+    fn discovery_target_fit_keeps_the_frame_until_it_finishes() {
+        let (_scratch, h, id, point_key, _rx) = target_fixture();
+        let api = &h.api;
+        let target_id = api
+            .target_open(&TargetOpen {
+                session_id: id.clone(),
+                point_key,
+                space: None,
+            })
+            .unwrap()
+            .target_id;
+        let update = |frame_revision, sampler: &str| {
+            api.target_update_axes(&TargetUpdateAxes {
+                session_id: id.clone(),
+                target_id: target_id.clone(),
+                frame_revision,
+                axes: TargetAxes {
+                    sampler: sampler.into(),
+                    ..Default::default()
+                },
+            })
+        };
+        let poll = |fit_id: &str| {
+            api.target_fit(&TargetFit {
+                session_id: id.clone(),
+                target_id: target_id.clone(),
+                fit_id: fit_id.into(),
+            })
+        };
+        let started = update(1, "UMAP").unwrap();
+        assert_eq!(started.frame_revision, 1);
+        assert_eq!(started.fit.unwrap().expected_frame_revision, 2);
+        let running = poll("fit").unwrap();
+        assert_eq!((running.frame_revision, running.fit.is_some()), (1, true));
+        // Picking the accepted sampler again cancels the fit.
+        let cancelled = update(1, "").unwrap();
+        assert_eq!((cancelled.frame_revision, cancelled.fit), (1, None));
+        assert!(poll("other").unwrap_err().contains("Stale target fit"));
+        update(1, "UMAP").unwrap();
+        let finished = poll("finished").unwrap();
+        assert_eq!((finished.frame_revision, finished.fit), (2, None));
+        // The host replays the fitted frame into a restarted worker.
+        api.restart_plugin("builtin:axes").unwrap();
+        let next = update(2, "PCA").unwrap();
+        assert_eq!(next.frame_revision, 3);
+        let samplers: Vec<_> = next.recipe.frames.iter().map(|f| &*f.sampler).collect();
+        assert_eq!(samplers, ["", "UMAP", "PCA"]);
         api.cancel_catalog(&id).unwrap();
     }
 }

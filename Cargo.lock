@@ -7069,6 +7069,7 @@ dependencies = [
  "spatial_plugin_protocol",
  "spatial_sdk",
  "tempfile",
+ "tokio",
  "url_catalog",
 ]
 

@@ -48,6 +48,8 @@ struct Fixture {
     paths: Vec<String>,
     /// Blocks layouts while set.
     is_busy: Arc<AtomicBool>,
+    /// Blocks `embed_paths` scoring calls while set.
+    hold_embed_paths: Arc<AtomicBool>,
     /// Starts a new generation of the index, without the first file.
     dropped: Arc<AtomicBool>,
     /// Replaces the reply of one command.
@@ -77,12 +79,14 @@ impl Fixture {
             })
             .collect();
         let is_busy = Arc::new(AtomicBool::new(false));
+        let hold_embed_paths = Arc::new(AtomicBool::new(false));
         let dropped = Arc::new(AtomicBool::new(false));
         let broken: Arc<Mutex<BTreeMap<&str, MockResponse>>> = Arc::default();
         let socket = folder.path().join("media.sock");
         let daemon = Mock::start(&socket, {
             let paths = paths.clone();
             let is_busy = Arc::clone(&is_busy);
+            let hold_embed_paths = Arc::clone(&hold_embed_paths);
             let dropped = Arc::clone(&dropped);
             let broken = Arc::clone(&broken);
             move |request| {
@@ -93,14 +97,22 @@ impl Fixture {
                 if command == "vectors" {
                     return vectors(&paths, dropped.load(Ordering::Relaxed), &request);
                 }
-                answer(&paths, capabilities, &is_busy, command, &request)
+                answer(
+                    &paths,
+                    capabilities,
+                    &is_busy,
+                    &hold_embed_paths,
+                    command,
+                    &request,
+                )
             }
         });
-        let mut session = Session::start();
+        let mut session = Session::with_data(folder.path());
         session.configure(&socket, json!({"roots": root.to_str().unwrap()}));
         Self {
             paths,
             is_busy,
+            hold_embed_paths,
             dropped,
             broken,
             socket,
@@ -208,6 +220,7 @@ fn answer(
     paths: &[String],
     capabilities: &[&str],
     is_busy: &AtomicBool,
+    hold_embed_paths: &AtomicBool,
     command: &str,
     request: &Value,
 ) -> MockResponse {
@@ -230,7 +243,13 @@ fn answer(
         }
         "status" => ndjson(json!({"indexing": {"state": "idle"}})),
         "index_folders" => ndjson(json!({"state": "idle", "indexed": 0, "remaining": 0})),
-        "embed_paths" => ephemeral(request),
+        "embed_paths" => {
+            let until = Instant::now() + 2 * WAIT;
+            while hold_embed_paths.load(Ordering::Relaxed) && Instant::now() < until {
+                thread::sleep(Duration::from_millis(5));
+            }
+            ephemeral(request)
+        }
         "score_texts" if request["texts"] == json!(["scored"]) => ndjson(json!({
             "layout_space_id": "visual", "dim": DIM, "scoring_mode": "cosine",
             "scores": paths.iter().map(|path| (path.clone(), [0.5])).collect::<BTreeMap<_, _>>()
@@ -238,6 +257,13 @@ fn answer(
         "embed_text" if request["instruction"] == "Turn" => {
             let turned = json!([[0.0, 1.0, 0.0, 0.0]]);
             reply(json!({"layout_space_id": "visual", "dim": DIM, "vectors": turned}))
+        }
+        "embed_text" if request["texts"] == json!(["held pole"]) => {
+            let until = Instant::now() + 2 * WAIT;
+            while is_busy.load(Ordering::Relaxed) && Instant::now() < until {
+                thread::sleep(Duration::from_millis(5));
+            }
+            text(request)
         }
         "embed_text" => text(request),
         "search" | "search_paths" | "score_texts" | "score_texts_paths" => unsupported(),
@@ -674,7 +700,14 @@ fn the_stand_in_stays_in_the_space_of_its_view() {
                 }
                 remote_error("missing_dependency", "Install scikit-learn")
             }
-            command => answer(&[], &["manifold_project"], &is_busy, command, &request),
+            command => answer(
+                &[],
+                &["manifold_project"],
+                &is_busy,
+                &AtomicBool::new(false),
+                command,
+                &request,
+            ),
         }
     });
     let mut session = Session::start();
@@ -3107,4 +3140,422 @@ fn tight_neighbors_preserves_placed_search_ranks_and_limits_text_and_search_drif
             assert!((a.position[axis] - b.position[axis]).abs() <= 1.25 * steps);
         }
     }
+}
+
+impl Fixture {
+    fn target(&mut self, method: &str, params: Value) -> TargetSessionInfo {
+        let id = self.id();
+        self.session.send_request(id, method, params);
+        self.session.result(id)
+    }
+
+    fn edit(&mut self, info: &TargetSessionInfo, sampler: &str) -> TargetSessionInfo {
+        self.target(
+            TARGET_UPDATE_AXES,
+            json!(TargetUpdateAxes {
+                target_id: info.target_id.clone(),
+                frame_revision: info.frame_revision,
+                axes: TargetAxes {
+                    sampler: sampler.into(),
+                    ..info.axes.clone()
+                },
+                ..Default::default()
+            }),
+        )
+    }
+
+    fn poll_fit(&mut self, pending: &TargetSessionInfo) -> Result<TargetSessionInfo, String> {
+        self.session.poll_fit(pending, &mut self.next)
+    }
+}
+
+#[test]
+fn target_cold_fit_polls_without_blocking_scoring_and_replays_without_refit() {
+    let mut f = Fixture::start(&ALL);
+    let layout = f.project(ITEMS, json!({"sampler":"pca"}), false);
+    let _owner = spatial_plugin_embeddings::TargetOwner::new(f._folder.path(), "async").unwrap();
+    let mut open = TargetOpenParams {
+        target_id: "async".into(),
+        frame_id: layout.frame_id,
+        item_id: 1,
+        ..Default::default()
+    };
+    let initial = f.target(TARGET_OPEN, json!(open));
+    assert_eq!(
+        initial
+            .samplers
+            .iter()
+            .map(|s| s.value.as_str())
+            .collect::<Vec<_>>(),
+        ["t-SNE", "UMAP", "PaCMAP", "PCA"]
+    );
+    assert_eq!(initial.samplers[1].state, SamplerState::NeedsFit);
+    assert_eq!(initial.samplers[3].state, SamplerState::Ready);
+    assert_eq!(
+        initial.display.as_ref().unwrap().resultant,
+        DisplayCoord::Zero
+    );
+    f.is_busy.store(true, Ordering::Relaxed);
+    let started = f.edit(&initial, "UMAP");
+    let fit = started.fit.as_ref().unwrap();
+    assert_eq!(fit.expected_frame_revision, 2);
+    assert_eq!(started.frame_revision, 1);
+    assert_eq!(started.axes, initial.axes);
+    assert!(
+        matches!(&started.samplers[1].state, SamplerState::Fitting { fit_id, .. } if fit_id == &fit.fit_id)
+    );
+    let id = f.id();
+    f.session.send_request(
+        id,
+        TARGET_SET,
+        json!(TargetSet {
+            target_id: open.target_id.clone(),
+            revision: 1,
+            force: 1.,
+            directions: vec![TargetDirectionSpec {
+                id: 8,
+                frame_revision: 1,
+                direction_xyz: [0., 2., 0.],
+                weight: 1.
+            }],
+            ..Default::default()
+        }),
+    );
+    let state: TargetStateSummary = f.session.result(id);
+    assert_eq!(
+        state.display.unwrap().directions[0],
+        (8, DisplayCoord::Available([0., 1., 0.]))
+    );
+    let id = f.id();
+    f.session.send_request(
+        id,
+        TARGET_SCORE,
+        json!(TargetScore {
+            target_id: open.target_id.clone(),
+            target_revision: 1,
+            candidates: vec![ScoreCandidateInput {
+                digest: "test".into(),
+                staged_path: f.paths[0].clone()
+            }]
+        }),
+    );
+    assert_eq!(f.session.result::<Vec<CandidateScore>>(id).len(), 1);
+    let polling = f.target(
+        TARGET_FIT,
+        json!(TargetFit {
+            target_id: open.target_id.clone(),
+            fit_id: fit.fit_id.clone(),
+            ..Default::default()
+        }),
+    );
+    assert!(polling.fit.unwrap().elapsed_ms >= fit.elapsed_ms);
+    assert_eq!(polling.target_revision, 1);
+    f.is_busy.store(false, Ordering::Relaxed);
+    let accepted = f.poll_fit(&started).unwrap();
+    assert_eq!((accepted.frame_revision, accepted.target_revision), (2, 1));
+    assert_eq!(accepted.samplers[1].state, SamplerState::Ready);
+    assert_eq!(accepted.recipe.directions, state.recipe.directions);
+    let display = accepted.display.as_ref().unwrap();
+    assert_eq!((display.frame_revision, display.target_revision), (2, 1));
+    assert_eq!(display.directions.len(), 1);
+    assert_eq!(accepted.neighbors.len(), ITEMS - 1);
+    for (before, after) in initial.neighbors.iter().zip(&accepted.neighbors) {
+        assert_eq!(before.key, after.key);
+        assert_eq!(before.distance, after.distance);
+        let index = after.key.parse::<usize>().unwrap() - 1;
+        let expected = f64::from(dot(&visual(0), &visual(index)))
+            .clamp(-1., 1.)
+            .acos();
+        assert!((before.distance - expected).abs() < 1e-5);
+    }
+    let calls = f.daemon.calls("project_manifold");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].body["paths"], json!(f.paths));
+    assert_eq!(calls[0].body["params"]["n_neighbors"], ITEMS - 1);
+    assert_eq!(calls[0].body["force_refit"], false);
+    open.replay = Some(accepted.recipe.clone());
+    f.session.finish();
+    let mut restored = Session::with_data(f._folder.path());
+    restored.configure(&f.socket, json!({}));
+    restored.send_request(3, TARGET_OPEN, json!(open));
+    let replay: TargetSessionInfo = restored.result(3);
+    assert_eq!(replay.display, accepted.display);
+    assert_eq!(replay.neighbors, accepted.neighbors);
+    assert_eq!(replay.recipe, accepted.recipe);
+    assert_eq!(replay.samplers[1].state, SamplerState::Ready);
+    assert_eq!(f.daemon.calls("project_manifold").len(), 1);
+    // Even before the new worker has contacted the daemon, the pinned paths
+    // and two-dimensional capability still describe the next cold fit.
+    f.session = restored;
+    let mut mixed = replay;
+    mixed.axes.y_pos = "north".into();
+    let pending = f.edit(&mixed, "t-SNE");
+    let fitted = f.poll_fit(&pending).unwrap();
+    assert_eq!(fitted.axes.titles, ["t-SNE 1", " → north", "t-SNE 2"]);
+    let calls = f.daemon.calls("project_manifold");
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[1].body["method"], "tsne_2d");
+    assert_eq!(calls[1].body["paths"], json!(f.paths));
+    assert_eq!(
+        calls[1].body["params"]["perplexity"],
+        (ITEMS - 1) as f64 / 3.
+    );
+    f.session.finish();
+}
+
+#[test]
+fn target_cancellation_failure_and_exact_catalog_reuse() {
+    let mut f = Fixture::start(&ALL);
+    f.project(ITEMS, json!({"sampler":"pacmap"}), false);
+    f.project(ITEMS, json!({"sampler":"umap","umap_neighbors":12}), false);
+    let layout = f.project(ITEMS, json!({"sampler":"pca"}), false);
+    let initial = f.target(
+        TARGET_OPEN,
+        json!(TargetOpenParams {
+            target_id: "cancel".into(),
+            frame_id: layout.frame_id,
+            item_id: 1,
+            ..Default::default()
+        }),
+    );
+    assert_eq!(initial.samplers[2].state, SamplerState::Ready);
+    assert_eq!(initial.samplers[1].state, SamplerState::NeedsFit);
+    let accepted = f.edit(&initial, "PaCMAP");
+    assert_eq!(accepted.frame_revision, 2);
+    assert!(accepted.fit.is_none());
+    assert_eq!(f.daemon.calls("project_manifold").len(), 2);
+    f.is_busy.store(true, Ordering::Relaxed);
+    let first = f.edit(&accepted, "UMAP");
+    let second = f.edit(&accepted, "t-SNE");
+    assert_ne!(first.fit, second.fit);
+    let cancelled = f.edit(&accepted, "PaCMAP");
+    assert_eq!(cancelled.frame_revision, 2);
+    assert!(cancelled.fit.is_none());
+    assert_eq!(cancelled.axes, accepted.axes);
+    f.is_busy.store(false, Ordering::Relaxed);
+    assert!(f.poll_fit(&first).unwrap_err().contains("Stale"));
+    assert!(f.poll_fit(&second).unwrap_err().contains("Stale"));
+    f.broken
+        .lock()
+        .unwrap()
+        .insert("project_manifold", remote_error("failed", "fit failed"));
+    // A cancelled 3D fit can still win the race to populate its basis.
+    let mut mixed = cancelled.clone();
+    mixed.axes.x_pos = "east".into();
+    let failed = f.edit(&mixed, "UMAP");
+    assert!(f.poll_fit(&failed).unwrap_err().contains("fit failed"));
+    let next = f.edit(&cancelled, "PCA");
+    assert_eq!(next.frame_revision, 3);
+    assert_eq!(next.recipe.frames[1], accepted.axes);
+    f.session.finish();
+}
+
+#[test]
+fn target_reselecting_accepted_sampler_with_changed_poles_starts_cold_pca() {
+    let mut f = Fixture::start(&ALL);
+    let layout = f.project(ITEMS, json!({"sampler": "pca"}), false);
+    let mut initial = f.target(
+        TARGET_OPEN,
+        json!(TargetOpenParams {
+            target_id: "poles".into(),
+            frame_id: layout.frame_id,
+            item_id: 1,
+            ..Default::default()
+        }),
+    );
+    f.is_busy.store(true, Ordering::Relaxed);
+    let old = f.edit(&initial, "UMAP");
+    initial.axes.y_pos = "north".into();
+    let pending = f.edit(&initial, "PCA");
+    f.is_busy.store(false, Ordering::Relaxed);
+    assert!(f.poll_fit(&old).unwrap_err().contains("Stale"));
+    assert_eq!(pending.fit.as_ref().unwrap().sampler, "PCA");
+    assert_eq!(pending.frame_revision, 1);
+    let accepted = f.poll_fit(&pending).unwrap();
+    assert_eq!(accepted.frame_revision, 2);
+    assert_eq!(accepted.axes.y_pos, "north");
+    assert_eq!(accepted.axes.titles, ["PC 1", " → north", "PC 2"]);
+    assert_eq!(accepted.samplers[3].state, SamplerState::Ready);
+    f.session.finish();
+}
+
+#[test]
+fn target_cold_pca_is_pollable_while_the_previous_frame_can_still_score() {
+    let mut f = Fixture::start(&ALL);
+    let layout = f.project(ITEMS, json!({"sampler":"umap", "umap_neighbors":12}), false);
+    let initial = f.target(
+        TARGET_OPEN,
+        json!(TargetOpenParams {
+            target_id: "cold-pca".into(),
+            frame_id: layout.frame_id,
+            item_id: 1,
+            ..Default::default()
+        }),
+    );
+    assert_eq!(initial.axes.sampler, "UMAP");
+    assert_eq!(initial.samplers[3].state, SamplerState::NeedsFit);
+    // The catalog used non-default parameters, so even its own sampler is cold.
+    assert_eq!(initial.samplers[1].state, SamplerState::NeedsFit);
+    // Hold the worker in pole resolution after fitting the new PCA basis.
+    let mut edit = initial.clone();
+    edit.axes.z_pos = "held pole".into();
+    f.is_busy.store(true, Ordering::Relaxed);
+    let pending = f.edit(&edit, "PCA");
+    let until = Instant::now() + WAIT;
+    while f.daemon.calls("embed_text").is_empty() {
+        assert!(Instant::now() < until);
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(pending.fit.as_ref().unwrap().expected_frame_revision, 2);
+    assert_eq!(pending.axes, initial.axes);
+    let id = f.id();
+    f.session.send_request(
+        id,
+        TARGET_SET,
+        json!(TargetSet {
+            target_id: initial.target_id.clone(),
+            revision: 1,
+            force: 1.,
+            ..Default::default()
+        }),
+    );
+    let state: TargetStateSummary = f.session.result(id);
+    assert_eq!(state.recipe.frames, initial.recipe.frames);
+    let id = f.id();
+    f.session.send_request(
+        id,
+        TARGET_SCORE,
+        json!(TargetScore {
+            target_id: initial.target_id.clone(),
+            target_revision: 1,
+            candidates: vec![ScoreCandidateInput {
+                digest: "test".into(),
+                staged_path: f.paths[0].clone(),
+            }],
+        }),
+    );
+    assert_eq!(f.session.result::<Vec<CandidateScore>>(id).len(), 1);
+    let polling = f.target(
+        TARGET_FIT,
+        json!(TargetFit {
+            target_id: initial.target_id.clone(),
+            fit_id: pending.fit.as_ref().unwrap().fit_id.clone(),
+            ..Default::default()
+        }),
+    );
+    assert!(polling.fit.is_some());
+    f.is_busy.store(false, Ordering::Relaxed);
+    let accepted = f.poll_fit(&pending).unwrap();
+    assert_eq!((accepted.frame_revision, accepted.target_revision), (2, 1));
+    assert_eq!(accepted.axes.titles, ["PC 1", "PC 2", " → held pole"]);
+    assert_eq!(accepted.samplers[3].state, SamplerState::Ready);
+    assert_eq!(f.daemon.calls("project_manifold").len(), 1);
+    f.session.finish();
+}
+
+#[test]
+fn target_does_not_cache_a_pca_fit_from_an_earlier_catalog_subset() {
+    let mut f = Fixture::start(&ALL);
+    f.project(20, json!({"sampler": "pca"}), false);
+    let layout = f.project(ITEMS, json!({"sampler": "pca"}), false);
+    let initial = f.target(
+        TARGET_OPEN,
+        json!(TargetOpenParams {
+            target_id: "subset".into(),
+            frame_id: layout.frame_id,
+            item_id: 1,
+            ..Default::default()
+        }),
+    );
+    assert_eq!(initial.axes.sampler, "PCA");
+    assert_eq!(initial.samplers[3].state, SamplerState::NeedsFit);
+    let pending = f.edit(&initial, "PCA");
+    let cancelled = f.target(
+        TARGET_FIT,
+        json!(TargetFit {
+            target_id: initial.target_id.clone(),
+            ..Default::default()
+        }),
+    );
+    assert!(cancelled.fit.is_none());
+    assert_eq!(cancelled.recipe, initial.recipe);
+    assert!(f.poll_fit(&pending).unwrap_err().contains("Stale"));
+    f.session.finish();
+}
+
+#[test]
+fn target_fit_cancels_while_worker_score_is_in_flight() {
+    let mut f = Fixture::start(&ALL);
+    let layout = f.project(ITEMS, json!({"sampler": "pca"}), false);
+    let initial = f.target(
+        TARGET_OPEN,
+        json!(TargetOpenParams {
+            target_id: "cancel-while-scoring".into(),
+            frame_id: layout.frame_id,
+            item_id: 1,
+            ..Default::default()
+        }),
+    );
+    let score_calls = f.daemon.calls("embed_paths").len();
+    f.is_busy.store(true, Ordering::Relaxed);
+    f.hold_embed_paths.store(true, Ordering::Relaxed);
+    assert!(f.edit(&initial, "UMAP").fit.is_some());
+    let score_id = f.id();
+    f.session.send_request(
+        score_id,
+        TARGET_SCORE,
+        json!(TargetScore {
+            target_id: initial.target_id.clone(),
+            target_revision: initial.target_revision,
+            candidates: vec![ScoreCandidateInput {
+                digest: "blocked-score".into(),
+                staged_path: f.paths[0].clone(),
+            }],
+        }),
+    );
+    let deadline = Instant::now() + WAIT;
+    while f.daemon.calls("embed_paths").len() == score_calls {
+        if Instant::now() >= deadline {
+            f.is_busy.store(false, Ordering::Relaxed);
+            f.hold_embed_paths.store(false, Ordering::Relaxed);
+            panic!("score request did not reach daemon");
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    let cancel_id = f.id();
+    f.session.send_request(
+        cancel_id,
+        TARGET_FIT,
+        json!(TargetFit {
+            target_id: initial.target_id,
+            fit_id: String::new(),
+            ..Default::default()
+        }),
+    );
+    let mut socket = f.session.host.try_clone().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let replies = thread::spawn(move || {
+        let (mut scored, mut cancelled) = (false, false);
+        while !scored || !cancelled {
+            let frame = read_frame(&mut socket, None).unwrap().unwrap();
+            if let RpcMessage::Response(response) = frame.decode_json_rpc().unwrap() {
+                if response.id == RpcId::Number(cancel_id) {
+                    assert!(response.error.is_none(), "{response:?}");
+                    tx.send(()).unwrap();
+                    cancelled = true;
+                }
+                scored |= response.id == RpcId::Number(score_id);
+            }
+        }
+    });
+    let prompt = rx.recv_timeout(Duration::from_millis(400));
+    f.is_busy.store(false, Ordering::Relaxed);
+    f.hold_embed_paths.store(false, Ordering::Relaxed);
+    replies.join().unwrap();
+    f.session.finish();
+    assert_eq!(
+        prompt,
+        Ok(()),
+        "fit cancel must complete promptly even while scoring holds the session mutex"
+    );
 }

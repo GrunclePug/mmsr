@@ -123,6 +123,7 @@ pub const PLUGIN_CAPABILITY_CHANNELS: &str = "channels";
 pub mod methods {
     pub const TARGET_OPEN: &str = "target.open";
     pub const TARGET_UPDATE_AXES: &str = "target.update_axes";
+    pub const TARGET_FIT: &str = "target.fit";
     pub const TARGET_SET: &str = "target.set";
     pub const TARGET_SCORE: &str = "target.score";
     pub const TARGET_CLOSE: &str = "target.close";

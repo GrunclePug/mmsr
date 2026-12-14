@@ -12,8 +12,9 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 use spatial_api::{
     CatalogStreamEvent, ControlValues, ProjectionRequest, SourceApprovalSubmit, SubmitRejection,
-    TaskControlRequest, ViewportRequest, CAPABILITY_ACTIVITY_EVENTS, CAPABILITY_GPU_YIELD_ACK,
-    CAPABILITY_PANEL_V2, CAPABILITY_SESSION_SETTLEMENT, CAPABILITY_TASK_QUEUE,
+    TaskControlAction, TaskControlRequest, ViewportRequest, CAPABILITY_ACTIVITY_EVENTS,
+    CAPABILITY_GPU_YIELD_ACK, CAPABILITY_PANEL_V2, CAPABILITY_SESSION_SETTLEMENT,
+    CAPABILITY_TASK_QUEUE,
 };
 use spatial_plugin_protocol::content::methods::REACTIVE_TASK_CONTROL;
 use spatial_plugin_protocol::{
@@ -609,11 +610,8 @@ impl Sessions {
         state_dir: PathBuf,
         scheduler: Scheduler,
     ) -> Self {
-        let discovery = Arc::new(Discovery::new(
-            &state_dir,
-            supervisor.clone(),
-            scheduler.clone(),
-        ));
+        let discovery = Discovery::new(&state_dir, supervisor.clone(), scheduler.clone());
+        discovery.watch_hold();
         let mut approval_manager = SourceApprovalManager::new(state_dir, dirs::home_dir());
         approval_manager.load_persisted();
         Self {
@@ -962,10 +960,20 @@ impl Sessions {
 
     pub(crate) fn control_task(&self, request: TaskControlRequest) -> Result<()> {
         let handle = self.handle(&request.session_id)?;
+        // A search stops before its cancel is acknowledged, and one that has
+        // already ended must not be reported as stopped.
+        let search = match request.action {
+            TaskControlAction::Cancel => self
+                .discovery()
+                .cancel(&request.session_id, &request.task_id),
+            _ => None,
+        };
+        anyhow::ensure!(search != Some(false), "Search already finished");
         if self
             .manager
             .scheduler
             .control(handle.session, &request.task_id, request.action)
+            || search.is_some()
         {
             return Ok(());
         }
@@ -2727,11 +2735,7 @@ mod tests {
         let supervisor = Supervisor::start(scratch.path(), None, &[]).unwrap();
         let (target, _stream) = Stream::channel();
         let start = WorkerStart {
-            discovery: Arc::new(Discovery::new(
-                scratch.path(),
-                supervisor.clone(),
-                Scheduler::default(),
-            )),
+            discovery: Discovery::new(scratch.path(), supervisor.clone(), Scheduler::default()),
             id: "fixture".into(),
             request: ProjectionRequest::new(10),
             startup: Startup::Stream(target),

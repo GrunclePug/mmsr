@@ -1,6 +1,8 @@
 //! Modal frames are immutable. Only compact descriptions leave this process.
 use super::*;
-use crate::client::{Row, Scope};
+use crate::client::{Capabilities, Row, Scope};
+use crate::manifold::TARGET_COHORT_LIMIT;
+use crate::panel::Sampler;
 use anyhow::{ensure, Context};
 use nalgebra::{DMatrix, DVector};
 use serde::{Deserialize, Serialize};
@@ -11,6 +13,15 @@ use std::{
     sync::Mutex,
 };
 
+#[path = "target_display.rs"]
+mod display;
+#[path = "target_fit.rs"]
+mod fit;
+use display::Projector;
+pub(super) use fit::PinnedCatalog;
+use fit::{FrozenCohort, PendingFit};
+type BaseKey = (String, u8);
+
 type Owned = (u64, Arc<Vector>, MediaKind);
 pub(super) fn eligible(items: &[Owned], id: u64) -> bool {
     items
@@ -20,6 +31,9 @@ pub(super) fn eligible(items: &[Owned], id: u64) -> bool {
 
 #[derive(Serialize, Deserialize, Clone)]
 struct ContinuousFrame {
+    // The mask maps successive components to set bits from X through Z.
+    // Tombstones retain the axes and have no key or geometry.
+    base_key: Option<BaseKey>,
     axes: TargetAxes,
     // Resolved prompt vectors (positive minus negative for dual poles)
     // and their calibration. Nonlinear slots have no Jacobian row.
@@ -48,12 +62,7 @@ impl ContinuousFrame {
         if m == 0 {
             return Ok((b, true));
         }
-        let mut j = DMatrix::zeros(k, d);
-        for (i, &axis) in axes.iter().take(k).enumerate() {
-            let row = self.rows[axis].as_ref().unwrap();
-            let n = V::from_column_slice(&row.normal) * row.factor;
-            j.row_mut(i).copy_from(&(&n - s * s.dot(&n)).transpose());
-        }
+        let j = self.jacobian(s);
         let mut deficient = false;
         if k > 0 {
             // Thin U and Vᵀ, including for a wide 3 × D Jacobian.
@@ -106,8 +115,10 @@ fn combine(seed: &V, r: V, force: f64, mean: f64) -> (V, V, f64) {
     )
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Snapshot {
+    cohort: Arc<FrozenCohort>,
+    bases: BTreeMap<BaseKey, Arc<ContinuousFrame>>,
     frames: Vec<Arc<ContinuousFrame>>,
     aligner: Option<Arc<ModalityAligner>>,
     owned: Arc<Vec<Owned>>,
@@ -115,6 +126,7 @@ struct Snapshot {
 }
 type TangentCache = BTreeMap<(u64, u64, [u64; 3]), (V, Option<String>)>;
 struct ScoredRevisionState {
+    frames: BTreeSet<u64>,
     q: V,
     net: V,
     floor: Option<f64>,
@@ -122,11 +134,16 @@ struct ScoredRevisionState {
 struct TargetSession {
     revisions: BTreeMap<u64, Arc<ScoredRevisionState>>,
     snapshot: Snapshot,
-    pca: Option<Arc<ContinuousFrame>>,
+    capabilities: Capabilities,
+    pending: Option<PendingFit>,
+    completed: Option<(String, Option<String>)>,
+    leased: BTreeSet<u64>,
+    projector: Projector,
+    resultant: V,
     seed: V,
-    local: Vec<V>,
+    local: Arc<Vec<V>>,
     mean: f64,
-    owned: Cohort,
+    owned: Arc<Cohort>,
     tangents: TangentCache,
     solves: usize,
     candidates: VecDeque<(String, Arc<Vector>)>,
@@ -198,6 +215,7 @@ impl Snapshot {
         let mut positions = BTreeMap::new();
         if switch {
             frame.aligner = None;
+            Arc::make_mut(&mut frame.target_catalog).align_modalities = false;
             axes = TargetAxes {
                 sampler: "PCA".into(),
                 titles: std::array::from_fn(|i| format!("PC {}", i + 1)),
@@ -205,7 +223,23 @@ impl Snapshot {
             };
             nonlinear = [false; 3];
             let space = &frame.owned[0].1.space;
-            let vectors: Vec<_> = frame.owned.iter().map(|v| v.1.values.as_slice()).collect();
+            let seed_vector =
+                unit(&frame.owned[frame.owned.binary_search_by_key(&seed, |v| v.0).unwrap()].1);
+            let ids = fit::bounded_ids(
+                frame.owned.iter().map(|(id, v, _)| (*id, v)),
+                &seed_vector,
+                seed,
+                &[],
+            );
+            let vectors: Vec<_> = ids
+                .iter()
+                .map(|id| {
+                    frame.owned[frame.owned.binary_search_by_key(id, |v| v.0).unwrap()]
+                        .1
+                        .values
+                        .as_slice()
+                })
+                .collect();
             let pca = PcaFrame::fit_f32(
                 LayoutSpaceId {
                     model_id: space.id.clone(),
@@ -221,9 +255,9 @@ impl Snapshot {
                 })
             });
             let coords = pca.project_3d_f32(&vectors)?;
-            let center = coords[frame.owned.binary_search_by_key(&seed, |v| v.0).unwrap()];
-            for (item, p) in frame.owned.iter().zip(coords) {
-                positions.insert(item.0, std::array::from_fn(|i| p[i] - center[i]));
+            let center = coords[ids.binary_search(&seed).unwrap()];
+            for (id, p) in ids.into_iter().zip(coords) {
+                positions.insert(id, std::array::from_fn(|i| p[i] - center[i]));
             }
         } else {
             for pole in frame.axis_poles {
@@ -282,13 +316,20 @@ impl Snapshot {
             .filter(|(id, _)| *id != seed)
             .map(|(id, position)| TargetNeighbor {
                 key: id.to_string(),
+                distance: 0.,
                 position,
             })
             .collect();
         let distance = |p: &TargetNeighbor| dot_f64(&p.position, &p.position);
         neighbors.sort_by(|a, b| distance(a).total_cmp(&distance(b)));
         Ok(Self {
+            cohort: Arc::new(FrozenCohort {
+                catalog: Arc::unwrap_or_clone(frame.target_catalog),
+                ..Default::default()
+            }),
+            bases: BTreeMap::new(),
             frames: vec![Arc::new(ContinuousFrame {
+                base_key: Some(fit::base_key(&axes)),
                 axes,
                 rows,
                 nonlinear,
@@ -323,7 +364,7 @@ impl TargetSession {
         let mut local = vec![];
         Arc::make_mut(&mut snapshot.frames[0])
             .neighbors
-            .retain(|n| {
+            .retain_mut(|n| {
                 if local.len() >= 64 {
                     return false;
                 }
@@ -335,9 +376,17 @@ impl TargetSession {
                 if a < 1e-6 || PI - a < 1e-6 {
                     return false;
                 }
+                n.distance = a;
                 local.push(e);
                 true
             });
+        if snapshot.cohort.ids.is_empty() {
+            snapshot.freeze(&aligned, &seed)?;
+        }
+        if fit::base_key(&snapshot.frames.last().unwrap().axes).1 == 0 {
+            snapshot.cache_prompt_bases();
+        }
+        let projector = Projector::new(snapshot.frames.last().unwrap(), &seed, &local);
         let recipe = TargetRecipe {
             frames: snapshot.frames.iter().map(|f| f.axes.clone()).collect(),
             force: 1.,
@@ -345,14 +394,24 @@ impl TargetSession {
         };
         let mut session = Self {
             revisions: Default::default(),
-            pca: None,
+            // Replay can precede the first daemon handshake in a new worker.
+            capabilities: Capabilities {
+                manifold_project: snapshot.cohort.catalog.manifold_project,
+                manifold_2d: snapshot.cohort.catalog.manifold_2d,
+                ..Default::default()
+            },
+            pending: None,
+            completed: None,
+            leased: BTreeSet::new(),
+            projector,
+            resultant: V::zeros(seed.len()),
             snapshot,
             q: seed.clone(),
             net: V::zeros(seed.len()),
             seed,
-            local,
+            local: Arc::new(local),
             mean,
-            owned,
+            owned: Arc::new(owned),
             tangents: Default::default(),
             solves: 0,
             candidates: Default::default(),
@@ -362,13 +421,22 @@ impl TargetSession {
             },
         };
         session.state.match_floor = session.floor();
+        session.refresh_display();
         session.remember(&[]);
         Ok(session)
     }
     fn remember(&mut self, leased: &[u64]) {
+        self.leased = leased.iter().copied().collect();
         self.revisions.insert(
             self.state.target_revision,
             Arc::new(ScoredRevisionState {
+                frames: self
+                    .state
+                    .recipe
+                    .directions
+                    .iter()
+                    .map(|d| d.frame_revision)
+                    .collect(),
                 q: self.q.clone(),
                 net: self.net.clone(),
                 floor: self.state.match_floor,
@@ -395,7 +463,11 @@ impl TargetSession {
     }
     fn info(&self, id: String) -> TargetSessionInfo {
         let frame = self.snapshot.frames.last().unwrap();
+        let fit = self.pending.as_ref().map(PendingFit::progress);
         TargetSessionInfo {
+            samplers: self.samplers(fit.as_ref()),
+            fit,
+            display: self.state.display.clone(),
             target_id: id,
             frame_revision: self.snapshot.frames.len() as u64,
             target_revision: self.state.target_revision,
@@ -407,62 +479,18 @@ impl TargetSession {
             recipe: self.state.recipe.clone(),
         }
     }
-    fn update(
-        &mut self,
+    fn resolve(
+        base: &ContinuousFrame,
         mut axes: TargetAxes,
+        owned: &Cohort,
+        seed: &V,
+        local: &[V],
         mut text: impl FnMut(&[String]) -> Result<Vec<Arc<Vector>>>,
-    ) -> Result<()> {
-        ensure!(
-            self.snapshot.frames.len() < 64,
-            "Reopen the target to edit more frames"
-        );
-        let base = if axes.sampler == self.snapshot.frames[0].axes.sampler {
-            &self.snapshot.frames[0]
-        } else {
-            ensure!(axes.sampler == "PCA", "Choose PCA or the pinned sampler");
-            if self.pca.is_none() {
-                let mut frame = (*self.snapshot.frames[0]).clone();
-                let space = &self.owned[0].1.space;
-                let items: Vec<_> = self
-                    .owned
-                    .iter()
-                    .map(|(_, v)| v.values.as_slice())
-                    .collect();
-                let pca = PcaFrame::fit_f32(
-                    LayoutSpaceId {
-                        model_id: space.id.clone(),
-                        dim: space.dim,
-                    },
-                    &items,
-                )?;
-                frame.nonlinear = [false; 3];
-                frame.axes = TargetAxes {
-                    sampler: "PCA".into(),
-                    titles: std::array::from_fn(|i| format!("PC {}", i + 1)),
-                    ..Default::default()
-                };
-                for i in 0..3 {
-                    frame.rows[i] = pca.component_vector(i).map(|normal| LinearAxis {
-                        normal,
-                        offset: 0.,
-                        factor: pca.scale,
-                    });
-                    let normal = frame.rows[i]
-                        .as_ref()
-                        .map(|row| V::from_column_slice(&row.normal) * row.factor);
-                    for (p, e) in frame.neighbors.iter_mut().zip(&self.local) {
-                        p.position[i] = normal.as_ref().map_or(0., |n| n.dot(&(e - &self.seed)));
-                    }
-                }
-                self.pca = Some(Arc::new(frame));
-            }
-            self.pca.as_ref().unwrap()
-        };
-        let mut frame = (**base).clone();
+    ) -> Result<ContinuousFrame> {
+        let mut frame = base.clone();
         axes.titles = frame.axes.titles.clone();
         let mut prompts = BTreeSet::new();
         for (i, pole) in axes.poles().into_iter().enumerate() {
-            ensure!(pole.len() <= 1024, "Pole too long");
             if !pole.trim().is_empty()
                 && axes.poles()[i / 2 * 2..i / 2 * 2 + 2]
                     != frame.axes.poles()[i / 2 * 2..i / 2 * 2 + 2]
@@ -477,28 +505,25 @@ impl TargetSession {
             text(&prompts)?
         };
         ensure!(
-            vectors.len() == prompts.len()
-                && vectors.iter().all(|v| v.space == self.owned[0].1.space),
+            vectors.len() == prompts.len() && vectors.iter().all(|v| v.space == owned[0].1.space),
             "Text unavailable in this image space"
         );
         let vectors: BTreeMap<_, _> = prompts.into_iter().zip(vectors).collect();
         for i in 0..3 {
             let [neg, pos] = [axes.poles()[2 * i], axes.poles()[2 * i + 1]];
-            if [neg, pos] == frame.axes.poles()[2 * i..2 * i + 2] {
+            if (neg.trim().is_empty() && pos.trim().is_empty())
+                || [neg, pos] == frame.axes.poles()[2 * i..2 * i + 2]
+            {
                 continue;
             }
-            let mut normal = V::zeros(self.seed.len());
+            let mut normal = V::zeros(seed.len());
             if let Some(v) = vectors.get(pos) {
                 normal += unit(v)
             }
             if let Some(v) = vectors.get(neg) {
                 normal -= unit(v)
             }
-            let values: Vec<_> = self
-                .owned
-                .iter()
-                .map(|(_, v)| projection(&normal, v))
-                .collect();
+            let values: Vec<_> = owned.iter().map(|(_, v)| projection(&normal, v)).collect();
             let calibration = AxisCalibration::centered(&values);
             let gain = calibration.gain(1.);
             frame.nonlinear[i] = false;
@@ -508,15 +533,82 @@ impl TargetSession {
                 factor: gain,
             });
             normal *= gain;
-            for (p, e) in frame.neighbors.iter_mut().zip(&self.local) {
-                p.position[i] = normal.dot(&(e - &self.seed));
+            for (p, e) in frame.neighbors.iter_mut().zip(local) {
+                p.position[i] = normal.dot(&(e - seed));
             }
             axes.titles[i] = format!("{neg} → {pos}");
         }
-        frame.axes = axes.clone();
-        self.snapshot.frames.push(Arc::new(frame));
-        self.state.recipe.frames.push(axes);
+        frame.axes = axes;
+        Ok(frame)
+    }
+
+    fn eviction(&self) -> Result<Option<usize>> {
+        let frames = &self.snapshot.frames;
+        if frames.iter().filter(|f| f.base_key.is_some()).count() < 64 {
+            return Ok(None);
+        }
+        let mut protected: BTreeSet<_> = self
+            .state
+            .recipe
+            .directions
+            .iter()
+            .map(|d| d.frame_revision)
+            .collect();
+        for revision in &self.leased {
+            if let Some(state) = self.revisions.get(revision) {
+                protected.extend(&state.frames);
+            }
+        }
+        (1..frames.len() - 1)
+            .find(|&i| frames[i].base_key.is_some() && !protected.contains(&(i as u64 + 1)))
+            .map(Some)
+            .context("FrameLimit: Axis history is full. Reopen target to edit more axes.")
+    }
+
+    fn install(&mut self, frame: ContinuousFrame, path: Option<&std::path::Path>) -> Result<()> {
+        // Publish the frame and any eviction together, only after durable save.
+        let mut next = self.snapshot.clone();
+        if let Some(i) = self.eviction()? {
+            next.frames[i] = Arc::new(ContinuousFrame {
+                axes: next.frames[i].axes.clone(),
+                base_key: None,
+                rows: Default::default(),
+                nonlinear: [false; 3],
+                neighbors: Vec::new(),
+            });
+        }
+        let projector = Projector::new(&frame, &self.seed, &self.local);
+        let frame = Arc::new(frame);
+        next.frames.push(frame.clone());
+        if let Some(path) = path {
+            next.save(path)?;
+        }
+        self.snapshot = next;
+        self.projector = projector;
+        self.state.recipe.frames.push(frame.axes.clone());
+        self.refresh_display();
         Ok(())
+    }
+
+    #[cfg(test)]
+    fn update(
+        &mut self,
+        axes: TargetAxes,
+        text: impl FnMut(&[String]) -> Result<Vec<Arc<Vector>>>,
+    ) -> Result<()> {
+        let key = fit::base_key(&axes);
+        // Unit tests without an RPC runtime can finish a local fit inline.
+        let base = match self.ready_base(&key)? {
+            Some(base) => base,
+            None if key.0 == Sampler::Pca.label() => {
+                let base = Arc::new(self.snapshot.pca_base(&key, &self.seed, &self.local)?);
+                self.snapshot.bases.insert(key, base.clone());
+                base
+            }
+            None => anyhow::bail!("Cold fit required"),
+        };
+        let frame = Self::resolve(&base, axes, &self.owned, &self.seed, &self.local, text)?;
+        self.install(frame, None)
     }
 
     fn set(&mut self, mut req: TargetSet) -> Result<TargetStateSummary> {
@@ -534,7 +626,10 @@ impl TargetSession {
                         .iter()
                         .all(|x| x.is_finite() && x.abs() <= 1e10)
                     && d.frame_revision > 0
-                    && d.frame_revision <= self.snapshot.frames.len() as u64,
+                    && d.frame_revision <= self.snapshot.frames.len() as u64
+                    && self.snapshot.frames[d.frame_revision as usize - 1]
+                        .base_key
+                        .is_some(),
                 "Invalid direction or frame"
             );
             d.weight = d.weight.clamp(0., 1.);
@@ -545,6 +640,7 @@ impl TargetSession {
                     && req.force == self.state.recipe.force,
                 "Conflicting target revision"
             );
+            self.leased = req.leased_revisions.into_iter().collect();
             return Ok(self.state.clone());
         }
         ensure!(
@@ -615,8 +711,11 @@ impl TargetSession {
         }
         self.tangents.retain(|key, _| used.contains(key));
         let angle;
-        (self.q, self.net, angle) = combine(&self.seed, r, req.force, self.mean);
+        self.resultant = r;
+        (self.q, self.net, angle) =
+            combine(&self.seed, self.resultant.clone(), req.force, self.mean);
         self.state = TargetStateSummary {
+            display: None,
             target_revision: req.revision,
             effective_angle_rad: angle,
             effective_force: if self.mean > 0. {
@@ -633,6 +732,7 @@ impl TargetSession {
                 revision: req.revision,
             },
         };
+        self.refresh_display();
         self.remember(&req.leased_revisions);
         Ok(self.state.clone())
     }
@@ -732,10 +832,60 @@ impl TargetSession {
     }
 }
 
+pub(crate) struct TargetHandle {
+    session: Mutex<TargetSession>,
+    fit_cancel: Mutex<Option<CancelToken>>,
+    fit_cancelled: std::sync::atomic::AtomicBool,
+    cached_info: Mutex<TargetSessionInfo>,
+}
+
+impl TargetHandle {
+    fn new(session: TargetSession, info: TargetSessionInfo) -> Self {
+        Self {
+            session: Mutex::new(session),
+            fit_cancel: Mutex::new(None),
+            fit_cancelled: std::sync::atomic::AtomicBool::new(false),
+            cached_info: Mutex::new(info),
+        }
+    }
+
+    pub(super) fn update_cached_info(&self, info: &TargetSessionInfo) {
+        *self.cached_info.lock().unwrap() = info.clone();
+    }
+
+    /// Cancels any active background fit without blocking on `session` (which
+    /// scoring may hold across encoder I/O).
+    pub(super) fn cancel_fit_now(&self, target_id: String) -> TargetSessionInfo {
+        self.fit_cancelled
+            .store(true, std::sync::atomic::Ordering::Release);
+        if let Some(token) = self.fit_cancel.lock().unwrap().take() {
+            token.cancel();
+        }
+        if let Ok(mut session) = self.session.try_lock() {
+            session.pending = None;
+            session.completed = None;
+            self.fit_cancelled
+                .store(false, std::sync::atomic::Ordering::Release);
+            let info = session.info(target_id);
+            self.update_cached_info(&info);
+            return info;
+        }
+        let mut info = self.cached_info.lock().unwrap().clone();
+        info.target_id = target_id;
+        info.fit = None;
+        for sampler in &mut info.samplers {
+            if matches!(sampler.state, SamplerState::Fitting { .. }) {
+                sampler.state = SamplerState::NeedsFit;
+            }
+        }
+        info
+    }
+}
+
 #[derive(Default)]
-pub(crate) struct Targets(Mutex<BTreeMap<String, Arc<Mutex<TargetSession>>>>);
+pub(crate) struct Targets(Mutex<BTreeMap<String, Arc<TargetHandle>>>);
 impl Targets {
-    fn get(&self, id: &str) -> Result<Arc<Mutex<TargetSession>>> {
+    fn get(&self, id: &str) -> Result<Arc<TargetHandle>> {
         self.0
             .lock()
             .unwrap()
@@ -764,7 +914,7 @@ impl SemanticTargetHandler for Embeddings {
         let text = |prompts: &[String]| runtime.daemon.text(ctx, &scope, prompts, "");
         let path = snapshot::path(ctx.data_dir(), &p.target_id);
         let replay = p.replay.is_some();
-        let target = if let Some(recipe) = p.replay {
+        let mut target = if let Some(recipe) = p.replay {
             let mut snapshot = Snapshot::load(&path)?;
             ensure!(snapshot.seed == p.item_id, "Wrong seed");
             // A worker may have persisted a new frame just before losing the
@@ -772,14 +922,17 @@ impl SemanticTargetHandler for Embeddings {
             snapshot.frames.truncate(recipe.frames.len());
             ensure!(
                 !snapshot.frames.is_empty()
+                    && snapshot.frames.last().unwrap().base_key.is_some()
                     && snapshot.frames.iter().map(|f| &f.axes).eq(&recipe.frames),
                 "Mismatched frame history"
             );
             let expected = snapshot.frames[0].neighbors.len();
             let mut session = TargetSession::new(snapshot)?;
             ensure!(session.local.len() == expected, "Invalid neighborhood");
-            let leased_revisions: Vec<_> = p.leased.iter().map(|r| r.revision).collect();
-            for r in p.leased.into_iter().chain([recipe]) {
+            let mut leased = p.leased;
+            leased.sort_by_key(|r| r.revision);
+            let leased_revisions: Vec<_> = leased.iter().map(|r| r.revision).collect();
+            for r in leased.into_iter().chain([recipe]) {
                 ensure!(
                     !r.frames.is_empty()
                         && session.state.recipe.frames.starts_with(&r.frames)
@@ -812,6 +965,10 @@ impl SemanticTargetHandler for Embeddings {
             if switch && p.request.space.is_none() {
                 return Ok(TargetSessionInfo {
                     switch_to_image_space: Some(image.id),
+                    display: Some(TargetDisplay {
+                        resultant: DisplayCoord::Zero,
+                        ..Default::default()
+                    }),
                     space_label: frame.space.id,
                     ..Default::default()
                 });
@@ -820,9 +977,32 @@ impl SemanticTargetHandler for Embeddings {
                 p.request.space.is_none_or(|s| s == image.id),
                 "Image encoder changed"
             );
-            TargetSession::new(Snapshot::pin(frame, p.item_id, switch, text)?)?
+            let pca_digest = frame.pca_digest;
+            let mut session = TargetSession::new(Snapshot::pin(frame, p.item_id, switch, text)?)?;
+            // A space switch fits PCA directly on this target's bounded cohort.
+            // Otherwise a catalog PCA can predate changes to the visible items.
+            let initial = &session.snapshot.frames[0];
+            if switch
+                || (initial.axes.sampler == Sampler::Pca.label()
+                    && pca_digest.is_some_and(|digest| digest == session.snapshot.pca_digest()))
+            {
+                session
+                    .snapshot
+                    .bases
+                    .insert(fit::base_key(&initial.axes), initial.clone());
+            }
+            session
         };
         cancel.check()?;
+        target.capabilities = runtime
+            .daemon
+            .offer()
+            .capabilities
+            .unwrap_or(target.capabilities);
+        if !replay {
+            target
+                .reuse_catalog(&lock_cancellable(&runtime.layout, || cancel.check())?.manifolds)?;
+        }
         let info = target.info(p.target_id.clone());
         let mut sessions = runtime.targets.0.lock().unwrap();
         ensure!(
@@ -832,7 +1012,10 @@ impl SemanticTargetHandler for Embeddings {
         if !replay {
             target.snapshot.save(&path)?;
         }
-        sessions.insert(p.target_id, Arc::new(Mutex::new(target)));
+        sessions.insert(
+            p.target_id,
+            Arc::new(TargetHandle::new(target, info.clone())),
+        );
         Ok(info)
     }
     fn target_update_axes(
@@ -843,22 +1026,47 @@ impl SemanticTargetHandler for Embeddings {
     ) -> Result<TargetSessionInfo> {
         let runtime = self.runtime();
         let handle = runtime.targets.get(&p.target_id)?;
-        let mut session = lock_cancellable(&handle, || cancel.check())?;
-        ensure!(
-            session.snapshot.frames.len() as u64 == p.frame_revision,
-            "Stale frame revision"
-        );
-        session.update(p.axes, |prompts| {
-            runtime.daemon.text(
-                ctx,
-                &Scope {
-                    cancel,
-                    superseded: None,
-                },
-                prompts,
-                "",
-            )
-        })?;
+        let mut session = lock_cancellable(&handle.session, || cancel.check())?;
+        session.sync_cancelled(&handle);
+        if session.supersede(p.frame_revision, &p.axes)? {
+            *handle.fit_cancel.lock().unwrap() = None;
+            let info = session.info(p.target_id);
+            handle.update_cached_info(&info);
+            return Ok(info);
+        }
+        *handle.fit_cancel.lock().unwrap() = None;
+        session.eviction()?;
+        session.capabilities = runtime
+            .daemon
+            .offer()
+            .capabilities
+            .unwrap_or(session.capabilities);
+        session.reuse_catalog(&lock_cancellable(&runtime.layout, || cancel.check())?.manifolds)?;
+        let key = fit::base_key(&p.axes);
+        let Some(base) = session.ready_base(&key)? else {
+            session.start_fit(&handle, &runtime, ctx, p.axes)?;
+            let info = session.info(p.target_id);
+            handle.update_cached_info(&info);
+            return Ok(info);
+        };
+        let frame = TargetSession::resolve(
+            &base,
+            p.axes,
+            &session.owned,
+            &session.seed,
+            &session.local,
+            |prompts| {
+                runtime.daemon.text(
+                    ctx,
+                    &Scope {
+                        cancel,
+                        superseded: None,
+                    },
+                    prompts,
+                    "",
+                )
+            },
+        )?;
         let sessions = runtime.targets.0.lock().unwrap();
         ensure!(
             sessions
@@ -866,15 +1074,39 @@ impl SemanticTargetHandler for Embeddings {
                 .is_some_and(|current| Arc::ptr_eq(&handle, current)),
             "Target closed"
         );
-        if let Err(error) = session
-            .snapshot
-            .save(&snapshot::path(ctx.data_dir(), &p.target_id))
-        {
-            session.snapshot.frames.pop();
-            session.state.recipe.frames.pop();
-            return Err(error);
+        session.install(frame, Some(&snapshot::path(ctx.data_dir(), &p.target_id)))?;
+        let info = session.info(p.target_id);
+        handle.update_cached_info(&info);
+        Ok(info)
+    }
+
+    fn target_fit(
+        &self,
+        ctx: &PluginContext,
+        cancel: &CancelToken,
+        p: TargetFit,
+    ) -> Result<TargetSessionInfo> {
+        let runtime = self.runtime();
+        let handle = runtime.targets.get(&p.target_id)?;
+        if p.fit_id.is_empty() {
+            return Ok(handle.cancel_fit_now(p.target_id));
         }
-        Ok(session.info(p.target_id))
+        let mut session = lock_cancellable(&handle.session, || cancel.check())?;
+        session.sync_cancelled(&handle);
+        let sessions = runtime.targets.0.lock().unwrap();
+        ensure!(
+            sessions
+                .get(&p.target_id)
+                .is_some_and(|current| Arc::ptr_eq(&handle, current)),
+            "Target closed"
+        );
+        let path = snapshot::path(ctx.data_dir(), &p.target_id);
+        let info = session.poll(p, &path)?;
+        if session.pending.is_none() {
+            *handle.fit_cancel.lock().unwrap() = None;
+        }
+        handle.update_cached_info(&info);
+        Ok(info)
     }
     fn target_set(
         &self,
@@ -883,8 +1115,12 @@ impl SemanticTargetHandler for Embeddings {
         p: TargetSet,
     ) -> Result<TargetStateSummary> {
         let handle = self.runtime().targets.get(&p.target_id)?;
-        let mut session = lock_cancellable(&handle, || cancel.check())?;
-        session.set(p)
+        let mut session = lock_cancellable(&handle.session, || cancel.check())?;
+        session.sync_cancelled(&handle);
+        let summary = session.set(p)?;
+        let info = session.info(handle.cached_info.lock().unwrap().target_id.clone());
+        handle.update_cached_info(&info);
+        Ok(summary)
     }
     fn target_score(
         &self,
@@ -894,8 +1130,9 @@ impl SemanticTargetHandler for Embeddings {
     ) -> Result<Vec<CandidateScore>> {
         let runtime = self.runtime();
         let handle = runtime.targets.get(&p.target_id)?;
-        let mut session = lock_cancellable(&handle, || cancel.check())?;
-        session.score(p, |paths| {
+        let mut session = lock_cancellable(&handle.session, || cancel.check())?;
+        session.sync_cancelled(&handle);
+        let result = session.score(p, |paths| {
             cancel.check()?;
             runtime.daemon.with_bulk(
                 &Scope {
@@ -904,15 +1141,20 @@ impl SemanticTargetHandler for Embeddings {
                 },
                 |wire| wire.embed_paths(paths, &BTreeMap::new(), &runtime.config.device),
             )
-        })
+        });
+        session.sync_cancelled(&handle);
+        result
     }
     fn target_close(&self, ctx: &PluginContext, _: &CancelToken, p: TargetClose) -> Result<()> {
-        self.runtime()
-            .targets
-            .0
-            .lock()
-            .unwrap()
-            .remove(&p.target_id);
+        // Cancel any active fit immediately without waiting on scoring I/O.
+        let runtime = self.runtime();
+        let removed = {
+            let mut sessions = runtime.targets.0.lock().unwrap();
+            sessions.remove(&p.target_id)
+        };
+        if let Some(handle) = removed {
+            handle.cancel_fit_now(p.target_id.clone());
+        }
         let path = snapshot::path(ctx.data_dir(), &p.target_id);
         if path.try_exists()? {
             std::fs::remove_file(path)?;
@@ -941,6 +1183,7 @@ mod tests {
                 v[3] = (0.06 * (2. * a).sin()) as f32;
                 neighbors.push(TargetNeighbor {
                     key: id.to_string(),
+                    distance: 0.,
                     position: [2. * v[1] as f64, 3. * v[2] as f64, v[3] as f64],
                 });
             }
@@ -959,13 +1202,20 @@ mod tests {
                 factor: 1.,
             })
         };
-        TargetSession::new(Snapshot {
+        let mut session = TargetSession::new(Snapshot {
+            cohort: Default::default(),
+            bases: Default::default(),
             seed: 0,
             owned: Arc::new(owned),
             aligner: None,
             frames: vec![Arc::new(ContinuousFrame {
+                base_key: Some(("UMAP".into(), 4)),
                 axes: TargetAxes {
                     sampler: "UMAP".into(),
+                    x_neg: "dog".into(),
+                    x_pos: "cat".into(),
+                    y_pos: "east".into(),
+                    titles: ["dog → cat".into(), "east".into(), "UMAP 1".into()],
                     ..Default::default()
                 },
                 rows: [row(1, 2.), row(2, 3.), None],
@@ -973,7 +1223,14 @@ mod tests {
                 neighbors,
             })],
         })
-        .unwrap()
+        .unwrap();
+        // This synthetic basis is defined on the fixture's exact vectors.
+        let frame = &session.snapshot.frames[0];
+        session
+            .snapshot
+            .bases
+            .insert(fit::base_key(&frame.axes), frame.clone());
+        session
     }
     fn request(revision: u64) -> TargetSet {
         TargetSet {
@@ -1061,6 +1318,7 @@ mod tests {
         let net = t.net.clone();
         assert_eq!(t.set(request(1)).unwrap(), a);
         let mut axes = t.snapshot.frames[0].axes.clone();
+        axes.x_neg.clear();
         axes.x_pos = "pole".into();
         let vector = t.owned[1].1.clone();
         t.update(axes, |_| Ok(vec![vector.clone()])).unwrap();
@@ -1123,15 +1381,7 @@ mod tests {
     #[test]
     fn pca_toggle_roundtrips_original_poles_without_inference() {
         let mut t = fixture(8);
-        let base = TargetAxes {
-            sampler: "UMAP".into(),
-            x_neg: "dog".into(),
-            x_pos: "cat".into(),
-            titles: ["dog → cat".into(), String::new(), String::new()],
-            ..Default::default()
-        };
-        Arc::make_mut(&mut t.snapshot.frames[0]).axes = base.clone();
-        t.state.recipe.frames[0] = base.clone();
+        let base = t.snapshot.frames[0].axes.clone();
         t.update(
             TargetAxes {
                 sampler: "PCA".into(),
@@ -1397,6 +1647,139 @@ mod tests {
         let (b, _) = f.inverse(&nonlinear.seed, &nonlinear.local).unwrap();
         assert!(b.norm() > 0.);
     }
+    #[test]
+    fn distances_use_frozen_modality_alignment_across_axes() {
+        let mut snapshot = fixture(8).snapshot;
+        snapshot.bases.clear();
+        snapshot.cohort = Default::default();
+        let items = Arc::make_mut(&mut snapshot.owned);
+        for (_, vector, kind) in &mut items[45..] {
+            *kind = MediaKind::Video;
+            let mut values = vector.values.clone();
+            values.swap(0, 4);
+            *vector = Arc::new(Vector::normalized(vector.space.clone(), values, None).unwrap());
+        }
+        let samples: Vec<_> = items.iter().map(|(_, v, k)| (v, *k)).collect();
+        snapshot.aligner = Some(Arc::new(ModalityAligner::fit_slice(&samples).unwrap()));
+        let mut session = TargetSession::new(snapshot).unwrap();
+        session
+            .update(
+                TargetAxes {
+                    sampler: "PCA".into(),
+                    ..Default::default()
+                },
+                |_| panic!(),
+            )
+            .unwrap();
+        let frames = &session.snapshot.frames;
+        assert_eq!(frames[0].neighbors.len(), 64);
+        for (first, next) in frames[0].neighbors.iter().zip(&frames[1].neighbors) {
+            let (_, raw, kind) = session.snapshot.item(first.key.parse().unwrap());
+            let aligned = session
+                .snapshot
+                .aligner
+                .as_ref()
+                .unwrap()
+                .apply_vector(raw, *kind);
+            let angle = session.seed.dot(&unit(&aligned)).clamp(-1., 1.).acos();
+            assert_eq!((&first.key, first.distance), (&next.key, next.distance));
+            assert_eq!(first.distance, angle);
+            if *kind == MediaKind::Video {
+                assert!((first.distance - session.seed.dot(&unit(raw)).acos()).abs() > 0.1);
+            }
+        }
+    }
+
+    #[test]
+    fn display_separates_zero_cancellation_and_degenerate_movement() {
+        let mut session = fixture(8);
+        let mut edit = request(1);
+        let mut opposite = edit.directions[0].clone();
+        opposite.id = 2;
+        opposite.direction_xyz = [-1.; 3];
+        edit.directions.push(opposite);
+        let display = session.set(edit).unwrap().display.unwrap();
+        assert_eq!(display.resultant, DisplayCoord::Zero);
+        assert!(display
+            .directions
+            .iter()
+            .all(|(_, c)| matches!(c, DisplayCoord::Available(_))));
+        let mut degenerate = (*session.snapshot.frames[0]).clone();
+        degenerate.rows = Default::default();
+        degenerate.nonlinear = [false; 3];
+        session.install(degenerate, None).unwrap();
+        let mut edit = request(2);
+        edit.directions[0].frame_revision = 2;
+        let display = session.set(edit.clone()).unwrap().display.unwrap();
+        assert_eq!(display.directions, [(1, DisplayCoord::Degenerate)]);
+        assert_eq!(display.resultant, DisplayCoord::Degenerate);
+        edit.revision += 1;
+        edit.directions[0].direction_xyz = [0.; 3];
+        let display = session.set(edit).unwrap().display.unwrap();
+        assert_eq!(display.directions, [(1, DisplayCoord::Zero)]);
+        assert_eq!(display.resultant, DisplayCoord::Zero);
+    }
+
+    #[test]
+    fn eviction_protects_current_and_leased_directions_and_preserves_replay_indices() {
+        let mut s = fixture(8);
+        let axes = TargetAxes {
+            sampler: "PCA".into(),
+            ..Default::default()
+        };
+        for _ in 1..64 {
+            s.update(axes.clone(), |_| panic!()).unwrap();
+        }
+        let mut leased = request(1);
+        leased.directions[0].frame_revision = 2;
+        s.set(leased).unwrap();
+        let mut current = request(2);
+        current.directions[0].frame_revision = 3;
+        current.leased_revisions = vec![1];
+        s.set(current).unwrap();
+        s.update(axes.clone(), |_| panic!()).unwrap();
+        assert_eq!(s.snapshot.frames.len(), 65);
+        let tombstone = &s.snapshot.frames[3];
+        assert_eq!(tombstone.axes, s.state.recipe.frames[3]);
+        assert!(tombstone.neighbors.is_empty() && tombstone.rows.iter().all(Option::is_none));
+        assert_eq!(
+            s.snapshot
+                .frames
+                .iter()
+                .filter(|f| f.base_key.is_some())
+                .count(),
+            64
+        );
+        let mut edit = request(3);
+        edit.directions[0].frame_revision = 4;
+        assert!(s.set(edit.clone()).is_err());
+        edit.leased_revisions = vec![1];
+        edit.directions = (3..=64)
+            .filter(|&i| i != 4)
+            .map(|i| TargetDirectionSpec {
+                id: i,
+                frame_revision: i,
+                direction_xyz: [1., 0., 0.],
+                weight: 1.,
+            })
+            .collect();
+        s.set(edit.clone()).unwrap();
+        let err = s.update(axes.clone(), |_| panic!()).unwrap_err();
+        assert!(err.to_string().starts_with("FrameLimit: "));
+        assert_eq!(s.snapshot.frames.len(), 65);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cap");
+        s.snapshot.save(&path).unwrap();
+        let mut replay = TargetSession::new(Snapshot::load(&path).unwrap()).unwrap();
+        assert_eq!(replay.state.recipe.frames, s.state.recipe.frames);
+        assert_eq!(replay.set(edit.clone()).unwrap().display, s.state.display);
+        edit.revision += 1;
+        edit.leased_revisions.clear();
+        s.set(edit).unwrap();
+        s.update(axes, |_| panic!()).unwrap();
+        assert!(s.snapshot.frames[1].base_key.is_none());
+    }
+
     #[test]
     fn eligibility_excludes_markers_missing_and_video() {
         let t = fixture(8);

@@ -1,21 +1,25 @@
 //! Anonymous discovery has its own transport. Catalog cookies, scripts and
 //! external downloaders never participate in a crawl.
-use anyhow::{bail, ensure, Context, Result};
-use reqwest::{blocking::Client, Url};
+use anyhow::{ensure, Context, Result};
+use reqwest::Url;
 use spatial_api::*;
 use spatial_sdk::{CancelToken, CrawlerHandler, PluginContext};
-use std::{
-    io::{Read, Write},
-    net::{IpAddr, SocketAddr},
-    path::Path,
-    time::{Duration, Instant},
-};
+use std::{io::Write, path::Path, sync::Arc};
+
+// The host's tests compile this file in place, where only a path relative to
+// it finds its modules.
+#[path = "crawler/pages.rs"]
+mod pages;
+#[path = "crawler/transport.rs"]
+mod transport;
+use pages::{Cursor, Page, KEPT_PAGES};
+use transport::{abandonable, check_url, deadline, download, PARSERS};
 
 pub struct Crawler;
 fn schema(id: &str, alias: &str) -> SourceSchema {
     let mut schema = crate::source_schema(id, alias);
     schema.description =
-        "Image gallery. Use {query} for search terms and * for page numbers.".into();
+        "Image gallery. Use {query} for search terms and * for page numbers. Without *, the crawl follows \"next page\" links.".into();
     schema.uses_browser_cookies = false;
     schema
         .widgets
@@ -50,51 +54,6 @@ fn schema(id: &str, alias: &str) -> SourceSchema {
     }
     schema
 }
-fn public(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v) => {
-            let [a, b, c, _] = v.octets();
-            !matches!(a, 0 | 10 | 127 | 224..=255)
-                && !matches!(
-                    (a, b),
-                    (100, 64..=127) | (169, 254) | (172, 16..=31) | (192, 168) | (198, 18..=19)
-                )
-                && !matches!(
-                    (a, b, c),
-                    (192, 0, 0 | 2) | (192, 88, 99) | (198, 51, 100) | (203, 0, 113)
-                )
-        }
-        IpAddr::V6(v) => {
-            let [a, b, ..] = v.segments();
-            (0x2000..=0x3fff).contains(&a)
-                && !matches!(
-                    (a, b),
-                    (0x2001, 0..=0x1ff | 0xdb8) | (0x2002, _) | (0x3fff, 0..=0xfff)
-                )
-        }
-    }
-}
-fn check_url(url: &Url) -> Result<()> {
-    ensure!(
-        matches!(url.scheme(), "http" | "https")
-            && url.host().is_some()
-            && url.username().is_empty()
-            && url.password().is_none()
-            && url.as_str().len() <= 8192,
-        "Expected anonymous HTTP(S) URL"
-    );
-    if let Ok(ip) = url.host_str().unwrap().trim_matches(['[', ']']).parse() {
-        ensure!(allowed(ip), "Non-public address")
-    }
-    Ok(())
-}
-fn allowed(ip: IpAddr) -> bool {
-    #[cfg(test)]
-    if ip == IpAddr::V4(std::net::Ipv4Addr::LOCALHOST) {
-        return true;
-    }
-    public(ip)
-}
 fn check_raw(raw: &str) -> Result<()> {
     let (_, rest) = raw.split_once("://").context("Expected HTTP(S) URL")?;
     ensure!(
@@ -116,9 +75,29 @@ fn num(config: &ControlValues, key: &str, default: f64) -> Result<f64> {
         .filter(|n| n.is_finite() && *n >= 0. && *n <= 1_000_000.)
         .context("Invalid numeric field")
 }
+fn url_template(config: &ControlValues) -> Result<String> {
+    let url = config.get("url").context("Missing URL")?.as_text();
+    Ok(url.trim().to_owned())
+}
+/// Whether the pages are numbered by the template rather than followed.
+fn is_numbered(template: &str) -> bool {
+    template.contains('*')
+}
+fn page_numbers(config: &ControlValues, template: &str) -> Result<Vec<u32>> {
+    let first = num(config, "page_start", 1.)?;
+    let last = num(config, "page_end", first)?;
+    let step = num(config, "page_step", 1.)?;
+    ensure!(
+        step >= 1. && first <= last && [step, first, last].iter().all(|v| v.fract() == 0.),
+        "Invalid page range"
+    );
+    Ok((first as u32..=last as u32)
+        .step_by(step as usize)
+        .take(if is_numbered(template) { 30 } else { 1 })
+        .collect())
+}
 fn expand(config: &ControlValues, query: &str) -> Result<Vec<String>> {
-    let template = config.get("url").context("Missing URL")?.as_text();
-    let template = template.trim();
+    let template = url_template(config)?;
     ensure!(
         template.len() <= 8192 && query.len() <= 2048,
         "URL or query too long"
@@ -159,17 +138,10 @@ fn expand(config: &ControlValues, query: &str) -> Result<Vec<String>> {
             encoded.push_str(&format!("%{b:02X}"))
         }
     }
+    let numbers = page_numbers(config, &template)?;
     let template = template.replace("{query}", &encoded);
-    let first = num(config, "page_start", 1.)?;
-    let last = num(config, "page_end", first)?;
-    let step = num(config, "page_step", 1.)?;
-    ensure!(
-        step >= 1. && first <= last && [step, first, last].iter().all(|v| v.fract() == 0.),
-        "Invalid page range"
-    );
-    (first as u32..=last as u32)
-        .step_by(step as usize)
-        .take(if template.contains('*') { 30 } else { 1 })
+    numbers
+        .into_iter()
         .map(|n| {
             let url = template.replace('*', &n.to_string());
             let expanded = Url::parse(&url)?;
@@ -187,125 +159,68 @@ fn expand(config: &ControlValues, query: &str) -> Result<Vec<String>> {
         })
         .collect()
 }
+/// The pages a pool reads and the images it keeps, as one line.
+fn summarize(config: &ControlValues) -> Result<String> {
+    let template = url_template(config)?;
+    let mut parts = vec![if is_numbered(&template) {
+        match page_numbers(config, &template)?[..] {
+            [first, second, .., last] if second - first > 1 => {
+                format!("pages {first}–{last}, every {}", second - first)
+            }
+            [first, last] if last - first > 1 => format!("pages {first} and {last}"),
+            [first, .., last] => format!("pages {first}–{last}"),
+            [only] => format!("page {only}"),
+            [] => unreachable!("a checked range has a first page"),
+        }
+    } else {
+        "follows \"next page\" links".into()
+    }];
+    let short_side = num(config, "min_short_side", 1024.)?;
+    if short_side > 0. {
+        parts.push(format!("short side ≥ {short_side} px"));
+    }
+    let megapixels = num(config, "min_megapixels", 1.5)?;
+    if megapixels > 0. {
+        parts.push(format!("≥ {megapixels} MP"));
+    }
+    Ok(parts.join(" · "))
+}
 pub fn validate(mut config: ControlValues) -> CrawlerValidateResult {
-    let result = (|| -> Result<()> {
+    let display_identity = url_template(&config).unwrap_or_default();
+    let summary = (|| {
         for (key, default) in [("min_short_side", 1024.), ("min_megapixels", 1.5)] {
             let value = num(&config, key, default)?;
             config.insert(key.into(), ControlValue::Number(value));
         }
         expand(&config, "search")?;
-        Ok(())
+        config.insert("url".into(), ControlValue::Text(display_identity.clone()));
+        summarize(&config)
     })();
-    let summary = config
-        .get("url")
-        .map(ControlValue::as_text)
-        .unwrap_or_default();
+    let (summary, error) = match summary {
+        Ok(summary) => (summary, None),
+        Err(e) => (String::new(), Some(e.to_string())),
+    };
     CrawlerValidateResult {
-        valid: result.is_ok(),
+        valid: error.is_none(),
         normalized: config,
-        uses_query: summary.contains("{query}"),
+        uses_query: display_identity.contains("{query}"),
+        display_identity,
         summary,
-        error: result.err().map(|e| e.to_string()),
+        error,
     }
 }
 
-fn read_body(
-    mut reader: impl Read,
-    limit: u64,
-    cancel: &CancelToken,
-    deadline: Instant,
-    usage: &mut CrawlUsage,
-) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
-    let mut buf = [0; 16384];
-    loop {
-        cancel.check()?;
-        ensure!(Instant::now() < deadline, "Crawl timed out");
-        let max = (limit - out.len() as u64 + 1).min(buf.len() as u64) as usize;
-        let n = reader.read(&mut buf[..max])?;
-        usage.bytes = (out.len() as u64 + n as u64).min(limit);
-        if n == 0 {
-            return Ok(out);
-        }
-        ensure!((out.len() + n) as u64 <= limit, "Body exceeds crawl budget");
-        out.extend_from_slice(&buf[..n]);
-    }
-}
-fn download(
-    mut url: Url,
+/// Downloads and reads the page `cursor` points at.
+fn read_page(
+    cursor: &Cursor,
+    url: &Url,
+    expanded: &[String],
+    numbered: bool,
     budget: CrawlBudget,
-    cap: u64,
     usage: &mut CrawlUsage,
     cancel: &CancelToken,
-) -> Result<(Url, Vec<u8>)> {
-    let deadline = Instant::now() + Duration::from_millis(budget.millis.min(120_000));
-    let limit = cap.min(budget.bytes);
-    for hop in 0..=5 {
-        cancel.check()?;
-        check_url(&url)?;
-        let addresses: Vec<SocketAddr> = url.socket_addrs(|| None)?;
-        ensure!(
-            !addresses.is_empty() && addresses.iter().all(|a| allowed(a.ip())),
-            "Non-public network destination"
-        );
-        let timeout = deadline.saturating_duration_since(Instant::now());
-        ensure!(!timeout.is_zero(), "Crawl timed out");
-        // A single-use client pins the validated answers to this hop. The URL
-        // retains its DNS name for Host and certificate verification.
-        let client = Client::builder()
-            .user_agent(url_catalog::USER_AGENT)
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(timeout.min(Duration::from_secs(20)))
-            .resolve_to_addrs(url.host_str().unwrap(), &addresses)
-            .build()?;
-        let response = client.get(url.clone()).send()?;
-        if response.status().is_redirection() {
-            ensure!(hop < 5, "Too many redirects");
-            let location = response
-                .headers()
-                .get(reqwest::header::LOCATION)
-                .context("Missing redirect target")?
-                .to_str()?;
-            url = url.join(location)?;
-            continue;
-        }
-        ensure!(response.status().is_success(), "HTTP {}", response.status());
-        ensure!(
-            response.content_length().is_none_or(|n| n <= limit),
-            "Body exceeds crawl budget"
-        );
-        return Ok((url, read_body(response, limit, cancel, deadline, usage)?));
-    }
-    bail!("Too many redirects")
-}
-pub fn enumerate(
-    p: CrawlerEnumerateParams,
-    cancel: &CancelToken,
-) -> Result<CrawlerEnumerateResult> {
-    let urls = expand(&p.pool.config, &p.query)?;
-    let mut result = CrawlerEnumerateResult {
-        resolved_urls: urls,
-        candidates: vec![],
-        next_cursor: None,
-        usage: Default::default(),
-    };
-    if p.preview_only {
-        return Ok(result);
-    }
-    ensure!(p.budget.pages > 0, "Page budget exhausted");
-    let cursor = p.cursor.as_deref().unwrap_or("0");
-    let (page, offset) = cursor.split_once(':').unwrap_or((cursor, "0"));
-    let index = page.parse::<usize>()?;
-    let offset = offset.parse::<usize>()?;
-    let url = Url::parse(
-        result
-            .resolved_urls
-            .get(index)
-            .context("Invalid page cursor")?,
-    )?;
-    let limit = p.limit.min(p.budget.candidates).min(500) as usize;
-    let originals = if matches!(
+) -> Result<Page> {
+    let is_image = matches!(
         url.path()
             .rsplit('.')
             .next()
@@ -313,38 +228,117 @@ pub fn enumerate(
             .to_ascii_lowercase()
             .as_str(),
         "jpg" | "jpeg" | "png" | "webp"
-    ) {
-        vec![url]
+    );
+    let (answered, gallery) = if is_image {
+        (url.clone(), only_image(url))
     } else {
-        let (base, bytes) = download(url, p.budget, MAX_PAGE_BYTES, &mut result.usage, cancel)?;
-        if imagesize::blob_size(&bytes).is_ok() {
-            vec![base]
-        } else {
-            url_catalog::gallery_originals_page(
-                &String::from_utf8_lossy(&bytes),
-                &base,
-                offset,
-                limit + 1,
-            )
+        let deadline = deadline(budget);
+        let (answered, bytes) = download(url.clone(), budget, MAX_PAGE_BYTES, usage, cancel)?;
+        if !numbered && cursor.has_visited(&answered) {
+            // A site that sends visitors past its end back to an earlier page.
+            return Ok(Page::default());
         }
+        let gallery = if imagesize::blob_size(&bytes).is_ok() {
+            only_image(&answered)
+        } else {
+            let page_url = answered.clone();
+            abandonable(&PARSERS, cancel, deadline, move || {
+                url_catalog::gallery_page(&String::from_utf8_lossy(&bytes), &page_url)
+            })?
+        };
+        (answered, gallery)
     };
-    result.next_cursor = if originals.len() > limit && limit > 0 {
-        Some(format!("{index}:{}", offset + limit))
+    Ok(Page {
+        originals: gallery
+            .originals
+            .into_iter()
+            .filter(|url| check_url(url).is_ok())
+            .map(String::from)
+            .collect(),
+        next: if numbered {
+            cursor.numbered_successor(expanded.len())
+        } else {
+            cursor.followed_successor(url, &answered, gallery.next)
+        },
+    })
+}
+fn only_image(url: &Url) -> url_catalog::GalleryPage {
+    url_catalog::GalleryPage {
+        originals: vec![url.clone()],
+        next: None,
+    }
+}
+pub fn enumerate(
+    p: CrawlerEnumerateParams,
+    cancel: &CancelToken,
+) -> Result<CrawlerEnumerateResult> {
+    let resolved_urls = expand(&p.pool.config, &p.query)?;
+    let numbered = is_numbered(&url_template(&p.pool.config)?);
+    let mut result = CrawlerEnumerateResult {
+        pages_total: numbered.then_some(resolved_urls.len() as u32),
+        resolved_urls,
+        candidates: vec![],
+        next_cursor: None,
+        next_is_continuation: false,
+        usage: Default::default(),
+    };
+    if p.preview_only {
+        return Ok(result);
+    }
+    let limit = p.limit.min(p.budget.candidates).min(500) as usize;
+    ensure!(limit > 0, "Candidate budget exhausted");
+    let mut cursor = Cursor::decode(p.cursor.as_deref())?;
+    let url = cursor.url(&result.resolved_urls)?;
+    let page = if let Some(token) = cursor.kept {
+        let Some(page) = KEPT_PAGES.lock().unwrap().get(token, &url) else {
+            // The page must be downloaded again, which the host has not
+            // reserved budget for: hand back a cursor that says so.
+            cursor.kept = None;
+            result.next_cursor = Some(cursor.encode()?);
+            return Ok(result);
+        };
+        page
     } else {
-        (index + 1 < result.resolved_urls.len()).then(|| (index + 1).to_string())
+        ensure!(p.budget.pages > 0, "Page budget exhausted");
+        result.usage.pages = 1;
+        Arc::new(read_page(
+            &cursor,
+            &url,
+            &result.resolved_urls,
+            numbered,
+            p.budget,
+            &mut result.usage,
+            cancel,
+        )?)
     };
-    result.candidates = originals
-        .into_iter()
+
+    result.candidates = page
+        .originals
+        .iter()
+        .skip(cursor.offset)
         .take(limit)
-        .filter(|u| check_url(u).is_ok())
-        .map(|u| CrawlCandidate {
-            url: u.to_string(),
+        .map(|url| CrawlCandidate {
+            url: url.clone(),
             preview_url: None,
             provider_data: Default::default(),
         })
         .collect();
-    result.usage.pages = 1;
     result.usage.candidates = result.candidates.len() as u32;
+    let offset = cursor.offset + result.candidates.len();
+    result.next_is_continuation = offset < page.originals.len();
+    result.next_cursor = if result.next_is_continuation {
+        let token = cursor
+            .kept
+            .unwrap_or_else(|| KEPT_PAGES.lock().unwrap().keep(url, Arc::clone(&page)));
+        Some(cursor.continued(offset, token))
+    } else {
+        if let Some(token) = cursor.kept {
+            KEPT_PAGES.lock().unwrap().release(token);
+        }
+        page.next.clone()
+    }
+    .map(|cursor| cursor.encode())
+    .transpose()?;
     Ok(result)
 }
 pub fn fetch(
@@ -476,7 +470,14 @@ impl CrawlerHandler for Crawler {
 
 #[cfg(test)]
 mod discovery_tests {
+    use super::transport::{public, Body};
     use super::*;
+    use std::{
+        io::Read,
+        net::{TcpListener, TcpStream},
+        sync::atomic::{AtomicU64, AtomicUsize, Ordering},
+        time::{Duration, Instant},
+    };
     fn config(url: &str) -> ControlValues {
         ControlValues::from([("url".into(), ControlValue::Text(url.into()))])
     }
@@ -645,14 +646,474 @@ mod discovery_tests {
     #[test]
     fn discovery_decoded_stream_bounds() {
         for max in [MAX_PAGE_BYTES, MAX_PREVIEW_BYTES, MAX_ORIGINAL_BYTES] {
-            assert!(read_body(
-                std::io::repeat(0).take(max + 1),
-                max,
-                &CancelToken::default(),
-                Instant::now() + Duration::from_secs(10),
-                &mut CrawlUsage::default()
-            )
-            .is_err());
+            let (mut body, read) = (Body::new(max), AtomicU64::new(0));
+            let chunk = vec![0; 1 << 20];
+            for _ in 0..max / chunk.len() as u64 {
+                body.push(&chunk, &read).unwrap();
+            }
+            let rest = max % chunk.len() as u64;
+            body.push(&chunk[..rest as usize], &read).unwrap();
+            assert_eq!(read.load(Ordering::SeqCst), max);
+            assert!(body.push(&[0], &read).is_err());
+            assert_eq!(read.load(Ordering::SeqCst), max);
         }
+    }
+
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\x08\0\0\0\x08\0\x08\x02\0\0\0";
+    /// A loopback site with keep-alive, counting what reaches it.
+    struct Site {
+        base: String,
+        connections: Arc<AtomicUsize>,
+        requests: Arc<AtomicUsize>,
+    }
+    impl Site {
+        fn new(respond: impl Fn(&str) -> Vec<u8> + Send + Sync + 'static) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let site = Self {
+                base: format!("http://{}", listener.local_addr().unwrap()),
+                connections: Default::default(),
+                requests: Default::default(),
+            };
+            let (connections, requests) = (site.connections.clone(), site.requests.clone());
+            let respond = Arc::new(respond);
+            std::thread::spawn(move || {
+                for socket in listener.incoming() {
+                    connections.fetch_add(1, Ordering::SeqCst);
+                    let (requests, respond) = (requests.clone(), respond.clone());
+                    std::thread::spawn(move || {
+                        let mut socket = socket.unwrap();
+                        while let Some(path) = request_path(&mut socket) {
+                            requests.fetch_add(1, Ordering::SeqCst);
+                            if socket.write_all(&respond(&path)).is_err() {
+                                return;
+                            }
+                        }
+                    });
+                }
+            });
+            site
+        }
+        fn url(&self, path: &str) -> String {
+            format!("{}{path}", self.base)
+        }
+        fn requests(&self) -> usize {
+            self.requests.load(Ordering::SeqCst)
+        }
+    }
+    fn request_path(socket: &mut TcpStream) -> Option<String> {
+        let mut head = Vec::new();
+        let mut byte = [0];
+        while !head.ends_with(b"\r\n\r\n") {
+            if socket.read(&mut byte).ok()? == 0 {
+                return None;
+            }
+            head.push(byte[0]);
+        }
+        let head = String::from_utf8(head).unwrap();
+        Some(head.split(' ').nth(1)?.to_owned())
+    }
+    fn ok(body: impl AsRef<[u8]>) -> Vec<u8> {
+        let body = body.as_ref();
+        let mut reply =
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes();
+        reply.extend_from_slice(body);
+        reply
+    }
+    fn redirect(to: &str) -> Vec<u8> {
+        format!("HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\n\r\n").into_bytes()
+    }
+    fn pool(config: ControlValues) -> SourceEntry {
+        SourceEntry {
+            plugin_id: "fixture".into(),
+            entry_id: "row".into(),
+            config,
+        }
+    }
+    fn params(
+        config: &ControlValues,
+        cursor: Option<String>,
+        limit: u32,
+    ) -> CrawlerEnumerateParams {
+        CrawlerEnumerateParams {
+            pool: pool(config.clone()),
+            query: String::new(),
+            cursor,
+            limit,
+            budget: Default::default(),
+            preview_only: false,
+        }
+    }
+    /// Enumerates to the end, as the host does.
+    fn crawl(config: &ControlValues, limit: u32) -> Vec<CrawlerEnumerateResult> {
+        let mut replies: Vec<CrawlerEnumerateResult> = vec![];
+        loop {
+            let cursor = replies.last().and_then(|reply| reply.next_cursor.clone());
+            if !replies.is_empty() && cursor.is_none() {
+                return replies;
+            }
+            assert!(replies.len() < 20, "enumeration does not end");
+            let reply = enumerate(params(config, cursor, limit), &CancelToken::default()).unwrap();
+            replies.push(reply);
+        }
+    }
+    fn paths(replies: &[CrawlerEnumerateResult]) -> Vec<String> {
+        replies
+            .iter()
+            .flat_map(|reply| &reply.candidates)
+            .map(|candidate| Url::parse(&candidate.url).unwrap().path().to_owned())
+            .collect()
+    }
+    fn fetch_one(dir: &Path, url: String, cancel: &CancelToken) -> Result<CrawlerFetchResult> {
+        std::fs::create_dir_all(dir.join(DISCOVERY_TRANSFER).join("fetch-1"))?;
+        fetch(
+            dir,
+            CrawlerFetchParams {
+                transfer_id: "fetch-1".into(),
+                pool: pool(Default::default()),
+                candidate: CrawlCandidate {
+                    url,
+                    preview_url: None,
+                    provider_data: Default::default(),
+                },
+                variant: FetchVariant::Original,
+                budget: Default::default(),
+            },
+            cancel,
+        )
+    }
+
+    #[test]
+    fn discovery_follows_next_links_until_a_cycle() {
+        let site = Site::new(|path| match path {
+            "/g" => ok("<img src='/1.png'><link rel=next href='/g?page=2'>"),
+            "/g?page=2" => {
+                ok("<img src='/2.png'><a href='/g?page=1'>1</a><a href='/g?page=3'>3</a>")
+            }
+            "/g?page=3" => ok("<img src='/3.png'><a rel=next href='/g#again'>Next</a>"),
+            _ => panic!("unexpected {path}"),
+        });
+        let config = config(&site.url("/g"));
+        let replies = crawl(&config, 50);
+        assert_eq!(paths(&replies), ["/1.png", "/2.png", "/3.png"]);
+        assert_eq!((replies.len(), site.requests()), (3, 3));
+        for reply in &replies {
+            assert_eq!(reply.pages_total, None);
+            assert_eq!(reply.usage.pages, 1);
+            assert!(reply.usage.bytes > 0 && !reply.next_is_continuation);
+        }
+    }
+    #[test]
+    fn discovery_ends_when_a_next_page_redirects_to_a_visited_one() {
+        let site = Site::new(|path| match path {
+            "/g" => ok("<img src='/1.png'><a rel=next href='/g?page=2'>Next</a>"),
+            "/g?page=2" => redirect("/g"),
+            _ => panic!("unexpected {path}"),
+        });
+        let replies = crawl(&config(&site.url("/g")), 50);
+        assert_eq!(paths(&replies), ["/1.png"]);
+        assert_eq!(replies.len(), 2);
+    }
+    #[test]
+    fn discovery_numbered_pages_are_counted_and_never_followed() {
+        let site = Site::new(|path| {
+            ok(format!(
+                "<img src='{path}.png'><a rel=next href='/elsewhere'>Next</a>"
+            ))
+        });
+        let mut config = config(&site.url("/*"));
+        config.insert("page_end".into(), ControlValue::Number(3.));
+        let replies = crawl(&config, 50);
+        assert_eq!(paths(&replies), ["/1.png", "/2.png", "/3.png"]);
+        assert!(replies.iter().all(|reply| reply.pages_total == Some(3)));
+    }
+    #[test]
+    fn discovery_preview_downloads_nothing() {
+        let site = Site::new(|_| panic!("a preview must not download"));
+        for (path, total, urls) in [("/g", None, 1), ("/*", Some(4), 4)] {
+            let mut config = config(&site.url(path));
+            config.insert("page_end".into(), ControlValue::Number(4.));
+            let mut params = params(&config, None, 500);
+            params.preview_only = true;
+            let reply = enumerate(params, &CancelToken::default()).unwrap();
+            assert_eq!(reply.resolved_urls.len(), urls);
+            assert_eq!(reply.pages_total, total);
+            assert_eq!(reply.usage, CrawlUsage::default());
+            assert!(reply.candidates.is_empty() && reply.next_cursor.is_none());
+        }
+        assert_eq!(site.requests(), 0);
+    }
+    #[test]
+    fn discovery_continuations_cost_nothing() {
+        let site = Site::new(|path| match path {
+            "/g" => ok((0..150)
+                .map(|i| format!("<img src='/{i}.png'>"))
+                .chain(["<a rel=next href='/g/2'>Next</a>".into()])
+                .collect::<String>()),
+            "/g/2" => ok("<img src='/last.png'>"),
+            _ => panic!("unexpected {path}"),
+        });
+        let config = config(&site.url("/g"));
+        let mut cursor = None;
+        let mut replies = vec![];
+        for slice in 0..3 {
+            let mut params = params(&config, cursor, 50);
+            if slice > 0 {
+                // A continuation needs no budget but its candidates.
+                (params.budget.pages, params.budget.bytes) = (0, 0);
+            }
+            let reply = enumerate(params, &CancelToken::default()).unwrap();
+            assert_eq!(site.requests(), 1);
+            assert_eq!(reply.next_is_continuation, slice < 2);
+            assert_eq!(reply.usage.candidates, 50);
+            assert_eq!(reply.usage.pages, u32::from(slice == 0));
+            assert_eq!(reply.usage.bytes > 0, slice == 0);
+            cursor = reply.next_cursor.clone();
+            replies.push(reply);
+        }
+        let reply = enumerate(params(&config, cursor, 50), &CancelToken::default()).unwrap();
+        assert_eq!((site.requests(), reply.usage.pages), (2, 1));
+        assert!(reply.next_cursor.is_none());
+        replies.push(reply);
+        let expected = (0..150)
+            .map(|i| format!("/{i}.png"))
+            .chain(["/last.png".into()]);
+        assert!(paths(&replies).into_iter().eq(expected));
+    }
+    #[test]
+    fn discovery_lost_page_is_read_again_on_a_paid_cursor() {
+        let site = Site::new(|_| ok("<img src='/1.png'><img src='/2.png'><img src='/3.png'>"));
+        let config = config(&site.url("/g"));
+        let cancel = CancelToken::default();
+        let first = enumerate(params(&config, None, 1), &cancel).unwrap();
+        let mut cursor = Cursor::decode(first.next_cursor.as_deref()).unwrap();
+        KEPT_PAGES.lock().unwrap().release(cursor.kept.unwrap());
+        // A worker that restarted may hold another page under this token.
+        let other = Url::parse("https://example.org/").unwrap();
+        cursor.kept = Some(KEPT_PAGES.lock().unwrap().keep(other, Default::default()));
+
+        let lost = params(&config, Some(cursor.encode().unwrap()), 5);
+        let lost = enumerate(lost, &cancel).unwrap();
+        assert_eq!(lost.usage, CrawlUsage::default());
+        assert!(lost.candidates.is_empty() && !lost.next_is_continuation);
+        assert_eq!(site.requests(), 1);
+        let rest = enumerate(params(&config, lost.next_cursor, 5), &cancel).unwrap();
+        assert_eq!((rest.usage.pages, site.requests()), (1, 2));
+        assert!(rest.next_cursor.is_none());
+        assert_eq!(paths(&[rest]), ["/2.png", "/3.png"]);
+    }
+    #[test]
+    fn discovery_connections_are_reused_and_every_hop_checked() {
+        let site = Site::new(|path| match path {
+            "/moved.png" => redirect("/image.png"),
+            "/private.png" => redirect("http://192.168.0.1/image.png"),
+            "/loop.png" => redirect("/loop.png"),
+            "/gone.png" => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_vec(),
+            _ => ok(PNG),
+        });
+        let scratch = tempfile::tempdir().unwrap();
+        let cancel = CancelToken::default();
+        let get = |url: String| fetch_one(scratch.path(), url, &cancel).unwrap();
+        for path in ["/a.png", "/b.png", "/moved.png", "/c.png"] {
+            let CrawlerFetchResult::Fetched { usage, .. } = get(site.url(path)) else {
+                panic!("expected {path}")
+            };
+            assert_eq!(usage.bytes, PNG.len() as u64);
+        }
+        for (path, expected) in [
+            ("/private.png", "Non-public"),
+            ("/loop.png", "Too many redirects"),
+            ("/gone.png", "404"),
+        ] {
+            let CrawlerFetchResult::Skipped { reason, .. } = get(site.url(path)) else {
+                panic!("expected {path} to be skipped")
+            };
+            assert!(reason.contains(expected), "{reason}");
+        }
+        let CrawlerFetchResult::Skipped { reason, .. } = get("http://10.0.0.1/a.png".into()) else {
+            panic!("expected skip")
+        };
+        assert!(reason.contains("Non-public"), "{reason}");
+        assert_eq!(site.requests(), 5 + 1 + 6 + 1);
+        assert_eq!(site.connections.load(Ordering::SeqCst), 1);
+    }
+    #[test]
+    fn discovery_cancel_ends_stalled_headers_and_bodies() {
+        let site = Site::new(|path| {
+            if path == "/headers.png" {
+                std::thread::sleep(Duration::from_secs(30));
+            }
+            // The rest of the promised body never comes.
+            b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nstart".to_vec()
+        });
+        let scratch = tempfile::tempdir().unwrap();
+        for path in ["/headers.png", "/body.png"] {
+            let cancel = CancelToken::default();
+            let canceller = cancel.clone();
+            let before = site.requests();
+            let requests = site.requests.clone();
+            let trigger = std::thread::spawn(move || {
+                while requests.load(Ordering::SeqCst) == before {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                std::thread::sleep(Duration::from_millis(100));
+                canceller.cancel();
+                Instant::now()
+            });
+            let error = fetch_one(scratch.path(), site.url(path), &cancel).unwrap_err();
+            let ended = Instant::now();
+            let failure = error.downcast_ref::<spatial_sdk::RpcFailure>().unwrap();
+            assert_eq!(
+                failure.code,
+                spatial_sdk::protocol::RpcError::CANCELLED,
+                "{path}"
+            );
+            let cancelled = trigger.join().unwrap();
+            assert!(ended.saturating_duration_since(cancelled) < Duration::from_secs(1));
+        }
+    }
+    /// Both ends are watched: the caller returning says nothing about a read
+    /// that goes on behind its back, which the server sees as an open socket.
+    #[test]
+    fn discovery_cancel_closes_every_connection_of_the_transfer() {
+        for (path, reply) in [
+            ("/headers.png", ""),
+            (
+                "/body.png",
+                "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nstart",
+            ),
+            (
+                "/chunked.png",
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nstart\r\n",
+            ),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let cancel = CancelToken::default();
+            let canceller = cancel.clone();
+            let server = std::thread::spawn(move || {
+                // Answering neither until both are here makes them two
+                // connections, in whichever order they arrive.
+                let mut sockets = [(); 2].map(|()| {
+                    let (mut socket, _) = listener.accept().unwrap();
+                    (request_path(&mut socket).unwrap(), socket)
+                });
+                sockets.sort_by_key(|(requested, _)| requested == path);
+                let [mut idle, mut stalled] = sockets.map(|(_, socket)| socket);
+                idle.write_all(&ok(PNG)).unwrap();
+                stalled.write_all(reply.as_bytes()).unwrap();
+                std::thread::sleep(Duration::from_millis(200));
+                for socket in [&idle, &stalled] {
+                    // Still open, with nothing more to read.
+                    socket.set_nonblocking(true).unwrap();
+                    let error = socket.peek(&mut [0]).unwrap_err();
+                    assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock, "{path}");
+                    socket.set_nonblocking(false).unwrap();
+                }
+                canceller.cancel();
+                let cancelled = Instant::now();
+                for mut socket in [stalled, idle] {
+                    let timeout = Some(Duration::from_secs(8));
+                    socket.set_read_timeout(timeout).unwrap();
+                    // The end of the stream or a reset, but not a timeout.
+                    let ended = match socket.read(&mut [0]) {
+                        Ok(n) => n == 0,
+                        Err(e) => e.kind() == std::io::ErrorKind::ConnectionReset,
+                    };
+                    assert!(ended, "{path}: still open");
+                }
+                cancelled.elapsed()
+            });
+            let get = |path: &str, cancel: &CancelToken| {
+                let url = Url::parse(&format!("{base}{path}")).unwrap();
+                let mut usage = CrawlUsage::default();
+                download(url, CrawlBudget::default(), 1000, &mut usage, cancel)
+            };
+            std::thread::scope(|scope| {
+                scope.spawn(|| get("/other.png", &CancelToken::default()).unwrap());
+                scope.spawn(|| get(path, &cancel).unwrap_err());
+            });
+            let closed = server.join().unwrap();
+            assert!(closed < Duration::from_secs(1), "{path}: {closed:?}");
+        }
+    }
+    #[test]
+    fn discovery_stalled_body_is_skipped_with_the_bytes_it_sent() {
+        let site = Site::new(|_| b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nstart".to_vec());
+        let scratch = tempfile::tempdir().unwrap();
+        let mut usage = CrawlUsage::default();
+        let budget = CrawlBudget {
+            millis: 300,
+            ..Default::default()
+        };
+        let url = Url::parse(&site.url("/a.png")).unwrap();
+        let cancel = CancelToken::default();
+        let error = download(url, budget, 1000, &mut usage, &cancel).unwrap_err();
+        assert_eq!(error.to_string(), "Crawl timed out");
+        assert_eq!(usage.bytes, 5);
+
+        std::fs::create_dir_all(scratch.path().join(DISCOVERY_TRANSFER).join("fetch-1")).unwrap();
+        let result = fetch(
+            scratch.path(),
+            CrawlerFetchParams {
+                transfer_id: "fetch-1".into(),
+                pool: pool(Default::default()),
+                candidate: CrawlCandidate {
+                    url: site.url("/a.png"),
+                    preview_url: None,
+                    provider_data: Default::default(),
+                },
+                variant: FetchVariant::Original,
+                budget,
+            },
+            &cancel,
+        );
+        let CrawlerFetchResult::Skipped { usage, .. } = result.unwrap() else {
+            panic!("expected skip")
+        };
+        assert_eq!(usage.bytes, 5);
+    }
+    #[test]
+    fn discovery_validate_describes_the_pool() {
+        let describe = |url: &str, fields: &[(&str, f64)]| {
+            let mut config = config(url);
+            for (key, value) in fields {
+                config.insert((*key).into(), ControlValue::Number(*value));
+            }
+            validate(config)
+        };
+        let url = "https://gallery.example/search?q={query}&page=*";
+        let v = describe(&format!("  {url} "), &[("page_end", 5.)]);
+        assert!(v.valid && v.uses_query);
+        assert_eq!(v.display_identity, url);
+        assert_eq!(v.normalized["url"].as_text(), url);
+        assert_eq!(v.summary, "pages 1–5 · short side ≥ 1024 px · ≥ 1.5 MP");
+
+        let v = describe("https://gallery.example/new", &[("page_end", 5.)]);
+        assert!(v.valid && !v.uses_query);
+        assert_eq!(v.display_identity, "https://gallery.example/new");
+        assert_eq!(
+            v.summary,
+            "follows \"next page\" links · short side ≥ 1024 px · ≥ 1.5 MP"
+        );
+
+        let off = [("min_short_side", 0.), ("min_megapixels", 0.)];
+        for (range, expected) in [
+            (vec![], "page 1"),
+            (vec![("page_start", 2.), ("page_end", 3.)], "pages 2–3"),
+            // Only the pages a crawl will read are promised.
+            (vec![("page_end", 100.)], "pages 1–30"),
+            (
+                vec![("page_end", 10.), ("page_step", 3.)],
+                "pages 1–10, every 3",
+            ),
+            (vec![("page_end", 4.), ("page_step", 3.)], "pages 1 and 4"),
+        ] {
+            let fields: Vec<_> = range.into_iter().chain(off).collect();
+            assert_eq!(describe("https://e.example/*", &fields).summary, expected);
+        }
+        let v = describe("https://10.0.0.1/{query}", &[]);
+        assert!(!v.valid && v.error.is_some());
+        assert_eq!(v.display_identity, "https://10.0.0.1/{query}");
+        assert_eq!(v.summary, "");
     }
 }

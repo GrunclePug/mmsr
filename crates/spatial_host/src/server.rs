@@ -304,17 +304,48 @@ impl Host {
             if let Some(digest) = path.strip_prefix("/discovery/preview/") {
                 let query = discovery_query(&request);
                 let session = query.get("session_id").map_or("", String::as_str);
-                return match self
-                    .sessions
-                    .discovery()
-                    .thumbnail(&self.sessions, session, digest)
-                {
+                let max_side = query.get("max_side").map(String::as_str);
+                return match self.sessions.discovery().thumbnail(
+                    &self.sessions,
+                    session,
+                    digest,
+                    max_side,
+                ) {
                     Ok(bytes) => request.respond(
-                        Response::from_data(bytes)
+                        Response::from_data(bytes.as_slice())
                             .with_header(content_type("image/jpeg"))
                             .with_header(Header::from_bytes("Cache-Control", "no-store").unwrap()),
                     ),
                     Err(e) => respond(request, 404, error(&e.to_string())),
+                };
+            }
+            if let Some(digest) = path.strip_prefix("/discovery/original/") {
+                let query = discovery_query(&request);
+                let session = query.get("session_id").map_or("", String::as_str);
+                return match self
+                    .sessions
+                    .discovery()
+                    .original(&self.sessions, session, digest)
+                {
+                    Ok((file, length, mime)) => request.respond(Response::new(
+                        200.into(),
+                        vec![
+                            content_type(mime),
+                            Header::from_bytes("Cache-Control", "no-store").unwrap(),
+                            Header::from_bytes("X-Content-Type-Options", "nosniff").unwrap(),
+                        ],
+                        file.take(length),
+                        Some(length as usize),
+                        None,
+                    )),
+                    Err(failure) => {
+                        let (mut status, body) = session_error(&failure);
+                        if failure.is::<SessionExpired>() {
+                            // Here 410 says that the image was decided.
+                            status = 409;
+                        }
+                        respond(request, status, body)
+                    }
                 };
             }
         }
@@ -544,7 +575,12 @@ impl Host {
                                 }),
                             (None, None) => None,
                             _ => bail!("Incomplete target reference"),
-                        }
+                        },
+                        match params.get("order").map_or("best_match", String::as_str) {
+                            "best_match" => spatial_api::ReviewOrder::BestMatch,
+                            "newest" => spatial_api::ReviewOrder::Newest,
+                            _ => bail!("Unknown review order"),
+                        },
                     )?),
                     _ => bail!("Unknown discovery route"),
                 }
@@ -557,6 +593,10 @@ impl Host {
                 .sessions
                 .discovery()
                 .target_update_axes(&self.sessions, read_body(request)?)?),
+            (Method::Post, ["discovery", "target", "fit"]) => json!(self
+                .sessions
+                .discovery()
+                .target_fit(&self.sessions, read_body(request)?)?),
             (Method::Post, ["discovery", "target", "set"]) => json!(self
                 .sessions
                 .discovery()
@@ -589,6 +629,14 @@ impl Host {
                 .sessions
                 .discovery()
                 .reject(&self.sessions, read_body(request)?)?),
+            (Method::Post, ["discovery", "commit"]) => json!(self
+                .sessions
+                .discovery()
+                .commit(&self.sessions, read_body(request)?)?),
+            (Method::Post, ["discovery", "commit", "undo"]) => json!(self
+                .sessions
+                .discovery()
+                .undo(&self.sessions, read_body(request)?)?),
             (Method::Get, ["sources", "schemas"]) => json!(self.source_schemas()?),
             (Method::Post, ["sources", "validate"]) => {
                 json!(self.source_validate(read_body(request)?)?)
@@ -1734,6 +1782,8 @@ fn session_error(failure: &anyhow::Error) -> (u16, Value) {
             410,
             json!({"kind": "session_expired", "error": "session_expired", "session_id": expired.0, "reason": "Session expired"}),
         )
+    } else if let Some(refusal) = failure.downcast_ref::<crate::discovery::Refusal>() {
+        (refusal.status, error(&refusal.message))
     } else if let Some(busy) = failure.downcast_ref::<SessionBusy>() {
         (503, json!({"error": "session_busy", "session_id": busy.0}))
     } else {

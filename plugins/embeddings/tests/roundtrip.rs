@@ -126,6 +126,34 @@ impl Session {
         serde_json::from_value(reply.result.unwrap_or(Value::Null)).unwrap()
     }
 
+    fn poll_fit(
+        &mut self,
+        pending: &TargetSessionInfo,
+        next: &mut u64,
+    ) -> Result<TargetSessionInfo, String> {
+        let until = Instant::now() + WAIT;
+        let req = TargetFit {
+            target_id: pending.target_id.clone(),
+            fit_id: pending.fit.as_ref().unwrap().fit_id.clone(),
+            ..Default::default()
+        };
+        loop {
+            let id = *next;
+            *next += 1;
+            self.send_request(id, TARGET_FIT, json!(req));
+            let reply = self.response(id);
+            if let Some(error) = reply.error {
+                return Err(error.message);
+            }
+            let info: TargetSessionInfo = serde_json::from_value(reply.result.unwrap()).unwrap();
+            if info.fit.is_none() {
+                return Ok(info);
+            }
+            assert!(Instant::now() < until);
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     fn activity(&mut self) -> PluginActivityNotice {
         if let Some(notice) = self.notices.pop_front() {
             return notice;
@@ -4159,7 +4187,9 @@ fn semantic_target_roundtrip_replays_after_worker_loss_without_a_live_frame() {
             ..Default::default()
         }),
     );
-    let updated: TargetSessionInfo = worker.result(6);
+    let mut next_poll = 100;
+    let pending = worker.result(6);
+    let updated = worker.poll_fit(&pending, &mut next_poll).unwrap();
     assert_eq!(updated.frame_revision, 2);
     worker.send_request(
         7,
@@ -4227,7 +4257,8 @@ fn semantic_target_roundtrip_replays_after_worker_loss_without_a_live_frame() {
             ..Default::default()
         }),
     );
-    let edited: TargetSessionInfo = worker.result(10);
+    let pending = worker.result(10);
+    let edited = worker.poll_fit(&pending, &mut next_poll).unwrap();
     assert_eq!(edited.frame_revision, 3);
     worker.send_request(
         11,

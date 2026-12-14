@@ -10,10 +10,23 @@ pub const MAX_PREVIEW_BYTES: u64 = 2 << 20;
 pub const MAX_ORIGINAL_BYTES: u64 = 32 << 20;
 pub const DISCOVERY_TRANSFER: &str = "discovery-transfer";
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_commit_grace_ms() -> u64 {
+    60_000
+}
+
+pub const DEFAULT_COMMIT_GRACE_MS: u64 = 60_000;
+pub const THUMBNAIL_BUCKETS: [u32; 3] = [256, 384, 448];
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscoveryOffer {
     pub crawlers: Vec<CrawlerOffer>,
     pub semantic_target: bool,
+    #[serde(default)]
+    pub batch_commit: bool,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CrawlerOffer {
@@ -54,6 +67,8 @@ pub struct CrawlerValidateResult {
     pub valid: bool,
     pub normalized: ControlValues,
     pub summary: String,
+    #[serde(default)]
+    pub display_identity: String,
     pub uses_query: bool,
     pub error: Option<String>,
 }
@@ -71,6 +86,14 @@ pub struct CrawlerEnumerateResult {
     pub resolved_urls: Vec<String>,
     pub candidates: Vec<CrawlCandidate>,
     pub next_cursor: Option<String>,
+    /// True when `next_cursor` continues returning already-parsed candidates
+    /// from the same page at zero page and byte cost.
+    #[serde(default)]
+    pub next_is_continuation: bool,
+    /// Total pages known in advance (e.g. from `*` template bounds), or `None`
+    /// when following site-discovered "next page" links.
+    #[serde(default)]
+    pub pages_total: Option<u32>,
     pub usage: CrawlUsage,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -181,10 +204,65 @@ pub struct TargetRecipe {
     pub force: f64,
     pub revision: u64,
 }
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum SamplerState {
+    Ready,
+    NeedsFit,
+    Fitting { fit_id: String, elapsed_ms: u64 },
+    Unavailable { reason: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SamplerOption {
+    pub value: String,
+    pub label: String,
+    #[serde(flatten)]
+    pub state: SamplerState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FitProgress {
+    pub fit_id: String,
+    pub sampler: String,
+    pub expected_frame_revision: u64,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TargetFit {
+    pub session_id: String,
+    pub target_id: String,
+    pub fit_id: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "xyz", rename_all = "snake_case")]
+pub enum DisplayCoord {
+    Available([f64; 3]),
+    #[default]
+    Unavailable,
+    Degenerate,
+    Zero,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TargetDisplay {
+    pub frame_revision: u64,
+    pub target_revision: u64,
+    #[serde(default)]
+    pub resultant: DisplayCoord,
+    #[serde(default)]
+    pub directions: Vec<(u64, DisplayCoord)>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TargetNeighbor {
     pub key: String,
     pub position: [f64; 3],
+    /// ND geodesic angle in radians from the seed in the scoring space.
+    #[serde(default)]
+    pub distance: f64,
 }
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TargetSessionInfo {
@@ -197,6 +275,12 @@ pub struct TargetSessionInfo {
     pub switch_to_image_space: Option<String>,
     pub neighbors: Vec<TargetNeighbor>,
     pub recipe: TargetRecipe,
+    #[serde(default)]
+    pub samplers: Vec<SamplerOption>,
+    #[serde(default)]
+    pub fit: Option<FitProgress>,
+    #[serde(default)]
+    pub display: Option<TargetDisplay>,
 }
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DirectionStatus {
@@ -211,6 +295,8 @@ pub struct TargetStateSummary {
     pub match_floor: Option<f64>,
     pub statuses: Vec<DirectionStatus>,
     pub recipe: TargetRecipe,
+    #[serde(default)]
+    pub display: Option<TargetDisplay>,
 }
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TargetClose {
@@ -277,6 +363,22 @@ pub struct PoolRow {
     pub pool: CrawlPool,
     pub from_catalog: bool,
     pub label: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub display_identity: String,
+    #[serde(default)]
+    pub uses_query: bool,
+    #[serde(default = "default_true")]
+    pub provider_available: bool,
+}
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldDiscard {
+    pub undo_token: String,
+    pub saved: u32,
+    pub destination_id: String,
+    pub discarded: u32,
+    pub remaining_ms: u64,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DiscoveryState {
@@ -284,6 +386,8 @@ pub struct DiscoveryState {
     pub pools: Vec<PoolRow>,
     pub destinations: Vec<String>,
     pub jobs: Vec<DiscoveryJob>,
+    #[serde(default)]
+    pub held: Option<HeldDiscard>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SavePools {
@@ -325,15 +429,52 @@ pub struct StartDiscovery {
     pub preview_id: String,
     pub request_id: String,
 }
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "message", rename_all = "snake_case")]
+pub enum PoolEnd {
+    Done,
+    Cancelled,
+    Budget,
+    QueueFull,
+    Error(String),
+}
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoolProgress {
+    pub entry_id: String,
+    pub page: u32,
+    #[serde(default)]
+    pub pages_total: Option<u32>,
+    pub enumerated: u32,
+    pub fetched: u32,
+    pub staged: u32,
+    pub skipped: u32,
+    #[serde(default)]
+    pub terminal: Option<PoolEnd>,
+}
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DiscoveryJob {
     pub task_id: String,
     pub usage: CrawlUsage,
+    #[serde(default)]
+    pub budget: CrawlBudget,
+    #[serde(default)]
+    pub elapsed_ms: u64,
     pub staged: u32,
     pub skipped: u32,
     pub message: String,
     pub finished: bool,
+    #[serde(default)]
+    pub cancelled: bool,
     pub error: Option<String>,
+    #[serde(default)]
+    pub pools: Vec<PoolProgress>,
+}
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewOrder {
+    #[default]
+    BestMatch,
+    Newest,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReviewItem {
@@ -345,6 +486,8 @@ pub struct ReviewItem {
     pub format: String,
     pub bytes: u64,
     #[serde(default)]
+    pub staged_seq: u64,
+    #[serde(default)]
     pub score: Option<CandidateScore>,
     #[serde(default)]
     pub dhash: Option<u64>,
@@ -355,6 +498,136 @@ pub struct ReviewItem {
 pub struct ReviewPage {
     pub items: Vec<ReviewItem>,
     pub next_cursor: Option<String>,
+    #[serde(default)]
+    pub total: u32,
+}
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitSelection {
+    pub session_id: String,
+    pub request_id: String,
+    pub destination_id: String,
+    #[serde(default)]
+    pub approve: Vec<String>,
+    #[serde(default)]
+    pub reject: Vec<String>,
+    #[serde(default = "default_commit_grace_ms")]
+    pub grace_ms: u64,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitFailure {
+    pub digest: String,
+    pub error: String,
+    #[serde(default)]
+    pub retryable: bool,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CommitSkipReason {
+    AlreadySaved {
+        #[serde(default)]
+        path: Option<String>,
+    },
+    Missing,
+    Conflict {
+        reason: String,
+    },
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitSkipped {
+    pub digest: String,
+    #[serde(flatten)]
+    pub reason: CommitSkipReason,
+}
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitResult {
+    #[serde(default)]
+    pub saved: Vec<ReviewDecision>,
+    #[serde(default)]
+    pub failed: Vec<CommitFailure>,
+    #[serde(default)]
+    pub skipped: Vec<CommitSkipped>,
+    #[serde(default)]
+    pub discarded: Vec<String>,
+    #[serde(default)]
+    pub undo_token: Option<String>,
+    #[serde(default)]
+    pub remaining_ms: Option<u64>,
+    #[serde(default)]
+    pub server_deadline_ms: Option<u64>,
+}
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UndoDiscardRequest {
+    pub session_id: String,
+    pub undo_token: String,
+}
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UndoResult {
+    #[serde(default)]
+    pub restored: Vec<String>,
+    #[serde(default)]
+    pub expired: bool,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OriginalBytes {
+    pub bytes: Vec<u8>,
+    pub content_type: Option<String>,
+    pub extension: String,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OriginalReadError {
+    Unavailable(String),
+    TooLarge(String),
+    Other(String),
+}
+impl std::fmt::Display for OriginalReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unavailable(msg) | Self::TooLarge(msg) | Self::Other(msg) => f.write_str(msg),
+        }
+    }
+}
+impl std::error::Error for OriginalReadError {}
+
+pub fn sniff_image_extension(bytes: &[u8], content_type: Option<&str>) -> &'static str {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return "png";
+    }
+    if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        return "jpg";
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return "webp";
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return "gif";
+    }
+    if bytes.starts_with(b"BM") {
+        return "bmp";
+    }
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        let brand = &bytes[8..12];
+        if brand == b"avif" || brand == b"avis" {
+            return "avif";
+        }
+    }
+    match content_type
+        .map(|ct| {
+            ct.split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase()
+        })
+        .as_deref()
+    {
+        Some("image/png") => "png",
+        Some("image/jpeg") | Some("image/jpg") => "jpg",
+        Some("image/webp") => "webp",
+        Some("image/gif") => "gif",
+        Some("image/bmp") => "bmp",
+        Some("image/avif") => "avif",
+        _ => "bin",
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApproveRequest {
@@ -369,7 +642,7 @@ pub struct RejectRequest {
     pub digest: String,
     pub request_id: String,
 }
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewDecision {
     pub digest: String,
     pub path: Option<String>,
@@ -381,6 +654,9 @@ impl SpatialApiClient {
     }
     pub fn target_update_axes(&self, body: &TargetUpdateAxes) -> Result<TargetSessionInfo, String> {
         self.post_for_answer("/discovery/target/update_axes", body, READ_TIMEOUT)
+    }
+    pub fn target_fit(&self, body: &TargetFit) -> Result<TargetSessionInfo, String> {
+        self.post_for_answer("/discovery/target/fit", body, READ_TIMEOUT)
     }
     pub fn target_set(&self, body: &TargetSet) -> Result<TargetStateSummary, String> {
         self.post_for_answer("/discovery/target/set", body, READ_TIMEOUT)
@@ -416,6 +692,16 @@ impl SpatialApiClient {
         limit: u32,
         target: Option<&TargetRunRef>,
     ) -> Result<ReviewPage, String> {
+        self.discovery_review_ordered(id, cursor, limit, target, ReviewOrder::BestMatch)
+    }
+    pub fn discovery_review_ordered(
+        &self,
+        id: &str,
+        cursor: Option<&str>,
+        limit: u32,
+        target: Option<&TargetRunRef>,
+        order: ReviewOrder,
+    ) -> Result<ReviewPage, String> {
         let scope = target
             .map(|t| {
                 format!(
@@ -425,9 +711,13 @@ impl SpatialApiClient {
                 )
             })
             .unwrap_or_default();
+        let order_param = match order {
+            ReviewOrder::BestMatch => "best_match",
+            ReviewOrder::Newest => "newest",
+        };
         self.get_authed_answer(
             &format!(
-                "/discovery/review?session_id={}&cursor={}&limit={limit}{scope}",
+                "/discovery/review?session_id={}&cursor={}&limit={limit}&order={order_param}{scope}",
                 encode_path_segment(id),
                 encode_path_segment(cursor.unwrap_or_default())
             ),
@@ -435,12 +725,23 @@ impl SpatialApiClient {
         )
     }
     pub fn discovery_thumbnail(&self, id: &str, digest: &str) -> Result<Vec<u8>, String> {
+        self.discovery_thumbnail_sized(id, digest, None)
+    }
+    pub fn discovery_thumbnail_sized(
+        &self,
+        id: &str,
+        digest: &str,
+        max_side: Option<u32>,
+    ) -> Result<Vec<u8>, String> {
         use std::io::Read;
+        let size_param = max_side
+            .map(|s| format!("&max_side={s}"))
+            .unwrap_or_default();
         let response = self
             .apply_auth(
                 self.client
                     .get(format!(
-                        "{}/discovery/preview/{}?session_id={}",
+                        "{}/discovery/preview/{}?session_id={}{size_param}",
                         self.base_url,
                         encode_path_segment(digest),
                         encode_path_segment(id)
@@ -459,6 +760,63 @@ impl SpatialApiClient {
             return Err("Thumbnail exceeds preview limit".into());
         }
         Ok(bytes)
+    }
+    pub fn discovery_original(
+        &self,
+        id: &str,
+        digest: &str,
+    ) -> Result<OriginalBytes, OriginalReadError> {
+        use std::io::Read;
+        let response = self
+            .apply_auth(
+                self.client
+                    .get(format!(
+                        "{}/discovery/original/{}?session_id={}",
+                        self.base_url,
+                        encode_path_segment(digest),
+                        encode_path_segment(id)
+                    ))
+                    .timeout(READ_TIMEOUT),
+            )
+            .send()
+            .map_err(|e| OriginalReadError::Other(e.to_string()))?;
+        let status = response.status();
+        if !status.is_success() {
+            let text = response.text().unwrap_or_default();
+            let message = crate::server_message(&text).unwrap_or_else(|| format!("{status}"));
+            return Err(match status.as_u16() {
+                404 | 410 => OriginalReadError::Unavailable(message),
+                413 => OriginalReadError::TooLarge(message),
+                _ => OriginalReadError::Other(message),
+            });
+        }
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(ToOwned::to_owned);
+        let mut bytes = Vec::new();
+        response
+            .take(MAX_ORIGINAL_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| OriginalReadError::Other(e.to_string()))?;
+        if bytes.len() as u64 > MAX_ORIGINAL_BYTES {
+            return Err(OriginalReadError::TooLarge(
+                "Original image exceeds 32 MiB limit".into(),
+            ));
+        }
+        let extension = sniff_image_extension(&bytes, content_type.as_deref()).to_owned();
+        Ok(OriginalBytes {
+            bytes,
+            content_type,
+            extension,
+        })
+    }
+    pub fn discovery_commit(&self, body: &CommitSelection) -> Result<CommitResult, String> {
+        self.post_for_answer("/discovery/commit", body, READ_TIMEOUT)
+    }
+    pub fn discovery_commit_undo(&self, body: &UndoDiscardRequest) -> Result<UndoResult, String> {
+        self.post_for_answer("/discovery/commit/undo", body, READ_TIMEOUT)
     }
     pub fn discovery_validate(&self, body: &ValidatePool) -> Result<CrawlerValidateResult, String> {
         self.post_for_answer("/discovery/validate", body, READ_TIMEOUT)

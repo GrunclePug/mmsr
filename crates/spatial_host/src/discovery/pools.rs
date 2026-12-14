@@ -4,42 +4,53 @@ struct Saved {
     revision: u64,
     pools: Vec<CrawlPool>,
 }
-impl Saved {
-    fn rows(self, sources: Vec<SourceEntry>, providers: &Providers) -> Vec<PoolRow> {
-        let mut rows: Vec<_> = self
-            .pools
-            .into_iter()
-            .map(|pool| {
-                let label = providers
-                    .get(&pool.entry.plugin_id)
-                    .map(|p| p.label.clone())
-                    .unwrap_or_else(|| format!("{} (unavailable)", pool.entry.plugin_id));
-                PoolRow {
-                    pool,
-                    label,
-                    from_catalog: false,
-                }
-            })
-            .collect();
-        for (i, mut entry) in sources
-            .into_iter()
-            .enumerate()
-            .filter(|(_, e)| providers.contains_key(&e.plugin_id))
-        {
+/// Catalog sources that can be crawled, whether or not their provider runs.
+fn derived(
+    sources: Vec<SourceEntry>,
+    crawlers: &BTreeSet<String>,
+    providers: &Providers,
+    metadata: &metadata::Metadata,
+) -> Vec<SourceEntry> {
+    sources
+        .into_iter()
+        .enumerate()
+        .filter(|(_, entry)| {
+            providers.contains_key(&entry.plugin_id)
+                || crawlers.contains(&entry.plugin_id)
+                || metadata.cached(&entry.plugin_id, &entry.config).is_some()
+        })
+        .map(|(i, mut entry)| {
             entry.entry_id = format!(
                 "catalog:{i}:{}",
                 digest(&serde_json::to_vec(&entry).unwrap())
             );
-            rows.push(PoolRow {
-                pool: CrawlPool {
-                    entry,
-                    enabled: false,
-                },
-                label: "From this catalog".into(),
-                from_catalog: true,
-            });
-        }
-        rows
+            entry
+        })
+        .collect()
+}
+fn row(
+    pool: CrawlPool,
+    from_catalog: bool,
+    providers: &Providers,
+    metadata: &metadata::Metadata,
+) -> PoolRow {
+    let provider = providers.get(&pool.entry.plugin_id);
+    let meta = metadata
+        .cached(&pool.entry.plugin_id, &pool.entry.config)
+        .unwrap_or_default();
+    let label = metadata::label(&meta.display_identity).unwrap_or_else(|| match provider {
+        _ if from_catalog => "From this catalog".into(),
+        Some(provider) => provider.label.clone(),
+        None => format!("{} (unavailable)", pool.entry.plugin_id),
+    });
+    PoolRow {
+        from_catalog,
+        label,
+        summary: meta.summary,
+        display_identity: meta.display_identity,
+        uses_query: meta.uses_query,
+        provider_available: provider.is_some(),
+        pool,
     }
 }
 impl Discovery {
@@ -52,6 +63,32 @@ impl Discovery {
     }
     pub(super) fn revision(&self) -> Result<u64> {
         Ok(self.saved()?.revision)
+    }
+    fn rows(
+        &self,
+        saved: Vec<CrawlPool>,
+        sources: Vec<SourceEntry>,
+        providers: &Providers,
+    ) -> Result<Vec<PoolRow>> {
+        let derived = derived(sources, &self.crawlers()?, providers, &self.metadata);
+        let entries: Vec<_> = saved
+            .iter()
+            .map(|pool| &pool.entry)
+            .chain(&derived)
+            .collect();
+        self.describe(&entries, providers);
+        let saved = saved.into_iter().map(|pool| (pool, false));
+        let derived = derived.into_iter().map(|entry| {
+            let pool = CrawlPool {
+                entry,
+                enabled: false,
+            };
+            (pool, true)
+        });
+        Ok(saved
+            .chain(derived)
+            .map(|(pool, from_catalog)| row(pool, from_catalog, providers, &self.metadata))
+            .collect())
     }
     pub fn state(&self, sessions: &Sessions, id: &str) -> Result<DiscoveryState> {
         let ctx = sessions.discovery_context(id)?;
@@ -69,9 +106,10 @@ impl Discovery {
             .collect();
         Ok(DiscoveryState {
             revision: saved.revision,
-            pools: saved.rows(ctx.sources, &providers),
+            pools: self.rows(saved.pools, ctx.sources, &providers)?,
             destinations,
             jobs: self.runs.lock().unwrap().jobs(id),
+            held: self.held(),
         })
     }
     pub fn save_pools(&self, sessions: &Sessions, req: SavePools) -> Result<DiscoveryState> {
@@ -155,8 +193,13 @@ impl Discovery {
                         config: entry.config.clone(),
                     },
                     deadline,
-                    None,
                 )?;
+                self.metadata.remember(
+                    &entry.plugin_id,
+                    provider.generation,
+                    &entry.config,
+                    &result,
+                );
                 ensure!(
                     result.valid,
                     "{}",
@@ -180,7 +223,6 @@ impl Discovery {
                         preview_only: true,
                     },
                     deadline,
-                    None,
                 )?;
                 ensure!(
                     reply.usage == CrawlUsage::default()
@@ -191,8 +233,6 @@ impl Discovery {
                 preview.resolved_urls = reply.resolved_urls;
                 let label = if row.from_catalog {
                     format!("{} (from catalog)", provider.label)
-                } else if !result.summary.is_empty() {
-                    result.summary
                 } else {
                     row.label
                 };
@@ -242,13 +282,62 @@ fn discovery_derived_rows_are_never_saved() {
         }],
     };
     let bytes = serde_json::to_vec(&saved).unwrap();
-    let rows = saved.rows(
-        vec![source],
-        &Providers::from([("unknown".into(), provider)]),
+    let metadata = metadata::Metadata::default();
+    let online = Providers::from([("unknown".into(), provider)]);
+    let known = |crawlers: &[&str], providers: &Providers| {
+        let crawlers = crawlers.iter().map(|id| (*id).to_owned()).collect();
+        derived(vec![source.clone()], &crawlers, providers, &metadata)
+    };
+    let derived = |providers: &Providers| known(&[], providers);
+    assert!(derived(&Providers::new()).is_empty());
+    let entry = derived(&online).remove(0);
+    // A known crawler that has not run yet still gets its bare row.
+    assert_eq!(
+        known(&["unknown"], &Providers::new()),
+        std::slice::from_ref(&entry)
     );
-    assert_eq!(rows.len(), 2);
-    assert!(rows[1].from_catalog && !rows[1].pool.enabled);
-    assert!(rows[1].pool.entry.entry_id.starts_with("catalog:"));
+    let bare = row(
+        CrawlPool {
+            entry: entry.clone(),
+            enabled: false,
+        },
+        true,
+        &Providers::new(),
+        &metadata,
+    );
+    assert_eq!(bare.label, "From this catalog");
+    assert!(!bare.provider_available && !bare.uses_query);
+    assert!(bare.summary.is_empty() && bare.display_identity.is_empty());
+    assert!(entry.entry_id.starts_with("catalog:"));
+    metadata.remember(
+        "unknown",
+        (1, 0),
+        &source.config,
+        &CrawlerValidateResult {
+            valid: true,
+            normalized: source.config.clone(),
+            summary: "pages 1–5".into(),
+            display_identity: "https://gallery.example/night".into(),
+            uses_query: true,
+            error: None,
+        },
+    );
+    // The provider can go offline without the row losing its description.
+    for (providers, available) in [(&online, true), (&Providers::new(), false)] {
+        assert_eq!(derived(providers), std::slice::from_ref(&entry));
+        for from_catalog in [false, true] {
+            let pool = CrawlPool {
+                entry: entry.clone(),
+                enabled: false,
+            };
+            let row = row(pool, from_catalog, providers, &metadata);
+            assert_eq!(row.label, "gallery.example · night");
+            assert_eq!(row.summary, "pages 1–5");
+            assert_eq!(row.display_identity, "https://gallery.example/night");
+            assert!(row.uses_query && row.from_catalog == from_catalog);
+            assert_eq!(row.provider_available, available);
+        }
+    }
     assert_eq!(
         serde_json::from_slice::<Saved>(&bytes).unwrap().pools.len(),
         1

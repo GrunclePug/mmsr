@@ -65,6 +65,41 @@ struct Neighborhood {
 }
 
 impl Sampler {
+    #[cfg(unix)]
+    pub const ALL: [Self; 4] = [Self::Tsne, Self::Umap, Self::Pacmap, Self::Pca];
+
+    #[cfg(unix)]
+    pub fn target_params(self, count: usize) -> Value {
+        let max = count.saturating_sub(1) as f64;
+        let limit = if self == Self::Tsne { max / 3. } else { max };
+        self.params(
+            self.neighborhood()
+                .map_or(0., |size| size.default.min(limit)),
+        )
+    }
+
+    pub fn method(self, count: usize, supports_2d: bool) -> Option<&'static str> {
+        // A single slot uses the first coordinate of the smallest supported fit.
+        match (self, count < 3 && supports_2d) {
+            (Sampler::Tsne, true) => Some("tsne_2d"),
+            (Sampler::Tsne, false) => Some("tsne_3d"),
+            (Sampler::Umap, true) => Some("umap_2d"),
+            (Sampler::Umap, false) => Some("umap_3d"),
+            (Sampler::Pacmap, true) => Some("pacmap_2d"),
+            (Sampler::Pacmap, false) => Some("pacmap_3d"),
+            (Sampler::Pca, _) => None,
+        }
+    }
+
+    fn params(self, neighborhood: f64) -> Value {
+        match self {
+            Sampler::Tsne => json!({ "perplexity": neighborhood }),
+            Sampler::Umap => json!({ "n_neighbors": neighborhood as u32, "min_dist": 0.25 }),
+            Sampler::Pacmap => json!({ "n_neighbors": neighborhood as u32 }),
+            Sampler::Pca => Value::Null,
+        }
+    }
+
     pub fn label(self) -> &'static str {
         SAMPLERS[self as usize].1
     }
@@ -553,16 +588,7 @@ impl Controls {
         if count == 0 {
             return None;
         }
-        // A single slot uses the first coordinate of the smallest supported fit.
-        match (self.sampler, count < 3 && self.backend.fits_manifolds_2d) {
-            (Sampler::Tsne, true) => Some("tsne_2d"),
-            (Sampler::Tsne, false) => Some("tsne_3d"),
-            (Sampler::Umap, true) => Some("umap_2d"),
-            (Sampler::Umap, false) => Some("umap_3d"),
-            (Sampler::Pacmap, true) => Some("pacmap_2d"),
-            (Sampler::Pacmap, false) => Some("pacmap_3d"),
-            (Sampler::Pca, _) => None,
-        }
+        self.sampler.method(count, self.backend.fits_manifolds_2d)
     }
 
     pub fn manifold_slots(&self) -> [Option<u8>; 3] {
@@ -606,12 +632,7 @@ impl Controls {
     }
 
     pub fn manifold_params(&self) -> Value {
-        match self.sampler {
-            Sampler::Tsne => json!({ "perplexity": self.neighborhood }),
-            Sampler::Umap => json!({ "n_neighbors": self.neighborhood as u32, "min_dist": 0.25 }),
-            Sampler::Pacmap => json!({ "n_neighbors": self.neighborhood as u32 }),
-            Sampler::Pca => Value::Null,
-        }
+        self.sampler.params(self.neighborhood)
     }
 
     pub fn text_axis_prompts(&self) -> [Vec<String>; 2] {

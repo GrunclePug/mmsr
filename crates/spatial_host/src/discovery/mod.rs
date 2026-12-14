@@ -1,8 +1,12 @@
 //! Host-owned discovery. Providers own configuration and acquisition. Only
 //! verified, content-addressed originals enter the review queue.
 mod approval;
+mod commit;
+mod crawl;
 mod fingerprints;
 mod jobs;
+mod lru;
+mod metadata;
 use fingerprints::CatalogHashes;
 pub(crate) use fingerprints::Fingerprints;
 mod pools;
@@ -12,9 +16,9 @@ pub(crate) use targets::CatalogInfo;
 
 use crate::{
     fs_watch,
-    scheduler::{Lane, Permit, Scheduler},
+    scheduler::{Lane, Scheduler},
     session::Sessions,
-    supervisor::Supervisor,
+    supervisor::{Failure, Supervisor},
 };
 use anyhow::{ensure, Context, Result};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -28,10 +32,22 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, MutexGuard, Weak,
     },
     time::{Duration, Instant},
 };
+
+/// Kept in the data directory of every plugin that last reported itself as a
+/// crawler, so it is known as one before it runs again.
+const CRAWLER_MARKER: &str = ".image-crawler";
+pub(crate) fn mark_crawler(data: &Path, crawler: bool) -> std::io::Result<()> {
+    let path = data.join(CRAWLER_MARKER);
+    match (path.try_exists()?, crawler) {
+        (false, true) => fs::write(path, b""),
+        (true, false) => fs::remove_file(path),
+        _ => Ok(()),
+    }
+}
 
 pub(crate) type Publish = Box<dyn FnOnce() -> Result<()> + Send>;
 pub(crate) type Providers = BTreeMap<String, Provider>;
@@ -60,8 +76,92 @@ pub(crate) fn offer(providers: &Providers, layout: &str) -> DiscoveryOffer {
                     .split_once("::")
                     .is_some_and(|(alias, _)| alias == p.label)
         }),
+        batch_commit: true,
     }
 }
+
+/// An error whose HTTP status matters to the caller.
+#[derive(Debug)]
+pub(crate) struct Refusal {
+    pub status: u16,
+    pub message: String,
+}
+impl Refusal {
+    fn new(status: u16, message: &str) -> Self {
+        Self {
+            status,
+            message: message.into(),
+        }
+    }
+}
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+impl std::error::Error for Refusal {}
+
+/// How far a provider call got, which decides what it may have cost.
+enum CallError {
+    /// The provider never received the call.
+    Unsent(anyhow::Error),
+    /// The provider answered with an error, which carries no usage.
+    Answered(anyhow::Error),
+    /// No readable answer arrived, so the provider may have done all it was
+    /// allowed.
+    Lost(anyhow::Error),
+}
+impl CallError {
+    fn into_inner(self) -> anyhow::Error {
+        match self {
+            Self::Unsent(error) | Self::Answered(error) | Self::Lost(error) => error,
+        }
+    }
+    /// What a failed listing that was allowed `grant` has to be charged.
+    fn listing_cost(&self, grant: CrawlUsage) -> CrawlUsage {
+        match self {
+            Self::Unsent(_) => CrawlUsage::default(),
+            // An error lists nothing and does not say how much of the page
+            // was downloaded.
+            Self::Answered(_) => CrawlUsage {
+                candidates: 0,
+                ..grant
+            },
+            Self::Lost(_) => grant,
+        }
+    }
+}
+fn read_reply<T: DeserializeOwned>(
+    result: Result<serde_json::Value, Failure>,
+) -> Result<T, CallError> {
+    let reply = result.map_err(|failure| match failure {
+        Failure::NotEnabled(_) => CallError::Unsent(failure.into()),
+        Failure::Rejected(_) | Failure::Protocol { .. } | Failure::MethodNotFound(_) => {
+            CallError::Answered(failure.into())
+        }
+        Failure::ResponseTooLarge(_)
+        | Failure::Crashed { .. }
+        | Failure::Unavailable(_)
+        | Failure::TimedOut
+        | Failure::Cancelled => CallError::Lost(failure.into()),
+    })?;
+    serde_json::from_value(reply).map_err(|error| CallError::Lost(error.into()))
+}
+/// Sends a provider call unless its search was cancelled. A cancel waits for
+/// the call to be on its way, so none is sent once one was answered.
+fn dispatch<T>(
+    crawl: Option<&crawl::Crawl>,
+    send: impl FnOnce() -> Result<T>,
+) -> Result<T, CallError> {
+    match crawl {
+        Some(crawl) => crawl
+            .admit(send)
+            .unwrap_or_else(|| Err(anyhow::anyhow!("Cancelled"))),
+        None => send(),
+    }
+    .map_err(CallError::Unsent)
+}
+const CHANGED: &str = "Crawler changed. Preview again.";
 
 pub(crate) struct ContextInfo {
     pub sources: Vec<SourceEntry>,
@@ -77,15 +177,21 @@ pub(crate) struct Discovery {
     // require a common lock, never a decode or the pipeline handoff.
     decisions: Mutex<BTreeMap<String, std::sync::Weak<Mutex<()>>>>,
     review_index: Mutex<staging::ReviewIndex>,
+    /// One batch commit approves at a time. Held for the whole commit, always
+    /// before the review index.
+    committing: Mutex<()>,
+    thumbnails: Mutex<staging::Thumbnails>,
+    metadata: metadata::Metadata,
     pools: Mutex<()>,
     runs: Mutex<jobs::Runs>,
     targets: Mutex<BTreeMap<String, BTreeMap<String, Arc<targets::Handle>>>>,
+    self_weak: Weak<Self>,
+    watched_hold: Mutex<Option<String>>,
 }
 impl Discovery {
-    pub fn new(state: &Path, supervisor: Supervisor, scheduler: Scheduler) -> Self {
+    pub fn new(state: &Path, supervisor: Supervisor, scheduler: Scheduler) -> Arc<Self> {
         let root = state.join("discovery");
         let index = staging::ReviewIndex::load(&root);
-        let count = index.pending.len();
         if let Ok(plugins) = supervisor.plugins() {
             for plugin in plugins {
                 if let Err(error) = staging::sweep_transfers(&plugin.data_dir) {
@@ -93,17 +199,24 @@ impl Discovery {
                 }
             }
         }
-        Self {
+        let service = Arc::new_cyclic(|weak| Self {
             root,
             supervisor,
             scheduler,
-            pending: AtomicUsize::new(count),
+            pending: AtomicUsize::new(index.visible().count()),
             decisions: Mutex::default(),
             review_index: Mutex::new(index),
+            committing: Mutex::default(),
+            thumbnails: Mutex::new(lru::Lru::new(512, 32 << 20)),
+            metadata: Default::default(),
             pools: Mutex::new(()),
             runs: Mutex::default(),
             targets: Default::default(),
-        }
+            self_weak: weak.clone(),
+            watched_hold: Mutex::default(),
+        });
+        drop(service.view());
+        service
     }
     fn candidate_lock(&self, id: &str) -> Arc<Mutex<()>> {
         let mut locks = self.decisions.lock().unwrap();
@@ -126,6 +239,55 @@ impl Discovery {
             .filter(|(_, p)| p.crawler)
             .collect())
     }
+    /// Installed plugins known to crawl, running or not.
+    fn crawlers(&self) -> Result<BTreeSet<String>> {
+        Ok(self
+            .supervisor
+            .plugins()?
+            .into_iter()
+            .filter(|plugin| plugin.data_dir.join(CRAWLER_MARKER).exists())
+            .map(|plugin| plugin.id.to_string())
+            .collect())
+    }
+    fn current(&self, entry: &str, provider: &Provider) -> Result<()> {
+        ensure!(self.providers()?.get(entry) == Some(provider), CHANGED);
+        Ok(())
+    }
+    /// Sends one provider call and abandons it at the deadline or when its
+    /// search stops.
+    fn request<T: DeserializeOwned>(
+        &self,
+        entry: &str,
+        provider: &Provider,
+        method: &str,
+        params: &impl Serialize,
+        deadline: Instant,
+        crawl: Option<&crawl::Crawl>,
+    ) -> Result<T, CallError> {
+        self.current(entry, provider).map_err(CallError::Unsent)?;
+        let mut call = dispatch(crawl, || {
+            self.supervisor.call(
+                entry,
+                method,
+                params,
+                deadline.saturating_duration_since(Instant::now()),
+            )
+        })?;
+        loop {
+            // Decoded here, because a reply that cannot be read tells less
+            // about its cost than an error from the provider.
+            if let Some(result) = call.try_result() {
+                return read_reply(result);
+            }
+            if crawl.is_some_and(|crawl| crawl.stopped().is_some()) {
+                return Err(CallError::Lost(anyhow::anyhow!("Cancelled")));
+            }
+            if Instant::now() >= deadline {
+                return Err(CallError::Lost(anyhow::anyhow!("Discovery timed out")));
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
     fn rpc<T: DeserializeOwned>(
         &self,
         entry: &str,
@@ -133,31 +295,12 @@ impl Discovery {
         method: &str,
         params: &impl Serialize,
         deadline: Instant,
-        permit: Option<&Permit>,
     ) -> Result<T> {
-        ensure!(
-            self.providers()?.get(entry) == Some(provider),
-            "Crawler changed. Preview again."
-        );
-        let mut call = self.supervisor.call(
-            entry,
-            method,
-            params,
-            deadline.saturating_duration_since(Instant::now()),
-        )?;
-        loop {
-            ensure!(Instant::now() < deadline, "Discovery timed out");
-            ensure!(!permit.is_some_and(Permit::cancelled), "Cancelled");
-            if let Some(result) = call.try_result() {
-                let result = result?;
-                ensure!(
-                    self.providers()?.get(entry) == Some(provider),
-                    "Crawler changed. Preview again."
-                );
-                return Ok(result);
-            }
-            std::thread::sleep(Duration::from_millis(15));
-        }
+        let result = self
+            .request(entry, provider, method, params, deadline, None)
+            .map_err(CallError::into_inner)?;
+        self.current(entry, provider)?;
+        Ok(result)
     }
     pub fn schemas(&self, sessions: &Sessions, id: &str) -> Result<Vec<SourceSchema>> {
         sessions.discovery_context(id)?;
@@ -169,14 +312,7 @@ impl Discovery {
             let now = Instant::now();
             let until = now + deadline.saturating_duration_since(now) / remaining;
             remaining -= 1;
-            match self.rpc::<SourceSchema>(
-                &id,
-                &p,
-                CRAWLER_SCHEMA,
-                &serde_json::json!({}),
-                until,
-                None,
-            ) {
+            match self.rpc::<SourceSchema>(&id, &p, CRAWLER_SCHEMA, &serde_json::json!({}), until) {
                 Ok(mut schema) => {
                     schema.plugin_id = id;
                     schema.alias = p.label;
@@ -197,16 +333,18 @@ impl Discovery {
         let p = providers
             .get(&request.plugin_id)
             .context("Crawler unavailable")?;
-        self.rpc(
+        let result: CrawlerValidateResult = self.rpc(
             &request.plugin_id,
             p,
             CRAWLER_VALIDATE,
             &CrawlerValidateParams {
-                config: request.config,
+                config: request.config.clone(),
             },
             Instant::now() + Duration::from_secs(10),
-            None,
-        )
+        )?;
+        self.metadata
+            .remember(&request.plugin_id, p.generation, &request.config, &result);
+        Ok(result)
     }
 }
 fn sync_dir(path: &Path) -> Result<()> {
@@ -242,6 +380,34 @@ fn valid_digest(id: &str) -> bool {
 }
 
 #[test]
+fn discovery_unreadable_listings_are_charged_in_full() {
+    let grant = CrawlUsage {
+        pages: 1,
+        candidates: 100,
+        bytes: MAX_PAGE_BYTES,
+    };
+    let cost = |result| {
+        read_reply::<CrawlerEnumerateResult>(result)
+            .err()
+            .unwrap()
+            .listing_cost(grant)
+    };
+    for unreadable in [
+        Ok(serde_json::json!({"candidates": 7})),
+        Ok(serde_json::Value::Null),
+        Err(Failure::ResponseTooLarge("big".into())),
+        Err(Failure::TimedOut),
+    ] {
+        assert_eq!(cost(unreadable), grant);
+    }
+    let failed = cost(Err(Failure::Rejected("404".into())));
+    assert_eq!((failed.pages, failed.candidates), (1, 0));
+    assert_eq!(failed.bytes, grant.bytes);
+    let unsent = cost(Err(Failure::NotEnabled("gone".into())));
+    assert_eq!(unsent, CrawlUsage::default());
+}
+
+#[test]
 fn discovery_offer_ignores_unrelated_worker_generations() {
     let p = Provider {
         generation: (1, 1),
@@ -261,6 +427,7 @@ fn discovery_offer_ignores_unrelated_worker_generations() {
         ),
     ]);
     let initial = offer(&providers, "layout");
+    assert!(initial.batch_commit);
     providers.get_mut("unrelated").unwrap().generation.0 += 1;
     assert_eq!(initial, offer(&providers, "layout"));
     providers.get_mut("gallery").unwrap().generation.0 += 1;
