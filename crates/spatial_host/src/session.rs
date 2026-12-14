@@ -269,6 +269,10 @@ impl CatalogReader {
 }
 
 enum Command {
+    DiscoveryCatalog(
+        Option<String>,
+        Sender<Result<crate::discovery::CatalogInfo>>,
+    ),
     DiscoveryContext(Sender<Result<ContextInfo>>),
     IndexDiscovery(
         PathBuf,
@@ -648,6 +652,20 @@ impl Sessions {
 
     pub(crate) fn discovery(&self) -> &Arc<Discovery> {
         &self.manager.discovery
+    }
+    pub(crate) fn discovery_catalog(
+        &self,
+        id: &str,
+        key: Option<String>,
+    ) -> Result<crate::discovery::CatalogInfo> {
+        let handle = self.handle(id)?;
+        anyhow::ensure!(!handle.finite, "Discovery requires a live session");
+        let (tx, rx) = mpsc::channel();
+        handle
+            .tx
+            .send(Command::DiscoveryCatalog(key, tx))
+            .map_err(|_| SessionExpired(id.into()))?;
+        wait_for_command(rx, id, COMMAND_TIMEOUT)
     }
     pub(crate) fn discovery_context(&self, id: &str) -> Result<ContextInfo> {
         let handle = self.handle(id)?;
@@ -1169,6 +1187,7 @@ impl WorkerStart {
             wake.clone(),
         );
         pipeline.set_session_str_id(id.clone());
+        discovery.open_session(&id);
         if matches!(startup, Startup::Stream(_)) {
             pipeline.enable_local_watcher();
         }
@@ -1427,6 +1446,9 @@ impl Worker {
             self.last_contact = Instant::now();
         }
         match command {
+            Command::DiscoveryCatalog(key, reply) => {
+                let _ = reply.send(self.pipeline.discovery_catalog(key));
+            }
             Command::DiscoveryContext(reply) => {
                 let roots = self.pipeline.discovery_roots();
                 let _ = reply.send(Ok(ContextInfo {
@@ -2213,6 +2235,7 @@ impl Worker {
 
 impl Drop for Worker {
     fn drop(&mut self) {
+        self.discovery.close_session(&self.stream.id);
         if let Ok(mut approvals) = self.approval_manager.lock() {
             approvals.cancel_session(&self.stream.id);
         }

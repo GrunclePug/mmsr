@@ -17,7 +17,7 @@ use crate::protocol::*;
 use crate::{
     connect_from_env, rpc_failure, unsupported, ActionHandler, AttachmentMap, CancelToken,
     CrawlerHandler, EnricherHandler, HttpHandler, LayoutHandler, PluginContext, PluginIdentity,
-    PluginLifecycle, ReactiveHandler, Result, RpcFailure, SourceHandler,
+    PluginLifecycle, ReactiveHandler, Result, RpcFailure, SemanticTargetHandler, SourceHandler,
 };
 
 const MAX_ACTIVE_REQUESTS: usize = 64;
@@ -53,6 +53,7 @@ enum ChannelEventCmd {
 pub struct PluginServer {
     identity: PluginIdentity,
     lifecycle: Arc<dyn PluginLifecycle>,
+    target: Option<Arc<dyn SemanticTargetHandler>>,
     crawler: Option<Arc<dyn CrawlerHandler>>,
     source: Option<Arc<dyn SourceHandler>>,
     enricher: Option<Arc<dyn EnricherHandler>>,
@@ -68,6 +69,7 @@ impl PluginServer {
             identity: PluginIdentity::from_env(),
             lifecycle: Arc::new(lifecycle),
             crawler: None,
+            target: None,
             source: None,
             enricher: None,
             layout: None,
@@ -82,6 +84,10 @@ impl PluginServer {
         self
     }
 
+    pub fn with_semantic_target(mut self, handler: impl SemanticTargetHandler) -> Self {
+        self.target = Some(Arc::new(handler));
+        self
+    }
     pub fn with_crawler(mut self, handler: impl CrawlerHandler) -> Self {
         self.crawler = Some(Arc::new(handler));
         self
@@ -356,11 +362,15 @@ impl PluginServer {
         }
         Arc::make_mut(identity).apply_hello(&hello)?;
         let mut capabilities = self.lifecycle.capabilities();
+        capabilities.retain(|cap| cap != CAPABILITY_SEMANTIC_TARGET);
         let mut push_cap = |cap: &str| {
             if !capabilities.iter().any(|existing| existing == cap) {
                 capabilities.push(cap.to_owned());
             }
         };
+        if self.target.is_some() {
+            push_cap(CAPABILITY_SEMANTIC_TARGET);
+        }
         if self.crawler.is_some() {
             push_cap(PLUGIN_CAPABILITY_IMAGE_CRAWLER);
         }
@@ -629,6 +639,23 @@ impl PluginServer {
             }
             PLUGIN_HEALTH => value(self.lifecycle.health(ctx)?),
             HTTP_HANDLE => value(handler(&self.http, method)?.handle(ctx, params(input)?)?),
+            TARGET_OPEN => {
+                value(handler(&self.target, method)?.target_open(ctx, cancel, params(input)?)?)
+            }
+            TARGET_UPDATE_AXES => value(handler(&self.target, method)?.target_update_axes(
+                ctx,
+                cancel,
+                params(input)?,
+            )?),
+            TARGET_SET => {
+                value(handler(&self.target, method)?.target_set(ctx, cancel, params(input)?)?)
+            }
+            TARGET_SCORE => {
+                value(handler(&self.target, method)?.target_score(ctx, cancel, params(input)?)?)
+            }
+            TARGET_CLOSE => {
+                value(handler(&self.target, method)?.target_close(ctx, cancel, params(input)?)?)
+            }
             CRAWLER_SCHEMA => value(handler(&self.crawler, method)?.schema(ctx, cancel)?),
             CRAWLER_VALIDATE => {
                 value(handler(&self.crawler, method)?.validate(ctx, cancel, params(input)?)?)

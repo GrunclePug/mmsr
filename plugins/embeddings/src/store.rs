@@ -7,12 +7,14 @@ use spatial_plugin_protocol::EnricherItemState;
 use spatial_sdk::CancelToken;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[cfg_attr(unix, derive(serde::Serialize, serde::Deserialize))]
 pub(crate) struct Space {
     pub id: String,
     pub dim: usize,
 }
 
 #[derive(Debug)]
+#[cfg_attr(unix, derive(serde::Serialize, serde::Deserialize))]
 pub(crate) struct Vector {
     pub space: Space,
     pub values: Vec<f32>,
@@ -96,6 +98,7 @@ pub(crate) struct Store {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(unix, derive(serde::Serialize, serde::Deserialize))]
 pub(crate) enum MediaKind {
     Audio,
     Document,

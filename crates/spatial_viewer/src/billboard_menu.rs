@@ -57,6 +57,7 @@ pub(crate) struct WorldRightClick;
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum BillboardMenuCommand {
     Discover,
+    FindSimilar,
     SetLooping(bool),
     SetSpeed(f32),
     /// The sound stream at this index in the file.
@@ -310,6 +311,7 @@ pub(crate) fn open_billboard_menu(
         &media.settings,
         &media.actions,
         point,
+        media.discovery.as_deref(),
         &scene.projection.cap_table,
     );
     target.0 = Some(MenuTarget::Billboard {
@@ -328,6 +330,7 @@ pub(crate) fn open_billboard_menu(
 /// menu opens.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn refresh_billboard_menu(
+    discovery: Option<Res<spatial_viewer_ui::discovery_panel::Panel>>,
     pause_menu: Res<PauseMenuState>,
     scene: Res<ExplorerScene>,
     probes: Res<MediaProbes>,
@@ -398,6 +401,7 @@ pub(crate) fn refresh_billboard_menu(
         &media_settings,
         &actions,
         point,
+        discovery.as_deref(),
         &scene.projection.cap_table,
     ));
 }
@@ -414,6 +418,7 @@ fn billboard_menu_model(
     media_settings: &MediaSettings,
     actions: &ItemActions,
     point: Option<&ProjectionPoint>,
+    discovery: Option<&spatial_viewer_ui::discovery_panel::Panel>,
     cap_table: &[String],
 ) -> ContextMenuModel<BillboardMenuCommand> {
     let mut model = if is_video {
@@ -426,6 +431,17 @@ fn billboard_menu_model(
     } else {
         image_menu_model(image_id, path)
     };
+    if discovery
+        .is_some_and(|panel| panel.can_target(point.is_some_and(|p| p.semantic_target_eligible)))
+    {
+        model.sections.push(ContextMenuSection {
+            heading: None,
+            items: vec![ContextMenuItem::Action {
+                label: "Find similar images…".into(),
+                command: BillboardMenuCommand::FindSimilar,
+            }],
+        });
+    }
     if path.is_empty() {
         if let Some(label) = point.and_then(|point| point.face_label.as_ref()) {
             model.title.clone_from(label);
@@ -451,7 +467,7 @@ fn billboard_menu_model(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_billboard_menu_commands(
     mut pause: Option<ResMut<spatial_viewer_ui::PauseMenuState>>,
-    discovery: Option<Res<spatial_viewer_ui::discovery_panel::Panel>>,
+    mut discovery: Option<ResMut<spatial_viewer_ui::discovery_panel::Panel>>,
     controls: Res<VideoControlsState>,
     video_playback: Res<VideoPlaybackState>,
     probes: Res<MediaProbes>,
@@ -463,6 +479,23 @@ pub(crate) fn apply_billboard_menu_commands(
     mut folder_commands: MessageWriter<FolderCommand>,
 ) {
     for command in menu.take_activated() {
+        if command == BillboardMenuCommand::FindSimilar {
+            if let (
+                Some(pause),
+                Some(panel),
+                Some(MenuTarget::Billboard {
+                    point_key: Some(key),
+                    ..
+                }),
+            ) = (pause.as_mut(), discovery.as_mut(), target.0.as_ref())
+            {
+                if panel.can_target(true) {
+                    panel.open_target(key.to_string());
+                    pause.open_discovery();
+                }
+            }
+            continue;
+        }
         if command == BillboardMenuCommand::Discover {
             if let Some(pause) = pause
                 .as_mut()
@@ -569,6 +602,7 @@ pub(crate) fn apply_billboard_menu_commands(
             ),
             // Handled before a billboard target was required.
             BillboardMenuCommand::Discover
+            | BillboardMenuCommand::FindSimilar
             | BillboardMenuCommand::Folder(_)
             | BillboardMenuCommand::Action(_) => {}
         }
@@ -1125,6 +1159,7 @@ mod tests {
                 &MediaSettings::in_memory(),
                 &ItemActions::new(supported),
                 point,
+                None,
                 &[],
             );
             let web = model
@@ -1323,5 +1358,38 @@ fn discovery_space_entry_is_gated() {
                 )),
             ready
         );
+    }
+}
+
+#[test]
+fn discovery_target_menu_requires_all_three_gates() {
+    let mut projection =
+        crate::catalog_load::tests::test_snapshot(&[(1, [0.; 3])], true).projection;
+    let point = &mut projection.points[0];
+    let path = Arc::<str>::from("seed.png");
+    for mask in 0..8 {
+        let mut panel = spatial_viewer_ui::discovery_panel::Panel::default();
+        if mask & 1 != 0 {
+            panel.offer.crawlers.push(spatial_api::CrawlerOffer {
+                generation: (1, 1),
+                plugin_id: "gallery".into(),
+                label: "Photos".into(),
+            });
+        }
+        panel.offer.semantic_target = mask & 2 != 0;
+        point.semantic_target_eligible = mask & 4 != 0;
+        let model = billboard_menu_model(
+            1,
+            &path,
+            &path,
+            false,
+            &MediaProbes::default(),
+            &MediaSettings::in_memory(),
+            &ItemActions::new(false),
+            Some(point),
+            Some(&panel),
+            &[],
+        );
+        assert_eq!(model.sections.iter().flat_map(|s|&s.items).any(|i|matches!(i,ContextMenuItem::Action{label,command:BillboardMenuCommand::FindSimilar} if label=="Find similar images…")),mask==7);
     }
 }

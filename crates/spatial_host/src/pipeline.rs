@@ -135,6 +135,7 @@ pub struct Pipeline {
     initial_scan_complete: bool,
     root_stamps: Vec<Option<SystemTime>>,
     discovery_dirs: BTreeMap<PathBuf, fs_watch::DirIdentity>,
+    fingerprints: crate::discovery::Fingerprints,
     root_check_due: Instant,
     roots_changed: bool,
     extensions: BTreeSet<String>,
@@ -784,6 +785,7 @@ impl Pipeline {
             initial_scan_complete: false,
             root_stamps: Vec::new(),
             discovery_dirs: BTreeMap::new(),
+            fingerprints: Default::default(),
             root_check_due: Instant::now(),
             roots_changed: false,
             extensions: BTreeSet::new(),
@@ -2169,7 +2171,13 @@ impl Pipeline {
                             continue;
                         }
                         seen.insert(source.item_key.clone());
-                        self.catalog.upsert(&origin, source);
+                        let before = self.catalog.source_revision;
+                        let id = self.catalog.upsert(&origin, source);
+                        if self.catalog.source_revision != before {
+                            if let Some(path) = self.catalog.item(id).and_then(Item::primary_path) {
+                                self.fingerprints.invalidate(Path::new(path));
+                            }
+                        }
                     }
                     let count = seen.len();
                     self.scheduler
@@ -2217,7 +2225,13 @@ impl Pipeline {
                         }
                         let origin_notices = notices.get(&origin).map(Vec::as_slice).unwrap_or(&[]);
                         if fs_watch::should_reconcile_after_scan(origin_notices, false) {
+                            let before = self.catalog.source_revision;
                             self.catalog.reconcile(&origin, &seen);
+                            if self.catalog.source_revision != before {
+                                self.fingerprints.retain(|path| {
+                                    self.catalog.by_key(&ItemKey::file(path)).is_some()
+                                });
+                            }
                         }
                     }
                     self.scan_epoch = ScanEpoch::default();
@@ -2359,6 +2373,48 @@ impl Pipeline {
         self.local_origin_for_path(root)
     }
 
+    pub(crate) fn discovery_catalog(
+        &self,
+        key: Option<String>,
+    ) -> Result<crate::discovery::CatalogInfo> {
+        use anyhow::Context;
+        let mut info = crate::discovery::CatalogInfo::default();
+        if let Some(key) = key {
+            let active = self.active_layout();
+            let (plugin, _) = self.layout_plugin(&active).context("Layout unavailable")?;
+            let layout = self
+                .layouts
+                .get(&active)
+                .context("Projection unavailable")?;
+            let seed = self
+                .catalog
+                .by_key(&ItemKey::parse(key)?)
+                .context("Unknown seed")?;
+            anyhow::ensure!(
+                layout
+                    .result
+                    .points
+                    .iter()
+                    .any(|p| p.item_id == seed.id && p.semantic_target_eligible),
+                "Select an eligible image in the active layout"
+            );
+            info.provider = plugin.id.to_string();
+            info.item_id = seed.id;
+            info.frame_id = layout.result.frame_id.clone();
+            info.projection_seq = layout.projection_seq;
+            info.session = self.session;
+        } else {
+            info.fingerprints = self.fingerprints.clone();
+            info.files = self
+                .catalog
+                .items()
+                .filter_map(Item::primary_path)
+                .map(PathBuf::from)
+                .collect();
+        }
+        Ok(info)
+    }
+
     pub(crate) fn discovery_roots(&self) -> Vec<PathBuf> {
         let excluded = self.scan_exclusions();
         self.catalog
@@ -2395,6 +2451,7 @@ impl Pipeline {
         Ok(())
     }
     fn live_file(&mut self, path: &Path) -> bool {
+        self.fingerprints.invalidate(path);
         let mut changed = false;
         for (origin, entry) in self
             .source_specs
@@ -2445,6 +2502,7 @@ impl Pipeline {
                         if self.scan.is_some() {
                             self.scan_epoch.key(ItemKey::file(&path), None);
                         }
+                        self.fingerprints.invalidate(&path);
                         if !self.catalog.remove_local_file(&path).is_empty() {
                             changed = true;
                         }
@@ -2454,6 +2512,7 @@ impl Pipeline {
                     }
                 }
                 FsWatchEvent::RemovedPrefix { dir, .. } => {
+                    self.fingerprints.retain(|path| !path.starts_with(&dir));
                     if self.scan.is_some() {
                         self.scan_epoch.prefix(dir.clone());
                     }

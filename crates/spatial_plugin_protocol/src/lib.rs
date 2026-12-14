@@ -3,6 +3,12 @@
 //! columns, resource scheduling leases, reactive unprojection, and lossless
 //! JSON-AST Schema v2 panel composition.
 
+pub use content::PLUGIN_CAPABILITY_SEMANTIC_TARGET as CAPABILITY_SEMANTIC_TARGET;
+pub use spatial_api::{
+    CandidateScore, DirectionStatus, ScoreCandidateInput, TargetAxes, TargetClose,
+    TargetDirectionSpec, TargetNeighbor, TargetOpen, TargetOpenParams, TargetRecipe, TargetRunRef,
+    TargetScore, TargetSessionInfo, TargetSet, TargetStateSummary, TargetUpdateAxes,
+};
 pub mod content;
 pub mod framing;
 pub mod identity;

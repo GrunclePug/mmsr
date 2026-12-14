@@ -34,6 +34,9 @@ struct Session {
 
 impl Session {
     fn start() -> Self {
+        Self::with_data(Path::new(""))
+    }
+    fn with_data(data: &Path) -> Self {
         let (host, peer) = UnixStream::pair().unwrap();
         host.set_read_timeout(Some(WAIT)).unwrap();
         let reader = peer.try_clone().unwrap();
@@ -45,7 +48,7 @@ impl Session {
         };
         session.send_request(1, PLUGIN_HELLO, json!({
             "protocol_version": PROTOCOL_VERSION, "host_version": "1", "plugin_id": "builtin:embeddings",
-            "alias": "embeddings", "data_dir": ""
+            "alias": "embeddings", "data_dir": data
         }));
         let hello: PluginHelloResult = session.result(1);
         assert_eq!(hello.cache_version.as_deref(), Some("1"));
@@ -58,6 +61,7 @@ impl Session {
                 "action",
                 "resource_pause",
                 "resource_reclaim",
+                "semantic_target",
             ]
         );
         session
@@ -4085,4 +4089,192 @@ fn first_keypress_configuration_probes_the_default_daemon() {
     session.result::<Value>(2);
     rx.recv_timeout(WAIT).expect("startup probe");
     session.finish();
+}
+
+#[test]
+fn semantic_target_roundtrip_replays_after_worker_loss_without_a_live_frame() {
+    let folder = tempfile::tempdir().unwrap();
+    let socket = folder.path().join("media.sock");
+    let disabled = Arc::new(AtomicBool::new(false));
+    let no_text = disabled.clone();
+    let daemon = Mock::start(&socket, move |request| {
+        match request["cmd"].as_str().unwrap() {
+            "hello" => hello_v2(),
+            "embed_paths" => ephemeral(&request),
+            "embed_text" if no_text.load(Ordering::SeqCst) => unsupported(),
+            "embed_text" => text(&request),
+            "vectors" => indexed(vec![]),
+            "search" | "search_paths" | "score_texts_paths" => unsupported(),
+            cmd => panic!("unexpected command {cmd}"),
+        }
+    });
+    let start = || {
+        let mut worker = Session::with_data(folder.path());
+        worker.configure(&socket, json!({}));
+        worker
+    };
+    let mut worker = start();
+    let items: Vec<_> = (0..4)
+        .map(|i| {
+            item(
+                i + 1,
+                &file(folder.path(), &format!("seed{i}.png"), &[b'a' + i as u8]),
+                false,
+                RepresentationRole::Primary,
+                if i == 3 { "video/mp4" } else { "image/png" },
+            )
+        })
+        .collect();
+    worker.enrich(3, &items, json!({}));
+    let layout = worker.project(
+        4,
+        &[1, 2, 3, 4],
+        json!({"sampler":"pca","even_grid":true}),
+        false,
+    );
+    assert_eq!(layout.points.len(), 4);
+    assert!(layout
+        .points
+        .iter()
+        .all(|p| p.semantic_target_eligible == (p.item_id != 4)));
+    let owner = spatial_plugin_embeddings::TargetOwner::new(folder.path(), "modal").unwrap();
+    let mut open = TargetOpenParams {
+        target_id: "modal".into(),
+        frame_id: layout.frame_id,
+        item_id: 1,
+        ..Default::default()
+    };
+    worker.send_request(5, TARGET_OPEN, json!(open));
+    let info: TargetSessionInfo = worker.result(5);
+    assert!(info.mean_neighbor_angle > 0.);
+    let mut axes = info.axes;
+    axes.x_pos = "east".into();
+    worker.send_request(
+        6,
+        TARGET_UPDATE_AXES,
+        json!(TargetUpdateAxes {
+            target_id: "modal".into(),
+            frame_revision: 1,
+            axes,
+            ..Default::default()
+        }),
+    );
+    let updated: TargetSessionInfo = worker.result(6);
+    assert_eq!(updated.frame_revision, 2);
+    worker.send_request(
+        7,
+        TARGET_SET,
+        json!(TargetSet {
+            target_id: "modal".into(),
+            revision: 1,
+            directions: vec![TargetDirectionSpec {
+                id: 1,
+                frame_revision: 2,
+                direction_xyz: [1., 1., 0.],
+                weight: 1.
+            }],
+            force: 0.5,
+            ..Default::default()
+        }),
+    );
+    let summary: TargetStateSummary = worker.result(7);
+    open.leased.push(summary.recipe);
+    let inputs: Vec<_> = (0..9)
+        .map(|i| {
+            let bytes = format!("a{i}");
+            ScoreCandidateInput {
+                digest: hex::encode(Sha256::digest(&bytes)),
+                staged_path: file(
+                    folder.path(),
+                    &format!("candidate{i}.png"),
+                    bytes.as_bytes(),
+                )
+                .display()
+                .to_string(),
+            }
+        })
+        .collect();
+    let req = TargetScore {
+        target_id: "modal".into(),
+        target_revision: 1,
+        candidates: inputs,
+    };
+    let before = daemon.calls("embed_paths").len();
+    worker.send_request(8, TARGET_SCORE, json!(req));
+    let scores: Vec<CandidateScore> = worker.result(8);
+    assert_eq!(scores.len(), 9);
+    assert!(scores
+        .iter()
+        .all(|s| s.near_duplicate_cosine == Some(1.) && s.match_floor.is_none()));
+    worker.send_request(9, TARGET_SCORE, json!(req));
+    assert_eq!(worker.result::<Vec<CandidateScore>>(9), scores);
+    let calls = daemon.calls("embed_paths");
+    assert_eq!(calls.len(), before + 2);
+    assert!(calls[before..]
+        .iter()
+        .all(|call| call.body["persist"] == false
+            && call.body["paths"].as_array().unwrap().len() <= 8));
+    worker.send_request(
+        10,
+        TARGET_UPDATE_AXES,
+        json!(TargetUpdateAxes {
+            target_id: "modal".into(),
+            frame_revision: 2,
+            axes: TargetAxes {
+                y_pos: "north".into(),
+                ..updated.axes
+            },
+            ..Default::default()
+        }),
+    );
+    let edited: TargetSessionInfo = worker.result(10);
+    assert_eq!(edited.frame_revision, 3);
+    worker.send_request(
+        11,
+        TARGET_SET,
+        json!(TargetSet {
+            target_id: "modal".into(),
+            revision: 2,
+            force: 2.,
+            leased_revisions: vec![1],
+            directions: vec![TargetDirectionSpec {
+                id: 1,
+                frame_revision: 3,
+                direction_xyz: [0., 1., 0.],
+                weight: 1.
+            }],
+            ..Default::default()
+        }),
+    );
+    open.replay = Some(worker.result::<TargetStateSummary>(11).recipe);
+    let current = TargetScore {
+        target_revision: 2,
+        ..req.clone()
+    };
+    worker.send_request(12, TARGET_SCORE, json!(current));
+    let current_scores: Vec<CandidateScore> = worker.result(12);
+    worker.finish();
+    let before_text = daemon.calls("embed_text").len();
+    disabled.store(true, Ordering::SeqCst);
+    let mut restored = start();
+    restored.send_request(3, TARGET_OPEN, json!(open));
+    let info: TargetSessionInfo = restored.result(3);
+    assert_eq!((info.frame_revision, info.target_revision), (3, 2));
+    restored.send_request(4, TARGET_SCORE, json!(req));
+    assert_eq!(restored.result::<Vec<CandidateScore>>(4), scores);
+    restored.send_request(5, TARGET_SCORE, json!(current));
+    assert_eq!(restored.result::<Vec<CandidateScore>>(5), current_scores);
+    restored.send_request(
+        6,
+        TARGET_CLOSE,
+        json!(TargetClose {
+            session_id: String::new(),
+            target_id: "modal".into()
+        }),
+    );
+    restored.result::<()>(6);
+    assert_eq!(before_text, daemon.calls("embed_text").len());
+    drop(owner);
+    assert_eq!(folder.path().join("targets").read_dir().unwrap().count(), 0);
+    restored.finish();
 }

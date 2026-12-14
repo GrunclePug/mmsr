@@ -535,11 +535,36 @@ impl Host {
                         params
                             .get("limit")
                             .and_then(|s| s.parse().ok())
-                            .unwrap_or(20)
+                            .unwrap_or(20),
+                        match (params.get("target_id"), params.get("target_revision")) {
+                            (Some(id), Some(revision)) if !id.is_empty() =>
+                                Some(spatial_api::TargetRunRef {
+                                    target_id: id.clone(),
+                                    revision: revision.parse()?
+                                }),
+                            (None, None) => None,
+                            _ => bail!("Incomplete target reference"),
+                        }
                     )?),
                     _ => bail!("Unknown discovery route"),
                 }
             }
+            (Method::Post, ["discovery", "target", "open"]) => json!(self
+                .sessions
+                .discovery()
+                .target_open(&self.sessions, read_body(request)?)?),
+            (Method::Post, ["discovery", "target", "update_axes"]) => json!(self
+                .sessions
+                .discovery()
+                .target_update_axes(&self.sessions, read_body(request)?)?),
+            (Method::Post, ["discovery", "target", "set"]) => json!(self
+                .sessions
+                .discovery()
+                .target_set(&self.sessions, read_body(request)?)?),
+            (Method::Post, ["discovery", "target", "close"]) => json!(self
+                .sessions
+                .discovery()
+                .target_close(&self.sessions, read_body(request)?)?),
             (Method::Post, ["discovery", "pools"]) => json!(self
                 .sessions
                 .discovery()

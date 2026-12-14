@@ -3382,11 +3382,448 @@ mod discovery {
     #[test]
     fn worker() {
         if std::env::var_os("SPATIAL_HOST_FD").is_some() {
-            spatial_sdk::PluginServer::new(Gallery)
-                .with_crawler(Gallery)
-                .run()
-                .unwrap()
+            let server = spatial_sdk::PluginServer::new(Gallery);
+            let server = if std::env::var("SPATIAL_PLUGIN_ID").is_ok_and(|id| id.ends_with("axes"))
+            {
+                server
+                    .with_layout(Gallery)
+                    .with_semantic_target(TestTarget::default())
+            } else {
+                server.with_crawler(Gallery)
+            };
+            server.run().unwrap()
         }
+    }
+    impl spatial_sdk::LayoutHandler for Gallery {
+        fn project(
+            &self,
+            _: &PluginContext,
+            _: &CancelToken,
+            p: spatial_plugin_protocol::LayoutProjectParams,
+            _: spatial_sdk::AttachmentMap,
+        ) -> anyhow::Result<spatial_plugin_protocol::LayoutProjectResult> {
+            Ok(spatial_plugin_protocol::LayoutProjectResult {
+                frame_id: "frame".into(),
+                projection_seq: p.projection_seq,
+                points: p
+                    .item_ids
+                    .into_iter()
+                    .map(|item_id| spatial_plugin_protocol::LayoutPointOutput {
+                        item_id,
+                        position: [0.; 3],
+                        metric_position: None,
+                        group: None,
+                        coordinate_labels: Default::default(),
+                        mutable_position: false,
+                        semantic_target_eligible: true,
+                    })
+                    .collect(),
+                ..Default::default()
+            })
+        }
+    }
+    #[derive(Default)]
+    struct TestTarget(std::sync::Mutex<std::collections::BTreeMap<u64, TargetRecipe>>);
+    impl spatial_sdk::SemanticTargetHandler for TestTarget {
+        fn target_open(
+            &self,
+            ctx: &PluginContext,
+            _: &CancelToken,
+            p: TargetOpenParams,
+        ) -> anyhow::Result<TargetSessionInfo> {
+            anyhow::ensure!(p.frame_id == "frame", "bad frame");
+            if p.request.space.as_deref() == Some("pause") {
+                let tmp = ctx.data_dir().join(".opening.tmp");
+                fs::write(&tmp, p.target_id.as_bytes())?;
+                fs::rename(&tmp, ctx.data_dir().join("opening"))?;
+                let end = Instant::now() + Duration::from_secs(10);
+                while !ctx.data_dir().join("resume").exists() {
+                    anyhow::ensure!(Instant::now() < end, "open timed out");
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+            let recipe = p.replay.unwrap_or_else(|| TargetRecipe {
+                frames: vec![TargetAxes::default()],
+                ..Default::default()
+            });
+            let mut lock = self.0.lock().unwrap();
+            for r in p.leased {
+                lock.insert(r.revision, r);
+            }
+            lock.insert(recipe.revision, recipe.clone());
+            Ok(TargetSessionInfo {
+                target_id: p.target_id,
+                frame_revision: recipe.frames.len() as u64,
+                target_revision: recipe.revision,
+                recipe,
+                ..Default::default()
+            })
+        }
+        fn target_update_axes(
+            &self,
+            _: &PluginContext,
+            _: &CancelToken,
+            p: TargetUpdateAxes,
+        ) -> anyhow::Result<TargetSessionInfo> {
+            let mut lock = self.0.lock().unwrap();
+            let recipe = lock.last_entry().unwrap().into_mut();
+            recipe.frames.push(p.axes.clone());
+            Ok(TargetSessionInfo {
+                target_id: p.target_id,
+                frame_revision: 2,
+                axes: p.axes,
+                recipe: recipe.clone(),
+                ..Default::default()
+            })
+        }
+        fn target_set(
+            &self,
+            _: &PluginContext,
+            _: &CancelToken,
+            p: TargetSet,
+        ) -> anyhow::Result<TargetStateSummary> {
+            let mut lock = self.0.lock().unwrap();
+            let mut recipe = lock.last_key_value().unwrap().1.clone();
+            lock.retain(|rev, _| p.leased_revisions.contains(rev));
+            recipe.directions = p.directions;
+            recipe.revision = p.revision;
+            recipe.force = p.force;
+            lock.insert(p.revision, recipe.clone());
+            Ok(TargetStateSummary {
+                target_revision: p.revision,
+                recipe: recipe.clone(),
+                ..Default::default()
+            })
+        }
+        fn target_score(
+            &self,
+            _: &PluginContext,
+            _: &CancelToken,
+            p: TargetScore,
+        ) -> anyhow::Result<Vec<CandidateScore>> {
+            let lock = self.0.lock().unwrap();
+            let recipe = lock.get(&p.target_revision).expect("lease or replay");
+            anyhow::ensure!(
+                recipe.frames.len() == 2
+                    && recipe.frames[1].x_pos == "lake"
+                    && recipe.directions[0].frame_revision == 1
+                    && recipe.revision == p.target_revision,
+                "wrong target"
+            );
+            anyhow::ensure!(
+                !p.candidates.is_empty()
+                    && p.candidates
+                        .iter()
+                        .all(|c| Path::new(&c.staged_path).is_file()),
+                "expected staged paths"
+            );
+            for c in &p.candidates {
+                anyhow::ensure!(
+                    fs::read(&c.staged_path)? != test_png(14),
+                    "Unsupported candidate"
+                );
+            }
+            Ok(p.candidates
+                .into_iter()
+                .enumerate()
+                .map(|(i, c)| CandidateScore {
+                    target: TargetRunRef {
+                        target_id: p.target_id.clone(),
+                        revision: p.target_revision,
+                    },
+                    digest: c.digest,
+                    match_score: 0.4 + 0.5 * i as f64,
+                    near_duplicate_cosine: Some(0.999),
+                    ..Default::default()
+                })
+                .collect())
+        }
+        fn target_close(
+            &self,
+            ctx: &PluginContext,
+            _: &CancelToken,
+            p: TargetClose,
+        ) -> anyhow::Result<()> {
+            self.0.lock().unwrap().clear();
+            let tmp = ctx.data_dir().join(".closed.tmp");
+            fs::write(&tmp, p.target_id)?;
+            fs::rename(&tmp, ctx.data_dir().join("closed"))?;
+            Ok(())
+        }
+    }
+    fn target_fixture() -> (
+        tempfile::TempDir,
+        Harness,
+        String,
+        String,
+        std::sync::mpsc::Receiver<CatalogStreamEvent>,
+    ) {
+        let scratch = tempfile::tempdir().unwrap();
+        let plugins = scratch.path().join("workers");
+        let exe = std::env::current_exe().unwrap();
+        for (name, roles) in [
+            ("gallery", "default_enabled = true"),
+            (
+                "axes",
+                r#"default_enabled = true
+[[layouts]]
+id = "map"
+label = "Map""#,
+            ),
+        ] {
+            manifest(&plugins, name, roles);
+            let launcher = plugins.join(name).join("worker");
+            fs::write(
+                &launcher,
+                format!(
+                    "#!/bin/sh\nexec '{}' --exact discovery::worker --nocapture\n",
+                    exe.display()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(launcher, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let root = scratch.path().join("images");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("seed.png"), test_png(11)).unwrap();
+        let h = Harness::new(&scratch.path().join("state"), Some(&plugins));
+        let api = &h.api;
+        let stream = api.clone();
+        let request = projection()
+            .with_roots(vec![root.display().to_string()])
+            .with_controls(
+                ControlValues::from([(LAYOUT.into(), ControlValue::Text("axes::map".into()))]),
+                None,
+            )
+            .with_client_capabilities(vec![
+                CAPABILITY_PANEL_V2.into(),
+                CAPABILITY_SEMANTIC_DISCOVERY.into(),
+                CAPABILITY_POINT_KEYS.into(),
+            ]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let _ = stream.stream_catalog(&request, |e| tx.send(e).is_ok());
+        });
+        let mut ready = false;
+        let mut seed = None;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while seed.is_none() || !ready {
+            match rx
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap()
+            {
+                CatalogStreamEvent::DiscoveryOffer { offer, .. } => {
+                    ready = offer.semantic_target && !offer.crawlers.is_empty()
+                }
+                CatalogStreamEvent::Snapshot {
+                    session_id: Some(id),
+                    projection,
+                    ..
+                } => {
+                    if let Some(p) = projection
+                        .points
+                        .iter()
+                        .find(|p| p.semantic_target_eligible)
+                    {
+                        seed = Some((id, p.point_key.clone().unwrap()))
+                    }
+                }
+                CatalogStreamEvent::Delta {
+                    session_id: id,
+                    upserts,
+                    ..
+                } => {
+                    if let Some(p) = upserts.iter().find(|p| p.semantic_target_eligible) {
+                        seed = Some((id, p.point_key.clone().unwrap()))
+                    }
+                }
+                _ => {}
+            }
+        }
+        let (id, point_key) = seed.unwrap();
+        (scratch, h, id, point_key, rx)
+    }
+    #[test]
+    fn discovery_target_open_expiring_while_worker_paused_closes_handle() {
+        let (scratch, h, id, point_key, _rx) = target_fixture();
+        let api = h.api.clone();
+        let session_id = id.clone();
+        let open = thread::spawn(move || {
+            api.target_open(&TargetOpen {
+                session_id,
+                point_key,
+                space: Some("pause".into()),
+            })
+        });
+        let marker = |name: &str| {
+            let end = Instant::now() + Duration::from_secs(6);
+            loop {
+                if let Some(p) = walkdir::WalkDir::new(scratch.path())
+                    .into_iter()
+                    .flatten()
+                    .find(|p| p.file_name() == name)
+                {
+                    break p.into_path();
+                }
+                assert!(Instant::now() < end, "missing {name}");
+                thread::sleep(Duration::from_millis(15));
+            }
+        };
+        let opening = marker("opening");
+        h.api.cancel_catalog(&id).unwrap();
+        fs::write(opening.with_file_name("resume"), b"").unwrap();
+        let error = open.join().unwrap().unwrap_err();
+        assert!(error.contains("session_expired"), "{error}");
+        assert_eq!(
+            fs::read(opening).unwrap(),
+            fs::read(marker("closed")).unwrap()
+        );
+    }
+    #[test]
+    fn discovery_target_http_replay_lease_dedup_and_rank() {
+        target_crawl(false);
+    }
+    #[test]
+    fn discovery_target_http_edit_while_crawling_and_skip_encoder_failure() {
+        target_crawl(true);
+    }
+    fn target_crawl(bad: bool) {
+        let (_scratch, h, id, point_key, _rx) = target_fixture();
+        let api = &h.api;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let target_id = api
+            .target_open(&TargetOpen {
+                session_id: id.clone(),
+                point_key,
+                space: None,
+            })
+            .unwrap()
+            .target_id;
+        let axes = TargetAxes {
+            x_pos: "lake".into(),
+            ..Default::default()
+        };
+        let info = api
+            .target_update_axes(&TargetUpdateAxes {
+                session_id: id.clone(),
+                target_id: target_id.clone(),
+                frame_revision: 1,
+                axes,
+            })
+            .unwrap();
+        assert_eq!(info.frame_revision, 2);
+        api.target_set(&TargetSet {
+            session_id: id.clone(),
+            target_id: target_id.clone(),
+            revision: 1,
+            leased_revisions: vec![],
+            force: 1.,
+            directions: vec![TargetDirectionSpec {
+                id: 1,
+                frame_revision: 1,
+                direction_xyz: [1., 0., 0.],
+                weight: 1.,
+            }],
+        })
+        .unwrap();
+        api.restart_plugin("builtin:axes").unwrap();
+        let http = Server::http("127.0.0.1:0").unwrap();
+        api.discovery_pools(&SavePools {
+            session_id: id.clone(),
+            revision: 0,
+            pools: vec![pool(format!("http://{}/images", http.server_addr()))],
+            remove_id: None,
+        })
+        .unwrap();
+        let mut run = run(&id);
+        run.target = Some(TargetRunRef {
+            target_id: target_id.clone(),
+            revision: 1,
+        });
+        let preview = loop {
+            match api.discovery_preview(&run) {
+                Ok(preview) => break preview,
+                Err(e) if e.contains("unavailable") && Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(50))
+                }
+                Err(e) => panic!("{e}"),
+            }
+        };
+        let task = api
+            .discovery_jobs(&StartDiscovery {
+                session_id: id.clone(),
+                preview_id: preview.preview_id,
+                request_id: "ranked".into(),
+            })
+            .unwrap();
+        let mut gallery = "<img src='/a.png'><img src='/b.png'><img src='/c.png'>".to_owned();
+        if bad {
+            gallery.push_str("<img src='/bad.png'>");
+        }
+        http.recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap()
+            .respond(tiny_http::Response::from_data(gallery))
+            .unwrap();
+        api.target_set(&TargetSet {
+            session_id: id.clone(),
+            target_id: target_id.clone(),
+            revision: 2,
+            force: 2.,
+            ..Default::default()
+        })
+        .unwrap();
+        if !bad {
+            api.restart_plugin("builtin:axes").unwrap();
+        }
+        api.target_close(&TargetClose {
+            session_id: id.clone(),
+            target_id,
+        })
+        .unwrap();
+        for data in (11..=if bad { 14 } else { 13 }).map(test_png) {
+            http.recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap()
+                .respond(tiny_http::Response::from_data(data))
+                .unwrap();
+        }
+        let done = job(api, &id, &task.task_id);
+        assert_eq!(
+            (done.staged, done.skipped, done.error),
+            (2, if bad { 2 } else { 1 }, None)
+        );
+        if bad {
+            assert!(
+                done.message.contains("Unsupported candidate"),
+                "{}",
+                done.message
+            );
+        }
+        let items = api
+            .discovery_review_for(&id, None, 10, run.target.as_ref())
+            .unwrap()
+            .items;
+        assert_eq!(items.len(), 2);
+        assert!(items.iter().all(|i| i.width != 11
+            && i.perceptual_duplicate
+            && i.score.as_ref().unwrap().near_duplicate_cosine == Some(0.999)));
+        assert!(items
+            .iter()
+            .all(|i| Some(&i.score.as_ref().unwrap().target) == run.target.as_ref()));
+        if !bad {
+            assert_eq!(items[0].score.as_ref().unwrap().match_score, 0.9);
+        }
+        let first = api
+            .discovery_review_for(&id, None, 1, run.target.as_ref())
+            .unwrap();
+        assert_eq!(
+            api.discovery_review_for(&id, first.next_cursor.as_deref(), 1, run.target.as_ref())
+                .unwrap()
+                .items,
+            items[1..]
+        );
+        api.cancel_catalog(&id).unwrap();
     }
     type Fixture = (
         tempfile::TempDir,
@@ -3914,6 +4351,185 @@ mod discovery {
             })
             .is_err());
         wait(&rx, false, 0);
+        api.cancel_catalog(&id).unwrap();
+    }
+    #[test]
+    fn discovery_cancel_after_downloads_preserves_staged_images() {
+        let (_scratch, h, id, _offers) = fixture();
+        let api = &h.api;
+        let http = Server::http("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", http.server_addr());
+        api.discovery_pools(&SavePools {
+            remove_id: None,
+            session_id: id.clone(),
+            revision: 0,
+            pools: vec![pool(format!("{base}/gallery"))],
+        })
+        .unwrap();
+        let preview = api.discovery_preview(&run(&id)).unwrap();
+        let task = api
+            .discovery_jobs(&StartDiscovery {
+                session_id: id.clone(),
+                preview_id: preview.preview_id,
+                request_id: "cancel-after-3".into(),
+            })
+            .unwrap();
+        let (fourth_seen_tx, fourth_seen_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let server = thread::spawn(move || {
+            for (path, data) in [
+                (
+                    "/gallery",
+                    b"<img src='/a.png'><img src='/b.png'><img src='/c.png'><img src='/d.png'>"
+                        .to_vec(),
+                ),
+                ("/a.png", test_png(31)),
+                ("/b.png", test_png(32)),
+                ("/c.png", test_png(33)),
+            ] {
+                let req = http.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+                assert_eq!(req.url(), path);
+                req.respond(tiny_http::Response::from_data(data)).unwrap();
+            }
+            let fourth = http.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+            assert_eq!(fourth.url(), "/d.png");
+            let _ = fourth_seen_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(10));
+            let _ = fourth.respond(tiny_http::Response::from_data(test_png(34)));
+        });
+        fourth_seen_rx
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap();
+        api.control_task(&TaskControlRequest {
+            session_id: id.clone(),
+            task_id: task.task_id.clone(),
+            action: TaskControlAction::Cancel,
+        })
+        .unwrap();
+        let _ = release_tx.send(());
+        let done = job(api, &id, &task.task_id);
+        server.join().unwrap();
+        assert!(done.error.as_deref().unwrap_or("").contains("Cancelled"));
+        assert_eq!(done.staged, 3);
+        assert_eq!(api.discovery_review(&id, None, 10).unwrap().items.len(), 3);
+        api.cancel_catalog(&id).unwrap();
+    }
+    #[test]
+    fn discovery_nearly_full_queue_stops_cleanly_without_error() {
+        let scratch = tempfile::tempdir().unwrap();
+        let plugins = scratch.path().join("workers");
+        manifest(&plugins, "gallery", "default_enabled = true");
+        let launcher = plugins.join("gallery/worker");
+        let exe = std::env::current_exe().unwrap();
+        fs::write(
+            &launcher,
+            format!(
+                "#!/bin/sh\nexec '{}' --exact discovery::worker --nocapture\n",
+                exe.display().to_string().replace('\'', "'\"'\"'")
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+        let pending = scratch.path().join("state/discovery/pending");
+        fs::create_dir_all(&pending).unwrap();
+        for n in 0..1023usize {
+            let id = format!("{n:064x}");
+            let item = ReviewItem {
+                digest: id.clone(),
+                source_url: format!("https://example.org/pre/{n}.png"),
+                plugin_id: ID.into(),
+                format: "png".into(),
+                width: 1,
+                height: 1,
+                bytes: 1,
+                score: None,
+                dhash: None,
+                perceptual_duplicate: false,
+            };
+            fs::write(
+                pending.join(format!("{id}.json")),
+                serde_json::to_vec(&item).unwrap(),
+            )
+            .unwrap();
+        }
+        let root = scratch.path().join("images");
+        fs::create_dir_all(&root).unwrap();
+        let h = Harness::new(&scratch.path().join("state"), Some(&plugins));
+        let api = h.api.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let request = projection()
+            .with_roots(vec![root.display().to_string()])
+            .with_client_capabilities(vec![
+                CAPABILITY_PANEL_V2.into(),
+                CAPABILITY_SEMANTIC_DISCOVERY.into(),
+                CAPABILITY_TASK_QUEUE.into(),
+            ]);
+        thread::spawn(move || {
+            let _ = api.stream_catalog(&request, |event| {
+                if let CatalogStreamEvent::DiscoveryOffer {
+                    session_id,
+                    offer,
+                    pending_count,
+                    ..
+                } = event
+                {
+                    let _ = tx.send((session_id, !offer.crawlers.is_empty(), pending_count));
+                }
+                true
+            });
+        });
+        let id = wait(&rx, true, 1023);
+        let api = &h.api;
+        let http = Server::http("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", http.server_addr());
+        api.discovery_pools(&SavePools {
+            remove_id: None,
+            session_id: id.clone(),
+            revision: 0,
+            pools: vec![pool(format!("{base}/gallery"))],
+        })
+        .unwrap();
+        let preview = api.discovery_preview(&run(&id)).unwrap();
+        let task = api
+            .discovery_jobs(&StartDiscovery {
+                session_id: id.clone(),
+                preview_id: preview.preview_id,
+                request_id: "nearly-full".into(),
+            })
+            .unwrap();
+        let server = thread::spawn(move || {
+            let mut fetches = 0usize;
+            for (path, data) in [
+                (
+                    "/gallery",
+                    b"<img src='/a.png'><img src='/b.png'><img src='/c.png'><img src='/d.png'>"
+                        .to_vec(),
+                ),
+                ("/a.png", test_png(41)),
+            ] {
+                let req = http.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+                assert_eq!(req.url(), path);
+                if path != "/gallery" {
+                    fetches += 1;
+                }
+                req.respond(tiny_http::Response::from_data(data)).unwrap();
+            }
+            assert!(http
+                .recv_timeout(Duration::from_millis(300))
+                .unwrap()
+                .is_none());
+            fetches
+        });
+        let done = job(api, &id, &task.task_id);
+        let fetches = server.join().unwrap();
+        assert_eq!(fetches, 1);
+        assert_eq!(done.error, None);
+        assert_eq!(done.staged, 1);
+        assert!(
+            done.message.contains("Review queue full"),
+            "{}",
+            done.message
+        );
         api.cancel_catalog(&id).unwrap();
     }
 }

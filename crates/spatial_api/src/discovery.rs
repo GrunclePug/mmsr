@@ -112,16 +112,159 @@ pub enum CrawlerFetchResult {
         usage: CrawlUsage,
     },
 }
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct TargetRef {
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TargetRunRef {
     pub target_id: String,
     pub revision: u64,
 }
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct CandidateScore {
-    pub target: TargetRef,
-    pub score: f32,
+pub type TargetRef = TargetRunRef;
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TargetOpen {
+    pub session_id: String,
+    pub point_key: String,
+    #[serde(default)]
+    pub space: Option<String>,
 }
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TargetOpenParams {
+    pub request: TargetOpen,
+    pub target_id: String,
+    pub session: u64,
+    pub frame_id: String,
+    pub projection_seq: u64,
+    pub item_id: u64,
+    pub replay: Option<TargetRecipe>,
+    /// Older accepted recipes still owned by running jobs during replay.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub leased: Vec<TargetRecipe>,
+}
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TargetAxes {
+    pub sampler: String,
+    pub x_neg: String,
+    pub x_pos: String,
+    pub y_neg: String,
+    pub y_pos: String,
+    pub z_neg: String,
+    pub z_pos: String,
+    pub titles: [String; 3],
+}
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TargetUpdateAxes {
+    pub session_id: String,
+    pub target_id: String,
+    pub frame_revision: u64,
+    pub axes: TargetAxes,
+}
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TargetDirectionSpec {
+    pub id: u64,
+    pub frame_revision: u64,
+    pub direction_xyz: [f64; 3],
+    pub weight: f64,
+}
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TargetSet {
+    pub session_id: String,
+    pub target_id: String,
+    pub revision: u64,
+    /// Supplied by the host when forwarding an edit to the worker.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub leased_revisions: Vec<u64>,
+    pub directions: Vec<TargetDirectionSpec>,
+    pub force: f64,
+}
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TargetRecipe {
+    pub frames: Vec<TargetAxes>,
+    pub directions: Vec<TargetDirectionSpec>,
+    pub force: f64,
+    pub revision: u64,
+}
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TargetNeighbor {
+    pub key: String,
+    pub position: [f64; 3],
+}
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TargetSessionInfo {
+    pub target_id: String,
+    pub frame_revision: u64,
+    pub target_revision: u64,
+    pub axes: TargetAxes,
+    pub mean_neighbor_angle: f64,
+    pub space_label: String,
+    pub switch_to_image_space: Option<String>,
+    pub neighbors: Vec<TargetNeighbor>,
+    pub recipe: TargetRecipe,
+}
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DirectionStatus {
+    pub id: u64,
+    pub warning: Option<String>,
+}
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TargetStateSummary {
+    pub target_revision: u64,
+    pub effective_angle_rad: f64,
+    pub effective_force: f64,
+    pub match_floor: Option<f64>,
+    pub statuses: Vec<DirectionStatus>,
+    pub recipe: TargetRecipe,
+}
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TargetClose {
+    pub session_id: String,
+    pub target_id: String,
+}
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ScoreCandidateInput {
+    pub digest: String,
+    pub staged_path: String,
+}
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TargetScore {
+    pub target_id: String,
+    pub target_revision: u64,
+    pub candidates: Vec<ScoreCandidateInput>,
+}
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CandidateScore {
+    pub target: TargetRunRef,
+    pub digest: String,
+    pub match_score: f64,
+    pub seed_match: f64,
+    pub delta: f64,
+    pub movement: f64,
+    pub target_drift: f64,
+    pub match_floor: Option<f64>,
+    pub near_duplicate_cosine: Option<f64>,
+    pub duplicate_key: Option<String>,
+}
+
+impl TargetAxes {
+    pub fn poles(&self) -> [&str; 6] {
+        [
+            &self.x_neg,
+            &self.x_pos,
+            &self.y_neg,
+            &self.y_pos,
+            &self.z_neg,
+            &self.z_pos,
+        ]
+    }
+    pub fn pole_mut(&mut self, index: usize) -> &mut String {
+        match index {
+            0 => &mut self.x_neg,
+            1 => &mut self.x_pos,
+            2 => &mut self.y_neg,
+            3 => &mut self.y_pos,
+            4 => &mut self.z_neg,
+            _ => &mut self.z_pos,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CrawlPool {
     #[serde(flatten)]
@@ -163,7 +306,7 @@ pub struct DiscoveryRun {
     pub pool_ids: Vec<String>,
     pub query: String,
     #[serde(default)]
-    pub target: Option<TargetRef>,
+    pub target: Option<TargetRunRef>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PoolPreview {
@@ -203,6 +346,10 @@ pub struct ReviewItem {
     pub bytes: u64,
     #[serde(default)]
     pub score: Option<CandidateScore>,
+    #[serde(default)]
+    pub dhash: Option<u64>,
+    #[serde(default)]
+    pub perceptual_duplicate: bool,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReviewPage {
@@ -229,6 +376,19 @@ pub struct ReviewDecision {
 }
 
 impl SpatialApiClient {
+    pub fn target_open(&self, body: &TargetOpen) -> Result<TargetSessionInfo, String> {
+        self.post_for_answer("/discovery/target/open", body, READ_TIMEOUT)
+    }
+    pub fn target_update_axes(&self, body: &TargetUpdateAxes) -> Result<TargetSessionInfo, String> {
+        self.post_for_answer("/discovery/target/update_axes", body, READ_TIMEOUT)
+    }
+    pub fn target_set(&self, body: &TargetSet) -> Result<TargetStateSummary, String> {
+        self.post_for_answer("/discovery/target/set", body, READ_TIMEOUT)
+    }
+    pub fn target_close(&self, body: &TargetClose) -> Result<(), String> {
+        self.post_for_answer("/discovery/target/close", body, READ_TIMEOUT)
+    }
+
     pub fn discovery_state(&self, id: &str) -> Result<DiscoveryState, String> {
         self.get_authed_answer(
             &format!("/discovery/state?session_id={}", encode_path_segment(id)),
@@ -247,9 +407,27 @@ impl SpatialApiClient {
         cursor: Option<&str>,
         limit: u32,
     ) -> Result<ReviewPage, String> {
+        self.discovery_review_for(id, cursor, limit, None)
+    }
+    pub fn discovery_review_for(
+        &self,
+        id: &str,
+        cursor: Option<&str>,
+        limit: u32,
+        target: Option<&TargetRunRef>,
+    ) -> Result<ReviewPage, String> {
+        let scope = target
+            .map(|t| {
+                format!(
+                    "&target_id={}&target_revision={}",
+                    encode_path_segment(&t.target_id),
+                    t.revision
+                )
+            })
+            .unwrap_or_default();
         self.get_authed_answer(
             &format!(
-                "/discovery/review?session_id={}&cursor={}&limit={limit}",
+                "/discovery/review?session_id={}&cursor={}&limit={limit}{scope}",
                 encode_path_segment(id),
                 encode_path_segment(cursor.unwrap_or_default())
             ),

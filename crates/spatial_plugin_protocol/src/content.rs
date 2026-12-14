@@ -121,6 +121,11 @@ pub const PLUGIN_CAPABILITY_CHANNELS: &str = "channels";
 
 /// Standard JSON-RPC method names.
 pub mod methods {
+    pub const TARGET_OPEN: &str = "target.open";
+    pub const TARGET_UPDATE_AXES: &str = "target.update_axes";
+    pub const TARGET_SET: &str = "target.set";
+    pub const TARGET_SCORE: &str = "target.score";
+    pub const TARGET_CLOSE: &str = "target.close";
     pub const CRAWLER_SCHEMA: &str = "crawler.schema";
     pub const CRAWLER_VALIDATE: &str = "crawler.validate";
     pub const CRAWLER_ENUMERATE: &str = "crawler.enumerate";

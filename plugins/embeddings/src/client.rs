@@ -1076,6 +1076,14 @@ pub(crate) struct Offer {
 }
 
 impl Offer {
+    pub fn image_space(&self) -> Option<Space> {
+        let space = self.daemon.spaces.as_ref()?.get("image")?;
+        Some(Space {
+            id: space.space_id.clone(),
+            dim: space.dimension,
+        })
+    }
+
     /// Whether the daemon embeds new files in `space`.
     pub fn embeds_in(&self, space: &str) -> bool {
         let spaces = self.daemon.spaces.iter().flat_map(BTreeMap::values);

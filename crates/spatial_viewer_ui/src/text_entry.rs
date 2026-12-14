@@ -39,6 +39,7 @@ pub enum TextEntryTarget {
     /// text applies as it is typed; Enter hands it over and ends the edit.
     SourceField,
     DiscoveryQuery,
+    TargetPole(usize),
     /// A text setting in a plugin's settings form. Enter hands the text
     /// over and ends the edit.
     PluginField,
@@ -70,6 +71,7 @@ impl TextEntryTarget {
     fn ends_on_submit(self) -> bool {
         match self {
             Self::FolderName
+            | Self::TargetPole(_)
             | Self::DiscoveryQuery
             | Self::ControlsFilter
             | Self::SourceField
@@ -91,7 +93,7 @@ impl TextEntryTarget {
             | Self::PluginSpec
             | Self::PluginSurface
             | Self::SessionCommand => true,
-            Self::DiscoveryQuery | Self::ControlsFilter => false,
+            Self::TargetPole(_) | Self::DiscoveryQuery | Self::ControlsFilter => false,
         }
     }
 
@@ -100,7 +102,7 @@ impl TextEntryTarget {
             Self::PluginSpec | Self::SessionCommand => MAX_LONG_CHARS,
             Self::PluginField | Self::SourceField => MAX_PLUGIN_CHARS,
             Self::PluginSurface => MAX_PLUGIN_SURFACE_CHARS,
-            Self::DiscoveryQuery => 256,
+            Self::TargetPole(_) | Self::DiscoveryQuery => 256,
             Self::FolderName | Self::Search | Self::ControlsFilter => MAX_CHARS,
         }
     }

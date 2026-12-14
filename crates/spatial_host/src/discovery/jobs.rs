@@ -64,6 +64,47 @@ impl Budget {
         Ok(())
     }
 }
+fn prepare_catalog(
+    info: CatalogInfo,
+    limit: Duration,
+    cancel: impl Fn() -> bool,
+    mut progress: impl FnMut(String),
+) -> Result<(CatalogHashes, Budget)> {
+    let catalog = info
+        .fingerprints
+        .compare(info.files, limit, cancel, |k, n| {
+            progress(format!("Comparing catalog images ({k}/{n})…"))
+        })?;
+    Ok((
+        catalog,
+        Budget {
+            deadline: Instant::now() + Duration::from_millis(CrawlBudget::default().millis),
+            remaining: Default::default(),
+        },
+    ))
+}
+
+#[test]
+fn discovery_catalog_comparison_is_bounded_before_crawl_deadline() {
+    let info = CatalogInfo {
+        files: vec!["missing".into(); 100_000],
+        ..Default::default()
+    };
+    let mut messages = vec![];
+    let start = Instant::now();
+    let (catalog, budget) = prepare_catalog(
+        info,
+        Duration::from_millis(20),
+        || false,
+        |m| messages.push(m),
+    )
+    .unwrap();
+    assert!(messages[0].contains("Comparing catalog images (0/100000)"));
+    assert!(catalog.partial);
+    assert!(start.elapsed() < Duration::from_secs(2));
+    assert!(budget.deadline >= start + Duration::from_millis(CrawlBudget::default().millis + 15));
+    assert!(budget.next().unwrap().millis > 119_000);
+}
 impl Discovery {
     pub fn start(
         self: &Arc<Self>,
@@ -102,6 +143,13 @@ impl Discovery {
                 );
             }
         }
+        let target = plan
+            .run
+            .target
+            .as_ref()
+            .map(|target| self.lease(&req.session_id, target))
+            .transpose()?;
+        let files = sessions.discovery_catalog(&req.session_id, None)?;
         let task_id = format!("discovery:{}", self.supervisor.id());
         let permit = self
             .scheduler
@@ -131,7 +179,9 @@ impl Discovery {
                     .jobs
                     .insert(key.clone(), j.clone());
             };
-            let result = service.execute(plan, &permit, &mut progress, update);
+            let result =
+                service.execute(plan, &permit, &mut progress, update, target.as_ref(), files);
+            drop(target);
             progress.finished = true;
             if let Err(e) = result {
                 progress.error = Some(e.to_string());
@@ -166,11 +216,24 @@ impl Discovery {
         permit: &Permit,
         job: &mut DiscoveryJob,
         update: impl Fn(&DiscoveryJob),
+        target: Option<&targets::Lease>,
+        files: CatalogInfo,
     ) -> Result<()> {
-        let mut budget = Budget {
-            deadline: Instant::now() + Duration::from_millis(CrawlBudget::default().millis),
-            remaining: Default::default(),
+        let (catalog, mut budget) = prepare_catalog(
+            files,
+            Duration::from_secs(2),
+            || permit.cancelled(),
+            |message| {
+                job.message = message;
+                update(job);
+            },
+        )?;
+        job.message = if catalog.partial {
+            "Partial catalog comparison".into()
+        } else {
+            "Starting".into()
         };
+        update(job);
         for (label, entry, provider) in plan.pools {
             let mut cursor = None;
             while budget.remaining.pages > 0
@@ -239,73 +302,222 @@ impl Discovery {
                     }
                 };
                 update(job);
-                for candidate in page.candidates {
-                    if budget.remaining.bytes == 0 {
-                        break;
-                    }
-                    if let Err(error) = self.review_index.lock().unwrap().capacity(1) {
-                        job.message = error.to_string();
-                        return Ok(());
-                    }
-                    if self.seen(&candidate.url) {
-                        job.skipped += 1;
-                        job.message = "Already reviewed or pending".into();
-                        continue;
-                    }
-                    let result = (|| -> Result<bool> {
-                        let transfer = staging::Transfer::new(&provider.data)?;
-                        let reply: CrawlerFetchResult = self.rpc(
-                            &entry.plugin_id,
-                            &provider,
-                            CRAWLER_FETCH,
-                            &CrawlerFetchParams {
-                                transfer_id: transfer.id(),
-                                pool: entry.clone(),
-                                candidate: candidate.clone(),
-                                variant: FetchVariant::Original,
-                                budget: budget.next()?,
-                            },
-                            budget.deadline,
-                            Some(permit),
-                        )?;
-                        match reply {
-                            CrawlerFetchResult::Skipped { usage, reason } => {
-                                budget.debit(job, usage)?;
-                                anyhow::bail!("{reason}")
-                            }
-                            CrawlerFetchResult::Fetched {
-                                artifact,
-                                mut usage,
-                            } => {
-                                let bytes = transfer.read(&artifact)?;
-                                usage.bytes = usage.bytes.max(bytes.len() as u64);
-                                budget.debit(job, usage)?;
-                                self.stage(&bytes, &candidate.url, &entry.plugin_id, || {
-                                    permit.cancelled() || Instant::now() >= budget.deadline
-                                })
-                            }
+                for chunk in page.candidates.chunks(8) {
+                    let mut batch: BTreeMap<String, staging::Prepared> = BTreeMap::new();
+                    let mut batch_bytes = 0u64;
+                    let mut queue_full = false;
+                    let mut abort: Option<anyhow::Error> = None;
+                    for candidate in chunk {
+                        if budget.remaining.bytes == 0 {
+                            break;
                         }
-                    })();
-                    match result {
-                        Ok(true) => {
-                            job.staged += 1;
-                            if job.message == "Starting" {
-                                job.message.clear();
-                            }
+                        if !self
+                            .review_index
+                            .lock()
+                            .unwrap()
+                            .capacity_for(batch.len() + 1, batch_bytes.saturating_add(1))?
+                        {
+                            queue_full = true;
+                            break;
                         }
-                        Ok(false) => {
+                        if self.seen(&candidate.url) {
                             job.skipped += 1;
                             job.message = "Already reviewed or pending".into();
+                            continue;
                         }
-                        Err(error) => {
-                            self.check_run(permit, &budget, &entry, &provider)?;
-                            job.skipped += 1;
-                            job.message = error.to_string();
+                        let result = (|| -> Result<Option<staging::Prepared>> {
+                            let transfer = staging::Transfer::new(&provider.data)?;
+                            let reply: CrawlerFetchResult = self.rpc(
+                                &entry.plugin_id,
+                                &provider,
+                                CRAWLER_FETCH,
+                                &CrawlerFetchParams {
+                                    transfer_id: transfer.id(),
+                                    pool: entry.clone(),
+                                    candidate: candidate.clone(),
+                                    variant: FetchVariant::Original,
+                                    budget: budget.next()?,
+                                },
+                                budget.deadline,
+                                Some(permit),
+                            )?;
+                            match reply {
+                                CrawlerFetchResult::Skipped { usage, reason } => {
+                                    budget.debit(job, usage)?;
+                                    anyhow::bail!("{reason}")
+                                }
+                                CrawlerFetchResult::Fetched {
+                                    artifact,
+                                    mut usage,
+                                } => {
+                                    let bytes = transfer.read(&artifact)?;
+                                    usage.bytes = usage.bytes.max(bytes.len() as u64);
+                                    budget.debit(job, usage)?;
+                                    self.prepare(
+                                        &bytes,
+                                        &candidate.url,
+                                        &entry.plugin_id,
+                                        &catalog,
+                                        || permit.cancelled() || Instant::now() >= budget.deadline,
+                                    )
+                                }
+                            }
+                        })();
+                        match result {
+                            Ok(Some(prepared)) => {
+                                if target.is_none() {
+                                    match self.publish(prepared, &catalog, || false)? {
+                                        staging::PublishOutcome::Staged => {
+                                            job.staged += 1;
+                                            if job.message == "Starting" {
+                                                job.message.clear();
+                                            }
+                                        }
+                                        staging::PublishOutcome::Duplicate => {
+                                            job.skipped += 1;
+                                            job.message = "Already reviewed or pending".into();
+                                        }
+                                        staging::PublishOutcome::QueueFull => {
+                                            queue_full = true;
+                                            break;
+                                        }
+                                    }
+                                } else {
+                                    let size = prepared.item.bytes;
+                                    if batch
+                                        .insert(prepared.item.digest.clone(), prepared)
+                                        .is_some()
+                                    {
+                                        job.skipped += 1;
+                                    } else {
+                                        batch_bytes = batch_bytes.saturating_add(size);
+                                    }
+                                }
+                            }
+                            Ok(None) => {
+                                job.skipped += 1;
+                                job.message = "Already reviewed or pending".into();
+                            }
+                            Err(error) => {
+                                if let Err(fatal) =
+                                    self.check_run(permit, &budget, &entry, &provider)
+                                {
+                                    abort = Some(fatal);
+                                    break;
+                                }
+                                job.skipped += 1;
+                                job.message = error.to_string();
+                            }
+                        }
+                        if permit.cancelled() {
+                            abort = Some(anyhow::anyhow!("Cancelled"));
+                            break;
+                        }
+                        if Instant::now() >= budget.deadline {
+                            abort = Some(anyhow::anyhow!("Discovery timed out"));
+                            break;
+                        }
+                        update(job);
+                    }
+                    if let Some(target) = target.filter(|_| !batch.is_empty()) {
+                        let can_score = !permit.cancelled() && Instant::now() < budget.deadline;
+                        if can_score {
+                            let inputs: Vec<_> = batch
+                                .iter()
+                                .map(|(digest, c)| ScoreCandidateInput {
+                                    digest: digest.clone(),
+                                    staged_path: c.file.path().to_string_lossy().into_owned(),
+                                })
+                                .collect();
+                            let check = || -> Result<()> {
+                                if abort.is_none() {
+                                    self.check_run(permit, &budget, &entry, &provider)?;
+                                } else {
+                                    ensure!(!permit.cancelled(), "Cancelled");
+                                    budget.next()?;
+                                }
+                                target.check_available()
+                            };
+                            // A failed encoder batch can contain healthy images.
+                            // Retry individually only after a batch error.
+                            let scores = match target.score(inputs.clone(), permit, budget.deadline)
+                            {
+                                Ok(scores) => Some(scores),
+                                Err(error) => {
+                                    if let Err(fatal) = check() {
+                                        if abort.is_none() {
+                                            abort = Some(fatal);
+                                        }
+                                        None
+                                    } else {
+                                        let mut scores = Vec::new();
+                                        let mut failed_fatal = false;
+                                        if inputs.len() == 1 {
+                                            job.message = format!("Scoring skipped: {error}");
+                                        } else {
+                                            for input in inputs {
+                                                match target.score(
+                                                    vec![input],
+                                                    permit,
+                                                    budget.deadline,
+                                                ) {
+                                                    Ok(single) => scores.extend(single),
+                                                    Err(error) => {
+                                                        if let Err(fatal) = check() {
+                                                            if abort.is_none() {
+                                                                abort = Some(fatal);
+                                                            }
+                                                            failed_fatal = true;
+                                                            break;
+                                                        }
+                                                        job.message =
+                                                            format!("Scoring skipped: {error}");
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        (!failed_fatal).then_some(scores)
+                                    }
+                                }
+                            };
+                            if let Some(scores) = scores {
+                                job.skipped += (batch.len() - scores.len()) as u32;
+                                for score in scores {
+                                    let candidate = batch
+                                        .get_mut(&score.digest)
+                                        .context("Unknown scored image")?;
+                                    candidate.item.score = Some(score);
+                                }
+                                batch.retain(|_, c| c.item.score.is_some());
+                            }
                         }
                     }
-                    ensure!(!permit.cancelled(), "Cancelled");
-                    ensure!(Instant::now() < budget.deadline, "Discovery timed out");
+                    for prepared in batch.into_values() {
+                        match self.publish(prepared, &catalog, || false)? {
+                            staging::PublishOutcome::Staged => {
+                                job.staged += 1;
+                                if job.message == "Starting" {
+                                    job.message.clear();
+                                }
+                            }
+                            staging::PublishOutcome::Duplicate => {
+                                job.skipped += 1;
+                            }
+                            staging::PublishOutcome::QueueFull => {
+                                queue_full = true;
+                                break;
+                            }
+                        }
+                    }
+                    if queue_full && abort.is_none() {
+                        job.message = staging::QUEUE_FULL.into();
+                        update(job);
+                        return Ok(());
+                    }
                     update(job);
+                    if let Some(fatal) = abort {
+                        return Err(fatal);
+                    }
                 }
                 self.check_run(permit, &budget, &entry, &provider)?;
                 update(job);

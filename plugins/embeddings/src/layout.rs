@@ -23,11 +23,16 @@ use crate::grid;
 use crate::manifold::Manifolds;
 use crate::manifold::{world_coordinates, Manifold};
 use crate::modality::{self, KindCounts, ModalityAligner, ModalityCalibration};
-use crate::panel::{suppress_legacy_controls, Axis, Backend, Controls, GridOrder, Note, SearchMode};
+use crate::panel::{
+    suppress_legacy_controls, Axis, Backend, Controls, GridOrder, Note, SearchMode,
+};
 use crate::spaces::{retain_recent_mixes, SpaceMix};
 use crate::store::{distinct_space, lock_cancellable, similarity, MediaKind, Space, Vector};
 use crate::{Embeddings, Runtime};
 
+#[cfg(unix)]
+#[path = "target.rs"]
+pub(crate) mod target;
 const CUBE_EXTENT: f64 = 12.0;
 pub(crate) const PCA_BOOTSTRAP: usize = 64;
 /// A basis is refitted once its cohort has grown by this factor, so a catalog
@@ -285,6 +290,18 @@ impl AxisCalibration {
 
 #[derive(Clone)]
 struct CachedEmbeddingFrame {
+    #[cfg(unix)]
+    aligner: Option<Arc<ModalityAligner>>,
+    #[cfg(unix)]
+    sampler: String,
+    #[cfg(unix)]
+    owned: Arc<Vec<(u64, Arc<Vector>, MediaKind)>>,
+    #[cfg(unix)]
+    image_calibration: [AxisCalibration; 3],
+    #[cfg(unix)]
+    nonlinear_native: std::collections::BTreeSet<u64>,
+    #[cfg(unix)]
+    native_search_active: bool,
     session: u64,
     frame_id: String,
     projection_seq: u64,
@@ -365,6 +382,8 @@ enum AxisInverseSpec {
 }
 
 /// The linear form `coord = factor * (normal · v - offset)` of an axis.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(unix, derive(serde::Serialize, serde::Deserialize))]
 struct LinearAxis {
     normal: Vec<f64>,
     offset: f64,
@@ -517,6 +536,10 @@ fn project(
     let mut kinds = BTreeMap::<u64, MediaKind>::new();
     #[cfg(unix)]
     let mut search_paths = BTreeMap::new();
+    #[cfg(unix)]
+    let image_space = runtime.daemon.offer().image_space();
+    #[cfg(unix)]
+    let mut owned = Vec::new();
     {
         let store = runtime.store.lock().unwrap();
         for id in &params.item_ids {
@@ -524,6 +547,10 @@ fn project(
             if let Some((item, vector)) = item.and_then(|item| Some((item, item.vector.as_ref()?)))
             {
                 kinds.insert(*id, item.kind);
+                #[cfg(unix)]
+                if image_space.as_ref() == Some(&vector.space) && !vector.is_zero() {
+                    owned.push((*id, vector.clone(), item.kind));
+                }
                 #[cfg(unix)]
                 if let Some(path) = &item.search_path {
                     search_paths.insert(*id, (path.clone(), item.request_id));
@@ -541,6 +568,8 @@ fn project(
             }
         }
     }
+    #[cfg(unix)]
+    owned.sort_unstable_by_key(|v| v.0);
     for group in groups.values_mut() {
         group.sort_unstable_by_key(|(id, _)| *id);
     }
@@ -1071,14 +1100,12 @@ fn project(
     let fallback_aligner =
         (controls.balance_media && active_aligner.is_none() && !manifold_only && fit.is_none())
             .then(|| ModalityAligner::fit(&raw_cohort, &kinds))
-            .flatten();
-    let effective_aligner = if controls.balance_media {
-        active_aligner
-            .map(Arc::as_ref)
-            .or(fallback_aligner.as_ref())
-    } else {
-        None
-    };
+            .flatten()
+            .map(Arc::new);
+    let active_aligner = active_aligner
+        .or(fallback_aligner.as_ref())
+        .filter(|_| controls.balance_media);
+    let effective_aligner = active_aligner.map(Arc::as_ref);
     let cohort: Cohort = match effective_aligner {
         Some(aligner) => aligner.apply_cohort(&raw_cohort, &kinds),
         None => raw_cohort.clone(),
@@ -1468,6 +1495,9 @@ fn project(
             group: None,
             coordinate_labels: coordinate_labels(continuous, &labels),
             mutable_position,
+            #[cfg(unix)]
+            semantic_target_eligible: can_project && target::eligible(&owned, *id),
+            #[cfg(not(unix))]
             semantic_target_eligible: false,
         });
     }
@@ -1502,6 +1532,12 @@ fn project(
             &poles,
             projected_items,
         );
+        #[cfg(unix)]
+        {
+            frame.aligner = active_aligner.cloned();
+            frame.owned = Arc::new(owned);
+            frame.cache_native_geometry(&calibration, native_poles);
+        }
         frame.manifold = manifold.clone();
         if let Some(grid_res) = &even_grid_result {
             frame.even_grid_bounds = Some((grid_res.half_extents, grid_res.step));
@@ -1563,10 +1599,28 @@ fn project(
     Ok(result)
 }
 
+#[cfg(unix)]
+impl CachedEmbeddingFrame {
+    fn cache_native_geometry(
+        &mut self,
+        calibration: &[ModalityCalibration; 3],
+        native: Option<NativePoles>,
+    ) {
+        // Only images can be seeds. Keep global calibration for generic
+        // unprojection, and the displayed image gain for a pinned target.
+        self.image_calibration = calibration.each_ref().map(|c| c.for_kind(MediaKind::Image));
+        if let Some(native) = native.filter(|p| !p.cosine) {
+            self.nonlinear_native = native.rows.into_keys().collect();
+        }
+    }
+}
+
 struct NativePoles {
     space: Space,
     rows: BTreeMap<u64, Vec<f32>>,
     missing_rows: usize,
+    #[cfg(unix)]
+    cosine: bool,
 }
 
 #[cfg(unix)]
@@ -1634,6 +1688,7 @@ impl NativePoles {
         Ok(Some(Self {
             space,
             missing_rows: cohort.len() - rows.len(),
+            cosine: response.scoring_mode == "cosine",
             rows,
         }))
     }
@@ -2679,6 +2734,18 @@ fn build_cached_embedding_frame(
         std::array::from_fn(|axis| labels[axis].clone().unwrap_or_else(|| "Unset".to_owned()));
 
     CachedEmbeddingFrame {
+        #[cfg(unix)]
+        aligner: None,
+        #[cfg(unix)]
+        sampler: controls.sampler.label().into(),
+        #[cfg(unix)]
+        owned: Arc::default(),
+        #[cfg(unix)]
+        image_calibration: calibration,
+        #[cfg(unix)]
+        nonlinear_native: Default::default(),
+        #[cfg(unix)]
+        native_search_active,
         session,
         frame_id,
         projection_seq,
@@ -4079,7 +4146,7 @@ mod tests {
         }
     }
 
-    fn make_8d_cohort() -> (Space, Cohort, Arc<Fitted>) {
+    pub(super) fn make_8d_cohort() -> (Space, Cohort, Arc<Fitted>) {
         let space = Space {
             id: "siglip-test".into(),
             dim: 8,

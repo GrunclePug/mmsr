@@ -65,6 +65,39 @@ pub trait HttpHandler: Send + Sync + 'static {
     fn handle(&self, ctx: &PluginContext, request: HttpRequest) -> Result<HttpResponse>;
 }
 
+pub trait SemanticTargetHandler: Send + Sync + 'static {
+    fn target_open(
+        &self,
+        ctx: &PluginContext,
+        cancel: &CancelToken,
+        params: TargetOpenParams,
+    ) -> Result<TargetSessionInfo>;
+    fn target_update_axes(
+        &self,
+        ctx: &PluginContext,
+        cancel: &CancelToken,
+        params: TargetUpdateAxes,
+    ) -> Result<TargetSessionInfo>;
+    fn target_set(
+        &self,
+        ctx: &PluginContext,
+        cancel: &CancelToken,
+        params: TargetSet,
+    ) -> Result<TargetStateSummary>;
+    fn target_score(
+        &self,
+        ctx: &PluginContext,
+        cancel: &CancelToken,
+        params: TargetScore,
+    ) -> Result<Vec<CandidateScore>>;
+    fn target_close(
+        &self,
+        ctx: &PluginContext,
+        cancel: &CancelToken,
+        params: TargetClose,
+    ) -> Result<()>;
+}
+
 pub trait CrawlerHandler: Send + Sync + 'static {
     fn schema(&self, ctx: &PluginContext, cancel: &CancelToken) -> Result<SourceSchema>;
     fn validate(

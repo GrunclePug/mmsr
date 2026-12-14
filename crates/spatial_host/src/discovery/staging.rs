@@ -182,7 +182,26 @@ fn webp_memory(bytes: &[u8], w: u64, h: u64) -> Result<(Option<usize>, u64)> {
     }
 }
 
-fn verify(bytes: &[u8], cancel: impl Fn() -> bool) -> Result<(u32, u32, &'static str, Vec<u8>)> {
+// Hash the already decoded image. The 9 × 8 luminance grid yields 64 horizontal comparisons.
+fn dhash(image: &image::DynamicImage) -> u64 {
+    let pixels = image.thumbnail_exact(9, 8).to_luma8();
+    pixels
+        .as_raw()
+        .as_chunks::<9>()
+        .0
+        .iter()
+        .flat_map(|row| row.windows(2))
+        .fold(0, |bits, p| (bits << 1) | u64::from(p[0] > p[1]))
+}
+type Verified = (u32, u32, &'static str, Vec<u8>, u64);
+fn verify(bytes: &[u8], cancel: impl Fn() -> bool) -> Result<Verified> {
+    verify_image(bytes, cancel, true)
+}
+pub(super) fn verify_image(
+    bytes: &[u8],
+    cancel: impl Fn() -> bool,
+    preview: bool,
+) -> Result<Verified> {
     ensure!(
         bytes.len() as u64 <= MAX_ORIGINAL_BYTES,
         "Original exceeds size limit"
@@ -237,15 +256,17 @@ fn verify(bytes: &[u8], cancel: impl Fn() -> bool) -> Result<(u32, u32, &'static
         "Image size mismatch or cancellation"
     );
     let mut thumb = Cursor::new(Vec::new());
-    decoded
-        .thumbnail(448, 448)
-        .to_rgb8()
-        .write_to(&mut thumb, ImageFormat::Jpeg)?;
-    ensure!(
-        thumb.get_ref().len() as u64 <= MAX_PREVIEW_BYTES,
-        "Thumbnail too large"
-    );
-    Ok((w, h, ext, thumb.into_inner()))
+    if preview {
+        decoded
+            .thumbnail(448, 448)
+            .to_rgb8()
+            .write_to(&mut thumb, ImageFormat::Jpeg)?;
+        ensure!(
+            thumb.get_ref().len() as u64 <= MAX_PREVIEW_BYTES,
+            "Thumbnail too large"
+        );
+    }
+    Ok((w, h, ext, thumb.into_inner(), dhash(&decoded)))
 }
 
 pub(super) fn sweep_transfers(data: &Path) -> Result<()> {
@@ -370,6 +391,15 @@ impl ReviewIndex {
             }
             for entry in dir.read_dir()? {
                 let path = entry?.path();
+                if kind == "pending"
+                    && path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|s| s.starts_with("scoring-"))
+                {
+                    let _ = fs::remove_file(&path);
+                    continue;
+                }
                 if path.extension().is_none_or(|s| s != "json") {
                     continue;
                 }
@@ -430,29 +460,83 @@ impl ReviewIndex {
         self.seen.insert(url_key(&item.source_url));
         self.pending.insert(item.digest.clone(), item);
     }
-    pub fn capacity(&self, extra: u64) -> Result<()> {
+    pub fn capacity_for(&self, extra_count: usize, extra_bytes: u64) -> Result<bool> {
         if let Some(error) = &self.error {
             anyhow::bail!("Discovery index unavailable: {error}")
         }
-        ensure!(
-            self.pending.len() < MAX_PENDING && self.bytes + extra <= MAX_STAGED_BYTES,
-            "Review queue full. Approve or reject images to continue."
-        );
+        Ok(
+            self.pending.len().saturating_add(extra_count) <= MAX_PENDING
+                && self.bytes.saturating_add(extra_bytes) <= MAX_STAGED_BYTES,
+        )
+    }
+    pub fn capacity(&self, extra: u64) -> Result<()> {
+        ensure!(self.capacity_for(1, extra)?, "{QUEUE_FULL}");
         Ok(())
     }
-    fn page(&self, cursor: &str, limit: usize) -> ReviewPage {
-        use std::ops::Bound::{Excluded, Unbounded};
-        let mut rows = self.pending.range::<str, _>((Excluded(cursor), Unbounded));
-        let items: Vec<_> = rows
-            .by_ref()
-            .take(limit.clamp(1, 100))
-            .map(|(_, item)| item.clone())
-            .collect();
-        let next_cursor = rows
-            .next()
-            .and_then(|_| items.last().map(|i| i.digest.clone()));
+    fn page(&self, cursor: &str, limit: usize, target: Option<&TargetRunRef>) -> ReviewPage {
+        let mut rows: Vec<_> = self.pending.values().collect();
+        let rank = |i: &ReviewItem| {
+            i.score
+                .as_ref()
+                .filter(|s| Some(&s.target) == target)
+                .map(|s| s.match_score)
+        };
+        let compare = |a: Option<f64>, b: Option<f64>| match (a, b) {
+            (Some(x), Some(y)) => y.total_cmp(&x),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            _ => std::cmp::Ordering::Equal,
+        };
+        rows.sort_by(|a, b| compare(rank(a), rank(b)).then_with(|| a.digest.cmp(&b.digest)));
+        // Carry both ordering keys so removing a reviewed item between pages
+        // does not restart pagination. Plain queues retain digest cursors.
+        // Reset pagination when the active target changes, including in
+        // the digest-only tail of a ranked queue.
+        let prefix = target
+            .map(|t| format!("{}:{}:", hex::encode(&t.target_id), t.revision))
+            .unwrap_or_default();
+        let cursor = if target.is_none() && cursor.contains(':') {
+            ""
+        } else {
+            cursor.strip_prefix(&prefix).unwrap_or_default()
+        };
+        let start = if cursor.is_empty() {
+            0
+        } else {
+            let (score, digest) = cursor
+                .split_once(':')
+                .map_or((None, cursor), |(score, id)| (score.parse().ok(), id));
+            rows.partition_point(|row| {
+                compare(rank(row), score)
+                    .then_with(|| row.digest.as_str().cmp(digest))
+                    .is_le()
+            })
+        };
+        let end = (start + limit.clamp(1, 100)).min(rows.len());
+        let items = rows[start..end].iter().copied().cloned().collect();
+        let next_cursor = (end < rows.len()).then(|| {
+            let last = rows[end - 1];
+            rank(last).map_or_else(
+                || format!("{prefix}{}", last.digest),
+                |score| format!("{prefix}{score}:{}", last.digest),
+            )
+        });
         ReviewPage { items, next_cursor }
     }
+}
+pub(super) const QUEUE_FULL: &str = "Review queue full. Approve or reject images to continue.";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PublishOutcome {
+    Staged,
+    Duplicate,
+    QueueFull,
+}
+
+pub(super) struct Prepared {
+    pub item: ReviewItem,
+    pub file: tempfile::NamedTempFile,
+    thumb: Vec<u8>,
 }
 impl Discovery {
     pub(super) fn seen(&self, url: &str) -> bool {
@@ -462,6 +546,7 @@ impl Discovery {
             .seen
             .contains(&url_key(url))
     }
+    #[cfg(test)]
     pub(super) fn stage(
         &self,
         bytes: &[u8],
@@ -469,24 +554,32 @@ impl Discovery {
         plugin: &str,
         cancel: impl Fn() -> bool,
     ) -> Result<bool> {
-        let id = digest(bytes);
-        let lock = self.candidate_lock(&id);
-        let _candidate = lock.lock().unwrap();
-        ensure!(!cancel(), "Cancelled");
-        {
-            let index = self.review_index.lock().unwrap();
-            index.capacity(bytes.len() as u64)?;
-            if self.pending(&id, "json").try_exists()?
-                || self.provenance(&id).try_exists()?
-                || index.rejected.contains(&id)
-            {
-                return Ok(false);
-            }
+        let catalog = CatalogHashes::default();
+        let Some(candidate) = self.prepare(bytes, url, plugin, &catalog, &cancel)? else {
+            return Ok(false);
+        };
+        match self.publish(candidate, &catalog, &cancel)? {
+            PublishOutcome::Staged => Ok(true),
+            PublishOutcome::Duplicate => Ok(false),
+            PublishOutcome::QueueFull => anyhow::bail!("{QUEUE_FULL}"),
         }
-        let (width, height, format, thumb) = verify(bytes, &cancel)?;
+    }
+    pub(super) fn prepare(
+        &self,
+        bytes: &[u8],
+        url: &str,
+        plugin: &str,
+        catalog: &CatalogHashes,
+        cancel: impl Fn() -> bool,
+    ) -> Result<Option<Prepared>> {
+        let id = digest(bytes);
+        if catalog.digests.contains(&id) || self.known(&id)? {
+            return Ok(None);
+        }
+        let (width, height, format, thumb, hash) = verify(bytes, &cancel)?;
         ensure!(!cancel(), "Cancelled");
         let item = ReviewItem {
-            digest: id.clone(),
+            digest: id,
             source_url: canonical(url),
             plugin_id: plugin.into(),
             width,
@@ -494,16 +587,59 @@ impl Discovery {
             format: format.into(),
             bytes: bytes.len() as u64,
             score: None,
+            dhash: Some(hash),
+            perceptual_duplicate: false,
         };
+        let dir = self.root.join("pending");
+        fs::create_dir_all(&dir)?;
+        let mut file = tempfile::Builder::new()
+            .prefix("scoring-")
+            .suffix(&format!(".{format}"))
+            .tempfile_in(dir)?;
+        file.write_all(bytes)?;
+        file.as_file().sync_all()?;
+        Ok(Some(Prepared { file, item, thumb }))
+    }
+    fn known(&self, id: &str) -> Result<bool> {
+        Ok(self.pending(id, "json").try_exists()?
+            || self.provenance(id).try_exists()?
+            || self.review_index.lock().unwrap().rejected.contains(id))
+    }
+    pub(super) fn publish(
+        &self,
+        candidate: Prepared,
+        catalog: &CatalogHashes,
+        cancel: impl Fn() -> bool,
+    ) -> Result<PublishOutcome> {
+        let Prepared {
+            file,
+            mut item,
+            thumb,
+        } = candidate;
+        let id = item.digest.clone();
+        let lock = self.candidate_lock(&id);
+        let _guard = lock.lock().unwrap();
+        if self.known(&id)? {
+            return Ok(PublishOutcome::Duplicate);
+        }
         let mut index = self.review_index.lock().unwrap();
-        index.capacity(item.bytes)?;
+        if !index.capacity_for(1, item.bytes)? {
+            return Ok(PublishOutcome::QueueFull);
+        }
         ensure!(!cancel(), "Cancelled");
-        let original = self.pending(&id, format);
+        item.perceptual_duplicate = item.dhash.is_some_and(|hash| {
+            catalog
+                .hashes
+                .iter()
+                .copied()
+                .chain(index.pending.values().filter_map(|i| i.dhash))
+                .any(|other| (other ^ hash).count_ones() <= 4)
+        });
+        let original = self.pending(&id, &item.format);
         let thumbnail = self.root.join("thumbnails").join(&id);
         let metadata = self.pending(&id, "json");
-        let result = atomic(&original, bytes)
-            .and_then(|_| atomic(&thumbnail, &thumb))
-            .and_then(|_| save(&metadata, &item));
+        file.persist(&original)?;
+        let result = atomic(&thumbnail, &thumb).and_then(|_| save(&metadata, &item));
         if result.is_ok() || metadata.try_exists()? {
             index.insert(item);
             self.pending.store(index.pending.len(), Ordering::Release);
@@ -511,7 +647,7 @@ impl Discovery {
             let _ = fs::remove_file(original);
             let _ = fs::remove_file(thumbnail);
         }
-        result.map(|()| true)
+        result.map(|()| PublishOutcome::Staged)
     }
     pub(super) fn pending(&self, id: &str, ext: &str) -> PathBuf {
         self.root.join("pending").join(format!("{id}.{ext}"))
@@ -552,13 +688,14 @@ impl Discovery {
         id: &str,
         cursor: &str,
         limit: usize,
+        target: Option<TargetRunRef>,
     ) -> Result<ReviewPage> {
         sessions.discovery_context(id)?;
         let index = self.review_index.lock().unwrap();
         if let Some(error) = &index.error {
             anyhow::bail!("Discovery index unavailable: {error}")
         }
-        Ok(index.page(cursor, limit))
+        Ok(index.page(cursor, limit, target.as_ref()))
     }
     pub fn thumbnail(&self, sessions: &Sessions, id: &str, digest: &str) -> Result<Vec<u8>> {
         sessions.discovery_context(id)?;
@@ -591,6 +728,7 @@ impl Discovery {
             let item = self.item(&req.digest)?;
             let mut file = File::options()
                 .create(true)
+                .truncate(false)
                 .read(true)
                 .write(true)
                 .open(self.root.join("rejected.jsonl"))?;
@@ -636,7 +774,7 @@ mod tests {
     fn discovery_only_complete_static_images() {
         for format in [ImageFormat::Png, ImageFormat::Jpeg, ImageFormat::WebP] {
             let mut bytes = encoded(format);
-            let (w, h, _, thumb) = verify(&bytes, || false).unwrap();
+            let (w, h, _, thumb, _) = verify(&bytes, || false).unwrap();
             assert_eq!((w, h), (32, 22));
             assert_eq!(image::guess_format(&thumb).unwrap(), ImageFormat::Jpeg);
             assert!(verify(&bytes, || true).is_err());
@@ -737,6 +875,79 @@ mod tests {
         assert_eq!(*DECODE.0.lock().unwrap(), 0);
     }
     #[test]
+    fn discovery_ranked_cursor_survives_removal_and_ties() {
+        let mut index = ReviewIndex::default();
+        for (digest, score) in [
+            ("c", Some(0.4)),
+            ("d", Some(0.9)),
+            ("b", Some(0.4)),
+            ("a", None),
+        ] {
+            index.insert(ReviewItem {
+                digest: digest.into(),
+                source_url: digest.into(),
+                plugin_id: "test".into(),
+                format: "jpg".into(),
+                width: 1,
+                height: 1,
+                bytes: 1,
+                score: score.map(|match_score| CandidateScore {
+                    match_score,
+                    ..Default::default()
+                }),
+                dhash: None,
+                perceptual_duplicate: false,
+            });
+        }
+        let active = TargetRunRef::default();
+        let first = index.page("", 2, Some(&active));
+        assert_eq!(first.items[0].digest, "d");
+        assert_eq!(first.items[1].digest, "b");
+        index.pending.remove("b");
+        let second = index.page(&first.next_cursor.unwrap(), 2, Some(&active));
+        assert_eq!(second.items[0].digest, "c");
+        assert_eq!(second.items[1].digest, "a");
+        let rev2 = TargetRunRef {
+            target_id: "current".into(),
+            revision: 2,
+        };
+        let mut other = rev2.clone();
+        other.target_id = "other".into();
+        let mut rev1 = rev2.clone();
+        rev1.revision = 1;
+        for (id, target, score) in [
+            ("c", rev2.clone(), 0.1),
+            ("d", rev1.clone(), 0.99),
+            ("e", other, 1.),
+        ] {
+            let mut item = index.pending["c"].clone();
+            item.digest = id.into();
+            item.score = Some(CandidateScore {
+                target,
+                match_score: score,
+                ..Default::default()
+            });
+            index.pending.insert(id.into(), item);
+        }
+        let first = index.page("", 1, Some(&rev2));
+        assert_eq!(first.items[0].digest, "c");
+        let cursor = first.next_cursor.unwrap();
+        let tail = index.page(&cursor, 2, Some(&rev2));
+        assert_eq!(
+            tail.items
+                .iter()
+                .map(|i| i.digest.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "d"]
+        );
+        assert_eq!(
+            index.page(&tail.next_cursor.unwrap(), 1, Some(&rev2)).items[0].digest,
+            "e"
+        );
+        assert_eq!(index.page(&cursor, 1, Some(&rev1)).items[0].digest, "d");
+        assert_eq!(index.page(&cursor, 1, None).items[0].digest, "a");
+    }
+    #[test]
     fn discovery_index_restores_urls_torn_log_and_bounded_pages() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
@@ -762,6 +973,8 @@ mod tests {
                 height: 1,
                 bytes: 1,
                 score: None,
+                dhash: None,
+                perceptual_duplicate: false,
             };
             let path = root.join(kind).join(format!("{id}.json"));
             if kind == "pending" {
@@ -770,7 +983,10 @@ mod tests {
                 save(&path, &serde_json::json!({"item":item})).unwrap()
             }
         }
+        let orphan = root.join("pending/scoring-orphan.png");
+        fs::write(&orphan, b"abandoned").unwrap();
         let mut index = ReviewIndex::load(root);
+        assert!(!orphan.exists());
         assert!(index.error.is_none());
         assert_eq!(fs::read_to_string(&log).unwrap(), format!("{line}\n"));
         for path in ["b", "c", "d", "rejected"] {
@@ -779,9 +995,9 @@ mod tests {
                 .contains(&url_key(&format!("https://example.org/{path}"))));
         }
         fs::remove_dir_all(root.join("pending")).unwrap();
-        let page = index.page("", 1);
+        let page = index.page("", 1, None);
         assert_eq!(page.items[0].digest, "b".repeat(64));
-        let second = index.page(&page.next_cursor.unwrap(), 1);
+        let second = index.page(&page.next_cursor.unwrap(), 1, None);
         assert_eq!(second.items[0].digest, "c".repeat(64));
         assert!(second.next_cursor.is_none());
         index.bytes = MAX_STAGED_BYTES;

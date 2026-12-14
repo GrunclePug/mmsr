@@ -110,6 +110,7 @@ mod sources_client;
 mod sources_store;
 mod splat;
 mod stream_relay;
+mod target_viewport;
 mod trajectories;
 mod video_controls;
 mod video_stream;
@@ -736,12 +737,17 @@ fn main() -> Result<()> {
         .init_resource::<sources_client::SourcesClientTask>()
         .init_resource::<spatial_viewer_ui::discovery_panel::Panel>()
         .init_resource::<discovery_client::Client>()
+        .init_resource::<discovery_client::TargetClient>()
+        .init_resource::<target_viewport::Viewport>()
         .init_resource::<discovery_previews::Loader>()
         .add_systems(
             Update,
             (
                 spatial_viewer_ui::discovery_panel::shortcuts,
                 discovery_client::drive,
+                spatial_viewer_ui::discovery_panel::sliders,
+                target_viewport::drive,
+                discovery_client::drive_target,
                 discovery_previews::drive,
                 spatial_viewer_ui::discovery_panel::fit_thumbnail,
                 spatial_viewer_ui::discovery_panel::display,

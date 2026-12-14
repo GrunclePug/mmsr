@@ -1,9 +1,14 @@
 //! Host-owned discovery. Providers own configuration and acquisition. Only
 //! verified, content-addressed originals enter the review queue.
 mod approval;
+mod fingerprints;
 mod jobs;
+use fingerprints::CatalogHashes;
+pub(crate) use fingerprints::Fingerprints;
 mod pools;
 mod staging;
+mod targets;
+pub(crate) use targets::CatalogInfo;
 
 use crate::{
     fs_watch,
@@ -74,6 +79,7 @@ pub(crate) struct Discovery {
     review_index: Mutex<staging::ReviewIndex>,
     pools: Mutex<()>,
     runs: Mutex<jobs::Runs>,
+    targets: Mutex<BTreeMap<String, BTreeMap<String, Arc<targets::Handle>>>>,
 }
 impl Discovery {
     pub fn new(state: &Path, supervisor: Supervisor, scheduler: Scheduler) -> Self {
@@ -96,6 +102,7 @@ impl Discovery {
             review_index: Mutex::new(index),
             pools: Mutex::new(()),
             runs: Mutex::default(),
+            targets: Default::default(),
         }
     }
     fn candidate_lock(&self, id: &str) -> Arc<Mutex<()>> {

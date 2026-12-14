@@ -102,6 +102,7 @@ pub(crate) fn is_modality_outgrown(
 
 /// Frozen per-kind mean/spread shift toward the reference modality.
 #[derive(Clone, Debug)]
+#[cfg_attr(unix, derive(serde::Serialize, serde::Deserialize))]
 struct KindTransform {
     mu_k: Vec<f64>,
     mean_shrink: f64,
@@ -111,6 +112,7 @@ struct KindTransform {
 /// Frozen cross-modal vector alignment fitted once on a cohort and reused across
 /// additions, filters, and out-of-sample placement so immutable items never drift.
 #[derive(Clone, Debug)]
+#[cfg_attr(unix, derive(serde::Serialize, serde::Deserialize))]
 pub(crate) struct ModalityAligner {
     dim: usize,
     ref_kind: MediaKind,
@@ -119,6 +121,19 @@ pub(crate) struct ModalityAligner {
 }
 
 impl ModalityAligner {
+    #[cfg(unix)]
+    pub(crate) fn valid_for(&self, dim: usize) -> bool {
+        let valid = |v: &[f64]| v.len() == dim && v.iter().all(|x| x.is_finite() && x.abs() <= 1.);
+        self.dim == dim
+            && valid(&self.mu_ref)
+            && self.transforms.iter().all(|(kind, t)| {
+                *kind != self.ref_kind
+                    && valid(&t.mu_k)
+                    && (0.0..=1.).contains(&t.mean_shrink)
+                    && (MODALITY_ALIGN_SCALE_MIN..=MODALITY_ALIGN_SCALE_MAX).contains(&t.scale)
+            })
+    }
+
     /// Fits a frozen alignment transform from `(item_id, raw_vector)` pairs and
     /// their media kinds, matching `media-index`'s `align_modality_vectors`.
     /// Returns `None` when the cohort is single-modality or no minority kind

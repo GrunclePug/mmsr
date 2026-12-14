@@ -1,12 +1,25 @@
 //! The same pause overlay and schema form serve both source management and
 //! discovery. Job and candidate state belongs to the host.
 use super::*;
+mod target;
+use target::Section;
+pub use target::{sliders, Editor, Slider, TargetView};
+
 use crate::menu_style::MenuText;
 use spatial_api::{DiscoveryOffer, DiscoveryPreview, DiscoveryState, ReviewItem};
 use std::collections::BTreeSet;
 const ROWS: usize = 6;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
+    Add,
+    Delete(usize),
+    Pole(usize),
+    Review,
+    Neighbors,
+    Switch,
+    Sampler,
+    Retry,
+    EditTarget,
     Open,
     Pool(usize),
     Remove(usize),
@@ -23,6 +36,13 @@ pub enum Action {
 }
 #[derive(Component)]
 pub enum Label {
+    Target,
+    Value(Slider),
+    Row(usize),
+    Pole(usize),
+    Neighbors,
+    Switch,
+    Sampler,
     Open,
     Pool(usize),
     Query,
@@ -83,6 +103,7 @@ fn visible(images: &ReviewVisibility) -> bool {
 }
 #[derive(Resource, Default)]
 pub struct Panel {
+    pub target: Option<Editor>,
     pub offer: DiscoveryOffer,
     pub pending: usize,
     pub state: Option<DiscoveryState>,
@@ -169,7 +190,28 @@ impl Panel {
         if action == Action::Open {
             return self.available();
         }
-        if self.busy {
+        if matches!(
+            action,
+            Action::Add
+                | Action::Delete(_)
+                | Action::Pole(_)
+                | Action::Review
+                | Action::EditTarget
+                | Action::Neighbors
+                | Action::Sampler
+                | Action::Switch
+                | Action::Retry
+        ) {
+            return self
+                .target
+                .as_ref()
+                .is_some_and(|t| target::enabled(t, action));
+        }
+        if self.busy
+            || (matches!(action, Action::Preview | Action::Start)
+                && self.target.is_some()
+                && self.target_ref().is_none())
+        {
             return false;
         }
         match action {
@@ -257,6 +299,17 @@ impl Panel {
 
     fn label(&self, label: &Label) -> String {
         match label {
+            Label::Sampler
+            | Label::Target
+            | Label::Neighbors
+            | Label::Value(_)
+            | Label::Row(_)
+            | Label::Pole(_)
+            | Label::Switch => self
+                .target
+                .as_ref()
+                .map(|t| target::label(t, label))
+                .unwrap_or_default(),
             Label::Open if self.pending > 0 => format!("Discover images…  ({})", self.pending),
             Label::Open => "Discover images…".into(),
             Label::Pool(i) => self
@@ -283,6 +336,9 @@ impl Panel {
                 format!("Search for    {query}")
             }
             Label::Preview => self.preview_text(),
+            Label::Status if self.target.is_some() && !self.offer.semantic_target => {
+                "Target provider unavailable. Waiting to reconnect…".into()
+            }
             Label::Status => self.status.clone(),
             Label::Job => self.job_text(),
             Label::Destination => format!(
@@ -303,16 +359,7 @@ impl Panel {
             Label::Item => self
                 .item
                 .as_ref()
-                .map(|i| {
-                    format!(
-                        "{} × {}   {}   {:.2} MiB\n{}",
-                        i.width,
-                        i.height,
-                        i.format.to_ascii_uppercase(),
-                        i.bytes as f64 / 1048576.,
-                        ellipsize(&i.source_url, 40)
-                    )
-                })
+                .map(|item| review_text(item, self.target_ref().as_ref()))
                 .unwrap_or_else(|| {
                     if self.pending == 0 {
                         "No images waiting for review.".into()
@@ -325,6 +372,63 @@ impl Panel {
         }
     }
 }
+fn review_text(item: &ReviewItem, active: Option<&spatial_api::TargetRunRef>) -> String {
+    let Some(score) = &item.score else {
+        let source = if item.perceptual_duplicate {
+            "Near duplicate · dHash".into()
+        } else {
+            ellipsize(&item.source_url, 40)
+        };
+        return format!(
+            "{} × {}   {}   {:.2} MiB\n{source}",
+            item.width,
+            item.height,
+            item.format.to_ascii_uppercase(),
+            item.bytes as f64 / 1048576.
+        );
+    };
+    let drift = if score
+        .match_floor
+        .is_some_and(|floor| score.match_score < floor)
+        || score.target_drift > std::f64::consts::FRAC_PI_2
+    {
+        " · Target drift"
+    } else {
+        ""
+    };
+    let mut warnings = Vec::new();
+    if item.perceptual_duplicate {
+        warnings.push("dHash".to_owned());
+    }
+    if let Some(cosine) = score.near_duplicate_cosine {
+        warnings.push(format!("cosine {cosine:.3}"));
+    }
+    let note = if warnings.is_empty() {
+        ellipsize(&item.source_url, 38)
+    } else {
+        format!("Near duplicate · {}", warnings.join(" + "))
+    };
+    if Some(&score.target) != active {
+        let context = if active.is_some_and(|t| {
+            t.target_id == score.target.target_id && t.revision > score.target.revision
+        }) {
+            "earlier target"
+        } else {
+            "another target"
+        };
+        return format!(
+            "Scored for {context} (rev {})\n{note}",
+            score.target.revision
+        );
+    }
+    format!(
+        "Why this one · Match {:.1}%{drift}\n{:+.1} pp vs seed · Movement {:+.2}\n{note}",
+        score.match_score * 100.,
+        score.delta * 100.,
+        score.movement
+    )
+}
+
 fn ellipsize(url: &str, limit: usize) -> String {
     match url.char_indices().nth(limit) {
         Some((offset, _)) => format!("{}…", &url[..offset]),
@@ -352,7 +456,7 @@ fn line(parent: &mut ChildSpawnerCommands, l: Label) {
         Node {
             width: Val::Percent(100.),
             max_height: match l {
-                Label::Item => Val::Px(54.),
+                Label::Item => Val::Px(64.),
                 Label::Status => Val::Px(36.),
                 _ => Val::Auto,
             },
@@ -390,14 +494,17 @@ pub(crate) fn spawn(overlay: &mut ChildSpawnerCommands) {
                 ..default()
             })
             .with_children(|cols| {
+                target::spawn(cols);
                 cols.spawn(Node {
                     width: Val::Percent(48.),
                     min_width: Val::Px(0.),
                     flex_direction: FlexDirection::Column,
                     ..default()
                 })
+                .insert(Section::Review)
                 .with_children(|column| {
                     spawn_menu_body(column, PauseScreen::Discover, |body| {
+                        spawn_menu_key(body, ViewerUiButton::Discover(EditTarget), "Edit target");
                         spawn_tray(body, Some("Discovery pools")).with_children(|tray| {
                             for i in 0..ROWS {
                                 tray.spawn((
@@ -464,10 +571,13 @@ pub(crate) fn spawn(overlay: &mut ChildSpawnerCommands) {
                     })
                 });
                 let mut review = spawn_source_tray(cols, "Review");
-                review.entry::<Node>().and_modify(|mut node| {
-                    node.min_width = Val::Px(0.);
-                    node.overflow = Overflow::clip();
-                });
+                review
+                    .insert(Section::Review)
+                    .entry::<Node>()
+                    .and_modify(|mut node| {
+                        node.min_width = Val::Px(0.);
+                        node.overflow = Overflow::clip();
+                    });
                 review.with_children(|tray| {
                     tray.spawn((
                         PreviewFrame,
@@ -548,10 +658,26 @@ pub fn input(
         return;
     }
     if !pause.discovering() {
-        if entry.editing() == Some(TextEntryTarget::DiscoveryQuery) {
+        if matches!(
+            entry.editing(),
+            Some(TextEntryTarget::DiscoveryQuery | TextEntryTarget::TargetPole(_))
+        ) {
             entry.cancel()
         }
         return;
+    }
+    if let Some(TextEntryTarget::TargetPole(i)) = entry.editing() {
+        if let (Some(t), Some(value)) = (
+            &mut panel.target,
+            entry.text(TextEntryTarget::TargetPole(i)),
+        ) {
+            if value != t.axes.poles()[i] {
+                *t.axes.pole_mut(i) = value.to_owned();
+                t.edited_at = Some(std::time::Instant::now());
+                t.error = None;
+                panel.preview = None;
+            }
+        }
     }
     if let Some(q) = entry.text(TextEntryTarget::DiscoveryQuery) {
         if q != panel.query {
@@ -559,7 +685,12 @@ pub fn input(
             panel.preview = None
         }
     }
-    if !entry.is_active() && !combo.is_open() && !controls.input_focused() && pressed.is_none() {
+    if !panel.targeting()
+        && !entry.is_active()
+        && !combo.is_open()
+        && !controls.input_focused()
+        && pressed.is_none()
+    {
         pressed = SHORTCUTS.into_iter().find_map(|(binding, action, _)| {
             (keyboard.just_pressed(binding)
                 && (!matches!(action, Action::Approve | Action::Reject) || visible(&images)))
@@ -570,6 +701,15 @@ pub fn input(
         return;
     };
     match action {
+        Action::Add
+        | Action::Delete(_)
+        | Action::Pole(_)
+        | Action::Review
+        | Action::EditTarget
+        | Action::Sampler
+        | Action::Switch
+        | Action::Retry
+        | Action::Neighbors => target::input(&mut panel, &mut entry, action),
         Action::Query => entry.begin(TextEntryTarget::DiscoveryQuery, &panel.query),
         Action::Destination => {
             let folders = &panel.state.as_ref().unwrap().destinations;
@@ -607,14 +747,24 @@ pub fn shortcuts(bindings: Res<ControlBindings>, mut labels: Query<(&mut Text, R
         }
     }
 }
+type Sections<'w, 's> = Query<
+    'w,
+    's,
+    (&'static mut Node, &'static Section),
+    (Without<ViewerUiButton>, Without<PoolLine>),
+>;
 pub fn display(
     panel: Res<Panel>,
     mut keys: Query<(&mut Node, &mut HudKey, &ViewerUiButton)>,
     mut labels: Query<(&mut Text, &Label)>,
     mut rows: Query<(&mut Node, &PoolLine), Without<ViewerUiButton>>,
+    mut sections: Sections,
 ) {
     if !panel.is_changed() {
         return;
+    }
+    for (mut node, section) in &mut sections {
+        node.display = display_if(target::show(section, &panel));
     }
     for (mut node, row) in &mut rows {
         node.display = display_if(panel.pool(row.0).is_some());
@@ -625,6 +775,31 @@ pub fn display(
         };
         key.disabled = !panel.enabled(action);
         match action {
+            Action::EditTarget => {
+                node.display = display_if(panel.target.is_some() && panel.can_target(true))
+            }
+            Action::Sampler => {
+                node.display = display_if(
+                    panel
+                        .target
+                        .as_ref()
+                        .and_then(|t| t.info.as_ref())
+                        .and_then(|info| info.recipe.frames.first())
+                        .is_some_and(|a| a.sampler != "PCA"),
+                )
+            }
+            Action::Retry => {
+                node.display = display_if(panel.target.as_ref().is_some_and(|t| t.error.is_some()))
+            }
+            Action::Switch => {
+                node.display = display_if(
+                    panel
+                        .target
+                        .as_ref()
+                        .and_then(|t| t.info.as_ref())
+                        .is_some_and(|i| i.switch_to_image_space.is_some()),
+                )
+            }
             Action::Open => node.display = display_if(panel.available()),
             Action::Remove(i) => {
                 node.display = display_if(panel.pool(i).is_some_and(|r| !r.from_catalog))
@@ -657,6 +832,103 @@ mod tests {
         ));
         assert!(!on_screen(Rect::new(0., 2560., 200., 2760.), screen, None));
         assert!(!on_screen(Rect::default(), screen, None));
+    }
+    #[test]
+    fn discovery_score_context_tracks_id_and_revision() {
+        let mut item = review_fixture();
+        let mut t = spatial_api::TargetRunRef {
+            target_id: "A".into(),
+            revision: 1,
+        };
+        item.score = Some(spatial_api::CandidateScore {
+            target: t.clone(),
+            target_drift: 2.,
+            ..default()
+        });
+        assert!(review_text(&item, Some(&t)).contains("Target drift"));
+        t.revision = 2;
+        let label = review_text(&item, Some(&t));
+        assert!(
+            label.contains("earlier target (rev 1)")
+                && !label.contains("Match")
+                && !label.contains("drift")
+        );
+        t.target_id = "B".into();
+        assert!(review_text(&item, Some(&t)).contains("another target (rev 1)"));
+    }
+    #[test]
+    fn discovery_keyboard_without_thumbnail() {
+        let mut app = App::new();
+        app.init_resource::<Panel>()
+            .init_resource::<PauseMenuState>()
+            .init_resource::<TextEntry>()
+            .init_resource::<ControlPanelState>()
+            .init_resource::<MenuCombobox>()
+            .init_resource::<ControlBindings>()
+            .init_resource::<ControlInputState>()
+            .init_resource::<TypingFocus>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .add_systems(Update, input);
+        app.world_mut()
+            .resource_mut::<PauseMenuState>()
+            .open_discovery();
+        app.world_mut()
+            .resource_mut::<Panel>()
+            .skipped
+            .push("last".into());
+        for (binding, expected) in [
+            (crate::Action::DiscoveryUndo, Some(Action::Undo)),
+            (crate::Action::DiscoverySkip, Some(Action::Skip)),
+            (crate::Action::DiscoveryApprove, None),
+            (crate::Action::DiscoveryReject, None),
+        ] {
+            let w = app.world_mut();
+            let crate::Input::Key(key) = w
+                .resource::<ControlBindings>()
+                .chords(binding)
+                .next()
+                .unwrap()
+                .input
+            else {
+                panic!("Expected a keyboard shortcut")
+            };
+            let mut keys = w.resource_mut::<ButtonInput<KeyCode>>();
+            keys.reset_all();
+            keys.press(key);
+            if binding != crate::Action::DiscoveryUndo {
+                let mut p = w.resource_mut::<Panel>();
+                p.item = Some(review_fixture());
+                p.shown = Some("a".into());
+                p.destination = Some("dest".into());
+                p.state = Some(DiscoveryState {
+                    revision: 0,
+                    pools: vec![],
+                    jobs: vec![],
+                    destinations: vec!["dest".into()],
+                });
+                assert!(p.enabled(Action::Approve) && p.enabled(Action::Reject));
+            }
+            app.update();
+            assert_eq!(
+                app.world_mut().resource_mut::<Panel>().action.take(),
+                expected
+            );
+        }
+    }
+    fn review_fixture() -> ReviewItem {
+        ReviewItem {
+            digest: "a".into(),
+            source_url: String::new(),
+            plugin_id: "p".into(),
+            width: 10,
+            height: 10,
+            bytes: 100,
+            format: "png".into(),
+            score: None,
+            dhash: None,
+            perceptual_duplicate: false,
+        }
     }
     #[test]
     fn discovery_skipped_label_keeps_undo_available() {
@@ -706,6 +978,11 @@ mod tests {
             }],
         });
         assert!(panel.enabled(Action::Start));
+        panel.selected.insert("p".into());
+        panel.target = Some(Editor::new("seed".into()));
+        assert!(!panel.enabled(Action::Start));
+        assert!(!panel.enabled(Action::Preview));
+        assert!(panel.label(&Label::Status).contains("unavailable"));
         assert!(panel.label(&Label::Open).contains('3'));
         app.update();
         assert_eq!(entry(app.world_mut()), Display::Flex);

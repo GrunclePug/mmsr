@@ -336,6 +336,7 @@ fn discovery_review_and_actions_stay_visible_with_thirty_urls() {
             crate::PauseScreen::Discover
         );
         let mut panel = world.resource_mut::<Panel>();
+        panel.open_target("a".into());
         panel.preview = Some(spatial_api::DiscoveryPreview {
             preview_id: "preview".into(),
             pools: vec![spatial_api::PoolPreview {
@@ -354,7 +355,32 @@ fn discovery_review_and_actions_stay_visible_with_thirty_urls() {
             height: 600,
             format: "jpg".into(),
             bytes: 100,
-            score: None,
+            score: Some(spatial_api::CandidateScore {
+                match_score: 0.67,
+                delta: 0.11,
+                match_floor: Some(0.72),
+                near_duplicate_cosine: Some(0.999),
+                ..default()
+            }),
+            dhash: Some(0),
+            perceptual_duplicate: true,
+        });
+        panel.offer.semantic_target = true;
+        panel.offer.crawlers.push(spatial_api::CrawlerOffer {
+            generation: (1, 1),
+            plugin_id: "p".into(),
+            label: "Gallery".into(),
+        });
+        let editor = panel.target.as_mut().unwrap();
+        editor.visible = false;
+        editor.info = Some(default());
+        editor.summary = Some(spatial_api::TargetStateSummary {
+            recipe: spatial_api::TargetRecipe {
+                force: editor.force,
+                directions: editor.rows.clone(),
+                ..default()
+            },
+            ..default()
         });
         panel.shown = Some("a".into());
         let image = world
@@ -412,9 +438,19 @@ fn discovery_review_and_actions_stay_visible_with_thirty_urls() {
                     assert!(text.ends_with("+25 more"));
                 }
                 Label::Item => {
+                    for word in [
+                        "Why this one",
+                        "Target drift",
+                        "Near duplicate",
+                        "dHash",
+                        "cosine",
+                    ] {
+                        assert!(text.contains(word));
+                    }
                     let r = rect(world, entity);
                     assert!(
                         r.width() > 0.
+                            && info.size.y <= r.height() + 0.5
                             && info.size.x <= r.width() + 0.5
                             && r.intersect(viewport) == r,
                         "{size}: {r:?}, {:?}",
@@ -909,5 +945,65 @@ fn mark_drawn(mut nodes: Query<(&Visibility, &mut InheritedVisibility), With<Nod
             InheritedVisibility::VISIBLE
         };
         inherited.set_if_neq(next);
+    }
+}
+
+#[test]
+fn discovery_target_workspace_fits_large_and_small_windows() {
+    use crate::discovery_panel::{self as discover, Action, Panel, TargetView};
+    for size in [UVec2::new(1920, 1080), UVec2::new(960, 540)] {
+        let mut app = layout_app(size);
+        app.init_resource::<Panel>()
+            .add_systems(Update, (discover::display, mark_drawn));
+        let w = app.world_mut();
+        w.resource_mut::<PauseMenuState>().open_discovery();
+        let mut panel = w.resource_mut::<Panel>();
+        panel.offer.semantic_target = true;
+        panel.offer.crawlers.push(spatial_api::CrawlerOffer {
+            generation: (1, 1),
+            plugin_id: "gallery".into(),
+            label: "Photos".into(),
+        });
+        panel.open_target("seed".into());
+        let t = panel.target.as_mut().unwrap();
+        t.info = Some(spatial_api::TargetSessionInfo {
+            frame_revision: 1,
+            space_label: "Images".into(),
+            ..default()
+        });
+        t.summary = Some(spatial_api::TargetStateSummary {
+            match_floor: Some(0.81),
+            ..default()
+        });
+        show(&mut app, ViewerUiPanel::Discover);
+        let w = app.world_mut();
+        let screen = Rect::from_corners(
+            Vec2::ZERO,
+            Vec2::new(size.x as f32, hud_dock_rect(size.as_vec2()).min.y),
+        );
+        let view = w
+            .query_filtered::<Entity, With<TargetView>>()
+            .single(w)
+            .unwrap();
+        let bounds = rect(w, view);
+        assert!(
+            bounds.height() > 90. && bounds.width() > 240. && bounds.intersect(screen) == bounds,
+            "{size}: {bounds:?}"
+        );
+        let mut visible = 0;
+        for (entity, button) in w.query::<(Entity, &ViewerUiButton)>().iter(w) {
+            if matches!(
+                button,
+                ViewerUiButton::Discover(Action::Add | Action::Review | Action::Neighbors)
+            ) {
+                let r = rect(w, entity);
+                assert!(
+                    r.height() >= MIN_KEY_HEIGHT && r.intersect(screen) == r,
+                    "{size}: {r:?}"
+                );
+                visible += 1;
+            }
+        }
+        assert_eq!(visible, 3);
     }
 }

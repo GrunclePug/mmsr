@@ -10,6 +10,8 @@ mod exemplar;
 mod fitting;
 mod grid;
 mod layout;
+#[cfg(unix)]
+pub use layout::target::TargetOwner;
 #[cfg_attr(not(unix), allow(dead_code))]
 mod manifold;
 mod modality;
@@ -150,6 +152,8 @@ struct Runtime {
     store: Mutex<store::Store>,
     layout: Mutex<layout::LayoutState>,
     #[cfg(unix)]
+    targets: layout::target::Targets,
+    #[cfg(unix)]
     daemon: Arc<client::Daemon>,
     #[cfg(unix)]
     blends: Mutex<spaces::BlendCache>,
@@ -173,6 +177,8 @@ impl Runtime {
             config,
             store: Mutex::default(),
             layout: Mutex::default(),
+            #[cfg(unix)]
+            targets: Default::default(),
             #[cfg(unix)]
             blends: Mutex::default(),
             #[cfg(unix)]
@@ -229,6 +235,10 @@ impl PluginLifecycle for Embeddings {
             let mut current = self.0.lock().unwrap();
             if params.config_rev >= current.config_rev {
                 let (config, mode) = Config::read(&params.settings)?;
+                #[cfg(unix)]
+                if !current.daemon_started && !ctx.data_dir().as_os_str().is_empty() {
+                    layout::target::sweep(ctx.data_dir())?;
+                }
                 if current.daemon_started && current.runtime.config == config {
                     *current.runtime.axis_apply_mode.lock().unwrap() = mode;
                     current.config_rev = params.config_rev;
@@ -327,10 +337,13 @@ pub fn server() -> PluginServer {
         runtime: Arc::new(runtime),
         daemon_started: false,
     })));
-    PluginServer::new(plugin.clone())
+    let server = PluginServer::new(plugin.clone())
         .with_enricher(plugin.clone())
         .with_layout(plugin.clone())
-        .with_action(plugin)
+        .with_action(plugin.clone());
+    #[cfg(unix)]
+    let server = server.with_semantic_target(plugin);
+    server
 }
 
 #[cfg(all(test, unix))]

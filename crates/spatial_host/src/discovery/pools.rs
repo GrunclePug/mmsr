@@ -121,7 +121,9 @@ impl Discovery {
         self.state(sessions, &req.session_id)
     }
     pub fn preview(&self, sessions: &Sessions, mut run: DiscoveryRun) -> Result<DiscoveryPreview> {
-        ensure!(run.target.is_none(), "Semantic targets are unavailable");
+        if let Some(target) = &run.target {
+            self.lease(&run.session_id, target)?;
+        }
         run.query = run.query.trim().to_owned();
         let state = self.state(sessions, &run.session_id)?;
         let providers = self.providers()?;
