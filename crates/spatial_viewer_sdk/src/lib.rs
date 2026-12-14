@@ -103,3 +103,6 @@ macro_rules! export_viewer_plugin {
         };
     };
 }
+
+#[cfg(feature = "morph")]
+pub mod morph;

@@ -33,6 +33,7 @@ dlss_wgpu = { version = "2", optional = true }
 futures-lite = "2"
 spatial_api = { path = "../spatial_api" }
 spatial_geometry = { path = "../spatial_geometry" }
+spatial_morph = { path = "../spatial_morph" }
 spatial_splat = { path = "../spatial_splat" }
 spatial_viewer_sandbox = { path = "../spatial_viewer_sandbox" }
 spatial_viewer_ui = { path = "../spatial_viewer_ui" }

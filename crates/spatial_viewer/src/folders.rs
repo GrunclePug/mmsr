@@ -55,8 +55,11 @@ use crate::image_loading::{
     billboard_rotation, BillboardPoint, BillboardSurfaceAssets, BillboardWorldSize,
     ImageLoadingState, MediaBillboard,
 };
+use crate::image_morph::ImageMorph;
 use crate::live_windows::WindowArrangement;
-use crate::manual_spacing::{cursor_world_ray, nearest_billboard_hit, SelectionState};
+use crate::manual_spacing::{
+    cursor_world_ray, nearest_picture_hit, ImagePointIndex, SelectionState,
+};
 use crate::point_cloud::PointCloud;
 use crate::{ExplorerScene, FlyCamera};
 
@@ -1755,7 +1758,7 @@ pub(crate) fn apply_folder_commands(
     mut text_entry: ResMut<TextEntry>,
     mut history: ResMut<ArrangementHistory>,
     mut windows: ResMut<WindowArrangement>,
-    loading: Res<ImageLoadingState>,
+    index: Res<ImagePointIndex>,
     scene: Res<ExplorerScene>,
     task: Res<CatalogLoadTask>,
     mut folder_view: ResMut<FolderViewState>,
@@ -1773,7 +1776,8 @@ pub(crate) fn apply_folder_commands(
                 let images: Vec<(usize, Vec3)> = image_ids
                     .into_iter()
                     .filter_map(|image_id| {
-                        Some((image_id, loading.loaded_point(image_id)?.position))
+                        let point = scene.image_points.get(index.get(image_id)?)?;
+                        Some((image_id, point.position))
                     })
                     .collect();
                 if images.is_empty() {
@@ -2176,7 +2180,11 @@ pub(crate) fn animate_billboards(
 
 /// Re-faces a billboard the facing system would miss: it only works while
 /// the camera moves, and these billboards move while the camera holds still.
-fn face_camera(transform: &mut Transform, camera: &Transform, facing: &BillboardFacingSettings) {
+pub(crate) fn face_camera(
+    transform: &mut Transform,
+    camera: &Transform,
+    facing: &BillboardFacingSettings,
+) {
     let to_camera = camera.translation - transform.translation;
     if to_camera.length_squared() > f32::EPSILON {
         transform.rotation = billboard_rotation(
@@ -2289,6 +2297,7 @@ pub(crate) fn update_billboard_hover(
     mut commands: Commands,
     mut hover: ResMut<BillboardHover>,
     scene: Res<ExplorerScene>,
+    morph: Res<ImageMorph>,
     handles: Res<FolderHandles>,
     loading: Res<ImageLoadingState>,
     billboard_controls: Res<BillboardControls>,
@@ -2309,11 +2318,12 @@ pub(crate) fn update_billboard_hover(
         let (camera, camera_pose) = camera.single().ok()?;
         let (ray_origin, ray_direction) =
             cursor_world_ray(window, camera, camera_pose, &render_resolution)?;
-        let picture_hit = nearest_billboard_hit(
+        let picture_hit = nearest_picture_hit(
             ray_origin,
             ray_direction,
             scene.billboard_world_size,
             &billboards,
+            &morph,
         );
         // As a press: a handle in front of every picture stands in for its
         // folder, a tag for the folder itself and a close icon for nothing
@@ -2324,6 +2334,7 @@ pub(crate) fn update_billboard_hover(
         let on_handle = handle.is_some();
         let folder = match handle {
             Some(handle) => (handle.kind == FolderHandleKind::Label).then_some(handle.key),
+            None if morph.is_displacing() => None,
             None => scene
                 .folders
                 .pressed_folder(
@@ -2661,6 +2672,7 @@ pub(crate) fn animate_folder_shells(
     drop_targets: Res<DropTargets>,
     folder_controls: Res<FolderControls>,
     assets: Res<FolderShellAssets>,
+    morph: Res<ImageMorph>,
     mut shells: Query<(
         &mut Transform,
         &mut FolderShell,
@@ -2686,7 +2698,10 @@ pub(crate) fn animate_folder_shells(
             ShellAccent::None
         };
         visibility.set_if_neq(
-            if folder_controls.display.backgrounds || accent != ShellAccent::None {
+            // A morph takes a folder's images away from it.
+            if !morph.is_displacing()
+                && (folder_controls.display.backgrounds || accent != ShellAccent::None)
+            {
                 Visibility::Inherited
             } else {
                 Visibility::Hidden
@@ -2846,7 +2861,48 @@ pub(crate) fn release_withheld_placeholders(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::image_morph::tests::scattered;
     use spatial_api::{PointGroup, ProjectionPoint};
+
+    /// The loader follows the screen, where a morph may have taken the image.
+    #[test]
+    fn a_new_folder_stands_where_the_layout_has_its_image() {
+        let points = scattered(1);
+        let home = points[0].position;
+        let mut scene = crate::tests::test_scene();
+        scene.image_points.clone_from(&points);
+        let shown = BillboardPoint {
+            position: home + Vec3::splat(100.0),
+            ..points[0].clone()
+        };
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .add_message::<FolderCommand>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<spatial_viewer_ui::ControlBindings>()
+            .init_resource::<spatial_viewer_ui::ControlInputState>()
+            .init_resource::<spatial_viewer_ui::TypingFocus>()
+            .init_resource::<PauseMenuState>()
+            .init_resource::<SelectionState>()
+            .init_resource::<FolderRename>()
+            .init_resource::<TextEntry>()
+            .init_resource::<ArrangementHistory>()
+            .init_resource::<WindowArrangement>()
+            .insert_resource(ImagePointIndex::new(&points))
+            .insert_resource(ImageLoadingState::new(vec![shown], 1 << 30, 1, 0))
+            .insert_resource(scene)
+            .init_resource::<CatalogLoadTask>()
+            .init_resource::<FolderViewState>()
+            .add_systems(Update, apply_folder_commands);
+        app.world_mut()
+            .write_message(FolderCommand::AddToNew { image_id: 1 });
+        app.update();
+        let task = app.world().resource::<CatalogLoadTask>();
+        let arrangement = task.arrangement();
+        let placements: Vec<_> = arrangement.contents.folder_placements.values().collect();
+        assert_eq!(placements, [&ManualPlacement::Loose(home)]);
+    }
 
     const CUBE: f32 = 2.0;
 

@@ -365,6 +365,79 @@ interface host {
     request-camera-focus: func(target-cube: vec3, radius-cubes: f32) -> result<_, string>;
 }
 
+/// Arranges the whole catalog so that, from where the user stands, it looks
+/// like another picture. The viewer does the arranging and draws every step.
+/// Requires `viewer_morph`.
+///
+/// Every command is click-gesture-gated (at most 1 per explicit `ui-click`,
+/// `scene-prim-click`, or paired `surface-pointer-up`) and takes effect after
+/// the event returns.
+interface morph {
+    enum framing {
+        /// The whole picture, as large as the screen allows.
+        whole,
+        /// The whole screen, cropping what does not fit.
+        fill,
+    }
+
+    enum activity {
+        /// Every item is in its own place.
+        idle,
+        /// Items are being matched to places in the picture.
+        matching,
+        /// Positions are being fine-tuned by gradient descent, or items have
+        /// yet to reach them.
+        refining,
+        /// The items hold the arrangement reached.
+        holding,
+        /// Items are on their way back to their own places.
+        returning,
+    }
+
+    /// The chosen picture. `label` is a sanitized file name, never a path.
+    record target {
+        /// Changes whenever another picture is chosen.
+        revision: u32,
+        label: string,
+        width: u32,
+        height: u32,
+    }
+
+    record status {
+        activity: activity,
+        target: option<target>,
+        /// How much of the difference between an unsorted mosaic and the
+        /// picture is gone, from 0 to 1. Unknown until the first items are
+        /// matched, and after stopping on the way.
+        likeness: option<f32>,
+        /// Items whose pictures were read, or turned out not to be readable,
+        /// of the ones that take part.
+        sampled-items: u32,
+        total-items: u32,
+        /// `use-selection` has an item to use: exactly one is selected, and it
+        /// has a picture.
+        can-use-selection: bool,
+        /// Why the last command could not be carried out.
+        notice: option<string>,
+    }
+
+    get-status: func() -> result<status, string>;
+    /// Has the viewer draw the target in the middle of a surface of at least 96
+    /// by 96 pixels, clearing the rest, or just clear it when there is no
+    /// target. The guest never gets to see the pixels.
+    draw-preview: func(surface-id: u32) -> result<_, string>;
+    /// Opens the viewer's file dialog. The guest never sees the path.
+    choose-target: func() -> result<_, string>;
+    /// Makes the item the user has selected the target.
+    use-selection: func() -> result<_, string>;
+    /// Starts from the current viewpoint, over again if a morph is running.
+    start: func(framing: framing) -> result<_, string>;
+    /// Holds the items where they are.
+    stop: func() -> result<_, string>;
+    /// Sends every item back to its own place.
+    restore: func() -> result<_, string>;
+}
+
 world plugin {
     import types;
     import ui;
@@ -376,4 +449,11 @@ world plugin {
 
     export init: func(info: init-info) -> result<_, string>;
     export on-event: func(event: viewer-event);
+}
+
+/// The `morph` interface on its own. A module whose manifest grants
+/// `viewer_morph` binds it next to `plugin`; `plugin` itself does not import it,
+/// so modules that do not use it are unaffected.
+world morph-access {
+    import morph;
 }

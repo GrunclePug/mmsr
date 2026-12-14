@@ -734,7 +734,8 @@ fn build_chunk_mesh(
 
 /// Adaptive fixed boundary around the camera. `radius` is the half-extent of
 /// the axis-aligned cube of world the renderer currently shows;
-/// `f32::INFINITY` while everything fits inside the point budget.
+/// `f32::INFINITY` while everything fits inside the point budget or is drawn
+/// elsewhere.
 #[derive(Resource)]
 pub struct ViewBounds {
     pub radius: f32,
@@ -743,6 +744,10 @@ pub struct ViewBounds {
     seen_epoch: Option<u64>,
     pub visible_points: usize,
     pub culled_points: usize,
+    /// Set while something else draws every item (see `image_morph`), to the
+    /// distance up to which loading a full-size one still shows more. The
+    /// cloud and the walls are hidden meanwhile.
+    pub drawn_elsewhere: Option<f32>,
 }
 
 impl Default for ViewBounds {
@@ -754,13 +759,19 @@ impl Default for ViewBounds {
             seen_epoch: None,
             visible_points: 0,
             culled_points: 0,
+            drawn_elsewhere: None,
         }
     }
 }
 
 impl ViewBounds {
-    /// Whether `position` lies outside the boundary cube around `camera`.
-    pub fn is_beyond(&self, camera: Vec3, position: Vec3) -> bool {
+    /// Whether an item of `scale` at `position` is not worth loading: it lies
+    /// outside the boundary cube around `camera`, or too far away to show more
+    /// than it does already.
+    pub fn is_beyond(&self, camera: Vec3, position: Vec3, scale: f32) -> bool {
+        if let Some(reach) = self.drawn_elsewhere {
+            return position.distance_squared(camera) > (reach * scale).powi(2);
+        }
         if !self.radius.is_finite() {
             return false;
         }
@@ -905,6 +916,23 @@ pub fn update_view_bounds(
         return;
     };
     let camera = camera_transform.translation;
+
+    if bounds.drawn_elsewhere.is_some() {
+        bounds.radius = f32::INFINITY;
+        bounds.faces_active = [false; WALL_FACE_COUNT];
+        bounds.visible_points = 0;
+        bounds.culled_points = 0;
+        // Everything here is stale by the time the cloud is back.
+        bounds.last_camera_position = None;
+        bounds.seen_epoch = None;
+        for mut visibility in &mut chunk_visibility {
+            visibility.set_if_neq(Visibility::Hidden);
+        }
+        for (_, _, mut visibility) in &mut walls {
+            visibility.set_if_neq(Visibility::Hidden);
+        }
+        return;
+    }
 
     let moved_enough = bounds.last_camera_position.is_none_or(|previous| {
         camera.distance_squared(previous)
@@ -1372,11 +1400,24 @@ mod tests {
             radius: 10.0,
             ..default()
         };
-        assert!(!bounds.is_beyond(Vec3::ZERO, Vec3::new(9.0, 9.0, 9.0)));
-        assert!(bounds.is_beyond(Vec3::ZERO, Vec3::new(0.0, 11.0, 0.0)));
+        assert!(!bounds.is_beyond(Vec3::ZERO, Vec3::new(9.0, 9.0, 9.0), 1.0));
+        assert!(bounds.is_beyond(Vec3::ZERO, Vec3::new(0.0, 11.0, 0.0), 1.0));
 
         let unbounded = ViewBounds::default();
-        assert!(!unbounded.is_beyond(Vec3::ZERO, Vec3::splat(1.0e9)));
+        assert!(!unbounded.is_beyond(Vec3::ZERO, Vec3::splat(1.0e9), 1.0));
+    }
+
+    #[test]
+    fn what_is_drawn_elsewhere_loads_by_how_large_it_looks() {
+        let bounds = ViewBounds {
+            radius: 1.0,
+            drawn_elsewhere: Some(10.0),
+            ..default()
+        };
+        assert!(!bounds.is_beyond(Vec3::ZERO, Vec3::X * 9.9, 1.0));
+        assert!(bounds.is_beyond(Vec3::ZERO, Vec3::X * 9.9, 0.5));
+        // Inside the cube, but further away than a corner of it should reach.
+        assert!(bounds.is_beyond(Vec3::ZERO, Vec3::splat(9.0), 1.0));
     }
 
     #[test]

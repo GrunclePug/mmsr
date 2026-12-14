@@ -412,7 +412,8 @@ pub(crate) enum PlayerPlacement {
     Remembered(SavedCamera),
 }
 
-/// Result of asking the OS for a folder via [`pick_folder_dialog`].
+/// Result of asking the OS for a folder or a file, via [`pick_folder_dialog`]
+/// or [`pick_image_dialog`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum FolderPickOutcome {
     Selected(String),
@@ -1628,8 +1629,31 @@ pub(crate) fn apply_control_submit_requests(
     task.answering_submit = Some(seq);
 }
 
-#[cfg(unix)]
-const FOLDER_PICKER_TITLE: &str = "Select media folder";
+/// What a native dialog asks the user to choose.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DialogKind {
+    Folder,
+    Image,
+}
+
+impl DialogKind {
+    #[cfg(unix)]
+    fn title(self) -> &'static str {
+        match self {
+            Self::Folder => "Select media folder",
+            Self::Image => "Choose an image",
+        }
+    }
+
+    /// Choosing folders came to the file chooser portal later than files.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    fn min_portal_version(self) -> u32 {
+        match self {
+            Self::Folder => 3,
+            Self::Image => 1,
+        }
+    }
+}
 
 /// Resolves an initial directory hint for the folder picker to an existing
 /// absolute directory, falling back to its parent when the hint points to a
@@ -1673,10 +1697,10 @@ fn percent_decode_uri_path(encoded: &str) -> Result<Vec<u8>, String> {
     while i < input.len() {
         if input[i] == b'%' {
             if i + 2 >= input.len() {
-                return Err("Selected folder URI has an incomplete percent-escape.".to_owned());
+                return Err("Selected URI has an incomplete percent-escape.".to_owned());
             }
             let (Some(hi), Some(lo)) = (hex_nibble(input[i + 1]), hex_nibble(input[i + 2])) else {
-                return Err("Selected folder URI has an invalid percent-escape.".to_owned());
+                return Err("Selected URI has an invalid percent-escape.".to_owned());
             };
             out.push((hi << 4) | lo);
             i += 3;
@@ -1691,28 +1715,38 @@ fn percent_decode_uri_path(encoded: &str) -> Result<Vec<u8>, String> {
 #[cfg(all(unix, not(target_os = "macos")))]
 fn file_uri_to_local_path(uri: &str) -> Result<String, String> {
     let Some((scheme, rest)) = uri.split_once("://") else {
-        return Err(format!("Selected location is not a local folder ({uri})."));
+        return Err(format!(
+            "Selected location is not on this computer ({uri})."
+        ));
     };
     if !scheme.eq_ignore_ascii_case("file") {
-        return Err(format!("Selected location is not a local folder ({uri})."));
+        return Err(format!(
+            "Selected location is not on this computer ({uri})."
+        ));
     }
     let Some(slash) = rest.find('/') else {
-        return Err(format!("Selected location is not a local folder ({uri})."));
+        return Err(format!(
+            "Selected location is not on this computer ({uri})."
+        ));
     };
     let authority = &rest[..slash];
     if !authority.is_empty() && !authority.eq_ignore_ascii_case("localhost") {
-        return Err(format!("Selected location is not a local folder ({uri})."));
+        return Err(format!(
+            "Selected location is not on this computer ({uri})."
+        ));
     }
     let encoded_path = &rest[slash..];
     if encoded_path.contains(['?', '#']) {
-        return Err(format!("Selected location is not a local folder ({uri})."));
+        return Err(format!(
+            "Selected location is not on this computer ({uri})."
+        ));
     }
     let bytes = percent_decode_uri_path(encoded_path)?;
     if bytes.contains(&0) {
-        return Err("Selected folder path contains a NUL byte.".to_owned());
+        return Err("Selected path contains a NUL byte.".to_owned());
     }
-    let decoded = String::from_utf8(bytes)
-        .map_err(|_| "Selected folder path is not valid UTF-8.".to_owned())?;
+    let decoded =
+        String::from_utf8(bytes).map_err(|_| "Selected path is not valid UTF-8.".to_owned())?;
     let trimmed = if decoded.len() > 1 {
         decoded.trim_end_matches('/')
     } else {
@@ -1720,7 +1754,9 @@ fn file_uri_to_local_path(uri: &str) -> Result<String, String> {
     };
     let normalized = if trimmed.is_empty() { "/" } else { trimmed };
     if !Path::new(normalized).is_absolute() {
-        return Err(format!("Selected location is not a local folder ({uri})."));
+        return Err(format!(
+            "Selected location is not on this computer ({uri})."
+        ));
     }
     Ok(normalized.to_owned())
 }
@@ -1742,8 +1778,6 @@ const PORTAL_DESTINATION: &str = "org.freedesktop.portal.Desktop";
 const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
 #[cfg(all(unix, not(target_os = "macos")))]
 const FILE_CHOOSER_INTERFACE: &str = "org.freedesktop.portal.FileChooser";
-#[cfg(all(unix, not(target_os = "macos")))]
-const MIN_DIRECTORY_PORTAL_VERSION: u32 = 3;
 #[cfg(all(unix, not(target_os = "macos")))]
 const NO_PORTAL_MESSAGE: &str =
     "No desktop file-chooser portal available (install xdg-desktop-portal and a portal backend).";
@@ -1786,7 +1820,7 @@ fn portal_dbus_error_to_outcome(error: ashpd::zbus::Error) -> FolderPickOutcome 
     if missing_portal {
         return FolderPickOutcome::Unavailable(NO_PORTAL_MESSAGE.to_owned());
     }
-    FolderPickOutcome::Unavailable(format!("Folder dialog failed ({error})."))
+    FolderPickOutcome::Unavailable(format!("File dialog failed ({error})."))
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -1799,7 +1833,7 @@ fn portal_error_to_outcome(error: ashpd::Error) -> FolderPickOutcome {
             "Desktop file-chooser portal is too old for folder selection (v{current}, needs v{required}+)."
         )),
         ashpd::Error::Zbus(zbus_error) => portal_dbus_error_to_outcome(zbus_error),
-        other => FolderPickOutcome::Unavailable(format!("Folder dialog failed ({other}).")),
+        other => FolderPickOutcome::Unavailable(format!("File dialog failed ({other}).")),
     }
 }
 
@@ -1825,7 +1859,10 @@ async fn wait_for_portal_owner_change(
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-async fn pick_folder_via_portal_async(initial_directory: Option<&Path>) -> FolderPickOutcome {
+async fn pick_via_portal_async(
+    kind: DialogKind,
+    initial_directory: Option<&Path>,
+) -> FolderPickOutcome {
     use std::future::Future;
 
     // Open a dedicated session bus connection inside this runtime: ashpd's
@@ -1853,9 +1890,9 @@ async fn pick_folder_via_portal_async(initial_directory: Option<&Path>) -> Folde
         Ok(version) => version,
         Err(error) => return portal_dbus_error_to_outcome(error),
     };
-    if version < MIN_DIRECTORY_PORTAL_VERSION {
+    if version < kind.min_portal_version() {
         return portal_error_to_outcome(ashpd::Error::RequiresVersion(
-            MIN_DIRECTORY_PORTAL_VERSION,
+            kind.min_portal_version(),
             version,
         ));
     }
@@ -1881,9 +1918,19 @@ async fn pick_folder_via_portal_async(initial_directory: Option<&Path>) -> Folde
     };
 
     let mut request = ashpd::desktop::file_chooser::SelectedFiles::open_file()
-        .title(FOLDER_PICKER_TITLE)
-        .directory(true)
+        .title(kind.title())
+        .directory(kind == DialogKind::Folder)
         .connection(Some(connection));
+    if kind == DialogKind::Image {
+        request = request.filter(
+            ["image/png", "image/jpeg", "image/webp", "image/bmp"]
+                .into_iter()
+                .fold(
+                    ashpd::desktop::file_chooser::FileFilter::new("Images"),
+                    |filter, mimetype| filter.mimetype(mimetype),
+                ),
+        );
+    }
     if let Some(dir) = initial_directory {
         request = match request.current_folder(dir) {
             Ok(request) => request,
@@ -1917,34 +1964,54 @@ async fn pick_folder_via_portal_async(initial_directory: Option<&Path>) -> Folde
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-fn pick_folder_via_portal(initial_directory: Option<&Path>) -> FolderPickOutcome {
+fn pick_via_portal(kind: DialogKind, initial_directory: Option<&Path>) -> FolderPickOutcome {
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
     {
         Ok(runtime) => runtime,
         Err(error) => {
-            return FolderPickOutcome::Unavailable(format!("Folder dialog failed ({error})."));
+            return FolderPickOutcome::Unavailable(format!("File dialog failed ({error})."));
         }
     };
-    runtime.block_on(pick_folder_via_portal_async(initial_directory))
+    runtime.block_on(pick_via_portal_async(kind, initial_directory))
 }
 
-/// Opens a native folder picker.
-///
+/// Opens a native folder picker. `initial_directory` re-opens the dialog where
+/// the user last picked.
+pub(crate) fn pick_folder_dialog(initial_directory: Option<&str>) -> FolderPickOutcome {
+    pick_path_dialog(DialogKind::Folder, initial_directory)
+}
+
+/// Opens a native dialog to choose one image file.
+pub(crate) fn pick_image_dialog(initial_directory: Option<&str>) -> FolderPickOutcome {
+    pick_path_dialog(DialogKind::Image, initial_directory)
+}
+
 /// On Windows, prefers `pwsh` (PowerShell 7 / .NET Core), where
 /// `FolderBrowserDialog` is the modern Vista-style dialog with an editable
 /// path bar, falling back to legacy `powershell -STA`. On Linux and other
 /// Unix desktops, calls the Freedesktop XDG Desktop Portal `FileChooser`
 /// interface over D-Bus so the user's configured portal backend handles the
-/// dialog. On macOS, uses `osascript`. `initial_directory` re-opens the dialog
-/// where the user last picked.
-pub(crate) fn pick_folder_dialog(initial_directory: Option<&str>) -> FolderPickOutcome {
+/// dialog. On macOS, uses `osascript`.
+fn pick_path_dialog(kind: DialogKind, initial_directory: Option<&str>) -> FolderPickOutcome {
     let initial_directory = resolve_initial_directory(initial_directory);
 
     #[cfg(target_os = "windows")]
     {
-        let script = r#"
+        let image_script = r#"
+Add-Type -AssemblyName System.Windows.Forms
+$dialog = New-Object System.Windows.Forms.OpenFileDialog
+$dialog.Title = 'Choose an image'
+$dialog.Filter = 'Images|*.png;*.jpg;*.jpeg;*.webp;*.bmp|All files|*.*'
+if ($env:SPATIAL_VIEWER_PICKER_START) {
+    $dialog.InitialDirectory = $env:SPATIAL_VIEWER_PICKER_START
+}
+if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+    [Console]::Out.Write($dialog.FileName)
+}
+"#;
+        let folder_script = r#"
 Add-Type -AssemblyName System.Windows.Forms
 $dialog = New-Object System.Windows.Forms.FolderBrowserDialog
 $dialog.ShowNewFolderButton = $false
@@ -1960,6 +2027,10 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
     [Console]::Out.Write($dialog.SelectedPath)
 }
 "#;
+        let script = match kind {
+            DialogKind::Folder => folder_script,
+            DialogKind::Image => image_script,
+        };
         for (shell, extra_args) in [("pwsh", [].as_slice()), ("powershell", ["-STA"].as_slice())] {
             let mut command = std::process::Command::new(shell);
             command.arg("-NoProfile");
@@ -1984,18 +2055,25 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
             };
         }
         FolderPickOutcome::Unavailable(
-            "No folder dialog available (PowerShell could not be started).".to_owned(),
+            "No file dialog available (PowerShell could not be started).".to_owned(),
         )
     }
 
     #[cfg(target_os = "macos")]
     {
+        let title = kind.title();
+        let choose = match kind {
+            DialogKind::Folder => format!("choose folder with prompt \"{title}\""),
+            DialogKind::Image => {
+                format!("choose file of type {{\"public.image\"}} with prompt \"{title}\"")
+            }
+        };
         let script = format!(
             "on run argv\n\
              if (count of argv) > 0 then\n\
-               set chosen to choose folder with prompt \"{FOLDER_PICKER_TITLE}\" default location (POSIX file (item 1 of argv))\n\
+               set chosen to {choose} default location (POSIX file (item 1 of argv))\n\
              else\n\
-               set chosen to choose folder with prompt \"{FOLDER_PICKER_TITLE}\"\n\
+               set chosen to {choose}\n\
              end if\n\
              return POSIX path of chosen\n\
              end run"
@@ -2009,7 +2087,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
             Ok(output) => output,
             Err(error) => {
                 return FolderPickOutcome::Unavailable(format!(
-                    "Folder dialog failed (osascript: {error})."
+                    "File dialog failed (osascript: {error})."
                 ));
             }
         };
@@ -2020,7 +2098,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
             }
             let Ok(path_str) = std::str::from_utf8(trimmed) else {
                 return FolderPickOutcome::Unavailable(
-                    "Selected folder path is not valid UTF-8.".to_owned(),
+                    "Selected path is not valid UTF-8.".to_owned(),
                 );
             };
             let selected = if path_str.len() > 1 {
@@ -2030,7 +2108,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
             };
             if !Path::new(selected).is_absolute() {
                 return FolderPickOutcome::Unavailable(format!(
-                    "Selected location is not a local folder ({selected})."
+                    "Selected location is not on this computer ({selected})."
                 ));
             }
             return FolderPickOutcome::Selected(selected.to_owned());
@@ -2045,20 +2123,18 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
             .find(|line| !line.trim().is_empty())
             .map(str::trim)
             .unwrap_or("unexpected exit");
-        FolderPickOutcome::Unavailable(format!("Folder dialog failed (osascript: {detail})."))
+        FolderPickOutcome::Unavailable(format!("File dialog failed (osascript: {detail})."))
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        pick_folder_via_portal(initial_directory.as_deref())
+        pick_via_portal(kind, initial_directory.as_deref())
     }
 
     #[cfg(not(any(target_os = "windows", unix)))]
     {
-        let _ = initial_directory;
-        FolderPickOutcome::Unavailable(
-            "Folder dialog is not supported on this platform.".to_owned(),
-        )
+        let _ = (kind, initial_directory);
+        FolderPickOutcome::Unavailable("File dialog is not supported on this platform.".to_owned())
     }
 }
 
@@ -2705,11 +2781,11 @@ pub(crate) mod tests {
         assert!(file_uri_to_local_path("file:///tmp/a#frag").is_err());
         assert_eq!(
             file_uri_to_local_path("file:///tmp/%FF"),
-            Err("Selected folder path is not valid UTF-8.".to_owned())
+            Err("Selected path is not valid UTF-8.".to_owned())
         );
         assert_eq!(
             file_uri_to_local_path("file:///tmp/a%00b"),
-            Err("Selected folder path contains a NUL byte.".to_owned())
+            Err("Selected path contains a NUL byte.".to_owned())
         );
         assert!(file_uri_to_local_path("file:///tmp/bad%2").is_err());
         assert!(file_uri_to_local_path("file:///tmp/bad%ZZ").is_err());
@@ -2728,7 +2804,7 @@ pub(crate) mod tests {
         assert_eq!(
             portal_uris_to_outcome(&[remote]),
             FolderPickOutcome::Unavailable(
-                "Selected location is not a local folder (smb://host/share).".to_owned()
+                "Selected location is not on this computer (smb://host/share).".to_owned()
             )
         );
 
@@ -2747,7 +2823,7 @@ pub(crate) mod tests {
         match portal_error_to_outcome(ashpd::Error::Response(ashpd::desktop::ResponseError::Other))
         {
             FolderPickOutcome::Unavailable(message) => {
-                assert!(message.starts_with("Folder dialog failed ("));
+                assert!(message.starts_with("File dialog failed ("));
             }
             other => panic!("expected Unavailable on ResponseError::Other, got {other:?}"),
         }
@@ -2794,7 +2870,7 @@ pub(crate) mod tests {
             ashpd::zbus::fdo::Error::AccessDenied("denied".to_owned()),
         ))) {
             FolderPickOutcome::Unavailable(message) => {
-                assert!(message.starts_with("Folder dialog failed ("));
+                assert!(message.starts_with("File dialog failed ("));
                 assert!(message.contains("denied"));
             }
             other => panic!("expected generic Unavailable for AccessDenied, got {other:?}"),

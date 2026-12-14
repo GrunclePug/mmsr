@@ -87,6 +87,7 @@ mod folders;
 mod image_loading;
 #[cfg(test)]
 mod image_loading_bench;
+mod image_morph;
 mod indexed_projection;
 mod item_actions;
 mod legacy_axes;
@@ -161,6 +162,7 @@ use image_loading::{
     BillboardWorldSize, ImageLoadingState, MediaBillboard, PreparedPendingIndex,
     BILLBOARD_GPU_UPLOAD_BYTES_PER_FRAME,
 };
+use image_morph::{ImageMorph, ImageMorphPlugin};
 use manual_spacing::{
     forget_vanished_placeables, handle_selection_and_drag, select_everything_shown,
     sync_selection_highlights, sync_translate_gizmo, update_drop_targets, ImagePointIndex,
@@ -763,6 +765,7 @@ fn main() -> Result<()> {
         .add_systems(Update, media_settings::adopt_saved_settings)
         .add_plugins(FolderWallPlugin)
         .add_plugins(distance_indicator::DistanceIndicatorPlugin)
+        .add_plugins(ImageMorphPlugin)
         .add_plugins(PointCloudPlugin)
         .add_plugins(video_texture::VideoTexturePlugin)
         .add_plugins(live_windows::LiveWindowsPlugin)
@@ -979,7 +982,10 @@ fn main() -> Result<()> {
                                 !loading.uploads_paused()
                             }),
                             performance::stamp_stage("video_frames"),
-                            schedule_image_loads.run_if(billboards_active),
+                            // What is in flight is about to be elsewhere.
+                            schedule_image_loads
+                                .run_if(billboards_active)
+                                .run_if(not(morph_in_flight)),
                         )
                             .chain(),
                         performance::stamp_stage("schedule_image_loads"),
@@ -1579,6 +1585,15 @@ fn apply_experimental_to_splat_settings(
 
 fn billboards_active(splat_active: Res<splat::SplatActive>) -> bool {
     !splat_active.0
+}
+
+/// A morph is moving items, while nothing asks for texture memory back.
+fn morph_in_flight(
+    morph: Res<ImageMorph>,
+    scene: Res<ExplorerScene>,
+    loading: Res<ImageLoadingState>,
+) -> bool {
+    morph.is_unsettled(&scene) && !loading.uploads_paused()
 }
 
 fn apply_experimental_camera_pipeline_on_spawn(
@@ -2345,8 +2360,9 @@ fn apply_render_resolution_requests(
 
 fn apply_navigation_ui_requests(
     mut navigation: ResMut<NavigationSettings>,
-    targets: Res<NavigationTargets>,
+    mut targets: ResMut<NavigationTargets>,
     scene: Res<ExplorerScene>,
+    morph: Res<ImageMorph>,
     mut query: Query<(&mut Transform, &mut FlyCamera)>,
 ) {
     let Some(request) = navigation.take_navigation_request() else {
@@ -2356,6 +2372,7 @@ fn apply_navigation_ui_requests(
         return;
     };
     let forward = transform.rotation.mul_vec3(Vec3::NEG_Z);
+    morph.aim(&mut targets);
     let Some(target) = navigation_request_target(request, &targets, transform.translation, forward)
     else {
         return;
@@ -2624,8 +2641,9 @@ fn teleport_on_arrow_keys(
     input: ControlInput,
     pause_menu: Res<PauseMenuState>,
     controls: Res<ControlPanelState>,
-    targets: Res<NavigationTargets>,
+    mut targets: ResMut<NavigationTargets>,
     scene: Res<ExplorerScene>,
+    morph: Res<ImageMorph>,
     bounds: Res<ViewBounds>,
     mut query: FlyCameraTransformQuery,
     mut last_teleport: Local<Option<TeleportAnchor>>,
@@ -2658,6 +2676,8 @@ fn teleport_on_arrow_keys(
         return;
     };
 
+    morph.aim(&mut targets);
+
     let camera_position = transform.translation;
     let travel_axis = snap_to_dominant_world_axis(transform.rotation.mul_vec3(axis.0) * axis.1);
     let forward = transform.rotation.mul_vec3(Vec3::NEG_Z);
@@ -2682,11 +2702,13 @@ fn teleport_on_arrow_keys(
     };
     // Only step to images the user can currently see: skip anything sliced
     // away around the camera or beyond the view-bounds walls.
+    // A morph shows all of them.
     let slice_radius = controls.slice_depth_cells() * scene.billboard_world_size;
     let visible = |position: Vec3| {
-        !bounds.is_beyond(camera_position, position)
-            && (slice_radius <= 0.0
-                || position.distance_squared(camera_position) >= slice_radius * slice_radius)
+        bounds.drawn_elsewhere.is_some()
+            || (!bounds.is_beyond(camera_position, position, 1.0)
+                && (slice_radius <= 0.0
+                    || position.distance_squared(camera_position) >= slice_radius * slice_radius))
     };
     let min_advance = scene.billboard_world_size * TELEPORT_MIN_ADVANCE_FACTOR;
     let Some(target) = targets.nearest_in_direction(anchor, travel_axis, min_advance, visible)
@@ -2763,28 +2785,34 @@ fn apply_axis_gizmo_requests(
 /// hide with them as children — so the interior of a dense block of images
 /// becomes visible from outside. A hidden billboard also loses interactivity:
 /// clicks skip hidden billboards, and its video control strip is hidden.
+/// Nothing is cut from the picture a morph makes.
 fn apply_billboard_visibility(
     controls: Res<ControlPanelState>,
     scene: Res<ExplorerScene>,
+    morph: Res<ImageMorph>,
     camera_query: Query<&Transform, (With<FlyCamera>, Without<MediaBillboard>)>,
-    mut billboards: Query<(Ref<MediaBillboard>, &Transform, &mut Visibility)>,
+    mut billboards: Query<(Ref<MediaBillboard>, Ref<Transform>, &mut Visibility)>,
     mut last_applied: Local<Option<(Vec3, Quat, f32, usize)>>,
 ) {
-    let radius = controls.slice_depth_cells() * scene.billboard_world_size;
+    let radius = if morph.is_displacing() {
+        0.0
+    } else {
+        controls.slice_depth_cells() * scene.billboard_world_size
+    };
     let active = radius > 0.0;
     let Ok(camera_transform) = camera_query.single() else {
         return;
     };
     let billboard_count = billboards.iter().len();
-    let billboard_added = billboards
+    let billboard_changed = billboards
         .iter()
-        .any(|(billboard, _, _)| billboard.is_added());
+        .any(|(billboard, transform, _)| billboard.is_added() || transform.is_changed());
     if let Some((position, rotation, previous_radius, previous_count)) = *last_applied {
         let unchanged = position.distance_squared(camera_transform.translation) <= 0.0025
             && rotation.dot(camera_transform.rotation).abs() >= 0.999_98
             && previous_radius == radius
             && previous_count == billboard_count
-            && !billboard_added;
+            && !billboard_changed;
         if unchanged {
             return;
         }
@@ -3215,6 +3243,7 @@ mod tests {
         app.init_resource::<StartMenuState>();
         app.init_resource::<spatial_viewer_ui::PluginsPanel>();
         app.init_resource::<spatial_viewer_ui::ViewerNotices>();
+        app.init_resource::<ImageMorph>();
         app.insert_resource(MediaSettings::in_memory());
         app.insert_resource(BillboardMenuTarget::video(7, PATH));
         app.init_non_send_resource::<ClipboardHandle>();
@@ -3243,6 +3272,73 @@ mod tests {
 
         let settings = app.world().resource::<MediaSettings>();
         assert_eq!(settings.video(PATH).speed, 1.5);
+
+        let mut use_as_target = |points: Vec<BillboardPoint>| {
+            app.world_mut().resource_mut::<ExplorerScene>().image_points = points;
+            app.world_mut()
+                .resource_mut::<spatial_viewer_ui::ContextMenu<BillboardMenuCommand>>()
+                .activate(BillboardMenuCommand::UseAsMorphTarget, true);
+            app.update();
+            let morph = app.world().resource::<ImageMorph>();
+            (morph.wants_target(), morph.notice().map(str::to_owned))
+        };
+        assert_eq!(
+            use_as_target(Vec::new()),
+            (false, Some("That item is no longer here.".to_owned()))
+        );
+        let mut points = image_morph::tests::scattered(7);
+        points[6].point_key = None;
+        assert_eq!(use_as_target(points), (true, None));
+    }
+
+    /// Cutting away what is near would leave a hole in the picture.
+    #[test]
+    fn the_cutaway_spares_a_morph() {
+        let mut app = App::new();
+        app.init_resource::<ControlPanelState>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .insert_resource(test_scene())
+            .init_resource::<ImageMorph>()
+            .insert_resource(ImageLoadingState::new(Vec::new(), 1 << 30, 1, 0))
+            .init_resource::<Assets<Image>>()
+            .add_systems(
+                Update,
+                (handle_control_buttons, apply_billboard_visibility).chain(),
+            );
+        app.world_mut().spawn_batch([(); 6].map(|()| {
+            (
+                Button,
+                Interaction::Pressed,
+                spatial_viewer_ui::ViewerUiButton::SliceDepthHigher,
+            )
+        }));
+        app.world_mut().spawn((
+            FlyCamera {
+                yaw: 0.0,
+                pitch: 0.0,
+                sensitivity: 0.002,
+                velocity: Vec3::ZERO,
+                velocity_response: 6.5,
+            },
+            Transform::IDENTITY,
+        ));
+        let mut point = image_morph::tests::scattered(1).remove(0);
+        point.position = Vec3::NEG_Z * BILLBOARD_WORLD_SIZE;
+        let points = [point.clone()];
+        let (billboard, _) = image_loading::make_test_resident(app.world_mut(), point);
+        app.world_mut()
+            .entity_mut(billboard)
+            .insert(Visibility::Inherited);
+        let mut visibility_with = |morph: ImageMorph| {
+            app.insert_resource(morph);
+            app.update();
+            *app.world().get::<Visibility>(billboard).unwrap()
+        };
+        let cut = ImageMorph::default;
+        let morphing = || ImageMorph::displacing(&points, Transform::IDENTITY);
+        assert_eq!(visibility_with(cut()), Visibility::Hidden);
+        assert_eq!(visibility_with(morphing()), Visibility::Inherited);
+        assert_eq!(visibility_with(cut()), Visibility::Hidden);
     }
 
     #[test]

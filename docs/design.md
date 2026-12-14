@@ -239,6 +239,65 @@ that switched off (an animation, as far as the settings go), the strip is
 laid out once as if the picture showed at a fixed size, and fixed on the
 picture: it moves, turns and scales with the picture alone.
 
+### Morphing
+
+A viewer plugin can have the catalog rearranged into another image (see
+[viewer_plugins.md](viewer_plugins.md#morphing-the-catalog-spatialviewermorph)).
+`spatial_morph` works out where every item goes, on a thread of its own and from
+16 by 16 cell thumbnails alone; the viewer's `image_morph` flies and draws them.
+
+A morph is made for one view, the one the camera has when it starts, and keeps
+to it however the camera moves after. The work goes from cheap to rigorous, and
+every improvement is shown as it is found:
+
+1. Fit. Items are dealt into rows filling the target's rectangle on screen, in
+   closed form. Their order of depth from the viewpoint is the one they already
+   had, within a thin slab, so nothing has to pass through anything else.
+2. Match. Pairs of items trade places when that lowers the distance in Oklab to
+   the target, at 4 by 4 cells each plus a term for the average over a few
+   neighbours, which lets items that miss in opposite directions cancel out.
+   Gradient descent cannot do this part: an item's color is fixed, so every
+   position on the way to a better one looks worse. Most pairs are ruled out by
+   their average colors alone. The target's lightness is first bent towards the
+   catalog's, since a mosaic of every item has their lightness whatever the
+   order.
+3. Fine-tune. The mosaic is drawn as the view shows it, overlaps included, and
+   AdamW follows the gradient of its distance from the target at five scales.
+   Two items that overlap on screen in the opposite order of depth to the one
+   they started in are pushed back; changes of depth are otherwise free. It
+   stops after 60 steps without an improvement of 0.2%, or 1,200 in all, and
+   leaves the items in the best arrangement it has measured.
+
+On a desktop computer, 8,000 items are matched in 0.2 s and fine-tuned 3.5 s
+later, once their thumbnails are known; 50,000 take 1.4 s and 11 s. Without the
+push, 43% of overlapping pairs trade order of depth; with it about 3% do, and
+the likeness is 2 to 3 points lower.
+
+Every item flies on the same critically damped spring, so a gather that starts
+in order of depth stays in it, and passes around the viewpoint rather than
+through it. The items themselves are one draw call: a quad each, with positions
+and thumbnails in storage buffers. A billboard that is loaded and covers 64
+pixels or more keeps its texture, and hides its quad. Any item can be selected
+or right-clicked by its quad, loaded or not.
+
+No texture is loaded or dropped because of where items fly. Decodes are not
+scheduled while they are in flight, when every distance is about to be wrong;
+those already running finish. Once everything rests, the new positions are
+handed to the loader in one go, which from then on skips whatever is too small
+on screen for its picture to show more than the thumbnail.
+
+The arrangement is never written anywhere, and the layout the items came from is
+what **Restore layout** brings back. Dragging images and the cutaway are off
+meanwhile, since neither means anything in a picture. Items that join the
+catalog during a morph stand where the layout has them until the next one
+starts.
+
+Thumbnails of the whole catalog are read from the moment a target is chosen,
+smallest file first on two to eight threads, and kept in
+`spatial_viewer/thumbnails.bin` in the user's cache directory, by path, size and
+time of change. Matching starts with the first batch and takes in the rest as it
+comes.
+
 ## Controls
 
 Every control the viewer answers to is an `Action` in one table

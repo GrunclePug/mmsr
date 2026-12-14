@@ -65,7 +65,8 @@ when paired with an OS-trusted backend plugin.
 
 ### Zero WASI & Compile-Time Pre-Gate
 - **Zero WASI imports**: Modules may import only the five instance interfaces in
-  `spatial:viewer/plugin@1.0.0` (`types`, `ui`, `scene`, `surface`, `host`)
+  `spatial:viewer/plugin@1.0.0` (`types`, `ui`, `scene`, `surface`, `host`),
+  the optional `morph` interface described [below](#morphing-the-catalog-spatialviewermorph),
   plus the two zero-authority `TypeBounds::Eq` type imports (`init-info`,
   `viewer-event`) emitted by `wit-component`. All other imports (including any
   WASI interface, `Func`, `Module`, `Component`, `Value`, or `SubResource` type
@@ -86,10 +87,12 @@ when paired with an OS-trusted backend plugin.
   fuel budget (`max_init_fuel`, `max_fuel_per_frame`, clamped by host hard
   ceilings). Every host import deducts additional proportional fuel based on
   payload size (e.g., dirty-rect pixel bytes, string/tree sizes).
-- **Wall-clock epoch watchdog**: A `Condvar`-parked watchdog increments the
+- **Epoch watchdog**: A `Condvar`-parked watchdog increments the
   Wasmtime epoch only while modules are actively executing (`INIT_EPOCH_MS`
   for `init()`, `FRAME_EPOCH_MS` per frame slice), interrupting any
-  host-call-heavy stall.
+  host-call-heavy stall. On Linux and macOS only time the module spent running
+  counts, so a busy machine does not get a well-behaved module quarantined;
+  elsewhere all time does.
 - **Fair global frame slicing**: Active modules share a `4 ms` round-robin
   execution slice per frame (`MAX_ACTIVE_MODULES = 16`). Clamped `dt` is
   accumulated across all running modules before the slice begins so skipped
@@ -118,7 +121,8 @@ when paired with an OS-trusted backend plugin.
 - **Click-gesture gating**: `host.dispatch-action` and
   `host.request-camera-focus` require an active user click gesture (`ui-click`,
   `scene-prim-click`, or a paired `surface-pointer-down` → `surface-pointer-up`
-  on the same surface) and permit at most one invocation per click.
+  on the same surface) and permit at most one invocation per click. So does
+  every command of the `morph` interface.
 
 ---
 
@@ -187,6 +191,32 @@ buffers (`1..=1024` pixels per side) and present them inside a Surface A
 - Every Surface B texture is backed by a CPU shadow buffer so headless tests
   can inspect rendered pixels without a GPU render device.
 
+### Morphing the catalog (`spatial:viewer/morph`)
+
+Modules with `viewer_morph` can arrange the catalog so that together its images
+look like another image. The viewer does the arranging, the flying and the
+drawing (see [design.md](design.md#morphing)); a module only chooses and
+controls, so it never sees a path or a pixel of the catalog:
+
+- `choose-target` opens the viewer's own file dialog, and `use-selection` takes
+  the one item the user has selected, when `get-status` says there is one.
+- `start(framing)` morphs for the view the camera has right then: the `whole`
+  target as large as the screen allows, or cropped to `fill` the screen. It
+  starts over if a morph is already running. `stop` halts everything where it
+  is and `restore` brings the layout back.
+- `get-status` reports the target's file name and size, what the viewer is
+  doing, how alike the result is, and why the last command did nothing.
+  `draw-preview(surface-id)` has the viewer draw the target onto one of the
+  module's own surfaces, of at least 96 by 96 pixels.
+
+The commands need a click, as above. The interface is not part of
+`world plugin`: only modules that import it need a viewer that has it. Enable
+the SDK's `morph` feature and call it through `spatial_viewer_sdk::morph`.
+
+While a module holding `viewer_morph` runs, the right-click menu of an image
+also offers **Use as morph target**. When the last such module stops, the
+layout comes back by itself.
+
 ---
 
 ## Authoring with `spatial_viewer_sdk`
@@ -199,8 +229,8 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 spatial_viewer_sdk = { path = "../../../crates/spatial_viewer_sdk" }
-# Optional: enable serde + serde_json helpers
-# spatial_viewer_sdk = { path = "...", features = ["json"] }
+# Optional: serde + serde_json helpers, and the `morph` interface
+# spatial_viewer_sdk = { path = "...", features = ["json", "morph"] }
 ```
 
 Implement `ViewerPlugin` and export it with `export_viewer_plugin!`:
@@ -317,6 +347,8 @@ viewer_scene_read = true
 viewer_input = true
 ```
 
+`viewer_morph = true` additionally allows the `morph` interface.
+
 ### Hybrid Backend Permissions
 Hybrid plugins (`runtime = "rust" | "python" | "go" | "luau"` plus
 `[[viewer_modules]]`) can additionally opt into scoped communication with
@@ -418,7 +450,23 @@ exceeds its memory/surface limits, or traps at runtime:
     a 3D pin calls click-gated `host::request_camera_focus` to smoothly fly the
     camera there.
 
-### 2. `builtin:catalog-inspector` / `catalog-lens` (Hybrid)
+### 2. `builtin:image-morph` (Pure Wasm)
+- **Files**: `plugins/image-morph/spatial-plugin.toml`,
+  `plugins/image-morph/viewer-guest/src/{lib.rs, panel.rs}`,
+  `plugins/image-morph/viewer/image-morph.wasm`.
+- **Runtime**: `runtime = "wasm"`, with `viewer_morph`.
+- **Surfaces**: `ui` + `pixel_buffer`.
+- **How it works**:
+  - `panel.rs` turns the morph's status into a widget tree and nothing else:
+    the target's preview and name, how to frame it, **Morph**, **Stop** and
+    **Restore layout** as they apply, and a likeness meter.
+  - Every event ends in one `morph::get_status()`; the panel is only rebuilt
+    when what it shows changed. It does without `viewer_scene_read`: whether the
+    selected image can be the target is part of the status.
+  - Clicks call the matching `morph` command. Errors the viewer meets later,
+    such as an unreadable file, come back as the status's notice.
+
+### 3. `builtin:catalog-inspector` / `catalog-lens` (Hybrid)
 - **Files**: `plugins/catalog-inspector/spatial-plugin.toml`,
   `plugins/catalog-inspector/viewer-guest/src/{lib.rs, lens.rs}`,
   `plugins/catalog-inspector/viewer/catalog-lens.wasm`.

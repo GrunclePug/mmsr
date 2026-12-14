@@ -1,11 +1,14 @@
 //! Fitting the view to the selection, or to everything: the camera flies,
 //! without turning, to where what it fits reaches the edges of the screen.
 
+use std::collections::HashMap;
+
 use bevy::prelude::*;
 use spatial_viewer_ui::{Action, Animation, AnimationSettings, ControlInput, PauseMenuState};
 
 use crate::folders::BillboardHover;
-use crate::image_loading::{ImageLoadingState, MediaBillboard};
+use crate::image_loading::{content_half_extents, MediaBillboard};
+use crate::image_morph::ImageMorph;
 use crate::manual_spacing::{Placeable, SelectionState};
 use crate::{fly_camera_rotation, yaw_pitch_from_rotation, ExplorerScene, FlyCamera};
 
@@ -70,7 +73,7 @@ pub(crate) fn fit_selection_to_view(
     pause_menu: Res<PauseMenuState>,
     selection: Res<SelectionState>,
     scene: Res<ExplorerScene>,
-    loading: Res<ImageLoadingState>,
+    morph: Res<ImageMorph>,
     hover: Res<BillboardHover>,
     billboards: Query<&MediaBillboard>,
     placeables: Query<(Entity, &Placeable, &GlobalTransform, &InheritedVisibility)>,
@@ -100,21 +103,39 @@ pub(crate) fn fit_selection_to_view(
             .image_points
             .iter()
             .filter(|point| point.scale >= 1.0)
-            .flat_map(|point| picture(point.position, Vec2::splat(cube_size * 0.5 * point.scale)))
+            .flat_map(|point| {
+                picture(
+                    morph.place_of(point),
+                    Vec2::splat(cube_size * 0.5 * point.scale),
+                )
+            })
             .collect()
     } else {
-        // At the size it settles at, grown while under the pointer.
-        billboards
+        // At the size it settles at, grown while under the pointer. What is
+        // loaded may know better what shape it is.
+        let loaded: HashMap<usize, Vec2> = billboards
             .iter()
             .filter(|billboard| selection.is_selected(billboard.image_id))
-            .filter_map(|billboard| {
-                let point = loading.loaded_point(billboard.image_id)?;
-                let half = billboard.content_half_extents(cube_size)
-                    * point.scale
-                    * hover.growth(billboard.image_id);
-                Some(picture(point.position, half))
+            .map(|billboard| {
+                (
+                    billboard.image_id,
+                    billboard.content_half_extents(cube_size),
+                )
             })
-            .flatten()
+            .collect();
+        scene
+            .image_points
+            .iter()
+            .filter(|point| selection.is_selected(point.image_id))
+            .flat_map(|point| {
+                let half = loaded
+                    .get(&point.image_id)
+                    .copied()
+                    .unwrap_or_else(|| content_half_extents(point.source_size, cube_size))
+                    * point.scale
+                    * hover.growth(point.image_id);
+                picture(morph.place_of(point), half)
+            })
             .collect()
     };
     let folders: Vec<_> = if everything {
@@ -284,6 +305,13 @@ fn fit_view(
         })
         .fold(0.0, f32::max);
     Some((center, distance))
+}
+
+#[cfg(test)]
+impl CameraFlight {
+    pub(crate) fn destination(&self) -> Option<Vec3> {
+        self.flight.as_ref().map(|flight| flight.to)
+    }
 }
 
 #[cfg(test)]

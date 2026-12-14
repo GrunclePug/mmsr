@@ -881,7 +881,7 @@ fn run_scenario(scenario: &BenchScenario) -> BenchMetrics {
             let mut in_view: Vec<(f32, usize)> = points
                 .iter()
                 .filter_map(|p| {
-                    if bounds.is_beyond(cam_pos, p.position) {
+                    if bounds.is_beyond(cam_pos, p.position, p.scale) {
                         return None;
                     }
                     let offset = p.position - cam_pos;

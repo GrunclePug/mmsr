@@ -32,9 +32,10 @@ use spatial_viewer_ui::{
 use crate::arrangement_history::ArrangementHistory;
 use crate::folder_labels::FolderHandles;
 use crate::folders::{new_folder_center, Folder, FolderCommand, FolderKey};
-use crate::image_loading::MediaBillboard;
+use crate::image_loading::{BillboardPoint, MediaBillboard};
+use crate::image_morph::ImageMorph;
 use crate::item_actions::{drive_item_actions, ItemActionCommand, ItemActionParams, ItemActions};
-use crate::manual_spacing::{cursor_world_ray, nearest_billboard_hit};
+use crate::manual_spacing::{cursor_world_ray, nearest_picture_hit};
 use crate::media_decode::{still_frame_arguments, MediaLocation, VideoSource};
 use crate::media_probe::{MediaInfo, MediaProbe, MediaProbes};
 use crate::media_settings::{MediaSettings, SubtitleChoice, VideoFileSettings};
@@ -76,6 +77,8 @@ pub(crate) enum BillboardMenuCommand {
     RevealDownload,
     CopySourceAddress,
     OpenLinkedPage,
+    /// Makes the item's picture the one a plugin morphs the catalog into.
+    UseAsMorphTarget,
     /// A row of what the host's plugins offer.
     Action(ItemActionCommand),
     Folder(FolderCommand),
@@ -108,25 +111,77 @@ pub(crate) fn billboard_menu_systems(
 
 #[derive(Clone)]
 enum MenuTarget {
-    Billboard {
-        image_id: usize,
-        /// The item's key and media revision: what a menu row acts on, and
-        /// what tells the menu the item was replaced under it.
-        point_key: Option<Arc<str>>,
-        primary_rev: u64,
-        /// What the item's saved settings are kept under.
-        settings_key: Arc<str>,
-        path: Arc<str>,
-        is_video: bool,
-    },
+    Billboard(MenuItem),
     Folder(FolderKey),
     Space,
+}
+
+#[derive(Clone)]
+struct MenuItem {
+    image_id: usize,
+    /// The item's key and media revision: what a menu row acts on, and
+    /// what tells the menu the item was replaced under it.
+    point_key: Option<Arc<str>>,
+    primary_rev: u64,
+    /// What the item's saved settings are kept under.
+    settings_key: Arc<str>,
+    path: Arc<str>,
+    is_video: bool,
+}
+
+impl MenuItem {
+    fn was_replaced_by(&self, current: &Self) -> bool {
+        self.path != current.path
+            || self.point_key != current.point_key
+            || self.primary_rev != current.primary_rev
+    }
+}
+
+impl From<&MediaBillboard> for MenuItem {
+    fn from(billboard: &MediaBillboard) -> Self {
+        Self {
+            image_id: billboard.image_id,
+            point_key: billboard.point_key.clone(),
+            primary_rev: billboard.primary_rev,
+            settings_key: billboard.settings_key.clone(),
+            path: billboard.path.clone(),
+            is_video: billboard.is_video,
+        }
+    }
+}
+
+impl From<&BillboardPoint> for MenuItem {
+    fn from(point: &BillboardPoint) -> Self {
+        Self {
+            image_id: point.image_id,
+            point_key: point.point_key.clone(),
+            primary_rev: point.primary_rev,
+            settings_key: point.settings_key(),
+            path: point.path.clone(),
+            is_video: point.is_video,
+        }
+    }
+}
+
+/// The item as it is now. A morph also shows items that are not loaded.
+fn find_item<'a>(
+    image_id: usize,
+    mut billboards: impl Iterator<Item = &'a MediaBillboard>,
+    scene: &ExplorerScene,
+    morph: &ImageMorph,
+) -> Option<MenuItem> {
+    let loaded = billboards.find(|billboard| billboard.image_id == image_id);
+    loaded.map(MenuItem::from).or_else(|| {
+        let mut points = scene.image_points.iter();
+        let point = points.find(|point| point.image_id == image_id);
+        point.filter(|_| morph.is_displacing()).map(MenuItem::from)
+    })
 }
 
 impl BillboardMenuTarget {
     pub(crate) fn point_key(&self) -> Option<&str> {
         match self.0.as_ref()? {
-            MenuTarget::Billboard { point_key, .. } => point_key.as_deref(),
+            MenuTarget::Billboard(item) => item.point_key.as_deref(),
             MenuTarget::Folder(_) | MenuTarget::Space => None,
         }
     }
@@ -134,14 +189,14 @@ impl BillboardMenuTarget {
     /// A target as a right-click on the video would set it.
     #[cfg(test)]
     pub(crate) fn video(image_id: usize, path: &str) -> Self {
-        Self(Some(MenuTarget::Billboard {
+        Self(Some(MenuTarget::Billboard(MenuItem {
             image_id,
             point_key: None,
             primary_rev: 0,
             settings_key: path.into(),
             path: path.into(),
             is_video: true,
-        }))
+        })))
     }
 }
 
@@ -152,6 +207,7 @@ pub(crate) struct BillboardMenuMedia<'w> {
     settings: Res<'w, MediaSettings>,
     actions: ResMut<'w, ItemActions>,
     proxy: Option<Res<'w, bevy::winit::EventLoopProxyWrapper>>,
+    morph: Res<'w, ImageMorph>,
 }
 
 /// Finds the point for a menu target, including finite catalogs without keys.
@@ -214,11 +270,12 @@ pub(crate) fn open_billboard_menu(
     else {
         return;
     };
-    let billboard_hit = nearest_billboard_hit(
+    let billboard_hit = nearest_picture_hit(
         ray_origin,
         ray_direction,
         scene.billboard_world_size,
         &billboards,
+        &media.morph,
     );
     let image_id = nearest_strip_hit(
         ray_origin,
@@ -233,6 +290,7 @@ pub(crate) fn open_billboard_menu(
         .filter(|handle| billboard_hit.is_none_or(|hit| handle.distance < hit.distance));
     let pressed_folder = match &handle {
         Some(handle) => Some(&handle.key),
+        None if media.morph.is_displacing() => None,
         None => scene.folders.pressed_folder(
             ray_origin,
             ray_direction,
@@ -252,13 +310,11 @@ pub(crate) fn open_billboard_menu(
         menu.open(cursor, model);
         return;
     }
-    let billboard = image_id.and_then(|image_id| {
-        billboards
-            .iter()
-            .map(|(billboard, _, _)| billboard)
-            .find(|billboard| billboard.image_id == image_id)
+    let item = image_id.and_then(|image_id| {
+        let loaded = billboards.iter().map(|(billboard, _, _)| billboard);
+        find_item(image_id, loaded, &scene, &media.morph)
     });
-    let Some(billboard) = billboard else {
+    let Some(item) = item else {
         let shown_positions = billboards
             .iter()
             .filter(|(_, _, visibility)| **visibility != Visibility::Hidden)
@@ -286,42 +342,26 @@ pub(crate) fn open_billboard_menu(
         menu.open(cursor, model);
         return;
     };
-    let path = billboard.path.clone();
-    if billboard.is_video {
+    if item.is_video {
         media
             .probes
-            .request(&billboard.settings_key, Path::new(&*path));
+            .request(&item.settings_key, Path::new(&*item.path));
     }
-    let point = find_point(
-        &scene.projection,
-        billboard.image_id,
-        billboard.point_key.as_deref(),
-    );
-    if let Some(key) = billboard.point_key.as_deref() {
+    if let Some(key) = item.point_key.as_deref() {
         let wake = media.proxy.as_ref().map(|proxy| (***proxy).clone());
         media.actions.fetch_live(&scene.client, key, wake);
     }
     media.actions.remember_anchor(cursor);
     let model = billboard_menu_model(
-        billboard.image_id,
-        &path,
-        &billboard.settings_key,
-        billboard.is_video,
+        &item,
         &media.probes,
         &media.settings,
         &media.actions,
-        point,
+        &scene.projection,
         media.discovery.as_deref(),
-        &scene.projection.cap_table,
+        media.morph.is_offered(),
     );
-    target.0 = Some(MenuTarget::Billboard {
-        image_id: billboard.image_id,
-        point_key: billboard.point_key.clone(),
-        primary_rev: billboard.primary_rev,
-        settings_key: billboard.settings_key.clone(),
-        path,
-        is_video: billboard.is_video,
-    });
+    target.0 = Some(MenuTarget::Billboard(item));
     menu.open(cursor, model);
 }
 
@@ -336,6 +376,7 @@ pub(crate) fn refresh_billboard_menu(
     probes: Res<MediaProbes>,
     media_settings: Res<MediaSettings>,
     actions: Res<ItemActions>,
+    morph: Res<ImageMorph>,
     billboards: Query<&MediaBillboard>,
     target: Res<BillboardMenuTarget>,
     mut menu: ResMut<ContextMenu<BillboardMenuCommand>>,
@@ -351,22 +392,8 @@ pub(crate) fn refresh_billboard_menu(
         menu.close();
         return;
     }
-    let (image_id, path, settings_key, point_key, primary_rev, is_video) = match current {
-        MenuTarget::Billboard {
-            image_id,
-            path,
-            settings_key,
-            point_key,
-            primary_rev,
-            is_video,
-        } => (
-            image_id,
-            path,
-            settings_key,
-            point_key,
-            primary_rev,
-            is_video,
-        ),
+    let item = match current {
+        MenuTarget::Billboard(item) => item,
         MenuTarget::Folder(folder) => {
             if scene
                 .folders
@@ -381,56 +408,44 @@ pub(crate) fn refresh_billboard_menu(
     };
     // An item replaced under the menu (a new revision of its media) is not
     // the item the menu was opened for.
-    let loaded = billboards.iter().any(|billboard| {
-        billboard.image_id == *image_id
-            && billboard.path == *path
-            && billboard.point_key == *point_key
-            && billboard.primary_rev == *primary_rev
-    });
-    if !loaded {
+    let now = find_item(item.image_id, billboards.iter(), &scene, &morph);
+    if now.is_none_or(|now| item.was_replaced_by(&now)) {
         menu.close();
         return;
     }
-    let point = find_point(&scene.projection, *image_id, point_key.as_deref());
     menu.update(billboard_menu_model(
-        *image_id,
-        path,
-        settings_key,
-        *is_video,
+        item,
         &probes,
         &media_settings,
         &actions,
-        point,
+        &scene.projection,
         discovery.as_deref(),
-        &scene.projection.cap_table,
+        morph.is_offered(),
     ));
 }
 
 /// A billboard's menu: a video's or an image's, then what the host's
 /// plugins offer for it.
-#[allow(clippy::too_many_arguments)]
 fn billboard_menu_model(
-    image_id: usize,
-    path: &Arc<str>,
-    settings_key: &Arc<str>,
-    is_video: bool,
+    item: &MenuItem,
     probes: &MediaProbes,
     media_settings: &MediaSettings,
     actions: &ItemActions,
-    point: Option<&ProjectionPoint>,
+    projection: &spatial_api::ProjectionPage,
     discovery: Option<&spatial_viewer_ui::discovery_panel::Panel>,
-    cap_table: &[String],
+    offers_morph: bool,
 ) -> ContextMenuModel<BillboardMenuCommand> {
-    let mut model = if is_video {
+    let mut model = if item.is_video {
         video_menu_model(
-            image_id,
-            path,
-            probes.get(settings_key),
-            &media_settings.video_or_path(settings_key, path),
+            item.image_id,
+            &item.path,
+            probes.get(&item.settings_key),
+            &media_settings.video_or_path(&item.settings_key, &item.path),
         )
     } else {
-        image_menu_model(image_id, path)
+        image_menu_model(item.image_id, &item.path)
     };
+    let point = find_point(projection, item.image_id, item.point_key.as_deref());
     if discovery
         .is_some_and(|panel| panel.can_target(point.is_some_and(|p| p.semantic_target_eligible)))
     {
@@ -442,7 +457,7 @@ fn billboard_menu_model(
             }],
         });
     }
-    if path.is_empty() {
+    if item.path.is_empty() {
         if let Some(label) = point.and_then(|point| point.face_label.as_ref()) {
             model.title.clone_from(label);
         }
@@ -450,16 +465,25 @@ fn billboard_menu_model(
     if let Some(detail) = point.and_then(|point| point.score_detail.as_deref()) {
         model.title = format!("{} · {detail}", model.title);
     }
+    if offers_morph {
+        model.sections.push(ContextMenuSection {
+            heading: Some("Morph".to_owned()),
+            items: vec![ContextMenuItem::Action {
+                label: "Use as morph target".to_owned(),
+                command: BillboardMenuCommand::UseAsMorphTarget,
+            }],
+        });
+    }
     if let Some(section) = point
         .and_then(|point| point.web.as_ref())
-        .and_then(|web| actions.legacy_web_section(settings_key, web))
+        .and_then(|web| actions.legacy_web_section(&item.settings_key, web))
     {
         model.sections.push(section);
     }
     model.sections.extend(actions.sections_for(
         ActionTargetScope::SingleBillboard,
         point,
-        cap_table,
+        &projection.cap_table,
     ));
     model
 }
@@ -477,16 +501,18 @@ pub(crate) fn apply_billboard_menu_commands(
     target: Res<BillboardMenuTarget>,
     mut menu: ResMut<ContextMenu<BillboardMenuCommand>>,
     mut folder_commands: MessageWriter<FolderCommand>,
+    mut morph: ResMut<ImageMorph>,
+    scene: Res<ExplorerScene>,
 ) {
     for command in menu.take_activated() {
         if command == BillboardMenuCommand::FindSimilar {
             if let (
                 Some(pause),
                 Some(panel),
-                Some(MenuTarget::Billboard {
+                Some(MenuTarget::Billboard(MenuItem {
                     point_key: Some(key),
                     ..
-                }),
+                })),
             ) = (pause.as_mut(), discovery.as_mut(), target.0.as_ref())
             {
                 if panel.can_target(true) {
@@ -512,9 +538,10 @@ pub(crate) fn apply_billboard_menu_commands(
         }
         if let BillboardMenuCommand::Action(action) = command {
             let (scope, point_key) = match target.0.as_ref() {
-                Some(MenuTarget::Billboard { point_key, .. }) => {
-                    (ActionTargetScope::SingleBillboard, point_key.as_deref())
-                }
+                Some(MenuTarget::Billboard(item)) => (
+                    ActionTargetScope::SingleBillboard,
+                    item.point_key.as_deref(),
+                ),
                 Some(MenuTarget::Space) => (ActionTargetScope::Space, None),
                 Some(MenuTarget::Folder(_)) => (ActionTargetScope::Folder, None),
                 None => continue,
@@ -522,13 +549,13 @@ pub(crate) fn apply_billboard_menu_commands(
             item_actions.handle_command(action, scope, point_key);
             continue;
         }
-        let Some(MenuTarget::Billboard {
+        let Some(MenuTarget::Billboard(MenuItem {
             image_id,
             path,
             settings_key,
             point_key,
             ..
-        }) = target.0.as_ref()
+        })) = target.0.as_ref()
         else {
             continue;
         };
@@ -590,6 +617,13 @@ pub(crate) fn apply_billboard_menu_commands(
             BillboardMenuCommand::RevealInFileBrowser => reveal_in_file_browser(path),
             BillboardMenuCommand::OpenInDefaultApp => open_in_default_app(path),
             BillboardMenuCommand::CopyPath => clipboard.copy(path),
+            BillboardMenuCommand::UseAsMorphTarget => {
+                let point = scene
+                    .image_points
+                    .iter()
+                    .find(|point| point.image_id == *image_id && point.point_key == *point_key);
+                morph.use_item(point);
+            }
             BillboardMenuCommand::Download
             | BillboardMenuCommand::RevealDownload
             | BillboardMenuCommand::CopySourceAddress
@@ -1146,22 +1180,36 @@ mod tests {
             streamed: true,
             links_to: Some("https://example.test/gallery".into()),
         });
-        let image_id = point.image_id;
-        let path = Arc::<str>::from(point.path.as_str());
-        let point = find_point(&projection, image_id, None);
+        let item = MenuItem {
+            image_id: point.image_id,
+            point_key: None,
+            primary_rev: 0,
+            settings_key: point.path.as_str().into(),
+            path: point.path.as_str().into(),
+            is_video: false,
+        };
         for supported in [false, true] {
             let model = billboard_menu_model(
-                image_id,
-                &path,
-                &path,
-                false,
+                &item,
                 &MediaProbes::default(),
                 &MediaSettings::in_memory(),
                 &ItemActions::new(supported),
-                point,
+                &projection,
                 None,
-                &[],
+                supported,
             );
+            let offers_morph = model.sections.iter().any(|section| {
+                section.items.iter().any(|item| {
+                    matches!(
+                        item,
+                        ContextMenuItem::Action {
+                            command: BillboardMenuCommand::UseAsMorphTarget,
+                            ..
+                        }
+                    )
+                })
+            });
+            assert_eq!(offers_morph, supported);
             let web = model
                 .sections
                 .iter()
@@ -1365,8 +1413,15 @@ fn discovery_space_entry_is_gated() {
 fn discovery_target_menu_requires_all_three_gates() {
     let mut projection =
         crate::catalog_load::tests::test_snapshot(&[(1, [0.; 3])], true).projection;
-    let point = &mut projection.points[0];
     let path = Arc::<str>::from("seed.png");
+    let item = MenuItem {
+        image_id: 1,
+        point_key: projection.points[0].point_key.as_deref().map(Arc::from),
+        primary_rev: 0,
+        settings_key: path.clone(),
+        path,
+        is_video: false,
+    };
     for mask in 0..8 {
         let mut panel = spatial_viewer_ui::discovery_panel::Panel::default();
         if mask & 1 != 0 {
@@ -1377,18 +1432,15 @@ fn discovery_target_menu_requires_all_three_gates() {
             });
         }
         panel.offer.semantic_target = mask & 2 != 0;
-        point.semantic_target_eligible = mask & 4 != 0;
+        projection.points[0].semantic_target_eligible = mask & 4 != 0;
         let model = billboard_menu_model(
-            1,
-            &path,
-            &path,
-            false,
+            &item,
             &MediaProbes::default(),
             &MediaSettings::in_memory(),
             &ItemActions::new(false),
-            Some(point),
+            &projection,
             Some(&panel),
-            &[],
+            false,
         );
         assert_eq!(model.sections.iter().flat_map(|s|&s.items).any(|i|matches!(i,ContextMenuItem::Action{label,command:BillboardMenuCommand::FindSimilar} if label=="Find similar images…")),mask==7);
     }

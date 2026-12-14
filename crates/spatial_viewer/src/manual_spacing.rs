@@ -80,6 +80,7 @@ use crate::folders::{
 use crate::image_loading::{
     billboard_rotation, BillboardPoint, BillboardWorldSize, ImageLoadingState, MediaBillboard,
 };
+use crate::image_morph::ImageMorph;
 use crate::point_cloud::PointCloud;
 use crate::video_controls::{ray_plane_hit, ray_rect_hit};
 use crate::video_strip::{nearest_strip_hit, VideoStripHitQuery};
@@ -103,7 +104,7 @@ pub(crate) const HIGHLIGHT_RIM_FRACTION: f32 = 0.03;
 /// away from the camera) the highlight quad sits to avoid z-fighting.
 pub(crate) const HIGHLIGHT_BEHIND_OFFSET_FACTOR: f32 = 0.02;
 /// Matches the point cloud's `SELECTED` palette entry.
-const HIGHLIGHT_COLOR: Color = Color::srgba(1.0, 0.86, 0.24, 0.9);
+pub(crate) const HIGHLIGHT_COLOR: Color = Color::srgba(1.0, 0.86, 0.24, 0.9);
 /// Fraction of the camera distance the translate gizmo spans, keeping its
 /// on-screen size constant while flying.
 const TRANSLATE_GIZMO_SCREEN_FACTOR: f32 = 0.09;
@@ -363,6 +364,20 @@ impl SelectionState {
         self.placeables.contains(&entity)
     }
 
+    /// The selected image, when nothing else is selected.
+    pub(crate) fn only_image(&self) -> Option<usize> {
+        let mut selected = self.selected.iter().copied();
+        (self.selected.len() == 1 && self.folders.is_empty() && self.placeables.is_empty())
+            .then(|| selected.next())
+            .flatten()
+    }
+
+    /// Whether a morph has what is selected. Where items stand during one is
+    /// no part of the arrangement, so nothing moves them.
+    fn is_held_by(&self, morph: &ImageMorph) -> bool {
+        morph.is_displacing() && !(self.selected.is_empty() && self.folders.is_empty())
+    }
+
     fn is_empty(&self) -> bool {
         self.selected.is_empty() && self.folders.is_empty() && self.placeables.is_empty()
     }
@@ -498,6 +513,22 @@ impl SelectionState {
     /// A press is held: a drag may still be changing the arrangement.
     pub(crate) fn pressing(&self) -> bool {
         self.press.is_some()
+    }
+
+    /// Presses on empty space, or lets go.
+    #[cfg(test)]
+    pub(crate) fn set_pressing(&mut self, pressing: bool) {
+        self.press = pressing.then(|| {
+            PressState::new(PressKind::Box {
+                start: Vec2::ZERO,
+                extend: true,
+                before_images: HashSet::new(),
+                before_folders: HashSet::new(),
+                before_placeables: HashSet::new(),
+                accumulated_motion: 0.0,
+                dragging: false,
+            })
+        });
     }
 
     /// Something selected has moved during the press still held.
@@ -689,7 +720,7 @@ impl ImagePointIndex {
         )
     }
 
-    fn get(&self, image_id: usize) -> Option<usize> {
+    pub(crate) fn get(&self, image_id: usize) -> Option<usize> {
         self.0.get(&image_id).copied()
     }
 }
@@ -705,6 +736,7 @@ pub struct SelectionDragStores<'w> {
     catalog_load_task: ResMut<'w, CatalogLoadTask>,
     folder_view: ResMut<'w, FolderViewState>,
     placeable_moves: MessageWriter<'w, PlaceableMoved>,
+    morph: Res<'w, ImageMorph>,
 }
 
 /// Every placeable's transform, which the selection writes to move it.
@@ -972,11 +1004,12 @@ pub fn handle_selection_and_drag(
                 return;
             }
         }
-        let billboard_hit = nearest_billboard_hit(
+        let billboard_hit = nearest_picture_hit(
             ray_origin,
             ray_direction,
             stores.scene.billboard_world_size,
             &queries.billboards,
+            &stores.morph,
         );
         // Presses on a visible video control strip belong to playback, which
         // already acted on them this frame, and never touch the selection.
@@ -1017,6 +1050,8 @@ pub fn handle_selection_and_drag(
             .is_some_and(|handle| handle.kind == FolderHandleKind::Label);
         let pressed_folder = match handle {
             Some(handle) => Some(handle.key),
+            // Folders cannot be seen while a morph has their images.
+            None if stores.morph.is_displacing() => None,
             None => stores
                 .scene
                 .folders
@@ -1113,6 +1148,11 @@ pub fn handle_selection_and_drag(
             .map(|motion| motion.delta.length())
             .sum();
         box_select(selection, motion, &stores, &queries, &mut selection_box);
+        return;
+    }
+    if selection.is_held_by(&stores.morph) {
+        mouse_motion.clear();
+        mouse_wheel.clear();
         return;
     }
     let moving = selection.moving(&stores.scene.folders);
@@ -1440,13 +1480,18 @@ fn box_select(
             placeables.insert(entity);
         }
     }
-    for (billboard, transform, visibility) in &queries.billboards {
-        let full_size = stores
-            .loading
-            .loaded_point(billboard.image_id)
-            .is_some_and(|point| point.scale >= 1.0);
-        if *visibility != Visibility::Hidden && full_size && covers(transform.translation()) {
-            images.insert(billboard.image_id);
+    if stores.morph.is_displacing() {
+        let covered = stores.morph.shown().filter(|(_, place)| covers(*place));
+        images.extend(covered.map(|(image_id, _)| image_id));
+    } else {
+        for (billboard, transform, visibility) in &queries.billboards {
+            let full_size = stores
+                .loading
+                .loaded_point(billboard.image_id)
+                .is_some_and(|point| point.scale >= 1.0);
+            if *visibility != Visibility::Hidden && full_size && covers(transform.translation()) {
+                images.insert(billboard.image_id);
+            }
         }
     }
     for folder in stores
@@ -1713,6 +1758,7 @@ pub fn sync_translate_gizmo(
     scene: Res<ExplorerScene>,
     mut gizmo: ResMut<TranslateGizmo>,
     render_target: Res<SceneRenderTarget>,
+    morph: Res<ImageMorph>,
     camera_query: GizmoCameraQuery,
     billboards: GizmoBillboardQuery,
     placeables: GizmoPlaceableQuery,
@@ -1743,7 +1789,8 @@ pub fn sync_translate_gizmo(
             selected_count += 1;
         }
     }
-    if selected_count == 0 {
+    // Arrows only show where pulling one moves something.
+    if selected_count == 0 || selection.is_held_by(&morph) {
         if let Some(root) = gizmo.root.take() {
             commands.entity(root).despawn();
         }
@@ -1975,6 +2022,24 @@ pub(crate) fn nearest_billboard_hit(
                 distance,
             })
         })
+        .min_by(|left, right| left.distance.total_cmp(&right.distance))
+}
+
+/// As [`nearest_billboard_hit`], but among all items while a morph shows them,
+/// loaded or not.
+pub(crate) fn nearest_picture_hit(
+    ray_origin: Vec3,
+    ray_direction: Vec3,
+    billboard_size: f32,
+    billboards: &Query<(&MediaBillboard, &GlobalTransform, &Visibility)>,
+    morph: &ImageMorph,
+) -> Option<BillboardHit> {
+    // A loaded one may have grown past its place in the morph.
+    let loaded = nearest_billboard_hit(ray_origin, ray_direction, billboard_size, billboards);
+    let morphed = morph.nearest_hit(ray_origin, ray_direction);
+    [loaded, morphed]
+        .into_iter()
+        .flatten()
         .min_by(|left, right| left.distance.total_cmp(&right.distance))
 }
 
@@ -2281,6 +2346,124 @@ mod tests {
         let mut ids: Vec<usize> = selection.selected.iter().copied().collect();
         ids.sort_unstable();
         ids
+    }
+
+    #[test]
+    fn a_morph_holds_images_and_folders_but_not_placeables() {
+        let points = crate::image_morph::tests::scattered(1);
+        let morph = ImageMorph::displacing(&points, Transform::IDENTITY);
+        let mut selection = SelectionState::default();
+        assert!(!selection.is_held_by(&morph));
+        selection.placeables.insert(Entity::PLACEHOLDER);
+        assert!(!selection.is_held_by(&morph));
+        selection.selected.insert(1);
+        assert!(selection.is_held_by(&morph));
+        assert!(!selection.is_held_by(&ImageMorph::default()));
+    }
+
+    /// Scrolling while an item is held moves it, unless a morph holds it.
+    #[test]
+    fn nothing_drags_an_item_out_of_a_morph() {
+        let mut point = crate::image_morph::tests::scattered(1).remove(0);
+        point.position = Vec3::NEG_Z * 50.0;
+        let points = vec![point.clone()];
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .add_message::<MouseMotion>()
+            .add_message::<MouseWheel>()
+            .add_message::<PlaceableMoved>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<spatial_viewer_ui::ControlBindings>()
+            .init_resource::<spatial_viewer_ui::ControlInputState>()
+            .init_resource::<spatial_viewer_ui::TypingFocus>()
+            .init_resource::<Assets<Image>>()
+            .init_resource::<PauseMenuState>()
+            .init_resource::<UiInputCapture>()
+            .init_resource::<RenderResolutionSettings>()
+            .insert_resource(BillboardFacingSettings {
+                axis: BillboardFacingAxis::All,
+            })
+            .insert_resource(BillboardControls {
+                max_texture_side: 0,
+                texture_budget_mib: 1,
+                billboards_pill_expanded: false,
+                show_coordinates: false,
+                snap_to_grid: false,
+                grow_on_hover: false,
+                score_strength: 0.0,
+            })
+            .init_resource::<TranslateGizmo>()
+            .init_resource::<FolderHandles>()
+            .init_resource::<SelectionBox>()
+            .init_resource::<SelectionState>()
+            .insert_resource(crate::tests::test_scene())
+            .insert_resource(ImagePointIndex::new(&points))
+            .insert_resource(ImageLoadingState::new(Vec::new(), 1 << 30, 1, 0))
+            .init_resource::<PointCloud>()
+            .insert_resource(NavigationTargets::from_positions([]))
+            .init_resource::<CatalogLoadTask>()
+            .init_resource::<FolderViewState>()
+            .init_resource::<ImageMorph>()
+            .add_systems(Update, handle_selection_and_drag);
+        app.world_mut().spawn((
+            FlyCamera {
+                yaw: 0.0,
+                pitch: 0.0,
+                sensitivity: 0.002,
+                velocity: Vec3::ZERO,
+                velocity_response: 6.5,
+            },
+            Camera::default(),
+            Transform::IDENTITY,
+        ));
+        app.world_mut()
+            .resource_mut::<ExplorerScene>()
+            .image_points
+            .clone_from(&points);
+        let (billboard, _) = crate::image_loading::make_test_resident(app.world_mut(), point);
+        let select = app
+            .world()
+            .resource::<spatial_viewer_ui::ControlBindings>()
+            .chords(Action::Select)
+            .find_map(|chord| match chord.input {
+                spatial_viewer_ui::Input::Mouse(button) => Some(button),
+                _ => None,
+            })
+            .expect("a mouse button selects");
+        let mut buttons = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
+        buttons.press(select);
+        buttons.clear();
+
+        let mut moved_with = |morph: ImageMorph| {
+            let before = app.world().get::<Transform>(billboard).unwrap().translation;
+            app.insert_resource(morph);
+            let mut selection = app.world_mut().resource_mut::<SelectionState>();
+            selection.selected.insert(1);
+            selection.press = Some(PressState::new(PressKind::Item {
+                grabbed: Grabbed::Billboard {
+                    image_id: 1,
+                    release: ClickRelease::Deselect,
+                },
+                pressed_at_seconds: 0.0,
+                accumulated_motion: 0.0,
+                dragging: true,
+                drag_anchor_direction: Vec3::NEG_Z,
+                last_cursor_direction: Vec3::NEG_Z,
+                last_camera_position: Vec3::ZERO,
+            }));
+            app.world_mut().write_message(MouseWheel {
+                unit: bevy::input::mouse::MouseScrollUnit::Line,
+                x: 0.0,
+                y: 1.0,
+                window: Entity::PLACEHOLDER,
+            });
+            app.update();
+            app.world().get::<Transform>(billboard).unwrap().translation != before
+        };
+        assert!(moved_with(ImageMorph::default()));
+        let morph = ImageMorph::displacing(&points, Transform::IDENTITY);
+        assert!(!moved_with(morph));
     }
 
     #[test]

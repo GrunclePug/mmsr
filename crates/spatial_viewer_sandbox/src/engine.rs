@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{anyhow, Result};
 use thiserror::Error;
@@ -14,7 +14,7 @@ use crate::host_state::{HostState, MAX_LOG_LINE_CHARS};
 use crate::limits::GlobalResourceTracker;
 use crate::types::{
     estimate_scene_prim_bytes, estimate_ui_node_bytes, FaultKind, ModuleFault, ModuleFrameOutput,
-    ModuleKey, ModuleSpec, ModuleStatus, PluginEvent, SceneSnapshot,
+    ModuleKey, ModuleSpec, ModuleStatus, MorphCommand, MorphStatus, PluginEvent, SceneSnapshot,
 };
 use crate::validate::{
     is_valid_route_prefix, sanitize_text, validate_component_bytes, ValidatedComponentMeta,
@@ -25,15 +25,23 @@ use crate::wit;
 use crate::wit::spatial::viewer::{
     scene as wit_scene, surface as wit_surface, types as wit_types, ui as wit_ui,
 };
+use crate::wit_morph_access::spatial::viewer::morph as wit_morph;
 
 /// Maximum Wasm call stack size per store (`512 KiB`).
 pub const MAX_WASM_STACK_BYTES: usize = 512 * 1024;
 
-/// Wall-clock epoch budget for `Linker::instantiate` + `init()` (`250 ms`).
+/// Running time `Linker::instantiate` + `init()` may take (`250 ms`).
 pub const INIT_EPOCH_MS: u64 = 250;
 
-/// Wall-clock epoch budget for one per-module frame slice (`4 ms`).
+/// Running time one per-module frame slice may take (`4 ms`).
 pub const FRAME_EPOCH_MS: u64 = 4;
+
+/// How often the watchdog has running guests checked.
+const EPOCH: Duration = Duration::from_millis(1);
+
+fn epochs_in(budget: Duration) -> u64 {
+    budget.as_millis().clamp(1, u128::from(INIT_EPOCH_MS)) as u64
+}
 
 /// Tight Wasmtime `hostcall_fuel` ceiling when `viewer_pixel_buffer` is NOT granted (`256 KiB`).
 pub const HOSTCALL_FUEL_STANDARD_BYTES: usize = 256 * 1024;
@@ -315,20 +323,12 @@ impl SandboxEngine {
         store.set_hostcall_fuel(hostcall_fuel);
         store.set_max_component_handles(MAX_COMPONENT_HANDLES);
         store.epoch_deadline_callback(|mut ctx| {
-            let now = Instant::now();
-            let deadline = ctx.data().call_deadline();
-            if now >= deadline {
-                ctx.data_mut().record_fault(
-                    FaultKind::EpochTimeout,
-                    "wall-clock epoch deadline exceeded",
-                );
-                return Err(anyhow!("wall-clock epoch deadline exceeded"));
-            }
-            let remaining_ms = deadline
-                .saturating_duration_since(now)
-                .as_millis()
-                .clamp(1, u128::from(INIT_EPOCH_MS)) as u64;
-            Ok(UpdateDeadline::Continue(remaining_ms))
+            let Some(remaining) = ctx.data().slice().remaining() else {
+                ctx.data_mut()
+                    .record_fault(FaultKind::EpochTimeout, "epoch deadline exceeded");
+                return Err(anyhow!("epoch deadline exceeded"));
+            };
+            Ok(UpdateDeadline::Continue(epochs_in(remaining)))
         });
 
         // Keep EpochWatchdog awake across instantiation + init + runtime lifetime.
@@ -443,7 +443,7 @@ impl ModuleInstance {
     /// Steps one frame slice for this module.
     ///
     /// Arms Wasm fuel **once** for the entire frame slice (never resetting per
-    /// event) and enforces the `4 ms` epoch + wall-clock deadline. On any trap,
+    /// event) and enforces the `4 ms` epoch deadline. On any trap,
     /// OOM, fuel/epoch exhaustion, hostcall cap, or single-commit ABI failure,
     /// returns `Err((fault, teardown_output))` — the caller must immediately
     /// drop this `ModuleInstance` to quarantine and reclaim all memory.
@@ -451,10 +451,10 @@ impl ModuleInstance {
         &mut self,
         events: &[PluginEvent],
         scene_for_sampling: Option<&SceneSnapshot>,
-        deadline_ms: u64,
+        morph: &Arc<MorphStatus>,
+        budget: Duration,
     ) -> Result<ModuleFrameOutput, Box<(ModuleFault, ModuleFrameOutput)>> {
-        let now = Instant::now();
-        let clamped_deadline_ms = deadline_ms.clamp(1, FRAME_EPOCH_MS);
+        let budget = budget.clamp(EPOCH, Duration::from_millis(FRAME_EPOCH_MS));
         let frame_fuel = self.store.data().limits.max_fuel_per_frame;
 
         if let Err(err) = self.store.set_fuel(frame_fuel) {
@@ -466,14 +466,13 @@ impl ModuleInstance {
             let teardown = self.build_teardown_output(&fault);
             return Err(Box::new((fault, teardown)));
         }
-        self.store.set_epoch_deadline(clamped_deadline_ms);
-        self.store
-            .data_mut()
-            .begin_frame_slice(Duration::from_millis(clamped_deadline_ms), now);
+        self.store.set_epoch_deadline(epochs_in(budget));
+        self.store.data_mut().begin_frame_slice(budget);
 
         if let Some(scene) = scene_for_sampling {
             self.store.data_mut().update_scene_samples(scene);
         }
+        self.store.data_mut().update_morph_status(morph);
 
         for event in events {
             let Some(wit_event) = self.store.data_mut().prepare_event(event) else {
@@ -590,7 +589,7 @@ pub(crate) fn build_hardened_config() -> Config {
     cfg
 }
 
-/// Deducts proportional Wasm fuel from `Store` and enforces wall-clock deadline + call caps.
+/// Deducts proportional Wasm fuel from `Store` and enforces the deadline + call caps.
 fn meter_host_call(
     caller: &mut StoreContextMut<'_, HostState>,
     lifted_bytes: usize,
@@ -819,6 +818,54 @@ fn build_zero_wasi_linker(engine: &Engine) -> Result<Linker<HostState>> {
                     .host_request_camera_focus(target_cube, radius_cubes),))
             },
         )?;
+    }
+
+    // 5. spatial:viewer/morph@1.0.0
+    {
+        type CommandResult = Result<(Result<(), String>,)>;
+
+        let mut morph = linker.instance("spatial:viewer/morph@1.0.0")?;
+        morph.func_wrap(
+            "get-status",
+            |mut caller: StoreContextMut<'_, HostState>,
+             (): ()|
+             -> Result<(Result<wit_morph::Status, String>,)> {
+                meter_host_call(&mut caller, 0, 1, false)?;
+                Ok((caller.data().morph_get_status(),))
+            },
+        )?;
+        morph.func_wrap(
+            "draw-preview",
+            |mut caller: StoreContextMut<'_, HostState>, (surface_id,): (u32,)| -> CommandResult {
+                let bytes = caller.data().surface_bytes(surface_id);
+                meter_host_call(&mut caller, bytes, 1, true)?;
+                Ok((caller.data_mut().morph_draw_preview(surface_id),))
+            },
+        )?;
+        morph.func_wrap(
+            "start",
+            |mut caller: StoreContextMut<'_, HostState>,
+             (framing,): (wit_morph::Framing,)|
+             -> CommandResult {
+                meter_host_call(&mut caller, 4, 1, false)?;
+                let command = MorphCommand::Start(framing.into());
+                Ok((caller.data_mut().morph_request(command),))
+            },
+        )?;
+        for (name, command) in [
+            ("choose-target", MorphCommand::ChooseTarget),
+            ("use-selection", MorphCommand::UseSelection),
+            ("stop", MorphCommand::Stop),
+            ("restore", MorphCommand::Restore),
+        ] {
+            morph.func_wrap(
+                name,
+                move |mut caller: StoreContextMut<'_, HostState>, (): ()| -> CommandResult {
+                    meter_host_call(&mut caller, 0, 1, false)?;
+                    Ok((caller.data_mut().morph_request(command),))
+                },
+            )?;
+        }
     }
 
     Ok(linker)

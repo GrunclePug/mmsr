@@ -26,6 +26,7 @@ use spatial_viewer_ui::FolderControls;
 use crate::axis_gizmo::{blend_label_pixel, render_tag, AXIS_TEXT_COLORS};
 use crate::folders::{Folder, FolderKey, FolderShell};
 use crate::image_loading::BillboardLabelFont;
+use crate::image_morph::ImageMorph;
 use crate::video_controls::ray_rect_hit;
 use crate::{ExplorerScene, FlyCamera};
 
@@ -282,6 +283,7 @@ pub(crate) fn sync_folder_labels(
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     camera: Query<&Transform, With<FlyCamera>>,
+    morph: Res<ImageMorph>,
     tags: TagQuery,
     icons: CloseIconQuery,
 ) {
@@ -293,7 +295,8 @@ pub(crate) fn sync_folder_labels(
     let folders = &scene.folders;
     let distance =
         |folder: &Folder| distance_to_box(camera.translation, folder.center, folder.size);
-    let in_range = |folder: &Folder| folder.visible && distance(folder) <= range;
+    let in_range =
+        |folder: &Folder| folder.visible && distance(folder) <= range && !morph.is_displacing();
     let wanted = |key: &FolderKey| folders.get(key).filter(|folder| in_range(folder));
     // A folder's own tag setting wins over the one for every folder.
     let tag_shown = |folder: &Folder| folder.tag_override.unwrap_or(controls.display.tags);

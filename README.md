@@ -254,6 +254,22 @@ jumps straight to where it ends; a strip that does not follow the view stays
 put along its video's bottom edge. Moving the view, and billboards turning to
 face it, are not animations. The settings are kept between sessions.
 
+### Image Morph
+
+Enable **Image Morph** in **Plugins** to turn the catalog into another image.
+Choose that image from a file, from the selected image, or by right-clicking one
+and picking **Use as morph target**, then press **Morph** in the panel. The
+images fly to where they make up the target as seen from where the camera is,
+and keep improving on it until that stops paying off. Flying around meanwhile
+changes nothing about the picture they make. **Morph from here** makes it again
+for the current view, starting from where the images are. **Stop** halts
+everything where it is, and **Restore layout** brings everything back: the
+arrangement of the catalog is never changed.
+
+Choosing a target reads every image of the catalog once, which can take minutes
+for a large one on a slow disk. Morphing can start meanwhile, and takes in the
+images as their colors come in. They are kept in a small cache for next time.
+
 ## Command-line options
 
 ```text
@@ -290,6 +306,7 @@ and [`crates/spatial_plugin_protocol`](crates/spatial_plugin_protocol).
 | `spatial_sdk` | Rust plugin SDK |
 | `spatial_luau_worker` | Sandboxed Luau plugin runtime (`spatial_host --lua-worker`) |
 | `spatial_geometry` | Engine-free geometry helpers |
+| `spatial_morph` | Works out how a catalog's images make up another image |
 | `plugins/{shapes,dimensions,url-catalog,embeddings}` | Bundled, individually disableable official plugins |
 | `sdk/{python,go,conformance}` | Zero-dependency Python/Go SDKs and shared conformance suite |
 

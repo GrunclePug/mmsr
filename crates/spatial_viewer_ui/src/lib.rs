@@ -272,7 +272,7 @@ pub enum AxisGizmoFace {
     NegativeZ,
 }
 
-#[derive(Resource)]
+#[derive(Clone, Copy, Resource)]
 pub struct BillboardFacingSettings {
     pub axis: BillboardFacingAxis,
 }

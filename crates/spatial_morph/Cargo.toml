@@ -1,0 +1,11 @@
+[package]
+name = "spatial_morph"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+# Only vector types are needed here; depending on bevy_math directly keeps
+# this crate (and its tests) free of the full engine.
+bevy_math.workspace = true

@@ -11,6 +11,7 @@ use spatial_viewer_ui::{SearchControls, SearchRequest};
 
 use crate::fit_view::{fly_to_fit, CameraFlight};
 use crate::folders::FolderViewState;
+use crate::image_morph::ImageMorph;
 use crate::manual_spacing::SelectionState;
 use crate::{ExplorerScene, FlyCamera};
 
@@ -55,6 +56,7 @@ pub(crate) fn run_search(
     mut controls: ResMut<SearchControls>,
     mut state: ResMut<SearchState>,
     scene: Res<ExplorerScene>,
+    morph: Res<ImageMorph>,
     mut selection: ResMut<SelectionState>,
     mut folder_view: ResMut<FolderViewState>,
     mut flight: ResMut<CameraFlight>,
@@ -119,6 +121,7 @@ pub(crate) fn run_search(
     if focus_match(
         image_id,
         &scene,
+        &morph,
         &mut folder_view,
         &mut flight,
         &mut selection,
@@ -132,9 +135,11 @@ pub(crate) fn run_search(
 /// Flies to and selects `image_id`, returning `true` once focused or when
 /// focusing cannot proceed, and `false` only while waiting for an enclosing
 /// folder to finish opening.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn focus_match(
     image_id: usize,
     scene: &ExplorerScene,
+    morph: &ImageMorph,
     folder_view: &mut FolderViewState,
     flight: &mut CameraFlight,
     selection: &mut SelectionState,
@@ -173,11 +178,12 @@ pub(crate) fn focus_match(
     let half = scene.billboard_world_size * 0.5;
     let right = camera_transform.rotation * Vec3::X * half;
     let up = camera_transform.rotation * Vec3::Y * half;
+    let place = morph.place_of(point);
     let corners = [
-        point.position - right - up,
-        point.position + right - up,
-        point.position + right + up,
-        point.position - right + up,
+        place - right - up,
+        place + right - up,
+        place + right + up,
+        place - right + up,
     ];
     fly_to_fit(
         flight,
@@ -247,6 +253,7 @@ mod tests {
         assert!(focus_match(
             999,
             &scene,
+            &ImageMorph::default(),
             &mut folders,
             &mut flight,
             &mut selection,

@@ -18,6 +18,9 @@ thiserror = "2"
 wasmparser = "=0.236.1"
 wasmtime = { version = "=36.0.24", default-features = false, features = ["runtime", "cranelift", "component-model", "std"] }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["time"] }
+
 [dev-dependencies]
 wasm-encoder = "=0.236.1"
 wasmtime = { version = "=36.0.24", default-features = false, features = ["wat"] }

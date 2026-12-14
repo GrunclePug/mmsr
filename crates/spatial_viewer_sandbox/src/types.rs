@@ -16,6 +16,7 @@ use spatial_theme::{Gradient as ThemeGradient, Rgba as ThemeRgba, Theme};
 use crate::wit::spatial::viewer::{
     host as wit_host, scene as wit_scene, surface as wit_surface, types as wit_types, ui as wit_ui,
 };
+use crate::wit_morph_access::spatial::viewer::morph as wit_morph;
 
 /// Maximum number of `selected_points` entries forwarded to a guest per `SceneChanged` event.
 pub const MAX_SELECTED_POINTS: usize = 64;
@@ -135,6 +136,7 @@ pub struct ModulePermissions {
     pub viewer_pixel_buffer: bool,
     pub viewer_scene_read: bool,
     pub viewer_input: bool,
+    pub viewer_morph: bool,
     /// Explicit action IDs (never `"*"`) permitted for click-gated `dispatch-action`.
     pub viewer_dispatch_actions: Vec<String>,
     /// Explicit allowlist subset of the owning plugin's HTTP routes.
@@ -169,6 +171,7 @@ impl ModulePermissions {
             viewer_pixel_buffer: has("viewer:pixel_buffer"),
             viewer_scene_read: has("viewer:scene_read"),
             viewer_input: has("viewer:input"),
+            viewer_morph: has("viewer:morph"),
             viewer_dispatch_actions: actions,
             viewer_plugin_http: routes,
         }
@@ -612,6 +615,8 @@ pub struct FrameInput {
     pub dt_seconds: f32,
     /// Latest scene snapshot (broadcast to `viewer_scene_read` modules when changed).
     pub scene: Option<SceneSnapshot>,
+    /// What the viewer's morph is doing, for modules that ask.
+    pub morph: Arc<MorphStatus>,
     /// Per-module discrete and interaction events targeted at specific loaded modules.
     pub module_events: BTreeMap<ModuleKey, Vec<PluginEvent>>,
 }
@@ -621,6 +626,7 @@ impl FrameInput {
         Self {
             dt_seconds,
             scene: None,
+            morph: Arc::default(),
             module_events: BTreeMap::new(),
         }
     }
@@ -1167,6 +1173,82 @@ pub struct CameraFocusRequest {
     pub radius_cubes: f32,
 }
 
+/// What the viewer's morph is doing; mirrors `morph.activity`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MorphActivity {
+    #[default]
+    Idle,
+    Matching,
+    Refining,
+    Holding,
+    Returning,
+}
+
+impl From<MorphActivity> for wit_morph::Activity {
+    fn from(activity: MorphActivity) -> Self {
+        match activity {
+            MorphActivity::Idle => Self::Idle,
+            MorphActivity::Matching => Self::Matching,
+            MorphActivity::Refining => Self::Refining,
+            MorphActivity::Holding => Self::Holding,
+            MorphActivity::Returning => Self::Returning,
+        }
+    }
+}
+
+/// The picture the viewer arranges the catalog into.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MorphTarget {
+    pub revision: u32,
+    pub label: String,
+    pub width: u32,
+    pub height: u32,
+    pub preview_width: u32,
+    pub preview_height: u32,
+    pub preview_rgba: Arc<[u8]>,
+}
+
+/// State of the viewer's morph, shared with modules that hold `viewer_morph`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MorphStatus {
+    pub activity: MorphActivity,
+    pub target: Option<MorphTarget>,
+    pub likeness: Option<f32>,
+    pub sampled_items: u32,
+    pub total_items: u32,
+    pub can_use_selection: bool,
+    pub notice: Option<String>,
+}
+
+/// How a target of another shape than the screen is framed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MorphFraming {
+    #[default]
+    Whole,
+    Fill,
+}
+
+impl From<wit_morph::Framing> for MorphFraming {
+    fn from(framing: wit_morph::Framing) -> Self {
+        match framing {
+            wit_morph::Framing::Whole => Self::Whole,
+            wit_morph::Framing::Fill => Self::Fill,
+        }
+    }
+}
+
+/// Click-gesture-gated morph command emitted via the `morph` interface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MorphCommand {
+    ChooseTarget,
+    UseSelection,
+    Start(MorphFraming),
+    Stop,
+    Restore,
+}
+
 /// Validated, coalesced output emitted by one module to the Bevy renderer.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModuleFrameOutput {
@@ -1181,6 +1263,7 @@ pub struct ModuleFrameOutput {
     pub surfaces: Vec<SurfaceUpdate>,
     pub backend_calls: Vec<BackendCall>,
     pub camera_focus: Option<CameraFocusRequest>,
+    pub morph_commands: Vec<MorphCommand>,
     pub toasts: Vec<ToastMessage>,
     pub logs: Vec<LogLine>,
 }
@@ -1209,6 +1292,7 @@ impl ModuleFrameOutput {
             surfaces,
             backend_calls: Vec::new(),
             camera_focus: None,
+            morph_commands: Vec::new(),
             toasts: Vec::new(),
             logs,
         }
@@ -1227,6 +1311,7 @@ impl ModuleFrameOutput {
             && self.surfaces.is_empty()
             && self.backend_calls.is_empty()
             && self.camera_focus.is_none()
+            && self.morph_commands.is_empty()
             && self.toasts.is_empty()
             && self.logs.is_empty()
     }

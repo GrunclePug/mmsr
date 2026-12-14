@@ -143,14 +143,7 @@ impl MediaBillboard {
     /// Fix by having the catalog report the displayed size, or by deriving
     /// the rect from the decode.
     pub fn content_half_extents(&self, world_size: f32) -> Vec2 {
-        let half_size = world_size * 0.5;
-        match self.source_size {
-            Some(size) if size.x > 0 && size.y > 0 => {
-                let longest_side = size.max_element() as f32;
-                size.as_vec2() / longest_side * half_size
-            }
-            _ => Vec2::splat(half_size),
-        }
+        content_half_extents(self.source_size, world_size)
     }
 
     pub(crate) fn update_media(&mut self, point: &BillboardPoint) {
@@ -173,6 +166,18 @@ impl MediaBillboard {
         materials: &mut Assets<StandardMaterial>,
     ) {
         self.surface_assets.remove(images, materials);
+    }
+}
+
+/// See [`MediaBillboard::content_half_extents`].
+pub(crate) fn content_half_extents(source_size: Option<UVec2>, world_size: f32) -> Vec2 {
+    let half_size = world_size * 0.5;
+    match source_size {
+        Some(size) if size.x > 0 && size.y > 0 => {
+            let longest_side = size.max_element() as f32;
+            size.as_vec2() / longest_side * half_size
+        }
+        _ => Vec2::splat(half_size),
     }
 }
 
@@ -280,7 +285,7 @@ impl BillboardPoint {
                     && self.display_face_path.is_some()))
     }
 
-    fn decodes_video_still(&self) -> bool {
+    pub(crate) fn decodes_video_still(&self) -> bool {
         self.status == PointStatus::Ready
             && self.is_video
             && self.tile.is_none()
@@ -889,6 +894,12 @@ impl ImageLoadingState {
     ) -> Option<RetiredBillboard> {
         let id = next.image_id;
         let visual = next.visual();
+        // Metadata moves nothing, and the layout may have an item elsewhere
+        // than it is shown.
+        let next = &BillboardPoint {
+            position: self.place_of(id).unwrap_or(next.position),
+            ..next.clone()
+        };
         if let Some(load) = self.in_flight.get_mut(&id) {
             if load.point.visual() == visual && next.is_decodable() {
                 load.point = next.clone();
@@ -1224,6 +1235,17 @@ impl ImageLoadingState {
         self.loaded.get(&image_id).map(|record| &record.point)
     }
 
+    /// Where an item is as far as loading is concerned.
+    pub(crate) fn place_of(&self, image_id: usize) -> Option<Vec3> {
+        let in_flight = self.in_flight.get(&image_id).map(|load| &load.point);
+        let pending = self.pending.slots.get(&image_id);
+        let pending = pending.map(|slot| &self.pending.cells[&slot.cell].points[slot.index]);
+        self.loaded_point(image_id)
+            .or(in_flight)
+            .or(pending)
+            .map(|point| point.position)
+    }
+
     pub fn loaded_entity(&self, image_id: usize) -> Option<Entity> {
         self.loaded.get(&image_id).map(|record| record.entity)
     }
@@ -1308,7 +1330,7 @@ impl ImageLoadingState {
             if load.cancel.is_cancelled() {
                 continue;
             }
-            if bounds.is_beyond(view.position, load.point.position) {
+            if bounds.is_beyond(view.position, load.point.position, load.point.scale) {
                 load.cancel.cancel();
                 cancelled += 1;
             }
@@ -3165,8 +3187,9 @@ fn box_value_bound(minimum: Vec3, maximum: Vec3, has_scored: bool, valuation: Va
         ..
     } = valuation;
     // Clamping gives the box's nearest point on every axis at once, so
-    // if even it is beyond the boundary, every point in the box is.
-    if bounds.is_beyond(view.position, view.position.clamp(minimum, maximum)) {
+    // if even a full-size billboard there is beyond the boundary, every
+    // point in the box is.
+    if bounds.is_beyond(view.position, view.position.clamp(minimum, maximum), 1.0) {
         return 0.0;
     }
     let centre = (minimum + maximum) * 0.5;
@@ -3370,22 +3393,23 @@ fn estimate_point_texture_bytes(
     point.texture_bytes_capped(texture_format, limit)
 }
 
-/// Weight of a candidate at `position`: its [`load_utility_at`], measured from
+/// Weight of a candidate of `scale` at `position`: its [`load_utility_at`], measured from
 /// the closest point along the camera's approach segment to its lookahead
 /// position, so an image being flown toward is weighted as though already close.
 ///
-/// Returns exactly zero outside the render boundary. That is not a cap on how
+/// Returns exactly zero beyond what [`ViewBounds`] has loaded. That is not a cap on how
 /// far candidate search may reach — it is the fact that those points are hidden
 /// behind the opaque boundary walls and cannot be seen at any quality, so
 /// decoding one could never show the user anything. Every point that *is*
 /// rendered keeps a non-zero weight, however small.
 fn candidate_value(
     position: Vec3,
+    scale: f32,
     view: SchedulingView,
     view_bounds: &ViewBounds,
     reference_distance: f32,
 ) -> f32 {
-    if view_bounds.is_beyond(view.position, position) {
+    if view_bounds.is_beyond(view.position, position, scale) {
         return 0.0;
     }
     let (distance, alignment) = view.approach_distance_and_alignment(position);
@@ -3412,6 +3436,7 @@ impl Valuation<'_> {
     fn of_point(&self, point: &BillboardPoint) -> f32 {
         candidate_value(
             point.position,
+            point.scale,
             self.view,
             self.bounds,
             self.reference_distance,
@@ -4261,7 +4286,7 @@ mod tests {
         bounds.radius = 50.0;
 
         assert_eq!(
-            candidate_value(Vec3::Z * 500.0, view, &bounds, 40.0),
+            candidate_value(Vec3::Z * 500.0, 1.0, view, &bounds, 40.0),
             0.0,
             "a point behind the boundary wall has no value at any distance"
         );
@@ -5799,9 +5824,11 @@ mod tests {
         // fixed buffer radius. The sampler instead down-weights it: a
         // turn-around still finds a warm cache, and distance decides the odds
         // rather than a hard radius.
-        let just_behind = candidate_value(Vec3::NEG_Z * 20.0, view, &bounds, reference_distance);
-        let far_behind = candidate_value(Vec3::NEG_Z * 250.0, view, &bounds, reference_distance);
-        let ahead = candidate_value(Vec3::Z * 20.0, view, &bounds, reference_distance);
+        let just_behind =
+            candidate_value(Vec3::NEG_Z * 20.0, 1.0, view, &bounds, reference_distance);
+        let far_behind =
+            candidate_value(Vec3::NEG_Z * 250.0, 1.0, view, &bounds, reference_distance);
+        let ahead = candidate_value(Vec3::Z * 20.0, 1.0, view, &bounds, reference_distance);
 
         assert!(ahead > just_behind);
         assert!(just_behind > far_behind);

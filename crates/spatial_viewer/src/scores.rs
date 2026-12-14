@@ -7,6 +7,7 @@ use spatial_viewer_ui::{
 use crate::fit_view::CameraFlight;
 use crate::folders::FolderViewState;
 use crate::image_loading::{BillboardPoint, BillboardWorldSize, ImageLoadingState, MediaBillboard};
+use crate::image_morph::ImageMorph;
 use crate::manual_spacing::{
     SelectionState, HIGHLIGHT_BEHIND_OFFSET_FACTOR, HIGHLIGHT_RIM_FRACTION,
 };
@@ -124,6 +125,7 @@ pub(crate) fn navigate_scores(
     pause_menu: Res<PauseMenuState>,
     real_time: Res<Time<Real>>,
     scene: Res<ExplorerScene>,
+    morph: Res<ImageMorph>,
     mut state: ResMut<ScoreMatches>,
     mut hud: ResMut<ScoreHudState>,
     mut folders: ResMut<FolderViewState>,
@@ -157,6 +159,7 @@ pub(crate) fn navigate_scores(
         if focus_match(
             image_id,
             &scene,
+            &morph,
             &mut folders,
             &mut flight,
             &mut selection,
@@ -529,6 +532,7 @@ mod tests {
             .init_resource::<ScoreHudState>()
             .init_resource::<SelectionState>()
             .init_resource::<CameraFlight>()
+            .init_resource::<ImageMorph>()
             .add_systems(Update, (handle_score_buttons, navigate_scores).chain());
         let world = app.world_mut();
         world.spawn((

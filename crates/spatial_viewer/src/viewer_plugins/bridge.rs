@@ -32,10 +32,10 @@ use bevy::window::PrimaryWindow;
 use spatial_api::{ProjectionPoint, ViewerModuleDescriptor};
 use spatial_viewer_sandbox::{
     CameraPose, FrameInput, KeyNavAction, LayoutBox, LogLevel, LogLine, ModuleFrameOutput,
-    ModuleKey, ModuleSpec, ModuleStatus, OpaquePointTokens, PanelAnchor, PluginEvent, PointSummary,
-    PointerButton, SampledPoint, SandboxEngine, SandboxError, SandboxWorker, SceneSnapshot,
-    SurfaceFilter, SurfaceUpdate, UiNode, UiPanelSnapshot, UiSurfaceStyle, UiTextRole, UiTone,
-    UiWidget, MAX_SAMPLED_POINTS, MAX_SELECTED_POINTS,
+    ModuleKey, ModuleSpec, ModuleStatus, MorphCommand, MorphStatus, OpaquePointTokens, PanelAnchor,
+    PluginEvent, PointSummary, PointerButton, SampledPoint, SandboxEngine, SandboxError,
+    SandboxWorker, SceneSnapshot, SurfaceFilter, SurfaceUpdate, UiNode, UiPanelSnapshot,
+    UiSurfaceStyle, UiTextRole, UiTone, UiWidget, MAX_SAMPLED_POINTS, MAX_SELECTED_POINTS,
 };
 use spatial_viewer_ui::plugin_surfaces::MAX_PLUGIN_UI_DEPTH;
 use spatial_viewer_ui::{
@@ -78,6 +78,17 @@ struct LoadedModuleRecord {
     last_scene_3d_revision: Option<u64>,
     recent_logs: Vec<String>,
     quarantine_notified: bool,
+}
+
+impl LoadedModuleRecord {
+    fn can_morph(&self) -> bool {
+        self.status.is_running()
+            && self
+                .descriptor
+                .permissions
+                .iter()
+                .any(|permission| permission == "viewer:morph")
+    }
 }
 
 #[derive(Default)]
@@ -129,9 +140,27 @@ pub(crate) struct ViewerPluginsRuntime {
     last_camera_pose: Option<CameraPose>,
     last_camera_sent_at: Option<Instant>,
     tracked_panel_states: HashSet<(String, String)>,
+    morph_status: Arc<MorphStatus>,
+    morph_commands: Vec<MorphCommand>,
 }
 
 impl ViewerPluginsRuntime {
+    /// Whether a running module may control the viewer's morph.
+    pub(crate) fn offers_morphs(&self) -> bool {
+        self.modules.values().any(LoadedModuleRecord::can_morph)
+    }
+
+    /// What modules asked of the morph since the last call.
+    pub(crate) fn take_morph_commands(&mut self) -> Vec<MorphCommand> {
+        std::mem::take(&mut self.morph_commands)
+    }
+
+    pub(crate) fn set_morph_status(&mut self, status: MorphStatus) {
+        if *self.morph_status != status {
+            self.morph_status = Arc::new(status);
+        }
+    }
+
     /// Creates a production runtime backed by a dedicated threaded [`SandboxWorker`].
     pub(crate) fn new_threaded() -> Result<Self, SandboxError> {
         let engine = Arc::new(SandboxEngine::new()?);
@@ -168,6 +197,8 @@ impl ViewerPluginsRuntime {
             last_camera_pose: None,
             last_camera_sent_at: None,
             tracked_panel_states: HashSet::new(),
+            morph_status: Arc::default(),
+            morph_commands: Vec::new(),
         }
     }
 
@@ -957,6 +988,7 @@ pub(crate) fn dispatch_sandbox_frame(
         }
     }
 
+    input.morph = runtime.morph_status.clone();
     runtime.worker.dispatch_frame(input);
 }
 
@@ -1190,6 +1222,7 @@ fn apply_module_frame_output(
     if let Some(focus) = output.camera_focus {
         backend_bridge.enqueue_camera_focus(focus);
     }
+    runtime.morph_commands.extend(output.morph_commands);
     for toast in output.toasts {
         backend_bridge.enqueue_toast(descriptor.plugin_alias.clone(), toast);
     }
@@ -1898,7 +1931,7 @@ fn privacy_safe_point_label(
 /// Strips `scheme://...` URIs (authority, credentials, host, query, fragment),
 /// `file:`, `~/` / `~\`, Windows drive letters, and any path separators (`/` / `\`)
 /// down to a single privacy-safe display token.
-fn privacy_safe_label_fragment(raw: &str) -> String {
+pub(crate) fn privacy_safe_label_fragment(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return String::new();
@@ -1920,10 +1953,11 @@ fn privacy_safe_label_fragment(raw: &str) -> String {
     }
 
     // 2. Handle `file:...` URIs without `//` (e.g. `file:/private/a.png` or `file:C:\a.png`).
-    let mut candidate = if trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("file:") {
-        trimmed[5..].split(['?', '#']).next().unwrap_or("")
-    } else {
-        trimmed
+    let mut candidate = match trimmed.split_at_checked(5) {
+        Some((scheme, path)) if scheme.eq_ignore_ascii_case("file:") => {
+            path.split(['?', '#']).next().unwrap_or("")
+        }
+        _ => trimmed,
     };
 
     // 3. Strip home-directory tilde prefixes (`~/` or `~\`) and Windows drive letters (`C:`).
@@ -2978,6 +3012,19 @@ mod tests {
         }
         *app.world_mut() = world;
         app.update();
+    }
+
+    #[test]
+    fn labels_keep_the_file_name_in_any_script() {
+        for (raw, label) in [
+            ("/a/猫.png", "猫.png"),
+            ("猫猫", "猫猫"),
+            ("été", "été"),
+            ("FILE:/private/猫.png?size=1", "猫.png"),
+            ("file:", ""),
+        ] {
+            assert_eq!(privacy_safe_label_fragment(raw), label, "{raw}");
+        }
     }
 
     #[test]

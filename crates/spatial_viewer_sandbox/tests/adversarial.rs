@@ -2820,7 +2820,12 @@ fn standalone_module_instance_retains_epoch_watchdog_after_engine_drop() {
 
     let started = Instant::now();
     let err = instance
-        .step_events(&[PluginEvent::FrameTick(0.05)], None, 4)
+        .step_events(
+            &[PluginEvent::FrameTick(0.05)],
+            None,
+            &Arc::default(),
+            Duration::from_millis(4),
+        )
         .expect_err("standalone instance must still preempt via retained EpochWatchdog");
     let (fault, _) = *err;
     assert_eq!(fault.kind, FaultKind::EpochTimeout);

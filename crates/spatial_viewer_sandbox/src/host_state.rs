@@ -7,16 +7,18 @@ use std::time::{Duration, Instant};
 
 use spatial_api::ViewerModuleLimits;
 
+use crate::engine::INIT_EPOCH_MS;
 use crate::limits::{
     AggregateResourceLimiter, GlobalResourceTracker, SurfaceMemoryLease,
     MAX_SURFACE_UPLOAD_BYTES_PER_FRAME,
 };
+use crate::slice::Slice;
 use crate::types::{
     vec2_to_wit, vec3_to_wit, BackendCall, CameraFocusRequest, FaultKind, HttpMethod, LogLevel,
-    LogLine, ModuleFault, ModuleFrameOutput, ModuleKey, ModuleSpec, ModuleStatus, PixelRect,
-    PluginEvent, PointSummary, PointerButton, SampledPoint, Scene3dSnapshot, ScenePrimEntry,
-    ScenePrimitive, SceneSnapshot, SurfaceFilter, SurfaceUpdate, ToastMessage, UiNode,
-    UiPanelSnapshot, UiWidget, MAX_SAMPLED_POINTS, MAX_SELECTED_POINTS,
+    LogLine, ModuleFault, ModuleFrameOutput, ModuleKey, ModuleSpec, ModuleStatus, MorphCommand,
+    MorphStatus, PixelRect, PluginEvent, PointSummary, PointerButton, SampledPoint,
+    Scene3dSnapshot, ScenePrimEntry, ScenePrimitive, SceneSnapshot, SurfaceFilter, SurfaceUpdate,
+    ToastMessage, UiNode, UiPanelSnapshot, UiWidget, MAX_SAMPLED_POINTS, MAX_SELECTED_POINTS,
 };
 use crate::validate::{
     ensure_opaque_point_key, is_valid_opaque_point_token, sanitize_point_label, sanitize_text,
@@ -27,6 +29,7 @@ use crate::validate::{
 use crate::wit::spatial::viewer::{
     scene as wit_scene, surface as wit_surface, types as wit_types, ui as wit_ui,
 };
+use crate::wit_morph_access::spatial::viewer::morph as wit_morph;
 
 /// Maximum host imports allowed during one `on-event` frame slice.
 pub const MAX_HOST_CALLS_PER_FRAME: u32 = 1_024;
@@ -79,7 +82,7 @@ pub(crate) struct HostState {
     pub surface_lease: SurfaceMemoryLease,
 
     // Per-slice accounting
-    call_deadline: Instant,
+    slice: Slice,
     host_calls_this_slice: u32,
     max_host_calls_this_slice: u32,
     non_pixel_abi_bytes_this_slice: usize,
@@ -91,6 +94,10 @@ pub(crate) struct HostState {
     click_gesture_active: bool,
     action_dispatched_this_gesture: bool,
     camera_focus_used_this_gesture: bool,
+    morph_command_used_this_gesture: bool,
+
+    // Latest state of the viewer's morph (`viewer_morph` gated)
+    morph_status: Arc<MorphStatus>,
 
     // Cached scene sampling state (`viewer_scene_read` gated)
     sampled_points: Arc<[SampledPoint]>,
@@ -117,6 +124,7 @@ pub(crate) struct HostState {
     in_flight_request_ids: BTreeSet<u64>,
     pending_backend_calls: Vec<BackendCall>,
     pending_camera_focus: Option<CameraFocusRequest>,
+    pending_morph_commands: Vec<MorphCommand>,
 
     last_toast_at: Option<Instant>,
     pending_toasts: Vec<ToastMessage>,
@@ -152,7 +160,7 @@ impl HostState {
             limits,
             limiter,
             surface_lease,
-            call_deadline: now + Duration::from_millis(250),
+            slice: Slice::start(Duration::from_millis(INIT_EPOCH_MS)),
             host_calls_this_slice: 0,
             max_host_calls_this_slice: MAX_HOST_CALLS_INIT,
             non_pixel_abi_bytes_this_slice: 0,
@@ -162,6 +170,8 @@ impl HostState {
             click_gesture_active: false,
             action_dispatched_this_gesture: false,
             camera_focus_used_this_gesture: false,
+            morph_command_used_this_gesture: false,
+            morph_status: Arc::default(),
             sampled_points: Arc::from([]),
             sampled_scene_revision: 0,
             panel: None,
@@ -178,6 +188,7 @@ impl HostState {
             in_flight_request_ids: BTreeSet::new(),
             pending_backend_calls: Vec::new(),
             pending_camera_focus: None,
+            pending_morph_commands: Vec::new(),
             last_toast_at: None,
             pending_toasts: Vec::new(),
             log_window_start: now,
@@ -192,12 +203,12 @@ impl HostState {
         &self.spec.key
     }
 
-    pub fn call_deadline(&self) -> Instant {
-        self.call_deadline
+    pub fn slice(&self) -> &Slice {
+        &self.slice
     }
 
-    pub fn begin_init_slice(&mut self, deadline_budget: Duration) {
-        self.call_deadline = Instant::now() + deadline_budget;
+    pub fn begin_init_slice(&mut self, budget: Duration) {
+        self.slice = Slice::start(budget);
         self.host_calls_this_slice = 0;
         self.max_host_calls_this_slice = MAX_HOST_CALLS_INIT;
         self.non_pixel_abi_bytes_this_slice = 0;
@@ -206,11 +217,12 @@ impl HostState {
         self.click_gesture_active = false;
         self.action_dispatched_this_gesture = false;
         self.camera_focus_used_this_gesture = false;
+        self.morph_command_used_this_gesture = false;
         self.recorded_fault = None;
     }
 
-    pub fn begin_frame_slice(&mut self, deadline_budget: Duration, now: Instant) {
-        self.call_deadline = now + deadline_budget;
+    pub fn begin_frame_slice(&mut self, budget: Duration) {
+        self.slice = Slice::start(budget);
         self.host_calls_this_slice = 0;
         self.max_host_calls_this_slice = MAX_HOST_CALLS_PER_FRAME;
         self.non_pixel_abi_bytes_this_slice = 0;
@@ -219,6 +231,7 @@ impl HostState {
         self.click_gesture_active = false;
         self.action_dispatched_this_gesture = false;
         self.camera_focus_used_this_gesture = false;
+        self.morph_command_used_this_gesture = false;
         self.recorded_fault = None;
     }
 
@@ -257,7 +270,7 @@ impl HostState {
         self.scene_revision_out
     }
 
-    /// Charges hostcall wall-clock deadline, call-count ceiling, and non-pixel
+    /// Charges hostcall running time, call-count ceiling, and non-pixel
     /// ABI byte budget, returning the proportional Wasm fuel cost to deduct
     /// from the live Wasmtime `Store`.
     pub fn account_host_call(
@@ -266,8 +279,8 @@ impl HostState {
         item_count: usize,
         is_pixel_upload: bool,
     ) -> Result<u64, (FaultKind, String)> {
-        if Instant::now() >= self.call_deadline {
-            let msg = "wall-clock frame deadline exceeded during host import".to_owned();
+        if self.slice.is_spent() {
+            let msg = "frame deadline exceeded during host import".to_owned();
             self.record_fault(FaultKind::EpochTimeout, msg.clone());
             return Err((FaultKind::EpochTimeout, msg));
         }
@@ -327,12 +340,17 @@ impl HostState {
         }
     }
 
+    pub fn update_morph_status(&mut self, status: &Arc<MorphStatus>) {
+        self.morph_status = Arc::clone(status);
+    }
+
     /// Filters events by module capabilities, updates click-gesture state, and
     /// converts the event to its WIT wire representation.
     pub fn prepare_event(&mut self, event: &PluginEvent) -> Option<wit_types::ViewerEvent> {
         self.click_gesture_active = false;
         self.action_dispatched_this_gesture = false;
         self.camera_focus_used_this_gesture = false;
+        self.morph_command_used_this_gesture = false;
 
         let perms = &self.spec.permissions;
         match event {
@@ -554,6 +572,7 @@ impl HostState {
         self.click_gesture_active = false;
         self.action_dispatched_this_gesture = false;
         self.camera_focus_used_this_gesture = false;
+        self.morph_command_used_this_gesture = false;
     }
 
     // -----------------------------------------------------------------------
@@ -1105,6 +1124,85 @@ impl HostState {
         Ok(())
     }
 
+    pub fn morph_get_status(&self) -> Result<wit_morph::Status, String> {
+        self.ensure_morph_permission()?;
+        let status = &self.morph_status;
+        Ok(wit_morph::Status {
+            activity: status.activity.into(),
+            target: status.target.as_ref().map(|target| wit_morph::Target {
+                revision: target.revision,
+                label: sanitize_point_label(&target.label),
+                width: target.width,
+                height: target.height,
+            }),
+            likeness: status.likeness,
+            sampled_items: status.sampled_items,
+            total_items: status.total_items,
+            can_use_selection: status.can_use_selection,
+            notice: status.notice.clone(),
+        })
+    }
+
+    pub fn surface_bytes(&self, id: u32) -> usize {
+        self.surfaces.get(&id).map_or(0, |surface| surface.bytes)
+    }
+
+    pub fn morph_draw_preview(&mut self, surface_id: u32) -> Result<(), String> {
+        self.ensure_morph_permission()?;
+        let surface = self
+            .surfaces
+            .get(&surface_id)
+            .ok_or_else(|| format!("surface {surface_id} does not exist"))?;
+        let (width, height) = (surface.width, surface.height);
+        let mut rgba = vec![0; surface.bytes];
+        if let Some(target) = &self.morph_status.target {
+            let (across, down) = (target.preview_width, target.preview_height);
+            let (Some(left), Some(top)) = (width.checked_sub(across), height.checked_sub(down))
+            else {
+                return Err(format!(
+                    "surface {surface_id} ({width}x{height}) is too small for a preview"
+                ));
+            };
+            let start = ((top / 2 * width + left / 2) * 4) as usize;
+            let rows = rgba[start..].chunks_mut(width as usize * 4);
+            let line = across as usize * 4;
+            for (row, pixels) in rows.zip(target.preview_rgba.chunks_exact(line)) {
+                row[..line].copy_from_slice(pixels);
+            }
+        }
+        let whole = wit_surface::PixelRect {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        };
+        self.surface_update(surface_id, whole, rgba)
+    }
+
+    pub fn morph_request(&mut self, command: MorphCommand) -> Result<(), String> {
+        self.ensure_morph_permission()?;
+        if !self.click_gesture_active {
+            return Err(
+                "morph commands require an active user click gesture (ui-click, scene-prim-click, or paired surface-pointer-up)"
+                    .to_owned(),
+            );
+        }
+        if self.morph_command_used_this_gesture {
+            return Err("at most one morph command is permitted per user click".to_owned());
+        }
+        self.morph_command_used_this_gesture = true;
+        self.pending_morph_commands.push(command);
+        Ok(())
+    }
+
+    fn ensure_morph_permission(&self) -> Result<(), String> {
+        if self.spec.permissions.viewer_morph {
+            Ok(())
+        } else {
+            Err("permission denied: viewer_morph".to_owned())
+        }
+    }
+
     // -----------------------------------------------------------------------
     // Single-commit frame finalization & teardown
     // -----------------------------------------------------------------------
@@ -1158,6 +1256,7 @@ impl HostState {
             surfaces: std::mem::take(&mut self.pending_surface_updates),
             backend_calls: std::mem::take(&mut self.pending_backend_calls),
             camera_focus: self.pending_camera_focus.take(),
+            morph_commands: std::mem::take(&mut self.pending_morph_commands),
             toasts: std::mem::take(&mut self.pending_toasts),
             logs: std::mem::take(&mut self.pending_logs),
         })
@@ -1635,5 +1734,89 @@ mod tests {
         // Clearing resets to 0.
         host.scene_clear_prims();
         assert_eq!(host.total_polyline_vertices, 0);
+    }
+
+    fn morph_host(permitted: bool) -> HostState {
+        let mut host = test_host_state(false);
+        host.spec.permissions = ModulePermissions {
+            viewer_ui: true,
+            viewer_input: true,
+            viewer_morph: permitted,
+            ..ModulePermissions::default()
+        };
+        host
+    }
+
+    #[test]
+    fn morph_commands_need_the_permission_and_a_click_and_run_once_per_click() {
+        let start = MorphCommand::Start(crate::types::MorphFraming::Whole);
+
+        let mut refused = morph_host(false);
+        refused.prepare_event(&PluginEvent::UiClick(1));
+        assert!(refused.morph_request(start).is_err());
+        assert!(refused.morph_get_status().is_err());
+        assert!(refused.morph_draw_preview(1).is_err());
+
+        let mut host = morph_host(true);
+        host.prepare_event(&PluginEvent::FrameTick(0.1));
+        assert!(host.morph_request(start).is_err(), "no click");
+
+        host.prepare_event(&PluginEvent::UiClick(1));
+        host.morph_request(start).unwrap();
+        assert!(host.morph_request(MorphCommand::Stop).is_err(), "second");
+        assert_eq!(host.commit_frame().unwrap().morph_commands, vec![start]);
+        assert!(host.commit_frame().unwrap().morph_commands.is_empty());
+
+        host.disarm_click_gesture();
+        assert!(host.morph_request(MorphCommand::Stop).is_err(), "disarmed");
+    }
+
+    #[test]
+    fn the_target_is_named_and_drawn_without_its_path_or_pixels() {
+        let mut host = morph_host(true);
+        host.spec.permissions.viewer_pixel_buffer = true;
+        host.limits.max_pixel_buffers = 1;
+        host.limits.max_pixel_width = 4;
+        host.limits.max_pixel_height = 4;
+        host.limits.max_pixel_bytes_total = 64;
+        let (dark, light) = ([1, 2, 3, 255], [7, 8, 9, 255]);
+        host.update_morph_status(&Arc::new(MorphStatus {
+            target: Some(crate::types::MorphTarget {
+                revision: 3,
+                label: "/media/private/portrait.png".to_owned(),
+                width: 640,
+                height: 1280,
+                preview_width: 2,
+                preview_height: 3,
+                preview_rgba: [dark, light].repeat(3).concat().into(),
+            }),
+            likeness: Some(0.5),
+            can_use_selection: true,
+            ..MorphStatus::default()
+        }));
+        let seen = host.morph_get_status().unwrap();
+        assert_eq!(seen.target.unwrap().label, "portrait.png");
+        assert_eq!((seen.likeness, seen.can_use_selection), (Some(0.5), true));
+
+        assert!(host.morph_draw_preview(1).is_err(), "no such surface");
+        let mut drawn_on = |width, height| {
+            host.surface_destroy(1);
+            host.surface_create(1, width, height, wit_types::SurfaceFilter::Linear)
+                .unwrap();
+            host.morph_draw_preview(1)?;
+            match host.commit_frame().unwrap().surfaces.pop() {
+                Some(SurfaceUpdate::DirtyRect { rgba, .. }) => Ok::<_, String>(rgba),
+                other => panic!("nothing drawn: {other:?}"),
+            }
+        };
+        let empty = [0; 4];
+        let line = [empty, dark, light, empty].concat();
+        assert_eq!(
+            drawn_on(4, 4).unwrap(),
+            [line.repeat(3), empty.repeat(4)].concat()
+        );
+        assert!(drawn_on(4, 2).unwrap_err().contains("too small"));
+        host.update_morph_status(&Arc::default());
+        assert!(host.morph_get_status().unwrap().target.is_none());
     }
 }

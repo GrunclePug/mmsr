@@ -5,16 +5,17 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crossbeam_channel::{self, Receiver, Sender};
 use sha2::{Digest, Sha256};
 
-use crate::engine::{ModuleInstance, SandboxEngine, SandboxError, FRAME_EPOCH_MS};
+use crate::engine::{ModuleInstance, SandboxEngine, SandboxError};
 use crate::host_state::push_coalesced_surface_update;
+use crate::slice::Slice;
 use crate::types::{
     FaultKind, FrameInput, LogLine, ModuleFault, ModuleFrameOutput, ModuleKey, ModuleSpec,
-    ModuleStatus, PluginEvent, SceneSnapshot, SurfaceUpdate,
+    ModuleStatus, MorphStatus, PluginEvent, SceneSnapshot, SurfaceUpdate,
 };
 
 /// Maximum simultaneously loaded viewer modules across the entire viewer.
@@ -34,6 +35,9 @@ pub const MAX_OUTBOUND_SURFACE_UPDATES_PER_MODULE: usize = 128;
 
 /// Maximum queued backend calls kept in one module's coalesced outbound slot.
 const MAX_OUTBOUND_BACKEND_CALLS: usize = 16;
+
+/// Maximum unconsumed morph commands retained in the outbound mailbox per module.
+const MAX_OUTBOUND_MORPH_COMMANDS: usize = 16;
 
 /// Maximum queued toasts kept in one module's coalesced outbound slot.
 const MAX_OUTBOUND_TOASTS: usize = 8;
@@ -83,6 +87,7 @@ struct RuntimeCore {
     round_robin_cursor: usize,
     global_frame_slice: Duration,
     latest_scene: Option<SceneSnapshot>,
+    morph: Arc<MorphStatus>,
     inbound_events: BTreeMap<ModuleKey, VecDeque<PluginEvent>>,
     outbound: BTreeMap<ModuleKey, ModuleFrameOutput>,
 }
@@ -96,6 +101,7 @@ impl RuntimeCore {
             round_robin_cursor: 0,
             global_frame_slice: GLOBAL_FRAME_SLICE_BUDGET,
             latest_scene: None,
+            morph: Arc::default(),
             inbound_events: BTreeMap::new(),
             outbound: BTreeMap::new(),
         }
@@ -272,7 +278,13 @@ impl RuntimeCore {
         }
     }
 
-    fn step_frame(&mut self, dt_seconds: f32, scene: Option<SceneSnapshot>) {
+    fn step_frame(
+        &mut self,
+        dt_seconds: f32,
+        scene: Option<SceneSnapshot>,
+        morph: Arc<MorphStatus>,
+    ) {
+        self.morph = morph;
         let dt = if dt_seconds.is_finite() && dt_seconds >= 0.0 {
             dt_seconds
         } else {
@@ -299,14 +311,14 @@ impl RuntimeCore {
             }
         }
 
-        let start = Instant::now();
+        let frame = Slice::start(self.global_frame_slice);
         let len = keys.len();
         let start_cursor = self.round_robin_cursor % len;
         let mut stepped = 0usize;
 
         for offset in 0..len {
-            let elapsed = start.elapsed();
-            if stepped > 0 && elapsed >= self.global_frame_slice {
+            let remaining = frame.remaining();
+            if stepped > 0 && remaining.is_none() {
                 break;
             }
             let idx = (start_cursor + offset) % len;
@@ -319,12 +331,6 @@ impl RuntimeCore {
             if !is_running {
                 continue;
             }
-
-            let remaining_ms = self
-                .global_frame_slice
-                .saturating_sub(elapsed)
-                .as_millis()
-                .clamp(1, u128::from(FRAME_EPOCH_MS)) as u64;
 
             let mut batch = Vec::new();
             let mut should_deliver_scene = false;
@@ -372,7 +378,12 @@ impl RuntimeCore {
                 let inst = rec.instance.as_mut().expect("running module has instance");
                 (
                     active_gen,
-                    inst.step_events(&batch, scene_ref, remaining_ms),
+                    inst.step_events(
+                        &batch,
+                        scene_ref,
+                        &self.morph,
+                        remaining.unwrap_or_default(),
+                    ),
                 )
             };
 
@@ -518,6 +529,7 @@ fn coalesce_frame_output(dst: &mut ModuleFrameOutput, mut src: ModuleFrameOutput
     if !dst.status.is_running() {
         dst.backend_calls.clear();
         dst.camera_focus = None;
+        dst.morph_commands.clear();
         dst.toasts.clear();
     }
     if src.ui.is_some() {
@@ -540,6 +552,11 @@ fn coalesce_frame_output(dst: &mut ModuleFrameOutput, mut src: ModuleFrameOutput
     }
     if src.camera_focus.is_some() {
         dst.camera_focus = src.camera_focus;
+    }
+    for command in src.morph_commands {
+        if dst.morph_commands.len() < MAX_OUTBOUND_MORPH_COMMANDS {
+            dst.morph_commands.push(command);
+        }
     }
     for toast in src.toasts {
         if dst.toasts.len() >= MAX_OUTBOUND_TOASTS {
@@ -616,6 +633,7 @@ enum WorkerCommand {
 struct InboundShared {
     pending_dt_s: f32,
     latest_scene: Option<SceneSnapshot>,
+    morph: Arc<MorphStatus>,
     has_frame: bool,
     events: BTreeMap<ModuleKey, VecDeque<PluginEvent>>,
     commands: VecDeque<WorkerCommand>,
@@ -867,7 +885,7 @@ impl SandboxWorker {
                 for (key, events) in input.module_events {
                     core.enqueue_events(&key, events);
                 }
-                core.step_frame(input.dt_seconds, input.scene);
+                core.step_frame(input.dt_seconds, input.scene, input.morph);
             }
             WorkerBackend::Threaded(inner) => {
                 let mut guard = inner.inbound.lock().unwrap_or_else(|p| p.into_inner());
@@ -880,6 +898,7 @@ impl SandboxWorker {
                 if let Some(scene) = input.scene {
                     guard.latest_scene = Some(scene);
                 }
+                guard.morph = input.morph;
                 for (key, events) in input.module_events {
                     let q = guard.events.entry(key).or_default();
                     for ev in events {
@@ -915,7 +934,7 @@ impl SandboxWorker {
                 for (key, events) in input.module_events {
                     core.enqueue_events(&key, events);
                 }
-                core.step_frame(input.dt_seconds, input.scene);
+                core.step_frame(input.dt_seconds, input.scene, input.morph);
                 core.drain_outputs()
             }
             WorkerBackend::Threaded(inner) => {
@@ -1201,7 +1220,7 @@ fn worker_loop(inner: Arc<ThreadedInner>) {
         BTreeMap::new();
 
     loop {
-        let (commands, mut dt_s, mut scene, mut events, mut has_frame, shutdown) = {
+        let (commands, mut dt_s, mut scene, morph, mut events, mut has_frame, shutdown) = {
             let mut guard = inner.inbound.lock().unwrap_or_else(|p| p.into_inner());
             while !guard.shutdown && !guard.has_frame && guard.commands.is_empty() {
                 guard = inner.wake.wait(guard).unwrap_or_else(|p| p.into_inner());
@@ -1209,10 +1228,11 @@ fn worker_loop(inner: Arc<ThreadedInner>) {
             let commands = std::mem::take(&mut guard.commands);
             let dt_s = std::mem::take(&mut guard.pending_dt_s);
             let scene = guard.latest_scene.take();
+            let morph = guard.morph.clone();
             let events = std::mem::take(&mut guard.events);
             let has_frame = std::mem::take(&mut guard.has_frame);
             let shutdown = guard.shutdown;
-            (commands, dt_s, scene, events, has_frame, shutdown)
+            (commands, dt_s, scene, morph, events, has_frame, shutdown)
         };
 
         if shutdown {
@@ -1312,12 +1332,12 @@ fn worker_loop(inner: Arc<ThreadedInner>) {
                     if std::mem::take(&mut has_frame) {
                         let prev_dt = std::mem::take(&mut dt_s);
                         let prev_scene = scene.take();
-                        core.step_frame(prev_dt, prev_scene);
+                        core.step_frame(prev_dt, prev_scene, morph.clone());
                     }
                     for (key, evs) in input.module_events {
                         core.enqueue_events(&key, evs);
                     }
-                    core.step_frame(input.dt_seconds, input.scene);
+                    core.step_frame(input.dt_seconds, input.scene, input.morph);
                     flush_core_outputs_to_mailbox(&mut core, &inner);
                     let collected = {
                         let mut mailbox = inner.outbound.lock().unwrap_or_else(|p| p.into_inner());
@@ -1368,7 +1388,7 @@ fn worker_loop(inner: Arc<ThreadedInner>) {
             core.enqueue_events(&key, queue.into_iter().collect());
         }
         if has_frame {
-            core.step_frame(dt_s, scene);
+            core.step_frame(dt_s, scene, morph);
         }
         flush_core_outputs_to_mailbox(&mut core, &inner);
     }
@@ -1408,6 +1428,7 @@ mod tests {
                 target_cube: [1.0, 2.0, 3.0],
                 radius_cubes: 5.0,
             }),
+            morph_commands: vec![],
             toasts: vec![ToastMessage {
                 text: "stale".to_owned(),
                 is_error: false,
@@ -1481,6 +1502,7 @@ mod tests {
             }],
             backend_calls: vec![],
             camera_focus: None,
+            morph_commands: vec![],
             toasts: vec![],
             logs: vec![],
         };
@@ -1500,6 +1522,7 @@ mod tests {
                 }],
                 backend_calls: vec![],
                 camera_focus: None,
+                morph_commands: vec![],
                 toasts: vec![],
                 logs: vec![],
             };
@@ -1541,6 +1564,7 @@ mod tests {
                 surfaces: tiny_updates,
                 backend_calls: vec![],
                 camera_focus: None,
+                morph_commands: vec![],
                 toasts: vec![],
                 logs: vec![],
             },
@@ -1572,6 +1596,7 @@ mod tests {
                     ],
                     backend_calls: vec![],
                     camera_focus: None,
+                    morph_commands: vec![],
                     toasts: vec![],
                     logs: vec![],
                 },
@@ -1702,6 +1727,7 @@ mod tests {
             }],
             backend_calls: vec![],
             camera_focus: None,
+            morph_commands: vec![],
             toasts: vec![ToastMessage {
                 text: "gen2".to_owned(),
                 is_error: false,
@@ -1741,6 +1767,7 @@ mod tests {
             }],
             backend_calls: vec![],
             camera_focus: None,
+            morph_commands: vec![],
             toasts: vec![ToastMessage {
                 text: "gen3".to_owned(),
                 is_error: false,

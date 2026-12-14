@@ -187,6 +187,7 @@ fn sync_distance_indicator(
     mut commands: Commands,
     debug: Res<DebugSettings>,
     scene: Res<ExplorerScene>,
+    bounds: Option<Res<ViewBounds>>,
     time: Option<Res<Time>>,
     mut rebuild: Local<RebuildState>,
     mut legend: ResMut<DistanceLegend>,
@@ -195,7 +196,9 @@ fn sync_distance_indicator(
     mut materials: ResMut<Assets<DistanceFillMaterial>>,
     mut overlay: Query<&mut Visibility, With<DistanceIndicatorMesh>>,
 ) {
-    let mesh = if debug.show_distance_indicator {
+    // Distances in the layout mean nothing between items shown elsewhere.
+    let elsewhere = bounds.is_some_and(|bounds| bounds.drawn_elsewhere.is_some());
+    let mesh = if debug.show_distance_indicator && !elsewhere {
         let now = time.as_ref().map(|time| time.elapsed());
         if rebuild.generation == Some(scene.folder_generation) {
             // A drag may end before the next rebuild. Keep its final edit pending.

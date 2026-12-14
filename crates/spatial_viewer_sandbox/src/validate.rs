@@ -114,6 +114,7 @@ pub const ALLOWED_WIT_IMPORTS: &[&str] = &[
     "spatial:viewer/scene@1.0.0",
     "spatial:viewer/surface@1.0.0",
     "spatial:viewer/host@1.0.0",
+    "spatial:viewer/morph@1.0.0",
 ];
 
 /// Zero-authority type-equality imports emitted by `wit-component` for

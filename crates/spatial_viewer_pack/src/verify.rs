@@ -50,6 +50,7 @@ pub const ALLOWED_COMPONENT_IMPORTS: &[&str] = &[
     "spatial:viewer/scene@1.0.0",
     "spatial:viewer/surface@1.0.0",
     "spatial:viewer/host@1.0.0",
+    "spatial:viewer/morph@1.0.0",
 ];
 
 /// Type-equality imports emitted by `wit-component` for `use types.{init-info, viewer-event}`

@@ -15,6 +15,7 @@
 pub mod engine;
 mod host_state;
 pub mod limits;
+mod slice;
 pub mod types;
 pub mod validate;
 pub mod watchdog;
@@ -29,6 +30,16 @@ pub mod wit {
     wasmtime::component::bindgen!({
         path: "wit/spatial-viewer.wit",
         world: "plugin",
+        imports: { default: trappable },
+    });
+}
+
+/// Generated host-side bindings for the `morph` interface.
+#[allow(clippy::all)]
+pub mod wit_morph_access {
+    wasmtime::component::bindgen!({
+        path: "wit/spatial-viewer.wit",
+        world: "morph-access",
         imports: { default: trappable },
     });
 }
@@ -48,10 +59,11 @@ pub use types::{
     BackendCall, BillboardMode, CameraFocusRequest, CameraPose, ColorRgba, CoordSpace, FaultKind,
     FrameInput, HttpMethod, HttpRouteDecl, KeyNavAction, LayoutBox, LogLevel, LogLine, MarkerShape,
     ModuleFault, ModuleFrameOutput, ModuleKey, ModulePermissions, ModuleSpec, ModuleStatus,
-    OpaquePointTokens, PanelAnchor, PanelSpec, PixelRect, PluginEvent, PointSummary, PointerButton,
-    PrimTransform, SampledPoint, Scene3dSnapshot, ScenePrimEntry, ScenePrimitive, SceneSnapshot,
-    SurfaceFilter, SurfaceUpdate, ToastMessage, UiNode, UiPanelSnapshot, UiSurfaceStyle,
-    UiTextRole, UiTone, UiWidget, MAX_SAMPLED_POINTS, MAX_SELECTED_POINTS,
+    MorphActivity, MorphCommand, MorphFraming, MorphStatus, MorphTarget, OpaquePointTokens,
+    PanelAnchor, PanelSpec, PixelRect, PluginEvent, PointSummary, PointerButton, PrimTransform,
+    SampledPoint, Scene3dSnapshot, ScenePrimEntry, ScenePrimitive, SceneSnapshot, SurfaceFilter,
+    SurfaceUpdate, ToastMessage, UiNode, UiPanelSnapshot, UiSurfaceStyle, UiTextRole, UiTone,
+    UiWidget, MAX_SAMPLED_POINTS, MAX_SELECTED_POINTS,
 };
 pub use validate::{
     is_valid_opaque_point_token, is_valid_route_prefix, sandbox_wasm_features, sanitize_text,

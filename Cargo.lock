@@ -7143,6 +7143,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "spatial_morph"
+version = "0.1.0"
+dependencies = [
+ "bevy_math",
+]
+
+[[package]]
 name = "spatial_pca"
 version = "0.1.0"
 dependencies = [
@@ -7235,6 +7242,7 @@ dependencies = [
  "serde_json",
  "spatial_api",
  "spatial_geometry",
+ "spatial_morph",
  "spatial_splat",
  "spatial_viewer_sandbox",
  "spatial_viewer_ui",
@@ -7263,6 +7271,7 @@ dependencies = [
  "anyhow",
  "crossbeam-channel",
  "hex",
+ "rustix 1.1.6",
  "serde",
  "serde_json",
  "sha2 0.11.1",

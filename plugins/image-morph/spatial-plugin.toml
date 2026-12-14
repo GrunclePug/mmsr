@@ -1,0 +1,36 @@
+schema_version = 1
+id = "image-morph"
+name = "Image Morph"
+description = "Rearranges the images of the catalog so that together they look like another image."
+version = "0.1.0"
+host_api = "^1"
+runtime = "wasm"
+default_enabled = false
+update_source = "github.com/poipoi300/Mixed-Media-Spatial-Renderer//plugins/image-morph"
+
+[[viewer_modules]]
+id = "morph"
+label = "Image Morph"
+description = "Choose an image, then watch the catalog fly into it. The layout comes back on request."
+path = "viewer/image-morph.wasm"
+sha256 = "8f8942fb6c6e310074eba3b2d3a4f2b1fec2027a294b9ac228b8189b5767e73f"
+wit_world = "spatial:viewer/plugin@1.0.0"
+surfaces = ["ui", "pixel_buffer"]
+default_visible = true
+
+[viewer_modules.limits]
+max_memory_mib = 8
+max_fuel_per_frame = 1000000
+max_init_fuel = 10000000
+max_ui_nodes = 32
+max_pixel_buffers = 1
+max_pixel_width = 96
+max_pixel_height = 96
+max_pixel_bytes_total = 36864
+max_tick_hz = 15
+
+[permissions]
+viewer_ui = true
+viewer_pixel_buffer = true
+viewer_input = true
+viewer_morph = true
