@@ -41,10 +41,15 @@ use crate::video_strip_layout::{
 };
 use crate::{ExplorerScene, FlyCamera};
 
+#[allow(clippy::disallowed_methods)]
 const PANEL_COLOR: Color = Color::srgba(0.05, 0.06, 0.08, 0.82);
+#[allow(clippy::disallowed_methods)]
 const BUTTON_COLOR: Color = Color::srgb(0.22, 0.68, 1.0);
+#[allow(clippy::disallowed_methods)]
 const RAIL_COLOR: Color = Color::srgb(0.18, 0.21, 0.26);
+#[allow(clippy::disallowed_methods)]
 const KNOB_COLOR: Color = Color::srgb(1.0, 0.86, 0.24);
+#[allow(clippy::disallowed_methods)]
 const ICON_COLOR: Color = Color::srgb(0.96, 0.98, 1.0);
 const TIME_LABEL_FONT_SIZE: f32 = 30.0;
 const TIME_LABEL_COLOR: [u8; 4] = [232, 236, 244, 235];

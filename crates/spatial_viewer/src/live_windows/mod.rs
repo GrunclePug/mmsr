@@ -203,13 +203,15 @@ fn create_live_window_assets(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
-    commands.insert_resource(LiveWindowAssets {
+    #[allow(clippy::disallowed_methods)]
+    let assets = LiveWindowAssets {
         quad: meshes.add(Rectangle::new(1.0, 1.0)),
         bar: materials.add(flat_material(Color::srgb(0.62, 0.66, 0.72))),
         bar_hovered: materials.add(flat_material(Color::srgb(0.86, 0.89, 0.93))),
         outline: materials.add(flat_material(Color::srgb(0.36, 0.72, 1.0))),
         panel: materials.add(flat_material(Color::srgb(0.045, 0.05, 0.062))),
-    });
+    };
+    commands.insert_resource(assets);
 }
 
 /// World sizes and offsets of a window's parts, from its frame size. The
@@ -335,7 +337,9 @@ fn spawn_live_window(
     transform: Transform,
 ) -> Entity {
     // Dark until the first frame arrives.
-    let material = materials.add(flat_material(Color::srgb(0.08, 0.085, 0.1)));
+    #[allow(clippy::disallowed_methods)]
+    let placeholder = Color::srgb(0.08, 0.085, 0.1);
+    let material = materials.add(flat_material(placeholder));
     let geometry = window_geometry(started.frame_size);
     let root = commands.spawn_empty().id();
     let content = commands

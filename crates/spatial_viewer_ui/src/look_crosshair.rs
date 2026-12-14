@@ -6,8 +6,10 @@ use bevy::prelude::*;
 
 const ARM_LENGTH: f32 = 18.0;
 const ARM_THICKNESS: f32 = 2.0;
+#[allow(clippy::disallowed_methods)]
 const ARM_COLOR: Color = Color::srgba(1.0, 1.0, 1.0, 0.45);
 /// A thin dark edge, so the crosshair still reads over bright images.
+#[allow(clippy::disallowed_methods)]
 const EDGE_COLOR: Color = Color::srgba(0.0, 0.0, 0.0, 0.3);
 
 /// The crosshair's root node, hidden until a view drag shows it.

@@ -336,6 +336,7 @@ fn spawn_gallery(mut commands: Commands, theme: Res<HudTheme>) {
         });
 }
 
+#[allow(clippy::disallowed_methods)]
 fn spawn_backdrop(root: &mut ChildSpawnerCommands) {
     let cards = [
         (Vec2::new(120.0, 80.0), Color::srgb(0.85, 0.42, 0.36)),

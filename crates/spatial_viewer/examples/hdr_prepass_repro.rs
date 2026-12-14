@@ -101,10 +101,12 @@ fn setup(
     options: Res<Options>,
 ) {
     // A lit cube, centred, filling a good part of the frame.
+    #[allow(clippy::disallowed_methods)]
+    let cube_color = Color::srgb(0.8, 0.3, 0.3);
     commands.spawn((
         Mesh3d(meshes.add(Cuboid::new(1.5, 1.5, 1.5))),
         MeshMaterial3d(materials.add(StandardMaterial {
-            base_color: Color::srgb(0.8, 0.3, 0.3),
+            base_color: cube_color,
             unlit: true,
             ..default()
         })),

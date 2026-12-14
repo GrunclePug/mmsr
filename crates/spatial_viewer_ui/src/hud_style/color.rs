@@ -11,9 +11,17 @@ use bevy::math::Vec4;
 use spatial_theme::Rgba;
 
 /// A theme color as a Bevy color, for text, backgrounds and borders.
+#[allow(clippy::disallowed_methods)]
 pub fn ui_color(color: Rgba) -> Color {
     let [r, g, b, a] = color.0;
     Color::srgba(r, g, b, a)
+}
+
+/// A theme color scaled by `factor` (e.g. dimmed negative axis tint) as a Bevy
+/// color, keeping its alpha.
+pub fn ui_color_scaled(color: Rgba, factor: f32) -> Color {
+    let [r, g, b, a] = srgb_scaled(color, factor).to_array();
+    ui_color(Rgba::new(r, g, b, a))
 }
 
 /// Straight-alpha sRGB shader uniform for a theme color.
@@ -54,6 +62,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::disallowed_methods)]
     fn uniforms_carry_the_theme_srgb_values() {
         let token = Rgba::new(0.5, 0.0, 1.0, 0.5);
         assert_eq!(srgb(token), Vec4::new(0.5, 0.0, 1.0, 0.5));
@@ -63,6 +72,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::disallowed_methods)]
     fn hex_tokens_match_bevy_srgb_colors() {
         let ink = Rgba::hex(0xf0ece4);
         let expected = Srgba::hex("f0ece4").expect("valid hex");

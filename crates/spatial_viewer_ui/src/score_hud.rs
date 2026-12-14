@@ -56,6 +56,7 @@ pub struct ScoreHud;
 #[derive(Component)]
 pub struct ScoreHudNavigation;
 
+#[allow(clippy::disallowed_methods)]
 pub(crate) fn spawn_score_hud(parent: &mut ChildSpawnerCommands) {
     parent
         .spawn(Node {

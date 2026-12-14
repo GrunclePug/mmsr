@@ -7,6 +7,9 @@ rust-version.workspace = true
 
 [dependencies]
 bevy = { version = "0.18.1", default-features = true }
+# Match `bevy_text`'s `cosmic-text` feature set to load system fallback fonts
+# into Bevy's `CosmicFontSystem` without adding extra crates.
+cosmic-text = { version = "0.16", features = ["shape-run-cache"] }
 spatial_api = { path = "../spatial_api" }
 spatial_theme = { path = "../spatial_theme" }
 serde_json.workspace = true

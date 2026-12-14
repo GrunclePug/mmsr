@@ -103,12 +103,14 @@ pub(crate) fn spawn(parent: &mut ChildSpawnerCommands) {
         ))
         .with_children(|ramp| {
             for [r, g, b] in VIRIDIS {
+                #[allow(clippy::disallowed_methods)] // Viridis perceptual distance colormap
+                let swatch = Color::srgb_u8(r, g, b);
                 ramp.spawn((
                     Node {
                         flex_grow: 1.,
                         ..default()
                     },
-                    BackgroundColor(Color::srgb_u8(r, g, b)),
+                    BackgroundColor(swatch),
                 ));
             }
         });

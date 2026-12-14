@@ -571,6 +571,7 @@ pub fn apply_point_cloud_edits(
 
 /// Palette color a point gets from its image id; matches the old per-entity
 /// marker materials (converted to linear space for mesh vertex colors).
+#[allow(clippy::disallowed_methods)]
 pub fn point_color(image_id: usize) -> [f32; 4] {
     const PALETTE: [Color; 5] = [
         Color::srgb(0.22, 0.68, 1.0),
@@ -808,8 +809,10 @@ pub fn spawn_boundary_walls(
     font: Option<&LabelFont>,
 ) {
     let quad = meshes.add(Rectangle::new(1.0, 1.0));
+    #[allow(clippy::disallowed_methods)]
+    let backdrop_color = Color::srgb(0.032, 0.036, 0.045);
     let backdrop_material = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.032, 0.036, 0.045),
+        base_color: backdrop_color,
         unlit: true,
         ..default()
     });

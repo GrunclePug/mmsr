@@ -391,3 +391,44 @@ Movement speed is a fixed function of the base speed, an optional `Shift`
 boost, and cruise pressure, which rises while flying steadily forward and
 decays when you stop or reverse. Speed no longer varies with the images
 around the camera.
+
+
+## UI theme, UTF-8 text, and page gallery
+
+Every viewer screen draws its colors from `spatial_theme::Theme` (`HudTheme`
+via `ui_color` / `ui_color_scaled`) and reuses the shared `menu_style` and
+`hud_style` widgets (`DotMatrix` sliders via `spawn_slider` /
+`spawn_slider_with_head`, `HudToggle` via `spawn_toggle_row`, `HudSegmented`,
+`HudKey`, `MenuCombobox`). Two mechanical checks enforce this:
+
+- `crates/spatial_viewer_ui/clippy.toml` and `crates/spatial_viewer/clippy.toml`
+  disallow raw Bevy color constructors (`Color::srgb*`, `linear_rgb*`, `hsl*`,
+  `hsv*`, `hwb*`, `lab*`, `lch*`, `oklab*`, `oklch*`, `xyz*`, `Srgba::*`,
+  `LinearRgba::*`), pointing errors to `HudTheme`.
+- `crates/spatial_viewer_ui/src/ui_audit.rs` runs in `cargo test`, forbidding
+  typed `[ ]`/`[x]` checkboxes anywhere and strictly ratcheting legacy literal
+  colors, `clippy::disallowed_methods` exemptions, and raw
+  `RelativeCursorPosition` pointer tracks so counts may only shrink.
+
+The default theme ships embedded variable fonts (`Geist`, `Geist Mono`,
+`Doto`). At plugin finish, `HudStylePlugin` scans installed system fonts once
+per process into Bevy's `CosmicFontSystem`, removes colliding local faces, and
+pre-registers the bundled faces across every standard CSS weight (`100..=900`)
+sharing one `Arc` slice. Every `TextRole` therefore stays on its bundled theme
+family at every weight, while any UTF-8 glyph absent from them (arrows,
+symbols, CJK, Cyrillic, Arabic, emoji) resolves via `cosmic-text`'s platform
+fallback chain. `ellipsize` mirrors this by reserving wide (~1 em), emoji
+(~1.25 em), and zero-width combining advances for fallback characters.
+
+`spatial_viewer --ui-gallery <DIR>` renders every UI page and modal workspace
+offline into `<id>.png`, a composite `sheet.png`, `index.html`, and
+`stamp.json` (keyed by a compile-time content hash embedded via `build.rs` over
+UI/theme/viewer sources, shaders, fonts, icons, and `Cargo.lock`).
+`crates/spatial_viewer/src/ui_gallery.rs` builds its page list directly from
+`PauseScreen::ALL` and `DiscoveryWorkspace::ALL` with exhaustive matches, so
+adding a new screen or workspace fails to compile until registered. Running
+`cargo test` in `spatial_viewer` (or `./scripts/ui_gallery.sh`) checks
+`target/ui-gallery/stamp.json` and automatically regenerates the gallery under
+an isolated headless `sway` compositor whenever UI sources are stale (returning
+in a few milliseconds when fresh, and skipping only the GPU capture when no
+isolated compositor or GPU is available).

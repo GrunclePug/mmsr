@@ -527,6 +527,7 @@ pub enum RenamePromptPart {
     Text,
 }
 
+#[allow(clippy::disallowed_methods)]
 pub(crate) fn spawn_rename_prompt(parent: &mut ChildSpawnerCommands) {
     parent
         .spawn((

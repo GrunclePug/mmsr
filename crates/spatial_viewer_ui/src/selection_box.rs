@@ -2,7 +2,9 @@
 
 use bevy::prelude::*;
 
+#[allow(clippy::disallowed_methods)]
 const FILL_COLOR: Color = Color::srgba(1.0, 0.86, 0.24, 0.10);
+#[allow(clippy::disallowed_methods)]
 const EDGE_COLOR: Color = Color::srgba(1.0, 0.86, 0.24, 0.85);
 
 /// The box being dragged out, in logical window pixels; set by the viewer.

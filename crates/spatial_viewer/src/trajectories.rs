@@ -172,6 +172,7 @@ fn path_color(path: &TrajectoryPath) -> Color {
             *channel = channel.mul_add(0.75, 0.25);
         }
     }
+    #[allow(clippy::disallowed_methods)]
     Color::srgba(color[0], color[1], color[2], color[3])
 }
 
@@ -259,9 +260,11 @@ pub(crate) fn sync_trajectory_overlay(
         .beads
         .get_or_insert_with(|| meshes.add(Sphere::new(1.0).mesh().uv(10, 6)))
         .clone();
+    #[allow(clippy::disallowed_methods)]
+    let highlight_color = Color::srgb(1.0, 0.93, 0.65);
     let highlight = overlay
         .highlight
-        .get_or_insert_with(|| materials.add(rail_material(Color::srgb(1.0, 0.93, 0.65))))
+        .get_or_insert_with(|| materials.add(rail_material(highlight_color)))
         .clone();
     for (index, path) in paths.paths.iter().enumerate() {
         let color = materials.add(rail_material(path_color(path)));

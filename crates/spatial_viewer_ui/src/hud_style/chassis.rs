@@ -207,6 +207,7 @@ pub fn css_shadow(color: Color, y: f32, blur: f32) -> ShadowStyle {
 }
 
 /// A black drop shadow `y` pixels down with CSS blur radius `blur`.
+#[allow(clippy::disallowed_methods)]
 pub(crate) fn drop_shadow(alpha: f32, y: f32, blur: f32) -> ShadowStyle {
     css_shadow(Color::srgba(0.0, 0.0, 0.0, alpha), y, blur)
 }

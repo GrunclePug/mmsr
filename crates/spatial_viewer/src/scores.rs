@@ -15,9 +15,13 @@ use crate::point_cloud::{point_color, PointCloud};
 use crate::search::focus_match;
 use crate::{ExplorerScene, FlyCamera};
 
+#[allow(clippy::disallowed_methods)]
 const LOW_SCORE: Color = Color::srgb(0.07, 0.66, 0.88);
+#[allow(clippy::disallowed_methods)]
 const HIGH_SCORE: Color = Color::srgb(1.0, 0.63, 0.09);
+#[allow(clippy::disallowed_methods)]
 const MUTED: Color = Color::srgb(0.23, 0.25, 0.28);
+#[allow(clippy::disallowed_methods)]
 const QUERY_MARKER: Color = Color::srgb(0.76, 1.0, 1.0);
 const RIM_MATERIAL_COUNT: usize = 16;
 
@@ -37,6 +41,7 @@ fn score_ramp(score: f32) -> LinearRgba {
     LOW_SCORE.to_linear().mix(&HIGH_SCORE.to_linear(), score)
 }
 
+#[allow(clippy::disallowed_methods)]
 pub(crate) fn scored_point_color(point: &BillboardPoint, strength: f32) -> [f32; 4] {
     use spatial_api::PointStatus;
     let placeholder = match point.status {
@@ -309,6 +314,7 @@ pub(crate) fn sync_score_rims(
         if let Some(surface) = &billboard.surface_assets.material_handle {
             let surface_color = if strength > 0.0 && score.is_none() {
                 let brightness = 1.0 - 0.65 * strength;
+                #[allow(clippy::disallowed_methods)]
                 Color::linear_rgb(brightness, brightness, brightness)
             } else {
                 Color::WHITE

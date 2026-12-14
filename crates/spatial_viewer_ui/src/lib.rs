@@ -18,6 +18,7 @@ pub use ellipsize::{
 };
 mod experimental_panel;
 mod folder_panel;
+pub mod gallery_stamp;
 pub mod hover_tip;
 pub use hover_tip::{hover_tip_rect, spawn_hover_tip, update_hover_tip, HoverTip};
 mod hud_chrome;
@@ -60,6 +61,8 @@ pub use tile_grid::{
     linear_pool_index, pool_item_for_slot, pool_slot_index, visible_row_range, TileGrid,
     TileGridLayout, TileVirtualWindow, DEFAULT_OVERSCAN_ROWS,
 };
+#[cfg(test)]
+mod ui_audit;
 mod windows_page;
 
 pub use animations_panel::{
@@ -628,21 +631,48 @@ pub struct PerformanceMetrics {
     pub metrics_pill_expanded: bool,
 }
 
-/// A level in the pause menu hierarchy. `Escape` and the on-screen back
-/// controls both step back exactly one level, so the traversal order here is
-/// the single source of truth for that structure.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum PauseScreen {
-    #[default]
-    Main,
-    Settings,
-    CatalogOptions,
-    Discover,
-    Controls,
-    Animations,
-    Windows,
-    Plugins,
-    Experimental,
+/// Generates `PauseScreen` and its exhaustive `PauseScreen::ALL` list from a
+/// single declaration so UI gallery registration cannot fall out of sync.
+macro_rules! define_pause_screens {
+    (
+        $(#[$meta:meta])*
+        pub enum $name:ident {
+            #[default]
+            $first:ident,
+            $($rest:ident),* $(,)?
+        }
+    ) => {
+        $(#[$meta])*
+        pub enum $name {
+            #[default]
+            $first,
+            $($rest),*
+        }
+
+        impl $name {
+            /// Every variant of [`Self`] in declaration order.
+            pub const ALL: &'static [Self] = &[Self::$first, $(Self::$rest),*];
+        }
+    };
+}
+
+define_pause_screens! {
+    /// A level in the pause menu hierarchy. `Escape` and the on-screen back
+    /// controls both step back exactly one level, so the traversal order here is
+    /// the single source of truth for that structure.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+    pub enum PauseScreen {
+        #[default]
+        Main,
+        Settings,
+        CatalogOptions,
+        Discover,
+        Controls,
+        Animations,
+        Windows,
+        Plugins,
+        Experimental,
+    }
 }
 
 #[derive(Resource, Default)]
@@ -3872,6 +3902,7 @@ pub(crate) const PILL_CORNER_RADIUS: f32 = 22.0;
 /// rounded rectangle if wrapped.
 pub(crate) const PILL_BUTTON_RADIUS: f32 = 15.0;
 
+#[allow(clippy::disallowed_methods)]
 pub(crate) fn pill_node(
     width: f32,
     panel: ViewerUiPanel,
@@ -3925,6 +3956,7 @@ pub(crate) fn expanded_panel(panel: ViewerUiPanel) -> (Node, ViewerUiPanel) {
 }
 
 // The server control panel owns its own shell and header.
+#[allow(clippy::disallowed_methods)]
 pub(crate) fn spawn_pill_button(
     parent: &mut ChildSpawnerCommands,
     action: ViewerUiButton,
@@ -4014,6 +4046,7 @@ pub(crate) fn spawn_pill_button(
         ));
 }
 
+#[allow(clippy::disallowed_methods)]
 pub(crate) fn spawn_button(parent: &mut ChildSpawnerCommands, action: ViewerUiButton, label: &str) {
     parent
         .spawn((
@@ -4047,6 +4080,7 @@ pub(crate) fn spawn_button(parent: &mut ChildSpawnerCommands, action: ViewerUiBu
         ));
 }
 
+#[allow(clippy::disallowed_methods)]
 pub(crate) fn spawn_text(parent: &mut ChildSpawnerCommands, text_kind: ViewerUiText) {
     parent.spawn((
         Text::new(""),
@@ -4113,6 +4147,7 @@ pub(crate) fn set_field<T, V: PartialEq>(
     target.set_changed();
 }
 
+#[allow(clippy::disallowed_methods)]
 pub(crate) fn button_color(active: bool, hovered: bool) -> Color {
     match (active, hovered) {
         (true, true) => Color::srgb(0.18, 0.50, 0.42),
@@ -4124,6 +4159,7 @@ pub(crate) fn button_color(active: bool, hovered: bool) -> Color {
 
 /// Pill header buttons are transparent so the pill container provides the
 /// only visible outline; hovering shows a subtle highlight.
+#[allow(clippy::disallowed_methods)]
 pub(crate) fn header_button_color(hovered: bool) -> Color {
     if hovered {
         Color::srgba(0.85, 0.90, 0.98, 0.10)
@@ -4159,6 +4195,7 @@ pub(crate) fn set_disabled_switch(face: impl ShowButtonState, on: bool) {
     face.show(on, true, disabled_button_color());
 }
 
+#[allow(clippy::disallowed_methods)]
 pub(crate) fn disabled_button_color() -> Color {
     Color::srgba(0.08, 0.09, 0.12, 0.68)
 }

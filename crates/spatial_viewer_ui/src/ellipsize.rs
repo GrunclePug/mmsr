@@ -256,15 +256,59 @@ impl TtfAdvanceTable {
         let scale = size_px / self.units_per_em;
         let mut total_units = 0u64;
         for ch in text.chars() {
-            let gid = self.cmap.get(&(ch as u32)).copied().unwrap_or(0) as usize;
-            let adv = self
-                .glyph_advances
-                .get(gid)
-                .copied()
-                .unwrap_or(self.fallback_advance);
+            let adv = match self.cmap.get(&(ch as u32)).copied() {
+                Some(gid) if gid != 0 => self
+                    .glyph_advances
+                    .get(gid as usize)
+                    .copied()
+                    .unwrap_or(self.fallback_advance),
+                _ => fallback_char_units(ch, self.units_per_em, self.fallback_advance),
+            };
             total_units += adv as u64;
         }
         total_units as f32 * scale
+    }
+}
+
+/// Conservative advance width in font units for UTF-8 characters absent from
+/// the embedded face's `cmap` (rendered via system font fallback).
+fn fallback_char_units(ch: char, units_per_em: f32, fallback_advance: u16) -> u16 {
+    let cp = ch as u32;
+    // Zero-width joiners, variation selectors, and combining marks.
+    if matches!(
+        cp,
+        0x0300..=0x036F | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x200B..=0x200F | 0x20D0..=0x20FF | 0xFE00..=0xFE0F | 0xE0100..=0xE01EF
+    ) {
+        return 0;
+    }
+    // Color emoji & symbol blocks often render wider than 1 em.
+    let emoji = matches!(
+        cp,
+        0x2600..=0x27BF | 0x1F1E6..=0x1F1FF | 0x1F300..=0x1FAFF
+    );
+    if emoji {
+        return (units_per_em * 1.25).round() as u16;
+    }
+    // East Asian fullwidth / CJK / Hangul / Kana blocks take ~1 em.
+    let wide = matches!(
+        cp,
+        0x1100..=0x115F
+            | 0x2E80..=0x303E
+            | 0x3040..=0x33FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xA000..=0xA4CF
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE6F
+            | 0xFF01..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x20000..=0x3FFFF
+    );
+    if wide {
+        units_per_em.round() as u16
+    } else {
+        fallback_advance
     }
 }
 
@@ -459,5 +503,22 @@ mod tests {
         assert!(cut);
         assert!(ellipsized.ends_with("/landscapes"), "got {ellipsized:?}");
         assert!(measure_text_width(&ellipsized, TextRole::Control, &theme) <= 140.01);
+    }
+
+    #[test]
+    fn fallback_utf8_metrics_account_for_wide_and_combining_chars() {
+        let theme = Theme::default();
+        let cjk = measure_text_width("日本語", TextRole::Body, &theme);
+        let expected_min = theme.typography.body_px * 2.9;
+        assert!(
+            cjk >= expected_min,
+            "expected ~1em per CJK character, got {cjk} (min {expected_min})"
+        );
+        let base = measure_text_width("e", TextRole::Body, &theme);
+        let combining = measure_text_width("e\u{0301}", TextRole::Body, &theme);
+        assert!(
+            (base - combining).abs() < 0.01,
+            "combining mark should add zero advance: base={base} combining={combining}"
+        );
     }
 }

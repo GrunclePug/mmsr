@@ -191,8 +191,10 @@ pub fn spawn_axis_gizmo_3d(
     // anisotropically, so its circular cross-section is never squashed.
     let rod_mesh = meshes.add(Mesh::from(Cylinder::new(1.0, 1.0)));
 
+    #[allow(clippy::disallowed_methods)]
+    let tick_color = Color::srgba(0.92, 0.94, 0.98, 0.72);
     let tick_material = materials.add(StandardMaterial {
-        base_color: Color::srgba(0.92, 0.94, 0.98, 0.72),
+        base_color: tick_color,
         alpha_mode: AlphaMode::Blend,
         unlit: true,
         ..default()
@@ -749,6 +751,7 @@ fn face_plate_material(face: AxisGizmoFace, hovered: bool, selected: bool) -> St
     axis_material(lighten_color(axis_color(face), lighten), alpha)
 }
 
+#[allow(clippy::disallowed_methods)]
 fn lighten_color(color: Color, amount: f32) -> Color {
     let srgba = color.to_srgba();
     Color::srgb(
@@ -1455,6 +1458,7 @@ fn axis_label_text_rgba(face: AxisGizmoFace) -> [u8; 4] {
     [dim(red), dim(green), dim(blue), alpha]
 }
 
+#[allow(clippy::disallowed_methods)]
 fn axis_color(face: AxisGizmoFace) -> Color {
     let base = match axis_index(face) {
         0 => Vec3::new(0.95, 0.18, 0.24),
@@ -1573,6 +1577,7 @@ fn octant_corners(signs: [f32; 3]) -> [Vec3; 3] {
 /// A single flat color for one octant tile: the linear-space average of the
 /// 3 axis colors it touches. Tiles are solid rather than blended across
 /// their 3 corners so each triangular facet stays visually distinct.
+#[allow(clippy::disallowed_methods)]
 fn octant_average_color(signs: [f32; 3]) -> Color {
     let [sx, sy, sz] = signs;
     let corners = [

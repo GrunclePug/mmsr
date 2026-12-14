@@ -17,13 +17,42 @@ use super::math::{
 };
 use crate::text_entry::{PoleDraftState, TARGET_POLE_COUNT};
 
-/// Top-level Discover modal workspaces.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum DiscoveryWorkspace {
-    Target,
-    #[default]
-    Pools,
-    Review,
+/// Generates `DiscoveryWorkspace` and its exhaustive `ALL` list from one
+/// declaration so UI gallery registration cannot fall out of sync.
+macro_rules! define_discovery_workspaces {
+    (
+        $(#[$meta:meta])*
+        pub enum $name:ident {
+            $first:ident,
+            #[default]
+            $default_variant:ident,
+            $($rest:ident),* $(,)?
+        }
+    ) => {
+        $(#[$meta])*
+        pub enum $name {
+            $first,
+            #[default]
+            $default_variant,
+            $($rest),*
+        }
+
+        impl $name {
+            /// Every workspace tab of [`Self`] in declaration order.
+            pub const ALL: &'static [Self] = &[Self::$first, Self::$default_variant, $(Self::$rest),*];
+        }
+    };
+}
+
+define_discovery_workspaces! {
+    /// Top-level Discover modal workspaces.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+    pub enum DiscoveryWorkspace {
+        Target,
+        #[default]
+        Pools,
+        Review,
+    }
 }
 
 /// Review grid tile size preset.

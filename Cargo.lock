@@ -7303,6 +7303,7 @@ version = "0.1.0"
 dependencies = [
  "arboard",
  "bevy",
+ "cosmic-text",
  "resvg",
  "serde_json",
  "spatial_api",

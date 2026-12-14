@@ -122,8 +122,10 @@ const FOLDER_OPACITY_LEVELS: usize = 24;
 const FOLDER_OPACITY_RATE: f32 = 9.0;
 const FOLDER_SHELL_COLOR: [f32; 3] = [0.6, 0.62, 0.66];
 /// A selected folder's cube: the selection accent, see-through.
+#[allow(clippy::disallowed_methods)]
 const SELECTED_FOLDER_COLOR: Color = Color::srgba(1.0, 0.86, 0.24, 0.45);
 /// The cube of the folder a drag would drop into.
+#[allow(clippy::disallowed_methods)]
 const DROP_TARGET_FOLDER_COLOR: Color = Color::srgba(0.30, 0.78, 1.0, 0.5);
 
 /// A hovered image grows by this factor.
@@ -2572,10 +2574,9 @@ impl FolderShellAssets {
         let mut ladder = |backdrop: bool| -> Vec<_> {
             (0..FOLDER_OPACITY_LEVELS)
                 .map(|level| {
-                    material(
-                        Color::srgba(red, green, blue, opacity_of_level(level)),
-                        backdrop,
-                    )
+                    #[allow(clippy::disallowed_methods)]
+                    let tint = Color::srgba(red, green, blue, opacity_of_level(level));
+                    material(tint, backdrop)
                 })
                 .collect()
         };

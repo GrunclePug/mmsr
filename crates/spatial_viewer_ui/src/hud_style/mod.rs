@@ -41,7 +41,7 @@ pub use chassis::{
     place_grille_slots, Chassis, ChassisMaterial, ChassisSurface, ChassisUniform, GrilleRegion,
     GrilleSlot, CHAMFER_SOFTEN_PX,
 };
-pub use color::{srgb, srgb_lightened, srgb_scaled, srgb_with_alpha, ui_color};
+pub use color::{srgb, srgb_lightened, srgb_scaled, srgb_with_alpha, ui_color, ui_color_scaled};
 pub use controls::{
     animate_status_lamps, apply_control_presses, key_shadow, key_uniform, lamp_animation_factor,
     lamp_uniform, segmented_uniform, style_key_labels, sync_key_pips, sync_segments,
@@ -117,6 +117,10 @@ impl Plugin for HudStylePlugin {
             (sync_hud_interactions, apply_control_presses).in_set(HudStateSystems),
         );
         add_style_systems(app);
+    }
+
+    fn finish(&self, app: &mut App) {
+        fonts::install_system_font_fallbacks(app);
     }
 }
 

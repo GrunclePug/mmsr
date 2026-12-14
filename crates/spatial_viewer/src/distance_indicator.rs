@@ -1095,6 +1095,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::disallowed_methods)]
     fn viridis_is_linear_rgba_with_increasing_luminance() {
         for (t, [r, g, b]) in [
             (0., [68, 1, 84]),

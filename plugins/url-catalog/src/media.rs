@@ -564,6 +564,20 @@ fn copy_file_bounded(
     stream_to_immutable_file(&mut reader, fetched_dir, ext, max_bytes, cancel)
 }
 
+fn shared_fetch_client() -> Result<Client> {
+    static CLIENT: Mutex<Option<Client>> = Mutex::new(None);
+    let mut guard = CLIENT.lock().unwrap_or_else(|poison| poison.into_inner());
+    if let Some(client) = guard.as_ref() {
+        return Ok(client.clone());
+    }
+    let client = Client::builder()
+        .timeout(FETCH_TIMEOUT)
+        .build()
+        .context("build HTTP client for media.fetch")?;
+    *guard = Some(client.clone());
+    Ok(client)
+}
+
 fn download_http_bounded(
     url: &str,
     http_headers: &[(String, String)],
@@ -573,10 +587,7 @@ fn download_http_bounded(
     max_bytes: u64,
     cancel: &CancelToken,
 ) -> Result<((PathBuf, ContentStamp), String)> {
-    let client = Client::builder()
-        .timeout(FETCH_TIMEOUT)
-        .build()
-        .context("build HTTP client for media.fetch")?;
+    let client = shared_fetch_client()?;
     let mut request = client.get(url);
     for (name, value) in http_headers {
         if let (Ok(header_name), Ok(header_value)) = (
@@ -1222,5 +1233,73 @@ mod budget_tests {
         ensure_versioned_cache(dir.path(), &settings).unwrap();
         assert!(!old.exists() && !old_sidecar.exists());
         assert!(recent.exists() && recent_sidecar.exists());
+    }
+
+    #[test]
+    fn media_fetch_reuses_http_keepalive_connection() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_server = Arc::clone(&accepts);
+
+        let server = std::thread::spawn(move || {
+            let mut served = 0usize;
+            while served < 2 {
+                let (stream, _) = listener.accept().unwrap();
+                accepts_server.fetch_add(1, Ordering::SeqCst);
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut writer = stream;
+                while served < 2 {
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    loop {
+                        let mut header = String::new();
+                        let n = reader.read_line(&mut header).unwrap_or(0);
+                        if n == 0 || header == "\r\n" || header == "\n" {
+                            break;
+                        }
+                    }
+                    let body = format!("img-{served}");
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    writer.write_all(resp.as_bytes()).unwrap();
+                    writer.flush().unwrap();
+                    served += 1;
+                }
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = CancelToken::default();
+        for idx in 0..2 {
+            let url = format!("http://{addr}/item-{idx}.png");
+            let ((path, _), mime) = download_http_bounded(
+                &url,
+                &[],
+                dir.path(),
+                "image/png",
+                MediaKind::Image,
+                1024,
+                &cancel,
+            )
+            .unwrap();
+            assert_eq!(mime, "image/png");
+            assert_eq!(fs::read(&path).unwrap(), format!("img-{idx}").as_bytes());
+        }
+        server.join().unwrap();
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            1,
+            "consecutive media fetches should reuse one pooled keep-alive TCP connection"
+        );
     }
 }

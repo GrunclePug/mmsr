@@ -81,6 +81,9 @@ pub struct ViewerArgs {
     pub benchmark_seconds: Option<u64>,
     /// Capture the window to this path once the catalog has settled, then exit.
     pub screenshot: Option<std::path::PathBuf>,
+    /// Capture every UI page/panel offline into this directory (`<id>.png`,
+    /// `sheet.png`, `index.html`, `stamp.json`), then exit.
+    pub ui_gallery: Option<std::path::PathBuf>,
     /// Initial image renderer (billboards by default; toggleable live from
     /// Pause → Experimental).
     pub renderer: RendererKind,
@@ -143,6 +146,7 @@ impl ViewerArgs {
             debug_probe_billboard: false,
             benchmark_seconds: None,
             screenshot: None,
+            ui_gallery: None,
             renderer: RendererKind::Billboards,
             splat_budget_mib: DEFAULT_SPLAT_BUDGET_MIB,
             splat_quality: None,
@@ -205,6 +209,12 @@ impl ViewerArgs {
                 "--benchmark" => parsed.benchmark_seconds = Some(parse_value(&flag, args.next())?),
                 "--screenshot" => {
                     parsed.screenshot = Some(std::path::PathBuf::from(required_value(
+                        &flag,
+                        args.next(),
+                    )?));
+                }
+                "--ui-gallery" => {
+                    parsed.ui_gallery = Some(std::path::PathBuf::from(required_value(
                         &flag,
                         args.next(),
                     )?));
@@ -406,6 +416,8 @@ OPTIONS:
                           JSON report, print its path, and exit
     --screenshot <PATH>   Capture the window to PATH once the catalog has loaded,
                           then exit
+    --ui-gallery <DIR>    Capture every UI page/panel offline into DIR (no API
+                          required) and write sheet.png, index.html, and stamp.json
 
 EXPERIMENTAL OPTIONS (also toggleable live from Pause -> Experimental):
     --renderer <KIND>     billboards (default) or splats. `splats` renders from
@@ -601,5 +613,15 @@ mod tests {
         );
         assert!(parse(&["--api-token-file"]).is_err());
         assert_eq!(parse(&[]).unwrap().api_token, None);
+    }
+
+    #[test]
+    fn ui_gallery_flag_parses() {
+        assert_eq!(
+            parse(&["--ui-gallery", "out/gallery"]).unwrap().ui_gallery,
+            Some(std::path::PathBuf::from("out/gallery"))
+        );
+        assert!(parse(&["--ui-gallery"]).is_err());
+        assert_eq!(parse(&[]).unwrap().ui_gallery, None);
     }
 }

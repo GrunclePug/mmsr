@@ -116,6 +116,7 @@ mod splat;
 mod stream_relay;
 mod target_viewport;
 mod trajectories;
+mod ui_gallery;
 mod video_controls;
 mod video_stream;
 mod video_strip;
@@ -434,16 +435,22 @@ fn startup_sources(
 fn main() -> Result<()> {
     desktop_windows::maybe_run_input_helper_from_args();
     let args = ViewerArgs::parse()?;
+    let gallery_mode = args.ui_gallery.is_some();
     let client = match &args.api_token {
         Some(token) => SpatialApiClient::new(&args.api).with_token(token),
         None => SpatialApiClient::new(&args.api),
     };
-    let health = client
-        .health()
-        .with_context(|| format!("Failed to reach viewer API at {}", args.api))?;
-    if health.status != "ok" {
-        bail!("Viewer API returned non-ok status: {}", health.status);
-    }
+    let health = if gallery_mode {
+        ui_gallery::offline_health()
+    } else {
+        let health = client
+            .health()
+            .with_context(|| format!("Failed to reach viewer API at {}", args.api))?;
+        if health.status != "ok" {
+            bail!("Viewer API returned non-ok status: {}", health.status);
+        }
+        health
+    };
 
     let plugins_supported = health
         .capabilities
@@ -500,7 +507,11 @@ fn main() -> Result<()> {
         })
         .transpose()?;
     let restored_catalog = RestoredCatalog {
-        sources: startup_sources(perf_roots.as_deref(), load_last_sources)?,
+        sources: if gallery_mode {
+            Vec::new()
+        } else {
+            startup_sources(perf_roots.as_deref(), load_last_sources)?
+        },
         ..default()
     };
 
@@ -549,7 +560,8 @@ fn main() -> Result<()> {
     if let Some(session) = session {
         app.insert_resource(session);
     }
-    let measuring = args.benchmark_seconds.is_some()
+    let measuring = gallery_mode
+        || args.benchmark_seconds.is_some()
         || std::env::var_os(performance::PERF_CONFIG_ENV).is_some();
     // Benchmark and harness runs neither follow nor change the user's
     // arrangements.
@@ -659,8 +671,13 @@ fn main() -> Result<()> {
     if let Some(path) = args.screenshot.clone() {
         app.insert_resource(benchmark::HeadlessScreenshot::new(path));
     }
+    if let Some(dir) = args.ui_gallery.clone() {
+        app.insert_resource(ui_gallery::UiGalleryRun::new(dir));
+    }
 
-    app.insert_resource(ClearColor(Color::srgb(0.025, 0.027, 0.032)))
+    #[allow(clippy::disallowed_methods)]
+    let clear_color = ClearColor(Color::srgb(0.025, 0.027, 0.032));
+    app.insert_resource(clear_color)
         .insert_resource(dlss_capability)
         .insert_resource(experimental_settings)
         .insert_resource(settings.audio)
@@ -780,15 +797,22 @@ fn main() -> Result<()> {
             initially_active: gaussian_splats,
         })
         .add_plugins(HudStylePlugin {
-            user_theme_path: catalog_session::user_state_directory()
-                .map(|directory| directory.join(USER_THEME_FILE_NAME)),
+            user_theme_path: if gallery_mode {
+                None
+            } else {
+                catalog_session::user_state_directory()
+                    .map(|directory| directory.join(USER_THEME_FILE_NAME))
+            },
         })
         .add_plugins(spatial_viewer_ui::HudFramePlugin)
         .add_plugins(spatial_viewer_ui::MenuStylePlugin)
         .add_plugins(spatial_viewer_ui::ComboboxPlugin)
         .add_plugins(spatial_viewer_ui::PluginsPanelPlugin)
         .insert_resource(plugins_client_task)
-        .add_systems(Update, plugins_client::drive_plugins)
+        .add_systems(
+            Update,
+            plugins_client::drive_plugins.run_if(not(resource_exists::<ui_gallery::UiGalleryRun>)),
+        )
         .add_plugins(viewer_plugins::ViewerPluginsPlugin::default())
         .init_resource::<sources_client::SourcesClientTask>()
         .add_plugins((
@@ -800,7 +824,7 @@ fn main() -> Result<()> {
         .add_systems(
             Update,
             (
-                discovery_client::drive,
+                discovery_client::drive.run_if(not(resource_exists::<ui_gallery::UiGalleryRun>)),
                 spatial_viewer_ui::discovery_panel::display,
             )
                 .chain(),
@@ -808,8 +832,13 @@ fn main() -> Result<()> {
         .add_systems(
             Update,
             sources_client::drive_sources
+                .run_if(not(resource_exists::<ui_gallery::UiGalleryRun>))
                 .after(spatial_viewer_ui::discovery_panel::input)
                 .before(discovery_client::drive),
+        )
+        .add_systems(
+            Update,
+            ui_gallery::drive.run_if(resource_exists::<ui_gallery::UiGalleryRun>),
         )
         .add_systems(Update, media_settings::adopt_saved_settings)
         .add_plugins(FolderWallPlugin)

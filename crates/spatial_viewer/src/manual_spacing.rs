@@ -108,6 +108,7 @@ pub(crate) const HIGHLIGHT_RIM_FRACTION: f32 = 0.03;
 /// away from the camera) the highlight quad sits to avoid z-fighting.
 pub(crate) const HIGHLIGHT_BEHIND_OFFSET_FACTOR: f32 = 0.02;
 /// Matches the point cloud's `SELECTED` palette entry.
+#[allow(clippy::disallowed_methods)]
 pub(crate) const HIGHLIGHT_COLOR: Color = Color::srgba(1.0, 0.86, 0.24, 0.9);
 /// Fraction of the camera distance the translate gizmo spans, keeping its
 /// on-screen size constant while flying.
@@ -124,6 +125,7 @@ const TRANSLATE_GIZMO_GRAB_RADIUS: f32 = 0.14;
 const TRANSLATE_GIZMO_ARROW_LENGTH: f32 =
     TRANSLATE_GIZMO_SHAFT_LENGTH + TRANSLATE_GIZMO_HEAD_LENGTH;
 /// Blender-style axis colors: X red, Y green, Z blue.
+#[allow(clippy::disallowed_methods)]
 const TRANSLATE_GIZMO_AXIS_COLORS: [Color; 3] = [
     Color::srgb(0.93, 0.29, 0.33),
     Color::srgb(0.38, 0.85, 0.42),

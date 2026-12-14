@@ -39,6 +39,7 @@ impl ViewerNotices {
     }
 }
 
+#[allow(clippy::disallowed_methods)]
 pub(crate) fn spawn_viewer_notices(parent: &mut ChildSpawnerCommands) {
     parent
         .spawn((

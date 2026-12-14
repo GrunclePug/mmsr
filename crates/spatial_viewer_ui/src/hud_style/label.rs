@@ -81,6 +81,7 @@ impl EngravedLabel {
 pub struct EngravedGlyph;
 
 /// The engraving: a dark line under each glyph.
+#[allow(clippy::disallowed_methods)]
 fn engraving() -> TextShadow {
     TextShadow {
         offset: Vec2::new(0.0, 1.0),

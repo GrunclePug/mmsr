@@ -32,7 +32,7 @@ use spatial_viewer_ui::discovery_panel::math::{
 use spatial_viewer_ui::discovery_panel::state::ViewportDrag;
 use spatial_viewer_ui::discovery_panel::target::TargetViewportOverlayLayout;
 use spatial_viewer_ui::discovery_panel::{destination_leaf, Panel, TargetViewportTexture};
-use spatial_viewer_ui::hud_style::{ui_color, HudTheme};
+use spatial_viewer_ui::hud_style::{ui_color, ui_color_scaled, HudTheme};
 use spatial_viewer_ui::PauseMenuState;
 
 use crate::image_loading::MediaBillboard;
@@ -778,9 +778,7 @@ fn axis_capsule_color(theme: &HudTheme, axis: usize, positive: bool) -> Color {
     if positive {
         ui_color(base)
     } else {
-        let s = theme.axes.neg_axis_scale;
-        let c = ui_color(base).to_srgba();
-        Color::srgba(c.red * s, c.green * s, c.blue * s, c.alpha)
+        ui_color_scaled(base, theme.axes.neg_axis_scale)
     }
 }
 

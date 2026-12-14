@@ -722,8 +722,10 @@ pub(crate) fn sync_plugin_scene_3d(
                     let tex = surface.and_then(|sid| {
                         surfaces.handle(&PluginSurfaceKey::new(module_key.clone(), sid))
                     });
+                    #[allow(clippy::disallowed_methods)] // Plugin-supplied RGBA
+                    let base_color = Color::srgba(rgba[0], rgba[1], rgba[2], rgba[3]);
                     let material = materials.add(StandardMaterial {
-                        base_color: Color::srgba(rgba[0], rgba[1], rgba[2], rgba[3]),
+                        base_color,
                         base_color_texture: tex,
                         unlit: *unlit,
                         alpha_mode: if rgba[3] < 0.995 || surface.is_some() {
@@ -1346,6 +1348,7 @@ fn sanitize_color(c: ColorRgba) -> [f32; 4] {
     [clamp(c.r), clamp(c.g), clamp(c.b), clamp(c.a)]
 }
 
+#[allow(clippy::disallowed_methods)] // Plugin-supplied sRGB to linear conversion
 fn srgb_to_linear_rgba(srgb: [f32; 4]) -> [f32; 4] {
     let lin = Color::srgba(srgb[0], srgb[1], srgb[2], srgb[3]).to_linear();
     [lin.red, lin.green, lin.blue, lin.alpha]
