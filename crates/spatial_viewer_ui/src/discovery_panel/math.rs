@@ -1782,4 +1782,53 @@ mod tests {
             "label should avoid reticle soft obstacle"
         );
     }
+
+    #[test]
+    fn vector_placement_ergonomics_zero_jump_continuous_arc_and_full_sphere_reach() {
+        let cam = CameraSnapshot::build(CameraPose::default(), 948.0, 652.0);
+        // 1. Grabbing the arrow tip off-center produces exact 0.000 deg jump on initial press.
+        let initial = v_norm([0.62, 0.35, 0.70]);
+        let tip_proj = cam.project(initial);
+        let off_center_press = Point2::new(tip_proj.x + 8.0, tip_proj.y - 6.0);
+        let drag = begin_aim_drag(initial, cam, off_center_press);
+        let at_press = drag_aim(&drag, off_center_press);
+        assert!(
+            v_angle(initial, at_press).to_degrees() < 1e-6,
+            "off-center handle grab jumped by {:.4} deg",
+            v_angle(initial, at_press).to_degrees()
+        );
+
+        // 2. Smooth 30-step drag from center across front limb to overshoot reaches
+        //    the antipodal back pole (-v) monotonically with small per-step angular deltas.
+        let m = 652.0_f64;
+        let reach_px = OVERSHOOT_REACH_FRACTION * m;
+        let start_pt = Point2::new(cam.cx, cam.cy);
+        let drag2 = begin_sphere_drag(cam);
+        let mut prev_dir = drag_aim(&drag2, start_pt);
+        let mut prev_from_cam = v_angle(prev_dir, cam.v);
+        let mut max_step_deg = 0.0_f64;
+        for step in 1..=30 {
+            let t = step as f64 / 30.0;
+            let pt = Point2::new(cam.cx + reach_px * t, cam.cy);
+            let dir = drag_aim(&drag2, pt);
+            let step_deg = v_angle(prev_dir, dir).to_degrees();
+            max_step_deg = max_step_deg.max(step_deg);
+            let from_cam = v_angle(dir, cam.v);
+            assert!(
+                from_cam + 1e-6 >= prev_from_cam,
+                "non-monotonic back-hemisphere sweep at step {step}: {from_cam} < {prev_from_cam}"
+            );
+            prev_dir = dir;
+            prev_from_cam = from_cam;
+        }
+        assert!(
+            prev_from_cam.to_degrees() > 175.0,
+            "overshoot drag failed to reach antipodal back pole: {:.1} deg",
+            prev_from_cam.to_degrees()
+        );
+        assert!(
+            max_step_deg < 16.0,
+            "drag angular jump too coarse: {max_step_deg:.2} deg/step"
+        );
+    }
 }

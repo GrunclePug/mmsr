@@ -16,17 +16,20 @@ use bevy::asset::RenderAssetUsages;
 use bevy::camera::visibility::RenderLayers;
 use bevy::camera::{ClearColorConfig, ImageRenderTarget, RenderTarget};
 use bevy::core_pipeline::tonemapping::Tonemapping;
-use bevy::math::primitives::{Capsule3d, Cone, Cylinder, Rectangle, Sphere, Torus};
+use bevy::math::primitives::{Capsule3d, Cylinder, Rectangle, Torus};
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::pbr::{DistanceFog, FogFalloff};
 use bevy::prelude::*;
-use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat, TextureUsages};
+use bevy::render::render_resource::{
+    Extent3d, Face, TextureDimension, TextureFormat, TextureUsages,
+};
 use bevy::window::PrimaryWindow;
 use spatial_api::DisplayCoord;
 use spatial_viewer_ui::discovery_panel::math::{
     fov_y, place_neighbors, v_mul, v_norm, Box2, CameraSnapshot, DEFAULT_NEIGHBOR_CAP,
     MAX_DIRECTIONS, NEIGHBOR_LONG_SIDE, SEED_LONG_SIDE,
 };
+use spatial_viewer_ui::discovery_panel::state::ViewportDrag;
 use spatial_viewer_ui::discovery_panel::target::TargetViewportOverlayLayout;
 use spatial_viewer_ui::discovery_panel::{destination_leaf, Panel, TargetViewportTexture};
 use spatial_viewer_ui::hud_style::{ui_color, HudTheme};
@@ -54,7 +57,7 @@ pub struct TargetViewportSceneEntity;
 struct TargetBackdropQuad;
 
 #[derive(Component)]
-struct TargetGraticuleRing;
+struct TargetGraticuleRing(usize);
 
 #[derive(Component)]
 struct TargetLimbRing;
@@ -190,6 +193,162 @@ fn ring_torus_mesh(major_radius: f32, minor_radius: f32) -> Mesh {
         .build()
 }
 
+/// Builds a 4-wing swept-back stylized split-tip 3D arrowhead aligned along `+Y`.
+///
+/// The sharp apex sits at `y = tip_y`, four swept split chevron barbs flare out
+/// to radius `barb_r` at `y = barb_y`, deep V-notches recess to `(notch_r, notch_y)`,
+/// and the rear collar meets the shaft at `(0, collar_y)`. When `shaded` is true,
+/// subtle directional facet intensities are baked into vertex colors so split wings
+/// stay crisply sculpted even with unlit theme materials.
+fn stylized_split_arrow_head_mesh(
+    tip_y: f32,
+    barb_y: f32,
+    notch_y: f32,
+    collar_y: f32,
+    barb_r: f32,
+    notch_r: f32,
+    shaded: bool,
+) -> Mesh {
+    let mut positions: Vec<[f32; 3]> = Vec::new();
+    let mut normals: Vec<[f32; 3]> = Vec::new();
+    let mut colors: Vec<[f32; 4]> = Vec::new();
+    let mut indices: Vec<u32> = Vec::new();
+
+    append_split_arrow_head(
+        &mut positions,
+        &mut normals,
+        &mut colors,
+        &mut indices,
+        tip_y,
+        barb_y,
+        notch_y,
+        collar_y,
+        barb_r,
+        notch_r,
+        shaded,
+    );
+
+    let mut mesh = Mesh::new(
+        PrimitiveTopology::TriangleList,
+        RenderAssetUsages::default(),
+    );
+    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
+    mesh.insert_indices(Indices::U32(indices));
+    mesh
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_split_arrow_head(
+    positions: &mut Vec<[f32; 3]>,
+    normals: &mut Vec<[f32; 3]>,
+    colors: &mut Vec<[f32; 4]>,
+    indices: &mut Vec<u32>,
+    tip_y: f32,
+    barb_y: f32,
+    notch_y: f32,
+    collar_y: f32,
+    barb_r: f32,
+    notch_r: f32,
+    shaded: bool,
+) {
+    let apex = Vec3::new(0.0, tip_y, 0.0);
+    let collar = Vec3::new(0.0, collar_y, 0.0);
+    let mut wings = [Vec3::ZERO; 4];
+    let mut notches = [Vec3::ZERO; 4];
+    for k in 0..4 {
+        let a = k as f32 * FRAC_PI_2;
+        wings[k] = Vec3::new(barb_r * a.cos(), barb_y, barb_r * a.sin());
+        let b = (k as f32 + 0.5) * FRAC_PI_2;
+        notches[k] = Vec3::new(notch_r * b.cos(), notch_y, notch_r * b.sin());
+    }
+
+    let mut push_tri = |p0: Vec3, p1: Vec3, p2: Vec3, shade: f32| {
+        let n = (p1 - p0).cross(p2 - p0).normalize_or_zero();
+        let s = if shaded { shade } else { 1.0 };
+        let col = [s, s, s, 1.0];
+        let base = positions.len() as u32;
+        positions.push(p0.to_array());
+        positions.push(p1.to_array());
+        positions.push(p2.to_array());
+        normals.push(n.to_array());
+        normals.push(n.to_array());
+        normals.push(n.to_array());
+        colors.push(col);
+        colors.push(col);
+        colors.push(col);
+        indices.extend_from_slice(&[base, base + 1, base + 2]);
+    };
+
+    for k in 0..4 {
+        let prev_v = notches[(k + 3) % 4];
+        let wing = wings[k];
+        let next_v = notches[k];
+        // Leading left and right split-chevron facets (contrasting shades sharpen the central fin ridge).
+        push_tri(apex, wing, prev_v, 1.00);
+        push_tri(apex, next_v, wing, 0.84);
+        // Swept-back trailing chevron undercut facets into the collar notch.
+        push_tri(collar, prev_v, wing, 0.66);
+        push_tri(collar, wing, next_v, 0.58);
+    }
+}
+
+/// Builds a combined sleek shaft + mini split-tip arrowhead mesh from `y = 0` to `y = 1.03`
+/// for locked Mix direction vectors.
+fn locked_arrow_mesh() -> Mesh {
+    let mut positions: Vec<[f32; 3]> = Vec::new();
+    let mut normals: Vec<[f32; 3]> = Vec::new();
+    let mut colors: Vec<[f32; 4]> = Vec::new();
+    let mut indices: Vec<u32> = Vec::new();
+
+    const SEGMENTS: usize = 12;
+    let r = 0.009_f32;
+    let shaft_top = 0.88_f32;
+    for i in 0..SEGMENTS {
+        let a0 = (i as f32 / SEGMENTS as f32) * std::f32::consts::TAU;
+        let a1 = ((i + 1) as f32 / SEGMENTS as f32) * std::f32::consts::TAU;
+        let (c0, s0) = (a0.cos(), a0.sin());
+        let (c1, s1) = (a1.cos(), a1.sin());
+        let p00 = Vec3::new(r * c0, 0.0, r * s0);
+        let p10 = Vec3::new(r * c1, 0.0, r * s1);
+        let p11 = Vec3::new(r * c1, shaft_top, r * s1);
+        let p01 = Vec3::new(r * c0, shaft_top, r * s0);
+        let n = Vec3::new((c0 + c1) * 0.5, 0.0, (s0 + s1) * 0.5).normalize_or_zero();
+        let base = positions.len() as u32;
+        for p in [p00, p10, p11, p01] {
+            positions.push(p.to_array());
+            normals.push(n.to_array());
+            colors.push([0.92, 0.92, 0.92, 1.0]);
+        }
+        indices.extend_from_slice(&[base, base + 2, base + 1, base, base + 3, base + 2]);
+    }
+
+    append_split_arrow_head(
+        &mut positions,
+        &mut normals,
+        &mut colors,
+        &mut indices,
+        1.03,
+        0.80,
+        0.89,
+        0.86,
+        0.052,
+        0.014,
+        true,
+    );
+
+    let mut mesh = Mesh::new(
+        PrimitiveTopology::TriangleList,
+        RenderAssetUsages::default(),
+    );
+    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
+    mesh.insert_indices(Indices::U32(indices));
+    mesh
+}
+
 fn setup_target_viewport_scene(
     mut commands: Commands,
     theme: Res<HudTheme>,
@@ -271,26 +430,35 @@ fn setup_target_viewport_scene(
         Name::new("discover target backdrop"),
     ));
 
-    // 2. Three orthogonal 192-segment graticule toruses (fog_enabled: true).
+    // 2. Three orthogonal 192-segment graticule toruses colored by normal axis (fog_enabled: true):
+    //    X (YZ plane) = axis 0, Y (XZ equator) = axis 1, Z (XY meridian) = axis 2.
     let grat_mesh = meshes.add(ring_torus_mesh(1.0, render_state.graticule_minor));
-    let grat_mat = materials.add(StandardMaterial {
-        base_color: ui_color(theme.void.orbital_arc.with_alpha(0.42)),
-        alpha_mode: AlphaMode::Blend,
-        unlit: true,
-        fog_enabled: true,
-        ..default()
-    });
-    for (rot, name) in [
-        (Quat::IDENTITY, "discover graticule xz"),
-        (Quat::from_rotation_x(FRAC_PI_2), "discover graticule xy"),
-        (Quat::from_rotation_z(FRAC_PI_2), "discover graticule yz"),
+    for (axis, rot, name) in [
+        (
+            0usize,
+            Quat::from_rotation_z(FRAC_PI_2),
+            "discover graticule yz",
+        ),
+        (1usize, Quat::IDENTITY, "discover graticule xz"),
+        (
+            2usize,
+            Quat::from_rotation_x(FRAC_PI_2),
+            "discover graticule xy",
+        ),
     ] {
+        let grat_mat = materials.add(StandardMaterial {
+            base_color: axis_ring_color(&theme, axis),
+            alpha_mode: AlphaMode::Blend,
+            unlit: true,
+            fog_enabled: true,
+            ..default()
+        });
         commands.spawn((
             Mesh3d(grat_mesh.clone()),
-            MeshMaterial3d(grat_mat.clone()),
+            MeshMaterial3d(grat_mat),
             Transform::from_rotation(rot),
             layer.clone(),
-            TargetGraticuleRing,
+            TargetGraticuleRing(axis),
             TargetViewportSceneEntity,
             Name::new(name),
         ));
@@ -423,14 +591,15 @@ fn setup_target_viewport_scene(
         ));
     }
 
-    // 7. Up to 64 pooled locked-direction thin cylinders (fog_enabled: true).
-    let locked_mesh = meshes.add(Cylinder::new(0.008, 1.0).mesh().resolution(12).build());
+    // 7. Up to 64 pooled locked-direction stylized mini arrows (fog_enabled: true).
+    let locked_mesh = meshes.add(locked_arrow_mesh());
     for idx in 0..MAX_DIRECTIONS {
         let mat = materials.add(StandardMaterial {
             base_color: ui_color(theme.search.domain.accent.with_alpha(0.5)),
             alpha_mode: AlphaMode::Blend,
             unlit: true,
             fog_enabled: true,
+            cull_mode: Some(Face::Back),
             ..default()
         });
         commands.spawn((
@@ -445,13 +614,18 @@ fn setup_target_viewport_scene(
         ));
     }
 
-    // 8. Live vector: 24-sided shaft + ink.inverse casing + 32-sided cone +
-    //    subdivision-5 ico-sphere handle + camera-facing inner ring + halo (ALL fog_enabled: false).
-    let casing_mesh = meshes.add(Cylinder::new(0.025, 0.86).mesh().resolution(24).build());
+    // 8. Live vector: 24-sided shaft + inverted-hull ink.inverse casing + stylized split-tip 3D
+    //    arrowhead + inverted-hull dark silhouette casing + hover/drag reticle ring + soft radial
+    //    halo (ALL fog_enabled: false).
+    //    `Face::Front` culling on the enlarged casing renders only its far interior walls, so the
+    //    amber shaft and highlighted split arrowhead stay 100% uncovered from every viewing angle
+    //    (including head-on) while retaining a crisp dark outline around the silhouette.
+    let casing_mesh = meshes.add(Cylinder::new(0.029, 0.876).mesh().resolution(24).build());
     let casing_mat = materials.add(StandardMaterial {
         base_color: ui_color(theme.ink.inverse),
         unlit: true,
         fog_enabled: false,
+        cull_mode: Some(Face::Front),
         ..default()
     });
     commands.spawn((
@@ -465,9 +639,8 @@ fn setup_target_viewport_scene(
         Name::new("discover live shaft casing"),
     ));
 
-    let shaft_mesh = meshes.add(Cylinder::new(0.018, 0.86).mesh().resolution(24).build());
-    // Shaft and tip use `search.domain.accent`; handle and seed frame keep `search.highlight` (L2, §6.2).
-    let live_vector_mat = materials.add(StandardMaterial {
+    let shaft_mesh = meshes.add(Cylinder::new(0.021, 0.87).mesh().resolution(24).build());
+    let live_shaft_mat = materials.add(StandardMaterial {
         base_color: ui_color(theme.search.domain.accent),
         unlit: true,
         fog_enabled: false,
@@ -475,7 +648,7 @@ fn setup_target_viewport_scene(
     });
     commands.spawn((
         Mesh3d(shaft_mesh),
-        MeshMaterial3d(live_vector_mat.clone()),
+        MeshMaterial3d(live_shaft_mat),
         Transform::IDENTITY,
         Visibility::Hidden,
         layer.clone(),
@@ -484,52 +657,65 @@ fn setup_target_viewport_scene(
         Name::new("discover live shaft"),
     ));
 
-    let cone_mesh = meshes.add(Cone::new(0.055, 0.15).mesh().resolution(32).build());
+    let split_head_mesh = meshes.add(stylized_split_arrow_head_mesh(
+        0.23, -0.12, 0.02, -0.02, 0.112, 0.026, true,
+    ));
+    let live_tip_mat = materials.add(StandardMaterial {
+        base_color: ui_color(theme.search.highlight),
+        unlit: true,
+        fog_enabled: false,
+        cull_mode: Some(Face::Back),
+        ..default()
+    });
     commands.spawn((
-        Mesh3d(cone_mesh),
-        MeshMaterial3d(live_vector_mat),
+        Mesh3d(split_head_mesh),
+        MeshMaterial3d(live_tip_mat.clone()),
         Transform::IDENTITY,
         Visibility::Hidden,
         layer.clone(),
         TargetLiveCone,
         TargetViewportSceneEntity,
-        Name::new("discover live cone"),
+        Name::new("discover live split arrowhead"),
     ));
 
-    let handle_mesh = meshes.add(Sphere::new(0.085).mesh().ico(5).unwrap());
-    let live_handle_mat = materials.add(StandardMaterial {
-        base_color: ui_color(theme.search.highlight),
-        unlit: true,
-        fog_enabled: false,
-        ..default()
-    });
+    let split_casing_mesh = meshes.add(stylized_split_arrow_head_mesh(
+        0.23, -0.12, 0.02, -0.02, 0.112, 0.026, false,
+    ));
     commands.spawn((
-        Mesh3d(handle_mesh),
-        MeshMaterial3d(live_handle_mat),
+        Mesh3d(split_casing_mesh),
+        MeshMaterial3d(casing_mat),
         Transform::IDENTITY,
         Visibility::Hidden,
         layer.clone(),
         TargetLiveHandle,
         TargetViewportSceneEntity,
-        Name::new("discover live handle"),
+        Name::new("discover live split arrowhead casing"),
     ));
 
-    let inner_ring_mesh = meshes.add(
-        Torus::new(0.050, 0.066)
+    // Tactile hover/drag reticle ring shown around the split tip only while hovering or dragging.
+    let hover_ring_mesh = meshes.add(
+        Torus::new(0.098, 0.109)
             .mesh()
             .major_resolution(64)
             .minor_resolution(6)
             .build(),
     );
+    let hover_ring_mat = materials.add(StandardMaterial {
+        base_color: ui_color(theme.search.highlight.with_alpha(0.75)),
+        alpha_mode: AlphaMode::Blend,
+        unlit: true,
+        fog_enabled: false,
+        ..default()
+    });
     commands.spawn((
-        Mesh3d(inner_ring_mesh),
-        MeshMaterial3d(casing_mat),
+        Mesh3d(hover_ring_mesh),
+        MeshMaterial3d(hover_ring_mat),
         Transform::IDENTITY,
         Visibility::Hidden,
         layer.clone(),
         TargetLiveHandleRing,
         TargetViewportSceneEntity,
-        Name::new("discover live handle ring"),
+        Name::new("discover live hover reticle"),
     ));
 
     let halo_tex = images.add(build_radial_halo_image());
@@ -581,6 +767,10 @@ fn build_radial_halo_image() -> Image {
         TextureFormat::Rgba8UnormSrgb,
         RenderAssetUsages::RENDER_WORLD,
     )
+}
+
+fn axis_ring_color(theme: &HudTheme, axis: usize) -> Color {
+    ui_color(theme.axes.colors[axis.min(2)].with_alpha(0.56))
 }
 
 fn axis_capsule_color(theme: &HudTheme, axis: usize, positive: bool) -> Color {
@@ -852,7 +1042,11 @@ fn sync_backdrop_and_rings(
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut backdrop_and_rings: ParamSet<(
         Query<(&mut Transform, &mut Mesh3d), With<TargetBackdropQuad>>,
-        Query<(&mut Mesh3d, &MeshMaterial3d<StandardMaterial>), With<TargetGraticuleRing>>,
+        Query<(
+            &TargetGraticuleRing,
+            &mut Mesh3d,
+            &MeshMaterial3d<StandardMaterial>,
+        )>,
         Query<
             (
                 &mut Transform,
@@ -919,13 +1113,12 @@ fn sync_backdrop_and_rings(
         render_state.graticule_minor = want_grat_minor;
         meshes.add(ring_torus_mesh(1.0, want_grat_minor))
     });
-    let grat_col = ui_color(theme.void.orbital_arc.with_alpha(0.42));
-    for (mut mesh3d, mat_h) in &mut backdrop_and_rings.p1() {
+    for (ring, mut mesh3d, mat_h) in &mut backdrop_and_rings.p1() {
         if let Some(ref h) = new_grat_mesh {
             mesh3d.0 = h.clone();
         }
         if let Some(mat) = materials.get_mut(&mat_h.0) {
-            mat.base_color = grat_col;
+            mat.base_color = axis_ring_color(&theme, ring.0);
         }
     }
 
@@ -1175,11 +1368,11 @@ fn sync_neighbors_and_locked(
         });
         if let Some((dir, weight)) = shown {
             *vis = Visibility::Visible;
-            tf.translation = dir * 0.5;
+            tf.translation = Vec3::ZERO;
             tf.rotation = Quat::from_rotation_arc(Vec3::Y, dir);
             tf.scale = Vec3::ONE;
             if let Some(mat) = materials.get_mut(&mat_h.0) {
-                let a = (0.25 + 0.40 * weight).clamp(0.15, 0.85) as f32;
+                let a = (0.35 + 0.45 * weight).clamp(0.25, 0.90) as f32;
                 mat.base_color = ui_color(accent.with_alpha(a));
             }
         } else {
@@ -1212,7 +1405,14 @@ fn sync_live_vector(
             ),
             With<TargetLiveCasing>,
         >,
-        Query<(&mut Transform, &mut Visibility), With<TargetLiveCone>>,
+        Query<
+            (
+                &mut Transform,
+                &mut Visibility,
+                &MeshMaterial3d<StandardMaterial>,
+            ),
+            With<TargetLiveCone>,
+        >,
         Query<
             (
                 &mut Transform,
@@ -1221,7 +1421,14 @@ fn sync_live_vector(
             ),
             With<TargetLiveHandle>,
         >,
-        Query<(&mut Transform, &mut Visibility), With<TargetLiveHandleRing>>,
+        Query<
+            (
+                &mut Transform,
+                &mut Visibility,
+                &MeshMaterial3d<StandardMaterial>,
+            ),
+            With<TargetLiveHandleRing>,
+        >,
         Query<
             (
                 &mut Transform,
@@ -1262,9 +1469,17 @@ fn sync_live_vector(
 
     if let Some(dir) = live_dir {
         let rot = Quat::from_rotation_arc(Vec3::Y, dir);
+        let is_aiming = matches!(panel.target.drag, Some(ViewportDrag::Aim(_)));
+        let is_hovering_tip = panel.target.drag.is_none()
+            && panel
+                .target
+                .pointer_vp_px
+                .is_some_and(|p| overlay_layout.hits_handle(&snap, p));
+        let active_tip = is_aiming || is_hovering_tip;
+
         for (mut tf, mut vis, mat_h) in &mut live_q.p0() {
             *vis = Visibility::Visible;
-            tf.translation = dir * 0.43;
+            tf.translation = dir * 0.435;
             tf.rotation = rot;
             if let Some(mat) = materials.get_mut(&mat_h.0) {
                 mat.base_color = vector_col;
@@ -1272,34 +1487,58 @@ fn sync_live_vector(
         }
         for (mut tf, mut vis, mat_h) in &mut live_q.p1() {
             *vis = Visibility::Visible;
-            tf.translation = dir * 0.43 + cam_f * 0.002;
+            tf.translation = dir * 0.435;
             tf.rotation = rot;
             if let Some(mat) = materials.get_mut(&mat_h.0) {
                 mat.base_color = casing_col;
             }
         }
-        for (mut tf, mut vis) in &mut live_q.p2() {
+        for (mut tf, mut vis, mat_h) in &mut live_q.p2() {
             *vis = Visibility::Visible;
-            tf.translation = dir * 0.925;
+            tf.translation = dir * 0.90;
             tf.rotation = rot;
-        }
-        for (mut tf, mut vis, mat_h) in &mut live_q.p3() {
-            *vis = Visibility::Visible;
-            tf.translation = dir;
+            tf.scale = if active_tip {
+                Vec3::splat(1.08)
+            } else {
+                Vec3::ONE
+            };
             if let Some(mat) = materials.get_mut(&mat_h.0) {
                 mat.base_color = handle_col;
             }
         }
-        for (mut tf, mut vis) in &mut live_q.p4() {
+        for (mut tf, mut vis, mat_h) in &mut live_q.p3() {
             *vis = Visibility::Visible;
-            tf.translation = dir + cam_v * 0.088;
+            tf.translation = dir * 0.90;
+            tf.rotation = rot;
+            // Uniform scale strictly inflates every face of the star-shaped split arrowhead
+            // outward around local origin (0, 0, 0) so front-culled back faces never clip the tip.
+            let k = if active_tip { 1.08 } else { 1.0 };
+            tf.scale = Vec3::splat(1.16 * k);
+            if let Some(mat) = materials.get_mut(&mat_h.0) {
+                mat.base_color = casing_col;
+            }
+        }
+        for (mut tf, mut vis, mat_h) in &mut live_q.p4() {
+            *vis = if active_tip {
+                Visibility::Visible
+            } else {
+                Visibility::Hidden
+            };
+            tf.translation = dir * 0.96 + cam_v * 0.02;
             tf.rotation = cam_rot * Quat::from_rotation_x(FRAC_PI_2);
+            if let Some(mat) = materials.get_mut(&mat_h.0) {
+                mat.base_color = ui_color(theme.search.highlight.with_alpha(if is_aiming {
+                    0.92
+                } else {
+                    0.65
+                }));
+            }
         }
         for (mut tf, mut vis, mat_h) in &mut live_q.p5() {
             *vis = Visibility::Visible;
-            tf.translation = dir + cam_f * 0.05;
+            tf.translation = dir * 0.94 + cam_f * 0.04;
             tf.rotation = cam_rot;
-            tf.scale = Vec3::splat(0.38);
+            tf.scale = Vec3::splat(if active_tip { 0.42 } else { 0.28 });
             if let Some(mat) = materials.get_mut(&mat_h.0) {
                 mat.base_color = halo_col;
             }
@@ -1311,13 +1550,13 @@ fn sync_live_vector(
         for (_, mut vis, _) in &mut live_q.p1() {
             *vis = Visibility::Hidden;
         }
-        for (_, mut vis) in &mut live_q.p2() {
+        for (_, mut vis, _) in &mut live_q.p2() {
             *vis = Visibility::Hidden;
         }
         for (_, mut vis, _) in &mut live_q.p3() {
             *vis = Visibility::Hidden;
         }
-        for (_, mut vis) in &mut live_q.p4() {
+        for (_, mut vis, _) in &mut live_q.p4() {
             *vis = Visibility::Hidden;
         }
         for (_, mut vis, _) in &mut live_q.p5() {
@@ -1506,7 +1745,7 @@ mod tests {
     }
 
     #[test]
-    fn live_vector_uses_domain_accent_while_handle_uses_highlight() {
+    fn live_vector_uses_domain_accent_shaft_highlight_split_tip_and_dark_casing() {
         let mut app = test_app();
         app.update();
         let w = app.world_mut();
@@ -1517,13 +1756,19 @@ mod tests {
             .unwrap()
             .0
             .clone();
-        let cone_mat = w
+        let shaft_casing_mat = w
+            .query_filtered::<&MeshMaterial3d<StandardMaterial>, With<TargetLiveCasing>>()
+            .single(w)
+            .unwrap()
+            .0
+            .clone();
+        let tip_mat = w
             .query_filtered::<&MeshMaterial3d<StandardMaterial>, With<TargetLiveCone>>()
             .single(w)
             .unwrap()
             .0
             .clone();
-        let handle_mat = w
+        let tip_casing_mat = w
             .query_filtered::<&MeshMaterial3d<StandardMaterial>, With<TargetLiveHandle>>()
             .single(w)
             .unwrap()
@@ -1534,13 +1779,134 @@ mod tests {
             mats.get(&shaft_mat).unwrap().base_color,
             ui_color(theme.search.domain.accent)
         );
+        let tip = mats.get(&tip_mat).unwrap();
+        assert_eq!(tip.base_color, ui_color(theme.search.highlight));
         assert_eq!(
-            mats.get(&cone_mat).unwrap().base_color,
-            ui_color(theme.search.domain.accent)
+            tip.cull_mode,
+            Some(Face::Back),
+            "split arrowhead must draw outward faces only"
         );
-        assert_eq!(
-            mats.get(&handle_mat).unwrap().base_color,
-            ui_color(theme.search.highlight)
+        for (label, mat_h) in [
+            ("shaft casing", &shaft_casing_mat),
+            ("tip casing", &tip_casing_mat),
+        ] {
+            let casing = mats.get(mat_h).unwrap();
+            assert_eq!(casing.base_color, ui_color(theme.ink.inverse));
+            assert_eq!(
+                casing.cull_mode,
+                Some(Face::Front),
+                "{label} must use inverted-hull front-face culling so it never covers the arrow"
+            );
+        }
+    }
+
+    #[test]
+    fn stylized_split_arrow_and_locked_arrow_have_outward_winding() {
+        // 1. Live split arrowhead: closed star-shaped manifold around local origin (0, 0, 0)
+        //    with strictly positive p . n on every triangle so uniform inverted-hull scaling
+        //    strictly encloses the inner head from every viewing angle.
+        let head = stylized_split_arrow_head_mesh(0.23, -0.12, 0.02, -0.02, 0.112, 0.026, true);
+        let pos = head
+            .attribute(Mesh::ATTRIBUTE_POSITION)
+            .and_then(|a| a.as_float3())
+            .expect("positions");
+        let Indices::U32(idx) = head.indices().expect("indices") else {
+            panic!("expected u32 indices");
+        };
+        let mut signed_vol6 = 0.0_f32;
+        for tri in idx.chunks_exact(3) {
+            let p0 = Vec3::from_array(pos[tri[0] as usize]);
+            let p1 = Vec3::from_array(pos[tri[1] as usize]);
+            let p2 = Vec3::from_array(pos[tri[2] as usize]);
+            let n = (p1 - p0).cross(p2 - p0);
+            assert!(
+                p0.dot(n) > 0.0,
+                "split arrowhead triangle must wind outward and stay strictly star-shaped about origin"
+            );
+            signed_vol6 += p0.dot(p1.cross(p2));
+        }
+        assert!(
+            signed_vol6 > 0.0,
+            "split arrowhead must have positive signed volume, got {signed_vol6}"
+        );
+
+        // 2. Locked arrow mesh: cylinder shaft triangles must also wind outward matching their
+        //    stored outward radial normals (since locked arrows use Face::Back culling).
+        let locked = locked_arrow_mesh();
+        let lpos = locked
+            .attribute(Mesh::ATTRIBUTE_POSITION)
+            .and_then(|a| a.as_float3())
+            .expect("locked positions");
+        let lnorm = locked
+            .attribute(Mesh::ATTRIBUTE_NORMAL)
+            .and_then(|a| a.as_float3())
+            .expect("locked normals");
+        let Indices::U32(lidx) = locked.indices().expect("locked indices") else {
+            panic!("expected u32 indices");
+        };
+        for tri in lidx.chunks_exact(3) {
+            let p0 = Vec3::from_array(lpos[tri[0] as usize]);
+            let p1 = Vec3::from_array(lpos[tri[1] as usize]);
+            let p2 = Vec3::from_array(lpos[tri[2] as usize]);
+            let geo_n = (p1 - p0).cross(p2 - p0);
+            let stored_n = Vec3::from_array(lnorm[tri[0] as usize]);
+            assert!(
+                geo_n.dot(stored_n) > 0.0,
+                "locked arrow triangle winding disagrees with stored outward normal"
+            );
+        }
+    }
+
+    #[test]
+    fn graticule_rings_are_colored_by_normal_axis() {
+        let mut app = test_app();
+        app.update();
+        let w = app.world_mut();
+        let theme = w.resource::<HudTheme>().clone();
+        let mut rings: Vec<(usize, Handle<StandardMaterial>)> = w
+            .query::<(&TargetGraticuleRing, &MeshMaterial3d<StandardMaterial>)>()
+            .iter(w)
+            .map(|(r, m)| (r.0, m.0.clone()))
+            .collect();
+        rings.sort_by_key(|(axis, _)| *axis);
+        assert_eq!(rings.len(), 3);
+        let mats = w.resource::<Assets<StandardMaterial>>();
+        for (axis, mat_h) in rings {
+            assert_eq!(
+                mats.get(&mat_h).unwrap().base_color,
+                axis_ring_color(&theme, axis),
+                "ring for axis {axis} did not match axis color"
+            );
+        }
+    }
+
+    #[test]
+    fn stylized_split_arrow_head_is_pointed_with_swept_barbs() {
+        let mesh = stylized_split_arrow_head_mesh(0.23, -0.12, 0.02, -0.02, 0.112, 0.026, true);
+        let positions = mesh
+            .attribute(Mesh::ATTRIBUTE_POSITION)
+            .and_then(|a| a.as_float3())
+            .expect("positions");
+        let max_y = positions
+            .iter()
+            .map(|p| p[1])
+            .fold(f32::NEG_INFINITY, f32::max);
+        let min_y = positions.iter().map(|p| p[1]).fold(f32::INFINITY, f32::min);
+        assert!((max_y - 0.23).abs() < 1e-5, "apex should sit at +0.23");
+        assert!(
+            (min_y - (-0.12)).abs() < 1e-5,
+            "barbs should sweep back to -0.12"
+        );
+        assert!(mesh.attribute(Mesh::ATTRIBUTE_COLOR).is_some());
+        assert_eq!(positions.len(), 4 * 4 * 3);
+    }
+
+    #[test]
+    fn show_neighbors_defaults_to_true() {
+        let panel = Panel::default();
+        assert!(
+            panel.target.show_neighbors,
+            "Target view should display catalog neighbors by default"
         );
     }
 

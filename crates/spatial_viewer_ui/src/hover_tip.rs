@@ -20,6 +20,12 @@ use crate::{display_if, MENU_COMBOBOX_Z_INDEX};
 #[derive(Component, Clone, Debug, Default, PartialEq, Eq)]
 pub struct HoverTip(pub String);
 
+/// Optional window-space anchor rectangle overriding the [`HoverTip`] owner's
+/// own layout box (used by canvas/viewport containers that display tooltips for
+/// projected items inside them).
+#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
+pub struct HoverTipAnchor(pub Option<Rect>);
+
 impl HoverTip {
     pub fn new(text: impl Into<String>) -> Self {
         Self(text.into())
@@ -101,6 +107,7 @@ type HoverTipSourceQuery<'w, 's> = Query<
     (
         Entity,
         &'static HoverTip,
+        Option<&'static HoverTipAnchor>,
         Option<&'static Interaction>,
         Option<&'static FocusRing>,
         &'static ComputedNode,
@@ -147,7 +154,17 @@ pub fn update_hover_tip(
     } else {
         let mut best_hover: Option<(u32, HoverTipKey, Rect)> = None;
         let mut best_focus: Option<(u32, HoverTipKey, Rect)> = None;
-        for (entity, tip, interaction, focus, computed, transform, inherited_vis) in &sources {
+        for (
+            entity,
+            tip,
+            anchor_override,
+            interaction,
+            focus,
+            computed,
+            transform,
+            inherited_vis,
+        ) in &sources
+        {
             let trimmed = tip.0.trim();
             if trimmed.is_empty()
                 || computed.size().x <= 0.0
@@ -157,6 +174,7 @@ pub fn update_hover_tip(
                 continue;
             }
             let rect = logical_rect(computed, transform);
+            let anchor_rect = anchor_override.and_then(|a| a.0).unwrap_or(rect);
             let hovered = match interaction {
                 Some(interaction) => *interaction == Interaction::Hovered,
                 None => cursor.is_some_and(|pos| rect.contains(pos)),
@@ -174,7 +192,7 @@ pub fn update_hover_tip(
                             text: trimmed.to_owned(),
                             keyboard: false,
                         },
-                        rect,
+                        anchor_rect,
                     ));
                 }
             } else if focus.is_some_and(|ring| ring.active)
@@ -189,7 +207,7 @@ pub fn update_hover_tip(
                         text: trimmed.to_owned(),
                         keyboard: true,
                     },
-                    rect,
+                    anchor_rect,
                 ));
             }
         }
@@ -378,6 +396,68 @@ mod tests {
         assert_eq!(
             *app.world().get::<Visibility>(chip_entity).unwrap(),
             Visibility::Inherited
+        );
+    }
+
+    #[test]
+    fn hover_tip_anchor_overrides_container_rect() {
+        let mut app = App::new();
+        app.init_resource::<Time<Real>>()
+            .add_systems(Update, update_hover_tip);
+
+        app.world_mut().spawn((
+            Window {
+                resolution: WindowResolution::new(1280, 720),
+                ..default()
+            },
+            PrimaryWindow,
+        ));
+        app.world_mut()
+            .commands()
+            .spawn_empty()
+            .with_children(spawn_hover_tip);
+        app.update();
+
+        let custom_anchor = Rect::from_corners(Vec2::new(620.0, 240.0), Vec2::new(700.0, 300.0));
+        app.world_mut().spawn((
+            HoverTip::new("neighbor card"),
+            HoverTipAnchor(Some(custom_anchor)),
+            Interaction::Hovered,
+            computed_box(Vec2::new(900.0, 600.0)),
+            UiGlobalTransform::from(bevy::math::Affine2::from_translation(Vec2::new(
+                450.0, 300.0,
+            ))),
+        ));
+
+        app.update();
+        app.world_mut()
+            .resource_mut::<Time<Real>>()
+            .advance_by(Duration::from_millis(400));
+        app.update();
+        let chip_entity = {
+            let mut q = app
+                .world_mut()
+                .query_filtered::<Entity, With<HoverTipRoot>>();
+            q.single(app.world()).unwrap()
+        };
+        *app.world_mut()
+            .get_mut::<ComputedNode>(chip_entity)
+            .unwrap() = computed_box(Vec2::new(160.0, 28.0));
+        app.update();
+        let chip_node = app.world().get::<Node>(chip_entity).unwrap();
+        let Val::Px(left) = chip_node.left else {
+            panic!("expected pixel left");
+        };
+        let Val::Px(top) = chip_node.top else {
+            panic!("expected pixel top");
+        };
+        assert!(
+            (left - 620.0).abs() < 1.0,
+            "expected left near 620, got {left}"
+        );
+        assert!(
+            (top - (300.0 + TIP_GAP)).abs() < 1.0,
+            "expected top right below custom anchor 300+gap, got {top}"
         );
     }
 }

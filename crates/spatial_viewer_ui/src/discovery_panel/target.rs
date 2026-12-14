@@ -27,7 +27,7 @@ use crate::choice_control::{
     logical_rect, ComboChoices, ComboOwner, DiscoverComboState, MenuCombobox,
 };
 use crate::ellipsize::{ellipsize_for_role, measure_text_width, EllipsisMode};
-use crate::hover_tip::HoverTip;
+use crate::hover_tip::{HoverTip, HoverTipAnchor};
 use crate::hud_style::{
     floating_drop_shadow, ui_color, Chassis, EngravedLabel, HudAccent, HudFonts, HudIcon, HudKey,
     HudKeyLabel, HudSegmented, HudTheme, HudToggle, LabelInk, LampAnimation, LampTone, StatusLamp,
@@ -330,6 +330,9 @@ pub struct TargetViewportOverlayLayout {
     pub viewport_size: Vec2,
     pub seed_rect: Option<Box2>,
     pub handle_center: Option<Point2>,
+    /// Projected `(barb_tail, nose_tip, barb_half_width_px)` of the 3D split-tip
+    /// arrowhead so clicking anywhere on the visible wings or tip grabs cleanly.
+    pub handle_head_segment: Option<(Point2, Point2, f64)>,
     pub handle_radius: f64,
     pub handle_back: bool,
     pub pole_rects: [Option<Box2>; 6],
@@ -337,6 +340,34 @@ pub struct TargetViewportOverlayLayout {
     pub reticle_center: Option<Point2>,
     pub reticle_merged: bool,
     pub neighbor_rects: Vec<(usize, Box2, f64)>,
+}
+
+impl TargetViewportOverlayLayout {
+    /// Returns true when `p` (viewport-local px) lies inside the live arrowhead's
+    /// hit region, covering both the nominal handle circle and the full visible
+    /// split-tip barbs and nose.
+    pub fn hits_handle(&self, cam: &CameraSnapshot, p: Point2) -> bool {
+        let base_r = cam.handle_hit_radius(self.handle_radius);
+        if self.handle_center.is_some_and(|hc| p.dist(hc) <= base_r) {
+            return true;
+        }
+        if let Some((a, b, barb_r)) = self.handle_head_segment {
+            let hit_r = base_r.max(barb_r + 3.0);
+            let abx = b.x - a.x;
+            let aby = b.y - a.y;
+            let len2 = abx * abx + aby * aby;
+            let t = if len2 > 1e-9 {
+                (((p.x - a.x) * abx + (p.y - a.y) * aby) / len2).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let closest = Point2::new(a.x + abx * t, a.y + aby * t);
+            if p.dist(closest) <= hit_r {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -384,6 +415,7 @@ fn spawn_viewport(parent: &mut ChildSpawnerCommands) {
             WheelCaptureArea,
             FocusRing::default(),
             HoverTip::default(),
+            HoverTipAnchor::default(),
             TargetViewportContainer,
         ))
         .with_children(|vp| {
@@ -2176,10 +2208,7 @@ pub(crate) fn handle_input(
                     } else if p.y >= 36.0 && p.y <= h - 32.0 {
                         // Ignore presses that landed on top/bottom chip bands.
                         panel.target.viewport_focused = true;
-                        let hit_handle = overlay_layout.handle_center.is_some_and(|hc| {
-                            let hit_r = cam.handle_hit_radius(overlay_layout.handle_radius);
-                            p.dist(hc) <= hit_r
-                        });
+                        let hit_handle = overlay_layout.hits_handle(&cam, p);
                         if hit_handle {
                             if let Some(dir) = panel
                                 .target
@@ -2228,7 +2257,9 @@ pub(crate) fn handle_input(
                             ViewportDrag::ClickLabel { axis, positive, .. } => {
                                 let mut v = [0.0; 3];
                                 v[axis] = if positive { 1.0 } else { -1.0 };
-                                if panel.target.set_live_direction(v) {
+                                let unacked = panel.target.acknowledged_target_revision
+                                    < panel.target.target_revision;
+                                if panel.target.set_live_direction(v) || unacked {
                                     panel.emit_target_set();
                                 }
                             }
@@ -2243,7 +2274,9 @@ pub(crate) fn handle_input(
                                         DEFAULT_NEIGHBOR_CAP,
                                     );
                                     if let Some(nb) = placed.get(neighbor_index) {
-                                        if panel.target.set_live_direction(nb.dir) {
+                                        let unacked = panel.target.acknowledged_target_revision
+                                            < panel.target.target_revision;
+                                        if panel.target.set_live_direction(nb.dir) || unacked {
                                             panel.emit_target_set();
                                         }
                                     }
@@ -2297,10 +2330,7 @@ pub(crate) fn handle_input(
                     }
                 } else if over_vp {
                     // Hover detection + cursor hint (H15).
-                    let hit_handle = overlay_layout.handle_center.is_some_and(|hc| {
-                        let hit_r = cam.handle_hit_radius(overlay_layout.handle_radius);
-                        p.dist(hc) <= hit_r
-                    });
+                    let hit_handle = overlay_layout.hits_handle(&cam, p);
                     let nb_hit = if panel.target.show_neighbors {
                         hit_neighbor(&overlay_layout, p).map(|(idx, ..)| idx)
                     } else {
@@ -2355,7 +2385,8 @@ pub(crate) fn handle_input(
         if let Some((axis, positive)) = pressed_pole_btn {
             let mut v = [0.0; 3];
             v[axis] = if positive { 1.0 } else { -1.0 };
-            if panel.target.set_live_direction(v) {
+            let unacked = panel.target.acknowledged_target_revision < panel.target.target_revision;
+            if panel.target.set_live_direction(v) || unacked {
                 panel.emit_target_set();
             }
         }
@@ -2576,7 +2607,14 @@ pub(crate) fn sync_root_and_viewport(
     mut root_vis: ParamSet<(
         Query<&mut Node, With<TargetWorkspaceRoot>>,
         Query<
-            (&mut Node, &ComputedNode, &mut FocusRing, &mut HoverTip),
+            (
+                &mut Node,
+                &ComputedNode,
+                &UiGlobalTransform,
+                &mut FocusRing,
+                &mut HoverTip,
+                &mut HoverTipAnchor,
+            ),
             With<TargetViewportContainer>,
         >,
         Query<&mut Node, With<TargetControlsColumn>>,
@@ -2603,7 +2641,9 @@ pub(crate) fn sync_root_and_viewport(
     let body_w = (win_w - 36.0 - 32.0).clamp(320.0, 1608.0);
     let mut vp_w = 0.0_f32;
     let mut vp_h = 0.0_f32;
-    for (mut node, computed, mut focus_ring, mut hover_tip) in &mut root_vis.p1() {
+    for (mut node, computed, transform, mut focus_ring, mut hover_tip, mut tip_anchor) in
+        &mut root_vis.p1()
+    {
         node.display = display_if(seeded_view);
         if compact {
             node.flex_grow = 0.0;
@@ -2619,11 +2659,12 @@ pub(crate) fn sync_root_and_viewport(
             node.height = Val::Percent(100.0);
         }
         focus_ring.active = panel.target.viewport_focused && !text_entry.is_active();
+        let vp_rect = logical_rect(computed, transform);
         let size = computed.size() * computed.inverse_scale_factor();
         vp_w = size.x;
         vp_h = size.y;
 
-        let nb_tip = if let (Some(nb_idx), Some(session)) =
+        let (nb_tip, nb_anchor) = if let (Some(nb_idx), Some(session)) =
             (panel.target.hovered_neighbor, panel.target.session.as_ref())
         {
             let placed = place_neighbors(
@@ -2634,21 +2675,32 @@ pub(crate) fn sync_root_and_viewport(
                 session.mean_neighbor_angle,
                 DEFAULT_NEIGHBOR_CAP,
             );
-            placed.get(nb_idx).map(|nb| {
+            let tip = placed.get(nb_idx).map(|nb| {
                 let name = viewport_tex
                     .neighbor_names
                     .get(&nb.key)
                     .map(String::as_str)
-                    .unwrap_or_else(|| super::state::destination_leaf(&nb.key));
+                    .unwrap_or_else(|| super::state::point_key_display_name(&nb.key));
                 format!(
                     "{name} \u{00b7} {:.1}\u{00d7} mean distance \u{00b7} click to aim toward it",
                     nb.distance / session.mean_neighbor_angle
                 )
-            })
+            });
+            let anchor = overlay_layout
+                .neighbor_rects
+                .iter()
+                .find(|(idx, ..)| *idx == nb_idx)
+                .map(|(_, r, _)| {
+                    let min = vp_rect.min + Vec2::new(r.x as f32, r.y as f32);
+                    let max = min + Vec2::new(r.w as f32, r.h as f32);
+                    Rect::from_corners(min, max)
+                });
+            (tip, anchor)
         } else {
-            None
+            (None, None)
         };
         hover_tip.0 = nb_tip.unwrap_or_default();
+        tip_anchor.0 = nb_anchor;
     }
     for mut node in &mut root_vis.p2() {
         node.display = display_if(seeded_view);
@@ -3631,6 +3683,7 @@ pub(crate) fn sync_overlay_poles_and_badges(
     if !active || vp_w < 16.0 || vp_h < 16.0 {
         layout.seed_rect = None;
         layout.handle_center = None;
+        layout.handle_head_segment = None;
         layout.pole_rects = [None; 6];
         layout.target_tag_rect = None;
         layout.reticle_center = None;
@@ -3690,18 +3743,32 @@ pub(crate) fn sync_overlay_poles_and_badges(
         }
     }
 
-    // 2. Live handle projection.
+    // 2. Live handle & split-tip arrowhead projection.
     let live_info = panel.target.live_row().filter(|r| r.aimed).map(|r| {
-        let hp = cam.project(r.display_xyz);
+        let dir = v_norm(r.display_xyz);
+        let hp = cam.project(dir);
         let rh = cam.handle_screen_radius(hp);
-        (hp, rh)
+        let tail = cam.project(v_mul(dir, 0.78));
+        let tip = cam.project(v_mul(dir, 1.13));
+        let barb_px = 0.115 * hp.s;
+        (
+            hp,
+            rh,
+            (
+                Point2::new(tail.x, tail.y),
+                Point2::new(tip.x, tip.y),
+                barb_px,
+            ),
+        )
     });
-    if let Some((hp, rh)) = live_info {
+    if let Some((hp, rh, seg)) = live_info {
         layout.handle_center = Some(Point2::new(hp.x, hp.y));
+        layout.handle_head_segment = Some(seg);
         layout.handle_radius = rh;
         layout.handle_back = hp.z > cam.d;
     } else {
         layout.handle_center = None;
+        layout.handle_head_segment = None;
         layout.handle_radius = 0.0;
         layout.handle_back = false;
     }
@@ -3750,7 +3817,7 @@ pub(crate) fn sync_overlay_poles_and_badges(
                         .handle_center
                         .is_some_and(|hc| pt.dist(hc) < layout.handle_radius + rt);
                 if merged {
-                    rt = layout.handle_radius + 3.0;
+                    rt = layout.handle_radius + 7.0;
                 }
                 (pt, rt, merged)
             })
@@ -3930,7 +3997,7 @@ pub(crate) fn sync_overlay_reticle(
                         .handle_center
                         .is_some_and(|hc| pt.dist(hc) < layout.handle_radius + rt);
                 if merged {
-                    rt = layout.handle_radius + 3.0;
+                    rt = layout.handle_radius + 7.0;
                 }
                 (rn, pt, rt, edge, merged)
             })
@@ -4242,5 +4309,44 @@ pub fn build_status_readout(
             };
             (tone, true, ink, parts.join("  |  "))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::discovery_panel::math::{v_mul, v_norm, CameraPose};
+
+    #[test]
+    fn hits_handle_covers_visible_split_tip_barbs_and_nose() {
+        let cam = CameraSnapshot::build(CameraPose::default(), 640.0, 480.0);
+        // Sideways-pointing live vector so the 3D split-tip barbs (0.78..1.13) span clearly in 2D.
+        let dir = v_norm([1.0, 0.2, 0.0]);
+        let hc = cam.project(dir);
+        let tail = cam.project(v_mul(dir, 0.78));
+        let nose = cam.project(v_mul(dir, 1.13));
+        let barb_r = 0.115 * hc.s;
+
+        let hc_pt = Point2::new(hc.x, hc.y);
+        let tail_pt = Point2::new(tail.x, tail.y);
+        let nose_pt = Point2::new(nose.x, nose.y);
+        let layout = TargetViewportOverlayLayout {
+            handle_center: Some(hc_pt),
+            handle_head_segment: Some((tail_pt, nose_pt, barb_r)),
+            handle_radius: cam.handle_screen_radius(hc),
+            ..Default::default()
+        };
+
+        // Nose tip, nominal handle center, and swept barb wing must all register as handle hits.
+        assert!(layout.hits_handle(&cam, hc_pt));
+        assert!(layout.hits_handle(&cam, nose_pt));
+        let barb_wing = Point2::new(tail.x, tail.y + barb_r * 0.9);
+        assert!(
+            layout.hits_handle(&cam, barb_wing),
+            "clicking on a visible swept barb should register as a handle grab"
+        );
+        // Far point on the opposite side of the sphere must not hit the handle.
+        let far = cam.project([-1.0, 0.0, 0.0]);
+        assert!(!layout.hits_handle(&cam, Point2::new(far.x, far.y)));
     }
 }

@@ -12,7 +12,7 @@ use spatial_api::{
 
 use super::math::{
     axis_title, commit_payload, merge_restored_by_key, note_transverse_pairs,
-    set_direction_component, summarize_direction, v_norm, AimDrag, CameraPose, Point2,
+    set_direction_component, summarize_direction, v_angle, v_norm, AimDrag, CameraPose, Point2,
     DEFAULT_FORCE, MAX_DIRECTIONS, MAX_FORCE,
 };
 use crate::text_entry::{PoleDraftState, TARGET_POLE_COUNT};
@@ -305,7 +305,7 @@ impl Default for TargetUiState {
             next_dir_id: 2,
             transverse_pairs: [None; 3],
             force: DEFAULT_FORCE,
-            show_neighbors: false,
+            show_neighbors: true,
             target_revision: 0,
             acknowledged_target_revision: 0,
             target_set_in_flight: false,
@@ -572,6 +572,10 @@ impl TargetUiState {
         let Some(live) = self.directions.get_mut(self.live_index) else {
             return false;
         };
+        if live.aimed && live.frame_revision == frame_rev && v_angle(live.display_xyz, norm) < 1e-5
+        {
+            return false;
+        }
         live.aimed = true;
         live.frame_revision = frame_rev;
         live.direction_xyz = norm;
@@ -2203,5 +2207,20 @@ mod tests {
             .mix_limit_note
             .as_deref()
             .is_some_and(|n| n.contains("64-direction limit")));
+    }
+
+    #[test]
+    fn set_live_direction_skips_redundant_identical_writes() {
+        let mut target = TargetUiState {
+            seed_key: Some("img1".into()),
+            ..Default::default()
+        };
+        target.apply_session_info(sample_session("tsne", 1, None), false);
+        assert!(target.set_live_direction([1.0, 0.0, 0.0]));
+        assert!(
+            !target.set_live_direction([1.0, 0.0, 0.0]),
+            "unchanged direction must not trigger redundant target/set writes"
+        );
+        assert!(target.set_live_direction([0.0, 1.0, 0.0]));
     }
 }
