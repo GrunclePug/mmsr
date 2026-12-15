@@ -1,0 +1,21 @@
+[workspace]
+
+[package]
+name = "scenery_guest"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+rust-version = "1.89"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+spatial_viewer_sdk = { path = "../../../crates/spatial_viewer_sdk", features = ["scenery"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

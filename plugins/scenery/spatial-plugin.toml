@@ -1,0 +1,31 @@
+schema_version = 1
+id = "scenery"
+name = "Scenery"
+description = "Float pictures on a lake or change the sky."
+version = "0.1.0"
+host_api = "^1"
+runtime = "wasm"
+default_enabled = false
+update_source = "github.com/poipoi300/Mixed-Media-Spatial-Renderer//plugins/scenery"
+
+[[viewer_modules]]
+id = "scenery"
+label = "Scenery"
+description = "Change the scene, toss a picture or send ripples across the lake."
+path = "viewer/scenery.wasm"
+sha256 = "2619cacb4c7e6a026b4fec0026bbabf8ca85ef2348bdfe828738ed21b5b85c84"
+wit_world = "spatial:viewer/plugin@1.0.0"
+surfaces = ["ui"]
+default_visible = true
+
+[viewer_modules.limits]
+max_memory_mib = 8
+max_fuel_per_frame = 1000000
+max_init_fuel = 10000000
+max_ui_nodes = 28
+max_tick_hz = 8
+
+[permissions]
+viewer_ui = true
+viewer_input = true
+viewer_scenery = true

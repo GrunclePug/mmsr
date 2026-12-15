@@ -373,26 +373,37 @@ fn viewer_plugins_list_etag_artifact_and_workerless_wasm_lifecycle() {
 
 #[test]
 fn the_bundled_image_morph_is_offered_once_it_is_enabled() {
-    const ID: &str = "builtin:image-morph";
+    check_bundled_panel("image-morph", "viewer:morph");
+}
+
+#[test]
+fn the_scenery_panel_is_opt_in_and_needs_no_catalog_access() {
+    check_bundled_panel("scenery", "viewer:scenery");
+}
+
+fn check_bundled_panel(name: &str, permission: &str) {
+    let id = format!("builtin:{name}");
     let scratch = tempfile::tempdir().unwrap();
-    let bundled = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/image-morph");
+    let bundled = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../plugins")
+        .join(name);
     let plugins = scratch.path().join("plugins");
-    let installed = plugins.join("image-morph");
+    let installed = plugins.join(name);
     fs::create_dir_all(installed.join("viewer")).unwrap();
-    for file in ["spatial-plugin.toml", "viewer/image-morph.wasm"] {
+    for file in ["spatial-plugin.toml", &format!("viewer/{name}.wasm")] {
         fs::copy(bundled.join(file), installed.join(file)).unwrap();
     }
     let harness = Harness::new(&scratch.path().join("state"), Some(&plugins));
 
     let initial = harness.api.list_viewer_modules(None).unwrap().unwrap();
     assert!(initial.modules.is_empty() && initial.errors.is_empty());
-    let enabled = harness.api.enable_plugin(ID).unwrap();
-    let summary = enabled.plugins.iter().find(|p| p.id == ID).unwrap();
-    assert_eq!(summary.status, PluginStatus::Running);
+    let enabled = harness.api.enable_plugin(&id).unwrap();
+    let summary = enabled.plugins.iter().find(|p| p.id == id).unwrap();
+    assert_eq!(summary.status, PluginStatus::Running, "{summary:?}");
     let list = harness.api.list_viewer_modules(None).unwrap().unwrap();
     assert!(list.errors.is_empty());
     let permissions = &list.modules[0].permissions;
-    assert!(permissions.contains(&"viewer:morph".to_owned()));
+    assert!(permissions.contains(&permission.to_owned()));
     // It needs to know nothing about what is in the catalog.
     assert!(!permissions.contains(&"viewer:scene_read".to_owned()));
 }
