@@ -32,7 +32,8 @@ use bevy::prelude::UVec2;
 use crate::media_decode::{EncodedBaseTile, BASE_TILE_BC1_BYTES};
 
 const PACK_MAGIC: [u8; 8] = *b"SPATIL01";
-const PACK_VERSION: u32 = 1;
+/// Pack format version: v2 stores linear-light downsampled BC1+6-mip tiles.
+const PACK_VERSION: u32 = 2;
 const PACK_HEADER_BYTES: usize = 32;
 const PACK_ENTRY_BYTES: usize = 64;
 const PACK_FOOTER_BYTES: usize = 16;
@@ -394,6 +395,11 @@ struct TilePackState {
     demoted_to_memory_only: bool,
     /// Index or arena modified since the last flush to disk.
     dirty: bool,
+    /// True when an existing on-disk pack file was rejected on open (e.g. an
+    /// incompatible older `PACK_VERSION` or corrupted header/footer) and must
+    /// be atomically replaced via compaction rather than overwritten in-place,
+    /// so stale trailing bytes never survive on disk.
+    force_rewrite: bool,
     /// True when the user changed `config.max_bytes` and bulk cap enforcement
     /// should run off the main thread after debounce.
     config_needs_enforce: bool,
@@ -437,6 +443,7 @@ impl TilePackState {
             access_clock: 1,
             demoted_to_memory_only: false,
             dirty: false,
+            force_rewrite: false,
             config_needs_enforce: false,
             config_changed_at: now,
             last_flush: now,
@@ -476,6 +483,10 @@ impl TilePackState {
         let Ok(mut file) = File::open(path) else {
             return;
         };
+        // Any early return below means an incompatible or corrupt file already
+        // exists on disk; force an atomic rewrite on the next flush so a small
+        // new pack never leaves a large stale tail behind.
+        self.force_rewrite = true;
         let Ok(meta) = file.metadata() else {
             return;
         };
@@ -573,6 +584,7 @@ impl TilePackState {
         self.dead_bytes = non_live_bytes;
         self.session_epoch = 1;
         self.access_clock = max_epoch.saturating_add(1);
+        self.force_rewrite = false;
 
         // Enforce user cap immediately using bulk O(N log N) eviction if the
         // saved cap is below what is currently on disk.
@@ -1382,7 +1394,15 @@ impl TileDiskCache {
     }
 
     fn flush_sync_inner(&self) -> Result<()> {
-        let (path, max_bytes, needs_compact, entries_snapshot, pending_snapshot, file_end) = {
+        let (
+            path,
+            max_bytes,
+            needs_compact,
+            ignore_existing_file,
+            entries_snapshot,
+            pending_snapshot,
+            file_end,
+        ) = {
             let mut guard = self.state.lock().unwrap();
             if !guard.config.disk_active() || guard.read_only || !guard.dirty {
                 return Ok(());
@@ -1415,6 +1435,7 @@ impl TileDiskCache {
             let dead_threshold =
                 (guard.config.max_bytes * COMPACT_DEAD_NUMERATOR) / COMPACT_DEAD_DENOMINATOR;
             let needs_compact = !path.exists()
+                || guard.force_rewrite
                 || guard.file_end < PACK_HEADER_BYTES as u64
                 || guard.dead_bytes > dead_threshold
                 || projected_file_len > guard.config.max_bytes;
@@ -1430,6 +1451,7 @@ impl TileDiskCache {
                 path,
                 guard.config.max_bytes,
                 needs_compact,
+                guard.force_rewrite,
                 guard.entries.clone(),
                 pending_list,
                 guard.file_end,
@@ -1437,7 +1459,13 @@ impl TileDiskCache {
         };
 
         let result = if needs_compact {
-            compact_pack_file_to_temp(&path, max_bytes, entries_snapshot, pending_snapshot)
+            compact_pack_file_to_temp(
+                &path,
+                max_bytes,
+                ignore_existing_file,
+                entries_snapshot,
+                pending_snapshot,
+            )
         } else {
             append_pack_file(&path, file_end, entries_snapshot, pending_snapshot)
                 .map(|outcome| (None, outcome))
@@ -1487,6 +1515,7 @@ impl TileDiskCache {
                 guard.file_end = new_file_end;
                 if compacted {
                     guard.dead_bytes = 0;
+                    guard.force_rewrite = false;
                     #[cfg(unix)]
                     {
                         // Drop the cached reader handle under the same mutex
@@ -1658,6 +1687,7 @@ fn append_pack_file(
     }
     let final_len =
         cursor + (entries.len() as u64) * PACK_ENTRY_BYTES as u64 + PACK_FOOTER_BYTES as u64;
+    file.set_len(final_len)?;
     file.sync_data()?;
     file.seek(SeekFrom::Start(0))?;
     write_pack_header(&mut file, cursor, entries.len() as u32)?;
@@ -1677,6 +1707,7 @@ fn append_pack_file(
 fn compact_pack_file_to_temp(
     path: &Path,
     _max_bytes: u64,
+    ignore_existing_file: bool,
     mut entries: Vec<PackEntry>,
     pending: Vec<PendingWrite>,
 ) -> Result<(Option<TempFileCleanup>, FlushDiskOutcome)> {
@@ -1688,7 +1719,11 @@ fn compact_pack_file_to_temp(
         .into_iter()
         .map(|w| (w.entry.key, (w.entry.payload_crc32, w.compressed)))
         .collect();
-    let mut existing_file = File::open(path).ok();
+    let mut existing_file = if ignore_existing_file {
+        None
+    } else {
+        File::open(path).ok()
+    };
 
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = path.with_extension(format!("{}.{seq}.pack.tmp", std::process::id()));
@@ -2194,6 +2229,63 @@ mod tests {
         assert_eq!(stats.writes, 1);
         assert!(!cache.should_flush(5.0));
         drop(_guard);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn incompatible_v1_pack_forces_atomic_rewrite_and_truncates_stale_tail() {
+        let (dir, pack) = temp_pack_path("v1_stale_tail");
+        // Write a large (256 KiB) synthetic v1 pack file on disk.
+        let mut stale = vec![0xAAu8; 256 * 1024];
+        stale[0..8].copy_from_slice(&PACK_MAGIC);
+        stale[8..12].copy_from_slice(&1u32.to_le_bytes());
+        stale[12..16].copy_from_slice(&0u32.to_le_bytes());
+        stale[16..24].copy_from_slice(&(32u64).to_le_bytes());
+        stale[24..28].copy_from_slice(&0u32.to_le_bytes());
+        let crc = crc32fast::hash(&stale[0..28]);
+        stale[28..32].copy_from_slice(&crc.to_le_bytes());
+        fs::write(&pack, &stale).unwrap();
+
+        let cache = TileDiskCache::open(Some(pack.clone()), TileCacheConfig::new(true, 64));
+        assert_eq!(
+            cache.stats().entry_count,
+            0,
+            "v1 pack must be ignored when PACK_VERSION is v2"
+        );
+
+        let stamp = TileStamp {
+            file_size: 4096,
+            mtime_ns: 123_456,
+            media_rev: 1,
+        };
+        let key = tile_cache_key_with_rev("/art/fresh_v2.png", 1, None);
+        let tile = sample_bc1_tile(42, 512, 384, false);
+        assert!(cache.put(key, stamp, &tile));
+        cache.flush_sync().unwrap();
+
+        let physical_len = fs::metadata(&pack).unwrap().len();
+        let expected_len = cache.state.lock().unwrap().file_end;
+        assert_eq!(
+            physical_len, expected_len,
+            "small v2 write over a large v1 pack must truncate cleanly to exact v2 length"
+        );
+        assert!(
+            physical_len < 16 * 1024,
+            "stale 256 KiB v1 tail must be eliminated (got {physical_len} bytes)"
+        );
+
+        let header = fs::read(&pack).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(header[8..12].try_into().unwrap()),
+            PACK_VERSION
+        );
+
+        drop(cache);
+        let reopened = TileDiskCache::open(Some(pack), TileCacheConfig::new(true, 64));
+        assert_eq!(reopened.stats().entry_count, 1);
+        let loaded = reopened.get(key, stamp).expect("v2 tile must round-trip");
+        assert_eq!(loaded.mips, tile.mips);
 
         let _ = fs::remove_dir_all(dir);
     }

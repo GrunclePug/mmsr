@@ -54,10 +54,11 @@ use crate::audio_stream::{
 };
 use crate::axis_gizmo::cursor_over_axis_gizmo;
 use crate::folders::BillboardHover;
-use crate::image_loading::{MediaBillboard, BILLBOARD_VIDEO_TEXTURE_SIDE};
+use crate::image_loading::{ImageLoadingState, MediaBillboard, BILLBOARD_VIDEO_TEXTURE_SIDE};
 use crate::manual_spacing::{cursor_world_ray, nearest_billboard_hit, SelectionState};
 use crate::media_probe::{MediaProbe, MediaProbes};
 use crate::media_settings::{MediaSettings, VideoFileSettings};
+use crate::tier_classifier::TierClassifier;
 use crate::video_stream::{PlaybackPosition, VideoPlaybackState};
 use crate::video_strip::{nearest_strip_hit, VideoStripHitQuery};
 use crate::video_texture::{VideoFrameTexture, VideoFrameUploads};
@@ -1194,8 +1195,10 @@ pub(crate) fn apply_video_playback_frame(
     mut video_playback: ResMut<VideoPlaybackState>,
     mut billboard_query: Query<(Entity, &mut MediaBillboard, Option<&VideoFrameTexture>)>,
     mut materials: ResMut<Assets<StandardMaterial>>,
-    images: Res<Assets<Image>>,
+    mut images: ResMut<Assets<Image>>,
     mut frame_uploads: ResMut<VideoFrameUploads>,
+    mut loading: Option<ResMut<ImageLoadingState>>,
+    mut classifier: Option<ResMut<TierClassifier>>,
 ) {
     if controls.clocks.is_empty() {
         return;
@@ -1242,6 +1245,18 @@ pub(crate) fn apply_video_playback_frame(
                 material.base_color_texture = Some(texture.clone());
                 assets.texture_handle = Some(texture.clone());
                 commands.entity(entity).insert(frame_texture);
+                let frame_bytes = frame.side as usize * frame.side as usize * 4;
+                if let Some(loading) = loading.as_deref_mut() {
+                    loading.update_resident_video_texture(
+                        image_id,
+                        texture.clone(),
+                        frame_bytes,
+                        &mut images,
+                    );
+                }
+                if let Some(clf) = classifier.as_deref_mut() {
+                    clf.set_resident_hero(image_id, true, Some(frame_bytes));
+                }
                 texture
             }
         };

@@ -1356,7 +1356,10 @@ fn parked_mixed_sizes_and_bimodal_skew_have_zero_churn_and_no_vram_overshoot() {
             size_distribution: SizeDistribution::BimodalExtreme,
             unprobed: false,
             max_texture_side: 0,
-            budget_mib: 64,
+            // Scaled ~4/3x for mipmapped 3072px BC7 surfaces (~12 MiB each) so
+            // 7 large images fill 84 MiB with 1 MiB slack, matching the original
+            // 7 x 9 MiB + 1 MiB packing geometry.
+            budget_mib: 85,
             scored_fraction: 0.0,
             trajectory: CameraTrajectory::ParkedInside,
             duration_s: 6.0,

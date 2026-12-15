@@ -167,11 +167,12 @@ use folders::{
     FolderWallMaterial, FolderWallPlugin, WithheldPlaceholders,
 };
 use image_loading::{
-    billboard_rotation, create_billboard_mesh, face_billboards_to_camera,
-    publish_image_loading_stats, receive_image_loads, schedule_tiered_billboard_loads,
-    spawn_visible_coordinate_labels, update_billboard_coordinate_label_visibility,
-    update_decode_budget, BillboardAxisLabels, BillboardLabelFont, BillboardPoint,
-    BillboardWorldSize, ImageLoadingState, MediaBillboard, PreparedPendingIndex,
+    billboard_rotation, commit_ready_hero_billboards, create_billboard_mesh,
+    face_billboards_to_camera, publish_image_loading_stats, receive_image_loads,
+    schedule_tiered_billboard_loads, spawn_hero_pipeline_warmup, spawn_visible_coordinate_labels,
+    update_billboard_coordinate_label_visibility, update_decode_budget, BillboardAxisLabels,
+    BillboardLabelFont, BillboardPoint, BillboardWorldSize, HeroReadinessPlugin,
+    HeroSurfaceReadinessBridge, ImageLoadingState, MediaBillboard, PreparedPendingIndex,
     BILLBOARD_GPU_UPLOAD_BYTES_PER_FRAME,
 };
 use image_morph::{ImageMorph, ImageMorphPlugin};
@@ -228,6 +229,7 @@ struct BaseAtlasSetup<'w> {
     atlas: ResMut<'w, BaseBillboardAtlas>,
     bridge: ResMut<'w, BaseAtlasRenderBridge>,
     classifier: ResMut<'w, TierClassifier>,
+    hero_readiness: Option<ResMut<'w, HeroSurfaceReadinessBridge>>,
     materials: ResMut<'w, Assets<BaseBillboardMaterial>>,
     storage_buffers: Res<'w, Assets<ShaderStorageBuffer>>,
     overrides: Option<Res<'w, TileCacheOverrides>>,
@@ -657,11 +659,7 @@ fn main() -> Result<()> {
     // Billboards only upscale via the whole-view HDR path; auto-enable HDR
     // (ungraded by default) when `--dlss` is passed on the default renderer.
     let hdr = args.hdr || (args.dlss.is_enabled() && !gaussian_splats);
-    let tonemapping = match args.tonemapping {
-        Some(curve) => curve,
-        None if args.hdr => ExperimentalTonemapping::TonyMcMapface,
-        None => ExperimentalTonemapping::None,
-    };
+    let tonemapping = args.tonemapping.unwrap_or(ExperimentalTonemapping::None);
     let experimental_settings = ExperimentalSettings {
         gaussian_splats,
         splat_quality,
@@ -889,6 +887,7 @@ fn main() -> Result<()> {
         .add_plugins(ImageMorphPlugin)
         .add_plugins(PointCloudPlugin)
         .add_plugins(BaseAtlasPlugin)
+        .add_plugins(HeroReadinessPlugin)
         .init_resource::<TierClassifier>()
         .add_plugins(video_texture::VideoTexturePlugin)
         .add_plugins(live_windows::LiveWindowsPlugin)
@@ -1122,6 +1121,7 @@ fn main() -> Result<()> {
                         // image never draws a frame at its final place.
                         (
                             receive_image_loads.run_if(billboards_active),
+                            commit_ready_hero_billboards.run_if(billboards_active),
                             receive_base_tiles.run_if(billboards_active),
                             launch_revealed_images,
                         )
@@ -1393,6 +1393,16 @@ fn setup_scene(
         image: render_target_image.clone(),
     };
     commands.insert_resource(billboard_mesh);
+    if let Some(hero_readiness) = base_setup.hero_readiness.as_deref_mut() {
+        let warmup = spawn_hero_pipeline_warmup(
+            &mut commands,
+            &billboard_mesh_handle,
+            texture_encoding.format,
+            &mut images,
+            &mut materials,
+        );
+        hero_readiness.set_warmup_entity(warmup);
+    }
     commands.insert_resource(BillboardWorldSize(scene.billboard_world_size));
     commands.insert_resource(FolderShellAssets::new(
         &mut meshes,
@@ -2267,6 +2277,7 @@ fn sync_scene_camera_experimental_pipeline(
     mut commands: Commands,
     experimental: Res<ExperimentalSettings>,
     cameras: ExperimentalCameraQuery,
+    mut hero_readiness: Option<ResMut<HeroSurfaceReadinessBridge>>,
 ) {
     let want_splat_composite = experimental.splats_active();
     let effective = experimental.effective_dlss();
@@ -2278,6 +2289,7 @@ fn sync_scene_camera_experimental_pipeline(
         Tonemapping::None
     };
 
+    let mut pipeline_changed = false;
     for (
         entity,
         has_splat_composite,
@@ -2297,6 +2309,7 @@ fn sync_scene_camera_experimental_pipeline(
             }
         }
         if want_view_upscaling != has_view_upscaling {
+            pipeline_changed = true;
             if want_view_upscaling {
                 camera.insert(splat::composite::ViewUpscalingCamera);
             } else {
@@ -2304,6 +2317,7 @@ fn sync_scene_camera_experimental_pipeline(
             }
         }
         if want_hdr != has_hdr {
+            pipeline_changed = true;
             if want_hdr {
                 camera.insert(Hdr);
             } else {
@@ -2311,9 +2325,11 @@ fn sync_scene_camera_experimental_pipeline(
             }
         }
         if current_tonemapping != Some(&want_tonemapping) {
+            pipeline_changed = true;
             camera.insert(want_tonemapping);
         }
         if want_view_upscaling != has_depth_prepass {
+            pipeline_changed = true;
             if want_view_upscaling {
                 camera.insert(DepthPrepass);
             } else {
@@ -2321,6 +2337,7 @@ fn sync_scene_camera_experimental_pipeline(
             }
         }
         if want_view_upscaling != has_motion_prepass {
+            pipeline_changed = true;
             if want_view_upscaling {
                 camera.insert(MotionVectorPrepass);
             } else {
@@ -2328,13 +2345,28 @@ fn sync_scene_camera_experimental_pipeline(
             }
         }
     }
+    if pipeline_changed {
+        if let Some(bridge) = hero_readiness.as_deref_mut() {
+            bridge.bump_view_pipeline_gen();
+        }
+    }
 }
 
 fn disable_camera_msaa(
     mut cameras: Query<&mut Msaa, (With<Camera>, Without<target_viewport::TargetViewportCamera>)>,
+    mut hero_readiness: Option<ResMut<HeroSurfaceReadinessBridge>>,
 ) {
+    let mut changed = false;
     for mut msaa in &mut cameras {
-        *msaa = Msaa::Off;
+        if *msaa != Msaa::Off {
+            *msaa = Msaa::Off;
+            changed = true;
+        }
+    }
+    if changed {
+        if let Some(bridge) = hero_readiness.as_deref_mut() {
+            bridge.bump_view_pipeline_gen();
+        }
     }
 }
 

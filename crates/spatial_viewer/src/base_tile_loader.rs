@@ -873,7 +873,7 @@ pub(crate) fn receive_base_tiles(
             if let Some(clf) = scene_ctx.classifier.as_deref_mut() {
                 clf.set_resident_base(image_id, true);
             }
-            if hero_state.is_loaded(image_id) {
+            if hero_state.is_drawable(image_id) {
                 atlas.set_hidden_by_hero(image_id, true);
             } else {
                 cloud.set_point_visible(image_id, false);
@@ -892,7 +892,7 @@ pub(crate) fn receive_base_tiles(
             if let Some(clf) = scene_ctx.classifier.as_deref_mut() {
                 clf.set_resident_base(victim_id, false);
             }
-            if !hero_state.is_loaded(victim_id) {
+            if !hero_state.is_drawable(victim_id) {
                 cloud.set_point_visible(victim_id, true);
             }
             if let (Some(scene), Some(index)) =

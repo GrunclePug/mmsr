@@ -623,6 +623,11 @@ impl SceneReloadQueries<'_, '_> {
             let drawn = &mut scene.image_points[slot];
             let previous = drawn.clone();
             drawn.update_projection_metadata(point);
+            if previous.score.is_none() != drawn.score.is_none() {
+                if let Some(atlas) = assets.base_atlas.as_deref_mut() {
+                    atlas.set_score_dimmed(id, drawn.score.is_none());
+                }
+            }
             let visual_changed = previous.display_face_path != drawn.display_face_path
                 || previous.media_rev != drawn.media_rev
                 || previous.tile != drawn.tile
@@ -1500,7 +1505,7 @@ pub(crate) fn apply_projection_to_scene(
             );
             if preserve_tiles {
                 for point in &image_points {
-                    if loading_state.loaded_point(point.image_id).is_some() {
+                    if loading_state.is_drawable(point.image_id) {
                         atlas.set_hidden_by_hero(point.image_id, true);
                     } else if atlas.has_tile(point.image_id) {
                         cloud.set_point_visible(point.image_id, false);
@@ -1549,7 +1554,7 @@ pub(crate) fn apply_projection_to_scene(
             },
             |id| crate::tier_classifier::PointResidencySnapshot {
                 resident_base: base_atlas_ref.is_some_and(|atlas| atlas.has_tile(id)),
-                resident_hero: loading_state.is_loaded(id),
+                resident_hero: loading_state.is_drawable(id),
                 in_flight: if loading_state.is_in_flight(id) {
                     crate::tier_classifier::BillboardTier::Hero
                 } else if base_loader_ref.is_some_and(|loader| loader.is_in_flight(id)) {

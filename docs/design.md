@@ -180,10 +180,13 @@ The billboard renderer splits display into two decoupled tiers under the single
   decode budget: close or hovered images go straight to Hero (piggybacking their
   `128×128` BC1 tile only when missing), mid-field and distant images stream into Tier-0,
   and large catalogs (50k+) use a prime-strided temporal reservoir to bound per-frame
-  scheduling work. Hero eviction clears `HIDDEN_BY_HERO` so images demote smoothly back
-  to Tier-0 instead of popping to cubes. Default SDR rendering sets `Tonemapping::None`
-  and `base_billboard.wgsl` applies the same `tone_mapping` hook when HDR tonemapping is
-  enabled, so Tier-0 and Hero match luminance identically in both SDR and HDR modes.
+  scheduling work. Hero promotions wait for render-world `PreparedMaterial`, bind-group,
+  and specialized render-pipeline readiness before hiding Tier-0 Base tiles, and Hero
+  eviction clears `HIDDEN_BY_HERO` so images demote smoothly back to Tier-0 instead of
+  popping to cubes. Default SDR rendering and `--hdr` (unless `--tonemapping <name>` is
+  explicitly passed, matching the UI HDR toggle) use `Tonemapping::None`, and
+  `base_billboard.wgsl` applies the same score dimming and `tone_mapping` hook when
+  active, so Tier-0 and Hero match luminance in both SDR and HDR modes.
 
 #### Bounded single-file tile cache (disk-backed vs. RAM-only mode)
 

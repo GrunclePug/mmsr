@@ -109,7 +109,7 @@ pub struct ViewerArgs {
     /// Render the scene camera through an HDR (`Rgba16Float`) intermediate
     /// target. Required for whole-view DLSS and Ray Reconstruction.
     pub hdr: bool,
-    /// Tonemapping curve under `--hdr` (`None` leaves the default curve).
+    /// Tonemapping curve under `--hdr` (`None` leaves it ungraded / `none`).
     pub tonemapping: Option<ExperimentalTonemapping>,
 }
 
@@ -445,8 +445,9 @@ EXPERIMENTAL OPTIONS (also toggleable live from Pause -> Experimental):
                           DLSS model: sr (Super Resolution) or rr (Ray Reconstruction;
                           requires whole-view HDR) [default: sr]
     --hdr                 Render the scene through an HDR (Rgba16Float) target. Required
-                          for whole-view DLSS and Ray Reconstruction
-    --tonemapping <NAME>  Tonemapping curve under --hdr: none, reinhard,
+                          for whole-view DLSS and Ray Reconstruction [defaults to
+                          --tonemapping none unless --tonemapping is explicitly passed]
+    --tonemapping <NAME>  Tonemapping curve under --hdr: none (default), reinhard,
                           reinhard-luminance, aces, agx, somewhat-boring, tony, blender
     -h, --help            Print help
 "

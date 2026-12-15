@@ -698,6 +698,13 @@ impl TierClassifier {
         }
     }
 
+    #[cfg(test)]
+    pub fn hero_bytes_for_test(&self, image_id: usize) -> Option<usize> {
+        self.id_to_slot
+            .get(&image_id)
+            .map(|&slot| self.hero_bytes[slot as usize] as usize)
+    }
+
     /// Recomputes estimated Hero VRAM bytes for non-resident entries when the
     /// user changes the max texture resolution cap.
     pub fn refresh_estimated_hero_bytes(

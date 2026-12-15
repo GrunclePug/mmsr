@@ -9,6 +9,7 @@ const BASE_FLAG_HAS_TILE: u32 = 1u;
 const BASE_FLAG_HIDDEN_BY_HERO: u32 = 2u;
 const BASE_FLAG_WITHHELD: u32 = 4u;
 const BASE_FLAG_HAS_ALPHA: u32 = 8u;
+const BASE_FLAG_SCORE_DIMMED: u32 = 16u;
 
 struct BaseBillboardUniforms {
     // xyz = camera world position, w = billboard_world_size
@@ -21,7 +22,7 @@ struct BaseBillboardUniforms {
     camera_up_and_facing: vec4<f32>,
     // x = tiles_per_axis, y = inv_tiles_per_axis, z = tile_side (128.0), w = max_mip (5.0)
     atlas_params: vec4<f32>,
-    // x = alpha_pass (0=opaque, 1=masked), y = active (1=on, 0=off), z = prev_valid, w = 0
+    // x = alpha_pass (0=opaque, 1=masked), y = active (1=on, 0=off), z = prev_valid, w = score_dim_factor (1.0 when inactive)
     pass_params: vec4<f32>,
     // Previous frame camera basis for accurate motion vectors under temporal upscaling.
     prev_camera_pos_and_world_size: vec4<f32>,
@@ -80,6 +81,7 @@ struct EvaluatedQuad {
     world_pos: vec3<f32>,
     prev_world_pos: vec3<f32>,
     tile_slot: u32,
+    score_dimmed: u32,
 };
 
 fn evaluate_base_quad(
@@ -92,6 +94,7 @@ fn evaluate_base_quad(
     result.world_pos = vec3<f32>(0.0);
     result.prev_world_pos = vec3<f32>(0.0);
     result.tile_slot = inst.tile_slot;
+    result.score_dimmed = 0u;
 
     if u.pass_params.y < 0.5 {
         return result;
@@ -166,6 +169,7 @@ fn evaluate_base_quad(
         result.prev_world_pos = result.world_pos;
     }
 
+    result.score_dimmed = select(0u, 1u, (flags & BASE_FLAG_SCORE_DIMMED) != 0u);
     result.visible = true;
     return result;
 }

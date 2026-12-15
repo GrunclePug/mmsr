@@ -77,6 +77,7 @@ pub const BASE_FLAG_HAS_TILE: u32 = 1 << 0;
 pub const BASE_FLAG_HIDDEN_BY_HERO: u32 = 1 << 1;
 pub const BASE_FLAG_WITHHELD: u32 = 1 << 2;
 pub const BASE_FLAG_HAS_ALPHA: u32 = 1 << 3;
+pub const BASE_FLAG_SCORE_DIMMED: u32 = 1 << 4;
 const INVALID_TILE_SLOT: u32 = u32::MAX;
 
 /// Uniform block shared with `base_billboard_common.wgsl`, backed by persistent
@@ -110,7 +111,7 @@ impl Default for BaseBillboardUniforms {
                 BASE_TILE_SIDE as f32,
                 (BASE_TILE_MIP_LEVELS - 1) as f32,
             ],
-            pass_params: [0.0, 1.0, 0.0, 0.0],
+            pass_params: [0.0, 1.0, 0.0, 1.0],
             prev_camera_pos_and_world_size: [0.0, 0.0, 0.0, 1.0],
             prev_camera_right: [1.0, 0.0, 0.0, 0.0],
             prev_camera_up_and_facing: [0.0, 1.0, 0.0, 0.0],
@@ -863,6 +864,9 @@ pub struct BaseBillboardAtlas {
     world_size: f32,
     /// Active visibility flag (false while Gaussian splats are active).
     active: bool,
+    /// Linear-light brightness multiplier applied to instances tagged with
+    /// [`BASE_FLAG_SCORE_DIMMED`] (`1.0` when score highlighting is inactive).
+    score_dim_factor: f32,
 
     // --- Flat SoA point arrays (indexed by dense slot `0..len`) ---
     image_ids: Vec<usize>,
@@ -903,6 +907,7 @@ impl Default for BaseBillboardAtlas {
             allocated_instance_capacity: 0,
             world_size: 1.0,
             active: true,
+            score_dim_factor: 1.0,
             image_ids: Vec::new(),
             id_to_slot: HashMap::new(),
             chunk_of_slot: Vec::new(),
@@ -1024,7 +1029,6 @@ impl BaseBillboardAtlas {
             .map(|&slot| self.visual_hashes[slot as usize])
     }
 
-    #[cfg(test)]
     pub fn is_tile_visible_on_base(&self, image_id: usize) -> bool {
         self.id_to_slot
             .get(&image_id)
@@ -1275,12 +1279,17 @@ impl BaseBillboardAtlas {
                 if old_hash == vhash && (old_tile as usize) < total_tile_slots {
                     tile_slot = old_tile;
                     half_extents = old_extents;
-                    // Clear transient Hero/Withheld bits; callers re-apply Hero
-                    // residency immediately after rebuild.
-                    flags_and_color = old_fc & !(BASE_FLAG_HIDDEN_BY_HERO | BASE_FLAG_WITHHELD);
+                    // Clear transient Hero/Withheld/Score bits; Hero residency is
+                    // re-applied by callers and score dimming is derived from
+                    // `point.score` below.
+                    flags_and_color = old_fc
+                        & !(BASE_FLAG_HIDDEN_BY_HERO | BASE_FLAG_WITHHELD | BASE_FLAG_SCORE_DIMMED);
                     self.tile_owner[old_tile as usize] = slot;
                     self.resident_tile_count += 1;
                 }
+            }
+            if point.score.is_none() {
+                flags_and_color |= BASE_FLAG_SCORE_DIMMED;
             }
 
             self.id_to_slot.insert(point.image_id, slot);
@@ -1584,6 +1593,48 @@ impl BaseBillboardAtlas {
             inst.set_flags(next);
             self.mark_dirty(slot);
         }
+    }
+
+    /// Marks whether `image_id` is unmatched by the active score overlay and
+    /// therefore subject to the uniform `score_dim_factor` multiplier.
+    pub fn set_score_dimmed(&mut self, image_id: usize, dimmed: bool) {
+        let Some(&slot) = self.id_to_slot.get(&image_id) else {
+            return;
+        };
+        let inst = &mut self.gpu_instances[slot as usize];
+        let old = inst.flags();
+        let next = if dimmed {
+            old | BASE_FLAG_SCORE_DIMMED
+        } else {
+            old & !BASE_FLAG_SCORE_DIMMED
+        };
+        if next != old {
+            inst.set_flags(next);
+            self.mark_dirty(slot);
+        }
+    }
+
+    /// Updates the uniform linear-light score-dimming multiplier applied in
+    /// `base_billboard.wgsl` without touching any per-instance buffer slots.
+    pub fn set_score_dim_factor(&mut self, factor: f32) {
+        self.score_dim_factor = factor.clamp(0.0, 1.0);
+    }
+
+    #[cfg(test)]
+    pub fn score_dim_factor(&self) -> f32 {
+        self.score_dim_factor
+    }
+
+    #[cfg(test)]
+    pub fn is_score_dimmed(&self, image_id: usize) -> bool {
+        self.id_to_slot.get(&image_id).is_some_and(|&slot| {
+            (self.gpu_instances[slot as usize].flags() & BASE_FLAG_SCORE_DIMMED) != 0
+        })
+    }
+
+    #[cfg(test)]
+    pub fn dirty_slot_count(&self) -> usize {
+        self.dirty_slots.len()
     }
 
     /// Withholds a base billboard while an opening folder animation flies it
@@ -2162,7 +2213,7 @@ pub(crate) fn sync_base_atlas_frame(
             if !evicted.is_empty() {
                 if let Some(cloud) = sync_ctx.cloud.as_deref_mut() {
                     for &id in &evicted {
-                        if !loading.is_loaded(id) {
+                        if !loading.is_drawable(id) {
                             cloud.set_point_visible(id, true);
                         }
                     }
@@ -2235,7 +2286,12 @@ pub(crate) fn sync_base_atlas_frame(
             BASE_TILE_SIDE as f32,
             (BASE_TILE_MIP_LEVELS - 1) as f32,
         ],
-        pass_params: [0.0, if base_visible { 1.0 } else { 0.0 }, prev_valid, 0.0],
+        pass_params: [
+            0.0,
+            if base_visible { 1.0 } else { 0.0 },
+            prev_valid,
+            atlas.score_dim_factor,
+        ],
         prev_camera_pos_and_world_size: [prev_pos.x, prev_pos.y, prev_pos.z, prev_ws],
         prev_camera_right: [prev_right.x, prev_right.y, prev_right.z, 0.0],
         prev_camera_up_and_facing: [prev_up.x, prev_up.y, prev_up.z, prev_facing],

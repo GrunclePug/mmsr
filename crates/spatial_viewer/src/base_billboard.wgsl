@@ -29,6 +29,7 @@ struct BaseVertexOutput {
     @builtin(position) position: vec4<f32>,
     @location(0) uv: vec2<f32>,
     @location(1) @interpolate(flat) tile_slot: u32,
+    @location(2) @interpolate(flat) score_dimmed: u32,
 };
 
 @vertex
@@ -43,11 +44,13 @@ fn vertex(vertex: Vertex) -> BaseVertexOutput {
         out.position = vec4<f32>(0.0, 0.0, 2.0, 1.0);
         out.uv = vec2<f32>(0.0);
         out.tile_slot = 0u;
+        out.score_dimmed = 0u;
         return out;
     }
     out.position = position_world_to_clip(quad.world_pos);
     out.uv = vertex.uv;
     out.tile_slot = quad.tile_slot;
+    out.score_dimmed = quad.score_dimmed;
     return out;
 }
 
@@ -64,6 +67,11 @@ fn fragment(in: BaseVertexOutput) -> @location(0) vec4<f32> {
 #else
     var out_color = vec4<f32>(color.rgb, 1.0);
 #endif
+    // Match Hero `StandardMaterial.base_color` score-dimming in linear light
+    // before tone mapping so unmatched Base and Hero billboards share identical
+    // brightness under active scores.
+    let score_scale = select(1.0, uniforms.pass_params.w, in.score_dimmed != 0u);
+    out_color = vec4<f32>(out_color.rgb * score_scale, out_color.a);
 #ifdef TONEMAP_IN_SHADER
     out_color = tone_mapping(out_color, view.color_grading);
 #endif

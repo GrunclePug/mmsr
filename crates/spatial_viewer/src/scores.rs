@@ -4,6 +4,7 @@ use spatial_viewer_ui::{
     Action, BillboardControls, ControlInput, PauseMenuState, ScoreHudState, ScoreNavigationRequest,
 };
 
+use crate::base_atlas::BaseBillboardAtlas;
 use crate::fit_view::CameraFlight;
 use crate::folders::FolderViewState;
 use crate::image_loading::{BillboardPoint, BillboardWorldSize, ImageLoadingState, MediaBillboard};
@@ -176,11 +177,34 @@ pub(crate) fn navigate_scores(
     }
 }
 
-fn effective_strength(hud: &ScoreHudState, controls: &BillboardControls) -> f32 {
+pub(crate) fn effective_strength(hud: &ScoreHudState, controls: &BillboardControls) -> f32 {
     if hud.has_scores {
         controls.score_strength()
     } else {
         0.0
+    }
+}
+
+/// Linear-light brightness multiplier applied to unmatched billboards (both
+/// Hero `StandardMaterial.base_color` and Base `pass_params.w`) when scores are
+/// active.
+pub(crate) fn unmatched_brightness(strength: f32) -> f32 {
+    if strength > 0.0 {
+        1.0 - 0.65 * strength
+    } else {
+        1.0
+    }
+}
+
+/// Linear-light surface tint applied to a Hero billboard's `StandardMaterial`
+/// for `score` at score overlay `strength`.
+pub(crate) fn billboard_surface_color(strength: f32, score: Option<f32>) -> Color {
+    if strength > 0.0 && score.is_none() {
+        let brightness = unmatched_brightness(strength);
+        #[allow(clippy::disallowed_methods)]
+        Color::linear_rgb(brightness, brightness, brightness)
+    } else {
+        Color::WHITE
     }
 }
 
@@ -275,6 +299,7 @@ pub(crate) fn sync_score_rims(
     controls: Res<BillboardControls>,
     size: Res<BillboardWorldSize>,
     loading: Res<ImageLoadingState>,
+    mut base_atlas: Option<ResMut<BaseBillboardAtlas>>,
     mut assets: ResMut<ScoreRimAssets>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
@@ -284,9 +309,21 @@ pub(crate) fn sync_score_rims(
 ) {
     let strength = effective_strength(&hud, &controls);
     let current = (loading.points_revision(), strength);
-    let refresh = *applied != current;
-    let was_active = applied.1 > 0.0;
+    let prev = *applied;
+    let refresh = prev != current;
+    let revision_changed = prev.0 != current.0;
+    let was_active = prev.1 > 0.0;
     *applied = current;
+
+    if let Some(atlas) = base_atlas.as_deref_mut() {
+        atlas.set_score_dim_factor(unmatched_brightness(strength));
+        if revision_changed {
+            loading.for_each_known_point(|point| {
+                atlas.set_score_dimmed(point.image_id, point.score.is_none());
+            });
+        }
+    }
+
     if strength == 0.0 && !was_active {
         return;
     }
@@ -312,13 +349,7 @@ pub(crate) fn sync_score_rims(
             .copied();
 
         if let Some(surface) = &billboard.surface_assets.material_handle {
-            let surface_color = if strength > 0.0 && score.is_none() {
-                let brightness = 1.0 - 0.65 * strength;
-                #[allow(clippy::disallowed_methods)]
-                Color::linear_rgb(brightness, brightness, brightness)
-            } else {
-                Color::WHITE
-            };
+            let surface_color = billboard_surface_color(strength, score);
             if materials
                 .get(surface)
                 .is_some_and(|material| material.base_color != surface_color)
