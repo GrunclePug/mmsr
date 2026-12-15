@@ -38,6 +38,7 @@ use spatial_api::PointStatus;
 
 use crate::{
     image_loading::{BillboardPoint, SchedulingView},
+    media_decode::{BASE_TILE_SIDE, MID_TILE_SIDE},
     point_cloud::ViewBounds,
 };
 
@@ -48,7 +49,8 @@ pub enum BillboardTier {
     #[default]
     Unloaded = 0,
     Base = 1,
-    Hero = 2,
+    Mid = 2,
+    Hero = 3,
 }
 
 /// Catalogs up to this size are evaluated completely every frame in one linear
@@ -87,42 +89,52 @@ const MAX_SAFE_SCREEN_PX_SQ: f32 = 1.0e12;
 const NEAR_ORIGIN_DIST_SQ: f32 = 1.0e-8;
 /// Minimum squared distance clamp preventing division by zero in `s_sq`.
 const MIN_DIST_SQ: f32 = 1.0e-6;
-/// Characteristic Base quality weight (`qb(tau_base_px) = 0.5`) used as a
-/// constant scale factor for Base dispatch priority so Base ordering stays
-/// strictly continuous and monotonic across the Hero-eligibility boundary while
-/// keeping close Hero loads ahead of farther Base fills.
-const BASE_DISPATCH_PRIORITY_WEIGHT: f32 = 0.5;
+/// Characteristic atlas quality weight (`q(tau) = 0.5`) used as a constant
+/// scale factor for Base and Mid dispatch priority so ordering stays strictly
+/// continuous and monotonic from the camera origin across the Hero-eligibility
+/// boundary while keeping close Hero loads ahead of farther atlas fills.
+const ATLAS_DISPATCH_PRIORITY_WEIGHT: f32 = 0.5;
 
 // --- Authoritative packed 32-bit per-slot state flags (`state: Vec<u32>`) ---
-// Lower 16 bits cover Base, reserved Tier-1 Mid, and Hero cleanly; upper 16
-// bits remain spare for future tiers/metadata while aligning 32-bit SIMD lanes.
+// Lower 16 bits cover Base, Tier-1 Mid, and Hero cleanly; upper bits carry
+// source-resolution redundancy flags while aligning 32-bit SIMD lanes.
 pub const ST_RESIDENT_BASE: u32 = 1 << 0;
-#[allow(dead_code)]
 pub const ST_RESIDENT_MID: u32 = 1 << 1;
 pub const ST_RESIDENT_HERO: u32 = 1 << 2;
 pub const ST_IN_FLIGHT_BASE: u32 = 1 << 3;
-#[allow(dead_code)]
 pub const ST_IN_FLIGHT_MID: u32 = 1 << 4;
 pub const ST_IN_FLIGHT_HERO: u32 = 1 << 5;
 pub const ST_STAGED_BASE: u32 = 1 << 6;
-#[allow(dead_code)]
 pub const ST_STAGED_MID: u32 = 1 << 7;
 pub const ST_STAGED_HERO: u32 = 1 << 8;
 pub const ST_CACHED_BASE: u32 = 1 << 9;
+/// Reserved/unused: Tier-1 Mid is strictly VRAM-only (zero disk cache).
 #[allow(dead_code)]
 pub const ST_CACHED_MID: u32 = 1 << 10;
 pub const ST_BASE_FAILED: u32 = 1 << 11;
-#[allow(dead_code)]
 pub const ST_MID_FAILED: u32 = 1 << 12;
 pub const ST_HERO_FAILED: u32 = 1 << 13;
 pub const ST_REVISED_HERO: u32 = 1 << 14;
 pub const ST_GENERATING: u32 = 1 << 15;
+/// Known source `<= 128x128` or procedural `TileFace` (Base already matches
+/// native resolution; skip Mid).
+pub const ST_MID_REDUNDANT: u32 = 1 << 16;
+/// Still non-video, non-`Generating` image with known `max(w, h) <= 512`
+/// (skips Hero ONLY while `mid_usable` is true so disabling Mid transparently
+/// restores Hero eligibility).
+pub const ST_HERO_REDUNDANT: u32 = 1 << 17;
 
 const ST_ANY_ACTIVE_WORK: u32 =
     ST_IN_FLIGHT_BASE | ST_IN_FLIGHT_MID | ST_IN_FLIGHT_HERO | ST_STAGED_HERO;
+const ST_ACTIVE_WORK_NON_MID: u32 = ST_IN_FLIGHT_BASE | ST_IN_FLIGHT_HERO | ST_STAGED_HERO;
 const ST_HAS_EFFECTIVE_BASE: u32 = ST_RESIDENT_BASE | ST_STAGED_BASE | ST_CACHED_BASE;
+/// Only truly resident Mid tiles suppress Hero retention density so a dropped
+/// staged Mid tile can never stall Hero admission.
+const ST_HAS_EFFECTIVE_MID: u32 = ST_RESIDENT_MID;
 const ST_BASE_BLOCKED: u32 =
     ST_GENERATING | ST_RESIDENT_BASE | ST_STAGED_BASE | ST_CACHED_BASE | ST_BASE_FAILED;
+const ST_MID_BLOCKED: u32 =
+    ST_GENERATING | ST_RESIDENT_MID | ST_STAGED_MID | ST_MID_FAILED | ST_MID_REDUNDANT;
 
 /// Smooth, differentiable parameters of the zero-`sqrt` per-frame tier
 /// classifier.
@@ -133,6 +145,9 @@ pub struct TierClassifierParams {
     /// `Q(Base, s^2) = tau^2 / (tau^2 + s^2)`. Calibrated to `225 px` so the
     /// 4 MP untextured Base-vs-Hero break-even sits at `~285 px`.
     pub tau_base_px: f32,
+    /// Projected screen height (px) at which a 512px Mid tile drops to half
+    /// perceptual sharpness under `Q(Mid, s^2) = tau_mid^2 / (tau_mid^2 + s^2)`.
+    pub tau_mid_px: f32,
     /// Linear `r^2` coefficient in the focal-independent 3D-convergent
     /// distance denominator `(1 + dist_a * r^2) * (1 + dist_b * r^2)`.
     pub dist_a: f32,
@@ -146,12 +161,23 @@ pub struct TierClassifierParams {
     /// Sublinear VRAM knapsack exponent on `(hero_bytes / 10 MiB)` (cold-path
     /// only when bytes change, precomputed into `inv_hero_vram_weights`).
     pub vram_exp: f32,
+    /// Relative decode cost multiplier of Mid vs Base (`c_mid / c_base`).
+    pub mid_cost_mult: f32,
+    /// Per-megapixel cost slope for Mid decode + 512px BC7 encode.
+    pub mp_mid_slope: f32,
     /// Relative decode cost multiplier of Hero vs Base (`c_hero / c_base`).
     pub hero_cost_mult: f32,
     /// Per-megapixel cost slope for full-res Hero decode + BC7 encode.
     pub mp_hero_slope: f32,
     /// Per-megapixel cost slope for Base decode + BC1 downsample.
     pub mp_base_slope: f32,
+    /// Peak additive Hero dispatch-cost inflation under rapid camera motion
+    /// (`motion_hero_penalty = 1 + motion_hero_k * m^2 / (m^2 + v0^2)`).
+    /// Applied strictly to Hero dispatch priority, never retention density.
+    pub motion_hero_k: f32,
+    /// Half-saturation motion rate (ref_d/s + weighted rad/s) for
+    /// `motion_hero_penalty`.
+    pub motion_hero_v0: f32,
     /// Scale-invariant stay margin resisting displacement churn when full.
     pub stay_margin: f32,
     /// Occupancy center where the smooth dual VRAM shadow price ramps in.
@@ -166,19 +192,79 @@ impl Default for TierClassifierParams {
     fn default() -> Self {
         Self {
             tau_base_px: 225.0,
+            tau_mid_px: 800.0,
             dist_a: 0.35,
             dist_b: 0.001,
             behind_stretch: 5.70,
             size_s0_px: 15.2,
             vram_exp: 0.5,
+            mid_cost_mult: 1.45,
+            mp_mid_slope: 0.045,
             hero_cost_mult: 2.22,
             mp_hero_slope: 0.081,
             mp_base_slope: 0.033,
+            motion_hero_k: 0.6,
+            motion_hero_v0: 4.0,
             stay_margin: 0.55,
             vram_ramp_center: 0.90,
             vram_ramp_width: 0.03,
             hover_boost: 64.0,
         }
+    }
+}
+
+/// Smoothed translational + angular camera motion rate tracker used to bias
+/// worker dispatch toward fast Mid tiles during rapid camera sweeps without
+/// disturbing VRAM retention density or causing eviction churn.
+#[derive(Resource, Clone, Copy, Debug, Default)]
+pub struct CameraMotionTracker {
+    prev_pos: Option<Vec3>,
+    prev_forward: Option<Vec3>,
+    ema_rate: f32,
+}
+
+impl CameraMotionTracker {
+    /// Updates the EMA motion rate from camera translation (`ref_d/s`) and
+    /// angular turn speed (`rad/s`, weighted `2.5x` so a 1 rad/s turn weighs
+    /// like brisk flight), returning the smoothed rate.
+    pub fn update(
+        &mut self,
+        position: Vec3,
+        forward: Vec3,
+        reference_distance: f32,
+        dt_secs: f32,
+    ) -> f32 {
+        let dt = dt_secs.clamp(1e-4, 0.25);
+        let ref_d = reference_distance.max(1.0);
+        let fwd = forward.normalize_or(Vec3::NEG_Z);
+        let instant = match (self.prev_pos, self.prev_forward) {
+            (Some(p0), Some(f0)) => {
+                let trans = position.distance(p0) / (ref_d * dt);
+                let ang = f0.angle_between(fwd) / dt;
+                (trans + 2.5 * ang).min(64.0)
+            }
+            _ => 0.0,
+        };
+        self.prev_pos = Some(position);
+        self.prev_forward = Some(fwd);
+        let tau = if instant >= self.ema_rate { 0.08 } else { 0.35 };
+        let alpha = 1.0 - (-dt / tau).exp();
+        self.ema_rate += (instant - self.ema_rate) * alpha;
+        if !self.ema_rate.is_finite() || self.ema_rate < 1e-3 {
+            self.ema_rate = 0.0;
+        }
+        self.ema_rate
+    }
+
+    pub fn rate(&self) -> f32 {
+        self.ema_rate
+    }
+
+    #[allow(dead_code)]
+    pub fn reset(&mut self) {
+        self.prev_pos = None;
+        self.prev_forward = None;
+        self.ema_rate = 0.0;
     }
 }
 
@@ -191,6 +277,8 @@ pub struct ClassifierView<'a> {
     pub focal_length_px: f32,
     pub billboard_world_size: f32,
     pub hovered_image_id: Option<usize>,
+    /// Smoothed translational + angular camera motion rate (`0.0` when parked).
+    pub motion_rate: f32,
 }
 
 /// Hoisted per-frame view and parameter constants used identically by Pass 1
@@ -215,11 +303,13 @@ struct PreparedView {
     dist_b: f32,
     s0_sq: f32,
     tau_sq: f32,
+    tau_mid_sq: f32,
     hover_eff_s_sq: f32,
     hover_boost: f32,
     hovered_slot: Option<u32>,
     bounds_mode: u8,
     bounds_param: f32,
+    motion_hero_penalty: f32,
 }
 
 const BOUNDS_UNLIMITED: u8 = 0;
@@ -245,6 +335,15 @@ impl PreparedView {
             128.0 * ref_d
         };
         let tau = params.tau_base_px.max(1.0);
+        let tau_mid = params.tau_mid_px.max(tau + 1.0);
+        let m = if view.motion_rate.is_finite() && view.motion_rate > 0.0 {
+            view.motion_rate
+        } else {
+            0.0
+        };
+        let m_sq = m * m;
+        let v0 = params.motion_hero_v0.max(0.1);
+        let motion_hero_penalty = 1.0 + params.motion_hero_k.max(0.0) * (m_sq / (m_sq + v0 * v0));
         let (bounds_mode, bounds_param) = if let Some(reach) = view.bounds.drawn_elsewhere {
             (BOUNDS_DRAWN_ELSEWHERE, reach)
         } else if view.bounds.radius.is_finite() {
@@ -271,14 +370,18 @@ impl PreparedView {
             dist_b: params.dist_b,
             s0_sq: params.size_s0_px * params.size_s0_px,
             tau_sq: tau * tau,
+            tau_mid_sq: tau_mid * tau_mid,
             hover_eff_s_sq: (tau * 5.0) * (tau * 5.0),
             hover_boost: params.hover_boost,
             hovered_slot,
             bounds_mode,
             bounds_param,
+            motion_hero_penalty,
         }
     }
 
+    /// Geometry & quality parity check (`motion_hero_penalty` does NOT affect
+    /// Pass-1 `frame_w`/`frame_qb`/`frame_qm` or VRAM retention density).
     #[inline]
     fn bit_eq(&self, other: &Self) -> bool {
         self.cam_x.to_bits() == other.cam_x.to_bits()
@@ -298,6 +401,7 @@ impl PreparedView {
             && self.dist_b.to_bits() == other.dist_b.to_bits()
             && self.s0_sq.to_bits() == other.s0_sq.to_bits()
             && self.tau_sq.to_bits() == other.tau_sq.to_bits()
+            && self.tau_mid_sq.to_bits() == other.tau_mid_sq.to_bits()
             && self.hover_boost.to_bits() == other.hover_boost.to_bits()
             && self.hovered_slot == other.hovered_slot
             && self.bounds_mode == other.bounds_mode
@@ -321,11 +425,21 @@ pub struct TierDispatch {
 pub struct FrameVisibilitySummary {
     pub visible_billboards: usize,
     pub visible_textured: usize,
+    pub visible_mid: usize,
     pub visible_hero: usize,
     pub perceptual_quality_sum: f64,
     pub perceptual_weight_sum: f64,
     pub schedulable_base: usize,
+    pub schedulable_mid: usize,
     pub schedulable_hero: usize,
+}
+
+/// Lower-tier residency state passed to Hero retention-density queries so
+/// Base and Mid flags can never be transposed at call sites.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HeroFallbackTiers {
+    pub has_base: bool,
+    pub has_mid: bool,
 }
 
 /// Complete per-frame classification output for the unified billboard pipeline.
@@ -336,6 +450,20 @@ pub struct FrameClassification {
     /// Lowest-importance resident Base tile (when the Base atlas is full), so
     /// incoming higher-utility tiles replace distant ones cleanly.
     pub base_eviction_victim: Option<usize>,
+    /// Minimum Base `w` required to displace `base_eviction_victim`.
+    #[cfg(test)]
+    pub base_replace_floor: f32,
+    /// Lowest-value resident Mid tile (when the Mid atlas is full), preferring
+    /// Mid tiles hidden behind resident Heroes first.
+    pub mid_eviction_victim: Option<usize>,
+    /// Minimum `v_mid` required to displace `mid_eviction_victim` (`0.0` when
+    /// a hidden-behind-Hero Mid victim exists or Mid is not full).
+    pub mid_replace_floor: f32,
+    /// True ONLY when `mid_eviction_victim` is actually covered by a resident
+    /// Hero (`ST_RESIDENT_HERO`). Distinguishes a Hero-covered Mid victim from
+    /// an uncovered out-of-bounds Mid tile that also has `v_mid == 0.0` so
+    /// `Hero -> Mid` piggybacks never evict uncovered Mid tiles.
+    pub mid_eviction_victim_hidden_by_hero: bool,
     /// Smooth dual shadow price applied to Hero VRAM this frame.
     #[cfg(test)]
     pub hero_shadow_price: f32,
@@ -350,9 +478,28 @@ pub struct FrameClassification {
     ///   have not yet covered a full block cycle on an unchanged view, and
     ///   `Some(0)` once a full cycle on an unchanged view confirms none remain.
     pub schedulable_base_known: Option<usize>,
+    /// Schedulable Mid count with the same exact/lower-bound/full-cycle-zero
+    /// contract as [`Self::schedulable_base_known`].
+    pub schedulable_mid_known: Option<usize>,
     /// Schedulable Hero count with the same exact/lower-bound/full-cycle-zero
     /// contract as [`Self::schedulable_base_known`].
     pub schedulable_hero_known: Option<usize>,
+}
+
+/// Snapshot of budget/residency/reservation state used to invalidate reservoir
+/// zero-streaks whenever any tier can newly schedule work.
+#[derive(Clone, Copy, PartialEq)]
+struct LastClassifyBudget {
+    base_active: bool,
+    base_capacity: usize,
+    base_resident: usize,
+    mid_active: bool,
+    mid_capacity: usize,
+    mid_resident: usize,
+    hero_budget_bytes: usize,
+    hero_committed_bytes: usize,
+    reserved_hash: u64,
+    motion_hero_penalty: f32,
 }
 
 /// Authoritative flat SoA billboard tier state and per-frame zero-`sqrt` SIMD
@@ -374,11 +521,13 @@ pub struct BillboardTierStore {
     hero_bytes: Vec<u32>,
     inv_hero_vram_weights: Vec<f32>,
     inv_base_costs: Vec<f32>,
+    inv_mid_costs: Vec<f32>,
     inv_hero_costs: Vec<f32>,
 
     // --- Reusable Pass-1 evaluation buffers (zero per-frame allocations) ---
     frame_w: Vec<f32>,
     frame_qb: Vec<f32>,
+    frame_qm: Vec<f32>,
     frame_eval_stamp: Vec<u32>,
     eval_stamp: u32,
     last_prepared_view: Option<PreparedView>,
@@ -386,6 +535,7 @@ pub struct BillboardTierStore {
     // --- Cold mutation-only metadata & sparse lists ---
     mpix: Vec<f32>,
     id_to_slot: HashMap<usize, u32>,
+    mid_slots: Vec<u32>,
     hero_slots: Vec<u32>,
     revised_slots: Vec<u32>,
     base_failed_revision: u64,
@@ -393,6 +543,9 @@ pub struct BillboardTierStore {
     /// ST_CACHED_BASE` so `clear_base_workers()` is O(1) on paused frames once
     /// already clean.
     base_workers_dirty: bool,
+    /// Tracks whether any slot may hold `ST_IN_FLIGHT_MID | ST_STAGED_MID` so
+    /// `clear_mid_workers()` is O(1) on paused frames once already clean.
+    mid_workers_dirty: bool,
 
     // --- 64-slot block-strided temporal reservoir for 50k+ ---
     reservoir: Vec<u32>,
@@ -406,8 +559,9 @@ pub struct BillboardTierStore {
     scratch_eval_blocks: Vec<usize>,
     scratch_extra_slots: Vec<u32>,
     zero_base_streak: usize,
+    zero_mid_streak: usize,
     zero_hero_streak: usize,
-    last_classify_budget: Option<(bool, usize, usize, usize, usize, usize)>,
+    last_classify_budget: Option<LastClassifyBudget>,
     #[cfg(test)]
     force_portable_simd: bool,
 }
@@ -432,18 +586,22 @@ impl BillboardTierStore {
             hero_bytes: Vec::new(),
             inv_hero_vram_weights: Vec::new(),
             inv_base_costs: Vec::new(),
+            inv_mid_costs: Vec::new(),
             inv_hero_costs: Vec::new(),
             frame_w: Vec::new(),
             frame_qb: Vec::new(),
+            frame_qm: Vec::new(),
             frame_eval_stamp: Vec::new(),
             eval_stamp: 0,
             last_prepared_view: None,
             mpix: Vec::new(),
             id_to_slot: HashMap::new(),
+            mid_slots: Vec::new(),
             hero_slots: Vec::new(),
             revised_slots: Vec::new(),
             base_failed_revision: 0,
             base_workers_dirty: false,
+            mid_workers_dirty: false,
             reservoir: Vec::with_capacity(RESERVOIR_CAPACITY),
             seen_stamp: Vec::new(),
             stamp: 0,
@@ -455,6 +613,7 @@ impl BillboardTierStore {
             scratch_eval_blocks: Vec::with_capacity(RESERVOIR_BLOCKS_PER_FRAME),
             scratch_extra_slots: Vec::with_capacity(RESERVOIR_CAPACITY + 32),
             zero_base_streak: 0,
+            zero_mid_streak: 0,
             zero_hero_streak: 0,
             last_classify_budget: None,
             #[cfg(test)]
@@ -485,6 +644,11 @@ impl BillboardTierStore {
     }
 
     #[inline]
+    fn compute_inv_mid_cost(&self, mp: f32) -> f32 {
+        1.0 / (self.params.mid_cost_mult * (1.0 + self.params.mp_mid_slope * mp))
+    }
+
+    #[inline]
     fn compute_inv_hero_cost(&self, mp: f32) -> f32 {
         1.0 / (self.params.hero_cost_mult * (1.0 + self.params.mp_hero_slope * mp))
     }
@@ -493,8 +657,8 @@ impl BillboardTierStore {
     /// residency, in-flight, staged, cached, failed, and revised state bits
     /// zeroed. Callers immediately derive live state from the authoritative
     /// owners (`BaseBillboardAtlas::rebuild_for_points`,
-    /// `BaseTileLoader::reset_for_points`, and
-    /// `ImageLoadingState::sync_hero_bits`).
+    /// `BaseTileLoader::reset_for_points`, `MidTileLoader::reset_for_points`,
+    /// and `ImageLoadingState::sync_hero_bits`).
     pub fn rebuild_for_points<FBytes>(
         &mut self,
         points: &[BillboardPoint],
@@ -513,23 +677,28 @@ impl BillboardTierStore {
         self.hero_bytes.clear();
         self.inv_hero_vram_weights.clear();
         self.inv_base_costs.clear();
+        self.inv_mid_costs.clear();
         self.inv_hero_costs.clear();
         self.frame_w.clear();
         self.frame_qb.clear();
+        self.frame_qm.clear();
         self.frame_eval_stamp.clear();
         self.eval_stamp = 0;
         self.last_prepared_view = None;
         self.mpix.clear();
         self.id_to_slot.clear();
+        self.mid_slots.clear();
         self.hero_slots.clear();
         self.revised_slots.clear();
         self.base_workers_dirty = false;
+        self.mid_workers_dirty = false;
         self.reservoir.clear();
         self.seen_stamp.clear();
         self.stamp = 0;
         self.block_cursor = 0;
         self.last_base_victim_slot = None;
         self.zero_base_streak = 0;
+        self.zero_mid_streak = 0;
         self.zero_hero_streak = 0;
         self.last_classify_budget = None;
 
@@ -544,9 +713,11 @@ impl BillboardTierStore {
         self.hero_bytes.reserve(cap);
         self.inv_hero_vram_weights.reserve(cap);
         self.inv_base_costs.reserve(cap);
+        self.inv_mid_costs.reserve(cap);
         self.inv_hero_costs.reserve(cap);
         self.frame_w.reserve(cap);
         self.frame_qb.reserve(cap);
+        self.frame_qm.reserve(cap);
         self.frame_eval_stamp.reserve(cap);
         self.mpix.reserve(cap);
         self.id_to_slot.reserve(cap);
@@ -559,10 +730,7 @@ impl BillboardTierStore {
             let slot = self.image_ids.len() as u32;
             let bytes = est_hero_bytes(point).min(u32::MAX as usize) as u32;
             let mp = point_megapixels(point);
-            let mut st = 0u32;
-            if point.status == PointStatus::Generating {
-                st |= ST_GENERATING;
-            }
+            let st = point_static_flags(point);
 
             self.id_to_slot.insert(point.image_id, slot);
             self.pos_x.push(point.position.x);
@@ -577,9 +745,11 @@ impl BillboardTierStore {
             self.inv_hero_vram_weights
                 .push(self.compute_inv_vram_weight(bytes));
             self.inv_base_costs.push(self.compute_inv_base_cost(mp));
+            self.inv_mid_costs.push(self.compute_inv_mid_cost(mp));
             self.inv_hero_costs.push(self.compute_inv_hero_cost(mp));
             self.frame_w.push(0.0);
             self.frame_qb.push(0.0);
+            self.frame_qm.push(0.0);
             self.frame_eval_stamp.push(0);
             self.mpix.push(mp);
             self.seen_stamp.push(0);
@@ -594,6 +764,7 @@ impl BillboardTierStore {
             self.pos_z[i] = position.z;
             self.frame_eval_stamp[i] = 0;
             self.zero_base_streak = 0;
+            self.zero_mid_streak = 0;
             self.zero_hero_streak = 0;
         }
     }
@@ -683,6 +854,7 @@ impl BillboardTierStore {
             } else if (self.state[i] & ST_RESIDENT_BASE) != 0 {
                 self.state[i] &= !ST_RESIDENT_BASE;
                 self.zero_base_streak = 0;
+                self.zero_mid_streak = 0;
                 self.zero_hero_streak = 0;
             }
         }
@@ -693,6 +865,7 @@ impl BillboardTierStore {
             *st &= !ST_RESIDENT_BASE;
         }
         self.zero_base_streak = 0;
+        self.zero_mid_streak = 0;
         self.zero_hero_streak = 0;
     }
 
@@ -704,8 +877,9 @@ impl BillboardTierStore {
                 self.base_workers_dirty = true;
             } else if (self.state[i] & ST_IN_FLIGHT_BASE) != 0 {
                 self.state[i] &= !ST_IN_FLIGHT_BASE;
-                // Clearing active work unblocks BOTH Base and Hero in `rank_slot`.
+                // Clearing active work unblocks Base, Mid, and Hero in `rank_slot`.
                 self.zero_base_streak = 0;
+                self.zero_mid_streak = 0;
                 self.zero_hero_streak = 0;
             }
         }
@@ -720,6 +894,7 @@ impl BillboardTierStore {
             } else if (self.state[i] & ST_STAGED_BASE) != 0 {
                 self.state[i] &= !ST_STAGED_BASE;
                 self.zero_base_streak = 0;
+                self.zero_mid_streak = 0;
                 self.zero_hero_streak = 0;
             }
         }
@@ -733,8 +908,8 @@ impl BillboardTierStore {
                 self.base_workers_dirty = true;
             } else if (self.state[i] & ST_CACHED_BASE) != 0 {
                 self.state[i] &= !ST_CACHED_BASE;
-                // Clearing cached Base opens Base eligibility and raises Hero marginal gain.
                 self.zero_base_streak = 0;
+                self.zero_mid_streak = 0;
                 self.zero_hero_streak = 0;
             }
         }
@@ -754,6 +929,8 @@ impl BillboardTierStore {
                 self.state[i] |= ST_BASE_FAILED;
                 if !was {
                     self.base_failed_revision = self.base_failed_revision.wrapping_add(1);
+                    // Failing Base on a `<= 128px` still unlocks Hero fallback.
+                    self.zero_hero_streak = 0;
                 }
             } else if was {
                 self.state[i] &= !ST_BASE_FAILED;
@@ -763,7 +940,7 @@ impl BillboardTierStore {
     }
 
     /// Clears all in-flight, staged, and cached Base bits (e.g. GPU yield or
-    /// Base cancellation), leaving Hero bits completely untouched.
+    /// Base cancellation), leaving Mid and Hero bits completely untouched.
     pub fn clear_base_workers(&mut self) {
         if !self.base_workers_dirty {
             return;
@@ -773,6 +950,7 @@ impl BillboardTierStore {
         }
         self.base_workers_dirty = false;
         self.zero_base_streak = 0;
+        self.zero_mid_streak = 0;
         self.zero_hero_streak = 0;
     }
 
@@ -783,6 +961,153 @@ impl BillboardTierStore {
             *st &= !ST_BASE_FAILED;
         }
         self.zero_base_streak = 0;
+    }
+
+    // --- Authoritative Tier-1 Mid state queries & mutators ---
+
+    #[inline]
+    pub fn is_resident_mid(&self, image_id: usize) -> bool {
+        self.id_to_slot
+            .get(&image_id)
+            .is_some_and(|&s| (self.state[s as usize] & ST_RESIDENT_MID) != 0)
+    }
+
+    #[inline]
+    pub fn is_staged_mid(&self, image_id: usize) -> bool {
+        self.id_to_slot
+            .get(&image_id)
+            .is_some_and(|&s| (self.state[s as usize] & ST_STAGED_MID) != 0)
+    }
+
+    #[inline]
+    pub fn is_mid_in_flight(&self, image_id: usize) -> bool {
+        self.id_to_slot
+            .get(&image_id)
+            .is_some_and(|&s| (self.state[s as usize] & ST_IN_FLIGHT_MID) != 0)
+    }
+
+    #[inline]
+    pub fn is_mid_redundant(&self, image_id: usize) -> bool {
+        self.id_to_slot
+            .get(&image_id)
+            .is_some_and(|&s| (self.state[s as usize] & ST_MID_REDUNDANT) != 0)
+    }
+
+    #[inline]
+    #[cfg(test)]
+    pub fn is_mid_failed(&self, image_id: usize) -> bool {
+        self.id_to_slot
+            .get(&image_id)
+            .is_some_and(|&s| (self.state[s as usize] & ST_MID_FAILED) != 0)
+    }
+
+    pub fn set_resident_mid(&mut self, image_id: usize, resident: bool) {
+        let Some(&slot) = self.id_to_slot.get(&image_id) else {
+            return;
+        };
+        let i = slot as usize;
+        let was_mid = (self.state[i] & ST_RESIDENT_MID) != 0;
+        if resident {
+            self.state[i] |= ST_RESIDENT_MID;
+            self.state[i] &= !ST_MID_FAILED;
+            if !was_mid {
+                self.mid_slots.push(slot);
+            }
+        } else if was_mid {
+            self.state[i] &= !ST_RESIDENT_MID;
+            if let Some(pos) = self.mid_slots.iter().position(|&s| s == slot) {
+                self.mid_slots.swap_remove(pos);
+            }
+            self.zero_mid_streak = 0;
+            self.zero_hero_streak = 0;
+        }
+    }
+
+    pub fn clear_all_resident_mid(&mut self) {
+        for &slot in &self.mid_slots {
+            self.state[slot as usize] &= !ST_RESIDENT_MID;
+        }
+        self.mid_slots.clear();
+        self.zero_mid_streak = 0;
+        self.zero_hero_streak = 0;
+    }
+
+    pub fn set_mid_in_flight(&mut self, image_id: usize, in_flight: bool) {
+        if let Some(&slot) = self.id_to_slot.get(&image_id) {
+            let i = slot as usize;
+            if in_flight {
+                self.state[i] |= ST_IN_FLIGHT_MID;
+                self.mid_workers_dirty = true;
+            } else if (self.state[i] & ST_IN_FLIGHT_MID) != 0 {
+                self.state[i] &= !ST_IN_FLIGHT_MID;
+                self.zero_base_streak = 0;
+                self.zero_mid_streak = 0;
+                self.zero_hero_streak = 0;
+            }
+        }
+    }
+
+    pub fn set_staged_mid(&mut self, image_id: usize, staged: bool) {
+        if let Some(&slot) = self.id_to_slot.get(&image_id) {
+            let i = slot as usize;
+            if staged {
+                self.state[i] |= ST_STAGED_MID;
+                self.mid_workers_dirty = true;
+            } else if (self.state[i] & ST_STAGED_MID) != 0 {
+                self.state[i] &= !ST_STAGED_MID;
+                self.zero_mid_streak = 0;
+                self.zero_hero_streak = 0;
+            }
+        }
+    }
+
+    pub fn set_mid_failed(&mut self, image_id: usize, failed: bool) {
+        if let Some(&slot) = self.id_to_slot.get(&image_id) {
+            let i = slot as usize;
+            let was = (self.state[i] & ST_MID_FAILED) != 0;
+            if failed {
+                self.state[i] |= ST_MID_FAILED;
+                if !was {
+                    // Failing Mid on a `<= 512px` still unlocks Hero fallback.
+                    self.zero_hero_streak = 0;
+                }
+            } else if was {
+                self.state[i] &= !ST_MID_FAILED;
+                self.zero_mid_streak = 0;
+            }
+        }
+    }
+
+    /// Clears all in-flight and staged Mid bits (e.g. GPU yield or Mid
+    /// cancellation), leaving Base and Hero bits untouched.
+    pub fn clear_mid_workers(&mut self) {
+        if !self.mid_workers_dirty {
+            return;
+        }
+        for st in &mut self.state {
+            *st &= !(ST_IN_FLIGHT_MID | ST_STAGED_MID);
+        }
+        self.mid_workers_dirty = false;
+        self.zero_base_streak = 0;
+        self.zero_mid_streak = 0;
+        self.zero_hero_streak = 0;
+    }
+
+    /// Clears all Mid-failed bits (called when resetting Mid workers).
+    pub fn clear_mid_failures(&mut self) {
+        for st in &mut self.state {
+            *st &= !ST_MID_FAILED;
+        }
+        self.zero_mid_streak = 0;
+    }
+
+    /// Counts unique decodable images covered by at least one resident tier
+    /// (Base, Mid, or Hero).
+    pub fn unique_covered_count(&self) -> usize {
+        self.state
+            .iter()
+            .filter(|&&st| (st & (ST_RESIDENT_BASE | ST_RESIDENT_MID | ST_RESIDENT_HERO)) != 0)
+            .count()
     }
 
     // --- Authoritative Hero tier state mutators ---
@@ -809,6 +1134,7 @@ impl BillboardTierStore {
             if !was_hero {
                 self.hero_slots.push(slot);
             }
+            self.zero_mid_streak = 0;
             self.zero_hero_streak = 0;
         } else {
             self.state[i] &= !ST_RESIDENT_HERO;
@@ -817,6 +1143,7 @@ impl BillboardTierStore {
                     self.hero_slots.swap_remove(pos);
                 }
                 self.zero_base_streak = 0;
+                self.zero_mid_streak = 0;
                 self.zero_hero_streak = 0;
             }
             self.set_revised_hero(image_id, false);
@@ -838,6 +1165,14 @@ impl BillboardTierStore {
         }
     }
 
+    #[inline]
+    #[cfg(test)]
+    pub fn is_hero_in_flight(&self, image_id: usize) -> bool {
+        self.id_to_slot
+            .get(&image_id)
+            .is_some_and(|&s| (self.state[s as usize] & ST_IN_FLIGHT_HERO) != 0)
+    }
+
     pub fn set_hero_in_flight(&mut self, image_id: usize, in_flight: bool) {
         if let Some(&slot) = self.id_to_slot.get(&image_id) {
             let i = slot as usize;
@@ -845,8 +1180,9 @@ impl BillboardTierStore {
                 self.state[i] |= ST_IN_FLIGHT_HERO;
             } else if (self.state[i] & ST_IN_FLIGHT_HERO) != 0 {
                 self.state[i] &= !ST_IN_FLIGHT_HERO;
-                // Clearing active work unblocks BOTH Base and Hero in `rank_slot`.
+                // Clearing active work unblocks Base, Mid, and Hero in `rank_slot`.
                 self.zero_base_streak = 0;
+                self.zero_mid_streak = 0;
                 self.zero_hero_streak = 0;
             }
         }
@@ -861,19 +1197,21 @@ impl BillboardTierStore {
             } else if (self.state[i] & ST_STAGED_HERO) != 0 {
                 self.state[i] &= !ST_STAGED_HERO;
                 self.zero_base_streak = 0;
+                self.zero_mid_streak = 0;
                 self.zero_hero_streak = 0;
             }
         }
     }
 
     /// Clears `ST_IN_FLIGHT_HERO | ST_STAGED_HERO` without disturbing any
-    /// concurrent Base work or `ST_RESIDENT_HERO`.
+    /// concurrent Base/Mid work or `ST_RESIDENT_HERO`.
     pub fn clear_hero_work(&mut self, image_id: usize) {
         if let Some(&slot) = self.id_to_slot.get(&image_id) {
             let i = slot as usize;
             if (self.state[i] & (ST_IN_FLIGHT_HERO | ST_STAGED_HERO)) != 0 {
                 self.state[i] &= !(ST_IN_FLIGHT_HERO | ST_STAGED_HERO);
                 self.zero_base_streak = 0;
+                self.zero_mid_streak = 0;
                 self.zero_hero_streak = 0;
             }
         }
@@ -931,6 +1269,7 @@ impl BillboardTierStore {
         visual_changed: bool,
     ) {
         self.zero_base_streak = 0;
+        self.zero_mid_streak = 0;
         self.zero_hero_streak = 0;
         self.last_classify_budget = None;
         if !point.is_decodable() {
@@ -938,9 +1277,15 @@ impl BillboardTierStore {
                 let i = slot as usize;
                 self.scales[i] = 0.0;
                 self.frame_eval_stamp[i] = 0;
+                let was_mid = (self.state[i] & ST_RESIDENT_MID) != 0;
                 let was_hero = (self.state[i] & ST_RESIDENT_HERO) != 0;
                 let was_revised = (self.state[i] & ST_REVISED_HERO) != 0;
                 self.state[i] = 0;
+                if was_mid {
+                    if let Some(pos) = self.mid_slots.iter().position(|&s| s == slot) {
+                        self.mid_slots.swap_remove(pos);
+                    }
+                }
                 if was_hero {
                     if let Some(pos) = self.hero_slots.iter().position(|&s| s == slot) {
                         self.hero_slots.swap_remove(pos);
@@ -960,10 +1305,7 @@ impl BillboardTierStore {
             let slot = self.image_ids.len() as u32;
             let b = est_hero_bytes.min(u32::MAX as usize) as u32;
             let mp = point_megapixels(point);
-            let mut st = 0u32;
-            if point.status == PointStatus::Generating {
-                st |= ST_GENERATING;
-            }
+            let st = point_static_flags(point);
             self.id_to_slot.insert(point.image_id, slot);
             self.pos_x.push(point.position.x);
             self.pos_y.push(point.position.y);
@@ -977,9 +1319,11 @@ impl BillboardTierStore {
             self.inv_hero_vram_weights
                 .push(self.compute_inv_vram_weight(b));
             self.inv_base_costs.push(self.compute_inv_base_cost(mp));
+            self.inv_mid_costs.push(self.compute_inv_mid_cost(mp));
             self.inv_hero_costs.push(self.compute_inv_hero_cost(mp));
             self.frame_w.push(0.0);
             self.frame_qb.push(0.0);
+            self.frame_qm.push(0.0);
             self.frame_eval_stamp.push(0);
             self.mpix.push(mp);
             self.seen_stamp.push(0);
@@ -993,19 +1337,18 @@ impl BillboardTierStore {
         let mp = point_megapixels(point);
         self.mpix[i] = mp;
         self.inv_base_costs[i] = self.compute_inv_base_cost(mp);
+        self.inv_mid_costs[i] = self.compute_inv_mid_cost(mp);
         self.inv_hero_costs[i] = self.compute_inv_hero_cost(mp);
         if (self.state[i] & ST_RESIDENT_HERO) == 0 {
             let b = est_hero_bytes.min(u32::MAX as usize) as u32;
             self.hero_bytes[i] = b;
             self.inv_hero_vram_weights[i] = self.compute_inv_vram_weight(b);
         }
-        if point.status == PointStatus::Generating {
-            self.state[i] |= ST_GENERATING;
-        } else {
-            self.state[i] &= !ST_GENERATING;
-        }
+        let static_flags = point_static_flags(point);
+        self.state[i] = (self.state[i] & !(ST_GENERATING | ST_MID_REDUNDANT | ST_HERO_REDUNDANT))
+            | static_flags;
         if visual_changed {
-            self.state[i] &= !ST_CACHED_BASE;
+            self.state[i] &= !(ST_CACHED_BASE | ST_MID_FAILED);
         }
     }
 
@@ -1052,11 +1395,11 @@ impl BillboardTierStore {
         }
     }
 
-    /// Evaluates a single slot `(w, qb)` using the exact same runtime-selected
-    /// 8-wide SIMD math kernel as Pass 1, guaranteeing 0-ULP (`to_bits()`)
-    /// parity between Pass 1 and single-slot fallback lookups.
+    /// Evaluates a single slot `(w, qb, qm)` using the exact same
+    /// runtime-selected 8-wide SIMD math kernel as Pass 1, guaranteeing 0-ULP
+    /// (`to_bits()`) parity between Pass 1 and single-slot fallback lookups.
     #[inline]
-    fn eval_slot_exact(&self, i: usize, pv: &PreparedView) -> (f32, f32) {
+    fn eval_slot_exact(&self, i: usize, pv: &PreparedView) -> (f32, f32, f32) {
         let mut px = [0.0f32; 8];
         let mut py = [0.0f32; 8];
         let mut pz = [0.0f32; 8];
@@ -1069,6 +1412,7 @@ impl BillboardTierStore {
         sm[0] = self.score_mults[i];
         let mut out_w = [0.0f32; 8];
         let mut out_qb = [0.0f32; 8];
+        let mut out_qm = [0.0f32; 8];
         let mut out_cam_s_sq = [0.0f32; 8];
         let mut out_vis = [0u8; 8];
         #[cfg(test)]
@@ -1085,6 +1429,7 @@ impl BillboardTierStore {
                 &sm,
                 &mut out_w,
                 &mut out_qb,
+                &mut out_qm,
                 &mut out_cam_s_sq,
                 &mut out_vis,
             );
@@ -1098,12 +1443,14 @@ impl BillboardTierStore {
                 &sm,
                 &mut out_w,
                 &mut out_qb,
+                &mut out_qm,
                 &mut out_cam_s_sq,
                 &mut out_vis,
             );
         }
         let mut w = out_w[0];
         let mut qb = out_qb[0];
+        let mut qm = out_qm[0];
         if pv.hovered_slot == Some(i as u32) && w > 0.0 {
             let eff_s_sq = eval_hover_s_sq(pv, px[0], py[0], pz[0], sc[0]);
             w *= pv.hover_boost;
@@ -1111,19 +1458,57 @@ impl BillboardTierStore {
                 w = 0.0;
             }
             qb = pv.tau_sq / (pv.tau_sq + eff_s_sq);
+            qm = (pv.tau_mid_sq / (pv.tau_mid_sq + eff_s_sq)).max(qb);
         }
-        (w, qb)
+        (w, qb, qm)
+    }
+
+    #[inline]
+    fn slot_wq(&self, i: usize, pv: &PreparedView) -> (f32, f32, f32) {
+        if self.eval_stamp != 0
+            && self.frame_eval_stamp[i] == self.eval_stamp
+            && self
+                .last_prepared_view
+                .as_ref()
+                .is_some_and(|v| v.bit_eq(pv))
+        {
+            (self.frame_w[i], self.frame_qb[i], self.frame_qm[i])
+        } else {
+            self.eval_slot_exact(i, pv)
+        }
     }
 
     /// Differentiable Hero retention value per normalized VRAM unit for any
-    /// image (used identically for admission shadow pricing and eviction order
-    /// so admission and eviction never disagree even by 1 ULP).
+    /// image (2-tier convenience wrapper delegating to
+    /// [`Self::hero_retention_density_for_id_tiered`] using live `ST_RESIDENT_MID`).
+    #[cfg(test)]
     #[inline]
     pub fn hero_retention_density_for_id(
         &self,
         image_id: usize,
         view: &ClassifierView<'_>,
         has_base_tile: bool,
+    ) -> f32 {
+        let has_mid = self.is_resident_mid(image_id);
+        self.hero_retention_density_for_id_tiered(
+            image_id,
+            view,
+            HeroFallbackTiers {
+                has_base: has_base_tile,
+                has_mid,
+            },
+        )
+    }
+
+    /// 3-tier Hero retention density per normalized VRAM unit (used identically
+    /// for Pass-2a shadow pricing, Pass-2c admission, and arrival/over-budget
+    /// eviction so admission and eviction agree bit-for-bit).
+    #[inline]
+    pub fn hero_retention_density_for_id_tiered(
+        &self,
+        image_id: usize,
+        view: &ClassifierView<'_>,
+        fallback: HeroFallbackTiers,
     ) -> f32 {
         let Some(&slot) = self.id_to_slot.get(&image_id) else {
             return 0.0;
@@ -1133,18 +1518,141 @@ impl BillboardTierStore {
             .and_then(|id| self.id_to_slot.get(&id).copied());
         let pv = PreparedView::from_view(view, &self.params, hovered_slot);
         let i = slot as usize;
-        let (w, qb) = if self.eval_stamp != 0
-            && self.frame_eval_stamp[i] == self.eval_stamp
-            && self
-                .last_prepared_view
-                .as_ref()
-                .is_some_and(|v| v.bit_eq(&pv))
-        {
-            (self.frame_w[i], self.frame_qb[i])
-        } else {
-            self.eval_slot_exact(i, &pv)
+        let (w, qb, qm) = self.slot_wq(i, &pv);
+        hero_density_from_wq(w, qb, qm, fallback, self.inv_hero_vram_weights[i])
+    }
+
+    /// Exact Base-independent Tier-1 Mid retention/admission value (`v_mid`) for
+    /// `image_id` under `view`, guaranteeing 0-ULP parity with Pass-2b-mid and
+    /// Pass-2c.
+    #[inline]
+    pub fn mid_value_for_id(
+        &self,
+        image_id: usize,
+        view: &ClassifierView<'_>,
+        base_usable: bool,
+    ) -> f32 {
+        let Some(&slot) = self.id_to_slot.get(&image_id) else {
+            return 0.0;
         };
-        hero_density_from_wq(w, qb, has_base_tile, self.inv_hero_vram_weights[i])
+        let hovered_slot = view
+            .hovered_image_id
+            .and_then(|id| self.id_to_slot.get(&id).copied());
+        let pv = PreparedView::from_view(view, &self.params, hovered_slot);
+        let (w, qb, qm) = self.slot_wq(slot as usize, &pv);
+        mid_value_from_wq(w, qb, qm, base_usable)
+    }
+
+    /// Exact Base importance (`w`) for `image_id` under `view`, guaranteeing
+    /// 0-ULP parity with Pass-2b-base and Pass-2c.
+    #[inline]
+    pub fn base_value_for_id(&self, image_id: usize, view: &ClassifierView<'_>) -> f32 {
+        let Some(&slot) = self.id_to_slot.get(&image_id) else {
+            return 0.0;
+        };
+        let hovered_slot = view
+            .hovered_image_id
+            .and_then(|id| self.id_to_slot.get(&id).copied());
+        let pv = PreparedView::from_view(view, &self.params, hovered_slot);
+        self.slot_wq(slot as usize, &pv).0
+    }
+
+    /// Evaluates the current lowest-value resident Mid tile (`(victim_id,
+    /// replace_floor, hidden_by_hero)`) across all resident `mid_slots`,
+    /// preferring Mid tiles hidden behind a resident Hero first (with floor
+    /// `0.0` and `hidden_by_hero = true`). Used on Mid arrival revalidation
+    /// when the Mid atlas is full so `stay_margin` is never bypassed and
+    /// `Hero -> Mid` piggybacks never evict uncovered Mid tiles.
+    pub fn evaluate_mid_victim(
+        &self,
+        view: &ClassifierView<'_>,
+        base_usable: bool,
+        exclude_image_id: Option<usize>,
+    ) -> Option<(usize, f32, bool)> {
+        let hovered_slot = view
+            .hovered_image_id
+            .and_then(|id| self.id_to_slot.get(&id).copied());
+        let pv = PreparedView::from_view(view, &self.params, hovered_slot);
+        let stay_mult = 1.0 + self.params.stay_margin;
+        let mut worst: Option<(bool, f32, usize)> = None;
+        for &slot in &self.mid_slots {
+            let i = slot as usize;
+            let st = self.state[i];
+            if (st & ST_RESIDENT_MID) == 0 {
+                continue;
+            }
+            let id = self.image_ids[i];
+            if exclude_image_id == Some(id) {
+                continue;
+            }
+            let is_visible_mid = (st & ST_RESIDENT_HERO) == 0;
+            let (w, qb, qm) = self.slot_wq(i, &pv);
+            let v_mid = mid_value_from_wq(w, qb, qm, base_usable);
+            let cand = (is_visible_mid, v_mid, id);
+            if worst.is_none_or(|cur| {
+                cand.0
+                    .cmp(&cur.0)
+                    .then_with(|| cand.1.total_cmp(&cur.1))
+                    .then_with(|| cand.2.cmp(&cur.2))
+                    .is_lt()
+            }) {
+                worst = Some(cand);
+            }
+        }
+        worst.map(|(is_visible, v, id)| {
+            (
+                id,
+                if is_visible { v * stay_mult } else { 0.0 },
+                !is_visible,
+            )
+        })
+    }
+
+    /// Cached global shrink sort key `(is_visible_mid, v_mid)` for `image_id`
+    /// using the last evaluated frame (or fresh evaluation against `view` if
+    /// provided). Lower values are evicted first during Mid budget shrinks.
+    pub fn mid_shrink_rank(
+        &self,
+        image_id: usize,
+        view: Option<&ClassifierView<'_>>,
+        base_usable: bool,
+    ) -> Option<(bool, f32)> {
+        let &slot = self.id_to_slot.get(&image_id)?;
+        let i = slot as usize;
+        let is_visible_mid = (self.state[i] & ST_RESIDENT_HERO) == 0;
+        let (w, qb, qm) = if let Some(v) = view {
+            let hovered_slot = v
+                .hovered_image_id
+                .and_then(|id| self.id_to_slot.get(&id).copied());
+            let pv = PreparedView::from_view(v, &self.params, hovered_slot);
+            self.slot_wq(i, &pv)
+        } else {
+            let pv = self.last_prepared_view.as_ref()?;
+            self.slot_wq(i, pv)
+        };
+        Some((is_visible_mid, mid_value_from_wq(w, qb, qm, base_usable)))
+    }
+
+    /// Cached global shrink sort key `w` for Base budget shrinks. Lower values
+    /// are evicted first.
+    pub fn base_shrink_rank(
+        &self,
+        image_id: usize,
+        view: Option<&ClassifierView<'_>>,
+    ) -> Option<f32> {
+        let &slot = self.id_to_slot.get(&image_id)?;
+        let i = slot as usize;
+        let w = if let Some(v) = view {
+            let hovered_slot = v
+                .hovered_image_id
+                .and_then(|id| self.id_to_slot.get(&id).copied());
+            let pv = PreparedView::from_view(v, &self.params, hovered_slot);
+            self.slot_wq(i, &pv).0
+        } else {
+            let pv = self.last_prepared_view.as_ref()?;
+            self.slot_wq(i, pv).0
+        };
+        Some(w)
     }
 
     /// Scale-invariant displacement margin (`1.0 + stay_margin`) applied when
@@ -1157,7 +1665,7 @@ impl BillboardTierStore {
     /// Evaluates contiguous slice `start..end` via the runtime-dispatched
     /// 8-wide zero-`sqrt` SIMD kernel in L1-resident strips of 256 slots (32
     /// AVX2 chunks per call so constants stay pinned in YMM registers with zero
-    /// per-chunk call overhead), writing `frame_w`, `frame_qb`, and
+    /// per-chunk call overhead), writing `frame_w`, `frame_qb`, `frame_qm`, and
     /// `frame_eval_stamp`, and accumulating frozen visibility telemetry ONLY
     /// for lanes that pass the zero-`sqrt` visibility gate.
     #[inline]
@@ -1195,6 +1703,7 @@ impl BillboardTierStore {
                     &self.score_mults[s0..s1],
                     &mut self.frame_w[s0..s1],
                     &mut self.frame_qb[s0..s1],
+                    &mut self.frame_qm[s0..s1],
                     &mut cam_s_sq[..strip_len],
                     &mut vis_mask[..strip_len],
                 );
@@ -1208,6 +1717,7 @@ impl BillboardTierStore {
                     &self.score_mults[s0..s1],
                     &mut self.frame_w[s0..s1],
                     &mut self.frame_qb[s0..s1],
+                    &mut self.frame_qm[s0..s1],
                     &mut cam_s_sq[..strip_len],
                     &mut vis_mask[..strip_len],
                 );
@@ -1245,6 +1755,7 @@ impl BillboardTierStore {
             sm[..tail_len].copy_from_slice(&self.score_mults[tail_start..end]);
             let mut out_w = [0.0f32; 8];
             let mut out_qb = [0.0f32; 8];
+            let mut out_qm = [0.0f32; 8];
             let mut tail_cam_s_sq = [0.0f32; 8];
             let mut tail_vis_mask = [0u8; 8];
             if force_portable {
@@ -1257,6 +1768,7 @@ impl BillboardTierStore {
                     &sm,
                     &mut out_w,
                     &mut out_qb,
+                    &mut out_qm,
                     &mut tail_cam_s_sq,
                     &mut tail_vis_mask,
                 );
@@ -1270,12 +1782,14 @@ impl BillboardTierStore {
                     &sm,
                     &mut out_w,
                     &mut out_qb,
+                    &mut out_qm,
                     &mut tail_cam_s_sq,
                     &mut tail_vis_mask,
                 );
             }
             self.frame_w[tail_start..end].copy_from_slice(&out_w[..tail_len]);
             self.frame_qb[tail_start..end].copy_from_slice(&out_qb[..tail_len]);
+            self.frame_qm[tail_start..end].copy_from_slice(&out_qm[..tail_len]);
             self.frame_eval_stamp[tail_start..end].fill(stamp);
             if count_vis {
                 for k in 0..tail_len {
@@ -1311,7 +1825,9 @@ impl BillboardTierStore {
             );
             let boosted = w * pv.hover_boost;
             self.frame_w[i] = if boosted.is_finite() { boosted } else { 0.0 };
-            self.frame_qb[i] = pv.tau_sq / (pv.tau_sq + eff_s_sq);
+            let qb = pv.tau_sq / (pv.tau_sq + eff_s_sq);
+            self.frame_qb[i] = qb;
+            self.frame_qm[i] = (pv.tau_mid_sq / (pv.tau_mid_sq + eff_s_sq)).max(qb);
         }
     }
 
@@ -1322,15 +1838,16 @@ impl BillboardTierStore {
         if i >= self.image_ids.len() || self.frame_eval_stamp[i] == eval_stamp {
             return;
         }
-        let (w, qb) = self.eval_slot_exact(i, pv);
+        let (w, qb, qm) = self.eval_slot_exact(i, pv);
         self.frame_w[i] = w;
         self.frame_qb[i] = qb;
+        self.frame_qm[i] = qm;
         self.frame_eval_stamp[i] = eval_stamp;
     }
 
-    /// Runs the two-pass zero-`sqrt` SIMD per-frame classification pass over
-    /// flat SoA arrays and returns up to `worker_slots` ranked dispatch actions
-    /// across `Base` and `Hero` tiers.
+    /// 2-tier compatibility wrapper delegating to [`Self::classify_frame_tiered`]
+    /// with Tier-1 Mid disabled (`mid_active = false`).
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn classify_frame(
         &mut self,
@@ -1341,6 +1858,39 @@ impl BillboardTierStore {
         base_active: bool,
         base_capacity: usize,
         base_resident: usize,
+        worker_slots: usize,
+    ) -> FrameClassification {
+        self.classify_frame_tiered(
+            view,
+            hero_budget_bytes,
+            hero_committed_bytes,
+            reserved_hero_ids,
+            base_active,
+            base_capacity,
+            base_resident,
+            false,
+            0,
+            0,
+            worker_slots,
+        )
+    }
+
+    /// Runs the two-pass zero-`sqrt` SIMD per-frame classification pass over
+    /// flat SoA arrays and returns up to `worker_slots` ranked dispatch actions
+    /// across `Base`, `Mid`, and `Hero` tiers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn classify_frame_tiered(
+        &mut self,
+        view: &ClassifierView<'_>,
+        hero_budget_bytes: usize,
+        hero_committed_bytes: usize,
+        reserved_hero_ids: &HashSet<usize>,
+        base_active: bool,
+        base_capacity: usize,
+        base_resident: usize,
+        mid_active: bool,
+        mid_capacity: usize,
+        mid_resident: usize,
         worker_slots: usize,
     ) -> FrameClassification {
         let n = self.image_ids.len();
@@ -1364,45 +1914,54 @@ impl BillboardTierStore {
             .is_none_or(|prev| !prev.bit_eq(&pv));
         if view_changed {
             self.zero_base_streak = 0;
+            self.zero_mid_streak = 0;
             self.zero_hero_streak = 0;
         }
         self.last_prepared_view = Some(pv);
 
-        let reserved_len = reserved_hero_ids.len();
-        if let Some((
-            prev_base_active,
-            prev_base_cap,
-            prev_base_res,
-            prev_hero_budget,
-            prev_hero_committed,
-            prev_reserved_len,
-        )) = self.last_classify_budget
-        {
-            if (base_active && !prev_base_active)
-                || base_capacity > prev_base_cap
-                || base_resident < prev_base_res
+        let reserved_hash = hash_reserved_ids(reserved_hero_ids);
+        let cur_budget = LastClassifyBudget {
+            base_active,
+            base_capacity,
+            base_resident,
+            mid_active,
+            mid_capacity,
+            mid_resident,
+            hero_budget_bytes,
+            hero_committed_bytes,
+            reserved_hash,
+            motion_hero_penalty: pv.motion_hero_penalty,
+        };
+        if let Some(prev) = self.last_classify_budget {
+            if (cur_budget.base_active && !prev.base_active)
+                || cur_budget.base_capacity > prev.base_capacity
+                || cur_budget.base_resident < prev.base_resident
             {
                 self.zero_base_streak = 0;
             }
-            if hero_budget_bytes > prev_hero_budget
-                || hero_committed_bytes < prev_hero_committed
-                || reserved_len < prev_reserved_len
+            if (cur_budget.mid_active && !prev.mid_active)
+                || cur_budget.mid_capacity > prev.mid_capacity
+                || cur_budget.mid_resident < prev.mid_resident
+                || (!cur_budget.base_active && prev.base_active)
+            {
+                self.zero_mid_streak = 0;
+            }
+            if cur_budget.hero_budget_bytes > prev.hero_budget_bytes
+                || cur_budget.hero_committed_bytes < prev.hero_committed_bytes
+                || cur_budget.reserved_hash != prev.reserved_hash
+                || cur_budget.motion_hero_penalty < prev.motion_hero_penalty
+                || (!cur_budget.mid_active && prev.mid_active)
             {
                 self.zero_hero_streak = 0;
             }
         }
-        self.last_classify_budget = Some((
-            base_active,
-            base_capacity,
-            base_resident,
-            hero_budget_bytes,
-            hero_committed_bytes,
-            reserved_len,
-        ));
+        self.last_classify_budget = Some(cur_budget);
 
         let full_scan = n <= FULL_SCAN_POINT_LIMIT;
         let base_usable = base_active && base_capacity > 0 && view.bounds.drawn_elsewhere.is_none();
         let base_full = base_usable && base_resident >= base_capacity;
+        let mid_usable = mid_active && mid_capacity > 0 && view.bounds.drawn_elsewhere.is_none();
+        let mid_full = mid_usable && mid_resident >= mid_capacity;
         let hero_allowed = hero_budget_bytes > 0;
         let mut vis = FrameVisibilitySummary::default();
 
@@ -1445,7 +2004,8 @@ impl BillboardTierStore {
             self.apply_hover_override(&pv, eval_stamp);
 
             // (1b) Sparse guaranteed slots (hovered, revised Heroes, resident
-            //      Heroes, persistent 256-slot reservoir, previous Base victim).
+            //      Mid & Hero tiles, persistent 256-slot reservoir, previous
+            //      Base victim).
             let mut extra_slots = std::mem::take(&mut self.scratch_extra_slots);
             extra_slots.clear();
             if let Some(hslot) = hovered_slot {
@@ -1474,6 +2034,12 @@ impl BillboardTierStore {
                     extra_slots.push(slot);
                 }
             }
+            for m_idx in 0..self.mid_slots.len() {
+                let idx = self.mid_slots[m_idx] as usize;
+                if idx < n {
+                    self.ensure_slot_evaluated(idx, &pv, eval_stamp);
+                }
+            }
             for h_idx in 0..self.hero_slots.len() {
                 let idx = self.hero_slots[h_idx] as usize;
                 if idx < n {
@@ -1493,7 +2059,7 @@ impl BillboardTierStore {
         }
 
         // === PASS 2a: Exact all-or-nothing multi-victim Hero displacement pricing ===
-        // Reads Pass 1 `frame_w`/`frame_qb` directly — zero re-evaluation!
+        // Reads Pass 1 `frame_w`/`frame_qb`/`frame_qm` directly — zero re-evaluation!
         let mut hero_residents = std::mem::take(&mut self.scratch_hero_residents);
         hero_residents.clear();
         for &slot in &self.hero_slots {
@@ -1505,7 +2071,11 @@ impl BillboardTierStore {
             let density = hero_density_from_wq(
                 self.frame_w[i],
                 self.frame_qb[i],
-                (st & ST_HAS_EFFECTIVE_BASE) != 0,
+                self.frame_qm[i],
+                HeroFallbackTiers {
+                    has_base: (st & ST_HAS_EFFECTIVE_BASE) != 0,
+                    has_mid: (st & ST_HAS_EFFECTIVE_MID) != 0,
+                },
                 self.inv_hero_vram_weights[i],
             );
             hero_residents.push((density, self.image_ids[i], self.hero_bytes[i] as usize));
@@ -1527,13 +2097,14 @@ impl BillboardTierStore {
         };
         let p = self.params;
         let stay_mult = 1.0 + p.stay_margin;
+        let inv_motion_hero_penalty = 1.0 / pv.motion_hero_penalty;
         let ramp = sigmoid((hero_rho - p.vram_ramp_center) / p.vram_ramp_width.max(1e-4));
         let mut hero_shadow_price = hero_v_min * stay_mult * ramp;
         if has_unreserved_hero_residents && hero_committed_bytes >= hero_budget_bytes {
             hero_shadow_price = hero_shadow_price.max(hero_v_min * stay_mult);
         }
 
-        // === PASS 2b: Base eviction victim when atlas is full (zero re-eval!) ===
+        // === PASS 2b-base: Base eviction victim when Base atlas is full ===
         let mut min_base_slot: Option<(f32, usize)> = None;
         let base_replace_floor = if base_full {
             let mut worst_w = f32::INFINITY;
@@ -1579,7 +2150,48 @@ impl BillboardTierStore {
             0.0
         };
 
-        // === PASS 2c: Unified dispatch ranking (reads `frame_w`/`frame_qb`) ===
+        // === PASS 2b-mid: Exact sparse Mid eviction victim over `mid_slots` ===
+        // Mid tiles hidden behind a resident Hero are ALWAYS evicted before any
+        // visible Mid tile (with floor 0.0 so visible tiles reclaim freely).
+        let mut min_mid_slot: Option<(bool, f32, usize)> = None;
+        let mid_replace_floor = if mid_full {
+            let mut worst: Option<(bool, f32, usize)> = None;
+            for &slot in &self.mid_slots {
+                let i = slot as usize;
+                let st = self.state[i];
+                if (st & ST_RESIDENT_MID) == 0 {
+                    continue;
+                }
+                let is_visible_mid = (st & ST_RESIDENT_HERO) == 0;
+                let v_mid = mid_value_from_wq(
+                    self.frame_w[i],
+                    self.frame_qb[i],
+                    self.frame_qm[i],
+                    base_usable,
+                );
+                let id = self.image_ids[i];
+                let cand = (is_visible_mid, v_mid, id);
+                if worst.is_none_or(|cur| {
+                    cand.0
+                        .cmp(&cur.0)
+                        .then_with(|| cand.1.total_cmp(&cur.1))
+                        .then_with(|| cand.2.cmp(&cur.2))
+                        .is_lt()
+                }) {
+                    worst = Some(cand);
+                }
+            }
+            min_mid_slot = worst;
+            match worst {
+                Some((false, _, _)) => 0.0,
+                Some((true, worst_v, _)) => worst_v * stay_mult,
+                None => 0.0,
+            }
+        } else {
+            0.0
+        };
+
+        // === PASS 2c: Unified 3-tier dispatch ranking (zero re-eval!) ===
         let mut top_dispatches: Vec<TierDispatch> =
             Vec::with_capacity(worker_slots.saturating_add(1));
         let mut next_reservoir = std::mem::take(&mut self.scratch_reservoir);
@@ -1587,9 +2199,18 @@ impl BillboardTierStore {
 
         let mut rank_slot = |this: &Self, i: usize, vis: &mut FrameVisibilitySummary| {
             let st = this.state[i];
-            if (st & ST_ANY_ACTIVE_WORK) != 0 {
+            let is_hovered = pv.hovered_slot == Some(i as u32);
+            // Hovered Hero can preempt an in-flight Mid job (which is cancelled
+            // cooperatively on dispatch). All other active work blocks re-dispatch.
+            let active_mask = if is_hovered {
+                ST_ACTIVE_WORK_NON_MID
+            } else {
+                ST_ANY_ACTIVE_WORK
+            };
+            if (st & active_mask) != 0 {
                 return;
             }
+            let mid_in_flight = (st & ST_IN_FLIGHT_MID) != 0;
             let w = this.frame_w[i];
             if w <= 0.0 {
                 return;
@@ -1628,9 +2249,13 @@ impl BillboardTierStore {
             }
 
             let qb = this.frame_qb[i];
+            let qm = this.frame_qm[i];
+            let effective_has_base = (st & ST_HAS_EFFECTIVE_BASE) != 0;
+            let effective_has_mid = (st & ST_HAS_EFFECTIVE_MID) != 0;
 
             // Action 1: `Unloaded -> Base` (fast Tier-0 fill).
-            let can_base = base_usable
+            let can_base = !mid_in_flight
+                && base_usable
                 && (st & ST_BASE_BLOCKED) == 0
                 && (!base_full || w > base_replace_floor);
             let base_net_w = if can_base {
@@ -1642,13 +2267,65 @@ impl BillboardTierStore {
             } else {
                 -1.0
             };
-            let g_base_vs_hero = if base_net_w > 0.0 {
+            let g_base_sel = if base_net_w > 0.0 {
                 (base_net_w * qb) * this.inv_base_costs[i]
             } else {
                 -1.0
             };
 
-            // Action 2 / 3: `Unloaded -> Hero` or `Base -> Hero` upgrade.
+            // Action 2: `Unloaded -> Mid` or `Base -> Mid` (Base-independent v_mid).
+            let v_mid = mid_value_from_wq(w, qb, qm, base_usable);
+            let can_mid = !mid_in_flight
+                && mid_usable
+                && (st & ST_MID_BLOCKED) == 0
+                && v_mid > 0.0
+                && (!mid_full || v_mid > mid_replace_floor);
+            let mid_net_v = if can_mid {
+                if mid_full {
+                    v_mid - mid_replace_floor
+                } else {
+                    v_mid
+                }
+            } else {
+                -1.0
+            };
+            let mid_scale = if can_mid && mid_net_v > 0.0 {
+                if mid_full {
+                    (mid_net_v / v_mid).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                }
+            } else {
+                0.0
+            };
+            let g_mid_sel = if can_mid && mid_net_v > 0.0 {
+                mid_net_v * this.inv_mid_costs[i]
+            } else {
+                -1.0
+            };
+
+            // Action 3: `Unloaded / Base / Mid -> Hero` upgrade.
+            // Still images <= 512px skip Hero ONLY while their matching lower
+            // tier is resident/active OR still has free capacity and has not
+            // failed, restoring Hero fallback transparently whenever Mid/Base
+            // is disabled, full, or failed!
+            let hero_redundant = if (st & ST_HERO_REDUNDANT) != 0 {
+                if (st & ST_MID_REDUNDANT) != 0 {
+                    mid_usable
+                        && ((st
+                            & (ST_RESIDENT_BASE
+                                | ST_STAGED_BASE
+                                | ST_IN_FLIGHT_BASE
+                                | ST_CACHED_BASE))
+                            != 0
+                            || (base_usable && !base_full && (st & ST_BASE_FAILED) == 0))
+                } else {
+                    (st & (ST_RESIDENT_MID | ST_STAGED_MID | ST_IN_FLIGHT_MID)) != 0
+                        || (mid_usable && !mid_full && (st & ST_MID_FAILED) == 0)
+                }
+            } else {
+                false
+            };
             let excess = hero_committed_bytes
                 .saturating_add(this.hero_bytes[i] as usize)
                 .saturating_sub(hero_budget_bytes);
@@ -1660,12 +2337,23 @@ impl BillboardTierStore {
                     .get(idx)
                     .map(|&(_, max_victim_density)| max_victim_density * stay_mult)
             };
-            let g_hero = if let (true, true, Some(disp_floor)) =
-                (hero_allowed, (st & ST_HERO_FAILED) == 0, displacement_floor)
-            {
-                let effective_has_base = (st & ST_HAS_EFFECTIVE_BASE) != 0;
+            let g_hero_sel = if let (true, true, false, Some(disp_floor)) = (
+                hero_allowed,
+                (st & ST_HERO_FAILED) == 0,
+                hero_redundant,
+                displacement_floor,
+            ) {
                 let inv_vram_w = this.inv_hero_vram_weights[i];
-                let cand_density = hero_density_from_wq(w, qb, effective_has_base, inv_vram_w);
+                let cand_density = hero_density_from_wq(
+                    w,
+                    qb,
+                    qm,
+                    HeroFallbackTiers {
+                        has_base: effective_has_base,
+                        has_mid: effective_has_mid,
+                    },
+                    inv_vram_w,
+                );
                 let effective_shadow = if excess == 0 {
                     hero_shadow_price
                 } else {
@@ -1673,7 +2361,7 @@ impl BillboardTierStore {
                 };
                 if cand_density > disp_floor && cand_density > effective_shadow {
                     let net = (cand_density - effective_shadow) / inv_vram_w;
-                    net * this.inv_hero_costs[i]
+                    (net * this.inv_hero_costs[i]) * inv_motion_hero_penalty
                 } else {
                     -1.0
                 }
@@ -1681,22 +2369,53 @@ impl BillboardTierStore {
                 -1.0
             };
 
-            let base_ok = can_base && base_net_w > 0.0 && g_base_vs_hero.is_finite();
-            let hero_ok = g_hero.is_finite() && g_hero > 0.0;
-            if !base_ok && !hero_ok {
+            let base_ok = can_base && base_net_w > 0.0 && g_base_sel.is_finite();
+            let mid_ok = can_mid && mid_net_v > 0.0 && g_mid_sel.is_finite();
+            let hero_ok = g_hero_sel.is_finite() && g_hero_sel > 0.0;
+            if !base_ok && !mid_ok && !hero_ok {
                 return;
             }
-            let (best_tier, best_prio) = if hero_ok && (!base_ok || g_hero > g_base_vs_hero) {
-                vis.schedulable_hero += 1;
-                (BillboardTier::Hero, g_hero)
-            } else {
-                vis.schedulable_base += 1;
-                // Keep Base dispatch priority independent of `hero_ok` and `qb`
-                // so Base ordering stays strictly continuous and monotonic from
-                // the camera origin across the Hero-eligibility boundary while
-                // remaining calibrated against Hero priorities.
-                let prio = base_net_w * (BASE_DISPATCH_PRIORITY_WEIGHT * this.inv_base_costs[i]);
-                (BillboardTier::Base, prio)
+
+            // Within-point winner: argmax of marginal perceptual gain per CPU cost.
+            let mut best_tier = BillboardTier::Unloaded;
+            let mut best_sel = -1.0f32;
+            if base_ok && g_base_sel > best_sel {
+                best_tier = BillboardTier::Base;
+                best_sel = g_base_sel;
+            }
+            if mid_ok && g_mid_sel > best_sel {
+                best_tier = BillboardTier::Mid;
+                best_sel = g_mid_sel;
+            }
+            if hero_ok && g_hero_sel > best_sel {
+                best_tier = BillboardTier::Hero;
+            }
+
+            // Cross-point dispatch priority (strictly monotonic from camera origin).
+            let best_prio = match best_tier {
+                BillboardTier::Hero => {
+                    vis.schedulable_hero += 1;
+                    g_hero_sel
+                }
+                BillboardTier::Mid => {
+                    vis.schedulable_mid += 1;
+                    let base_deficit = if effective_has_base { 1.0 - qb } else { 1.0 };
+                    let mut prio = mid_scale
+                        * w
+                        * base_deficit
+                        * (ATLAS_DISPATCH_PRIORITY_WEIGHT * this.inv_mid_costs[i]);
+                    if !effective_has_base && base_ok {
+                        let base_prio =
+                            base_net_w * (ATLAS_DISPATCH_PRIORITY_WEIGHT * this.inv_base_costs[i]);
+                        prio = prio.max(base_prio);
+                    }
+                    prio
+                }
+                BillboardTier::Base => {
+                    vis.schedulable_base += 1;
+                    base_net_w * (ATLAS_DISPATCH_PRIORITY_WEIGHT * this.inv_base_costs[i])
+                }
+                BillboardTier::Unloaded => return,
             };
 
             if worker_slots > 0 {
@@ -1739,6 +2458,8 @@ impl BillboardTierStore {
                 ((vis.visible_billboards as f64 * scale_up).round() as usize).min(n);
             vis.visible_textured = ((vis.visible_textured as f64 * scale_up).round() as usize)
                 .min(vis.visible_billboards);
+            vis.visible_mid =
+                ((vis.visible_mid as f64 * scale_up).round() as usize).min(vis.visible_textured);
             vis.visible_hero =
                 ((vis.visible_hero as f64 * scale_up).round() as usize).min(vis.visible_textured);
 
@@ -1751,10 +2472,15 @@ impl BillboardTierStore {
         self.scratch_hero_residents = hero_residents;
         self.scratch_hero_steps = hero_steps;
 
-        let (schedulable_base_known, schedulable_hero_known) = if full_scan {
+        let (schedulable_base_known, schedulable_mid_known, schedulable_hero_known) = if full_scan {
             self.zero_base_streak = 0;
+            self.zero_mid_streak = 0;
             self.zero_hero_streak = 0;
-            (Some(vis.schedulable_base), Some(vis.schedulable_hero))
+            (
+                Some(vis.schedulable_base),
+                Some(vis.schedulable_mid),
+                Some(vis.schedulable_hero),
+            )
         } else {
             let num_blocks = n.div_ceil(RESERVOIR_BLOCK_SIZE);
             let full_cycle = num_blocks.div_ceil(RESERVOIR_BLOCKS_PER_FRAME.min(num_blocks).max(1));
@@ -1765,6 +2491,13 @@ impl BillboardTierStore {
                 self.zero_base_streak = self.zero_base_streak.saturating_add(1);
                 (self.zero_base_streak >= full_cycle).then_some(0)
             };
+            let mid_known = if vis.schedulable_mid > 0 {
+                self.zero_mid_streak = 0;
+                Some(vis.schedulable_mid)
+            } else {
+                self.zero_mid_streak = self.zero_mid_streak.saturating_add(1);
+                (self.zero_mid_streak >= full_cycle).then_some(0)
+            };
             let hero_known = if vis.schedulable_hero > 0 {
                 self.zero_hero_streak = 0;
                 Some(vis.schedulable_hero)
@@ -1772,35 +2505,65 @@ impl BillboardTierStore {
                 self.zero_hero_streak = self.zero_hero_streak.saturating_add(1);
                 (self.zero_hero_streak >= full_cycle).then_some(0)
             };
-            (base_known, hero_known)
+            (base_known, mid_known, hero_known)
         };
 
         FrameClassification {
             dispatches: top_dispatches,
             base_eviction_victim: min_base_slot.map(|(_, id)| id),
             #[cfg(test)]
+            base_replace_floor,
+            mid_eviction_victim: min_mid_slot.map(|(_, _, id)| id),
+            mid_replace_floor,
+            mid_eviction_victim_hidden_by_hero: min_mid_slot
+                .is_some_and(|(is_visible, _, _)| !is_visible),
+            #[cfg(test)]
             hero_shadow_price,
             visibility: vis,
             schedulable_base_known,
+            schedulable_mid_known,
             schedulable_hero_known,
         }
     }
 }
 
-/// Shared retention density calculation used identically by Pass 2 shadow
-/// pricing, dispatch admission, and external eviction checks so admission and
-/// eviction agree bit-for-bit (`to_bits()`).
+/// Shared 3-tier retention density calculation used identically by Pass 2a shadow
+/// pricing, Pass 2c dispatch admission, and external eviction checks so
+/// admission and eviction agree bit-for-bit (`to_bits()`).
 #[inline(always)]
-fn hero_density_from_wq(w: f32, qb: f32, effective_has_base: bool, inv_vram_w: f32) -> f32 {
+fn hero_density_from_wq(
+    w: f32,
+    qb: f32,
+    qm: f32,
+    fallback: HeroFallbackTiers,
+    inv_vram_w: f32,
+) -> f32 {
     if w <= 0.0 {
         return 0.0;
     }
-    let marginal = if effective_has_base {
-        w * (1.0 - qb)
+    let cur_q = if fallback.has_mid {
+        qm
+    } else if fallback.has_base {
+        qb
     } else {
-        w
+        0.0
     };
-    marginal * inv_vram_w
+    (w * (1.0 - cur_q)) * inv_vram_w
+}
+
+/// Base-independent Tier-1 Mid retention/admission value shared identically by
+/// Pass 2b-mid victim selection, Pass 2c admission, and arrival revalidation so
+/// landing a Base piggyback never alters `v_mid` or triggers self-eviction churn.
+#[inline(always)]
+pub(crate) fn mid_value_from_wq(w: f32, qb: f32, qm: f32, base_usable: bool) -> f32 {
+    if w <= 0.0 {
+        return 0.0;
+    }
+    if base_usable {
+        w * (qm - qb).max(0.0)
+    } else {
+        w * qm
+    }
 }
 
 /// Smooth rational Lorentzian perceptual quality of a 128px Tier-0 Base tile
@@ -1811,6 +2574,17 @@ fn hero_density_from_wq(w: f32, qb: f32, effective_has_base: bool, inv_vram_w: f
 pub fn base_perceptual_quality(screen_px: f32, tau_base_px: f32) -> f32 {
     let s = screen_px.max(0.0);
     let tau = tau_base_px.max(1.0);
+    let tau_sq = tau * tau;
+    tau_sq / (tau_sq + s * s)
+}
+
+/// Smooth rational Lorentzian perceptual quality of a 512px Tier-1 Mid tile
+/// at `screen_px`: `tau_mid^2 / (tau_mid^2 + s^2)`.
+#[cfg(test)]
+#[inline]
+pub fn mid_perceptual_quality(screen_px: f32, tau_mid_px: f32) -> f32 {
+    let s = screen_px.max(0.0);
+    let tau = tau_mid_px.max(1.0);
     let tau_sq = tau * tau;
     tau_sq / (tau_sq + s * s)
 }
@@ -1879,6 +2653,7 @@ fn eval_chunk8_core<const MOVING: bool, const BOUNDS: u8, const FMA: bool>(
     sm: &[f32; 8],
     out_w: &mut [f32; 8],
     out_qb: &mut [f32; 8],
+    out_qm: &mut [f32; 8],
     out_cam_s_sq: &mut [f32; 8],
     out_vis_mask: &mut [u8; 8],
 ) {
@@ -1899,6 +2674,7 @@ fn eval_chunk8_core<const MOVING: bool, const BOUNDS: u8, const FMA: bool>(
     let dist_b = pv.dist_b;
     let s0_sq = pv.s0_sq;
     let tau_sq = pv.tau_sq;
+    let tau_mid_sq = pv.tau_mid_sq;
     let bounds_param = pv.bounds_param;
 
     for k in 0..8 {
@@ -1990,7 +2766,13 @@ fn eval_chunk8_core<const MOVING: bool, const BOUNDS: u8, const FMA: bool>(
         let valid = !beyond && raw_w.is_finite() && raw_w > 0.0;
 
         out_w[k] = if valid { raw_w } else { 0.0 };
-        out_qb[k] = if valid { tau_sq / (tau_sq + s_sq) } else { 0.0 };
+        let qb = if valid { tau_sq / (tau_sq + s_sq) } else { 0.0 };
+        out_qb[k] = qb;
+        out_qm[k] = if valid {
+            (tau_mid_sq / (tau_mid_sq + s_sq)).max(qb)
+        } else {
+            0.0
+        };
         out_cam_s_sq[k] = cam_s_sq;
         let dot0_sq = dot0 * dot0;
         let in_cone = finite_d0
@@ -2014,6 +2796,7 @@ fn eval_range_core<const MOVING: bool, const BOUNDS: u8, const FMA: bool>(
     sm: &[f32],
     out_w: &mut [f32],
     out_qb: &mut [f32],
+    out_qm: &mut [f32],
     out_cam_s_sq: &mut [f32],
     out_vis_mask: &mut [u8],
 ) {
@@ -2029,6 +2812,7 @@ fn eval_range_core<const MOVING: bool, const BOUNDS: u8, const FMA: bool>(
             sm[base..base + 8].try_into().unwrap(),
             (&mut out_w[base..base + 8]).try_into().unwrap(),
             (&mut out_qb[base..base + 8]).try_into().unwrap(),
+            (&mut out_qm[base..base + 8]).try_into().unwrap(),
             (&mut out_cam_s_sq[base..base + 8]).try_into().unwrap(),
             (&mut out_vis_mask[base..base + 8]).try_into().unwrap(),
         );
@@ -2047,6 +2831,7 @@ unsafe fn eval_range_avx2_fma<const MOVING: bool, const BOUNDS: u8>(
     sm: &[f32],
     out_w: &mut [f32],
     out_qb: &mut [f32],
+    out_qm: &mut [f32],
     out_cam_s_sq: &mut [f32],
     out_vis_mask: &mut [u8],
 ) {
@@ -2059,6 +2844,7 @@ unsafe fn eval_range_avx2_fma<const MOVING: bool, const BOUNDS: u8>(
         sm,
         out_w,
         out_qb,
+        out_qm,
         out_cam_s_sq,
         out_vis_mask,
     );
@@ -2075,6 +2861,7 @@ fn eval_range_portable_dispatch(
     sm: &[f32],
     out_w: &mut [f32],
     out_qb: &mut [f32],
+    out_qm: &mut [f32],
     out_cam_s_sq: &mut [f32],
     out_vis_mask: &mut [u8],
 ) {
@@ -2088,6 +2875,7 @@ fn eval_range_portable_dispatch(
             sm,
             out_w,
             out_qb,
+            out_qm,
             out_cam_s_sq,
             out_vis_mask,
         ),
@@ -2100,6 +2888,7 @@ fn eval_range_portable_dispatch(
             sm,
             out_w,
             out_qb,
+            out_qm,
             out_cam_s_sq,
             out_vis_mask,
         ),
@@ -2112,6 +2901,7 @@ fn eval_range_portable_dispatch(
             sm,
             out_w,
             out_qb,
+            out_qm,
             out_cam_s_sq,
             out_vis_mask,
         ),
@@ -2124,6 +2914,7 @@ fn eval_range_portable_dispatch(
             sm,
             out_w,
             out_qb,
+            out_qm,
             out_cam_s_sq,
             out_vis_mask,
         ),
@@ -2136,6 +2927,7 @@ fn eval_range_portable_dispatch(
             sm,
             out_w,
             out_qb,
+            out_qm,
             out_cam_s_sq,
             out_vis_mask,
         ),
@@ -2148,6 +2940,7 @@ fn eval_range_portable_dispatch(
             sm,
             out_w,
             out_qb,
+            out_qm,
             out_cam_s_sq,
             out_vis_mask,
         ),
@@ -2165,6 +2958,7 @@ fn eval_range_dispatch(
     sm: &[f32],
     out_w: &mut [f32],
     out_qb: &mut [f32],
+    out_qm: &mut [f32],
     out_cam_s_sq: &mut [f32],
     out_vis_mask: &mut [u8],
 ) {
@@ -2184,6 +2978,7 @@ fn eval_range_dispatch(
                         sm,
                         out_w,
                         out_qb,
+                        out_qm,
                         out_cam_s_sq,
                         out_vis_mask,
                     ),
@@ -2196,6 +2991,7 @@ fn eval_range_dispatch(
                         sm,
                         out_w,
                         out_qb,
+                        out_qm,
                         out_cam_s_sq,
                         out_vis_mask,
                     ),
@@ -2208,6 +3004,7 @@ fn eval_range_dispatch(
                         sm,
                         out_w,
                         out_qb,
+                        out_qm,
                         out_cam_s_sq,
                         out_vis_mask,
                     ),
@@ -2220,6 +3017,7 @@ fn eval_range_dispatch(
                         sm,
                         out_w,
                         out_qb,
+                        out_qm,
                         out_cam_s_sq,
                         out_vis_mask,
                     ),
@@ -2232,6 +3030,7 @@ fn eval_range_dispatch(
                         sm,
                         out_w,
                         out_qb,
+                        out_qm,
                         out_cam_s_sq,
                         out_vis_mask,
                     ),
@@ -2244,6 +3043,7 @@ fn eval_range_dispatch(
                         sm,
                         out_w,
                         out_qb,
+                        out_qm,
                         out_cam_s_sq,
                         out_vis_mask,
                     ),
@@ -2261,6 +3061,7 @@ fn eval_range_dispatch(
         sm,
         out_w,
         out_qb,
+        out_qm,
         out_cam_s_sq,
         out_vis_mask,
     );
@@ -2278,6 +3079,7 @@ unsafe fn eval_chunk8_avx2_fma<const MOVING: bool, const BOUNDS: u8>(
     sm: &[f32; 8],
     out_w: &mut [f32; 8],
     out_qb: &mut [f32; 8],
+    out_qm: &mut [f32; 8],
     out_cam_s_sq: &mut [f32; 8],
     out_vis_mask: &mut [u8; 8],
 ) {
@@ -2290,6 +3092,7 @@ unsafe fn eval_chunk8_avx2_fma<const MOVING: bool, const BOUNDS: u8>(
         sm,
         out_w,
         out_qb,
+        out_qm,
         out_cam_s_sq,
         out_vis_mask,
     );
@@ -2306,6 +3109,7 @@ fn eval_chunk8_portable_dispatch(
     sm: &[f32; 8],
     out_w: &mut [f32; 8],
     out_qb: &mut [f32; 8],
+    out_qm: &mut [f32; 8],
     out_cam_s_sq: &mut [f32; 8],
     out_vis_mask: &mut [u8; 8],
 ) {
@@ -2319,6 +3123,7 @@ fn eval_chunk8_portable_dispatch(
             sm,
             out_w,
             out_qb,
+            out_qm,
             out_cam_s_sq,
             out_vis_mask,
         ),
@@ -2331,6 +3136,7 @@ fn eval_chunk8_portable_dispatch(
             sm,
             out_w,
             out_qb,
+            out_qm,
             out_cam_s_sq,
             out_vis_mask,
         ),
@@ -2343,6 +3149,7 @@ fn eval_chunk8_portable_dispatch(
             sm,
             out_w,
             out_qb,
+            out_qm,
             out_cam_s_sq,
             out_vis_mask,
         ),
@@ -2355,6 +3162,7 @@ fn eval_chunk8_portable_dispatch(
             sm,
             out_w,
             out_qb,
+            out_qm,
             out_cam_s_sq,
             out_vis_mask,
         ),
@@ -2367,6 +3175,7 @@ fn eval_chunk8_portable_dispatch(
             sm,
             out_w,
             out_qb,
+            out_qm,
             out_cam_s_sq,
             out_vis_mask,
         ),
@@ -2379,6 +3188,7 @@ fn eval_chunk8_portable_dispatch(
             sm,
             out_w,
             out_qb,
+            out_qm,
             out_cam_s_sq,
             out_vis_mask,
         ),
@@ -2396,6 +3206,7 @@ fn eval_chunk8_dispatch(
     sm: &[f32; 8],
     out_w: &mut [f32; 8],
     out_qb: &mut [f32; 8],
+    out_qm: &mut [f32; 8],
     out_cam_s_sq: &mut [f32; 8],
     out_vis_mask: &mut [u8; 8],
 ) {
@@ -2415,6 +3226,7 @@ fn eval_chunk8_dispatch(
                         sm,
                         out_w,
                         out_qb,
+                        out_qm,
                         out_cam_s_sq,
                         out_vis_mask,
                     ),
@@ -2427,6 +3239,7 @@ fn eval_chunk8_dispatch(
                         sm,
                         out_w,
                         out_qb,
+                        out_qm,
                         out_cam_s_sq,
                         out_vis_mask,
                     ),
@@ -2439,6 +3252,7 @@ fn eval_chunk8_dispatch(
                         sm,
                         out_w,
                         out_qb,
+                        out_qm,
                         out_cam_s_sq,
                         out_vis_mask,
                     ),
@@ -2451,6 +3265,7 @@ fn eval_chunk8_dispatch(
                         sm,
                         out_w,
                         out_qb,
+                        out_qm,
                         out_cam_s_sq,
                         out_vis_mask,
                     ),
@@ -2463,6 +3278,7 @@ fn eval_chunk8_dispatch(
                         sm,
                         out_w,
                         out_qb,
+                        out_qm,
                         out_cam_s_sq,
                         out_vis_mask,
                     ),
@@ -2475,6 +3291,7 @@ fn eval_chunk8_dispatch(
                         sm,
                         out_w,
                         out_qb,
+                        out_qm,
                         out_cam_s_sq,
                         out_vis_mask,
                     ),
@@ -2492,30 +3309,38 @@ fn eval_chunk8_dispatch(
         sm,
         out_w,
         out_qb,
+        out_qm,
         out_cam_s_sq,
         out_vis_mask,
     );
 }
 
-/// Frozen live visibility telemetry metric (`s^1.25` perceptual weight and
-/// `(1 + (s/128)^2)^-½` Base quality), invoked ONLY for lanes that already
-/// passed the zero-`sqrt` visibility gate so invisible points pay zero `sqrt`.
+/// Live visibility telemetry metric (`s^1.25` perceptual weight and
+/// `(1 + (s/512)^2)^-½` Mid / `(1 + (s/128)^2)^-½` Base quality), invoked ONLY
+/// for lanes that already passed the zero-`sqrt` visibility gate so invisible
+/// points pay zero `sqrt`.
 #[inline]
 fn accumulate_visible_metrics(cam_s_sq: f32, state_bits: u32, vis: &mut FrameVisibilitySummary) {
     vis.visible_billboards += 1;
     let has_hero = (state_bits & ST_RESIDENT_HERO) != 0;
+    let has_mid = (state_bits & ST_RESIDENT_MID) != 0;
     let has_base = (state_bits & ST_RESIDENT_BASE) != 0;
-    if has_hero || has_base {
+    if has_hero || has_mid || has_base {
         vis.visible_textured += 1;
     }
     if has_hero {
         vis.visible_hero += 1;
+    } else if has_mid {
+        vis.visible_mid += 1;
     }
     let cam_spx = cam_s_sq.sqrt();
     let s_clamped = cam_spx.min(500.0);
     let weight = f64::from(s_clamped * s_clamped.sqrt().sqrt());
     let q_eff = if has_hero {
         1.0
+    } else if has_mid {
+        let u_sq = cam_s_sq * (1.0 / (512.0 * 512.0));
+        f64::from(1.0 / (1.0 + u_sq).sqrt())
     } else if has_base {
         let u_sq = cam_s_sq * (1.0 / (128.0 * 128.0));
         f64::from(1.0 / (1.0 + u_sq).sqrt())
@@ -2528,15 +3353,36 @@ fn accumulate_visible_metrics(cam_s_sq: f32, state_bits: u32, vis: &mut FrameVis
 
 /// Mechanical anti-drift consistency audit verifying bit-for-bit agreement
 /// between [`BillboardTierStore`] and the physical owners
-/// (`ImageLoadingState`, `BaseBillboardAtlas`, `BaseTileLoader`).
-#[cfg(any(test, debug_assertions))]
+/// (`ImageLoadingState`, `BaseBillboardAtlas`, `BaseTileLoader`,
+/// `MidTileLoader`, `PointCloud`).
+#[cfg(test)]
 pub(crate) fn audit_state_consistency(
     store: &BillboardTierStore,
     loading: &crate::image_loading::ImageLoadingState,
     atlas: &crate::base_atlas::BaseBillboardAtlas,
     loader: Option<&crate::base_tile_loader::BaseTileLoader>,
 ) {
+    audit_state_consistency_full(store, loading, atlas, loader, None, None, true);
+}
+
+/// Full 3-tier + visibility mutual-exclusion consistency audit across Base,
+/// Mid, Hero, and `PointCloud`.
+#[cfg(any(test, debug_assertions))]
+pub(crate) fn audit_state_consistency_full(
+    store: &BillboardTierStore,
+    loading: &crate::image_loading::ImageLoadingState,
+    atlas: &crate::base_atlas::BaseBillboardAtlas,
+    loader: Option<&crate::base_tile_loader::BaseTileLoader>,
+    mid_loader: Option<&crate::mid_tile_loader::MidTileLoader>,
+    cloud: Option<&crate::point_cloud::PointCloud>,
+    atlas_pipeline_ready: bool,
+) {
+    if atlas.is_active() {
+        atlas.verify_alpha_invariants();
+    }
+
     // 1. Every slot in `store` must agree bit-for-bit with physical owners.
+    let mut expected_mid_slots = HashSet::new();
     let mut expected_hero_slots = HashSet::new();
     let mut expected_revised_slots = HashSet::new();
     for (slot_idx, &image_id) in store.image_ids.iter().enumerate() {
@@ -2546,6 +3392,11 @@ pub(crate) fn audit_state_consistency(
             Some(slot_idx as u32),
             "id_to_slot mismatch for image {image_id}"
         );
+        assert_eq!(
+            st & ST_CACHED_MID,
+            0,
+            "ST_CACHED_MID is reserved/unused (Mid is VRAM-only) but was set for image {image_id}"
+        );
 
         let store_has_base = (st & ST_RESIDENT_BASE) != 0;
         let atlas_has_base = atlas.is_active() && atlas.has_tile(image_id);
@@ -2553,6 +3404,17 @@ pub(crate) fn audit_state_consistency(
             store_has_base, atlas_has_base,
             "ST_RESIDENT_BASE drift for image {image_id}: store={store_has_base} atlas={atlas_has_base}"
         );
+
+        let store_has_mid = (st & ST_RESIDENT_MID) != 0;
+        let atlas_has_mid = atlas.is_active() && atlas.has_mid_tile(image_id);
+        assert_eq!(
+            store_has_mid, atlas_has_mid,
+            "ST_RESIDENT_MID drift for image {image_id}: store={store_has_mid} atlas={atlas_has_mid}"
+        );
+        if store_has_mid {
+            expected_mid_slots.insert(slot_idx as u32);
+        }
+
         if atlas.is_active() {
             assert!(
                 atlas.visual_hash_of(image_id).is_some(),
@@ -2646,10 +3508,86 @@ pub(crate) fn audit_state_consistency(
                 );
             }
         }
+
+        if let Some(mid_loader) = mid_loader {
+            let store_mid_in_flight = (st & ST_IN_FLIGHT_MID) != 0;
+            let loader_mid_in_flight = mid_loader.is_in_flight(image_id);
+            assert_eq!(
+                store_mid_in_flight, loader_mid_in_flight,
+                "ST_IN_FLIGHT_MID drift for image {image_id}: store={store_mid_in_flight} mid_loader={loader_mid_in_flight}"
+            );
+
+            let store_mid_staged = (st & ST_STAGED_MID) != 0;
+            let loader_mid_staged = mid_loader.staged_queue_contains(image_id);
+            assert_eq!(
+                store_mid_staged, loader_mid_staged,
+                "ST_STAGED_MID drift for image {image_id}: store={store_mid_staged} mid_loader={loader_mid_staged}"
+            );
+
+            if (st & ST_MID_FAILED) != 0 {
+                assert!(
+                    !atlas_has_mid,
+                    "ST_MID_FAILED set while Mid tile is resident for image {image_id}"
+                );
+                assert!(
+                    !mid_loader.is_tracked(image_id),
+                    "ST_MID_FAILED set while Mid loader still tracks image {image_id}"
+                );
+            }
+        }
+
+        // Exact visibility mutual exclusion across PointCloud, unified
+        // Base/Mid atlas, and Hero: zero Z-fighting and zero black-hole frames.
+        if let Some(cloud) = cloud {
+            if cloud.contains_point(image_id) {
+                let pc_vis = cloud.is_point_visible(image_id);
+                let pc_withheld = cloud.is_point_withheld(image_id);
+                let hero_vis = loading_has_hero;
+                let atlas_vis = atlas.is_active() && atlas.is_tile_visible_on_base(image_id);
+                assert!(
+                    !(hero_vis && atlas_vis),
+                    "Z-fighting: both Hero and Base/Mid atlas visible for image {image_id}"
+                );
+                assert!(
+                    !(hero_vis && pc_vis),
+                    "Double-draw: both Hero and PointCloud visible for image {image_id}"
+                );
+                if atlas_pipeline_ready {
+                    let active_renderers =
+                        usize::from(pc_vis) + usize::from(atlas_vis) + usize::from(hero_vis);
+                    assert!(
+                        active_renderers <= 1,
+                        "Multiple renderers active ({active_renderers}: pc={pc_vis}, atlas={atlas_vis}, hero={hero_vis}) for image {image_id}"
+                    );
+                    if !pc_withheld {
+                        assert_eq!(
+                            active_renderers, 1,
+                            "Black-hole frame: zero renderers active (pc={pc_vis}, atlas={atlas_vis}, hero={hero_vis}) for non-withheld image {image_id}"
+                        );
+                    }
+                } else if !pc_withheld && !hero_vis {
+                    assert!(
+                        pc_vis,
+                        "PointCloud fallback must stay visible while atlas pipeline is not ready for image {image_id}"
+                    );
+                }
+            }
+        }
     }
 
-    // 2. Dense sparse lists `hero_slots` and `revised_slots` have exact
-    //    membership and zero duplicates, and O(1) revised count agrees.
+    // 2. Dense sparse lists `mid_slots`, `hero_slots`, and `revised_slots` have
+    //    exact membership and zero duplicates, and O(1) revised count agrees.
+    let actual_mid_slots: HashSet<u32> = store.mid_slots.iter().copied().collect();
+    assert_eq!(
+        store.mid_slots.len(),
+        actual_mid_slots.len(),
+        "duplicate entries in mid_slots"
+    );
+    assert_eq!(
+        actual_mid_slots, expected_mid_slots,
+        "mid_slots mismatch against ST_RESIDENT_MID"
+    );
+
     let actual_hero_slots: HashSet<u32> = store.hero_slots.iter().copied().collect();
     assert_eq!(
         store.hero_slots.len(),
@@ -2678,7 +3616,7 @@ pub(crate) fn audit_state_consistency(
     );
 
     // 3. No physical owner holds a resident/staged/in-flight ID missing from
-    //    `store`, and `staged_tiles` contains zero duplicate IDs.
+    //    `store`, and staged queues contain zero duplicate IDs.
     for id in loading.loaded_ids() {
         assert!(
             store.contains(id),
@@ -2694,6 +3632,16 @@ pub(crate) fn audit_state_consistency(
             assert!(
                 store.is_resident_base(id),
                 "resident Base tile {id} missing ST_RESIDENT_BASE"
+            );
+        }
+        for id in atlas.resident_mid_tile_ids() {
+            assert!(
+                store.contains(id),
+                "resident Mid tile {id} missing from BillboardTierStore"
+            );
+            assert!(
+                store.is_resident_mid(id),
+                "resident Mid tile {id} missing ST_RESIDENT_MID"
             );
         }
     }
@@ -2724,22 +3672,64 @@ pub(crate) fn audit_state_consistency(
             );
         }
     }
+    if let Some(mid_loader) = mid_loader {
+        let mut seen_staged = HashSet::new();
+        for id in mid_loader.staged_queue_ids() {
+            assert!(
+                seen_staged.insert(id),
+                "duplicate staged Mid tile {id} in staged_tiles"
+            );
+            assert!(
+                store.contains(id),
+                "orphan staged Mid tile {id} missing from BillboardTierStore"
+            );
+            assert!(
+                store.is_staged_mid(id),
+                "staged Mid tile {id} missing ST_STAGED_MID"
+            );
+        }
+        for id in mid_loader.in_flight_ids() {
+            assert!(
+                store.contains(id),
+                "in-flight Mid tile {id} missing from BillboardTierStore"
+            );
+            assert!(
+                store.is_mid_in_flight(id),
+                "in-flight Mid tile {id} missing ST_IN_FLIGHT_MID"
+            );
+        }
+    }
 }
 
 /// Periodic debug-build consistency check wired into the live billboard frame
 /// chain so any drift between `BillboardTierStore` and its physical owners is
 /// caught immediately during interactive debug runs with zero release overhead.
 #[cfg(debug_assertions)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn debug_audit_tier_store(
     mut frame: Local<u32>,
     store: Res<BillboardTierStore>,
     loading: Res<crate::image_loading::ImageLoadingState>,
     atlas: Res<crate::base_atlas::BaseBillboardAtlas>,
     loader: Option<Res<crate::base_tile_loader::BaseTileLoader>>,
+    mid_loader: Option<Res<crate::mid_tile_loader::MidTileLoader>>,
+    cloud: Option<Res<crate::point_cloud::PointCloud>>,
+    hero_readiness: Option<Res<crate::image_loading::HeroSurfaceReadinessBridge>>,
 ) {
     *frame = frame.wrapping_add(1);
     if (*frame % 120) == 0 && !store.is_empty() {
-        audit_state_consistency(&store, &loading, &atlas, loader.as_deref());
+        let atlas_ready = hero_readiness
+            .as_deref()
+            .is_none_or(crate::image_loading::HeroSurfaceReadinessBridge::atlas_pipeline_ready);
+        audit_state_consistency_full(
+            &store,
+            &loading,
+            &atlas,
+            loader.as_deref(),
+            mid_loader.as_deref(),
+            cloud.as_deref(),
+            atlas_ready,
+        );
     }
 }
 
@@ -2752,6 +3742,46 @@ fn sigmoid(x: f32) -> f32 {
     } else {
         1.0 / (1.0 + (-x).exp())
     }
+}
+
+#[inline]
+fn point_static_flags(point: &BillboardPoint) -> u32 {
+    let mut st = 0u32;
+    if point.status == PointStatus::Generating {
+        st |= ST_GENERATING;
+    }
+    let known_max_side = point
+        .source_size
+        .filter(|s| s.x > 0 && s.y > 0)
+        .map(|s| s.x.max(s.y));
+    if point.tile.is_some() || known_max_side.is_some_and(|side| side <= BASE_TILE_SIDE) {
+        st |= ST_MID_REDUNDANT;
+    }
+    if !point.is_video
+        && point.tile.is_none()
+        && point.status == PointStatus::Ready
+        && known_max_side.is_some_and(|side| side <= MID_TILE_SIDE)
+    {
+        st |= ST_HERO_REDUNDANT;
+    }
+    st
+}
+
+/// Order-independent content hash of `reserved_hero_ids` so swapping which IDs
+/// are reserved invalidates `zero_hero_streak` even when `.len()` is unchanged.
+#[inline]
+fn hash_reserved_ids(ids: &HashSet<usize>) -> u64 {
+    let mut xor_acc = 0u64;
+    let mut sum_acc = 0u64;
+    for &id in ids {
+        let mut z = (id as u64).wrapping_add(0x9e37_79b9_7f4a_7c15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        xor_acc ^= z;
+        sum_acc = sum_acc.wrapping_add(z);
+    }
+    xor_acc.rotate_left(17) ^ sum_acc ^ (ids.len() as u64).wrapping_mul(0x517c_c1b7_2722_0a95)
 }
 
 #[inline]
@@ -2888,6 +3918,7 @@ mod tests {
             focal_length_px: 1200.0,
             billboard_world_size: 4.68,
             hovered_image_id: hovered,
+            motion_rate: 0.0,
         }
     }
 
@@ -3176,6 +4207,7 @@ mod tests {
             focal_length_px: 1200.0,
             billboard_world_size: 4.68,
             hovered_image_id: Some(3),
+            motion_rate: 0.0,
         };
         let bytes = 8 * 1024 * 1024;
         let points: Vec<BillboardPoint> = (0..17usize)
@@ -3204,20 +4236,25 @@ mod tests {
 
         let pv = PreparedView::from_view(&view, &store.params, Some(3));
         for i in 0..17 {
-            let has_base = store.effective_has_base_for_id(i);
+            let fallback = HeroFallbackTiers {
+                has_base: store.effective_has_base_for_id(i),
+                has_mid: store.is_resident_mid(i),
+            };
             let pass1_density = hero_density_from_wq(
                 store.frame_w[i],
                 store.frame_qb[i],
-                has_base,
+                store.frame_qm[i],
+                fallback,
                 store.inv_hero_vram_weights[i],
             );
-            let cached_density = store.hero_retention_density_for_id(i, &view, has_base);
+            let cached_density = store.hero_retention_density_for_id_tiered(i, &view, fallback);
             // Force out-of-frame single-slot re-evaluation via the exact same kernel.
-            let (single_w, single_qb) = store.eval_slot_exact(i, &pv);
+            let (single_w, single_qb, single_qm) = store.eval_slot_exact(i, &pv);
             let single_density = hero_density_from_wq(
                 single_w,
                 single_qb,
-                has_base,
+                single_qm,
+                fallback,
                 store.inv_hero_vram_weights[i],
             );
             assert_eq!(
@@ -3265,6 +4302,7 @@ mod tests {
                     focal_length_px: 1200.0,
                     billboard_world_size: 4.68,
                     hovered_image_id: None,
+                    motion_rate: 0.0,
                 };
                 for len in 0..=17usize {
                     let points: Vec<BillboardPoint> = (0..len)
@@ -3286,7 +4324,7 @@ mod tests {
                     let mut vis = FrameVisibilitySummary::default();
                     store.eval_contiguous_range(0, len, &pv, 1, true, &mut vis);
                     for i in 0..len {
-                        let (sw, sqb) = store.eval_slot_exact(i, &pv);
+                        let (sw, sqb, sqm) = store.eval_slot_exact(i, &pv);
                         assert_eq!(
                             store.frame_w[i].to_bits(),
                             sw.to_bits(),
@@ -3296,6 +4334,11 @@ mod tests {
                             store.frame_qb[i].to_bits(),
                             sqb.to_bits(),
                             "len={len} slot={i} moving={moving}: qb bit mismatch"
+                        );
+                        assert_eq!(
+                            store.frame_qm[i].to_bits(),
+                            sqm.to_bits(),
+                            "len={len} slot={i} moving={moving}: qm bit mismatch"
                         );
                     }
                     // Also verify portable fallback stays within tight ULP tolerance
@@ -3313,10 +4356,12 @@ mod tests {
                         sm[0] = store.score_mults[i];
                         let mut pw = [0.0f32; 8];
                         let mut pqb = [0.0f32; 8];
+                        let mut pqm = [0.0f32; 8];
                         let mut pcs = [0.0f32; 8];
                         let mut pvis = [0u8; 8];
                         eval_chunk8_portable_dispatch(
-                            &pv, &px, &py, &pz, &sc, &sm, &mut pw, &mut pqb, &mut pcs, &mut pvis,
+                            &pv, &px, &py, &pz, &sc, &sm, &mut pw, &mut pqb, &mut pqm, &mut pcs,
+                            &mut pvis,
                         );
                         let rel =
                             (store.frame_w[i] - pw[0]).abs() / store.frame_w[i].abs().max(1e-6);
@@ -3407,6 +4452,7 @@ mod tests {
                 focal_length_px,
                 billboard_world_size: 4.68,
                 hovered_image_id: None,
+                motion_rate: 0.0,
             };
             let mut store = BillboardTierStore::default();
             store.rebuild_for_points(&points, false, |_| 4 * 1024 * 1024);
@@ -3509,7 +4555,7 @@ mod tests {
                     reach.to_bits()
                 );
                 let pv = PreparedView::from_view(&view, &store.params, None);
-                let (slot_w, _) = store.eval_slot_exact(0, &pv);
+                let (slot_w, _, _) = store.eval_slot_exact(0, &pv);
                 assert_eq!(
                     slot_w == 0.0,
                     expected_beyond,
@@ -3580,6 +4626,7 @@ mod tests {
             focal_length_px: 5000.0,
             billboard_world_size: 4.68,
             hovered_image_id: None,
+            motion_rate: 0.0,
         };
         let mut huge_valid = test_point(10, Vec3::new(0.0, 0.0, -1e15), 1024);
         huge_valid.scale = 1e15;
@@ -3603,6 +4650,7 @@ mod tests {
         for portable in [false, true] {
             let mut out_w = [0.0f32; 8];
             let mut out_qb = [0.0f32; 8];
+            let mut out_qm = [0.0f32; 8];
             let mut out_cam_s_sq = [0.0f32; 8];
             let mut out_vis = [0u8; 8];
             if portable {
@@ -3615,6 +4663,7 @@ mod tests {
                     &sm,
                     &mut out_w,
                     &mut out_qb,
+                    &mut out_qm,
                     &mut out_cam_s_sq,
                     &mut out_vis,
                 );
@@ -3628,6 +4677,7 @@ mod tests {
                     &sm,
                     &mut out_w,
                     &mut out_qb,
+                    &mut out_qm,
                     &mut out_cam_s_sq,
                     &mut out_vis,
                 );
@@ -3660,6 +4710,7 @@ mod tests {
         for portable in [false, true] {
             let mut out_w = [0.0f32; 8];
             let mut out_qb = [0.0f32; 8];
+            let mut out_qm = [0.0f32; 8];
             let mut out_cam_s_sq = [0.0f32; 8];
             let mut out_vis = [0u8; 8];
             if portable {
@@ -3672,6 +4723,7 @@ mod tests {
                     &sm,
                     &mut out_w,
                     &mut out_qb,
+                    &mut out_qm,
                     &mut out_cam_s_sq,
                     &mut out_vis,
                 );
@@ -3685,6 +4737,7 @@ mod tests {
                     &sm,
                     &mut out_w,
                     &mut out_qb,
+                    &mut out_qm,
                     &mut out_cam_s_sq,
                     &mut out_vis,
                 );
@@ -3948,6 +5001,7 @@ mod tests {
             focal_length_px: 100_000.0,
             billboard_world_size: 4.68,
             hovered_image_id: None,
+            motion_rate: 0.0,
         };
         let points = vec![
             test_point(1, Vec3::new(0.0, 0.0, -100.0), 1024),
@@ -4019,6 +5073,7 @@ mod tests {
                         focal_length_px: 1200.0,
                         billboard_world_size: 4.68,
                         hovered_image_id: Some(42),
+                        motion_rate: 0.0,
                     };
                     let reserved = HashSet::new();
                     // Warm up caches.
@@ -4085,5 +5140,571 @@ mod tests {
                 (exact - approx).abs()
             );
         }
+    }
+
+    #[test]
+    fn three_tier_lorentzian_strict_monotonicity_and_calibrated_break_evens() {
+        let p = TierClassifierParams::default();
+        for s in [1.0f32, 32.0, 128.0, 225.0, 400.0, 800.0, 1500.0, 4000.0] {
+            let qb = base_perceptual_quality(s, p.tau_base_px);
+            let qm = mid_perceptual_quality(s, p.tau_mid_px);
+            assert!(
+                0.0 < qb && qb < qm && qm < 1.0,
+                "at s={s}px expected 0 < qb < qm < 1, got qb={qb}, qm={qm}"
+            );
+        }
+        assert!((base_perceptual_quality(p.tau_base_px, p.tau_base_px) - 0.5).abs() < 1e-6);
+        assert!((mid_perceptual_quality(p.tau_mid_px, p.tau_mid_px) - 0.5).abs() < 1e-6);
+
+        let store = BillboardTierStore::default();
+        let mut mid_to_hero_be = Vec::new();
+        for mp in [1.0f32, 4.0, 12.0, 24.0] {
+            let inv_b = store.compute_inv_base_cost(mp);
+            let inv_m = store.compute_inv_mid_cost(mp);
+            let inv_h = store.compute_inv_hero_cost(mp);
+            assert!(inv_b > inv_m && inv_m > inv_h);
+            let mut be_unloaded_base_vs_mid = None;
+            let mut be_base_mid_vs_hero = None;
+            for s_int in 10..=2500 {
+                let s = s_int as f32;
+                let qb = base_perceptual_quality(s, p.tau_base_px);
+                let qm = mid_perceptual_quality(s, p.tau_mid_px);
+                let g_base = qb * inv_b;
+                let g_mid = (qm - qb) * inv_m;
+                let g_hero_from_base = (1.0 - qb) * inv_h;
+                if be_unloaded_base_vs_mid.is_none() && g_mid > g_base {
+                    be_unloaded_base_vs_mid = Some(s);
+                }
+                if be_base_mid_vs_hero.is_none() && g_hero_from_base > g_mid {
+                    be_base_mid_vs_hero = Some(s);
+                }
+            }
+            let be_u_bm = be_unloaded_base_vs_mid.expect("Base vs Mid crossover exists");
+            let be_bm_h = be_base_mid_vs_hero.expect("Base->Mid vs Base->Hero crossover exists");
+            assert!(
+                be_u_bm > 150.0 && be_u_bm < 600.0,
+                "mp={mp}: unloaded Base->Mid crossover {be_u_bm}px out of calibrated range"
+            );
+            assert!(
+                be_bm_h > 300.0 && be_bm_h < 1800.0,
+                "mp={mp}: Base->Mid vs Base->Hero crossover {be_bm_h}px out of calibrated range"
+            );
+            mid_to_hero_be.push(be_bm_h);
+        }
+        assert!(mid_to_hero_be[0] < mid_to_hero_be[1]);
+        assert!(mid_to_hero_be[1] < mid_to_hero_be[2]);
+        assert!(mid_to_hero_be[2] < mid_to_hero_be[3]);
+    }
+
+    #[test]
+    fn three_tier_zero_ulp_parity_for_hero_and_mid_and_zero_base_piggyback_churn() {
+        let bounds = ViewBounds::default();
+        let view = test_view(&bounds, Some(2));
+        let points: Vec<BillboardPoint> = (0..18)
+            .map(|i| {
+                test_point(
+                    i,
+                    Vec3::new((i as f32 - 8.0) * 2.5, 0.0, -(5.0 + i as f32 * 4.5)),
+                    2048,
+                )
+            })
+            .collect();
+        let bytes = 4 * 1024 * 1024usize;
+        let mut store = BillboardTierStore::default();
+        store.rebuild_for_points(&points, false, |_| bytes);
+        for i in 0..18 {
+            if i % 2 == 0 {
+                store.set_resident_base(i, true);
+            }
+            if i % 3 == 0 {
+                store.set_resident_mid(i, true);
+            }
+        }
+        store.set_resident_hero(0, true, Some(bytes));
+        store.set_resident_hero(1, true, Some(bytes));
+
+        let out = store.classify_frame_tiered(
+            &view,
+            2 * bytes,
+            2 * bytes,
+            &HashSet::new(),
+            true,
+            10_000,
+            9,
+            true,
+            6,
+            6,
+            8,
+        );
+        assert_eq!(out.mid_eviction_victim, Some(0));
+        assert_eq!(out.mid_replace_floor, 0.0);
+        assert!(out.mid_eviction_victim_hidden_by_hero);
+        let eval_victim = store.evaluate_mid_victim(&view, true, None);
+        assert_eq!(eval_victim, Some((0, 0.0, true)));
+
+        store.set_resident_hero(0, false, Some(bytes));
+        let out2 = store.classify_frame_tiered(
+            &view,
+            2 * bytes,
+            bytes,
+            &HashSet::new(),
+            true,
+            10_000,
+            9,
+            true,
+            6,
+            6,
+            8,
+        );
+        let eval_victim2 = store
+            .evaluate_mid_victim(&view, true, None)
+            .expect("visible mid victim");
+        assert_eq!(out2.mid_eviction_victim, Some(eval_victim2.0));
+        assert_eq!(out2.mid_replace_floor.to_bits(), eval_victim2.1.to_bits());
+        assert_eq!(out2.mid_eviction_victim_hidden_by_hero, eval_victim2.2);
+
+        let pv = PreparedView::from_view(&view, &store.params, Some(2));
+        for i in 0..18 {
+            let fallback = HeroFallbackTiers {
+                has_base: store.effective_has_base_for_id(i),
+                has_mid: store.is_resident_mid(i),
+            };
+            let p1_hero = hero_density_from_wq(
+                store.frame_w[i],
+                store.frame_qb[i],
+                store.frame_qm[i],
+                fallback,
+                store.inv_hero_vram_weights[i],
+            );
+            let ext_hero = store.hero_retention_density_for_id_tiered(i, &view, fallback);
+            assert_eq!(p1_hero.to_bits(), ext_hero.to_bits());
+
+            let p1_mid =
+                mid_value_from_wq(store.frame_w[i], store.frame_qb[i], store.frame_qm[i], true);
+            let ext_mid = store.mid_value_for_id(i, &view, true);
+            let (sw, sqb, sqm) = store.eval_slot_exact(i, &pv);
+            let single_mid = mid_value_from_wq(sw, sqb, sqm, true);
+            assert_eq!(p1_mid.to_bits(), ext_mid.to_bits());
+            assert_eq!(p1_mid.to_bits(), single_mid.to_bits());
+        }
+
+        // Landing a Base piggyback on a Mid-resident point must NOT change v_mid by even 1 ULP.
+        let v_mid_before = store.mid_value_for_id(3, &view, true);
+        assert!(!store.is_resident_base(3));
+        store.set_resident_base(3, true);
+        let v_mid_after = store.mid_value_for_id(3, &view, true);
+        assert_eq!(
+            v_mid_before.to_bits(),
+            v_mid_after.to_bits(),
+            "landing a Base piggyback must not change v_mid (zero self-eviction churn)"
+        );
+    }
+
+    #[test]
+    fn mid_only_and_untextured_mid_monotonicity_and_hovered_hero_preempts_in_flight_mid() {
+        let bounds = ViewBounds::default();
+        let view = test_view(&bounds, None);
+        let pts = vec![
+            test_point(1, Vec3::ZERO, 2048),
+            test_point(2, Vec3::new(0.0, 0.0, -4.0), 2048),
+            test_point(3, Vec3::new(0.0, 0.0, -40.0), 2048),
+        ];
+        let mut store = BillboardTierStore::default();
+        store.rebuild_for_points(&pts, false, |_| 4 * 1024 * 1024);
+        for id in [1, 2, 3] {
+            store.set_resident_base(id, true);
+        }
+        let out = store.classify_frame_tiered(
+            &view,
+            0,
+            0,
+            &HashSet::new(),
+            true,
+            10_000,
+            3,
+            true,
+            1024,
+            0,
+            8,
+        );
+        let ids: Vec<usize> = out.dispatches.iter().map(|d| d.image_id).collect();
+        assert_eq!(ids, vec![1, 2, 3]);
+        assert!(out.dispatches.iter().all(|d| d.tier == BillboardTier::Mid));
+        assert!(out.dispatches[0].priority > out.dispatches[1].priority);
+        assert!(out.dispatches[1].priority > out.dispatches[2].priority);
+
+        let pts_untex = vec![
+            test_point(10, Vec3::new(0.0, 0.0, -18.0), 2048),
+            test_point(11, Vec3::new(0.0, 0.0, -80.0), 2048),
+        ];
+        store.rebuild_for_points(&pts_untex, false, |_| 4 * 1024 * 1024);
+        let out_untex = store.classify_frame_tiered(
+            &view,
+            0,
+            0,
+            &HashSet::new(),
+            true,
+            10_000,
+            0,
+            true,
+            1024,
+            0,
+            8,
+        );
+        assert_eq!(out_untex.dispatches[0].image_id, 10);
+        assert_eq!(out_untex.dispatches[0].tier, BillboardTier::Mid);
+        assert_eq!(out_untex.dispatches[1].image_id, 11);
+        assert_eq!(out_untex.dispatches[1].tier, BillboardTier::Base);
+
+        let pts_hover = vec![
+            test_point(20, Vec3::new(0.0, 0.0, -12.0), 2048),
+            test_point(21, Vec3::new(0.0, 0.0, -12.0), 2048),
+            test_point(22, Vec3::new(0.0, 0.0, -15.0), 2048),
+        ];
+        store.rebuild_for_points(&pts_hover, false, |_| 4 * 1024 * 1024);
+        store.set_mid_in_flight(20, true);
+        store.set_mid_in_flight(21, true);
+        store.set_staged_mid(22, true);
+        let hover_view = test_view(&bounds, Some(20));
+        let out_hover = store.classify_frame_tiered(
+            &hover_view,
+            512 * 1024 * 1024,
+            0,
+            &HashSet::new(),
+            true,
+            10_000,
+            0,
+            true,
+            1024,
+            0,
+            8,
+        );
+        assert!(
+            out_hover
+                .dispatches
+                .iter()
+                .any(|d| d.image_id == 20 && d.tier == BillboardTier::Hero),
+            "hovered Hero must preempt ST_IN_FLIGHT_MID"
+        );
+        assert!(
+            !out_hover.dispatches.iter().any(|d| d.image_id == 21),
+            "non-hovered point with ST_IN_FLIGHT_MID must remain blocked"
+        );
+        assert!(
+            !out_hover
+                .dispatches
+                .iter()
+                .any(|d| d.image_id == 22 && d.tier == BillboardTier::Mid),
+            "ST_STAGED_MID must block duplicate Mid dispatch"
+        );
+        assert!(
+            out_hover
+                .dispatches
+                .iter()
+                .any(|d| d.image_id == 22 && d.tier == BillboardTier::Hero),
+            "ST_STAGED_MID must NOT suppress Hero dispatch"
+        );
+    }
+
+    #[test]
+    fn source_size_redundancy_rules_and_mid_disable_restores_hero_eligibility() {
+        let bounds = ViewBounds::default();
+        let view = test_view(&bounds, None);
+
+        let small_still_512 = test_point(1, Vec3::new(0.0, 0.0, -6.0), 512);
+        let tiny_still_128 = test_point(2, Vec3::new(0.0, 0.0, -6.0), 128);
+        let mut small_video = test_point(3, Vec3::new(0.0, 0.0, -6.0), 480);
+        small_video.is_video = true;
+        let mut unknown_size = test_point(4, Vec3::new(0.0, 0.0, -6.0), 1024);
+        unknown_size.source_size = None;
+        let mut tile_face = test_point(5, Vec3::new(0.0, 0.0, -6.0), 256);
+        tile_face.tile = Some(crate::kind_tile::TileFace::StatusCard(
+            crate::kind_tile::StatusCardFace::new(
+                crate::kind_tile::StatusCardKind::Queued,
+                "",
+                None,
+            ),
+        ));
+
+        let points = vec![
+            small_still_512,
+            tiny_still_128,
+            small_video,
+            unknown_size,
+            tile_face,
+        ];
+        let mut store = BillboardTierStore::default();
+        store.rebuild_for_points(&points, false, |_| 4 * 1024 * 1024);
+        for id in 1..=5 {
+            store.set_resident_base(id, true);
+        }
+
+        assert!(!store.is_mid_redundant(1));
+        assert!(store.is_mid_redundant(2), "<=128px still is Mid-redundant");
+        assert!(!store.is_mid_redundant(3), "video is not Mid-redundant");
+        assert!(
+            !store.is_mid_redundant(4),
+            "unknown size is never redundant"
+        );
+        assert!(
+            store.is_mid_redundant(5),
+            "rendered tile_face is Mid-redundant"
+        );
+
+        let out_mid_on = store.classify_frame_tiered(
+            &view,
+            512 * 1024 * 1024,
+            0,
+            &HashSet::new(),
+            true,
+            10_000,
+            5,
+            true,
+            1024,
+            0,
+            16,
+        );
+        let tier_of = |out: &FrameClassification, id: usize| {
+            out.dispatches
+                .iter()
+                .find(|d| d.image_id == id)
+                .map(|d| d.tier)
+        };
+        assert_eq!(tier_of(&out_mid_on, 1), Some(BillboardTier::Mid));
+        assert_eq!(tier_of(&out_mid_on, 3), Some(BillboardTier::Hero));
+        assert_eq!(tier_of(&out_mid_on, 4), Some(BillboardTier::Hero));
+
+        store.set_resident_mid(1, true);
+        let out_mid_resident = store.classify_frame_tiered(
+            &view,
+            512 * 1024 * 1024,
+            0,
+            &HashSet::new(),
+            true,
+            10_000,
+            5,
+            true,
+            1024,
+            1,
+            16,
+        );
+        assert_eq!(tier_of(&out_mid_resident, 1), None);
+
+        store.set_resident_mid(1, false);
+        let out_mid_off = store.classify_frame_tiered(
+            &view,
+            512 * 1024 * 1024,
+            0,
+            &HashSet::new(),
+            true,
+            10_000,
+            5,
+            false,
+            0,
+            0,
+            16,
+        );
+        assert_eq!(tier_of(&out_mid_off, 1), Some(BillboardTier::Hero));
+        assert_eq!(tier_of(&out_mid_off, 2), Some(BillboardTier::Hero));
+    }
+
+    #[test]
+    fn reservoir_three_tier_zero_streak_invalidates_on_motion_mid_bits_and_reserved_swap() {
+        let bounds = ViewBounds::default();
+        // 25_600 points -> 400 blocks -> multi-frame reservoir cycle (`full_cycle > 1`).
+        let n = 25_600usize;
+        let points: Vec<BillboardPoint> = (0..n)
+            .map(|i| test_point(i, Vec3::new(0.0, 0.0, -(20.0 + (i % 80) as f32)), 2048))
+            .collect();
+        let bytes = 4 * 1024 * 1024usize;
+        let mut store = BillboardTierStore::default();
+        store.rebuild_for_points(&points, false, |_| bytes);
+
+        for i in 0..n {
+            store.set_resident_base(i, true);
+            store.set_resident_mid(i, true);
+            store.set_mid_failed(i, false);
+            store.set_hero_failed(i, true);
+        }
+        assert!(!store.is_mid_failed(0));
+        let mut reserved = HashSet::new();
+        reserved.insert(0usize);
+
+        let mut view = test_view(&bounds, None);
+        view.motion_rate = 10.0;
+        let mut settled = false;
+        for _ in 0..40 {
+            let out = store
+                .classify_frame_tiered(&view, bytes, bytes, &reserved, true, n, n, true, n, n, 8);
+            if out.schedulable_base_known == Some(0)
+                && out.schedulable_mid_known == Some(0)
+                && out.schedulable_hero_known == Some(0)
+            {
+                settled = true;
+                break;
+            }
+        }
+        assert!(
+            settled,
+            "reservoir zero streaks must settle across a full block cycle"
+        );
+
+        store.set_mid_in_flight(5, true);
+        store.set_mid_in_flight(5, false);
+        let out_mid =
+            store.classify_frame_tiered(&view, bytes, bytes, &reserved, true, n, n, true, n, n, 8);
+        assert_eq!(out_mid.schedulable_mid_known, None);
+        assert!(out_mid.base_replace_floor >= 0.0);
+
+        view.motion_rate = 0.0;
+        let out_motion =
+            store.classify_frame_tiered(&view, bytes, bytes, &reserved, true, n, n, true, n, n, 8);
+        assert_eq!(out_motion.schedulable_hero_known, None);
+
+        for _ in 0..40 {
+            let out = store
+                .classify_frame_tiered(&view, bytes, bytes, &reserved, true, n, n, true, n, n, 8);
+            if out.schedulable_hero_known == Some(0) {
+                break;
+            }
+        }
+        reserved.remove(&0);
+        reserved.insert(1);
+        let out_swap =
+            store.classify_frame_tiered(&view, bytes, bytes, &reserved, true, n, n, true, n, n, 8);
+        assert_eq!(
+            out_swap.schedulable_hero_known, None,
+            "swapping reserved_hero_ids with same len() must invalidate zero_hero_streak"
+        );
+
+        let mut tracker = CameraMotionTracker::default();
+        assert_eq!(
+            tracker.update(Vec3::ZERO, Vec3::NEG_Z, 4.68, 1.0 / 60.0),
+            0.0
+        );
+        let trans_rate = tracker.update(Vec3::new(0.0, 0.0, -2.0), Vec3::NEG_Z, 4.68, 1.0 / 60.0);
+        assert!(
+            trans_rate > 1.0,
+            "translation must raise motion_rate, got {trans_rate}"
+        );
+        tracker.reset();
+        assert_eq!(
+            tracker.update(Vec3::ZERO, Vec3::NEG_Z, 4.68, 1.0 / 60.0),
+            0.0
+        );
+        let rot_rate = tracker.update(Vec3::ZERO, Vec3::X, 4.68, 1.0 / 60.0);
+        assert!(
+            rot_rate > 1.0,
+            "pure angular rotation must raise motion_rate, got {rot_rate}"
+        );
+    }
+
+    #[test]
+    fn small_stills_unlock_hero_when_lower_tier_fails_or_fills_and_oob_mid_is_not_hidden_by_hero() {
+        let mut bounds = ViewBounds::default();
+        bounds.radius = 50.0;
+        let view = test_view(&bounds, None);
+
+        // id=1: 512px still (`ST_HERO_REDUNDANT`), close to camera.
+        // id=2: 128px still (`ST_HERO_REDUNDANT | ST_MID_REDUNDANT`), close to camera.
+        // id=3: 2048px still, OUTSIDE `ViewBounds` (`z = -200` -> `v_mid == 0.0`, NOT Hero-covered!).
+        let points = vec![
+            test_point(1, Vec3::new(0.0, 0.0, -5.0), 512),
+            test_point(2, Vec3::new(0.5, 0.0, -5.0), 128),
+            test_point(3, Vec3::new(0.0, 0.0, -200.0), 2048),
+        ];
+        let mut store = BillboardTierStore::default();
+        store.rebuild_for_points(&points, false, |_| 4 * 1024 * 1024);
+        store.set_resident_base(1, true);
+        store.set_resident_mid(3, true);
+
+        let tier_of = |out: &FrameClassification, id: usize| {
+            out.dispatches
+                .iter()
+                .find(|d| d.image_id == id)
+                .map(|d| d.tier)
+        };
+
+        // Case 1: Mid is FULL with out-of-bounds id=3 (v_mid == 0.0, NOT Hero-covered!).
+        // `mid_eviction_victim_hidden_by_hero` MUST be FALSE (Blocker 7!), AND
+        // 512px still id=1 (not resident in Mid) unlocks Hero when Mid is full!
+        let out_mid_full = store.classify_frame_tiered(
+            &view,
+            512 * 1024 * 1024,
+            0,
+            &HashSet::new(),
+            true,
+            10,
+            1,
+            true,
+            1,
+            1,
+            8,
+        );
+        assert_eq!(out_mid_full.mid_eviction_victim, Some(3));
+        assert_eq!(out_mid_full.mid_replace_floor, 0.0);
+        assert!(
+            !out_mid_full.mid_eviction_victim_hidden_by_hero,
+            "uncovered out-of-bounds Mid tile (v_mid=0) must NOT report hidden_by_hero=true"
+        );
+        let eval_oob = store
+            .evaluate_mid_victim(&view, true, None)
+            .expect("oob mid victim");
+        assert_eq!(eval_oob, (3, 0.0, false));
+        assert_eq!(
+            tier_of(&out_mid_full, 1),
+            Some(BillboardTier::Hero),
+            "512px still must unlock Hero fallback when Mid is full"
+        );
+
+        // Case 2: Mid fails on 512px still id=1 -> Hero MUST unlock immediately!
+        store.set_mid_failed(1, true);
+        let out_mid_failed = store.classify_frame_tiered(
+            &view,
+            512 * 1024 * 1024,
+            0,
+            &HashSet::new(),
+            true,
+            10,
+            1,
+            true,
+            100,
+            1,
+            8,
+        );
+        assert_eq!(
+            tier_of(&out_mid_failed, 1),
+            Some(BillboardTier::Hero),
+            "512px still must fall back to Hero when Mid fails"
+        );
+
+        // Case 3: Base fails on 128px still id=2 -> Hero MUST unlock immediately!
+        store.set_base_failed(2, true);
+        let out_base_failed = store.classify_frame_tiered(
+            &view,
+            512 * 1024 * 1024,
+            0,
+            &HashSet::new(),
+            true,
+            10,
+            1,
+            true,
+            100,
+            1,
+            8,
+        );
+        assert_eq!(
+            tier_of(&out_base_failed, 2),
+            Some(BillboardTier::Hero),
+            "128px still must fall back to Hero when Base fails"
+        );
+
+        // Case 4: Verify `set_mid_failed(true)` & `set_base_failed(true)` clear `zero_hero_streak`.
+        store.zero_hero_streak = 99;
+        store.set_mid_failed(3, true);
+        assert_eq!(store.zero_hero_streak, 0);
+        store.zero_hero_streak = 99;
+        store.set_base_failed(3, true);
+        assert_eq!(store.zero_hero_streak, 0);
     }
 }

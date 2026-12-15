@@ -22,11 +22,40 @@
 @group(#{MATERIAL_BIND_GROUP}) @binding(1) var base_atlas: texture_2d_array<f32>;
 @group(#{MATERIAL_BIND_GROUP}) @binding(2) var base_sampler: sampler;
 @group(#{MATERIAL_BIND_GROUP}) @binding(3) var<storage, read> instances: array<GpuBaseInstance>;
+@group(#{MATERIAL_BIND_GROUP}) @binding(4) var mid_atlas: texture_2d_array<f32>;
 
 @vertex
 fn vertex(vertex: prepass_io::Vertex) -> prepass_io::VertexOutput {
     var out: prepass_io::VertexOutput;
+    if vertex.uv_b.x < 0.0 {
+        out.position = vec4<f32>(0.0, 0.0, 2.0, 1.0);
+        out.world_position = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+#ifdef MOTION_VECTOR_PREPASS
+        out.previous_world_position = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+#endif
+#ifdef VERTEX_UVS_A
+        out.uv = vec2<f32>(0.0);
+#endif
+#ifdef VERTEX_UVS_B
+        out.uv_b = vec2<f32>(0.0);
+#endif
+        return out;
+    }
     let slot = u32(vertex.uv_b.x + 0.5);
+    if slot >= arrayLength(&instances) {
+        out.position = vec4<f32>(0.0, 0.0, 2.0, 1.0);
+        out.world_position = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+#ifdef MOTION_VECTOR_PREPASS
+        out.previous_world_position = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+#endif
+#ifdef VERTEX_UVS_A
+        out.uv = vec2<f32>(0.0);
+#endif
+#ifdef VERTEX_UVS_B
+        out.uv_b = vec2<f32>(0.0);
+#endif
+        return out;
+    }
     let inst = instances[slot];
     let quad = evaluate_base_quad(inst, vertex.uv, uniforms);
     if !quad.visible {
@@ -57,8 +86,8 @@ fn vertex(vertex: prepass_io::Vertex) -> prepass_io::VertexOutput {
     out.uv = vertex.uv;
 #endif
 #ifdef VERTEX_UVS_B
-    // Constant per quad; rounded in fragment to recover exact integer slot.
-    out.uv_b = vec2<f32>(f32(quad.tile_slot), 0.0);
+    // Constant per quad; rounded in fragment to recover exact integer slot and tier.
+    out.uv_b = vec2<f32>(f32(quad.tile_slot), f32(quad.use_mid));
 #endif
 #ifdef VERTEX_OUTPUT_INSTANCE_INDEX
     out.instance_index = vertex.instance_index;
@@ -70,9 +99,44 @@ fn vertex(vertex: prepass_io::Vertex) -> prepass_io::VertexOutput {
 fn discard_masked_alpha(in: prepass_io::VertexOutput) {
 #ifdef VERTEX_UVS_A
 #ifdef VERTEX_UVS_B
+    let duv_dx = dpdx(in.uv);
+    let duv_dy = dpdy(in.uv);
     let tile_slot = u32(max(in.uv_b.x, 0.0) + 0.5);
-    let coord = compute_base_atlas_sample(in.uv, tile_slot, uniforms);
-    let color = textureSampleLevel(base_atlas, base_sampler, coord.atlas_uv, coord.layer, coord.lod);
+    let use_mid = in.uv_b.y >= 0.5;
+    var color: vec4<f32>;
+    if use_mid {
+        let coord = compute_base_atlas_sample(
+            in.uv,
+            duv_dx,
+            duv_dy,
+            tile_slot,
+            uniforms.mid_atlas_params,
+        );
+        color = textureSampleGrad(
+            mid_atlas,
+            base_sampler,
+            coord.atlas_uv,
+            coord.layer,
+            coord.grad_x,
+            coord.grad_y,
+        );
+    } else {
+        let coord = compute_base_atlas_sample(
+            in.uv,
+            duv_dx,
+            duv_dy,
+            tile_slot,
+            uniforms.atlas_params,
+        );
+        color = textureSampleGrad(
+            base_atlas,
+            base_sampler,
+            coord.atlas_uv,
+            coord.layer,
+            coord.grad_x,
+            coord.grad_y,
+        );
+    }
     if color.a < 0.05 {
         discard;
     }

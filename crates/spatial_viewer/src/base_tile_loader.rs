@@ -31,14 +31,16 @@ use crate::{
         point_visual_hash, BaseAtlasChunkEntity, BaseAtlasRenderBridge, BaseBillboardAtlas,
         BASE_ATLAS_MAX_UPLOADS_PER_FRAME,
     },
-    image_loading::{BillboardPoint, ImageLoadingState, BILLBOARD_GPU_UPLOAD_BYTES_PER_FRAME},
+    image_loading::{
+        BillboardPoint, FrameUploadBudget, HeroSurfaceReadinessBridge, ImageLoadingState,
+    },
     manual_spacing::ImagePointIndex,
     media_decode::{
         decode_video_still, encode_base_tile_from_decoded, encode_base_tile_from_dynamic,
         open_image_dynamic, EncodedBaseTile, BASE_TILE_SIDE,
     },
     point_cloud::PointCloud,
-    tier_classifier::BillboardTierStore,
+    tier_classifier::{BillboardTierStore, ClassifierView},
     tile_cache::{
         default_tile_cache_path, tile_cache_key_with_rev, CacheLookupItem, TileCacheConfig,
         TileCacheStats, TileDiskCache, TileStamp,
@@ -53,10 +55,6 @@ const BASE_CACHE_FLUSH_INTERVAL_SECS: f32 = 2.0;
 /// hydration so pausing the viewer cannot buffer tens of thousands of tiles in
 /// RAM.
 const HYDRATION_QUEUE_HIGH_WATER: usize = 1024;
-/// Reduced Tier-0 upload cap on frames where Hero already submitted a large
-/// texture upload (`>= BILLBOARD_GPU_UPLOAD_BYTES_PER_FRAME`) so neither tier
-/// stacks a large staging spike on top of the other.
-const BASE_UPLOADS_WITH_HERO_UPLOAD: usize = 64;
 
 struct ActiveFlagGuard(Arc<AtomicBool>);
 
@@ -185,6 +183,10 @@ impl BaseTileLoader {
         self.last_upload_count
     }
 
+    pub(crate) fn has_pending_upload_work(&self) -> bool {
+        !self.staged_tiles.is_empty() || !self.completed.is_empty()
+    }
+
     pub fn last_upload_bytes(&self) -> usize {
         self.last_upload_bytes
     }
@@ -243,6 +245,30 @@ impl BaseTileLoader {
     ) {
         self.preferred_eviction_victim = preferred_victim;
         self.last_schedulable_base = schedulable_base;
+    }
+
+    /// Revalidates and consumes the frame's lowest-value Base eviction victim
+    /// for a `Mid -> Base` piggyback when the Base atlas is full, preserving
+    /// `stay_margin` without an O(n) scan.
+    pub(crate) fn take_validated_base_victim(
+        &mut self,
+        incoming_id: usize,
+        atlas: &BaseBillboardAtlas,
+        tiers: &BillboardTierStore,
+        view: &ClassifierView<'_>,
+    ) -> Option<usize> {
+        let victim = self.preferred_eviction_victim?;
+        if victim == incoming_id || !atlas.has_tile(victim) {
+            return None;
+        }
+        let v_in = tiers.base_value_for_id(incoming_id, view);
+        let floor = tiers.base_value_for_id(victim, view) * tiers.displacement_ratio();
+        if v_in > floor {
+            self.preferred_eviction_victim = None;
+            Some(victim)
+        } else {
+            None
+        }
     }
 
     #[cfg(test)]
@@ -724,7 +750,7 @@ fn eligible_for_base_tile(point: &BillboardPoint) -> bool {
     point.is_decodable() && point.status != PointStatus::Generating
 }
 
-fn video_still_seconds(
+pub(crate) fn video_still_seconds(
     point: &BillboardPoint,
     video_still_times: Option<&OptionalVideoStillTimes>,
 ) -> Option<f32> {
@@ -798,6 +824,7 @@ pub(crate) struct BaseReceiveSceneContext<'w> {
     point_index: Option<Res<'w, ImagePointIndex>>,
     video_times: OptionalVideoStillTimes<'w>,
     tiers: ResMut<'w, BillboardTierStore>,
+    hero_readiness: Option<Res<'w, HeroSurfaceReadinessBridge>>,
 }
 
 /// Drains completed Tier-0 tiles (both sequential disk hydration hits and
@@ -815,6 +842,7 @@ pub(crate) fn receive_base_tiles(
     mut scene_ctx: BaseReceiveSceneContext,
     camera_query: Query<&Transform, With<FlyCamera>>,
     mut chunk_vis: Query<&mut Visibility, With<BaseAtlasChunkEntity>>,
+    mut upload_budget: Option<ResMut<FrameUploadBudget>>,
 ) {
     loader.last_upload_count = 0;
     loader.last_upload_bytes = 0;
@@ -913,16 +941,31 @@ pub(crate) fn receive_base_tiles(
         .single()
         .map(|t| t.translation)
         .unwrap_or(Vec3::ZERO);
-    let max_uploads = if hero_state.last_upload_bytes() >= BILLBOARD_GPU_UPLOAD_BYTES_PER_FRAME {
-        BASE_UPLOADS_WITH_HERO_UPLOAD
-    } else {
-        BASE_ATLAS_MAX_UPLOADS_PER_FRAME
+    let atlas_pipeline_ready = scene_ctx
+        .hero_readiness
+        .as_deref()
+        .is_none_or(HeroSurfaceReadinessBridge::atlas_pipeline_ready);
+    let mut fallback_budget = FrameUploadBudget::default();
+    if upload_budget.is_none() {
+        fallback_budget.record_hero(hero_state.last_upload_bytes());
+    }
+    let frame_budget: &mut FrameUploadBudget = match upload_budget.as_deref_mut() {
+        Some(b) => b,
+        None => &mut fallback_budget,
     };
     let mut uploaded = 0usize;
     let mut uploaded_bytes = 0usize;
-    let mut preferred_victim = loader.preferred_eviction_victim.take();
 
-    while uploaded < max_uploads && frame_start.elapsed() < BASE_RECEIVE_FRAME_BUDGET {
+    while uploaded < BASE_ATLAS_MAX_UPLOADS_PER_FRAME
+        && frame_start.elapsed() < BASE_RECEIVE_FRAME_BUDGET
+    {
+        let Some(next_bytes) = loader.staged_tiles.front().map(|s| s.tile.mips.len()) else {
+            break;
+        };
+        if !frame_budget.can_upload_base(next_bytes) {
+            frame_budget.note_base_blocked();
+            break;
+        }
         let Some(staged) = loader.pop_staged(&mut scene_ctx.tiers) else {
             break;
         };
@@ -937,24 +980,31 @@ pub(crate) fn receive_base_tiles(
             continue;
         }
         let bytes = tile.mips.len();
+        let victim_hint = loader.preferred_eviction_victim;
         let evicted = atlas.install_tile_with_victim(
             image_id,
             tile,
             &mut bridge,
             Some(&mut chunk_vis),
             cam_pos,
-            preferred_victim.take(),
+            victim_hint,
             &mut scene_ctx.tiers,
         );
+        // Only consume `preferred_eviction_victim` when Base actually evicted
+        // it so a same-frame `Mid -> Base` piggyback can still use it!
+        if evicted.is_some() && evicted == loader.preferred_eviction_victim {
+            loader.preferred_eviction_victim = None;
+        }
         if atlas.has_tile(image_id) {
             loader.pending_meta.remove(&image_id);
             if hero_state.is_drawable(image_id) {
                 atlas.set_hidden_by_hero(image_id, true);
-            } else {
+            } else if atlas_pipeline_ready {
                 cloud.set_point_visible(image_id, false);
             }
             uploaded += 1;
             uploaded_bytes += bytes;
+            frame_budget.record_base(bytes);
         } else {
             scene_ctx.tiers.set_cached_base(image_id, false);
             if let Some(meta) = fallback_pending {
@@ -962,7 +1012,7 @@ pub(crate) fn receive_base_tiles(
             }
         }
         if let Some(victim_id) = evicted {
-            if !hero_state.is_drawable(victim_id) {
+            if !hero_state.is_drawable(victim_id) && !atlas.has_any_tile(victim_id) {
                 cloud.set_point_visible(victim_id, true);
             }
             if let (Some(scene), Some(index)) =

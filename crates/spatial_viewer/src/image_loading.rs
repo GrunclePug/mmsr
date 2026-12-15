@@ -15,7 +15,10 @@ use crate::label_font::LabelFont;
 use anyhow::Context;
 use bevy::{
     camera::visibility::NoFrustumCulling,
-    core_pipeline::{core_3d::AlphaMask3d, prepass::AlphaMask3dPrepass},
+    core_pipeline::{
+        core_3d::AlphaMask3d,
+        prepass::{AlphaMask3dPrepass, Opaque3dPrepass},
+    },
     ecs::system::SystemParam,
     math::primitives::Rectangle,
     pbr::{
@@ -45,20 +48,28 @@ use spatial_api::{PointStatus, ProjectionPoint};
 use crate::{
     axis_gizmo::{render_label_text_with_shadow, LabelShadow, LabelTextLine, AXIS_TEXT_COLORS},
     background_work::{drop_in_background_if_ready, spawn_background, CancelToken, CompletedWork},
-    base_atlas::{BaseAtlasChunkEntity, BaseAtlasRenderBridge, BaseBillboardAtlas},
+    base_atlas::{
+        point_visual_hash, BaseAtlasChunkEntity, BaseAtlasRenderBridge, BaseBillboardAtlas,
+        BaseBillboardMaterial,
+    },
     base_tile_loader::BaseTileLoader,
     decode_budget::DecodeBudget,
     folders::{BillboardGrowth, BillboardHover},
     load_sampling::load_utility_at,
     media_decode::{
         billboard_surface_bytes, billboard_surface_to_bevy_image, decode_video_still,
-        encode_base_tile_from_decoded, encode_billboard_surface,
-        encode_still_billboard_surface_dynamic, open_image_dynamic, BillboardTextureEncoding,
-        BillboardTextureFormat, DecodedBillboardImage, DecodedImage, EncodedBaseTile,
-        SurfaceEncodeTally,
+        effective_hero_side_cap, encode_base_tile_from_decoded, encode_billboard_surface,
+        encode_mid_tile_from_decoded, encode_mid_tile_from_dynamic,
+        encode_still_billboard_surface_dynamic, encode_still_billboard_surface_dynamic_ref,
+        open_image_dynamic, BillboardTextureEncoding, BillboardTextureFormat,
+        DecodedBillboardImage, DecodedImage, EncodedBaseTile, SurfaceEncodeTally,
     },
+    mid_tile_loader::{MidTileLoader, MidTileWorkResult},
     point_cloud::{PointCloud, ViewBounds},
-    tier_classifier::{BillboardTier, BillboardTierStore, ClassifierView, FrameVisibilitySummary},
+    tier_classifier::{
+        BillboardTier, BillboardTierStore, CameraMotionTracker, ClassifierView,
+        FrameVisibilitySummary, HeroFallbackTiers,
+    },
     tile_cache::{tile_cache_key_with_rev, TileDiskCache, TileStamp},
     video_controls::VideoStillTimes,
     FlyCamera,
@@ -92,6 +103,165 @@ const BILLBOARD_RECEIVE_FRAME_BUDGET: Duration = Duration::from_millis(6);
 /// else joining it. The median catalog image is ~8.9 MB of BC7 and the
 /// largest ~90 MB.
 pub const BILLBOARD_GPU_UPLOAD_BYTES_PER_FRAME: usize = 4 * 1024 * 1024;
+/// Guaranteed per-frame Tier-0 Base upload floor (`700 KiB` >= 64 BC1 Base
+/// tiles or 8 RGBA8 Base tiles) so Hero streaming never starves Base cache
+/// hydration.
+pub(crate) const BASE_UPLOAD_FLOOR_BYTES: usize = 700 * 1024;
+/// Guaranteed per-frame Tier-1 Mid BC7 upload floor (`2` BC7 Mid tiles plus
+/// their optional `Mid -> Base` piggybacks ≈ `704 KiB`) so Hero streaming
+/// never starves Mid uploads while keeping combined uploads strictly <= 4 MiB.
+pub(crate) const MID_UPLOAD_FLOOR_BYTES: usize =
+    2 * (crate::media_decode::MID_TILE_BC7_BYTES + crate::media_decode::BASE_TILE_BC1_BYTES);
+
+/// Unified per-frame GPU texture upload byte tracker shared across Hero
+/// (`receive_image_loads`), Tier-0 Base (`receive_base_tiles`), and Tier-1 Mid
+/// (`receive_mid_tiles`).
+///
+/// Enforces the combined [`BILLBOARD_GPU_UPLOAD_BYTES_PER_FRAME`] (4 MiB) cap
+/// across ALL physical GPU uploads (including `Hero -> Base` and `Mid -> Base`
+/// piggybacks), while reserving guaranteed floors for Base (`~700 KiB`, 64 BC1
+/// tiles) and Mid (`~700 KiB`, 2 BC7 tiles) whenever those lanes have queued
+/// work. An oversized single Hero texture (> cap) is allowed ONLY when
+/// `total_uploaded_bytes == 0` on that frame.
+#[derive(Resource, Debug, Clone)]
+pub struct FrameUploadBudget {
+    total_uploaded_bytes: usize,
+    hero_uploaded_bytes: usize,
+    base_uploaded_bytes: usize,
+    mid_uploaded_bytes: usize,
+    base_reserved_floor: usize,
+    mid_reserved_floor: usize,
+    mid_floor_bytes: usize,
+    /// Set when Base or Mid could not upload its guaranteed floor on a frame
+    /// dominated by a large (> `hero_cap`) Hero texture; the next frame defers
+    /// oversized Hero admissions so Base/Mid floors drain cleanly inside 4 MiB.
+    starved_floor_this_frame: bool,
+    defer_oversized_hero: bool,
+}
+
+impl Default for FrameUploadBudget {
+    fn default() -> Self {
+        Self {
+            total_uploaded_bytes: 0,
+            hero_uploaded_bytes: 0,
+            base_uploaded_bytes: 0,
+            mid_uploaded_bytes: 0,
+            base_reserved_floor: 0,
+            mid_reserved_floor: 0,
+            mid_floor_bytes: MID_UPLOAD_FLOOR_BYTES,
+            starved_floor_this_frame: false,
+            defer_oversized_hero: false,
+        }
+    }
+}
+
+impl FrameUploadBudget {
+    /// Resets per-frame counters and reserves Base/Mid floors ONLY when those
+    /// lanes have queued/staged upload work so an idle Base/Mid lane leaves the
+    /// full 4 MiB cap available for Hero.
+    pub fn begin_frame(&mut self, base_has_work: bool, mid_has_work: bool, mid_use_bc7: bool) {
+        self.defer_oversized_hero =
+            self.starved_floor_this_frame && (base_has_work || mid_has_work);
+        self.starved_floor_this_frame = false;
+        self.total_uploaded_bytes = 0;
+        self.hero_uploaded_bytes = 0;
+        self.base_uploaded_bytes = 0;
+        self.mid_uploaded_bytes = 0;
+        let mid_floor = if mid_use_bc7 {
+            MID_UPLOAD_FLOOR_BYTES
+        } else {
+            crate::media_decode::MID_TILE_RGBA8_BYTES
+        };
+        self.mid_floor_bytes = mid_floor;
+        self.base_reserved_floor = if base_has_work {
+            BASE_UPLOAD_FLOOR_BYTES
+        } else {
+            0
+        };
+        self.mid_reserved_floor = if mid_has_work { mid_floor } else { 0 };
+    }
+
+    #[cfg(test)]
+    pub fn total_uploaded_bytes(&self) -> usize {
+        self.total_uploaded_bytes
+    }
+
+    /// Whether a Hero upload of `bytes` (including any `Hero -> Base` piggyback)
+    /// fits within the shared 4 MiB cap minus active Base/Mid floors.
+    ///
+    /// Ordinary Hero uploads ALWAYS respect Base/Mid reservations. A single
+    /// Hero larger than `hero_cap` is admitted ONLY on an otherwise empty frame
+    /// (`total_uploaded_bytes == 0`) when Base/Mid floors were not starved on
+    /// the preceding frame.
+    pub fn can_upload_hero(&self, bytes: usize) -> bool {
+        let hero_cap = BILLBOARD_GPU_UPLOAD_BYTES_PER_FRAME
+            .saturating_sub(self.base_reserved_floor)
+            .saturating_sub(self.mid_reserved_floor);
+        if self.total_uploaded_bytes.saturating_add(bytes) <= hero_cap {
+            return true;
+        }
+        self.total_uploaded_bytes == 0 && !self.defer_oversized_hero
+    }
+
+    pub fn record_hero(&mut self, bytes: usize) {
+        self.hero_uploaded_bytes = self.hero_uploaded_bytes.saturating_add(bytes);
+        self.total_uploaded_bytes = self.total_uploaded_bytes.saturating_add(bytes);
+    }
+
+    pub fn record_hero_base_piggyback(&mut self, bytes: usize) {
+        self.base_uploaded_bytes = self.base_uploaded_bytes.saturating_add(bytes);
+        self.total_uploaded_bytes = self.total_uploaded_bytes.saturating_add(bytes);
+    }
+
+    /// Whether a Base tile upload fits strictly inside the 4 MiB combined cap
+    /// (up to `BASE_UPLOAD_FLOOR_BYTES` regardless of Mid's reservation, and up
+    /// to `4 MiB - mid_reserved_floor` beyond the floor).
+    pub fn can_upload_base(&self, bytes: usize) -> bool {
+        if self.total_uploaded_bytes.saturating_add(bytes) > BILLBOARD_GPU_UPLOAD_BYTES_PER_FRAME {
+            return false;
+        }
+        if self.base_uploaded_bytes.saturating_add(bytes) <= BASE_UPLOAD_FLOOR_BYTES {
+            return true;
+        }
+        let shared_cap =
+            BILLBOARD_GPU_UPLOAD_BYTES_PER_FRAME.saturating_sub(self.mid_reserved_floor);
+        self.total_uploaded_bytes.saturating_add(bytes) <= shared_cap
+    }
+
+    pub fn note_base_blocked(&mut self) {
+        if self.base_uploaded_bytes < self.base_reserved_floor {
+            self.starved_floor_this_frame = true;
+        }
+    }
+
+    pub fn record_base(&mut self, bytes: usize) {
+        self.base_uploaded_bytes = self.base_uploaded_bytes.saturating_add(bytes);
+        self.total_uploaded_bytes = self.total_uploaded_bytes.saturating_add(bytes);
+    }
+
+    /// Whether a Mid tile payload (excluding optional `Mid -> Base` piggybacks,
+    /// which are checked separately via [`Self::can_upload_base`]) fits
+    /// strictly inside the shared 4 MiB combined cap.
+    pub fn can_upload_mid(&self, bytes: usize) -> bool {
+        self.total_uploaded_bytes.saturating_add(bytes) <= BILLBOARD_GPU_UPLOAD_BYTES_PER_FRAME
+    }
+
+    pub fn note_mid_blocked(&mut self) {
+        if self.mid_uploaded_bytes < self.mid_reserved_floor {
+            self.starved_floor_this_frame = true;
+        }
+    }
+
+    pub fn record_mid(&mut self, bytes: usize) {
+        self.mid_uploaded_bytes = self.mid_uploaded_bytes.saturating_add(bytes);
+        self.total_uploaded_bytes = self.total_uploaded_bytes.saturating_add(bytes);
+    }
+
+    pub fn record_mid_base_piggyback(&mut self, bytes: usize) {
+        self.base_uploaded_bytes = self.base_uploaded_bytes.saturating_add(bytes);
+        self.total_uploaded_bytes = self.total_uploaded_bytes.saturating_add(bytes);
+    }
+}
 /// Largest square side a video frame is decoded to.
 ///
 /// Stills are decoded at source resolution, but a playing video replaces its
@@ -253,6 +423,10 @@ pub struct HeroSurfaceReadinessBridge {
     /// Warm-up entity whose specialized pipeline(s) in `PipelineCache` gate
     /// Hero promotion across startup and HDR/tonemapping/prepass switches.
     warmup_entity: Option<Entity>,
+    /// Warm-up entities `(opaque, masked)` for the unified dual-tier atlas
+    /// (`BaseBillboardMaterial`), gating `PointCloud` hiding until both forward
+    /// and prepass atlas pipelines are compiled.
+    atlas_warmup_entities: Option<(Entity, Entity)>,
     /// Currently staged Hero materials awaiting render-world preparation, keyed
     /// by `(image_id, stage_gen)`.
     pending_checks: HashMap<(usize, u64), AssetId<StandardMaterial>>,
@@ -262,6 +436,9 @@ pub struct HeroSurfaceReadinessBridge {
     ready_acks: Vec<(usize, u64, u64)>,
     /// Mirrored from render world for diagnostics/tests.
     hero_pipeline_ready: bool,
+    /// True once both opaque and masked `BaseBillboardMaterial` pipelines are
+    /// compiled for active scene views under `view_pipeline_gen`.
+    atlas_pipeline_ready: bool,
 }
 
 impl HeroSurfaceReadinessBridge {
@@ -285,10 +462,21 @@ impl HeroSurfaceReadinessBridge {
     pub fn bump_view_pipeline_gen(&mut self) {
         self.view_pipeline_gen = self.view_pipeline_gen.wrapping_add(1);
         self.hero_pipeline_ready = false;
+        self.atlas_pipeline_ready = false;
     }
 
     pub fn set_warmup_entity(&mut self, entity: Entity) {
         self.warmup_entity = Some(entity);
+    }
+
+    pub fn set_atlas_warmup_entities(&mut self, opaque: Entity, masked: Entity) {
+        self.atlas_warmup_entities = Some((opaque, masked));
+    }
+
+    /// True when the unified Base/Mid atlas pipelines are compiled for active
+    /// scene views (or immediately true in headless tests without `RenderApp`).
+    pub fn atlas_pipeline_ready(&self) -> bool {
+        !self.requires_render_ack || self.atlas_pipeline_ready
     }
 
     pub fn register_pending(
@@ -337,11 +525,17 @@ impl HeroSurfaceReadinessBridge {
     pub fn set_hero_pipeline_ready_for_test(&mut self, ready: bool) {
         self.hero_pipeline_ready = ready;
     }
+
+    #[cfg(test)]
+    pub fn set_atlas_pipeline_ready_for_test(&mut self, ready: bool) {
+        self.atlas_pipeline_ready = ready;
+    }
 }
 
 #[derive(Resource, Default)]
 struct ExtractedHeroReadiness {
     warmup_entity: Option<MainEntity>,
+    atlas_warmup_entities: Option<(MainEntity, MainEntity)>,
     view_pipeline_gen: u64,
     scene_cameras: Vec<MainEntity>,
     pending_checks: Vec<((usize, u64), AssetId<StandardMaterial>)>,
@@ -351,6 +545,7 @@ struct ExtractedHeroReadiness {
 struct RenderHeroReadinessState {
     ready_for_main: Vec<(usize, u64, u64)>,
     hero_pipeline_ready: bool,
+    atlas_pipeline_ready: bool,
 }
 
 /// Registers the render-world readiness probe that confirms Hero `GpuImage`,
@@ -392,6 +587,7 @@ fn extract_hero_surface_readiness(
 
     let Some(mut bridge) = main_world.get_resource_mut::<HeroSurfaceReadinessBridge>() else {
         extracted.warmup_entity = None;
+        extracted.atlas_warmup_entities = None;
         extracted.pending_checks.clear();
         return;
     };
@@ -409,7 +605,12 @@ fn extract_hero_surface_readiness(
     bridge.hero_pipeline_ready = render_state.hero_pipeline_ready
         && extracted.view_pipeline_gen == current_view_gen
         && all_matched;
+    bridge.atlas_pipeline_ready =
+        render_state.atlas_pipeline_ready && extracted.view_pipeline_gen == current_view_gen;
     extracted.warmup_entity = bridge.warmup_entity.map(MainEntity::from);
+    extracted.atlas_warmup_entities = bridge
+        .atlas_warmup_entities
+        .map(|(o, m)| (MainEntity::from(o), MainEntity::from(m)));
     extracted.view_pipeline_gen = current_view_gen;
     extracted.pending_checks.clear();
     extracted
@@ -428,15 +629,13 @@ fn check_hero_surface_readiness(
     alpha_mask_phases: Res<ViewBinnedRenderPhases<AlphaMask3d>>,
     specialized_cache: Res<SpecializedMaterialPipelineCache>,
     prepass_phases: Option<Res<ViewBinnedRenderPhases<AlphaMask3dPrepass>>>,
+    opaque_prepass_phases: Option<Res<ViewBinnedRenderPhases<Opaque3dPrepass>>>,
     prepass_cache: Option<Res<SpecializedPrepassMaterialPipelineCache>>,
     mut prev_view_jitter: Local<HashMap<RetainedViewEntity, bool>>,
 ) {
-    let Some(warmup) = extracted.warmup_entity else {
-        render_state.hero_pipeline_ready = false;
-        return;
-    };
     let mut checked_views = 0usize;
-    let mut all_ready = true;
+    let mut hero_all_ready = extracted.warmup_entity.is_some();
+    let mut atlas_all_ready = extracted.atlas_warmup_entities.is_some();
     let mut seen_views = Vec::new();
     for (view, has_jitter) in &views {
         if !extracted
@@ -456,35 +655,63 @@ fn check_hero_surface_readiness(
             .insert(view.retained_view_entity, has_jitter)
             .is_some_and(|was| was != has_jitter);
         if jitter_toggled {
-            all_ready = false;
+            hero_all_ready = false;
+            atlas_all_ready = false;
             continue;
         }
-        let forward_ready = specialized_cache
-            .get(&view.retained_view_entity)
-            .and_then(|cache| cache.get(&warmup))
-            .is_some_and(|&(_, pid)| pipeline_cache.get_render_pipeline(pid).is_some());
-        if !forward_ready {
-            all_ready = false;
-            continue;
-        }
-        if prepass_phases
+        let view_spec = specialized_cache.get(&view.retained_view_entity);
+        let view_prepass = prepass_cache
             .as_deref()
-            .is_some_and(|phases| phases.contains_key(&view.retained_view_entity))
-        {
-            let prepass_ready = prepass_cache
-                .as_deref()
-                .and_then(|cache| cache.get(&view.retained_view_entity))
+            .and_then(|cache| cache.get(&view.retained_view_entity));
+        let has_alpha_prepass = prepass_phases
+            .as_deref()
+            .is_some_and(|phases| phases.contains_key(&view.retained_view_entity));
+        let has_opaque_prepass = opaque_prepass_phases
+            .as_deref()
+            .is_some_and(|phases| phases.contains_key(&view.retained_view_entity));
+
+        if let Some(warmup) = extracted.warmup_entity {
+            let forward_ready = view_spec
                 .and_then(|cache| cache.get(&warmup))
                 .is_some_and(|&(_, pid)| pipeline_cache.get_render_pipeline(pid).is_some());
-            if !prepass_ready {
-                all_ready = false;
+            if !forward_ready {
+                hero_all_ready = false;
+            } else if has_alpha_prepass {
+                let prepass_ready = view_prepass
+                    .and_then(|cache| cache.get(&warmup))
+                    .is_some_and(|&(_, pid)| pipeline_cache.get_render_pipeline(pid).is_some());
+                if !prepass_ready {
+                    hero_all_ready = false;
+                }
+            }
+        }
+
+        if let Some((atlas_opaque, atlas_masked)) = extracted.atlas_warmup_entities {
+            let opaque_fwd = view_spec
+                .and_then(|cache| cache.get(&atlas_opaque))
+                .is_some_and(|&(_, pid)| pipeline_cache.get_render_pipeline(pid).is_some());
+            let masked_fwd = view_spec
+                .and_then(|cache| cache.get(&atlas_masked))
+                .is_some_and(|&(_, pid)| pipeline_cache.get_render_pipeline(pid).is_some());
+            let opaque_pre = !has_opaque_prepass
+                || view_prepass
+                    .and_then(|cache| cache.get(&atlas_opaque))
+                    .is_some_and(|&(_, pid)| pipeline_cache.get_render_pipeline(pid).is_some());
+            let masked_pre = !has_alpha_prepass
+                || view_prepass
+                    .and_then(|cache| cache.get(&atlas_masked))
+                    .is_some_and(|&(_, pid)| pipeline_cache.get_render_pipeline(pid).is_some());
+            if !(opaque_fwd && masked_fwd && opaque_pre && masked_pre) {
+                atlas_all_ready = false;
             }
         }
     }
     prev_view_jitter.retain(|view_entity, _| seen_views.contains(view_entity));
-    let ready = checked_views > 0 && all_ready;
-    render_state.hero_pipeline_ready = ready;
-    if !ready {
+    let hero_ready = checked_views > 0 && hero_all_ready;
+    let atlas_ready = checked_views > 0 && atlas_all_ready;
+    render_state.hero_pipeline_ready = hero_ready;
+    render_state.atlas_pipeline_ready = atlas_ready;
+    if !hero_ready {
         return;
     }
     let Some(std_allocator) = bind_group_allocators.get(&TypeId::of::<StandardMaterial>()) else {
@@ -1496,7 +1723,7 @@ impl ImageLoadingState {
     /// same reason in reverse: charging an arrival without crediting what it
     /// replaces made the cache read as over budget, so residents were evicted
     /// before their replacements were ready to take their place.
-    fn committed_texture_bytes(&self) -> usize {
+    pub(crate) fn committed_texture_bytes(&self) -> usize {
         self.committed_with_resident_bytes(self.resident_texture_bytes())
     }
 
@@ -1602,7 +1829,7 @@ impl ImageLoadingState {
     /// Actual live GPU texture bytes currently allocated across committed
     /// residents and staged `pending_ready` surfaces (used for host/HUD VRAM
     /// reporting while scheduler admission uses [`Self::resident_texture_bytes`]).
-    fn live_texture_bytes(&self) -> usize {
+    pub(crate) fn live_texture_bytes(&self) -> usize {
         self.loaded
             .values()
             .map(|record| record.resident_bytes)
@@ -1639,6 +1866,12 @@ impl ImageLoadingState {
             .map(|record| record.resident_bytes)
             .sum::<usize>()
             .saturating_add(self.pending_ready_net_bytes())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_budgets_for_test(&mut self, total: usize, hero: usize) {
+        self.total_texture_budget_bytes = total;
+        self.texture_budget_bytes = hero;
     }
 
     /// Effective decoded VRAM cost of `point` under the current format,
@@ -2047,16 +2280,36 @@ impl ImageLoadingState {
         bytes > self.texture_budget_bytes
     }
 
+    #[cfg(test)]
     pub(crate) fn set_session_gpu_policy(&mut self, budget: usize, yielding: bool) {
+        self.set_session_gpu_policy_constrained(budget, yielding, true);
+    }
+
+    /// Applies a session GPU policy while preserving whether the session
+    /// actually constrains the UI slider (yielding or a server ceiling below
+    /// the slider). When unconstrained, `effective_budget_override` is cleared
+    /// so normal UI slider changes retain their 450 ms debounce and do not
+    /// wipe pending Mid growth reservations.
+    pub(crate) fn set_session_gpu_policy_constrained(
+        &mut self,
+        budget: usize,
+        yielding: bool,
+        constrained: bool,
+    ) {
         let entering_yield = yielding && !self.gpu_yield;
         let was_draining = self.budget_draining;
-        self.budget_draining = self.effective_budget_override.is_some_and(|previous| {
-            budget < previous
-                || (budget == previous && self.budget_draining && !self.yield_complete())
-        });
-        self.effective_budget_override = Some(budget);
-        self.texture_budget_bytes = budget;
-        self.total_texture_budget_bytes = budget;
+        if constrained {
+            self.budget_draining = self.effective_budget_override.is_some_and(|previous| {
+                budget < previous
+                    || (budget == previous && self.budget_draining && !self.yield_complete())
+            });
+            self.effective_budget_override = Some(budget);
+            self.texture_budget_bytes = budget;
+            self.total_texture_budget_bytes = budget;
+        } else {
+            self.budget_draining = false;
+            self.effective_budget_override = None;
+        }
         self.gpu_yield = yielding;
         if entering_yield || (self.budget_draining && !was_draining && !yielding) {
             for load in self.in_flight.values_mut() {
@@ -2079,6 +2332,10 @@ impl ImageLoadingState {
 
     pub(crate) fn total_texture_budget_bytes(&self) -> usize {
         self.total_texture_budget_bytes
+    }
+
+    pub(crate) fn effective_hero_side_cap(&self) -> u32 {
+        effective_hero_side_cap(self.max_texture_side, self.device_max_texture_side)
     }
 
     pub(crate) fn yield_complete(&self) -> bool {
@@ -2273,10 +2530,12 @@ struct LoadCandidate {
 }
 
 /// Sizes the shared decode budget before the scheduler draws from it.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn update_decode_budget(
     time: Res<Time>,
     state: Res<ImageLoadingState>,
     base_loader: Option<Res<BaseTileLoader>>,
+    mid_loader: Option<Res<MidTileLoader>>,
     navigation: Res<NavigationSettings>,
     view_bounds: Res<ViewBounds>,
     camera_query: Query<(&Transform, &FlyCamera)>,
@@ -2286,13 +2545,25 @@ pub(crate) fn update_decode_budget(
     let base_demand = base_loader
         .as_deref()
         .map_or(0, BaseTileLoader::pending_demand);
-    let total_in_flight = state.in_flight_count().saturating_add(
-        base_loader
-            .as_deref()
-            .map_or(0, BaseTileLoader::in_flight_count),
-    );
+    let mid_demand = mid_loader
+        .as_deref()
+        .map_or(0, MidTileLoader::pending_demand);
+    let total_in_flight = state
+        .in_flight_count()
+        .saturating_add(
+            base_loader
+                .as_deref()
+                .map_or(0, BaseTileLoader::in_flight_count),
+        )
+        .saturating_add(
+            mid_loader
+                .as_deref()
+                .map_or(0, MidTileLoader::in_flight_count),
+        );
     budget.update(
-        hero_demand.saturating_add(base_demand),
+        hero_demand
+            .saturating_add(base_demand)
+            .saturating_add(mid_demand),
         total_in_flight,
         time.delta_secs(),
     );
@@ -2302,7 +2573,10 @@ pub(crate) fn update_decode_budget(
 pub(crate) struct BaseScheduleContext<'w, 's> {
     atlas: Option<ResMut<'w, BaseBillboardAtlas>>,
     loader: Option<ResMut<'w, BaseTileLoader>>,
+    mid_loader: Option<ResMut<'w, MidTileLoader>>,
     tiers: ResMut<'w, BillboardTierStore>,
+    motion_tracker: Option<ResMut<'w, CameraMotionTracker>>,
+    real_time: Option<Res<'w, Time<Real>>>,
     hero_readiness: Option<ResMut<'w, HeroSurfaceReadinessBridge>>,
     hover: Option<Res<'w, BillboardHover>>,
     world_size: Option<Res<'w, BillboardWorldSize>>,
@@ -2329,7 +2603,9 @@ pub(crate) struct BaseReceiveContext<'w, 's> {
     atlas: Option<ResMut<'w, BaseBillboardAtlas>>,
     bridge: Option<ResMut<'w, BaseAtlasRenderBridge>>,
     loader: Option<ResMut<'w, BaseTileLoader>>,
+    mid_loader: Option<ResMut<'w, MidTileLoader>>,
     tiers: ResMut<'w, BillboardTierStore>,
+    motion_tracker: Option<Res<'w, CameraMotionTracker>>,
     hero_readiness: Option<ResMut<'w, HeroSurfaceReadinessBridge>>,
     score_hud: Option<Res<'w, ScoreHudState>>,
     controls: Option<Res<'w, BillboardControls>>,
@@ -2361,11 +2637,18 @@ impl BaseReceiveContext<'_, '_> {
             ),
             billboard_world_size,
             hovered_image_id: self.hover.as_deref().and_then(BillboardHover::image_id),
+            motion_rate: self
+                .motion_tracker
+                .as_deref()
+                .map_or(0.0, CameraMotionTracker::rate),
         }
     }
 }
 
-fn camera_focal_length_px(window: Option<&Window>, projection: Option<&Projection>) -> f32 {
+pub(crate) fn camera_focal_length_px(
+    window: Option<&Window>,
+    projection: Option<&Projection>,
+) -> f32 {
     let viewport_h = window.map_or(0.0, |w| w.resolution.physical_height() as f32);
     match projection {
         Some(Projection::Perspective(p)) if viewport_h > 0.0 && p.fov > 0.0 => {
@@ -2375,6 +2658,141 @@ fn camera_focal_length_px(window: Option<&Window>, projection: Option<&Projectio
             viewport_h / o.area.height()
         }
         _ => 0.0,
+    }
+}
+
+#[derive(SystemParam)]
+pub(crate) struct AtlasBudgetContext<'w, 's> {
+    atlas: ResMut<'w, BaseBillboardAtlas>,
+    bridge: ResMut<'w, BaseAtlasRenderBridge>,
+    base_materials: ResMut<'w, Assets<BaseBillboardMaterial>>,
+    base_loader: Option<ResMut<'w, BaseTileLoader>>,
+    mid_loader: Option<ResMut<'w, MidTileLoader>>,
+    tiers: ResMut<'w, BillboardTierStore>,
+    scene: Option<Res<'w, crate::ExplorerScene>>,
+    point_index: Option<Res<'w, crate::manual_spacing::ImagePointIndex>>,
+    video_times: crate::video_controls::OptionalVideoStillTimes<'w>,
+    motion_tracker: Option<Res<'w, CameraMotionTracker>>,
+    hover: Option<Res<'w, BillboardHover>>,
+    world_size: Option<Res<'w, BillboardWorldSize>>,
+    windows: Query<'w, 's, &'static Window, With<PrimaryWindow>>,
+    camera_query: Query<'w, 's, (&'static Transform, &'static FlyCamera, &'static Projection)>,
+    chunk_vis: Query<'w, 's, &'static mut Visibility, With<BaseAtlasChunkEntity>>,
+}
+
+/// Enforces the single-slider VRAM budget across the unified Base + Mid atlas
+/// BEFORE `schedule_tiered_billboard_loads` computes Hero's remaining budget
+/// and BEFORE `apply_point_cloud_edits` bakes urgent `PointCloud` reveals.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn enforce_billboard_atlas_budget(
+    state: Res<ImageLoadingState>,
+    controls: Res<BillboardControls>,
+    pause_menu: Res<PauseMenuState>,
+    catalog: Option<Res<StartMenuState>>,
+    navigation: Res<NavigationSettings>,
+    view_bounds: Res<ViewBounds>,
+    texture_encoding: Res<BillboardTextureEncoding>,
+    real_time: Option<Res<Time<Real>>>,
+    mut cloud: ResMut<PointCloud>,
+    mut ctx: AtlasBudgetContext,
+) {
+    let paused = billboard_work_paused(&pause_menu, catalog.as_deref());
+    let total_budget = state
+        .effective_budget_override
+        .unwrap_or_else(|| controls.texture_budget_bytes());
+    if paused && state.effective_budget_override.is_none() && total_budget > 0 {
+        return;
+    }
+
+    let hero_side_cap =
+        effective_hero_side_cap(controls.max_texture_side, texture_encoding.max_texture_side);
+    let now_secs = real_time.as_deref().map(Time::elapsed_secs_f64);
+    let cam_tuple = ctx.camera_query.single().ok();
+    let cam_pos = cam_tuple.map_or(Vec3::ZERO, |(t, _, _)| t.translation);
+    let clf_view = cam_tuple.map(|(transform, fly, proj)| ClassifierView {
+        scheduling: scheduling_view(Some((transform, fly)), &navigation),
+        bounds: &view_bounds,
+        reference_distance: navigation.reference_distance,
+        focal_length_px: camera_focal_length_px(ctx.windows.single().ok(), Some(proj)),
+        billboard_world_size: ctx.world_size.as_deref().map_or(0.0, |s| s.0),
+        hovered_image_id: ctx.hover.as_deref().and_then(BillboardHover::image_id),
+        motion_rate: ctx
+            .motion_tracker
+            .as_deref()
+            .map_or(0.0, CameraMotionTracker::rate),
+    });
+
+    let immediate_override = state.effective_budget_override.is_some();
+    let enforcement = ctx.atlas.enforce_budget_tiered(
+        total_budget,
+        hero_side_cap,
+        immediate_override,
+        now_secs,
+        clf_view.as_ref(),
+        cam_pos,
+        &mut ctx.bridge,
+        &mut ctx.base_materials,
+        Some(&mut ctx.chunk_vis),
+        &mut ctx.tiers,
+    );
+
+    for &id in enforcement
+        .evicted_base
+        .iter()
+        .chain(enforcement.evicted_mid.iter())
+    {
+        if !state.is_drawable(id) && !ctx.atlas.has_any_tile(id) {
+            cloud.set_point_visible(id, true);
+        }
+    }
+
+    if ctx.atlas.mid_max_tile_capacity() == 0 {
+        if let Some(mid_loader) = ctx.mid_loader.as_deref_mut() {
+            mid_loader.cancel_workers_keep_pending(&mut ctx.tiers);
+        }
+    }
+
+    if let (Some(scene), Some(index)) = (ctx.scene.as_deref(), ctx.point_index.as_deref()) {
+        if let Some(base_loader) = ctx.base_loader.as_deref_mut() {
+            if enforcement.base_grew && !state.uploads_paused() && total_budget > 0 {
+                base_loader.requeue_missing(
+                    &scene.image_points,
+                    Some(&ctx.video_times),
+                    &ctx.atlas,
+                    &mut ctx.tiers,
+                );
+            } else {
+                for &id in &enforcement.evicted_base {
+                    if let Some(slot) = index.get(id) {
+                        if let Some(point) = scene.image_points.get(slot) {
+                            base_loader.enqueue_point(
+                                point,
+                                Some(&ctx.video_times),
+                                &mut ctx.tiers,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(mid_loader) = ctx.mid_loader.as_deref_mut() {
+            if enforcement.mid_grew && !state.uploads_paused() && total_budget > 0 {
+                mid_loader.requeue_missing(
+                    &scene.image_points,
+                    Some(&ctx.video_times),
+                    &ctx.atlas,
+                    &mut ctx.tiers,
+                );
+            } else {
+                for &id in &enforcement.evicted_mid {
+                    if let Some(slot) = index.get(id) {
+                        if let Some(point) = scene.image_points.get(slot) {
+                            mid_loader.enqueue_point(point, Some(&ctx.video_times), &mut ctx.tiers);
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -2394,7 +2812,15 @@ fn classifier_eviction_order(
         .keys()
         .map(|&id| {
             let has_base = tiers.effective_has_base_for_id(id);
-            (tiers.hero_retention_density_for_id(id, view, has_base), id)
+            let has_mid = tiers.is_resident_mid(id);
+            (
+                tiers.hero_retention_density_for_id_tiered(
+                    id,
+                    view,
+                    HeroFallbackTiers { has_base, has_mid },
+                ),
+                id,
+            )
         })
         .collect();
     valued.sort_unstable_by(|left, right| {
@@ -2411,14 +2837,21 @@ fn replacement_victims_by_classifier(
     candidate: &BillboardPoint,
     candidate_bytes: usize,
     candidate_has_base: bool,
+    candidate_has_mid: bool,
     view: &ClassifierView<'_>,
     tiers: &BillboardTierStore,
     eviction_order: &[usize],
     reserved: &HashSet<usize>,
     require_margin: bool,
 ) -> Option<Vec<usize>> {
-    let candidate_density =
-        tiers.hero_retention_density_for_id(candidate.image_id, view, candidate_has_base);
+    let candidate_density = tiers.hero_retention_density_for_id_tiered(
+        candidate.image_id,
+        view,
+        HeroFallbackTiers {
+            has_base: candidate_has_base,
+            has_mid: candidate_has_mid,
+        },
+    );
     if candidate_density <= 0.0 {
         return None;
     }
@@ -2443,7 +2876,15 @@ fn replacement_victims_by_classifier(
             continue;
         };
         let res_has_base = tiers.effective_has_base_for_id(image_id);
-        let res_density = tiers.hero_retention_density_for_id(image_id, view, res_has_base);
+        let res_has_mid = tiers.is_resident_mid(image_id);
+        let res_density = tiers.hero_retention_density_for_id_tiered(
+            image_id,
+            view,
+            HeroFallbackTiers {
+                has_base: res_has_base,
+                has_mid: res_has_mid,
+            },
+        );
         if candidate_density <= res_density * ratio {
             return None;
         }
@@ -2456,7 +2897,7 @@ fn replacement_victims_by_classifier(
 /// Unified per-frame DOP billboard tier classifier and worker dispatcher.
 ///
 /// Evaluates every billboard in a single flat SoA pass via
-/// [`BillboardTierStore`] and dispatches both Tier-0 Base tile decodes and
+/// [`BillboardTierStore`] and dispatches Tier-0 Base, Tier-1 Mid, and
 /// full-resolution Hero decodes through the shared [`DecodeBudget`], with zero
 /// wall-clock timers, zero binary screen-size cliffs, and bit-identical
 /// retention-density math across admission and eviction.
@@ -2483,14 +2924,46 @@ pub fn schedule_tiered_billboard_loads(
     let hovered_image_id = base_ctx.hovered_image_id();
     let base_tile_bc1 = base_ctx.atlas.as_deref().map(BaseBillboardAtlas::use_bc1);
     let tile_cache = base_ctx.loader.as_deref().map(BaseTileLoader::cache);
+    let mid_piggyback_sink = base_ctx.mid_loader.as_deref().map(|loader| {
+        (
+            loader.completed_sender(),
+            loader.workers_counter(),
+            loader.generation(),
+        )
+    });
+    let cam = camera_query.single().ok();
+    let dt = base_ctx
+        .real_time
+        .as_deref()
+        .map_or(1.0 / 60.0, Time::delta_secs);
+    let motion_rate = if let (Some(tracker), Some((transform, _))) =
+        (base_ctx.motion_tracker.as_deref_mut(), cam)
+    {
+        if !billboard_work_paused(&pause_menu, catalog.as_deref()) {
+            tracker.update(
+                transform.translation,
+                *transform.forward(),
+                navigation.reference_distance,
+                dt,
+            )
+        } else {
+            tracker.rate()
+        }
+    } else {
+        0.0
+    };
     state.drain_stale_pending_surfaces(
         &mut images,
         &mut materials,
         base_ctx.hero_readiness.as_deref_mut(),
     );
+    let atlas_pipeline_ready = base_ctx
+        .hero_readiness
+        .as_deref()
+        .is_none_or(HeroSurfaceReadinessBridge::atlas_pipeline_ready);
 
     if !base_ctx.tiers.is_empty() {
-        schedule_tiered_billboard_loads_with_dispatch(
+        schedule_tiered_billboard_loads_with_dispatch_3tier(
             &mut commands,
             &mut state,
             &controls,
@@ -2501,31 +2974,52 @@ pub fn schedule_tiered_billboard_loads(
             *texture_encoding,
             &mut budget,
             |point| initial_video_still_seconds(point, &video_still_times),
-            camera_query.single().ok(),
+            cam,
             focal_length_px,
             billboard_world_size,
             hovered_image_id,
+            motion_rate,
+            atlas_pipeline_ready,
             &mut images,
             &mut materials,
             &mut cloud,
             base_ctx.atlas.as_deref_mut(),
             base_ctx.loader.as_deref_mut(),
+            base_ctx.mid_loader.as_deref_mut(),
             &mut base_ctx.tiers,
-            |state, point, texture_limit, still_secs, victims, has_base| {
-                // Skip redundant BC1 downsample + cache write when Tier-0
-                // already holds a resident tile for this image.
-                let piggyback = if has_base { None } else { base_tile_bc1 };
-                start_image_load_with_base(
+            |state, point, texture_limit, still_secs, victims, has_base, mid_piggyback_bc7| {
+                let piggyback_base = if has_base { None } else { base_tile_bc1 };
+                let mid_req = mid_piggyback_bc7.and_then(|use_bc7| {
+                    let (completed, workers_active, generation) = mid_piggyback_sink.as_ref()?;
+                    Some(MidPiggybackRequest {
+                        use_bc7,
+                        completed: completed.clone(),
+                        workers_active: Arc::clone(workers_active),
+                        generation: *generation,
+                        visual_hash: point_visual_hash(&point),
+                    })
+                });
+                start_image_load_with_base_and_mid(
                     state,
                     point,
                     texture_limit,
                     still_secs,
                     victims,
-                    piggyback,
+                    piggyback_base,
                     tile_cache.clone(),
+                    mid_req,
                 );
             },
             |loader, image_id, use_bc1, tiers| loader.dispatch_image_id(image_id, use_bc1, tiers),
+            |loader, image_id, use_bc7, piggyback_base_bc1, tiers| {
+                loader.dispatch_image_id(
+                    image_id,
+                    use_bc7,
+                    piggyback_base_bc1,
+                    tile_cache.clone(),
+                    tiers,
+                )
+            },
         );
     } else {
         schedule_hero_only_with_dispatcher(
@@ -2539,11 +3033,12 @@ pub fn schedule_tiered_billboard_loads(
             *texture_encoding,
             &mut budget,
             |point| initial_video_still_seconds(point, &video_still_times),
-            camera_query.single().ok(),
+            cam,
             &mut images,
             &mut materials,
             &mut cloud,
             base_ctx.atlas.as_deref_mut(),
+            atlas_pipeline_ready,
             |state, point, texture_limit, still_secs, victims| {
                 start_image_load_with_base(
                     state,
@@ -2564,6 +3059,7 @@ pub fn schedule_tiered_billboard_loads(
     );
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn schedule_tiered_billboard_loads_with_dispatch(
     commands: &mut Commands,
@@ -2583,8 +3079,8 @@ pub(crate) fn schedule_tiered_billboard_loads_with_dispatch(
     images: &mut Assets<Image>,
     materials: &mut Assets<StandardMaterial>,
     cloud: &mut PointCloud,
-    mut base_atlas: Option<&mut BaseBillboardAtlas>,
-    mut base_loader: Option<&mut BaseTileLoader>,
+    base_atlas: Option<&mut BaseBillboardAtlas>,
+    base_loader: Option<&mut BaseTileLoader>,
     tiers: &mut BillboardTierStore,
     mut dispatch_hero: impl FnMut(
         &mut ImageLoadingState,
@@ -2594,7 +3090,82 @@ pub(crate) fn schedule_tiered_billboard_loads_with_dispatch(
         Vec<usize>,
         bool,
     ),
+    dispatch_base: impl FnMut(&mut BaseTileLoader, usize, bool, &mut BillboardTierStore) -> bool,
+) {
+    schedule_tiered_billboard_loads_with_dispatch_3tier(
+        commands,
+        state,
+        controls,
+        pause_menu,
+        catalog,
+        navigation,
+        view_bounds,
+        texture_encoding,
+        budget,
+        video_still_seconds_for,
+        camera,
+        focal_length_px,
+        billboard_world_size,
+        hovered_image_id,
+        0.0,
+        true,
+        images,
+        materials,
+        cloud,
+        base_atlas,
+        base_loader,
+        None,
+        tiers,
+        |state, point, limit, still, victims, has_base, _mid_piggyback| {
+            dispatch_hero(state, point, limit, still, victims, has_base);
+        },
+        dispatch_base,
+        |_, _, _, _, _| false,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn schedule_tiered_billboard_loads_with_dispatch_3tier(
+    commands: &mut Commands,
+    state: &mut ImageLoadingState,
+    controls: &BillboardControls,
+    pause_menu: &PauseMenuState,
+    catalog: Option<&StartMenuState>,
+    navigation: &NavigationSettings,
+    view_bounds: &ViewBounds,
+    texture_encoding: BillboardTextureEncoding,
+    budget: &mut DecodeBudget,
+    video_still_seconds_for: impl Fn(&BillboardPoint) -> Option<f32>,
+    camera: Option<(&Transform, &FlyCamera)>,
+    focal_length_px: f32,
+    billboard_world_size: f32,
+    hovered_image_id: Option<usize>,
+    motion_rate: f32,
+    atlas_pipeline_ready: bool,
+    images: &mut Assets<Image>,
+    materials: &mut Assets<StandardMaterial>,
+    cloud: &mut PointCloud,
+    mut base_atlas: Option<&mut BaseBillboardAtlas>,
+    mut base_loader: Option<&mut BaseTileLoader>,
+    mut mid_loader: Option<&mut MidTileLoader>,
+    tiers: &mut BillboardTierStore,
+    mut dispatch_hero: impl FnMut(
+        &mut ImageLoadingState,
+        BillboardPoint,
+        u32,
+        Option<f32>,
+        Vec<usize>,
+        bool,
+        Option<bool>,
+    ),
     mut dispatch_base: impl FnMut(&mut BaseTileLoader, usize, bool, &mut BillboardTierStore) -> bool,
+    mut dispatch_mid: impl FnMut(
+        &mut MidTileLoader,
+        usize,
+        bool,
+        Option<bool>,
+        &mut BillboardTierStore,
+    ) -> bool,
 ) {
     if let Some(loader) = base_loader.as_deref_mut() {
         loader.sync_config(controls);
@@ -2618,23 +3189,50 @@ pub(crate) fn schedule_tiered_billboard_loads_with_dispatch(
         });
     }
 
-    let total_budget = state
+    let immediate_override = state.effective_budget_override.is_some();
+    let raw_total_budget = state
         .effective_budget_override
         .unwrap_or_else(|| controls.texture_budget_bytes());
-    let base_reserved = base_atlas.as_deref().map_or(0, |atlas| {
-        let pending_only = state
-            .pending_ready
-            .keys()
-            .filter(|id| !state.loaded.contains_key(id))
-            .count();
-        let total_points =
-            state.pending.len() + state.loaded.len() + state.in_flight.len() + pending_only;
-        atlas
-            .allocated_vram_bytes()
-            .max(atlas.planned_vram_bytes(total_points, total_budget))
-            .min(total_budget)
+    let hero_side_cap =
+        effective_hero_side_cap(controls.max_texture_side, texture_encoding.max_texture_side);
+    // Symmetric slider debounce: during the 450 ms UI slider settle window,
+    // Hero partitions against the same applied budget as Base + Mid so scrubbing
+    // the slider never evicts Hero down to 0 and reloads 450 ms later. Session
+    // GPU overrides and GPU yield (`0`) apply immediately.
+    let total_budget = base_atlas.as_deref().map_or(raw_total_budget, |atlas| {
+        atlas.effective_total_budget_bytes(raw_total_budget, hero_side_cap, immediate_override)
     });
-    let next_budget = total_budget.saturating_sub(base_reserved);
+    let pending_only = state
+        .pending_ready
+        .keys()
+        .filter(|id| !state.loaded.contains_key(id))
+        .count();
+    let total_points =
+        state.pending.len() + state.loaded.len() + state.in_flight.len() + pending_only;
+    let partition = base_atlas.as_deref().map(|atlas| {
+        if mid_loader.is_some() {
+            atlas.partition_budgets(total_budget, total_points, hero_side_cap)
+        } else {
+            // 2-tier callers without a `MidTileLoader` reserve Base only.
+            let base_reserved = atlas
+                .base_allocated_vram_bytes()
+                .max(atlas.planned_vram_bytes(total_points, total_budget))
+                .min(total_budget);
+            let base_layers = atlas.max_layers_for_budget(total_budget);
+            crate::base_atlas::TierVramPartition {
+                base_max_layers: base_layers,
+                base_target_layers: base_layers,
+                base_planned_bytes: base_reserved,
+                mid_enabled: false,
+                mid_max_layers: 0,
+                mid_max_tiles: 0,
+                hero_budget_bytes: total_budget.saturating_sub(base_reserved),
+            }
+        }
+    });
+    let next_budget = partition
+        .as_ref()
+        .map_or(total_budget, |p| p.hero_budget_bytes);
     state.total_texture_budget_bytes = total_budget;
     state.texture_budget_bytes = next_budget;
     if paused
@@ -2652,9 +3250,13 @@ pub(crate) fn schedule_tiered_billboard_loads_with_dispatch(
         focal_length_px,
         billboard_world_size,
         hovered_image_id,
+        motion_rate,
     };
 
     state.cancel_unreachable_loads(sched_view, view_bounds);
+    if let Some(loader) = mid_loader.as_deref_mut() {
+        loader.cancel_unreachable(sched_view.position, view_bounds, tiers);
+    }
     cancel_unreachable_pending_ready(
         state,
         sched_view,
@@ -2706,6 +3308,7 @@ pub(crate) fn schedule_tiered_billboard_loads_with_dispatch(
                 cloud,
                 base_atlas.as_deref_mut(),
                 Some(tiers),
+                atlas_pipeline_ready,
                 EvictionCause::OverBudget,
             );
         }
@@ -2716,41 +3319,82 @@ pub(crate) fn schedule_tiered_billboard_loads_with_dispatch(
         if let Some(loader) = base_loader.as_deref_mut() {
             loader.set_frame_classification_hints(None, Some(0));
         }
+        if let Some(loader) = mid_loader.as_deref_mut() {
+            loader.set_frame_classification_hints(None, 0.0, false, Some(0));
+        }
         return;
     }
 
     let base_in_flight = base_loader
         .as_deref()
         .map_or(0, BaseTileLoader::in_flight_count);
-    let total_in_flight = state.in_flight.len().saturating_add(base_in_flight);
+    let mid_in_flight = mid_loader
+        .as_deref()
+        .map_or(0, MidTileLoader::in_flight_count);
+    let total_in_flight = state
+        .in_flight
+        .len()
+        .saturating_add(base_in_flight)
+        .saturating_add(mid_in_flight);
     let worker_slots = state
         .max_in_flight
         .saturating_sub(total_in_flight)
         .min(budget.remaining());
 
-    let (base_active, base_capacity, base_resident, base_use_bc1) = match base_atlas.as_deref() {
+    // Even when the decode pool is saturated (`worker_slots == 0`), a hovered
+    // item that currently holds an in-flight Mid job can cancel that Mid job
+    // to free its own slot and dispatch Hero immediately!
+    let hovered_can_preempt_mid = worker_slots == 0
+        && budget.remaining() > 0
+        && mid_loader.is_some()
+        && hovered_image_id.is_some_and(|hid| {
+            tiers.is_mid_in_flight(hid)
+                && !state.in_flight.contains_key(&hid)
+                && !state.pending_ready.contains_key(&hid)
+                && (state.pending.get(hid).is_some()
+                    || (state.loaded.contains_key(&hid) && state.is_revised_resident(hid)))
+        });
+
+    let (
+        base_active,
+        base_capacity,
+        base_resident,
+        base_use_bc1,
+        mid_use_bc7,
+        mid_resident,
+        mid_has_allocated_free_slot,
+    ) = match base_atlas.as_deref() {
         Some(atlas) => (
             atlas.is_active(),
             atlas.tile_capacity(),
             atlas.resident_tile_count(),
             atlas.use_bc1(),
+            atlas.mid_use_bc7(),
+            atlas.mid_resident_tile_count(),
+            atlas.mid_has_allocated_free_slot(),
         ),
-        None => (false, 0, 0, true),
+        None => (false, 0, 0, true, true, 0, false),
     };
+    let mid_capacity = base_atlas
+        .as_deref()
+        .map_or(0, BaseBillboardAtlas::mid_max_tile_capacity)
+        .min(partition.as_ref().map_or(0, |p| p.mid_max_tiles));
+    let mid_active = base_active
+        && mid_loader.is_some()
+        && partition.as_ref().is_some_and(|p| p.mid_enabled)
+        && mid_capacity > 0;
     let mut reserved_heroes = state.reserved_victims();
 
-    // Ask for modest extra headroom beyond `worker_slots` so if a Hero
-    // candidate reserves a victim that another Hero candidate in the same frame
-    // would also need, the dispatcher moves cleanly to the next ranked work
-    // item without leaving a worker slot idle.
     let candidate_limit = if worker_slots > 0 {
         worker_slots
             .saturating_mul(2)
             .max(worker_slots.saturating_add(8))
+    } else if hovered_can_preempt_mid {
+        16
     } else {
         0
     };
-    let classification = tiers.classify_frame(
+    let classification = tiers.classify_frame_tiered(
         &clf_view,
         state.texture_budget_bytes,
         state.committed_texture_bytes(),
@@ -2758,6 +3402,9 @@ pub(crate) fn schedule_tiered_billboard_loads_with_dispatch(
         base_active,
         base_capacity,
         base_resident,
+        mid_active,
+        mid_capacity,
+        mid_resident,
         candidate_limit,
     );
 
@@ -2769,21 +3416,55 @@ pub(crate) fn schedule_tiered_billboard_loads_with_dispatch(
             classification.schedulable_base_known,
         );
     }
+    if let Some(loader) = mid_loader.as_deref_mut() {
+        loader.set_frame_classification_hints(
+            classification.mid_eviction_victim,
+            classification.mid_replace_floor,
+            classification.mid_eviction_victim_hidden_by_hero,
+            classification.schedulable_mid_known,
+        );
+    }
 
-    if worker_slots == 0 || classification.dispatches.is_empty() {
+    if (worker_slots == 0 && !hovered_can_preempt_mid) || classification.dispatches.is_empty() {
         return;
     }
 
+    let effective_slots = if worker_slots > 0 { worker_slots } else { 1 };
     let mut dispatched = 0usize;
     let mut hero_eviction_order: Option<Vec<usize>> = None;
     for action in classification.dispatches {
-        if dispatched >= worker_slots || budget.remaining() == 0 {
+        if dispatched >= effective_slots || budget.remaining() == 0 {
             break;
+        }
+        if worker_slots == 0
+            && !(action.tier == BillboardTier::Hero
+                && hovered_image_id == Some(action.image_id)
+                && tiers.is_mid_in_flight(action.image_id))
+        {
+            continue;
         }
         match action.tier {
             BillboardTier::Base => {
                 if let Some(loader) = base_loader.as_deref_mut() {
                     if dispatch_base(loader, action.image_id, base_use_bc1, tiers) {
+                        budget.take_allowance(1);
+                        dispatched += 1;
+                    }
+                }
+            }
+            BillboardTier::Mid => {
+                if let Some(loader) = mid_loader.as_deref_mut() {
+                    let piggyback_base_bc1 = (base_active
+                        && base_capacity > 0
+                        && !tiers.effective_has_base_for_id(action.image_id))
+                    .then_some(base_use_bc1);
+                    if dispatch_mid(
+                        loader,
+                        action.image_id,
+                        mid_use_bc7,
+                        piggyback_base_bc1,
+                        tiers,
+                    ) {
                         budget.take_allowance(1);
                         dispatched += 1;
                     }
@@ -2804,7 +3485,17 @@ pub(crate) fn schedule_tiered_billboard_loads_with_dispatch(
                     if budget.take_allowance(1) == 0 {
                         break;
                     }
+                    if tiers.is_mid_in_flight(action.image_id) {
+                        if let Some(loader) = mid_loader.as_deref_mut() {
+                            loader.cancel_in_flight_keep_pending(action.image_id, tiers);
+                        }
+                    }
                     let has_base = tiers.is_resident_base(point.image_id);
+                    let mid_piggyback = (mid_active
+                        && mid_has_allocated_free_slot
+                        && !tiers.is_resident_mid(point.image_id)
+                        && !tiers.is_mid_redundant(point.image_id))
+                    .then_some(mid_use_bc7);
                     let texture_limit =
                         billboard_texture_limit(controls, texture_encoding, point.is_video);
                     let video_still_seconds = video_still_seconds_for(&point);
@@ -2815,6 +3506,7 @@ pub(crate) fn schedule_tiered_billboard_loads_with_dispatch(
                         video_still_seconds,
                         vec![action.image_id],
                         has_base,
+                        mid_piggyback,
                     );
                     tiers.set_hero_in_flight(action.image_id, true);
                     dispatched += 1;
@@ -2829,6 +3521,7 @@ pub(crate) fn schedule_tiered_billboard_loads_with_dispatch(
                         continue;
                     };
                     let effective_has_base = tiers.effective_has_base_for_id(point.image_id);
+                    let has_mid = tiers.is_resident_mid(point.image_id);
                     let reserved_victims = if state.cache_is_full_for(&point) {
                         let order = hero_eviction_order.get_or_insert_with(|| {
                             classifier_eviction_order(state, &clf_view, tiers)
@@ -2839,6 +3532,7 @@ pub(crate) fn schedule_tiered_billboard_loads_with_dispatch(
                             &point,
                             cand_bytes,
                             effective_has_base,
+                            has_mid,
                             &clf_view,
                             tiers,
                             order,
@@ -2856,10 +3550,21 @@ pub(crate) fn schedule_tiered_billboard_loads_with_dispatch(
                         state.return_to_pending(point);
                         break;
                     }
+                    // Hovered Hero preempts an in-flight Mid decode cleanly.
+                    if tiers.is_mid_in_flight(action.image_id) {
+                        if let Some(loader) = mid_loader.as_deref_mut() {
+                            loader.cancel_in_flight_keep_pending(action.image_id, tiers);
+                        }
+                    }
                     for &victim in &reserved_victims {
                         reserved_heroes.insert(victim);
                     }
                     let has_base = tiers.is_resident_base(point.image_id);
+                    let mid_piggyback = (mid_active
+                        && mid_has_allocated_free_slot
+                        && !has_mid
+                        && !tiers.is_mid_redundant(point.image_id))
+                    .then_some(mid_use_bc7);
                     let texture_limit =
                         billboard_texture_limit(controls, texture_encoding, point.is_video);
                     let video_still_seconds = video_still_seconds_for(&point);
@@ -2871,6 +3576,7 @@ pub(crate) fn schedule_tiered_billboard_loads_with_dispatch(
                         video_still_seconds,
                         reserved_victims,
                         has_base,
+                        mid_piggyback,
                     );
                     tiers.set_hero_in_flight(action.image_id, true);
                     dispatched += 1;
@@ -2916,6 +3622,7 @@ pub(crate) fn schedule_image_loads_with_dispatcher(
         materials,
         cloud,
         None,
+        true,
         dispatch,
     );
 }
@@ -2937,6 +3644,7 @@ fn schedule_hero_only_with_dispatcher(
     materials: &mut Assets<StandardMaterial>,
     cloud: &mut PointCloud,
     base_atlas: Option<&mut BaseBillboardAtlas>,
+    atlas_pipeline_ready: bool,
     mut dispatch: impl FnMut(&mut ImageLoadingState, BillboardPoint, u32, Option<f32>, Vec<usize>),
 ) {
     let paused = billboard_work_paused(pause_menu, catalog);
@@ -2983,7 +3691,14 @@ fn schedule_hero_only_with_dispatcher(
     }
 
     evict_over_cache_limit(
-        commands, state, images, materials, cloud, base_atlas, valuation,
+        commands,
+        state,
+        images,
+        materials,
+        cloud,
+        base_atlas,
+        atlas_pipeline_ready,
+        valuation,
     );
 
     if paused || state.uploads_paused() || state.texture_budget_bytes == 0 {
@@ -3128,6 +3843,8 @@ pub(crate) fn publish_image_loading_stats(
     state: Res<ImageLoadingState>,
     base_atlas: Option<Res<BaseBillboardAtlas>>,
     base_loader: Option<Res<BaseTileLoader>>,
+    mid_loader: Option<Res<MidTileLoader>>,
+    tiers: Option<Res<BillboardTierStore>>,
     navigation: Res<NavigationSettings>,
     camera_query: Query<&Transform, With<FlyCamera>>,
     windows: Query<&Window, With<PrimaryWindow>>,
@@ -3136,7 +3853,10 @@ pub(crate) fn publish_image_loading_stats(
 ) {
     let base_atlas_ref = base_atlas.as_deref();
     let base_loader_ref = base_loader.as_deref();
-    let base_vram = base_atlas_ref.map_or(0, BaseBillboardAtlas::allocated_vram_bytes);
+    let mid_loader_ref = mid_loader.as_deref();
+    let total_atlas_vram = base_atlas_ref.map_or(0, BaseBillboardAtlas::allocated_vram_bytes);
+    let base_vram = base_atlas_ref.map_or(0, BaseBillboardAtlas::base_allocated_vram_bytes);
+    let mid_vram = base_atlas_ref.map_or(0, BaseBillboardAtlas::mid_allocated_vram_bytes);
     stats.loaded = state.loaded.len();
     stats.failed = state.failed.len();
     stats.in_flight = state.in_flight.len();
@@ -3144,10 +3864,12 @@ pub(crate) fn publish_image_loading_stats(
     stats.schedulable_pending = state.last_schedulable_hero.unwrap_or(state.pending.len());
     stats.uploaded_textures = state
         .last_upload_count
-        .saturating_add(base_loader_ref.map_or(0, BaseTileLoader::last_upload_count));
+        .saturating_add(base_loader_ref.map_or(0, BaseTileLoader::last_upload_count))
+        .saturating_add(mid_loader_ref.map_or(0, MidTileLoader::last_upload_count));
     stats.uploaded_bytes = state
         .last_upload_bytes
-        .saturating_add(base_loader_ref.map_or(0, BaseTileLoader::last_upload_bytes));
+        .saturating_add(base_loader_ref.map_or(0, BaseTileLoader::last_upload_bytes))
+        .saturating_add(mid_loader_ref.map_or(0, MidTileLoader::last_upload_bytes));
     stats.upload_queue = state
         .completed
         .len()
@@ -3156,6 +3878,14 @@ pub(crate) fn publish_image_loading_stats(
     stats.base_in_flight = base_loader_ref.map_or(0, BaseTileLoader::in_flight_count);
     stats.base_busy = base_loader_ref.is_some_and(|loader| !loader.workers_idle());
     stats.base_vram_bytes = base_vram;
+    stats.mid_tiled = base_atlas_ref.map_or(0, BaseBillboardAtlas::mid_resident_tile_count);
+    stats.mid_in_flight = mid_loader_ref.map_or(0, MidTileLoader::in_flight_count);
+    stats.mid_busy = mid_loader_ref.is_some_and(|loader| !loader.workers_idle());
+    stats.mid_vram_bytes = mid_vram;
+    stats.unique_covered = tiers.as_deref().map_or(
+        stats.loaded.saturating_add(stats.base_tiled),
+        BillboardTierStore::unique_covered_count,
+    );
     if let Some(loader) = base_loader_ref {
         let cs = loader.cache_stats();
         stats.tile_cache_enabled = cs.enabled;
@@ -3175,7 +3905,7 @@ pub(crate) fn publish_image_loading_stats(
     cache.update(&state, base_atlas_ref, view);
     stats.texture_bytes_used = state
         .committed_with_resident_bytes(cache.resident_bytes)
-        .saturating_add(base_vram);
+        .saturating_add(total_atlas_vram);
     stats.texture_budget_bytes = if base_atlas_ref.is_some() {
         state.total_texture_budget_bytes
     } else {
@@ -3185,6 +3915,7 @@ pub(crate) fn publish_image_loading_stats(
     if let Some(vis) = state.last_visibility {
         stats.visible_billboards = vis.visible_billboards;
         stats.visible_textured = vis.visible_textured;
+        stats.visible_mid = vis.visible_mid;
         stats.visible_hero = vis.visible_hero;
         stats.perceptual_quality = if vis.perceptual_weight_sum > 0.0 {
             (vis.perceptual_quality_sum / vis.perceptual_weight_sum) as f32
@@ -3195,6 +3926,7 @@ pub(crate) fn publish_image_loading_stats(
         let (visible, textured) = cache.counts;
         stats.visible_billboards = visible;
         stats.visible_textured = textured;
+        stats.visible_mid = 0;
         stats.visible_hero = stats.loaded.min(visible);
         stats.perceptual_quality = if visible > 0 {
             (textured as f32 / visible as f32).clamp(0.0, 1.0)
@@ -3246,7 +3978,7 @@ fn visible_coverage_counts(
         if !in_view(position) {
             continue;
         }
-        if base_atlas.is_some_and(|atlas| atlas.has_tile(image_id)) {
+        if base_atlas.is_some_and(|atlas| atlas.has_any_tile(image_id)) {
             textured += 1;
         } else {
             missing += 1;
@@ -3271,9 +4003,28 @@ pub fn receive_image_loads(
     mut cloud: ResMut<PointCloud>,
     mut billboard_query: Query<&mut MediaBillboard>,
     mut base_ctx: BaseReceiveContext,
+    mut upload_budget: Option<ResMut<FrameUploadBudget>>,
 ) {
     state.last_upload_count = 0;
     state.last_upload_bytes = 0;
+    let base_has_work = base_ctx
+        .loader
+        .as_deref()
+        .is_some_and(BaseTileLoader::has_pending_upload_work);
+    let mid_has_work = base_ctx
+        .mid_loader
+        .as_deref()
+        .is_some_and(MidTileLoader::has_pending_upload_work);
+    let mid_use_bc7 = base_ctx
+        .atlas
+        .as_deref()
+        .is_none_or(BaseBillboardAtlas::mid_use_bc7);
+    let mut fallback_budget = FrameUploadBudget::default();
+    let frame_budget: &mut FrameUploadBudget = match upload_budget.as_deref_mut() {
+        Some(b) => b,
+        None => &mut fallback_budget,
+    };
+    frame_budget.begin_frame(base_has_work, mid_has_work, mid_use_bc7);
     state.drain_stale_pending_surfaces(
         &mut images,
         &mut materials,
@@ -3311,6 +4062,10 @@ pub fn receive_image_loads(
         .hero_readiness
         .as_deref()
         .is_some_and(HeroSurfaceReadinessBridge::requires_render_ack);
+    let atlas_pipeline_ready = base_ctx
+        .hero_readiness
+        .as_deref()
+        .is_none_or(HeroSurfaceReadinessBridge::atlas_pipeline_ready);
 
     let frame_start = Instant::now();
     let view = scheduling_view(camera_query.single().ok(), &navigation);
@@ -3350,7 +4105,7 @@ pub fn receive_image_loads(
                 })
                 .unwrap_or(0)
         };
-        if !upload_fits_frame_budget(uploaded_textures, uploaded_bytes, completed_bytes) {
+        if !frame_budget.can_upload_hero(completed_bytes) {
             state.completed.push_front(completed);
             break;
         }
@@ -3436,9 +4191,11 @@ pub fn receive_image_loads(
                     });
                     uploaded_textures += 1;
                     uploaded_bytes += completed_bytes;
+                    frame_budget.record_hero(completed_bytes);
                 } else if completed.uploaded_surface.is_some() {
                     uploaded_textures += 1;
                     uploaded_bytes += completed_bytes;
+                    frame_budget.record_hero(completed_bytes);
                 }
             }
         }
@@ -3446,6 +4203,7 @@ pub fn receive_image_loads(
         state.in_flight.remove(&point.image_id);
         base_ctx.tiers.set_hero_in_flight(point.image_id, false);
         let had_base_before_piggyback = base_ctx.tiers.effective_has_base_for_id(point.image_id);
+        let had_mid_before_piggyback = base_ctx.tiers.is_resident_mid(point.image_id);
         let piggyback_tile = completed.base_tile.take();
         match completed.result {
             Ok(decoded) => {
@@ -3455,40 +4213,54 @@ pub fn receive_image_loads(
                             base_ctx.atlas.as_deref_mut(),
                             base_ctx.bridge.as_deref_mut(),
                         ) {
-                            let evicted = atlas.install_tile(
-                                point.image_id,
-                                tile,
-                                bridge,
-                                Some(&mut base_ctx.chunk_vis),
-                                view.position,
-                                &mut base_ctx.tiers,
-                            );
-                            if atlas.is_active() && atlas.has_tile(point.image_id) {
-                                if let Some(loader) = base_ctx.loader.as_deref_mut() {
-                                    loader.mark_tiled(point.image_id, &mut base_ctx.tiers);
+                            let base_bytes = tile.mips.len();
+                            if !frame_budget.can_upload_base(base_bytes) {
+                                frame_budget.note_base_blocked();
+                                // Skip optional Hero -> Base GPU piggyback on an
+                                // already-full/oversized Hero upload frame so
+                                // combined uploads never bypass the 4 MiB cap.
+                            } else {
+                                let evicted = atlas.install_tile(
+                                    point.image_id,
+                                    tile,
+                                    bridge,
+                                    Some(&mut base_ctx.chunk_vis),
+                                    view.position,
+                                    &mut base_ctx.tiers,
+                                );
+                                if atlas.is_active() && atlas.has_tile(point.image_id) {
+                                    uploaded_bytes += base_bytes;
+                                    frame_budget.record_hero_base_piggyback(base_bytes);
+                                    if let Some(loader) = base_ctx.loader.as_deref_mut() {
+                                        loader.mark_tiled(point.image_id, &mut base_ctx.tiers);
+                                    }
+                                    if atlas_pipeline_ready
+                                        && !state.is_drawable(point.image_id)
+                                        && atlas.is_tile_visible_on_base(point.image_id)
+                                    {
+                                        cloud.set_point_visible(point.image_id, false);
+                                    }
                                 }
-                                if !state.is_drawable(point.image_id)
-                                    && atlas.is_tile_visible_on_base(point.image_id)
-                                {
-                                    cloud.set_point_visible(point.image_id, false);
-                                }
-                            }
-                            if let Some(victim_id) = evicted {
-                                if !state.is_drawable(victim_id) {
-                                    cloud.set_point_visible(victim_id, true);
-                                }
-                                if let (Some(loader), Some(scene), Some(index)) = (
-                                    base_ctx.loader.as_deref_mut(),
-                                    base_ctx.scene.as_deref(),
-                                    base_ctx.point_index.as_deref(),
-                                ) {
-                                    if let Some(slot) = index.get(victim_id) {
-                                        if let Some(victim_point) = scene.image_points.get(slot) {
-                                            loader.enqueue_point(
-                                                victim_point,
-                                                Some(&base_ctx.video_times),
-                                                &mut base_ctx.tiers,
-                                            );
+                                if let Some(victim_id) = evicted {
+                                    if !state.is_drawable(victim_id)
+                                        && !atlas.has_any_tile(victim_id)
+                                    {
+                                        cloud.set_point_visible(victim_id, true);
+                                    }
+                                    if let (Some(loader), Some(scene), Some(index)) = (
+                                        base_ctx.loader.as_deref_mut(),
+                                        base_ctx.scene.as_deref(),
+                                        base_ctx.point_index.as_deref(),
+                                    ) {
+                                        if let Some(slot) = index.get(victim_id) {
+                                            if let Some(victim_point) = scene.image_points.get(slot)
+                                            {
+                                                loader.enqueue_point(
+                                                    victim_point,
+                                                    Some(&base_ctx.video_times),
+                                                    &mut base_ctx.tiers,
+                                                );
+                                            }
                                         }
                                     }
                                 }
@@ -3593,6 +4365,7 @@ pub fn receive_image_loads(
                                 &point,
                                 resident_bytes,
                                 had_base_before_piggyback,
+                                had_mid_before_piggyback,
                                 &clf_view,
                                 &base_ctx.tiers,
                                 &order,
@@ -3624,10 +4397,13 @@ pub fn receive_image_loads(
                             &mut materials,
                         );
                         // Even if Hero couldn't displace a resident, its piggybacked
-                        // Tier-0 tile was installed above so hide the cube if tiled.
-                        if base_ctx.atlas.as_deref().is_some_and(|atlas| {
-                            atlas.is_active() && atlas.is_tile_visible_on_base(point.image_id)
-                        }) {
+                        // Tier-0 tile was installed above so hide the cube if tiled
+                        // and atlas pipelines are compiled.
+                        if atlas_pipeline_ready
+                            && base_ctx.atlas.as_deref().is_some_and(|atlas| {
+                                atlas.is_active() && atlas.is_tile_visible_on_base(point.image_id)
+                            })
+                        {
                             cloud.set_point_visible(point.image_id, false);
                         }
                         state.cache_churn.discarded_decodes += 1;
@@ -3698,7 +4474,9 @@ pub fn receive_image_loads(
                     &mut materials,
                     &mut cloud,
                     base_ctx.atlas.as_deref_mut(),
+                    base_ctx.mid_loader.as_deref_mut(),
                     Some(&mut base_ctx.tiers),
+                    atlas_pipeline_ready,
                     &mut billboard_query,
                     &mut base_ctx.surface_query,
                 ) {
@@ -3775,6 +4553,7 @@ fn report_image_loading_progress(state: &mut ImageLoadingState) {
 pub struct CommitHeroContext<'w> {
     readiness: Option<ResMut<'w, HeroSurfaceReadinessBridge>>,
     base_atlas: Option<ResMut<'w, BaseBillboardAtlas>>,
+    mid_loader: Option<ResMut<'w, MidTileLoader>>,
     tiers: ResMut<'w, BillboardTierStore>,
     pause_menu: Option<Res<'w, PauseMenuState>>,
     catalog: Option<Res<'w, StartMenuState>>,
@@ -3809,6 +4588,7 @@ pub fn commit_ready_hero_billboards(
         _ => 0.0,
     };
     let current_view_gen = bridge.view_pipeline_gen();
+    let atlas_pipeline_ready = bridge.atlas_pipeline_ready();
     let acks = std::mem::take(&mut bridge.ready_acks);
     let mut changed = false;
     for (image_id, stage_gen, ack_view_gen) in acks {
@@ -3839,7 +4619,9 @@ pub fn commit_ready_hero_billboards(
             &mut materials,
             &mut cloud,
             ctx.base_atlas.as_deref_mut(),
+            ctx.mid_loader.as_deref_mut(),
             Some(&mut ctx.tiers),
+            atlas_pipeline_ready,
             &mut billboard_query,
             &mut surface_query,
         ) {
@@ -3910,7 +4692,9 @@ fn commit_pending_ready_hero(
     materials: &mut Assets<StandardMaterial>,
     cloud: &mut PointCloud,
     mut base_atlas: Option<&mut BaseBillboardAtlas>,
+    mid_loader: Option<&mut MidTileLoader>,
     mut tiers: Option<&mut BillboardTierStore>,
+    atlas_pipeline_ready: bool,
     billboard_query: &mut Query<&mut MediaBillboard>,
     surface_query: &mut BillboardSurfaceQuery,
 ) -> bool {
@@ -4029,6 +4813,7 @@ fn commit_pending_ready_hero(
                 cloud,
                 base_atlas.as_deref_mut(),
                 tiers.as_deref_mut(),
+                atlas_pipeline_ready,
                 EvictionCause::Arrival,
             );
         }
@@ -4072,6 +4857,9 @@ fn commit_pending_ready_hero(
     if let Some(atlas) = base_atlas {
         atlas.set_hidden_by_hero(image_id, true);
     }
+    if let (Some(loader), Some(tiers)) = (mid_loader, tiers.as_deref_mut()) {
+        loader.cancel_in_flight_keep_pending(image_id, tiers);
+    }
     if state.evicted_ids.contains(&image_id) {
         state.cache_churn.reloads += 1;
         if pending.into_free_room {
@@ -4102,6 +4890,7 @@ fn commit_pending_ready_hero(
     true
 }
 
+#[cfg(test)]
 fn upload_fits_frame_budget(
     uploaded_count: usize,
     uploaded_bytes: usize,
@@ -4418,6 +5207,7 @@ fn evict_over_cache_limit(
     materials: &mut Assets<StandardMaterial>,
     cloud: &mut PointCloud,
     mut base_atlas: Option<&mut BaseBillboardAtlas>,
+    atlas_pipeline_ready: bool,
     valuation: Valuation,
 ) {
     if !state.cache_over_limit() {
@@ -4448,6 +5238,7 @@ fn evict_over_cache_limit(
             cloud,
             base_atlas.as_deref_mut(),
             None,
+            atlas_pipeline_ready,
             EvictionCause::OverBudget,
         );
     }
@@ -4576,6 +5367,7 @@ fn evict_loaded_billboard(
     cloud: &mut PointCloud,
     base_atlas: Option<&mut BaseBillboardAtlas>,
     tiers: Option<&mut BillboardTierStore>,
+    atlas_pipeline_ready: bool,
     cause: EvictionCause,
 ) {
     // Any refresh still decoding or staged for GPU readiness is now for a
@@ -4607,13 +5399,13 @@ fn evict_loaded_billboard(
     state.preserved_surface_sizes.remove(&image_id);
     commands.entity(record.entity).despawn();
     record.surface_assets.remove(images, materials);
-    let demoted_to_base = if let Some(atlas) = base_atlas {
+    let demoted_to_atlas = if let Some(atlas) = base_atlas {
         atlas.set_hidden_by_hero(image_id, false);
-        atlas.has_tile(image_id)
+        atlas_pipeline_ready && atlas.is_active() && atlas.has_any_tile(image_id)
     } else {
         false
     };
-    if !demoted_to_base {
+    if !demoted_to_atlas {
         cloud.set_point_visible(record.point.image_id, true);
     }
     match cause {
@@ -4622,6 +5414,30 @@ fn evict_loaded_billboard(
     }
     state.evicted_ids.insert(image_id);
     state.return_to_pending(record.point);
+}
+
+struct MidPiggybackRequest {
+    use_bc7: bool,
+    completed: CompletedWork<MidTileWorkResult>,
+    workers_active: Arc<AtomicUsize>,
+    generation: u64,
+    visual_hash: u64,
+}
+
+enum MidPiggybackSource {
+    Still(image::DynamicImage),
+    VideoFrame {
+        frame: DecodedImage,
+        source_size: Option<UVec2>,
+    },
+}
+
+struct MidWorkerGuard(Arc<AtomicUsize>);
+
+impl Drop for MidWorkerGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, AtomicOrdering::Release);
+    }
 }
 
 /// `video_still_seconds` is `Some` for a video: the time its still frame is
@@ -4640,6 +5456,29 @@ fn start_image_load_with_base(
     reserved_victims: Vec<usize>,
     base_tile_bc1: Option<bool>,
     tile_cache: Option<TileDiskCache>,
+) {
+    start_image_load_with_base_and_mid(
+        state,
+        point,
+        texture_limit,
+        video_still_seconds,
+        reserved_victims,
+        base_tile_bc1,
+        tile_cache,
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_image_load_with_base_and_mid(
+    state: &mut ImageLoadingState,
+    point: BillboardPoint,
+    texture_limit: u32,
+    video_still_seconds: Option<f32>,
+    reserved_victims: Vec<usize>,
+    base_tile_bc1: Option<bool>,
+    tile_cache: Option<TileDiskCache>,
+    mid_piggyback: Option<MidPiggybackRequest>,
 ) {
     let cancel = CancelToken::new();
     state.in_flight.insert(
@@ -4660,34 +5499,67 @@ fn start_image_load_with_base(
         let piggyback_bc1 = (point.status != PointStatus::Generating)
             .then_some(base_tile_bc1)
             .flatten();
-        let (result, used_fallback, base_tile) = decode_and_encode_billboard(
+        let want_mid = mid_piggyback.is_some()
+            && point.status != PointStatus::Generating
+            && point.tile.is_none();
+        let image_id = point.image_id;
+        let (result, used_fallback, base_tile, mid_source) = decode_and_encode_billboard(
             &point,
             texture_limit,
             video_still_seconds,
             texture_format,
             piggyback_bc1,
             tile_cache.as_ref(),
+            want_mid,
             &cancel,
         );
         let encode_tally = result
             .as_ref()
             .map(|decoded| decoded.encode_tally)
             .unwrap_or_default();
+        // Deliver Hero immediately BEFORE encoding the optional post-Hero Mid
+        // piggyback so Hero latency sees zero added overhead.
         completed.push(ImageLoadResult {
             point,
             texture_limit,
             encode_tally,
             encode_tally_counted: false,
             result,
-            cancel,
+            cancel: cancel.clone(),
             uploaded_surface: None,
             used_fallback,
             base_tile,
         });
+        if let (Some(req), Some(source)) = (mid_piggyback, mid_source) {
+            if !used_fallback && !cancel.is_cancelled() {
+                req.workers_active.fetch_add(1, AtomicOrdering::Relaxed);
+                let _mid_guard = MidWorkerGuard(Arc::clone(&req.workers_active));
+                let tile = match source {
+                    MidPiggybackSource::Still(img) => {
+                        encode_mid_tile_from_dynamic(&img, req.use_bc7)
+                    }
+                    MidPiggybackSource::VideoFrame { frame, source_size } => {
+                        encode_mid_tile_from_decoded(&frame, source_size, req.use_bc7)
+                    }
+                };
+                if !cancel.is_cancelled() && tile.is_some() {
+                    req.completed.push(MidTileWorkResult {
+                        generation: req.generation,
+                        image_id,
+                        visual_hash: req.visual_hash,
+                        from_hero_piggyback: true,
+                        tile,
+                        piggyback_base: None,
+                        cancel,
+                    });
+                }
+            }
+        }
         workers.fetch_sub(1, AtomicOrdering::Release);
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decode_and_encode_billboard(
     point: &BillboardPoint,
     texture_limit: u32,
@@ -4695,19 +5567,21 @@ fn decode_and_encode_billboard(
     texture_format: BillboardTextureFormat,
     piggyback_base_bc1: Option<bool>,
     tile_cache: Option<&TileDiskCache>,
+    want_mid_source: bool,
     cancel: &CancelToken,
 ) -> (
     Result<DecodedBillboardImage, String>,
     bool,
     Option<EncodedBaseTile>,
+    Option<MidPiggybackSource>,
 ) {
     if cancel.is_cancelled() {
-        return (Err("Decode cancelled".to_owned()), false, None);
+        return (Err("Decode cancelled".to_owned()), false, None, None);
     }
     if let Some(face) = &point.tile {
         let decoded = crate::kind_tile::render_tile(face);
         if cancel.is_cancelled() {
-            return (Err("Decode cancelled".to_owned()), false, None);
+            return (Err("Decode cancelled".to_owned()), false, None, None);
         }
         let base_tile = piggyback_base_bc1
             .and_then(|bc1| encode_base_tile_from_decoded(&decoded, point.source_size, bc1));
@@ -4715,16 +5589,17 @@ fn decode_and_encode_billboard(
             Ok(encode_billboard_surface(&decoded, texture_format)),
             false,
             base_tile,
+            None,
         );
     }
     if let Some(still_seconds) = video_still_seconds {
         let frame = match decode_video_still(Path::new(&*point.path), still_seconds, texture_limit)
         {
             Ok(frame) => frame,
-            Err(error) => return (Err(error.to_string()), false, None),
+            Err(error) => return (Err(error.to_string()), false, None, None),
         };
         if cancel.is_cancelled() {
-            return (Err("Decode cancelled".to_owned()), false, None);
+            return (Err("Decode cancelled".to_owned()), false, None, None);
         }
         let base_tile = piggyback_base_bc1
             .and_then(|bc1| encode_base_tile_from_decoded(&frame, point.source_size, bc1));
@@ -4739,33 +5614,48 @@ fn decode_and_encode_billboard(
                 cache.put(key, stamp, tile);
             }
         }
-        return (
-            Ok(encode_billboard_surface(&frame, texture_format)),
-            false,
-            base_tile,
-        );
+        let encoded = encode_billboard_surface(&frame, texture_format);
+        let mid_source = want_mid_source.then_some(MidPiggybackSource::VideoFrame {
+            frame,
+            source_size: point.source_size,
+        });
+        return (Ok(encoded), false, base_tile, mid_source);
     }
 
     let Some(face_path) = point.display_face_path.as_deref() else {
-        return (Err("missing display face".to_owned()), false, None);
+        return (Err("missing display face".to_owned()), false, None, None);
     };
     let path = Path::new(face_path);
     match open_image_dynamic(path) {
         Ok(source) => {
             if cancel.is_cancelled() {
-                return (Err("Decode cancelled".to_owned()), false, None);
+                return (Err("Decode cancelled".to_owned()), false, None, None);
             }
-            let (encoded, base_tile) = match encode_still_billboard_surface_dynamic(
-                source,
-                texture_limit,
-                texture_format,
-                piggyback_base_bc1,
-            ) {
-                Ok(pair) => pair,
-                Err(error) => return (Err(error.to_string()), false, None),
+            let (encoded, base_tile, mid_source) = if want_mid_source {
+                match encode_still_billboard_surface_dynamic_ref(
+                    &source,
+                    texture_limit,
+                    texture_format,
+                    piggyback_base_bc1,
+                ) {
+                    Ok((encoded, base_tile)) => {
+                        (encoded, base_tile, Some(MidPiggybackSource::Still(source)))
+                    }
+                    Err(error) => return (Err(error.to_string()), false, None, None),
+                }
+            } else {
+                match encode_still_billboard_surface_dynamic(
+                    source,
+                    texture_limit,
+                    texture_format,
+                    piggyback_base_bc1,
+                ) {
+                    Ok((encoded, base_tile)) => (encoded, base_tile, None),
+                    Err(error) => return (Err(error.to_string()), false, None, None),
+                }
             };
             if cancel.is_cancelled() {
-                return (Err("Decode cancelled".to_owned()), false, None);
+                return (Err("Decode cancelled".to_owned()), false, None, None);
             }
             if let (Some(tile), Some(cache)) = (base_tile.as_ref(), tile_cache) {
                 if tile.bc1 {
@@ -4774,9 +5664,9 @@ fn decode_and_encode_billboard(
                     cache.put(key, stamp, tile);
                 }
             }
-            (Ok(encoded), false, base_tile)
+            (Ok(encoded), false, base_tile, mid_source)
         }
-        Err(_) if cancel.is_cancelled() => (Err("Decode cancelled".to_owned()), false, None),
+        Err(_) if cancel.is_cancelled() => (Err("Decode cancelled".to_owned()), false, None, None),
         Err(error) if point.status == PointStatus::Generating => {
             eprintln!(
                 "Live preview for image {} unavailable ({error:#}); falling back to status card",
@@ -4787,9 +5677,10 @@ fn decode_and_encode_billboard(
                 Ok(encode_billboard_surface(&card, texture_format)),
                 true,
                 None,
+                None,
             )
         }
-        Err(error) => (Err(error.to_string()), false, None),
+        Err(error) => (Err(error.to_string()), false, None, None),
     }
 }
 
@@ -5450,7 +6341,7 @@ fn pending_cell_size(points: &[BillboardPoint]) -> f32 {
 /// velocity rather than a frame-to-frame position delta: the velocity is
 /// already inertia-smoothed, is available on the very first frame of a move,
 /// and does not read as motion when the camera is only rotating.
-fn scheduling_view(
+pub(crate) fn scheduling_view(
     camera: Option<(&Transform, &FlyCamera)>,
     navigation: &NavigationSettings,
 ) -> SchedulingView {
@@ -8416,6 +9307,7 @@ mod tests {
                             &mut materials,
                             &mut cloud,
                             None,
+                            true,
                             valuation,
                         );
                         queue.apply(world);
@@ -9182,6 +10074,7 @@ mod tests {
                 &mut cloud,
                 Some(&mut atlas),
                 None,
+                true,
                 EvictionCause::Arrival,
             );
             evict_loaded_billboard(
@@ -9193,6 +10086,7 @@ mod tests {
                 &mut cloud,
                 Some(&mut atlas),
                 None,
+                true,
                 EvictionCause::Arrival,
             );
         }
@@ -9290,6 +10184,7 @@ mod tests {
             focal_length_px: 1200.0,
             billboard_world_size: 4.0,
             hovered_image_id: None,
+            motion_rate: 0.0,
         };
         let mut tiers = app.world_mut().resource_mut::<BillboardTierStore>();
         let out = tiers.classify_frame(&view, budget, 0, &HashSet::new(), true, 1024, 0, 8);
@@ -9346,12 +10241,14 @@ mod tests {
             focal_length_px: 1200.0,
             billboard_world_size: 4.0,
             hovered_image_id: None,
+            motion_rate: 0.0,
         };
         let order = classifier_eviction_order(&state, &view, &tiers);
         let victims_pre_piggyback = replacement_victims_by_classifier(
             &state,
             &p_mid,
             bytes,
+            false,
             false,
             &view,
             &tiers,
@@ -9382,6 +10279,7 @@ mod tests {
             focal_length_px: 1200.0,
             billboard_world_size: 4.0,
             hovered_image_id: None,
+            motion_rate: 0.0,
         };
         let mb = 1024 * 1024usize;
         let mut seed = 0x5EED_CAFE_1234_5678u64;
@@ -9478,11 +10376,13 @@ mod tests {
                     continue;
                 }
                 let cand_has_base = tiers.effective_has_base_for_id(pt.image_id);
+                let cand_has_mid = tiers.is_resident_mid(pt.image_id);
                 let victims = replacement_victims_by_classifier(
                     &state,
                     pt,
                     cand_bytes,
                     cand_has_base,
+                    cand_has_mid,
                     &view,
                     &tiers,
                     &order,
@@ -9506,6 +10406,30 @@ mod tests {
             has_alpha: false,
             bc1: false,
             mips: vec![0u8; crate::media_decode::BASE_TILE_RGBA8_BYTES],
+        }
+    }
+
+    fn make_test_base_tile_fmt(source_size: UVec2, bc1: bool, has_alpha: bool) -> EncodedBaseTile {
+        EncodedBaseTile {
+            source_size,
+            avg_rgba: [128, 128, 128, if has_alpha { 180 } else { 255 }],
+            has_alpha,
+            bc1,
+            mips: vec![0u8; EncodedBaseTile::expected_byte_len(bc1)],
+        }
+    }
+
+    fn make_test_mid_tile_fmt(
+        source_size: UVec2,
+        bc7: bool,
+        has_alpha: bool,
+    ) -> crate::media_decode::EncodedMidTile {
+        crate::media_decode::EncodedMidTile {
+            source_size,
+            avg_rgba: [128, 128, 128, if has_alpha { 180 } else { 255 }],
+            has_alpha,
+            bc7,
+            mips: vec![0u8; crate::media_decode::EncodedMidTile::expected_byte_len(bc7)],
         }
     }
 
@@ -10987,6 +11911,7 @@ mod tests {
                     &mut cloud,
                     Some(&mut atlas),
                     Some(&mut tiers),
+                    true,
                     EvictionCause::OverBudget,
                 );
             }
@@ -11009,18 +11934,27 @@ mod tests {
     fn randomized_multi_op_consistency_property_holds_across_all_lifecycle_transitions() {
         use crate::base_tile_loader::receive_base_tiles;
         use crate::catalog_load::{
-            patch_billboard_point_stores, sync_billboard_tier_stores_for_points,
+            patch_billboard_point_stores, point_cloud_points, sync_billboard_tier_stores_for_points,
         };
-        use crate::tier_classifier::audit_state_consistency;
+        use crate::mid_tile_loader::{receive_mid_tiles, MidTileLoader};
+        use crate::point_cloud::PointCloudMaterial;
+        use crate::tier_classifier::audit_state_consistency_full;
         bevy::tasks::AsyncComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default);
 
         let make_pt = |id: usize, rev: u64, decodable: bool, key_ver: u64| -> BillboardPoint {
             let mut p = test_point(
                 id,
-                Vec3::new((id % 6) as f32 * 3.0 - 7.5, 0.0, -5.0 - (id as f32)),
+                Vec3::new((id % 6) as f32 * 3.0 - 7.5, 0.0, -5.0 - (id as f32) * 5.0),
             );
             p.point_key = Some(format!("k_{id}_v{key_ver}").into());
-            p.source_size = Some(UVec2::splat(64));
+            // Mix 12 MP (4000x3000) and 4 MP (2048x2048) stills spanning 7m..62m so
+            // all 3-tier paths (`Unloaded->Base`, `Unloaded->Mid + Mid->Base piggyback`,
+            // `Base->Mid`, `Hero + Hero->Mid piggyback`, and hover preemption) fire naturally.
+            p.source_size = Some(if id.is_multiple_of(2) {
+                UVec2::new(4000, 3000)
+            } else {
+                UVec2::splat(2048)
+            });
             p.media_rev = rev;
             p.display_face_path = decodable.then(|| format!("/img_{id}_r{rev}.png").into());
             p.status = if decodable {
@@ -11032,55 +11966,56 @@ mod tests {
         };
 
         let mut points: Vec<BillboardPoint> = (0..12).map(|id| make_pt(id, 0, true, 0)).collect();
-        let initial_budget = 64 * 1024 * 1024;
+        let initial_budget = 1024 * 1024 * 1024usize;
 
         let mut app = App::new();
         let mut pause_menu = PauseMenuState::default();
         pause_menu.resume();
         let mut atlas = BaseBillboardAtlas::default();
-        atlas.configure_device(
-            BillboardTextureEncoding {
-                format: BillboardTextureFormat::Rgba8,
-                max_texture_side: 512,
-            },
-            4,
-        );
+        let encoding = BillboardTextureEncoding {
+            format: BillboardTextureFormat::Bc7,
+            max_texture_side: 2048,
+        };
+        atlas.configure_device(encoding, 16);
         let bridge = BaseAtlasRenderBridge::default();
         let tiers = BillboardTierStore::default();
         let mut state = ImageLoadingState::new(points.clone(), initial_budget, 4, 0);
-        state.texture_format = BillboardTextureFormat::Rgba8;
+        state.configure_encoding(encoding, 0);
         let loader = BaseTileLoader::in_memory(4);
+        let mid_loader = MidTileLoader::new();
+        let mut readiness = HeroSurfaceReadinessBridge::new(true);
+        readiness.set_atlas_pipeline_ready_for_test(true);
 
         app.insert_resource(state)
-            .insert_resource(HeroSurfaceReadinessBridge::new(true))
+            .insert_resource(readiness)
             .insert_resource(pause_menu)
             .insert_resource(BillboardMesh(Handle::default()))
-            .insert_resource(BillboardWorldSize(1.0))
+            .insert_resource(BillboardWorldSize(4.68))
             .insert_resource(NavigationSettings::new(4.0, 10.0))
             .insert_resource(ViewBounds::default())
-            .insert_resource(BillboardControls::new(64, 0))
+            .insert_resource(BillboardControls::new(1024, 0))
             .insert_resource(ScoreHudState::default())
-            .insert_resource(BillboardTextureEncoding {
-                format: BillboardTextureFormat::Rgba8,
-                max_texture_side: 512,
-            })
+            .insert_resource(encoding)
             .insert_resource(DecodeBudget::new(4))
             .init_resource::<Assets<Mesh>>()
             .init_resource::<Assets<Image>>()
             .init_resource::<Assets<StandardMaterial>>()
+            .init_resource::<Assets<PointCloudMaterial>>()
             .init_resource::<Assets<bevy::render::storage::ShaderStorageBuffer>>()
             .init_resource::<Assets<crate::base_atlas::BaseBillboardMaterial>>()
             .init_resource::<PointCloud>()
             .insert_resource(atlas)
             .insert_resource(bridge)
             .insert_resource(loader)
+            .insert_resource(mid_loader)
             .insert_resource(tiers)
             .add_systems(
                 Update,
                 (
-                    receive_base_tiles,
                     receive_image_loads,
                     commit_ready_hero_billboards,
+                    receive_base_tiles,
+                    receive_mid_tiles,
                 )
                     .chain(),
             );
@@ -11089,8 +12024,11 @@ mod tests {
             |world: &mut World, pts: &[BillboardPoint], preserve_tiles: bool, new_session: bool| {
                 let mut q = bevy::ecs::world::CommandQueue::default();
                 let st = world.remove_resource::<ImageLoadingState>().unwrap();
-                let mut cloud = world.remove_resource::<PointCloud>().unwrap();
+                let _old_cloud = world.remove_resource::<PointCloud>().unwrap();
                 let mut meshes = world.remove_resource::<Assets<Mesh>>().unwrap();
+                let mut pc_mats = world
+                    .remove_resource::<Assets<PointCloudMaterial>>()
+                    .unwrap();
                 let imgs = world.remove_resource::<Assets<Image>>().unwrap();
                 let buffers = world
                     .remove_resource::<Assets<bevy::render::storage::ShaderStorageBuffer>>()
@@ -11101,18 +12039,33 @@ mod tests {
                 let mut atlas = world.remove_resource::<BaseBillboardAtlas>().unwrap();
                 let mut bridge = world.remove_resource::<BaseAtlasRenderBridge>().unwrap();
                 let mut loader = world.remove_resource::<BaseTileLoader>().unwrap();
+                let mut mid_loader = world.remove_resource::<MidTileLoader>().unwrap();
                 let mut tiers = world.remove_resource::<BillboardTierStore>().unwrap();
-                {
+                let mut cloud = {
                     let mut commands = Commands::new(&mut q, world);
+                    let mut c = PointCloud::default();
+                    c.rebuild(
+                        &mut commands,
+                        &mut meshes,
+                        &mut pc_mats,
+                        point_cloud_points(pts),
+                        0.12,
+                    );
+                    for p in pts {
+                        if st.is_drawable(p.image_id) {
+                            c.set_point_visible(p.image_id, false);
+                        }
+                    }
                     sync_billboard_tier_stores_for_points(
                         &mut commands,
                         pts,
-                        1.0,
+                        4.68,
                         4,
                         preserve_tiles,
                         new_session,
+                        true,
                         &st,
-                        Some(&mut cloud),
+                        Some(&mut c),
                         Some(&mut meshes),
                         &imgs,
                         Some(&mut atlas),
@@ -11120,31 +12073,48 @@ mod tests {
                         Some(&mut base_mats),
                         Some(&buffers),
                         Some(&mut loader),
+                        Some(&mut mid_loader),
                         None,
                         &mut tiers,
                     );
+                    c
+                };
+                if !atlas.is_active() {
+                    for p in pts {
+                        if !st.is_drawable(p.image_id) {
+                            cloud.set_point_visible(p.image_id, true);
+                        }
+                    }
                 }
                 q.apply(world);
                 world.insert_resource(st);
                 world.insert_resource(cloud);
                 world.insert_resource(meshes);
+                world.insert_resource(pc_mats);
                 world.insert_resource(imgs);
                 world.insert_resource(buffers);
                 world.insert_resource(base_mats);
                 world.insert_resource(atlas);
                 world.insert_resource(bridge);
                 world.insert_resource(loader);
+                world.insert_resource(mid_loader);
                 world.insert_resource(tiers);
             };
 
         run_shared_rebuild(app.world_mut(), &points, false, true);
 
         let audit = |world: &World| {
-            audit_state_consistency(
+            let atlas_ready = world
+                .resource::<HeroSurfaceReadinessBridge>()
+                .atlas_pipeline_ready();
+            audit_state_consistency_full(
                 world.resource::<BillboardTierStore>(),
                 world.resource::<ImageLoadingState>(),
                 world.resource::<BaseBillboardAtlas>(),
                 Some(world.resource::<BaseTileLoader>()),
+                Some(world.resource::<MidTileLoader>()),
+                Some(world.resource::<PointCloud>()),
+                atlas_ready,
             );
         };
         audit(app.world());
@@ -11159,17 +12129,33 @@ mod tests {
         let mut splat_on = false;
         let mut yielding = false;
         let mut active_budget = initial_budget;
+        let mut active_max_side: u32 = 0;
         let mut saw_scheduler_hero_dispatch = false;
         let mut saw_scheduler_base_dispatch = false;
+        let mut saw_scheduler_mid_dispatch = false;
+        let mut saw_hero_mid_piggyback = false;
+        let mut saw_mid_base_piggyback = false;
+        let mut saw_hover_preempt_mid = false;
         let mut saw_hydration = false;
 
         for step in 0..180u32 {
-            let op = next_u32() % 12;
+            // Seed deterministic coverage before 173 random fuzz steps:
+            // - step 0: disk-cache hydration (`ST_CACHED_BASE`)
+            // - step 1..=4: Base + Mid (incl. Mid->Base piggyback) + near Hero -> allocates Mid layer with free slots!
+            // - step 5: schedule without draining (saturates workers with in-flight Mid!)
+            // - step 6: hover in-flight Mid -> saturated Hero preemption + Hero->Mid piggyback into Mid's free slots!
+            let op = match step {
+                0 => 11,
+                1..=4 => 0,
+                5 => 12,
+                6 => 0,
+                _ => next_u32() % 15,
+            };
             match op {
-                0 => {
-                    // Drive real production `schedule_tiered_billboard_loads_with_dispatch`
-                    // with mock Hero + Base dispatchers that populate `in_flight` and
-                    // push completions/failures, auditing BOTH mid-flight and after drain!
+                0 | 12 => {
+                    // Drive real production `schedule_tiered_billboard_loads_with_dispatch_3tier`
+                    // with mock Hero + Base + Mid dispatchers (including Mid->Base and
+                    // Hero->Mid piggybacks + hovered Hero preempting in-flight Mid).
                     if splat_on || points.is_empty() {
                         continue;
                     }
@@ -11181,15 +12167,33 @@ mod tests {
                         velocity: Vec3::ZERO,
                         velocity_response: 6.5,
                     };
-                    let hero_outcome = next_u32() % 5;
-                    let base_outcome = next_u32() % 4;
+                    let hero_outcome = if step <= 6 { 2 } else { next_u32() % 5 };
+                    let base_outcome = if step <= 6 { 1 } else { next_u32() % 4 };
+                    let mid_outcome = if step <= 6 { 1 } else { next_u32() % 4 };
+                    let mid_alpha = (next_u32() & 1) == 0;
+                    let base_alpha = (next_u32() & 1) == 0;
+                    // When a Mid is in flight, hover that ID to exercise preemption.
+                    let hover_id = {
+                        let ml = app.world().resource::<MidTileLoader>();
+                        ml.in_flight_ids()
+                            .next()
+                            .or_else(|| Some(points[(step as usize) % points.len()].image_id))
+                    };
+                    let mid_had_in_flight_hover = hover_id.is_some_and(|id| {
+                        app.world()
+                            .resource::<BillboardTierStore>()
+                            .is_mid_in_flight(id)
+                    });
+                    let mid_completed_sink =
+                        app.world().resource::<MidTileLoader>().completed_sender();
+                    let mid_gen = app.world().resource::<MidTileLoader>().generation();
                     {
                         let world = app.world_mut();
                         let mut q = bevy::ecs::world::CommandQueue::default();
                         let mut st = world.remove_resource::<ImageLoadingState>().unwrap();
                         let controls = BillboardControls::new(
                             ((active_budget / (1024 * 1024)) as u32).max(1),
-                            0,
+                            active_max_side,
                         );
                         let pause_menu = world.remove_resource::<PauseMenuState>().unwrap();
                         let navigation = world.remove_resource::<NavigationSettings>().unwrap();
@@ -11201,10 +12205,14 @@ mod tests {
                         let mut cloud = world.remove_resource::<PointCloud>().unwrap();
                         let mut atlas = world.remove_resource::<BaseBillboardAtlas>().unwrap();
                         let mut loader = world.remove_resource::<BaseTileLoader>().unwrap();
+                        let mut mid_loader = world.remove_resource::<MidTileLoader>().unwrap();
                         let mut tiers = world.remove_resource::<BillboardTierStore>().unwrap();
+                        let atlas_ready = world
+                            .resource::<HeroSurfaceReadinessBridge>()
+                            .atlas_pipeline_ready();
                         {
                             let mut commands = Commands::new(&mut q, world);
-                            schedule_tiered_billboard_loads_with_dispatch(
+                            schedule_tiered_billboard_loads_with_dispatch_3tier(
                                 &mut commands,
                                 &mut st,
                                 &controls,
@@ -11217,19 +12225,30 @@ mod tests {
                                 |_| None,
                                 Some((&cam_transform, &fly)),
                                 1200.0,
-                                1.0,
-                                Some(points[(step as usize) % points.len()].image_id),
+                                4.68,
+                                hover_id,
+                                0.0,
+                                atlas_ready,
                                 &mut imgs,
                                 &mut mats,
                                 &mut cloud,
                                 Some(&mut atlas),
                                 Some(&mut loader),
+                                Some(&mut mid_loader),
                                 &mut tiers,
-                                |state, point, texture_limit, _, reserved_victims, _| {
+                                |state,
+                                 point,
+                                 texture_limit,
+                                 _,
+                                 reserved_victims,
+                                 _,
+                                 mid_piggyback_bc7| {
                                     saw_scheduler_hero_dispatch = true;
+                                    if mid_had_in_flight_hover && hover_id == Some(point.image_id) {
+                                        saw_hover_preempt_mid = true;
+                                    }
                                     match hero_outcome {
                                         0 => {
-                                            // Simulated Hero decode error.
                                             let cancel = state.register_simulated_in_flight(
                                                 point.clone(),
                                                 texture_limit,
@@ -11248,7 +12267,6 @@ mod tests {
                                             });
                                         }
                                         1 => {
-                                            // Simulated degenerate empty decoded surface.
                                             let cancel = state.register_simulated_in_flight(
                                                 point.clone(),
                                                 texture_limit,
@@ -11271,6 +12289,8 @@ mod tests {
                                             });
                                         }
                                         _ => {
+                                            let vhash = point_visual_hash(&point);
+                                            let id = point.image_id;
                                             push_test_hero_completion(
                                                 state,
                                                 point,
@@ -11278,16 +12298,62 @@ mod tests {
                                                 64,
                                                 reserved_victims,
                                             );
+                                            if let Some(use_bc7) = mid_piggyback_bc7 {
+                                                saw_hero_mid_piggyback = true;
+                                                mid_completed_sink.push(MidTileWorkResult {
+                                                    generation: mid_gen,
+                                                    image_id: id,
+                                                    visual_hash: vhash,
+                                                    from_hero_piggyback: true,
+                                                    tile: Some(make_test_mid_tile_fmt(
+                                                        UVec2::splat(1024),
+                                                        use_bc7,
+                                                        mid_alpha,
+                                                    )),
+                                                    piggyback_base: None,
+                                                    cancel: CancelToken::new(),
+                                                });
+                                            }
                                         }
                                     }
                                 },
-                                |loader, image_id, _, tiers| {
-                                    let tile = (base_outcome != 0)
-                                        .then(|| make_test_base_tile(UVec2::splat(64)));
+                                |loader, image_id, use_bc1, tiers| {
+                                    let tile = (base_outcome != 0).then(|| {
+                                        make_test_base_tile_fmt(
+                                            UVec2::splat(1024),
+                                            use_bc1,
+                                            base_alpha,
+                                        )
+                                    });
                                     let dispatched =
                                         loader.mock_dispatch_image_id(image_id, tiers, tile);
                                     if dispatched {
                                         saw_scheduler_base_dispatch = true;
+                                    }
+                                    dispatched
+                                },
+                                |loader, image_id, use_bc7, piggyback_base_bc1, tiers| {
+                                    let tile = (mid_outcome != 0).then(|| {
+                                        make_test_mid_tile_fmt(
+                                            UVec2::splat(1024),
+                                            use_bc7,
+                                            mid_alpha,
+                                        )
+                                    });
+                                    let pb_base = tile.as_ref().and_then(|_| {
+                                        piggyback_base_bc1.map(|bc1| {
+                                            saw_mid_base_piggyback = true;
+                                            make_test_base_tile_fmt(
+                                                UVec2::splat(1024),
+                                                bc1,
+                                                base_alpha,
+                                            )
+                                        })
+                                    });
+                                    let dispatched = loader
+                                        .mock_dispatch_image_id(image_id, tiers, tile, pb_base);
+                                    if dispatched {
+                                        saw_scheduler_mid_dispatch = true;
                                     }
                                     dispatched
                                 },
@@ -11303,11 +12369,14 @@ mod tests {
                         world.insert_resource(cloud);
                         world.insert_resource(atlas);
                         world.insert_resource(loader);
+                        world.insert_resource(mid_loader);
                         world.insert_resource(tiers);
                     }
-                    // Audit while newly dispatched Base/Hero workers are actively in_flight!
+                    // Audit while newly dispatched Base/Mid/Hero workers are actively in_flight!
                     audit(app.world());
-                    app.update();
+                    if op == 0 {
+                        app.update();
+                    }
                 }
                 1 => {
                     // Ack a staged pending_ready Hero (atomic commit!).
@@ -11344,6 +12413,9 @@ mod tests {
                         let mut atlas = world.remove_resource::<BaseBillboardAtlas>().unwrap();
                         let mut tiers = world.remove_resource::<BillboardTierStore>().unwrap();
                         {
+                            let atlas_ready = world
+                                .resource::<HeroSurfaceReadinessBridge>()
+                                .atlas_pipeline_ready();
                             let mut commands = Commands::new(&mut q, world);
                             evict_loaded_billboard(
                                 &mut commands,
@@ -11354,6 +12426,7 @@ mod tests {
                                 &mut cloud,
                                 Some(&mut atlas),
                                 Some(&mut tiers),
+                                atlas_ready,
                                 EvictionCause::OverBudget,
                             );
                         }
@@ -11381,10 +12454,13 @@ mod tests {
                         let mut bridge = world.remove_resource::<BaseAtlasRenderBridge>().unwrap();
                         let mut tiers = world.remove_resource::<BillboardTierStore>().unwrap();
                         let mut loader = world.remove_resource::<BaseTileLoader>().unwrap();
+                        let mut cloud = world.remove_resource::<PointCloud>().unwrap();
+                        let st = world.remove_resource::<ImageLoadingState>().unwrap();
                         let mut atlas = world.resource_mut::<BaseBillboardAtlas>();
-                        let _ = atlas.install_tile(
+                        let bc1 = atlas.use_bc1();
+                        let evicted = atlas.install_tile(
                             id,
-                            make_test_base_tile(UVec2::splat(64)),
+                            make_test_base_tile_fmt(UVec2::splat(1024), bc1, (next_u32() & 1) == 0),
                             &mut bridge,
                             None,
                             Vec3::ZERO,
@@ -11392,10 +12468,20 @@ mod tests {
                         );
                         if atlas.has_tile(id) {
                             loader.mark_tiled(id, &mut tiers);
+                            if !st.is_drawable(id) {
+                                cloud.set_point_visible(id, false);
+                            }
+                        }
+                        if let Some(vid) = evicted {
+                            if !st.is_drawable(vid) && !atlas.has_any_tile(vid) {
+                                cloud.set_point_visible(vid, true);
+                            }
                         }
                         world.insert_resource(bridge);
                         world.insert_resource(tiers);
                         world.insert_resource(loader);
+                        world.insert_resource(cloud);
+                        world.insert_resource(st);
                     } else {
                         let vhash = crate::base_atlas::point_visual_hash(&pt);
                         app.world()
@@ -11468,8 +12554,12 @@ mod tests {
                         let mut mats = world.remove_resource::<Assets<StandardMaterial>>().unwrap();
                         let mut atlas = world.remove_resource::<BaseBillboardAtlas>().unwrap();
                         let mut loader = world.remove_resource::<BaseTileLoader>().unwrap();
+                        let mut mid_loader = world.remove_resource::<MidTileLoader>().unwrap();
                         let mut tiers = world.remove_resource::<BillboardTierStore>().unwrap();
                         {
+                            let atlas_ready = world
+                                .resource::<HeroSurfaceReadinessBridge>()
+                                .atlas_pipeline_ready();
                             let mut commands = Commands::new(&mut q, world);
                             let _ = patch_billboard_point_stores(
                                 &mut commands,
@@ -11481,8 +12571,10 @@ mod tests {
                                 &mut mats,
                                 Some(&mut atlas),
                                 Some(&mut loader),
+                                Some(&mut mid_loader),
                                 None,
                                 None,
+                                atlas_ready,
                                 &mut tiers,
                             );
                         }
@@ -11493,6 +12585,7 @@ mod tests {
                         world.insert_resource(mats);
                         world.insert_resource(atlas);
                         world.insert_resource(loader);
+                        world.insert_resource(mid_loader);
                         world.insert_resource(tiers);
                     }
                 }
@@ -11505,7 +12598,7 @@ mod tests {
                     for id in 0..14usize {
                         let roll = next_u32() % 5;
                         if roll == 0 {
-                            continue; // remove point
+                            continue;
                         }
                         let rev = u64::from((step + roll) % 3);
                         let key_ver = u64::from(roll == 1);
@@ -11531,16 +12624,21 @@ mod tests {
                     world.insert_resource(mats);
                     run_shared_rebuild(world, &points, true, false);
                 }
-                6 => {
-                    // Dynamic Base atlas budget shrink / grow (`enforce_budget`).
+                6 | 13 => {
+                    // Dynamic Base + Mid budget shrink / grow AND `max_texture_side` 0 <-> 512 toggles.
                     if splat_on {
                         continue;
                     }
-                    active_budget = match next_u32() % 3 {
-                        0 => 0,
-                        1 => 8 * 1024 * 1024,
-                        _ => 64 * 1024 * 1024,
-                    };
+                    if op == 13 {
+                        active_max_side = if active_max_side == 512 { 0 } else { 512 };
+                    } else {
+                        active_budget = match next_u32() % 3 {
+                            0 => 0,
+                            1 => 512 * 1024 * 1024,
+                            _ => 2048 * 1024 * 1024,
+                        };
+                    }
+                    let effective_budget = if yielding { 0 } else { active_budget };
                     let world = app.world_mut();
                     let mut bridge = world.remove_resource::<BaseAtlasRenderBridge>().unwrap();
                     let mut base_mats = world
@@ -11548,21 +12646,45 @@ mod tests {
                         .unwrap();
                     let mut tiers = world.remove_resource::<BillboardTierStore>().unwrap();
                     let mut loader = world.remove_resource::<BaseTileLoader>().unwrap();
+                    let mut mid_loader = world.remove_resource::<MidTileLoader>().unwrap();
+                    let mut cloud = world.remove_resource::<PointCloud>().unwrap();
+                    let mut st = world.remove_resource::<ImageLoadingState>().unwrap();
+                    st.configure_encoding(encoding, active_max_side);
+                    let hero_side_cap = st.effective_hero_side_cap();
                     let mut atlas = world.resource_mut::<BaseBillboardAtlas>();
-                    let (evicted, grew) = atlas.enforce_budget(
-                        active_budget,
+                    let enf = atlas.enforce_budget_tiered(
+                        effective_budget,
+                        hero_side_cap,
+                        true,
+                        None,
+                        None,
+                        Vec3::ZERO,
                         &mut bridge,
                         &mut base_mats,
                         None,
                         &mut tiers,
                     );
-                    if (!evicted.is_empty() || grew) && !yielding {
+                    for &id in enf.evicted_base.iter().chain(enf.evicted_mid.iter()) {
+                        if !st.is_drawable(id) && !atlas.has_any_tile(id) {
+                            cloud.set_point_visible(id, true);
+                        }
+                    }
+                    if atlas.mid_max_tile_capacity() == 0 {
+                        mid_loader.cancel_workers_keep_pending(&mut tiers);
+                    }
+                    if (!enf.evicted_base.is_empty() || enf.base_grew) && !yielding {
                         loader.requeue_missing(&points, None, &atlas, &mut tiers);
+                    }
+                    if (!enf.evicted_mid.is_empty() || enf.mid_grew) && !yielding {
+                        mid_loader.requeue_missing(&points, None, &atlas, &mut tiers);
                     }
                     world.insert_resource(bridge);
                     world.insert_resource(base_mats);
                     world.insert_resource(tiers);
                     world.insert_resource(loader);
+                    world.insert_resource(mid_loader);
+                    world.insert_resource(cloud);
+                    world.insert_resource(st);
                 }
                 7 => {
                     // GPU yield enter / exit.
@@ -11570,6 +12692,7 @@ mod tests {
                     let world = app.world_mut();
                     let mut st = world.remove_resource::<ImageLoadingState>().unwrap();
                     let mut loader = world.remove_resource::<BaseTileLoader>().unwrap();
+                    let mut mid_loader = world.remove_resource::<MidTileLoader>().unwrap();
                     let mut tiers = world.remove_resource::<BillboardTierStore>().unwrap();
                     let atlas = world.remove_resource::<BaseBillboardAtlas>().unwrap();
                     let mut imgs = world.remove_resource::<Assets<Image>>().unwrap();
@@ -11578,11 +12701,14 @@ mod tests {
                     if yielding {
                         cancel_all_pending_ready(&mut st, &mut imgs, &mut mats, Some(&mut tiers));
                         loader.cancel_workers_keep_pending(&mut tiers);
+                        mid_loader.cancel_workers_keep_pending(&mut tiers);
                     } else if !splat_on {
                         loader.requeue_missing(&points, None, &atlas, &mut tiers);
+                        mid_loader.requeue_missing(&points, None, &atlas, &mut tiers);
                     }
                     world.insert_resource(st);
                     world.insert_resource(loader);
+                    world.insert_resource(mid_loader);
                     world.insert_resource(tiers);
                     world.insert_resource(atlas);
                     world.insert_resource(imgs);
@@ -11602,6 +12728,8 @@ mod tests {
                     let mut atlas = world.remove_resource::<BaseBillboardAtlas>().unwrap();
                     let mut bridge = world.remove_resource::<BaseAtlasRenderBridge>().unwrap();
                     let mut loader = world.remove_resource::<BaseTileLoader>().unwrap();
+                    let mut mid_loader = world.remove_resource::<MidTileLoader>().unwrap();
+                    let mut cloud = world.remove_resource::<PointCloud>().unwrap();
                     let mut tiers = world.remove_resource::<BillboardTierStore>().unwrap();
                     if splat_on {
                         let entities: Vec<Entity> = st.loaded.values().map(|r| r.entity).collect();
@@ -11614,11 +12742,15 @@ mod tests {
                             PreparedPendingIndex::new(points.clone()),
                             active_budget,
                             4,
-                            0,
+                            active_max_side,
                         );
                         loader.cancel_all(&mut tiers);
+                        mid_loader.cancel_all(&mut tiers);
                         tiers.rebuild_for_points(&[], false, |_| 0);
                         atlas.set_active(false, &mut bridge, &mut base_mats, &mut tiers);
+                        for p in &points {
+                            cloud.set_point_visible(p.image_id, true);
+                        }
                         q.apply(world);
                         world.insert_resource(st);
                         world.insert_resource(imgs);
@@ -11627,13 +12759,15 @@ mod tests {
                         world.insert_resource(atlas);
                         world.insert_resource(bridge);
                         world.insert_resource(loader);
+                        world.insert_resource(mid_loader);
+                        world.insert_resource(cloud);
                         world.insert_resource(tiers);
                     } else {
                         st.reset_with_pending(
                             PreparedPendingIndex::new(points.clone()),
                             active_budget,
                             4,
-                            0,
+                            active_max_side,
                         );
                         atlas.set_active(true, &mut bridge, &mut base_mats, &mut tiers);
                         q.apply(world);
@@ -11644,6 +12778,8 @@ mod tests {
                         world.insert_resource(atlas);
                         world.insert_resource(bridge);
                         world.insert_resource(loader);
+                        world.insert_resource(mid_loader);
+                        world.insert_resource(cloud);
                         world.insert_resource(tiers);
                         run_shared_rebuild(world, &points, false, true);
                     }
@@ -11701,9 +12837,8 @@ mod tests {
                         world.insert_resource(tiers);
                     }
                 }
-                _ => {
-                    // Mock disk-cache hydration (hit or miss -> sets `ST_CACHED_BASE`
-                    // + pushes completion -> audits before AND after `receive_base_tiles`).
+                14 => {
+                    // Push a Mid completion failure or Hero->Mid piggyback directly.
                     if splat_on || yielding || points.is_empty() {
                         continue;
                     }
@@ -11712,20 +12847,57 @@ mod tests {
                         continue;
                     }
                     let id = pt.image_id;
-                    let eligible = {
+                    let vhash = point_visual_hash(&pt);
+                    let use_bc7 = app.world().resource::<BaseBillboardAtlas>().mid_use_bc7();
+                    if (next_u32() & 1) == 0 {
+                        app.world()
+                            .resource::<MidTileLoader>()
+                            .push_completed_for_test(id, vhash, false, None, None);
+                    } else {
+                        app.world()
+                            .resource::<MidTileLoader>()
+                            .push_completed_for_test(
+                                id,
+                                vhash,
+                                true,
+                                Some(make_test_mid_tile_fmt(
+                                    UVec2::splat(1024),
+                                    use_bc7,
+                                    (next_u32() & 1) == 0,
+                                )),
+                                None,
+                            );
+                    }
+                    app.update();
+                }
+                _ => {
+                    // Mock disk-cache hydration (hit or miss -> sets `ST_CACHED_BASE`
+                    // + pushes completion -> audits before AND after `receive_base_tiles`).
+                    if splat_on || yielding || points.is_empty() {
+                        continue;
+                    }
+                    let start = (next_u32() as usize) % points.len();
+                    let found = (0..points.len()).find_map(|off| {
+                        let pt = &points[(start + off) % points.len()];
+                        if !pt.is_decodable() {
+                            return None;
+                        }
+                        let id = pt.image_id;
                         let atlas = app.world().resource::<BaseBillboardAtlas>();
                         let tiers = app.world().resource::<BillboardTierStore>();
-                        atlas.is_active()
+                        (atlas.is_active()
                             && !atlas.has_tile(id)
                             && tiers.contains(id)
                             && !tiers.is_staged_base(id)
                             && !tiers.is_base_in_flight(id)
-                            && !tiers.is_base_failed(id)
-                    };
-                    if eligible {
+                            && !tiers.is_base_failed(id))
+                        .then(|| (pt.clone(), atlas.use_bc1()))
+                    });
+                    if let Some((pt, use_bc1)) = found {
+                        let id = pt.image_id;
                         let vhash = crate::base_atlas::point_visual_hash(&pt);
-                        let tile =
-                            ((next_u32() & 1) == 0).then(|| make_test_base_tile(UVec2::splat(64)));
+                        let tile = ((next_u32() & 1) == 0)
+                            .then(|| make_test_base_tile_fmt(UVec2::splat(1024), use_bc1, false));
                         let world = app.world_mut();
                         let mut tiers = world.remove_resource::<BillboardTierStore>().unwrap();
                         world
@@ -11738,7 +12910,7 @@ mod tests {
                     }
                 }
             }
-            // Mechanical anti-drift assertion after EVERY single randomized step!
+            // Mechanical anti-drift + visibility mutual-exclusion assertion after EVERY step!
             audit(app.world());
         }
 
@@ -11749,6 +12921,22 @@ mod tests {
         assert!(
             saw_scheduler_base_dispatch,
             "property test must exercise real scheduler Base dispatch"
+        );
+        assert!(
+            saw_scheduler_mid_dispatch,
+            "property test must exercise real scheduler Mid dispatch"
+        );
+        assert!(
+            saw_hero_mid_piggyback,
+            "property test must exercise Hero->Mid piggybacks"
+        );
+        assert!(
+            saw_mid_base_piggyback,
+            "property test must exercise Mid->Base piggybacks"
+        );
+        assert!(
+            saw_hover_preempt_mid,
+            "property test must exercise hovered Hero preempting in-flight Mid"
         );
         assert!(
             saw_hydration,
@@ -11880,6 +13068,7 @@ mod tests {
                 focal_length_px: 1200.0,
                 billboard_world_size: 1.0,
                 hovered_image_id: None,
+                motion_rate: 0.0,
             };
             let out = tiers.classify_frame(
                 &view,
@@ -11952,5 +13141,365 @@ mod tests {
             assert_eq!(st.decode_backlog_with_tiers(Some(&tiers)), 1);
             world.insert_resource(tiers);
         }
+    }
+
+    #[test]
+    fn frame_upload_budget_reserves_base_and_mid_floors_and_counts_piggybacks() {
+        use crate::media_decode::{BASE_TILE_BC1_BYTES, MID_TILE_BC7_BYTES, MID_TILE_RGBA8_BYTES};
+
+        // 1. A 3 MiB Hero (> hero_cap = 4 MiB - Base floor - Mid floor) is
+        //    admitted alone on an empty frame, and Base/Mid NEVER push combined
+        //    uploads above the 4 MiB cap (no 4.55 MiB overshoot!). Any floor
+        //    starved on frame 1 defers oversized Hero on frame 2 so Base & Mid
+        //    drain their full guaranteed floors strictly inside 4 MiB!
+        let mut budget = FrameUploadBudget::default();
+        budget.begin_frame(true, true, true);
+        let hero_3mib = 3 * 1024 * 1024usize;
+        assert!(budget.can_upload_hero(hero_3mib));
+        budget.record_hero(hero_3mib);
+        assert!(
+            !budget.can_upload_hero(1024),
+            "second Hero must not join a >hero_cap Hero on the same frame"
+        );
+        let mut base_f1 = 0usize;
+        while budget.can_upload_base(BASE_TILE_BC1_BYTES) {
+            budget.record_base(BASE_TILE_BC1_BYTES);
+            base_f1 += 1;
+        }
+        budget.note_base_blocked();
+        assert!(base_f1 >= 64);
+        let mut mid_f1 = 0usize;
+        while budget.can_upload_mid(MID_TILE_BC7_BYTES) {
+            budget.record_mid(MID_TILE_BC7_BYTES);
+            mid_f1 += 1;
+        }
+        budget.note_mid_blocked();
+        assert!(
+            budget.total_uploaded_bytes() <= BILLBOARD_GPU_UPLOAD_BYTES_PER_FRAME,
+            "3 MiB Hero + Base + Mid frame must NEVER exceed 4 MiB (got {})",
+            budget.total_uploaded_bytes()
+        );
+        assert!(mid_f1 < 2, "Mid floor was starved on the 3 MiB Hero frame");
+
+        // Frame 2: oversized Hero defers so Base (>=64) + Mid (>=2) drain cleanly <= 4 MiB.
+        budget.begin_frame(true, true, true);
+        assert!(
+            !budget.can_upload_hero(hero_3mib),
+            "oversized Hero must yield 1 frame after starving Mid floor"
+        );
+        let mut base_f2 = 0usize;
+        while budget.can_upload_base(BASE_TILE_BC1_BYTES) {
+            budget.record_base(BASE_TILE_BC1_BYTES);
+            base_f2 += 1;
+        }
+        let mut mid_f2 = 0usize;
+        while budget.can_upload_mid(MID_TILE_BC7_BYTES) {
+            budget.record_mid(MID_TILE_BC7_BYTES);
+            mid_f2 += 1;
+        }
+        assert!(base_f2 >= 64);
+        assert!(mid_f2 >= 2);
+        assert!(budget.total_uploaded_bytes() <= BILLBOARD_GPU_UPLOAD_BYTES_PER_FRAME);
+
+        // 2. Truly oversized 8.9 MiB Hero uploads alone on frame 3; its
+        //    optional `Hero -> Base` piggyback MUST NOT pass `can_upload_base`
+        //    on that oversized frame! Frame 4 gives RGBA8 Mid (1,398,080 B)
+        //    its full floor without optional Base piggyback blocking Mid!
+        budget.begin_frame(true, true, false);
+        let huge_hero = 8_900_000usize;
+        assert!(budget.can_upload_hero(huge_hero));
+        budget.record_hero(huge_hero);
+        assert!(
+            !budget.can_upload_base(BASE_TILE_BC1_BYTES),
+            "Hero -> Base piggyback must be blocked after an oversized Hero upload"
+        );
+        budget.note_base_blocked();
+        assert!(!budget.can_upload_mid(MID_TILE_RGBA8_BYTES));
+        budget.note_mid_blocked();
+        assert_eq!(budget.total_uploaded_bytes(), huge_hero);
+
+        budget.begin_frame(true, true, false);
+        assert!(!budget.can_upload_hero(huge_hero));
+        assert!(budget.can_upload_mid(MID_TILE_RGBA8_BYTES));
+        budget.record_mid(MID_TILE_RGBA8_BYTES);
+        assert!(budget.total_uploaded_bytes() <= BILLBOARD_GPU_UPLOAD_BYTES_PER_FRAME);
+
+        // 3. Normal frame with ordinary Hero (<= hero_cap) + Base + Mid + piggybacks
+        //    uploads all three strictly <= 4 MiB on the exact same frame!
+        budget.begin_frame(true, true, true);
+        let hero_bytes = 2_000_000usize;
+        assert!(budget.can_upload_hero(hero_bytes + BASE_TILE_BC1_BYTES));
+        budget.record_hero(hero_bytes);
+        budget.record_hero_base_piggyback(BASE_TILE_BC1_BYTES);
+        // Second 2 MiB Hero would violate Hero's post-floor cap (`4 MiB - 1400 KiB`).
+        assert!(!budget.can_upload_hero(hero_bytes));
+
+        let mut normal_base = 0usize;
+        while budget.can_upload_base(BASE_TILE_BC1_BYTES) {
+            budget.record_base(BASE_TILE_BC1_BYTES);
+            normal_base += 1;
+        }
+        assert!(normal_base >= 64);
+
+        let mut normal_mid = 0usize;
+        while budget.can_upload_mid(MID_TILE_BC7_BYTES) {
+            budget.record_mid(MID_TILE_BC7_BYTES);
+            if budget.can_upload_base(BASE_TILE_BC1_BYTES) {
+                budget.record_mid_base_piggyback(BASE_TILE_BC1_BYTES);
+            }
+            normal_mid += 1;
+        }
+        assert!(normal_mid >= 2);
+        assert!(
+            budget.total_uploaded_bytes() <= BILLBOARD_GPU_UPLOAD_BYTES_PER_FRAME,
+            "combined uploads ({}) must stay <= 4 MiB ({})",
+            budget.total_uploaded_bytes(),
+            BILLBOARD_GPU_UPLOAD_BYTES_PER_FRAME
+        );
+
+        // 3. When Base and Mid are idle, Hero gets the full 4 MiB cap.
+        budget.begin_frame(false, false, true);
+        assert!(budget.can_upload_hero(2_000_000));
+        budget.record_hero(2_000_000);
+        assert!(budget.can_upload_hero(2_000_000));
+        budget.record_hero(2_000_000);
+        assert!(!budget.can_upload_hero(300_000));
+    }
+
+    #[test]
+    fn evicting_hero_while_atlas_pipeline_not_ready_reveals_point_cloud() {
+        let pt = test_point(1, Vec3::new(0.0, 0.0, -5.0));
+        let mut world = World::new();
+        let mut meshes = Assets::<Mesh>::default();
+        let mut images = Assets::<Image>::default();
+        let mut materials = Assets::<StandardMaterial>::default();
+        let buffers = Assets::<bevy::render::storage::ShaderStorageBuffer>::default();
+        let mut base_mats = Assets::<crate::base_atlas::BaseBillboardMaterial>::default();
+        let mut pc_mats = Assets::<crate::point_cloud::PointCloudMaterial>::default();
+        let mut bridge = BaseAtlasRenderBridge::default();
+        let mut atlas = BaseBillboardAtlas::default();
+        atlas.configure_device(
+            BillboardTextureEncoding {
+                format: BillboardTextureFormat::Bc7,
+                max_texture_side: 4096,
+            },
+            16,
+        );
+        let mut tiers = BillboardTierStore::default();
+        tiers.rebuild_for_points(std::slice::from_ref(&pt), false, |_| 4 * 1024 * 1024);
+        let mut cloud = PointCloud::default();
+        let mut state = ImageLoadingState::new(vec![pt.clone()], 64 * 1024 * 1024, 4, 0);
+        let mut queue = bevy::ecs::world::CommandQueue::default();
+        {
+            let mut commands = Commands::new(&mut queue, &world);
+            cloud.rebuild(
+                &mut commands,
+                &mut meshes,
+                &mut pc_mats,
+                vec![crate::point_cloud::PointCloudPoint {
+                    image_id: 1,
+                    position: pt.position,
+                    color: [1.0, 1.0, 1.0, 1.0],
+                }],
+                0.2,
+            );
+            atlas.rebuild_for_points_with_cap(
+                &mut commands,
+                &mut meshes,
+                &images,
+                &buffers,
+                &mut base_mats,
+                &mut bridge,
+                std::slice::from_ref(&pt),
+                4.68,
+                64 * 1024 * 1024,
+                0,
+                false,
+                &mut tiers,
+            );
+        }
+        queue.apply(&mut world);
+
+        // Install Base tile, mark Hero resident, and hide PointCloud.
+        atlas.install_tile(
+            1,
+            make_test_base_tile_fmt(UVec2::splat(1024), true, false),
+            &mut bridge,
+            None,
+            Vec3::ZERO,
+            &mut tiers,
+        );
+        assert!(atlas.has_any_tile(1));
+        atlas.set_hidden_by_hero(1, true);
+        cloud.set_point_visible(1, false);
+        let entity = world.spawn_empty().id();
+        state.loaded.insert(
+            1,
+            LoadedBillboardRecord {
+                entity,
+                visual: pt.visual(),
+                resident_bytes: 1024,
+                point: pt,
+                texture_side: 64,
+                texture_limit: 0,
+                surface_assets: BillboardSurfaceAssets::default(),
+            },
+        );
+        tiers.set_resident_hero(1, true, Some(1024));
+
+        // Evict Hero while `atlas_pipeline_ready == false`: MUST reveal PointCloud
+        // even though `atlas.has_any_tile(1)` is true!
+        {
+            let mut commands = Commands::new(&mut queue, &world);
+            evict_loaded_billboard(
+                &mut commands,
+                &mut state,
+                1,
+                &mut images,
+                &mut materials,
+                &mut cloud,
+                Some(&mut atlas),
+                Some(&mut tiers),
+                false,
+                EvictionCause::OverBudget,
+            );
+        }
+        queue.apply(&mut world);
+        assert!(
+            cloud.is_point_visible(1),
+            "Hero demotion must reveal PointCloud when atlas_pipeline_ready is false"
+        );
+    }
+
+    #[test]
+    fn saturated_worker_pool_hovered_hero_preempts_in_flight_mid_via_scheduler() {
+        use crate::mid_tile_loader::MidTileLoader;
+        let p0 = {
+            let mut p = test_point(10, Vec3::new(0.0, 0.0, -5.0));
+            p.source_size = Some(UVec2::splat(2048));
+            p
+        };
+        let p1 = {
+            let mut p = test_point(11, Vec3::new(1.0, 0.0, -6.0));
+            p.source_size = Some(UVec2::splat(2048));
+            p
+        };
+        let points = vec![p0, p1];
+        let encoding = BillboardTextureEncoding {
+            format: BillboardTextureFormat::Bc7,
+            max_texture_side: 4096,
+        };
+        let gib = 1024 * 1024 * 1024usize;
+        // Max concurrency = 2; saturate ALL 2 worker slots with in-flight Mid jobs!
+        let mut state = ImageLoadingState::new(points.clone(), 4 * gib, 2, 0);
+        state.configure_encoding(encoding, 0);
+        let mut world = World::new();
+        let mut meshes = Assets::<Mesh>::default();
+        let mut images = Assets::<Image>::default();
+        let mut materials = Assets::<StandardMaterial>::default();
+        let buffers = Assets::<bevy::render::storage::ShaderStorageBuffer>::default();
+        let mut base_mats = Assets::<crate::base_atlas::BaseBillboardMaterial>::default();
+        let mut bridge = BaseAtlasRenderBridge::default();
+        let mut atlas = BaseBillboardAtlas::default();
+        atlas.configure_device(encoding, 16);
+        let mut tiers = BillboardTierStore::default();
+        tiers.rebuild_for_points(&points, false, |p| state.point_texture_bytes(p));
+        let mut cloud = PointCloud::default();
+        let mut queue = bevy::ecs::world::CommandQueue::default();
+        {
+            let mut commands = Commands::new(&mut queue, &world);
+            atlas.rebuild_for_points_with_cap(
+                &mut commands,
+                &mut meshes,
+                &images,
+                &buffers,
+                &mut base_mats,
+                &mut bridge,
+                &points,
+                4.68,
+                4 * gib,
+                0,
+                false,
+                &mut tiers,
+            );
+        }
+        queue.apply(&mut world);
+
+        let mut mid_loader = MidTileLoader::new();
+        mid_loader.reset_for_points(&points, None, &atlas, &mut tiers);
+        // Saturate both worker slots (`max_in_flight == 2`, `mid_in_flight == 2` -> `worker_slots == 0`!).
+        assert!(mid_loader.mock_dispatch_image_id(10, &mut tiers, None, None));
+        assert!(mid_loader.mock_dispatch_image_id(11, &mut tiers, None, None));
+        assert_eq!(mid_loader.in_flight_count(), 2);
+        assert!(tiers.is_mid_in_flight(10));
+
+        let controls = BillboardControls::new(4096, 0);
+        let mut pause_menu = PauseMenuState::default();
+        pause_menu.resume();
+        let nav = NavigationSettings::new(4.0, 4.68);
+        let bounds = ViewBounds::default();
+        let mut budget = DecodeBudget::new(4);
+        let cam_t = Transform::IDENTITY;
+        let fly = FlyCamera {
+            yaw: 0.0,
+            pitch: 0.0,
+            sensitivity: 0.002,
+            velocity: Vec3::ZERO,
+            velocity_response: 6.5,
+        };
+        let mut hero_dispatched = Vec::new();
+        {
+            let mut commands = Commands::new(&mut queue, &world);
+            schedule_tiered_billboard_loads_with_dispatch_3tier(
+                &mut commands,
+                &mut state,
+                &controls,
+                &pause_menu,
+                None,
+                &nav,
+                &bounds,
+                encoding,
+                &mut budget,
+                |_| None,
+                Some((&cam_t, &fly)),
+                1200.0,
+                4.68,
+                Some(10),
+                0.0,
+                true,
+                &mut images,
+                &mut materials,
+                &mut cloud,
+                Some(&mut atlas),
+                None,
+                Some(&mut mid_loader),
+                &mut tiers,
+                |st, point, limit, _, victims, _, _| {
+                    hero_dispatched.push(point.image_id);
+                    let _ = st.register_simulated_in_flight(point, limit, victims);
+                },
+                |_, _, _, _| false,
+                |_, _, _, _, _| false,
+            );
+        }
+        queue.apply(&mut world);
+
+        assert_eq!(
+            hero_dispatched,
+            vec![10],
+            "hovered Hero must preempt its in-flight Mid job even when worker pool is saturated (worker_slots == 0)"
+        );
+        assert!(
+            !tiers.is_mid_in_flight(10),
+            "preempted Mid job for hovered id=10 must be cancelled"
+        );
+        assert!(
+            tiers.is_hero_in_flight(10),
+            "hovered id=10 must now be in-flight as Hero"
+        );
+        assert!(
+            tiers.is_mid_in_flight(11),
+            "non-hovered in-flight Mid job id=11 must remain untouched"
+        );
     }
 }

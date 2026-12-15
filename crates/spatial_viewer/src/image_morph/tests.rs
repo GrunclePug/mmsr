@@ -1105,6 +1105,8 @@ fn landed_morph_updates_tier_store_positions_and_metadata_patch_preserves_them()
                 None,
                 None,
                 None,
+                None,
+                true,
                 &mut tiers,
             );
         }

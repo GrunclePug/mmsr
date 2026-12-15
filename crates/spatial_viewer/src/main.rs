@@ -77,6 +77,7 @@ mod catalog_session;
 mod cli;
 mod kind_tile;
 mod label_font;
+mod mid_tile_loader;
 mod tier_classifier;
 mod tile_cache;
 use label_font::load_label_font;
@@ -139,8 +140,8 @@ use axis_gizmo::{
 };
 use background_work::spawn_background;
 use base_atlas::{
-    sync_base_atlas_frame, BaseAtlasPlugin, BaseAtlasRenderBridge, BaseBillboardAtlas,
-    BaseBillboardMaterial,
+    spawn_atlas_pipeline_warmup, sync_base_atlas_frame, BaseAtlasPlugin, BaseAtlasRenderBridge,
+    BaseBillboardAtlas, BaseBillboardMaterial,
 };
 use base_tile_loader::{flush_tile_cache_on_exit, receive_base_tiles, BaseTileLoader};
 use bevy::render::storage::ShaderStorageBuffer;
@@ -168,12 +169,12 @@ use folders::{
 };
 use image_loading::{
     billboard_rotation, commit_ready_hero_billboards, create_billboard_mesh,
-    face_billboards_to_camera, publish_image_loading_stats, receive_image_loads,
-    schedule_tiered_billboard_loads, spawn_hero_pipeline_warmup, spawn_visible_coordinate_labels,
-    update_billboard_coordinate_label_visibility, update_decode_budget, BillboardAxisLabels,
-    BillboardLabelFont, BillboardPoint, BillboardWorldSize, HeroReadinessPlugin,
-    HeroSurfaceReadinessBridge, ImageLoadingState, MediaBillboard, PreparedPendingIndex,
-    BILLBOARD_GPU_UPLOAD_BYTES_PER_FRAME,
+    enforce_billboard_atlas_budget, face_billboards_to_camera, publish_image_loading_stats,
+    receive_image_loads, schedule_tiered_billboard_loads, spawn_hero_pipeline_warmup,
+    spawn_visible_coordinate_labels, update_billboard_coordinate_label_visibility,
+    update_decode_budget, BillboardAxisLabels, BillboardLabelFont, BillboardPoint,
+    BillboardWorldSize, FrameUploadBudget, HeroReadinessPlugin, HeroSurfaceReadinessBridge,
+    ImageLoadingState, MediaBillboard, PreparedPendingIndex, BILLBOARD_GPU_UPLOAD_BYTES_PER_FRAME,
 };
 use image_morph::{ImageMorph, ImageMorphPlugin};
 use manual_spacing::{
@@ -183,6 +184,7 @@ use manual_spacing::{
 };
 use media_probe::{receive_media_probes, MediaProbes};
 use media_settings::{save_media_settings, save_media_settings_on_exit, MediaSettings};
+use mid_tile_loader::{receive_mid_tiles, sync_atlas_point_cloud_hiding, MidTileLoader};
 use point_cloud::{
     apply_point_cloud_edits, spawn_boundary_walls, update_view_bounds, PointCloud,
     PointCloudMaterial, PointCloudPlugin, ViewBounds,
@@ -196,7 +198,7 @@ use session_stream::{
     SessionStreamTask,
 };
 use sources_store::load_last_sources;
-use tier_classifier::BillboardTierStore;
+use tier_classifier::{BillboardTierStore, CameraMotionTracker};
 use tile_cache::TileCacheConfig;
 use trajectories::{handle_trajectory_actions, sync_trajectory_overlay, TrajectoryPaths};
 use video_controls::{
@@ -242,6 +244,8 @@ struct BaseAtlasHandoff<'w> {
     atlas: Option<ResMut<'w, BaseBillboardAtlas>>,
     bridge: Option<ResMut<'w, BaseAtlasRenderBridge>>,
     loader: Option<ResMut<'w, BaseTileLoader>>,
+    mid_loader: Option<ResMut<'w, MidTileLoader>>,
+    hero_readiness: Option<Res<'w, HeroSurfaceReadinessBridge>>,
     tiers: ResMut<'w, BillboardTierStore>,
     materials: Option<ResMut<'w, Assets<BaseBillboardMaterial>>>,
     meshes: Option<ResMut<'w, Assets<Mesh>>>,
@@ -889,6 +893,8 @@ fn main() -> Result<()> {
         .add_plugins(BaseAtlasPlugin)
         .add_plugins(HeroReadinessPlugin)
         .init_resource::<BillboardTierStore>()
+        .init_resource::<CameraMotionTracker>()
+        .init_resource::<FrameUploadBudget>()
         .add_plugins(video_texture::VideoTexturePlugin)
         .add_plugins(live_windows::LiveWindowsPlugin)
         .add_plugins(performance::PerformanceHarnessPlugin)
@@ -1109,8 +1115,11 @@ fn main() -> Result<()> {
                                 !loading.uploads_paused()
                             }),
                             performance::stamp_stage("video_frames"),
+                            // Enforce Base + Mid VRAM budgets BEFORE Hero budget
+                            // partitioning and BEFORE PointCloud edits bake reveals.
+                            enforce_billboard_atlas_budget.run_if(billboards_active),
                             // Unified per-frame differentiable tier classification
-                            // across Base tiles and full-res Heroes.
+                            // across Base tiles, Mid tiles, and full-res Heroes.
                             schedule_tiered_billboard_loads
                                 .run_if(billboards_active)
                                 .run_if(not(morph_in_flight)),
@@ -1123,6 +1132,8 @@ fn main() -> Result<()> {
                             receive_image_loads.run_if(billboards_active),
                             commit_ready_hero_billboards.run_if(billboards_active),
                             receive_base_tiles.run_if(billboards_active),
+                            receive_mid_tiles.run_if(billboards_active),
+                            sync_atlas_point_cloud_hiding.run_if(billboards_active),
                             #[cfg(debug_assertions)]
                             tier_classifier::debug_audit_tier_store.run_if(billboards_active),
                             launch_revealed_images,
@@ -1404,6 +1415,15 @@ fn setup_scene(
             &mut materials,
         );
         hero_readiness.set_warmup_entity(warmup);
+        let (atlas_opaque, atlas_masked) = spawn_atlas_pipeline_warmup(
+            &mut commands,
+            &mut meshes,
+            &images,
+            &base_setup.storage_buffers,
+            &mut base_setup.materials,
+            &mut base_setup.bridge,
+        );
+        hero_readiness.set_atlas_warmup_entities(atlas_opaque, atlas_masked);
     }
     commands.insert_resource(BillboardWorldSize(scene.billboard_world_size));
     commands.insert_resource(FolderShellAssets::new(
@@ -1428,8 +1448,10 @@ fn setup_scene(
     loading.configure_encoding(texture_encoding, scene.max_texture_side);
     if let Some(session) = &session {
         let (budget, yielding) = session.gpu_policy(slider_budget);
-        loading.set_session_gpu_policy(budget, yielding);
+        let constrained = session.gpu_policy_is_constrained(slider_budget);
+        loading.set_session_gpu_policy_constrained(budget, yielding, constrained);
     }
+    let hero_side_cap = loading.effective_hero_side_cap();
     let effective_budget = loading.total_texture_budget_bytes();
     let loading_uploads_paused = loading.uploads_paused();
     let any_scored = loading.any_scored();
@@ -1491,6 +1513,7 @@ fn setup_scene(
             scene.image_concurrency,
         )
     };
+    let mut mid_loader = MidTileLoader::new();
     let splat_starting = base_setup
         .splat_active
         .as_deref()
@@ -1514,7 +1537,7 @@ fn setup_scene(
                     .remove(&point.image_id)
                     .unwrap_or(4 * 1024 * 1024)
             });
-        base_setup.atlas.rebuild_for_points(
+        base_setup.atlas.rebuild_for_points_with_cap(
             &mut commands,
             &mut meshes,
             &images,
@@ -1524,6 +1547,7 @@ fn setup_scene(
             &scene.image_points,
             scene.billboard_world_size,
             effective_budget,
+            hero_side_cap,
             false,
             &mut base_setup.tiers,
         );
@@ -1536,8 +1560,15 @@ fn setup_scene(
             loading_uploads_paused,
             &mut base_setup.tiers,
         );
+        mid_loader.reset_for_points(
+            &scene.image_points,
+            Some(&base_setup.video_times),
+            &base_setup.atlas,
+            &mut base_setup.tiers,
+        );
     }
     commands.insert_resource(base_loader);
+    commands.insert_resource(mid_loader);
     let decodable = scene
         .image_points
         .iter()
@@ -2182,6 +2213,9 @@ fn sync_renderer_handoff(
         if let Some(loader) = params.base.loader.as_deref_mut() {
             loader.cancel_all(&mut params.base.tiers);
         }
+        if let Some(loader) = params.base.mid_loader.as_deref_mut() {
+            loader.cancel_all(&mut params.base.tiers);
+        }
         params.base.tiers.rebuild_for_points(&[], false, |_| 0);
         if let (Some(atlas), Some(bridge), Some(base_mats)) = (
             params.base.atlas.as_deref_mut(),
@@ -2218,6 +2252,11 @@ fn sync_renderer_handoff(
         ) {
             atlas.set_active(true, bridge, base_mats, &mut params.base.tiers);
         }
+        let atlas_pipeline_ready = params
+            .base
+            .hero_readiness
+            .as_deref()
+            .is_none_or(HeroSurfaceReadinessBridge::atlas_pipeline_ready);
         crate::catalog_load::sync_billboard_tier_stores_for_points(
             &mut params.commands,
             &params.scene.image_points,
@@ -2225,6 +2264,7 @@ fn sync_renderer_handoff(
             params.scene.image_concurrency,
             false,
             true,
+            atlas_pipeline_ready,
             &params.loading_state,
             None,
             params.base.meshes.as_deref_mut(),
@@ -2234,6 +2274,7 @@ fn sync_renderer_handoff(
             params.base.materials.as_deref_mut(),
             params.base.storage_buffers.as_deref(),
             params.base.loader.as_deref_mut(),
+            params.base.mid_loader.as_deref_mut(),
             Some(&params.base.video_times),
             &mut params.base.tiers,
         );
@@ -3844,10 +3885,16 @@ mod tests {
         initialize(&mut world, sync_experimental_settings);
         initialize(&mut world, sync_renderer_handoff);
         initialize(&mut world, sync_scene_camera_experimental_pipeline);
+        initialize(&mut world, enforce_billboard_atlas_budget);
         initialize(&mut world, schedule_tiered_billboard_loads);
         initialize(&mut world, receive_image_loads);
+        initialize(&mut world, commit_ready_hero_billboards);
         initialize(&mut world, publish_image_loading_stats);
         initialize(&mut world, receive_base_tiles);
+        initialize(&mut world, receive_mid_tiles);
+        initialize(&mut world, sync_atlas_point_cloud_hiding);
+        #[cfg(debug_assertions)]
+        initialize(&mut world, tier_classifier::debug_audit_tier_store);
         initialize(&mut world, sync_base_atlas_frame);
         initialize(&mut world, flush_tile_cache_on_exit);
         initialize(&mut world, benchmark::drive_headless_screenshot);

@@ -647,6 +647,10 @@ struct LatencyTracker {
     base_ever_seen: Vec<u8>,
     base_filled: Vec<u8>,
     base_latencies_ms: Vec<f64>,
+    mid_first_seen_ms: Vec<f64>,
+    mid_ever_seen: Vec<u8>,
+    mid_filled: Vec<u8>,
+    mid_latencies_ms: Vec<f64>,
     hero_first_seen_ms: Vec<f64>,
     hero_ever_seen: Vec<u8>,
     hero_filled: Vec<u8>,
@@ -664,6 +668,9 @@ impl LatencyTracker {
             self.base_first_seen_ms.resize(len, f64::NAN);
             self.base_ever_seen.resize(len, 0);
             self.base_filled.resize(len, 0);
+            self.mid_first_seen_ms.resize(len, f64::NAN);
+            self.mid_ever_seen.resize(len, 0);
+            self.mid_filled.resize(len, 0);
             self.hero_first_seen_ms.resize(len, f64::NAN);
             self.hero_ever_seen.resize(len, 0);
             self.hero_filled.resize(len, 0);
@@ -675,6 +682,13 @@ impl LatencyTracker {
             self.base_filled.clear();
             self.base_filled.resize(len, 0);
             self.base_latencies_ms.clear();
+            self.mid_first_seen_ms.clear();
+            self.mid_first_seen_ms.resize(len, f64::NAN);
+            self.mid_ever_seen.clear();
+            self.mid_ever_seen.resize(len, 0);
+            self.mid_filled.clear();
+            self.mid_filled.resize(len, 0);
+            self.mid_latencies_ms.clear();
             self.hero_first_seen_ms.clear();
             self.hero_first_seen_ms.resize(len, f64::NAN);
             self.hero_ever_seen.clear();
@@ -741,6 +755,9 @@ impl LatencyTracker {
                 if self.base_filled[idx] == 0 {
                     self.base_first_seen_ms[idx] = f64::NAN;
                 }
+                if self.mid_filled[idx] == 0 {
+                    self.mid_first_seen_ms[idx] = f64::NAN;
+                }
                 if self.hero_filled[idx] == 0 {
                     self.hero_first_seen_ms[idx] = f64::NAN;
                 }
@@ -749,7 +766,8 @@ impl LatencyTracker {
 
             let id = point.image_id;
             let has_hero = loading.is_loaded(id);
-            let has_base = has_hero || base_atlas.is_some_and(|a| a.has_tile(id));
+            let has_mid = has_hero || base_atlas.is_some_and(|a| a.has_mid_tile(id));
+            let has_base = has_hero || base_atlas.is_some_and(|a| a.has_any_tile(id));
             if self.base_filled[idx] == 0 {
                 self.base_ever_seen[idx] = 1;
                 if !self.base_first_seen_ms[idx].is_finite() {
@@ -760,6 +778,21 @@ impl LatencyTracker {
                     self.base_latencies_ms
                         .push((elapsed_ms - self.base_first_seen_ms[idx]).max(0.0));
                 }
+            }
+            if spx >= 96.0 {
+                if self.mid_filled[idx] == 0 {
+                    self.mid_ever_seen[idx] = 1;
+                    if !self.mid_first_seen_ms[idx].is_finite() {
+                        self.mid_first_seen_ms[idx] = elapsed_ms;
+                    }
+                    if has_mid {
+                        self.mid_filled[idx] = 1;
+                        self.mid_latencies_ms
+                            .push((elapsed_ms - self.mid_first_seen_ms[idx]).max(0.0));
+                    }
+                }
+            } else if self.mid_filled[idx] == 0 {
+                self.mid_first_seen_ms[idx] = f64::NAN;
             }
             if spx >= 120.0 {
                 if self.hero_filled[idx] == 0 {
@@ -785,6 +818,14 @@ impl LatencyTracker {
 
     fn base_filled_count(&self) -> usize {
         self.base_filled.iter().filter(|&&v| v != 0).count()
+    }
+
+    fn mid_seen_count(&self) -> usize {
+        self.mid_ever_seen.iter().filter(|&&v| v != 0).count()
+    }
+
+    fn mid_filled_count(&self) -> usize {
+        self.mid_filled.iter().filter(|&&v| v != 0).count()
     }
 
     fn hero_seen_count(&self) -> usize {
@@ -837,6 +878,8 @@ struct PipelineAccumulator {
     peak_loaded: usize,
     peak_base_tiled: usize,
     peak_base_vram_bytes: usize,
+    peak_mid_tiled: usize,
+    peak_mid_vram_bytes: usize,
     peak_pending: usize,
     /// Peak VRAM the resident textures reached over the run.
     peak_texture_bytes: usize,
@@ -851,6 +894,7 @@ struct PipelineAccumulator {
     /// every texture in memory, most of it behind the camera.
     visible_billboard_samples: u64,
     visible_textured_samples: u64,
+    visible_mid_samples: u64,
     visible_hero_samples: u64,
     perceptual_quality_sum: f64,
     perceptual_quality_frames: usize,
@@ -1084,7 +1128,7 @@ fn sample_frame(
 
     let pipeline = &mut active.pipeline;
     pipeline.decode_worker_frames += 1;
-    if stats.in_flight > 0 || stats.base_in_flight > 0 {
+    if stats.in_flight > 0 || stats.base_in_flight > 0 || stats.mid_in_flight > 0 {
         pipeline.decode_worker_busy_frames += 1;
     } else if stats.schedulable_pending > 0 {
         // Only *schedulable* pending counts as a stall. Deferred points
@@ -1098,12 +1142,17 @@ fn sample_frame(
     pipeline.uploaded_bytes += stats.uploaded_bytes;
     pipeline.upload_queue_total += stats.upload_queue;
     pipeline.peak_upload_queue = pipeline.peak_upload_queue.max(stats.upload_queue);
-    pipeline.peak_in_flight = pipeline
-        .peak_in_flight
-        .max(stats.in_flight.saturating_add(stats.base_in_flight));
+    pipeline.peak_in_flight = pipeline.peak_in_flight.max(
+        stats
+            .in_flight
+            .saturating_add(stats.base_in_flight)
+            .saturating_add(stats.mid_in_flight),
+    );
     pipeline.peak_loaded = pipeline.peak_loaded.max(stats.loaded);
     pipeline.peak_base_tiled = pipeline.peak_base_tiled.max(stats.base_tiled);
     pipeline.peak_base_vram_bytes = pipeline.peak_base_vram_bytes.max(stats.base_vram_bytes);
+    pipeline.peak_mid_tiled = pipeline.peak_mid_tiled.max(stats.mid_tiled);
+    pipeline.peak_mid_vram_bytes = pipeline.peak_mid_vram_bytes.max(stats.mid_vram_bytes);
     pipeline.peak_pending = pipeline.peak_pending.max(stats.pending);
     pipeline.peak_texture_bytes = pipeline.peak_texture_bytes.max(stats.texture_bytes_used);
     // Counters are cumulative since the catalog loaded, so the run's totals
@@ -1114,6 +1163,7 @@ fn sample_frame(
     }
     pipeline.visible_billboard_samples += stats.visible_billboards as u64;
     pipeline.visible_textured_samples += stats.visible_textured as u64;
+    pipeline.visible_mid_samples += stats.visible_mid as u64;
     pipeline.visible_hero_samples += stats.visible_hero as u64;
     if stats.visible_billboards > 0 {
         pipeline.perceptual_quality_sum += f64::from(stats.perceptual_quality);
@@ -1353,9 +1403,16 @@ fn finish_run(
             "peak_loaded": pipeline.peak_loaded,
             "peak_base_tiled": pipeline.peak_base_tiled,
             "peak_base_vram_mib": pipeline.peak_base_vram_bytes as f64 / (1024.0 * 1024.0),
+            "peak_mid_tiled": pipeline.peak_mid_tiled,
+            "peak_mid_vram_mib": pipeline.peak_mid_vram_bytes as f64 / (1024.0 * 1024.0),
             "peak_pending": pipeline.peak_pending,
             "peak_texture_mib": pipeline.peak_texture_bytes as f64 / (1024.0 * 1024.0),
             "visible_textured_fraction": visible_coverage_fraction(pipeline),
+            "visible_mid_fraction": if pipeline.visible_billboard_samples > 0 {
+                pipeline.visible_mid_samples as f64 / pipeline.visible_billboard_samples as f64
+            } else {
+                0.0
+            },
             "visible_hero_fraction": if pipeline.visible_billboard_samples > 0 {
                 pipeline.visible_hero_samples as f64 / pipeline.visible_billboard_samples as f64
             } else {
@@ -1370,6 +1427,11 @@ fn finish_run(
                 active.latency.base_seen_count(),
                 active.latency.base_filled_count(),
                 &active.latency.base_latencies_ms,
+            ),
+            "time_to_mid_ms": LatencyTracker::summary_json(
+                active.latency.mid_seen_count(),
+                active.latency.mid_filled_count(),
+                &active.latency.mid_latencies_ms,
             ),
             "time_to_hero_ms": LatencyTracker::summary_json(
                 active.latency.hero_seen_count(),

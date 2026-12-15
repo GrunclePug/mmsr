@@ -144,7 +144,9 @@ pub fn tile_cache_key_with_rev(
     hasher.update(&media_rev.to_le_bytes());
     if let Some(seconds) = video_still_seconds {
         let millis = (seconds.max(0.0) * 1000.0).round() as u64;
-        hasher.update(b":vid:");
+        // Versioned video-poster key (`:vid2:`) invalidates legacy uncropped
+        // square-letterboxed video posters while preserving all still tiles.
+        hasher.update(b":vid2:");
         hasher.update(&millis.to_le_bytes());
     }
     let digest = hasher.finalize();

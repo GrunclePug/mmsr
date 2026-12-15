@@ -371,10 +371,13 @@ pub struct BillboardStats {
     /// that hoards textures nobody can see.
     pub visible_billboards: usize,
     pub visible_textured: usize,
+    pub visible_mid: usize,
     pub visible_hero: usize,
+    /// Unique images covered by at least one tier (Base, Mid, or Hero).
+    pub unique_covered: usize,
     /// Importance-weighted perceptual quality across visible billboards in
-    /// `[0.0, 1.0]` (`1.0` = full-res Hero, smooth rolloff for 128 px Base
-    /// tiles, `0.0` = untextured marker).
+    /// `[0.0, 1.0]` (`1.0` = full-res Hero, smooth rolloff for 512 px Mid and
+    /// 128 px Base tiles, `0.0` = untextured marker).
     pub perceptual_quality: f32,
     /// How alpha classification split this run's encode work: surfaces
     /// taking the fast opaque BC7 preset versus those needing the
@@ -395,6 +398,13 @@ pub struct BillboardStats {
     /// active work outstanding.
     pub base_busy: bool,
     pub base_vram_bytes: usize,
+    /// Resident Tier-1 GPU-instanced mid atlas tiles (512x512 BC7 + mips).
+    pub mid_tiled: usize,
+    pub mid_in_flight: usize,
+    /// True while Tier-1 mid workers or staged uploads have active work
+    /// outstanding.
+    pub mid_busy: bool,
+    pub mid_vram_bytes: usize,
     /// Tier-0 single-file BC1+zstd disk cache telemetry.
     pub tile_cache_enabled: bool,
     pub tile_cache_demoted: bool,

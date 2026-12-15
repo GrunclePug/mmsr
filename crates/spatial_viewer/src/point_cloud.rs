@@ -260,6 +260,12 @@ pub struct PointCloud {
     chunks: Vec<PointChunk>,
     chunk_dirty: Vec<bool>,
     dirty_queue: Vec<u32>,
+    /// Chunks where a point's tier visibility flipped (either hidden by an
+    /// atlas/Hero promotion or revealed by an eviction/readiness drop). Baked
+    /// uncapped in the same frame so visibility handoffs across 4+ chunks never
+    /// leave stale overlapping markers or black-hole frames.
+    urgent_visibility_chunks: Vec<bool>,
+    urgent_visibility_queue: Vec<u32>,
     point_size: f32,
     cell_size: f32,
     material: Option<Handle<PointCloudMaterial>>,
@@ -279,16 +285,48 @@ impl PointCloud {
     }
 
     /// Hides or shows a single point (identified by its image id) by marking
-    /// its chunk for a mesh rebuild. O(1) apart from the deferred rebuild.
+    /// its chunk for an uncapped same-frame mesh rebuild so BOTH promotions
+    /// (hide) and demotions/evictions (reveal) commit atomically on the exact
+    /// same frame even when a batch spans 4+ spatial chunks.
     pub fn set_point_visible(&mut self, image_id: usize, visible: bool) {
-        self.set_point_flag(image_id, |cloud| &mut cloud.hidden, !visible);
+        let Some(&index) = self.id_to_index.get(&image_id) else {
+            return;
+        };
+        let index = index as usize;
+        let hide = !visible;
+        if self.hidden[index] == hide {
+            return;
+        }
+        let was_rendered = self.renders(index);
+        self.hidden[index] = hide;
+        let now_rendered = self.renders(index);
+        if now_rendered != was_rendered {
+            self.point_rendering_changed(index);
+            let chunk_index = self.chunk_of_point[index] as usize;
+            if !self.urgent_visibility_chunks[chunk_index] {
+                self.urgent_visibility_chunks[chunk_index] = true;
+                self.urgent_visibility_queue.push(chunk_index as u32);
+            }
+        }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     pub fn is_point_visible(&self, image_id: usize) -> bool {
         self.id_to_index
             .get(&image_id)
             .is_some_and(|&index| !self.hidden[index as usize])
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    pub fn is_point_withheld(&self, image_id: usize) -> bool {
+        self.id_to_index
+            .get(&image_id)
+            .is_some_and(|&index| self.withheld[index as usize])
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    pub fn contains_point(&self, image_id: usize) -> bool {
+        self.id_to_index.contains_key(&image_id)
     }
 
     /// Holds a single point back, or lets it show again, without touching
@@ -454,6 +492,8 @@ impl PointCloud {
         self.chunks.clear();
         self.chunk_dirty.clear();
         self.dirty_queue.clear();
+        self.urgent_visibility_chunks.clear();
+        self.urgent_visibility_queue.clear();
         self.epoch += 1;
 
         let material = self
@@ -494,6 +534,7 @@ impl PointCloud {
             });
             self.chunk_dirty.push(true);
             self.dirty_queue.push(chunk_index as u32);
+            self.urgent_visibility_chunks.push(false);
         }
     }
 
@@ -536,6 +577,34 @@ pub fn apply_point_cloud_edits(
     mut meshes: ResMut<Assets<Mesh>>,
     camera_query: Query<&Transform, With<FlyCamera>>,
 ) {
+    if cloud.dirty_queue.is_empty() && cloud.urgent_visibility_queue.is_empty() {
+        return;
+    }
+    let urgent_chunks = std::mem::take(&mut cloud.urgent_visibility_queue);
+    for chunk_index in urgent_chunks {
+        let idx = chunk_index as usize;
+        if idx >= cloud.chunks.len() {
+            continue;
+        }
+        cloud.urgent_visibility_chunks[idx] = false;
+        if !cloud.chunk_dirty[idx] {
+            continue;
+        }
+        cloud.chunk_dirty[idx] = false;
+        let chunk = &cloud.chunks[idx];
+        let mesh = build_chunk_mesh(
+            &cloud.positions,
+            &cloud.colors,
+            &cloud.hidden,
+            &cloud.sliced,
+            &cloud.withheld,
+            &chunk.point_indices,
+            cloud.point_size,
+        );
+        if let Err(error) = meshes.insert(&chunk.mesh, mesh) {
+            warn!("failed to replace point-cloud chunk mesh: {error}");
+        }
+    }
     if cloud.dirty_queue.is_empty() {
         return;
     }
@@ -543,15 +612,17 @@ pub fn apply_point_cloud_edits(
         cloud.prioritize_bakes_around(camera.translation);
     }
     let mut baked_points = 0;
-    for _ in 0..POINT_CHUNK_REBUILDS_PER_FRAME {
-        if baked_points >= POINT_BAKES_PER_FRAME {
-            break;
-        }
+    let mut baked_chunks = 0;
+    while baked_chunks < POINT_CHUNK_REBUILDS_PER_FRAME && baked_points < POINT_BAKES_PER_FRAME {
         let Some(chunk_index) = cloud.dirty_queue.pop() else {
             break;
         };
         let chunk_index = chunk_index as usize;
+        if !cloud.chunk_dirty[chunk_index] {
+            continue;
+        }
         cloud.chunk_dirty[chunk_index] = false;
+        baked_chunks += 1;
         let chunk = &cloud.chunks[chunk_index];
         baked_points += chunk.point_indices.len();
         let mesh = build_chunk_mesh(
@@ -1571,6 +1642,114 @@ mod tests {
                 .max_bytes,
             Some(4 * 1024 * 1024),
             "upload budget must be restored after preparing meshes"
+        );
+    }
+
+    #[test]
+    fn set_point_visible_hide_and_reveal_bake_all_affected_chunks_in_same_frame() {
+        // Place enough points across distinct spatial cells so `PointCloudLayout`
+        // creates > 6 chunks (exceeding `POINT_CHUNK_REBUILDS_PER_FRAME = 3`).
+        let mut points = Vec::new();
+        for i in 0..8_000usize {
+            let cx = (i % 20) as f32 * 50.0;
+            let cy = ((i / 20) % 20) as f32 * 50.0;
+            let cz = (i / 400) as f32 * 50.0;
+            points.push(PointCloudPoint {
+                image_id: i,
+                position: Vec3::new(cx, cy, cz),
+                color: [1.0, 1.0, 1.0, 1.0],
+            });
+        }
+        let layout = PointCloudLayout::new(points, 1.0);
+        assert!(
+            layout.chunks.len() >= 8,
+            "need >= 8 chunks to exceed POINT_CHUNK_REBUILDS_PER_FRAME, got {}",
+            layout.chunks.len()
+        );
+
+        let mut world = World::new();
+        let mut queue = bevy::ecs::world::CommandQueue::default();
+        let mut cloud = PointCloud::default();
+        let mut meshes = Assets::<Mesh>::default();
+        let mut materials = Assets::<PointCloudMaterial>::default();
+        {
+            let mut commands = Commands::new(&mut queue, &world);
+            cloud.rebuild_from_layout(&mut commands, &mut meshes, &mut materials, layout);
+        }
+        queue.apply(&mut world);
+        world.insert_resource(cloud);
+        world.insert_resource(meshes);
+        world.insert_resource(materials);
+
+        let mut schedule = Schedule::default();
+        schedule.add_systems(apply_point_cloud_edits);
+        // Bake all initial chunks first so every chunk starts populated.
+        for _ in 0..100 {
+            schedule.run(&mut world);
+        }
+
+        // Pick one point from each of 6 distinct chunks (> POINT_CHUNK_REBUILDS_PER_FRAME = 3).
+        let six_ids: Vec<(usize, usize)> = {
+            let cloud = world.resource::<PointCloud>();
+            (0..6)
+                .map(|c| {
+                    let pt_idx = cloud.chunks[c].point_indices[0] as usize;
+                    let id = *cloud
+                        .id_to_index
+                        .iter()
+                        .find(|(_, &idx)| idx as usize == pt_idx)
+                        .unwrap()
+                        .0;
+                    (c, id)
+                })
+                .collect()
+        };
+
+        let chunk_vert_counts = |world: &World| -> Vec<usize> {
+            let cloud = world.resource::<PointCloud>();
+            let meshes = world.resource::<Assets<Mesh>>();
+            (0..6)
+                .map(|c| {
+                    meshes
+                        .get(&cloud.chunks[c].mesh)
+                        .expect("chunk mesh")
+                        .count_vertices()
+                })
+                .collect()
+        };
+        let initial_verts = chunk_vert_counts(&world);
+
+        // Hide all 6 points across 6 chunks -> ONE single `apply_point_cloud_edits`
+        // call MUST rebake ALL 6 chunk meshes immediately (no stale overlapping markers!).
+        {
+            let mut cloud = world.resource_mut::<PointCloud>();
+            for &(_, id) in &six_ids {
+                cloud.set_point_visible(id, false);
+            }
+        }
+        schedule.run(&mut world);
+        let hidden_verts = chunk_vert_counts(&world);
+        for c in 0..6 {
+            assert_eq!(
+                hidden_verts[c],
+                initial_verts[c] - 24,
+                "chunk {c} must drop 1 cube (24 verts) on the exact same frame as hide"
+            );
+        }
+
+        // Reveal all 6 points across 6 chunks -> ONE single `apply_point_cloud_edits`
+        // call MUST restore ALL 6 chunk meshes immediately (zero black-hole frames!).
+        {
+            let mut cloud = world.resource_mut::<PointCloud>();
+            for &(_, id) in &six_ids {
+                cloud.set_point_visible(id, true);
+            }
+        }
+        schedule.run(&mut world);
+        let revealed_verts = chunk_vert_counts(&world);
+        assert_eq!(
+            revealed_verts, initial_verts,
+            "all 6 chunks must restore full vertex counts on the exact same frame as reveal"
         );
     }
 }

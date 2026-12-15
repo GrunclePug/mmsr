@@ -1481,10 +1481,17 @@ fn moving_camera_avoids_far_flashes_and_stays_within_vram_budget() {
 
 #[test]
 fn fifty_thousand_tiered_billboards_stay_within_vram_with_fast_scheduling() {
-    use crate::base_atlas::{BaseAtlasRenderBridge, BaseBillboardAtlas, BaseBillboardMaterial};
-    use crate::image_loading::schedule_tiered_billboard_loads_with_dispatch;
-    use crate::media_decode::{EncodedBaseTile, BASE_TILE_BC1_BYTES};
-    use crate::tier_classifier::{audit_state_consistency, BillboardTierStore};
+    use crate::base_atlas::{
+        point_visual_hash, BaseAtlasRenderBridge, BaseBillboardAtlas, BaseBillboardMaterial,
+    };
+    use crate::image_loading::schedule_tiered_billboard_loads_with_dispatch_3tier;
+    use crate::media_decode::{
+        EncodedBaseTile, EncodedMidTile, BASE_TILE_BC1_BYTES, MID_TILE_BC7_BYTES,
+    };
+    use crate::mid_tile_loader::{receive_mid_tiles, MidTileLoader};
+    use crate::tier_classifier::{
+        audit_state_consistency_full, BillboardTierStore, CameraMotionTracker,
+    };
 
     let point_count = 50_000usize;
     let budget_mib = 6144u32; // 6 GiB default slider
@@ -1505,12 +1512,17 @@ fn fifty_thousand_tiered_billboards_stay_within_vram_with_fast_scheduling() {
         seed: 50_000,
     });
     let points: Vec<BillboardPoint> = generated.iter().map(|g| g.point.clone()).collect();
-    let meta_by_id: HashMap<usize, (Vec3, UVec2, f64)> = generated
+    let meta_by_id: HashMap<usize, (Vec3, UVec2, f64, u64)> = generated
         .iter()
         .map(|g| {
             (
                 g.point.image_id,
-                (g.point.position, g.true_source_size, g.decode_secs),
+                (
+                    g.point.position,
+                    g.true_source_size,
+                    g.decode_secs,
+                    point_visual_hash(&g.point),
+                ),
             )
         })
         .collect();
@@ -1539,7 +1551,7 @@ fn fifty_thousand_tiered_billboards_stay_within_vram_with_fast_scheduling() {
     let mut queue = bevy::ecs::world::CommandQueue::default();
     {
         let mut commands = Commands::new(&mut queue, app.world());
-        atlas.rebuild_for_points(
+        atlas.rebuild_for_points_with_cap(
             &mut commands,
             &mut meshes,
             &images,
@@ -1549,6 +1561,7 @@ fn fifty_thousand_tiered_billboards_stay_within_vram_with_fast_scheduling() {
             &points,
             REF_DISTANCE,
             budget_bytes,
+            0,
             false,
             &mut tiers,
         );
@@ -1566,12 +1579,14 @@ fn fifty_thousand_tiered_billboards_stay_within_vram_with_fast_scheduling() {
         atlas.install_tile(id, tile, &mut bridge, None, Vec3::ZERO, &mut tiers);
     }
     assert_eq!(atlas.resident_tile_count(), point_count);
-    let base_vram = atlas.allocated_vram_bytes();
+    let base_vram = atlas.base_allocated_vram_bytes();
     assert!(
         base_vram < 600 * MIB,
         "50k BC1 base atlas should sit around ~525 MiB, got {} MiB",
         base_vram / MIB
     );
+    let mut mid_loader = MidTileLoader::new();
+    mid_loader.reset_for_points(&points, None, &atlas, &mut tiers);
 
     let camera_entity = app
         .world_mut()
@@ -1584,11 +1599,13 @@ fn fifty_thousand_tiered_billboards_stay_within_vram_with_fast_scheduling() {
                 velocity: Vec3::ZERO,
                 velocity_response: 6.5,
             },
+            Projection::Perspective(PerspectiveProjection::default()),
         ))
         .id();
     app.insert_resource(state)
         .insert_resource(atlas)
         .insert_resource(bridge)
+        .insert_resource(mid_loader)
         .insert_resource(tiers)
         .insert_resource(BillboardControls::new(budget_mib, 0))
         .insert_resource(pause_menu)
@@ -1604,15 +1621,18 @@ fn fifty_thousand_tiered_billboards_stay_within_vram_with_fast_scheduling() {
         .insert_resource(buffers)
         .insert_resource(base_mats)
         .init_resource::<Assets<StandardMaterial>>()
-        .add_systems(Update, receive_image_loads);
+        .add_systems(Update, (receive_image_loads, receive_mid_tiles).chain());
 
     let focal_length_px = (1440.0 * 0.5) / (60.0f32.to_radians() * 0.5).tan();
 
     let mut decode_queue: BinaryHeap<PendingSimulatedDecode> = BinaryHeap::new();
+    let mut motion_tracker = CameraMotionTracker::default();
     let mut seq = 0u64;
     let total_frames = (4.0 * SIM_FPS) as usize;
     let mut sched_us_total = 0.0f64;
     let mut peak_combined_bytes = 0usize;
+    let mut peak_mid_tiled = 0usize;
+    let mut peak_mid_vram = 0usize;
 
     for frame in 0..total_frames {
         let t = frame as f64 * SIM_DT;
@@ -1623,6 +1643,12 @@ fn fifty_thousand_tiered_billboards_stay_within_vram_with_fast_scheduling() {
             t,
             min_p,
             max_p,
+        );
+        let motion_rate = motion_tracker.update(
+            cam_t.translation,
+            *cam_t.forward(),
+            REF_DISTANCE,
+            SIM_DT as f32,
         );
         {
             let mut entity = app.world_mut().entity_mut(camera_entity);
@@ -1663,8 +1689,12 @@ fn fifty_thousand_tiered_billboards_stay_within_vram_with_fast_scheduling() {
             let demand = world
                 .resource::<ImageLoadingState>()
                 .pending_len()
+                .saturating_add(world.resource::<MidTileLoader>().pending_demand())
                 .min(DEFAULT_CONCURRENCY);
-            let in_flight = world.resource::<ImageLoadingState>().in_flight_count();
+            let in_flight = world
+                .resource::<ImageLoadingState>()
+                .in_flight_count()
+                .saturating_add(world.resource::<MidTileLoader>().in_flight_count());
             world
                 .resource_mut::<DecodeBudget>()
                 .update(demand, in_flight, SIM_DT as f32);
@@ -1688,61 +1718,92 @@ fn fifty_thousand_tiered_billboards_stay_within_vram_with_fast_scheduling() {
             let mut queue = bevy::ecs::world::CommandQueue::default();
             world.resource_scope(|world, mut state: Mut<ImageLoadingState>| {
                 world.resource_scope(|world, mut atlas: Mut<BaseBillboardAtlas>| {
-                    world.resource_scope(|world, mut tiers: Mut<BillboardTierStore>| {
-                        world.resource_scope(|world, mut budget: Mut<DecodeBudget>| {
-                            world.resource_scope(|world, mut images: Mut<Assets<Image>>| {
-                                world.resource_scope(
-                                    |world, mut materials: Mut<Assets<StandardMaterial>>| {
-                                        world.resource_scope(
-                                            |world, mut cloud: Mut<PointCloud>| {
-                                                let mut commands = Commands::new(&mut queue, world);
-                                                schedule_tiered_billboard_loads_with_dispatch(
-                                                    &mut commands,
-                                                    &mut state,
-                                                    &controls_copy,
-                                                    &pause_copy,
-                                                    None,
-                                                    &nav_copy,
-                                                    &bounds_copy,
-                                                    encoding,
-                                                    &mut budget,
-                                                    |_| None,
-                                                    Some((&cam_t, &cam_fly)),
-                                                    focal_length_px,
-                                                    REF_DISTANCE,
-                                                    None,
-                                                    &mut images,
-                                                    &mut materials,
-                                                    &mut cloud,
-                                                    Some(&mut atlas),
-                                                    None,
-                                                    &mut tiers,
-                                                    |state, point, texture_limit, _, victims, _| {
-                                                        let (_, true_size, decode_secs) =
-                                                            meta_by_id[&point.image_id];
-                                                        let cancel = state
-                                                            .register_simulated_in_flight(
-                                                                point.clone(),
-                                                                texture_limit,
-                                                                victims,
+                    world.resource_scope(|world, mut mid_loader: Mut<MidTileLoader>| {
+                        world.resource_scope(|world, mut tiers: Mut<BillboardTierStore>| {
+                            world.resource_scope(|world, mut budget: Mut<DecodeBudget>| {
+                                world.resource_scope(|world, mut images: Mut<Assets<Image>>| {
+                                    world.resource_scope(
+                                        |world, mut materials: Mut<Assets<StandardMaterial>>| {
+                                            world.resource_scope(
+                                                |world, mut cloud: Mut<PointCloud>| {
+                                                    let mut commands =
+                                                        Commands::new(&mut queue, world);
+                                                    schedule_tiered_billboard_loads_with_dispatch_3tier(
+                                                        &mut commands,
+                                                        &mut state,
+                                                        &controls_copy,
+                                                        &pause_copy,
+                                                        None,
+                                                        &nav_copy,
+                                                        &bounds_copy,
+                                                        encoding,
+                                                        &mut budget,
+                                                        |_| None,
+                                                        Some((&cam_t, &cam_fly)),
+                                                        focal_length_px,
+                                                        REF_DISTANCE,
+                                                        None,
+                                                        motion_rate,
+                                                        true,
+                                                        &mut images,
+                                                        &mut materials,
+                                                        &mut cloud,
+                                                        Some(&mut atlas),
+                                                        None,
+                                                        Some(&mut mid_loader),
+                                                        &mut tiers,
+                                                        |state,
+                                                         point,
+                                                         texture_limit,
+                                                         _,
+                                                         victims,
+                                                         _,
+                                                         _mid_pb| {
+                                                            let (_, true_size, decode_secs, _) =
+                                                                meta_by_id[&point.image_id];
+                                                            let cancel = state
+                                                                .register_simulated_in_flight(
+                                                                    point.clone(),
+                                                                    texture_limit,
+                                                                    victims,
+                                                                );
+                                                            seq += 1;
+                                                            decode_queue.push(
+                                                                PendingSimulatedDecode {
+                                                                    ready_at: t + decode_secs,
+                                                                    started_at: t,
+                                                                    seq,
+                                                                    point,
+                                                                    texture_limit,
+                                                                    cancel,
+                                                                    true_source_size: true_size,
+                                                                },
                                                             );
-                                                        seq += 1;
-                                                        decode_queue.push(PendingSimulatedDecode {
-                                                            ready_at: t + decode_secs,
-                                                            started_at: t,
-                                                            seq,
-                                                            point,
-                                                            texture_limit,
-                                                            cancel,
-                                                            true_source_size: true_size,
-                                                        });
-                                                    },
-                                                    |_, _, _, _| false,
-                                                );
-                                            },
-                                        );
-                                    },
-                                );
+                                                        },
+                                                        |_, _, _, _| false,
+                                                        |loader, image_id, use_bc7, _, tiers| {
+                                                            let (_, true_size, _, _) =
+                                                                meta_by_id[&image_id];
+                                                            let tile = EncodedMidTile {
+                                                                source_size: true_size,
+                                                                avg_rgba: [128, 128, 128, 255],
+                                                                has_alpha: false,
+                                                                bc7: use_bc7,
+                                                                mips: vec![0u8; MID_TILE_BC7_BYTES],
+                                                            };
+                                                            loader.mock_dispatch_image_id(
+                                                                image_id,
+                                                                tiers,
+                                                                Some(tile),
+                                                                None,
+                                                            )
+                                                        },
+                                                    );
+                                                },
+                                            );
+                                        },
+                                    );
+                                });
                             });
                         });
                     });
@@ -1755,10 +1816,13 @@ fn fifty_thousand_tiered_billboards_stay_within_vram_with_fast_scheduling() {
 
         let state = app.world().resource::<ImageLoadingState>();
         let atlas = app.world().resource::<BaseBillboardAtlas>();
+        let mid_loader = app.world().resource::<MidTileLoader>();
         let tiers = app.world().resource::<BillboardTierStore>();
         if frame % 40 == 0 || frame + 1 == total_frames {
-            audit_state_consistency(tiers, state, atlas, None);
+            audit_state_consistency_full(tiers, state, atlas, None, Some(mid_loader), None, true);
         }
+        peak_mid_tiled = peak_mid_tiled.max(atlas.mid_resident_tile_count());
+        peak_mid_vram = peak_mid_vram.max(atlas.mid_allocated_vram_bytes());
         let combined = state.resident_bytes() + atlas.allocated_vram_bytes();
         peak_combined_bytes = peak_combined_bytes.max(combined);
     }
@@ -1767,21 +1831,27 @@ fn fifty_thousand_tiered_billboards_stay_within_vram_with_fast_scheduling() {
     let atlas = app.world().resource::<BaseBillboardAtlas>();
     assert_eq!(atlas.resident_tile_count(), point_count);
     assert!(
+        peak_mid_tiled > 20,
+        "mid-field images should populate Tier-1 Mid during 50k cruise, got {peak_mid_tiled}"
+    );
+    assert!(
         state.loaded_len() > 20,
         "near images should promote to full-res Hero during 50k cruise, got {}",
         state.loaded_len()
     );
     assert!(
         peak_combined_bytes <= budget_bytes,
-        "combined Base + Hero VRAM exceeded slider: {} > {}",
+        "combined Base + Mid + Hero VRAM exceeded slider: {} > {}",
         peak_combined_bytes,
         budget_bytes
     );
     let mean_sched_us = sched_us_total / total_frames as f64;
     println!(
-        "50k tiered cruise: base_tiles={} ({:.1} MiB), hero_loaded={}, peak_combined={:.1}/{:.1} MiB, mean_sched={mean_sched_us:.1} us/fr",
+        "50k 3-tier cruise: base_tiles={} ({:.1} MiB), mid_tiles={} ({:.1} MiB), hero_loaded={}, peak_combined={:.1}/{:.1} MiB, mean_sched={mean_sched_us:.1} us/fr",
         atlas.resident_tile_count(),
-        atlas.allocated_vram_bytes() as f64 / MIB as f64,
+        atlas.base_allocated_vram_bytes() as f64 / MIB as f64,
+        peak_mid_tiled,
+        peak_mid_vram as f64 / MIB as f64,
         state.loaded_len(),
         peak_combined_bytes as f64 / MIB as f64,
         budget_bytes as f64 / MIB as f64,

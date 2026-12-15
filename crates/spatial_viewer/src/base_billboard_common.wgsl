@@ -10,6 +10,7 @@ const BASE_FLAG_HIDDEN_BY_HERO: u32 = 2u;
 const BASE_FLAG_WITHHELD: u32 = 4u;
 const BASE_FLAG_HAS_ALPHA: u32 = 8u;
 const BASE_FLAG_SCORE_DIMMED: u32 = 16u;
+const BASE_FLAG_HAS_MID: u32 = 32u;
 
 struct BaseBillboardUniforms {
     // xyz = camera world position, w = billboard_world_size
@@ -20,8 +21,10 @@ struct BaseBillboardUniforms {
     camera_right_and_bounds: vec4<f32>,
     // xyz = camera up (+Y), w = facing_axis_mode (0=All, 1=X, 2=Y, 3=Z)
     camera_up_and_facing: vec4<f32>,
-    // x = tiles_per_axis, y = inv_tiles_per_axis, z = tile_side (128.0), w = max_mip (5.0)
+    // Tier-0 Base atlas: x = tiles_per_axis, y = inv_tiles_per_axis, z = tile_side (128.0), w = max_mip (5.0)
     atlas_params: vec4<f32>,
+    // Tier-1 Mid atlas: x = tiles_per_axis, y = inv_tiles_per_axis, z = tile_side (512.0), w = max_mip (7.0)
+    mid_atlas_params: vec4<f32>,
     // x = alpha_pass (0=opaque, 1=masked), y = active (1=on, 0=off), z = prev_valid, w = score_dim_factor (1.0 when inactive)
     pass_params: vec4<f32>,
     // Previous frame camera basis for accurate motion vectors under temporal upscaling.
@@ -35,10 +38,15 @@ struct GpuBaseInstance {
     center_and_scale: vec4<f32>,
     // half extents as fraction of billboard_world_size (<= 0.5)
     half_extents: vec2<f32>,
-    // linear tile index in Texture2DArray (0xFFFFFFFF when absent)
+    // Tier-0 Base linear tile index in Texture2DArray (0xFFFFFFFF when absent)
     tile_slot: u32,
     // low 8 bits = BASE_FLAG_*, upper 24 bits = avg RGB8
     flags_and_color: u32,
+    // Tier-1 Mid linear tile index in Texture2DArray (0xFFFFFFFF when absent)
+    mid_tile_slot: u32,
+    reserved_a: u32,
+    reserved_b: u32,
+    reserved_c: u32,
 };
 
 fn fallback_normal_for_axis(fixed_up: vec3<f32>) -> vec3<f32> {
@@ -81,6 +89,7 @@ struct EvaluatedQuad {
     world_pos: vec3<f32>,
     prev_world_pos: vec3<f32>,
     tile_slot: u32,
+    use_mid: u32,
     score_dimmed: u32,
 };
 
@@ -94,13 +103,16 @@ fn evaluate_base_quad(
     result.world_pos = vec3<f32>(0.0);
     result.prev_world_pos = vec3<f32>(0.0);
     result.tile_slot = inst.tile_slot;
+    result.use_mid = 0u;
     result.score_dimmed = 0u;
 
     if u.pass_params.y < 0.5 {
         return result;
     }
     let flags = inst.flags_and_color & 0xFFu;
-    if (flags & BASE_FLAG_HAS_TILE) == 0u
+    let has_mid = (flags & BASE_FLAG_HAS_MID) != 0u;
+    let has_base = (flags & BASE_FLAG_HAS_TILE) != 0u;
+    if (!has_base && !has_mid)
         || (flags & (BASE_FLAG_HIDDEN_BY_HERO | BASE_FLAG_WITHHELD)) != 0u
     {
         return result;
@@ -110,6 +122,8 @@ fn evaluate_base_quad(
     if is_alpha != want_alpha {
         return result;
     }
+    result.use_mid = select(0u, 1u, has_mid);
+    result.tile_slot = select(inst.tile_slot, inst.mid_tile_slot, has_mid);
 
     let center = inst.center_and_scale.xyz;
     let scale = inst.center_and_scale.w;
@@ -177,30 +191,51 @@ fn evaluate_base_quad(
 struct BaseAtlasSampleCoord {
     atlas_uv: vec2<f32>,
     layer: i32,
-    lod: f32,
+    grad_x: vec2<f32>,
+    grad_y: vec2<f32>,
 };
 
 fn compute_base_atlas_sample(
     uv: vec2<f32>,
+    duv_dx: vec2<f32>,
+    duv_dy: vec2<f32>,
     tile_slot: u32,
-    u: BaseBillboardUniforms,
+    atlas_params: vec4<f32>,
 ) -> BaseAtlasSampleCoord {
-    let tiles_per_axis = u32(u.atlas_params.x + 0.5);
-    let inv_tiles_per_axis = u.atlas_params.y;
-    let tile_side = u.atlas_params.z;
-    let max_mip = u.atlas_params.w;
+    let tiles_per_axis = u32(atlas_params.x + 0.5);
+    let inv_tiles_per_axis = atlas_params.y;
+    let tile_side = atlas_params.z;
+    let max_mip = atlas_params.w;
 
-    // Exact analytic mip level in tile-texel space before any discard.
-    let dx = dpdx(uv) * tile_side;
-    let dy = dpdy(uv) * tile_side;
-    let rho_sq = max(dot(dx, dx), dot(dy, dy));
-    let lod = clamp(0.5 * log2(max(rho_sq, 1e-8)), 0.0, max_mip);
+    // Clamp extreme sub-pixel derivatives proportionally while preserving
+    // anisotropy direction so 4x anisotropic taps never step across a tile edge.
+    let max_axis_grad = max(max(abs(duv_dx.x), abs(duv_dy.x)), max(abs(duv_dx.y), abs(duv_dy.y)));
+    let grad_scale = min(1.0, 0.98 / max(max_axis_grad, 1e-6));
+    let eff_dx = duv_dx * grad_scale;
+    let eff_dy = duv_dy * grad_scale;
 
-    // Clamp UV by half a texel of the coarser trilinear mip so bilinear taps
-    // never step into adjacent tiles in the packed atlas layer.
-    let coarse_px = max(4.0, tile_side * exp2(-ceil(lod)));
-    let inset = 0.5 / coarse_px;
-    let clamped_uv = clamp(uv, vec2<f32>(inset), vec2<f32>(1.0 - inset));
+    // Anisotropic mip footprint clamped to anisotropy_clamp = 4 (log2(4) = 2.0).
+    let len_x = length(eff_dx);
+    let len_y = length(eff_dy);
+    let max_grad = max(len_x, len_y);
+    let min_grad = min(len_x, len_y);
+    let aniso_mip = clamp(
+        max(
+            log2(max(max_grad * tile_side, 1e-6)) - 2.0,
+            log2(max(min_grad * tile_side, 1e-6)),
+        ),
+        0.0,
+        max_mip,
+    );
+    let coarse_px = max(4.0, tile_side * exp2(-ceil(aniso_mip)));
+    let half_texel = 0.5 / coarse_px;
+    let min_inset = 0.5 / tile_side;
+    // Sum half the anisotropic gradient footprint AND half a coarse texel so
+    // outer bilinear taps of off-center 4x anisotropic samples stay strictly
+    // inside the tile border with zero neighbor bleed.
+    let inset_x = clamp(0.5 * max(abs(eff_dx.x), abs(eff_dy.x)) + half_texel, min_inset, 0.49);
+    let inset_y = clamp(0.5 * max(abs(eff_dx.y), abs(eff_dy.y)) + half_texel, min_inset, 0.49);
+    let clamped_uv = clamp(uv, vec2<f32>(inset_x, inset_y), vec2<f32>(1.0 - inset_x, 1.0 - inset_y));
 
     let tiles_per_layer = tiles_per_axis * tiles_per_axis;
     let layer = tile_slot / tiles_per_layer;
@@ -211,6 +246,7 @@ fn compute_base_atlas_sample(
     var out: BaseAtlasSampleCoord;
     out.atlas_uv = (vec2<f32>(f32(tx), f32(ty)) + clamped_uv) * inv_tiles_per_axis;
     out.layer = i32(layer);
-    out.lod = lod;
+    out.grad_x = eff_dx * inv_tiles_per_axis;
+    out.grad_y = eff_dy * inv_tiles_per_axis;
     return out;
 }

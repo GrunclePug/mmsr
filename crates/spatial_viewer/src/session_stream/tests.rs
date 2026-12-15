@@ -3390,3 +3390,58 @@ fn a_queued_submit_replaced_across_polls_hands_its_edits_to_the_newer_one() {
             });
         });
 }
+
+#[test]
+fn partial_nonzero_gpu_yield_waits_for_committed_vram_and_render_app_release() {
+    let mut session = SessionStreamTask::from_health(
+        HealthResponse {
+            status: "ok".into(),
+            capabilities: vec![
+                CAPABILITY_DELTA_STREAM.to_owned(),
+                CAPABILITY_ACTIVITY_EVENTS.to_owned(),
+                CAPABILITY_GPU_YIELD_ACK.to_owned(),
+            ],
+        },
+        Some(512),
+    )
+    .expect("session");
+    session.accept_frame(SessionFrame {
+        id: "session-1".into(),
+        epoch: 1,
+        coord_revision: 1,
+    });
+    // Nonzero partial yield target: 512 MiB with GPU lending active.
+    session.lend_gpu_to_plugins = true;
+    session.accept_activity("session-1", 1, 7, true, Some(512), None, None);
+
+    let target = mib_bytes(512);
+    let mut loading = ImageLoadingState::new(Vec::new(), target, 4, 0);
+    loading.set_session_gpu_policy(target, true);
+    loading.set_budgets_for_test(target, target);
+
+    let mut bridge = BaseAtlasRenderBridge::default();
+    // Simulate a 600 MiB atlas texture still retiring in RenderApp (> 512 MiB target!).
+    bridge.simulate_pending_gpu_release_for_test(mib_bytes(600));
+    session.update_yield_ack(&loading, None, Some(&bridge), None, None);
+    assert!(
+        !session.yielded,
+        "partial nonzero GPU yield must NOT ack while retiring VRAM exceeds budget or GPU release is pending"
+    );
+    assert_ne!(session.yield_ack_seq, 7);
+
+    // Even a small 16 MiB still-pending GPU release must keep `yielded == false`
+    // until RenderApp actually drops the old texture!
+    bridge.simulate_render_app_ack_for_test();
+    bridge.simulate_pending_gpu_release_for_test(mib_bytes(16));
+    session.update_yield_ack(&loading, None, Some(&bridge), None, None);
+    assert!(
+        !session.yielded,
+        "partial nonzero GPU yield must wait for RenderApp release ack even when bytes <= budget"
+    );
+
+    // Once RenderApp acknowledges the release and committed VRAM <= 512 MiB, yield acks!
+    bridge.simulate_render_app_ack_for_test();
+    session.update_yield_ack(&loading, None, Some(&bridge), None, None);
+    assert!(session.yielded);
+    assert_eq!(session.yield_ack_seq, 7);
+}
