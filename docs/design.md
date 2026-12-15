@@ -166,14 +166,24 @@ The billboard renderer splits display into two decoupled tiers under the single
   (Early-Z, no `discard`) vs. alpha-masked passes (with matching alpha-discard prepass
   for temporal upscaling). Tile payloads stream directly into atlas subrects through a
   single reusable staging buffer and batched `copy_buffer_to_texture` encoder.
-- **Tier-2 Hero Full-Res BC7 (`ImageLoadingState`)**: Keeps the existing source-resolution
-  BC7 pipeline unchanged for near quality, using the remaining VRAM budget after the
-  base atlas slice. Once a point has a Tier-0 tile, Hero promotion is gated by projected
-  screen height with hysteresis (`>= 144 px` along the camera approach segment promotes,
-  or immediate promotion on hover; resident Heroes stay unpenalized above `96 px` and
-  yield smoothly below). Every Hero decode piggybacks its `128×128` BC1 tile from the
-  same decoded pixels in one pass, and Hero eviction clears the `HIDDEN_BY_HERO` flag
-  so the image demotes cleanly back to Tier-0 instead of popping to a point-cloud cube.
+- **Tier-2 Hero Full-Res BC7 (`ImageLoadingState`)**: Keeps the source-resolution
+  BC7 pipeline for near quality, using the remaining VRAM budget after the base atlas
+  slice, with direct RGB→BC7 compression that avoids intermediate RGBA8 expansion.
+- **Differentiable DOP Tier Classifier (`TierClassifier`)**: Replaces binary screen-height
+  thresholds, hysteresis latches, and frame-rate throttle timers in tier scheduling with a
+  continuous per-frame classification pass over flat SoA arrays (`positions`, `extents`,
+  `base_bytes`, `hero_bytes`, `tier_state`, `cached_on_disk`). (GPU upload pacing and
+  disk-cache flush/hydration I/O retain bounded per-frame/flush limits.) Each point's
+  importance and smooth perceptual quality gap between Untiled → Base → Hero are scored
+  against a scale-invariant VRAM shadow price and exact all-or-nothing multi-victim
+  displacement prefix table to emit a ranked per-frame dispatch queue across the shared
+  decode budget: close or hovered images go straight to Hero (piggybacking their
+  `128×128` BC1 tile only when missing), mid-field and distant images stream into Tier-0,
+  and large catalogs (50k+) use a prime-strided temporal reservoir to bound per-frame
+  scheduling work. Hero eviction clears `HIDDEN_BY_HERO` so images demote smoothly back
+  to Tier-0 instead of popping to cubes. Default SDR rendering sets `Tonemapping::None`
+  and `base_billboard.wgsl` applies the same `tone_mapping` hook when HDR tonemapping is
+  enabled, so Tier-0 and Hero match luminance identically in both SDR and HDR modes.
 
 #### Bounded single-file tile cache (disk-backed vs. RAM-only mode)
 

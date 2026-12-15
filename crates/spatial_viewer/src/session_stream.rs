@@ -1751,6 +1751,7 @@ pub(crate) fn apply_session_gpu_policy(
     hud: Option<Res<SessionHudState>>,
     mut loading: ResMut<ImageLoadingState>,
     mut base_loader: Option<ResMut<BaseTileLoader>>,
+    mut tier_classifier: Option<ResMut<crate::tier_classifier::TierClassifier>>,
     base_atlas: Option<Res<crate::base_atlas::BaseBillboardAtlas>>,
     scene: Option<Res<ExplorerScene>>,
     video_times: crate::video_controls::OptionalVideoStillTimes,
@@ -1763,19 +1764,27 @@ pub(crate) fn apply_session_gpu_policy(
     }
     session.lend_gpu_to_plugins = hud.as_deref().is_some_and(|hud| hud.lend_gpu_to_plugins);
     let (budget, yielding) = session.gpu_policy(controls.texture_budget_bytes());
-    let was_yielding = loading.uploads_paused();
+    let was_paused = loading.uploads_paused();
     loading.set_session_gpu_policy(budget, yielding);
-    if yielding && !was_yielding {
+    let is_paused = loading.uploads_paused();
+    if is_paused && !was_paused {
         if let Some(loader) = base_loader.as_deref_mut() {
             loader.cancel_workers_keep_pending();
         }
-    } else if !yielding && was_yielding {
+        if let Some(classifier) = tier_classifier.as_deref_mut() {
+            classifier.clear_base_workers();
+        }
+    } else if !is_paused && was_paused {
         if let (Some(loader), Some(atlas), Some(scene)) = (
             base_loader.as_deref_mut(),
             base_atlas.as_deref(),
             scene.as_deref(),
         ) {
-            loader.requeue_missing(&scene.image_points, Some(&video_times), atlas);
+            let indexed = loader.requeue_missing(&scene.image_points, Some(&video_times), atlas);
+            if let Some(classifier) = tier_classifier.as_deref_mut() {
+                classifier.clear_base_failures();
+                classifier.mark_cached_on_disk_batch(&indexed);
+            }
         }
     }
 }

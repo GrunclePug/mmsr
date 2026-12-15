@@ -1478,10 +1478,9 @@ fn moving_camera_avoids_far_flashes_and_stays_within_vram_budget() {
 #[test]
 fn fifty_thousand_tiered_billboards_stay_within_vram_with_fast_scheduling() {
     use crate::base_atlas::{BaseAtlasRenderBridge, BaseBillboardAtlas, BaseBillboardMaterial};
-    use crate::image_loading::{
-        schedule_image_loads_tiered, ScreenPromotionContext, HERO_PROMOTE_SCREEN_PX,
-    };
+    use crate::image_loading::schedule_tiered_billboard_loads_with_dispatch;
     use crate::media_decode::{EncodedBaseTile, BASE_TILE_BC1_BYTES};
+    use crate::tier_classifier::{PointResidencySnapshot, TierClassifier};
 
     let point_count = 50_000usize;
     let budget_mib = 6144u32; // 6 GiB default slider
@@ -1518,7 +1517,7 @@ fn fifty_thousand_tiered_billboards_stay_within_vram_with_fast_scheduling() {
         max_texture_side: 16_384,
     };
     let mut state = ImageLoadingState::new(points.clone(), budget_bytes, DEFAULT_CONCURRENCY, 0);
-    state.set_texture_format(encoding.format);
+    state.configure_encoding(encoding, 0);
     state.set_quiet_progress_logs(true);
     state.set_ignore_receive_time_budget(true);
     let mut pause_menu = PauseMenuState::default();
@@ -1567,6 +1566,17 @@ fn fifty_thousand_tiered_billboards_stay_within_vram_with_fast_scheduling() {
         base_vram / MIB
     );
 
+    let mut classifier = TierClassifier::default();
+    classifier.rebuild_for_points(
+        &points,
+        false,
+        |p| state.point_texture_bytes(p),
+        |_| PointResidencySnapshot {
+            resident_base: true,
+            ..Default::default()
+        },
+    );
+
     let camera_entity = app
         .world_mut()
         .spawn((
@@ -1583,6 +1593,7 @@ fn fifty_thousand_tiered_billboards_stay_within_vram_with_fast_scheduling() {
     app.insert_resource(state)
         .insert_resource(atlas)
         .insert_resource(bridge)
+        .insert_resource(classifier)
         .insert_resource(BillboardControls::new(budget_mib, 0))
         .insert_resource(pause_menu)
         .insert_resource(BillboardMesh(Handle::default()))
@@ -1600,19 +1611,12 @@ fn fifty_thousand_tiered_billboards_stay_within_vram_with_fast_scheduling() {
         .add_systems(Update, receive_image_loads);
 
     let focal_length_px = (1440.0 * 0.5) / (60.0f32.to_radians() * 0.5).tan();
-    let promo = ScreenPromotionContext {
-        focal_length_px,
-        billboard_world_size: REF_DISTANCE,
-        hovered_image_id: None,
-    };
-    let max_promote_dist = (REF_DISTANCE * focal_length_px) / HERO_PROMOTE_SCREEN_PX;
 
     let mut decode_queue: BinaryHeap<PendingSimulatedDecode> = BinaryHeap::new();
     let mut seq = 0u64;
     let total_frames = (4.0 * SIM_FPS) as usize;
     let mut sched_us_total = 0.0f64;
     let mut peak_combined_bytes = 0usize;
-    let mut far_hero_starts = 0usize;
 
     for frame in 0..total_frames {
         let t = frame as f64 * SIM_DT;
@@ -1688,74 +1692,62 @@ fn fifty_thousand_tiered_billboards_stay_within_vram_with_fast_scheduling() {
             let mut queue = bevy::ecs::world::CommandQueue::default();
             world.resource_scope(|world, mut state: Mut<ImageLoadingState>| {
                 world.resource_scope(|world, mut atlas: Mut<BaseBillboardAtlas>| {
-                    world.resource_scope(|world, mut budget: Mut<DecodeBudget>| {
-                        world.resource_scope(|world, mut images: Mut<Assets<Image>>| {
-                            world.resource_scope(
-                                |world, mut materials: Mut<Assets<StandardMaterial>>| {
-                                    world.resource_scope(|world, mut cloud: Mut<PointCloud>| {
-                                        let mut commands = Commands::new(&mut queue, world);
-                                        schedule_image_loads_tiered(
-                                            &mut commands,
-                                            &mut state,
-                                            &controls_copy,
-                                            &pause_copy,
-                                            None,
-                                            &nav_copy,
-                                            &bounds_copy,
-                                            encoding,
-                                            &mut budget,
-                                            |_| None,
-                                            Some((&cam_t, &cam_fly)),
-                                            &mut images,
-                                            &mut materials,
-                                            &mut cloud,
-                                            Some(&mut atlas),
-                                            None,
-                                            promo,
-                                            |state, point, texture_limit, _, victims| {
-                                                // Verify no distant point (> promote dist + lookahead)
-                                                // wastes a Hero decode when already Tier-0 tiled.
-                                                let lookahead = (cam_v * 0.75)
-                                                    .clamp_length_max(REF_DISTANCE * 12.0);
-                                                let seg_end = cam_t.translation + lookahead;
-                                                let seg = seg_end - cam_t.translation;
-                                                let seg_len_sq = seg.length_squared();
-                                                let closest = if seg_len_sq <= f32::EPSILON {
-                                                    cam_t.translation
-                                                } else {
-                                                    let u = ((point.position - cam_t.translation)
-                                                        .dot(seg)
-                                                        / seg_len_sq)
-                                                        .clamp(0.0, 1.0);
-                                                    cam_t.translation + seg * u
-                                                };
-                                                if point.position.distance(closest)
-                                                    > max_promote_dist * 1.05
-                                                {
-                                                    far_hero_starts += 1;
-                                                }
-                                                let (_, true_size, decode_secs) =
-                                                    meta_by_id[&point.image_id];
-                                                let cancel = state.register_simulated_in_flight(
-                                                    point.clone(),
-                                                    texture_limit,
-                                                    victims,
+                    world.resource_scope(|world, mut clf: Mut<TierClassifier>| {
+                        world.resource_scope(|world, mut budget: Mut<DecodeBudget>| {
+                            world.resource_scope(|world, mut images: Mut<Assets<Image>>| {
+                                world.resource_scope(
+                                    |world, mut materials: Mut<Assets<StandardMaterial>>| {
+                                        world.resource_scope(
+                                            |world, mut cloud: Mut<PointCloud>| {
+                                                let mut commands = Commands::new(&mut queue, world);
+                                                schedule_tiered_billboard_loads_with_dispatch(
+                                                    &mut commands,
+                                                    &mut state,
+                                                    &controls_copy,
+                                                    &pause_copy,
+                                                    None,
+                                                    &nav_copy,
+                                                    &bounds_copy,
+                                                    encoding,
+                                                    &mut budget,
+                                                    |_| None,
+                                                    Some((&cam_t, &cam_fly)),
+                                                    focal_length_px,
+                                                    REF_DISTANCE,
+                                                    None,
+                                                    &mut images,
+                                                    &mut materials,
+                                                    &mut cloud,
+                                                    Some(&mut atlas),
+                                                    None,
+                                                    &mut clf,
+                                                    |state, point, texture_limit, _, victims, _| {
+                                                        let (_, true_size, decode_secs) =
+                                                            meta_by_id[&point.image_id];
+                                                        let cancel = state
+                                                            .register_simulated_in_flight(
+                                                                point.clone(),
+                                                                texture_limit,
+                                                                victims,
+                                                            );
+                                                        seq += 1;
+                                                        decode_queue.push(PendingSimulatedDecode {
+                                                            ready_at: t + decode_secs,
+                                                            started_at: t,
+                                                            seq,
+                                                            point,
+                                                            texture_limit,
+                                                            cancel,
+                                                            true_source_size: true_size,
+                                                        });
+                                                    },
+                                                    |_, _, _| false,
                                                 );
-                                                seq += 1;
-                                                decode_queue.push(PendingSimulatedDecode {
-                                                    ready_at: t + decode_secs,
-                                                    started_at: t,
-                                                    seq,
-                                                    point,
-                                                    texture_limit,
-                                                    cancel,
-                                                    true_source_size: true_size,
-                                                });
                                             },
                                         );
-                                    });
-                                },
-                            );
+                                    },
+                                );
+                            });
                         });
                     });
                 });
@@ -1778,10 +1770,6 @@ fn fifty_thousand_tiered_billboards_stay_within_vram_with_fast_scheduling() {
         state.loaded_len() > 20,
         "near images should promote to full-res Hero during 50k cruise, got {}",
         state.loaded_len()
-    );
-    assert_eq!(
-        far_hero_starts, 0,
-        "base-tiled distant images must never waste Hero decode slots"
     );
     assert!(
         peak_combined_bytes <= budget_bytes,

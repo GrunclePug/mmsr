@@ -40,13 +40,13 @@ use crate::FlyCamera;
 /// rebuilding a chunk (hide/show on billboard load/evict) is cheap.
 const POINT_CHUNK_TARGET_POINTS: usize = 1024;
 /// Upper bound on chunk mesh rebuilds applied per frame so bursts of
-/// billboard loads/evictions cannot monopolize a frame.
-const POINT_CHUNK_REBUILDS_PER_FRAME: usize = 8;
+/// billboard loads/evictions cannot monopolize a frame or trigger RenderMesh
+/// slab spikes during fast Tier-0 hydration.
+const POINT_CHUNK_REBUILDS_PER_FRAME: usize = 3;
 /// Points baked into chunk meshes per frame. A chunk costs roughly 24
 /// vertices per point on the CPU plus the GPU upload of the result, so this
-/// keeps a freshly loaded 50k-point catalog spread over a dozen frames
-/// instead of one.
-const POINT_BAKES_PER_FRAME: usize = 4 * POINT_CHUNK_TARGET_POINTS;
+/// keeps chunk rebuilds smooth without spiking 0.1%/max frame times.
+const POINT_BAKES_PER_FRAME: usize = 2 * POINT_CHUNK_TARGET_POINTS;
 /// Maximum number of points allowed inside the view boundary. The boundary
 /// radius adapts so the visible chunk set stays under this budget.
 const VISIBLE_POINT_BUDGET: usize = 60_000;

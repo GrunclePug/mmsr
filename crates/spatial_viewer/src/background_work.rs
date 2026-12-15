@@ -32,6 +32,16 @@ where
         .detach();
 }
 
+/// Offloads dropping a large allocation onto [`AsyncComputeTaskPool`] when the
+/// pool is initialized, or drops inline in headless unit tests without a pool.
+pub fn drop_in_background_if_ready<T: Send + 'static>(value: T) {
+    if let Some(pool) = AsyncComputeTaskPool::try_get() {
+        pool.spawn(async move { drop(value) }).detach();
+    } else {
+        drop(value);
+    }
+}
+
 /// One-way "stop, nobody wants this any more" flag shared between the
 /// scheduler and a detached worker.
 ///

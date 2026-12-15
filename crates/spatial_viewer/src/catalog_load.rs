@@ -647,6 +647,10 @@ impl SceneReloadQueries<'_, '_> {
                 if let Some(atlas) = assets.base_atlas.as_deref_mut() {
                     atlas.set_hidden_by_hero(id, false);
                 }
+                if let Some(classifier) = assets.tier_classifier.as_deref_mut() {
+                    classifier.set_resident_hero(id, false, None);
+                    classifier.set_in_flight(id, crate::tier_classifier::BillboardTier::Unloaded);
+                }
                 let has_base = assets
                     .base_atlas
                     .as_deref()
@@ -657,6 +661,23 @@ impl SceneReloadQueries<'_, '_> {
             } else if let Some(entity) = loading.loaded_entity(id) {
                 if let Ok((_, mut billboard, ..)) = self.billboard_motion.get_mut(entity) {
                     loading.sync_resident_billboard_metadata(&mut billboard, drawn);
+                }
+            }
+            if let Some(classifier) = assets.tier_classifier.as_deref_mut() {
+                classifier.patch_point(
+                    drawn,
+                    loading.any_scored(),
+                    loading.point_texture_bytes(drawn),
+                    visual_changed,
+                );
+                classifier.set_revised_hero(id, loading.is_revised_resident(id));
+                if !loading.is_in_flight(id)
+                    && assets
+                        .base_loader
+                        .as_deref()
+                        .is_none_or(|loader| !loader.is_in_flight(id))
+                {
+                    classifier.set_in_flight(id, crate::tier_classifier::BillboardTier::Unloaded);
                 }
             }
             if previous.is_decodable() != drawn.is_decodable() {
@@ -683,6 +704,7 @@ pub(crate) struct SceneReloadAssets<'w> {
     pub(crate) base_atlas: Option<ResMut<'w, BaseBillboardAtlas>>,
     pub(crate) base_bridge: Option<ResMut<'w, BaseAtlasRenderBridge>>,
     pub(crate) base_loader: Option<ResMut<'w, BaseTileLoader>>,
+    pub(crate) tier_classifier: Option<ResMut<'w, crate::tier_classifier::TierClassifier>>,
     pub(crate) base_materials: Option<ResMut<'w, Assets<BaseBillboardMaterial>>>,
     pub(crate) storage_buffers: Option<Res<'w, Assets<ShaderStorageBuffer>>>,
 }
@@ -1455,6 +1477,7 @@ pub(crate) fn apply_projection_to_scene(
         }
         follow_loaded_points(commands, loading_state, &folders, cell, scene_queries);
     }
+    let mut hydrated_ids = Vec::new();
     if let (Some(atlas), Some(bridge), Some(base_mats), Some(storage_buffers)) = (
         assets.base_atlas.as_deref_mut(),
         assets.base_bridge.as_deref_mut(),
@@ -1485,7 +1508,7 @@ pub(crate) fn apply_projection_to_scene(
                 }
             }
             if let Some(loader) = assets.base_loader.as_deref_mut() {
-                loader.reset_for_points(
+                hydrated_ids = loader.reset_for_points(
                     &image_points,
                     Some(&scene_queries.video_still_times),
                     atlas,
@@ -1511,6 +1534,38 @@ pub(crate) fn apply_projection_to_scene(
                 loader.cancel_all();
             }
         }
+    }
+    if let Some(classifier) = assets.tier_classifier.as_deref_mut() {
+        let base_atlas_ref = assets.base_atlas.as_deref();
+        let base_loader_ref = assets.base_loader.as_deref();
+        let any_scored = loading_state.any_scored();
+        classifier.rebuild_for_points(
+            &image_points,
+            any_scored,
+            |point| {
+                loading_state
+                    .resident_bytes_of(point.image_id)
+                    .unwrap_or_else(|| loading_state.point_texture_bytes(point))
+            },
+            |id| crate::tier_classifier::PointResidencySnapshot {
+                resident_base: base_atlas_ref.is_some_and(|atlas| atlas.has_tile(id)),
+                resident_hero: loading_state.is_loaded(id),
+                in_flight: if loading_state.is_in_flight(id) {
+                    crate::tier_classifier::BillboardTier::Hero
+                } else if base_loader_ref.is_some_and(|loader| loader.is_in_flight(id)) {
+                    crate::tier_classifier::BillboardTier::Base
+                } else {
+                    crate::tier_classifier::BillboardTier::Unloaded
+                },
+                staged_base: base_loader_ref.is_some_and(|loader| loader.is_staged(id)),
+                cached_on_disk: false,
+                base_failed: base_loader_ref
+                    .is_some_and(|loader| loader.failed_ids().contains(&id)),
+                hero_failed: loading_state.is_failed(id),
+                revised_hero: loading_state.is_revised_resident(id),
+            },
+        );
+        classifier.mark_cached_on_disk_batch(&hydrated_ids);
     }
     drop_in_background(std::mem::replace(navigation_targets, prepared_targets));
     // Manual selection state points at billboards of the outgoing projection;

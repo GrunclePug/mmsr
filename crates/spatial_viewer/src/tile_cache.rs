@@ -999,23 +999,60 @@ impl TileDiskCache {
         }
     }
 
+    /// Returns only the items whose keys currently exist in the in-memory pack
+    /// index (pure in-memory lookup, zero disk I/O). Lets the caller mark
+    /// cached items for sequential NVMe hydration while uncached items start
+    /// decoding on background workers immediately.
+    pub fn filter_indexed_items(&self, items: &[CacheLookupItem]) -> Vec<CacheLookupItem> {
+        if items.is_empty() || !self.is_disk_active() {
+            return Vec::new();
+        }
+        let guard = self.state.lock().unwrap();
+        if !guard.config.disk_active() || guard.entries.is_empty() {
+            return Vec::new();
+        }
+        items
+            .iter()
+            .filter(|item| guard.key_to_slot.contains_key(&item.key))
+            .cloned()
+            .collect()
+    }
+
     /// Batch warm hydration: resolves matching entries in the SoA index, marks
     /// them active for this session, opens the pack file under the lock so
     /// concurrent compaction cannot mismatch offsets, sorts on-disk reads by
     /// `payload_offset` for sequential I/O, and streams decompressed BC1 tiles
     /// through `emit` (stopping early when `cancelled` returns true).
+    #[cfg(test)]
     pub fn hydrate_batch(
         &self,
         items: &[CacheLookupItem],
         cancelled: impl Fn() -> bool,
+        emit: impl FnMut(CachedTileHit),
+    ) {
+        self.hydrate_batch_with_misses(items, cancelled, emit, |_, _| {});
+    }
+
+    /// Like [`Self::hydrate_batch`], also invoking `on_miss(image_id, visual_hash)`
+    /// for any requested item that missed, had a stale file stamp, or failed
+    /// checksum validation so callers can release it to decode workers promptly.
+    pub fn hydrate_batch_with_misses(
+        &self,
+        items: &[CacheLookupItem],
+        cancelled: impl Fn() -> bool,
         mut emit: impl FnMut(CachedTileHit),
+        mut on_miss: impl FnMut(usize, u64),
     ) {
         if items.is_empty() || cancelled() {
             return;
         }
-        let (mut disk_file, mut disk_jobs, mem_jobs) = {
+        let (mut disk_file, mut disk_jobs, mem_jobs, immediate_misses) = {
             let mut guard = self.state.lock().unwrap();
             if !guard.config.disk_active() || guard.entries.is_empty() {
+                drop(guard);
+                for item in items {
+                    on_miss(item.image_id, item.visual_hash);
+                }
                 return;
             }
             let session_epoch = guard.session_epoch;
@@ -1029,8 +1066,10 @@ impl TileDiskCache {
             }
             let mut disk_jobs: Vec<(usize, u64, PackEntry, Arc<str>, u64)> = Vec::new();
             let mut mem_jobs: Vec<PendingHydrateJob> = Vec::new();
+            let mut immediate_misses: Vec<(usize, u64)> = Vec::new();
             for item in items {
                 let Some(&slot) = guard.key_to_slot.get(&item.key) else {
+                    immediate_misses.push((item.image_id, item.visual_hash));
                     continue;
                 };
                 // Protect the active catalog's working set immediately so
@@ -1054,6 +1093,8 @@ impl TileDiskCache {
                         item.path.clone(),
                         item.media_rev,
                     ));
+                } else {
+                    immediate_misses.push((item.image_id, item.visual_hash));
                 }
             }
             // Open the backing file while holding the mutex so a concurrent
@@ -1064,8 +1105,15 @@ impl TileDiskCache {
             } else {
                 guard.path.as_deref().and_then(|p| File::open(p).ok())
             };
-            (disk_file, disk_jobs, mem_jobs)
+            (disk_file, disk_jobs, mem_jobs, immediate_misses)
         };
+
+        for (image_id, visual_hash) in immediate_misses {
+            if cancelled() {
+                break;
+            }
+            on_miss(image_id, visual_hash);
+        }
 
         let mut touched_keys = Vec::with_capacity(disk_jobs.len() + mem_jobs.len());
         let mut stale_entries: Vec<PackEntry> = Vec::new();
@@ -1078,6 +1126,7 @@ impl TileDiskCache {
             let stamp = TileStamp::from_path(Path::new(&*job.path), job.media_rev);
             if !job.entry.matches_stamp(stamp) {
                 stale_entries.push(job.entry);
+                on_miss(job.image_id, job.visual_hash);
                 continue;
             }
             if let Ok(tile) = decompress_entry_into(job.entry, &job.compressed, &mut scratch) {
@@ -1089,6 +1138,7 @@ impl TileDiskCache {
                 });
             } else {
                 stale_entries.push(job.entry);
+                on_miss(job.image_id, job.visual_hash);
             }
         }
 
@@ -1104,12 +1154,14 @@ impl TileDiskCache {
                     let stamp = TileStamp::from_path(Path::new(&*item_path), media_rev);
                     if !entry.matches_stamp(stamp) {
                         stale_entries.push(entry);
+                        on_miss(image_id, visual_hash);
                         continue;
                     }
                     read_buf.resize(entry.payload_len as usize, 0);
                     if file.seek(SeekFrom::Start(entry.payload_offset)).is_err()
                         || file.read_exact(&mut read_buf).is_err()
                     {
+                        on_miss(image_id, visual_hash);
                         continue;
                     }
                     if let Ok(tile) = decompress_entry_into(entry, &read_buf, &mut scratch) {
@@ -1121,7 +1173,15 @@ impl TileDiskCache {
                         });
                     } else {
                         stale_entries.push(entry);
+                        on_miss(image_id, visual_hash);
                     }
+                }
+            } else {
+                for (image_id, visual_hash, ..) in disk_jobs {
+                    if cancelled() {
+                        break;
+                    }
+                    on_miss(image_id, visual_hash);
                 }
             }
         }

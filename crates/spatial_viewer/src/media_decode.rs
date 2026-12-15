@@ -17,7 +17,7 @@ use bevy::{
 };
 #[cfg(test)]
 use image::Rgba;
-use image::{imageops::FilterType, ImageFormat, ImageReader, RgbaImage};
+use image::{imageops::FilterType, DynamicImage, ImageFormat, ImageReader, RgbImage, RgbaImage};
 use intel_tex_2::{bc1, bc7, RgbaSurface};
 use spatial_api::MediaInput;
 
@@ -550,14 +550,14 @@ fn open_regular_image_file(path: &Path) -> Result<(File, std::fs::Metadata)> {
     Ok((file, metadata))
 }
 
-/// Splits a decode into its two expensive halves so a caller can check for
-/// cancellation between them. Reading and parsing the file dominates for
-/// large sources; the resize dominates for large targets.
+/// Decodes an image file preserving its native pixel layout (`Rgb8` for JPEGs
+/// and opaque PNGs, `Rgba8` for images with alpha) so callers can avoid an
+/// unnecessary 48-168 MiB `to_rgba8()` allocation and `munmap` TLB shootdown.
 ///
 /// Opens the path without following symlinks or blocking on special files
 /// (`O_NOFOLLOW | O_NONBLOCK` on Unix, reparse-point/device guards on Windows)
 /// and enforces [`MAX_IMAGE_FILE_BYTES`] before and during the read.
-pub fn open_image_file(path: &Path) -> Result<RgbaImage> {
+pub fn open_image_dynamic(path: &Path) -> Result<DynamicImage> {
     let (file, metadata) = open_regular_image_file(path)?;
     let declared_len = metadata.len();
     if declared_len == 0 {
@@ -592,10 +592,16 @@ pub fn open_image_file(path: &Path) -> Result<RgbaImage> {
             reader.set_format(format);
         }
     }
-    let dynamic = reader
+    reader
         .decode()
-        .with_context(|| format!("failed to decode image {}", path.display()))?;
-    Ok(dynamic.to_rgba8())
+        .with_context(|| format!("failed to decode image {}", path.display()))
+}
+
+/// Splits a decode into its two expensive halves so a caller can check for
+/// cancellation between them. Reading and parsing the file dominates for
+/// large sources; the resize dominates for large targets.
+pub fn open_image_file(path: &Path) -> Result<RgbaImage> {
+    Ok(open_image_dynamic(path)?.into_rgba8())
 }
 
 #[cfg(test)]
@@ -1050,6 +1056,189 @@ fn compress_surface_to_bc7(rgba: &[u8], width: u32, height: u32, alpha: SurfaceA
     bc7::compress_blocks(&settings, &surface)
 }
 
+/// Compresses a block-aligned opaque RGB8 buffer straight into BC7 in
+/// L2-cache-friendly 64-row horizontal strips without allocating a full-frame
+/// RGBA8 copy (eliminating 48-168 MiB `mmap`/`munmap` churn on high-res JPEGs).
+fn compress_rgb_surface_to_bc7_striped(
+    src_rgb: &[u8],
+    src_width: u32,
+    src_height: u32,
+    aligned_width: u32,
+    aligned_height: u32,
+) -> Vec<u8> {
+    const STRIP_ROWS: u32 = 64;
+    let total_blocks = ((aligned_width / 4) as usize) * ((aligned_height / 4) as usize);
+    let mut out = vec![0u8; total_blocks * 16];
+    let settings = bc7::opaque_ultra_fast_settings();
+    let row_rgba_bytes = aligned_width as usize * 4;
+    let mut strip_rgba = vec![0u8; row_rgba_bytes * (STRIP_ROWS.min(aligned_height) as usize)];
+    let src_w = src_width as usize;
+    let src_h = src_height as usize;
+    let aligned_w = aligned_width as usize;
+    let src_stride = src_w * 3;
+    let blocks_per_row = (aligned_width / 4) as usize;
+
+    let mut y = 0u32;
+    while y < aligned_height {
+        let rows = STRIP_ROWS.min(aligned_height - y);
+        let strip_len = rows as usize * row_rgba_bytes;
+        let strip_slice = &mut strip_rgba[..strip_len];
+        for r in 0..rows as usize {
+            let sy = ((y as usize) + r).min(src_h.saturating_sub(1));
+            let src_row = &src_rgb[sy * src_stride..(sy + 1) * src_stride];
+            let dst_row = &mut strip_slice[r * row_rgba_bytes..(r + 1) * row_rgba_bytes];
+            for x in 0..src_w {
+                let s = x * 3;
+                let d = x * 4;
+                dst_row[d] = src_row[s];
+                dst_row[d + 1] = src_row[s + 1];
+                dst_row[d + 2] = src_row[s + 2];
+                dst_row[d + 3] = 255;
+            }
+            if aligned_w > src_w {
+                let last_s = (src_w - 1) * 3;
+                let last_px = [
+                    src_row[last_s],
+                    src_row[last_s + 1],
+                    src_row[last_s + 2],
+                    255,
+                ];
+                for x in src_w..aligned_w {
+                    let d = x * 4;
+                    dst_row[d..d + 4].copy_from_slice(&last_px);
+                }
+            }
+        }
+        let surface = RgbaSurface {
+            width: aligned_width,
+            height: rows,
+            stride: aligned_width * 4,
+            data: strip_slice,
+        };
+        let block_row_start = (y / 4) as usize * blocks_per_row * 16;
+        let block_bytes = (rows / 4) as usize * blocks_per_row * 16;
+        bc7::compress_blocks_into(
+            &settings,
+            &surface,
+            &mut out[block_row_start..block_row_start + block_bytes],
+        );
+        y += rows;
+    }
+    out
+}
+
+/// Fast path for [`encode_still_billboard_surface`] accepting a [`DynamicImage`]
+/// directly so opaque `Rgb8` JPEGs and PNGs bypass full-image RGBA8 expansion.
+pub fn encode_still_billboard_surface_dynamic(
+    source: DynamicImage,
+    max_texture_side: u32,
+    format: BillboardTextureFormat,
+    base_tile_bc1: Option<bool>,
+) -> Result<(DecodedBillboardImage, Option<EncodedBaseTile>)> {
+    if let DynamicImage::ImageRgb8(rgb) = source {
+        if format == BillboardTextureFormat::Bc7 {
+            return encode_still_rgb_to_bc7(rgb, max_texture_side, base_tile_bc1);
+        }
+        return encode_still_billboard_surface(
+            DynamicImage::ImageRgb8(rgb).into_rgba8(),
+            max_texture_side,
+            format,
+            base_tile_bc1,
+        );
+    }
+    encode_still_billboard_surface(source.into_rgba8(), max_texture_side, format, base_tile_bc1)
+}
+
+fn encode_still_rgb_to_bc7(
+    source: RgbImage,
+    max_texture_side: u32,
+    base_tile_bc1: Option<bool>,
+) -> Result<(DecodedBillboardImage, Option<EncodedBaseTile>)> {
+    let (source_width, source_height) = source.dimensions();
+    if source_width == 0 || source_height == 0 {
+        bail!("image has zero width or height");
+    }
+    let source_side = source_width.max(source_height);
+    let target_side_limit = if max_texture_side == 0 {
+        source_side
+    } else {
+        max_texture_side.max(1)
+    };
+    let side = block_aligned_side(source_side.min(target_side_limit));
+    let unaligned_side = source_side.min(target_side_limit);
+    let scale = unaligned_side as f32 / source_side as f32;
+    let target_width = ((source_width as f32 * scale).round() as u32).clamp(1, side);
+    let target_height = ((source_height as f32 * scale).round() as u32).clamp(1, side);
+
+    let offset_x = block_aligned_down((side - target_width) / 2);
+    let offset_y = block_aligned_down((side - target_height) / 2);
+    let content_end_x = block_aligned_side(offset_x + target_width).min(side);
+    let content_end_y = block_aligned_side(offset_y + target_height).min(side);
+    let width = content_end_x - offset_x;
+    let height = content_end_y - offset_y;
+
+    let base_tile = base_tile_bc1.map(|use_bc1| {
+        encode_base_tile_from_rgb(
+            source.as_raw(),
+            source_width,
+            source_height,
+            UVec2::new(source_width, source_height),
+            use_bc1,
+        )
+    });
+
+    let fitted = if target_width == source_width && target_height == source_height {
+        source
+    } else if target_width * 2 <= source_width && target_height * 2 <= source_height {
+        let down = box_downsample_rgb(
+            source.as_raw(),
+            source_width,
+            source_height,
+            target_width,
+            target_height,
+        );
+        RgbImage::from_raw(target_width, target_height, down)
+            .expect("box_downsample_rgb matches target dimensions")
+    } else {
+        image::imageops::resize(&source, target_width, target_height, FilterType::Triangle)
+    };
+
+    let texels = u64::from(width) * u64::from(height);
+    let encode_start = Instant::now();
+    let pixels = compress_rgb_surface_to_bc7_striped(
+        fitted.as_raw(),
+        target_width,
+        target_height,
+        width,
+        height,
+    );
+    let encode_nanos = encode_start.elapsed().as_nanos() as u64;
+    let encode_tally = SurfaceEncodeTally {
+        opaque_surfaces: 1,
+        mixed_surfaces: 0,
+        opaque_texels: texels,
+        mixed_texels: 0,
+        opaque_encode_nanos: encode_nanos,
+        mixed_encode_nanos: 0,
+    };
+
+    Ok((
+        DecodedBillboardImage {
+            side,
+            surface: Some(BillboardSurface {
+                x: offset_x,
+                y: offset_y,
+                width,
+                height,
+                pixels,
+                format: BillboardTextureFormat::Bc7,
+            }),
+            encode_tally,
+        },
+        base_tile,
+    ))
+}
+
 /// Encodes a decoded still image straight into its cropped block-aligned
 /// surface without allocating a full transparent square canvas and copying the
 /// content rectangle back out. Optionally piggybacks a Tier-0 base atlas tile
@@ -1183,6 +1372,58 @@ pub fn encode_still_billboard_surface(
     ))
 }
 
+/// Builds an [`EncodedBaseTile`] directly from an already-decoded [`DynamicImage`],
+/// avoiding full-image RGBA8 expansion on `Rgb8` JPEGs/PNGs.
+pub fn encode_base_tile_from_dynamic(
+    source: &DynamicImage,
+    use_bc1: bool,
+) -> Option<EncodedBaseTile> {
+    let (w, h) = (source.width(), source.height());
+    if w == 0 || h == 0 {
+        return None;
+    }
+    match source {
+        DynamicImage::ImageRgb8(rgb) => Some(encode_base_tile_from_rgb(
+            rgb.as_raw(),
+            w,
+            h,
+            UVec2::new(w, h),
+            use_bc1,
+        )),
+        DynamicImage::ImageRgba8(rgba) => Some(encode_base_tile_from_rgba(
+            rgba.as_raw(),
+            w,
+            h,
+            UVec2::new(w, h),
+            use_bc1,
+        )),
+        other => {
+            let rgba = other.to_rgba8();
+            Some(encode_base_tile_from_rgba(
+                rgba.as_raw(),
+                w,
+                h,
+                UVec2::new(w, h),
+                use_bc1,
+            ))
+        }
+    }
+}
+
+/// Builds an opaque [`EncodedBaseTile`] straight from a 3-channel RGB8 buffer
+/// without allocating a full-resolution RGBA8 copy.
+pub fn encode_base_tile_from_rgb(
+    rgb: &[u8],
+    width: u32,
+    height: u32,
+    source_size: UVec2,
+    use_bc1: bool,
+) -> EncodedBaseTile {
+    debug_assert_eq!(rgb.len(), width as usize * height as usize * 3);
+    let mip0 = resample_rgb_to_base_tile_rgba(rgb, width, height);
+    encode_base_tile_mip_chain(mip0, false, source_size, use_bc1)
+}
+
 /// Builds an [`EncodedBaseTile`] directly from an already-decoded RGBA buffer
 /// (stretching the image to fill the 128x128 tile so no letterbox padding is
 /// encoded, while retaining `source_size` for aspect-accurate GPU quads).
@@ -1194,13 +1435,21 @@ pub fn encode_base_tile_from_rgba(
     use_bc1: bool,
 ) -> EncodedBaseTile {
     debug_assert_eq!(rgba.len(), width as usize * height as usize * 4);
-    let mut mip0 = resample_to_base_tile_rgba(rgba, width, height);
+    let mip0 = resample_to_base_tile_rgba(rgba, width, height);
     let has_alpha = mip0
         .as_chunks::<4>()
         .0
         .iter()
         .any(|pixel| pixel[3] < BASE_TILE_ALPHA_CUTOFF);
+    encode_base_tile_mip_chain(mip0, has_alpha, source_size, use_bc1)
+}
 
+fn encode_base_tile_mip_chain(
+    mut mip0: Vec<u8>,
+    has_alpha: bool,
+    source_size: UVec2,
+    use_bc1: bool,
+) -> EncodedBaseTile {
     let mut mips = vec![0u8; EncodedBaseTile::expected_byte_len(use_bc1)];
     let mut mip_scratch = Vec::with_capacity((BASE_TILE_SIDE as usize / 2).pow(2) * 4);
     let mut current_side = BASE_TILE_SIDE;
@@ -1392,6 +1641,155 @@ fn box_downsample_rgba(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u3
             dst_row[base + 1] = g;
             dst_row[base + 2] = b;
             dst_row[base + 3] = alpha;
+        }
+    }
+    dst
+}
+
+/// Area-box downsampler for opaque 3-channel RGB8 inputs -> RGB8 output.
+fn box_downsample_rgb(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
+    let src_w = src_w as usize;
+    let src_h = src_h as usize;
+    let dst_w = dst_w as usize;
+    let dst_h = dst_h as usize;
+    let mut x_ranges = Vec::with_capacity(dst_w);
+    for dx in 0..dst_w {
+        let x0 = (dx * src_w) / dst_w;
+        let x1 = (((dx + 1) * src_w) / dst_w).max(x0 + 1).min(src_w);
+        x_ranges.push((x0, x1));
+    }
+    let mut accum = vec![[0u32; 4]; dst_w];
+    let mut dst = vec![0u8; dst_w * dst_h * 3];
+    let src_stride = src_w * 3;
+    for dy in 0..dst_h {
+        let y0 = (dy * src_h) / dst_h;
+        let y1 = (((dy + 1) * src_h) / dst_h).max(y0 + 1).min(src_h);
+        accum.fill([0; 4]);
+        for sy in y0..y1 {
+            let row = &src[sy * src_stride..(sy + 1) * src_stride];
+            for (dx, &(x0, x1)) in x_ranges.iter().enumerate() {
+                let acc = &mut accum[dx];
+                let slice = &row[x0 * 3..x1 * 3];
+                let mut r = acc[0];
+                let mut g = acc[1];
+                let mut b = acc[2];
+                let mut count = acc[3];
+                for px in slice.as_chunks::<3>().0 {
+                    r += u32::from(px[0]);
+                    g += u32::from(px[1]);
+                    b += u32::from(px[2]);
+                    count += 1;
+                }
+                acc[0] = r;
+                acc[1] = g;
+                acc[2] = b;
+                acc[3] = count;
+            }
+        }
+        let dst_row = &mut dst[dy * dst_w * 3..(dy + 1) * dst_w * 3];
+        for (dx, acc) in accum.iter().enumerate() {
+            let count = acc[3].max(1);
+            let half = count / 2;
+            let base = dx * 3;
+            dst_row[base] = ((acc[0] + half) / count) as u8;
+            dst_row[base + 1] = ((acc[1] + half) / count) as u8;
+            dst_row[base + 2] = ((acc[2] + half) / count) as u8;
+        }
+    }
+    dst
+}
+
+/// Area-box downsampler for opaque 3-channel RGB8 inputs -> 128x128 RGBA8 base tile.
+fn resample_rgb_to_base_tile_rgba(src: &[u8], src_w: u32, src_h: u32) -> Vec<u8> {
+    let dst_side = BASE_TILE_SIDE as usize;
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+    if src_w == BASE_TILE_SIDE && src_h == BASE_TILE_SIDE {
+        let mut dst = Vec::with_capacity(dst_side * dst_side * 4);
+        for px in src.as_chunks::<3>().0 {
+            dst.extend_from_slice(&[px[0], px[1], px[2], 255]);
+        }
+        return dst;
+    }
+    if src_w >= BASE_TILE_SIDE && src_h >= BASE_TILE_SIDE {
+        let mut x_ranges = Vec::with_capacity(dst_side);
+        for dx in 0..dst_side {
+            let x0 = (dx * sw) / dst_side;
+            let x1 = (((dx + 1) * sw) / dst_side).max(x0 + 1).min(sw);
+            x_ranges.push((x0, x1));
+        }
+        let mut accum = vec![[0u32; 4]; dst_side];
+        let mut dst = vec![0u8; dst_side * dst_side * 4];
+        let src_stride = sw * 3;
+        for dy in 0..dst_side {
+            let y0 = (dy * sh) / dst_side;
+            let y1 = (((dy + 1) * sh) / dst_side).max(y0 + 1).min(sh);
+            accum.fill([0; 4]);
+            for sy in y0..y1 {
+                let row = &src[sy * src_stride..(sy + 1) * src_stride];
+                for (dx, &(x0, x1)) in x_ranges.iter().enumerate() {
+                    let acc = &mut accum[dx];
+                    let slice = &row[x0 * 3..x1 * 3];
+                    let mut r = acc[0];
+                    let mut g = acc[1];
+                    let mut b = acc[2];
+                    let mut count = acc[3];
+                    for px in slice.as_chunks::<3>().0 {
+                        r += u32::from(px[0]);
+                        g += u32::from(px[1]);
+                        b += u32::from(px[2]);
+                        count += 1;
+                    }
+                    acc[0] = r;
+                    acc[1] = g;
+                    acc[2] = b;
+                    acc[3] = count;
+                }
+            }
+            let dst_row = &mut dst[dy * dst_side * 4..(dy + 1) * dst_side * 4];
+            for (dx, acc) in accum.iter().enumerate() {
+                let count = acc[3].max(1);
+                let half = count / 2;
+                let base = dx * 4;
+                dst_row[base] = ((acc[0] + half) / count) as u8;
+                dst_row[base + 1] = ((acc[1] + half) / count) as u8;
+                dst_row[base + 2] = ((acc[2] + half) / count) as u8;
+                dst_row[base + 3] = 255;
+            }
+        }
+        return dst;
+    }
+    // Bilinear fallback for tiny/skinny RGB sources
+    let mut dst = vec![0u8; dst_side * dst_side * 4];
+    let max_x = sw.saturating_sub(1);
+    let max_y = sh.saturating_sub(1);
+    for dy in 0..dst_side {
+        let fy = (dy as f32 + 0.5) * (sh as f32 / dst_side as f32) - 0.5;
+        let y0 = (fy.floor().max(0.0) as usize).min(max_y);
+        let y1 = (y0 + 1).min(max_y);
+        let wy = (fy - y0 as f32).clamp(0.0, 1.0);
+        for dx in 0..dst_side {
+            let fx = (dx as f32 + 0.5) * (sw as f32 / dst_side as f32) - 0.5;
+            let x0 = (fx.floor().max(0.0) as usize).min(max_x);
+            let x1 = (x0 + 1).min(max_x);
+            let wx = (fx - x0 as f32).clamp(0.0, 1.0);
+            let p00 = (y0 * sw + x0) * 3;
+            let p10 = (y0 * sw + x1) * 3;
+            let p01 = (y1 * sw + x0) * 3;
+            let p11 = (y1 * sw + x1) * 3;
+            let w00 = (1.0 - wx) * (1.0 - wy);
+            let w10 = wx * (1.0 - wy);
+            let w01 = (1.0 - wx) * wy;
+            let w11 = wx * wy;
+            let out = (dy * dst_side + dx) * 4;
+            for c in 0..3 {
+                let v = f32::from(src[p00 + c]) * w00
+                    + f32::from(src[p10 + c]) * w10
+                    + f32::from(src[p01 + c]) * w01
+                    + f32::from(src[p11 + c]) * w11;
+                dst[out + c] = v.round().clamp(0.0, 255.0) as u8;
+            }
+            dst[out + 3] = 255;
         }
     }
     dst
@@ -2365,6 +2763,51 @@ mod tests {
             assert_eq!(tile.source_size, UVec2::new(width, height));
             assert_eq!(tile.mips.len(), BASE_TILE_BC1_BYTES);
             assert!(!tile.has_alpha);
+        }
+    }
+
+    #[test]
+    fn striped_rgb8_bc7_matches_rgba8_encode_bit_for_bit() {
+        // Non-block-aligned dimensions spanning multiple 64-row strips verify
+        // edge-pixel clamping and strip-boundary alignment match the RGBA path.
+        for (width, height) in [(131u32, 195u32), (256, 130), (77, 133)] {
+            let mut rgb = image::RgbImage::new(width, height);
+            let mut rgba = RgbaImage::new(width, height);
+            for y in 0..height {
+                for x in 0..width {
+                    let r = ((x * 7 + y * 3) % 256) as u8;
+                    let g = ((x * 5 + y * 11) % 256) as u8;
+                    let b = ((x * 13 + y * 2) % 256) as u8;
+                    rgb.put_pixel(x, y, image::Rgb([r, g, b]));
+                    rgba.put_pixel(x, y, Rgba([r, g, b, 255]));
+                }
+            }
+            let (dyn_encoded, dyn_tile) = encode_still_billboard_surface_dynamic(
+                image::DynamicImage::ImageRgb8(rgb),
+                0,
+                BillboardTextureFormat::Bc7,
+                Some(true),
+            )
+            .expect("dynamic RGB8 encode succeeds");
+            let (rgba_encoded, rgba_tile) =
+                encode_still_billboard_surface(rgba, 0, BillboardTextureFormat::Bc7, Some(true))
+                    .expect("RGBA8 encode succeeds");
+            let dyn_surf = dyn_encoded.surface.expect("dynamic surface");
+            let rgba_surf = rgba_encoded.surface.expect("rgba surface");
+            assert_eq!(
+                (dyn_surf.x, dyn_surf.y, dyn_surf.width, dyn_surf.height),
+                (rgba_surf.x, rgba_surf.y, rgba_surf.width, rgba_surf.height),
+                "{width}x{height} surface geometry must match"
+            );
+            assert_eq!(
+                dyn_surf.pixels, rgba_surf.pixels,
+                "{width}x{height} striped RGB8->BC7 blocks must be bit-identical to RGBA8->BC7"
+            );
+            let dt = dyn_tile.expect("dynamic base tile");
+            let rt = rgba_tile.expect("rgba base tile");
+            assert_eq!(dt.source_size, rt.source_size);
+            assert_eq!(dt.has_alpha, rt.has_alpha);
+            assert_eq!(dt.mips.len(), rt.mips.len());
         }
     }
 }

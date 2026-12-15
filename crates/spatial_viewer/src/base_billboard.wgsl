@@ -7,8 +7,12 @@
 
 #import bevy_pbr::{
     forward_io::Vertex,
+    mesh_view_bindings::view,
     view_transformations::position_world_to_clip,
 }
+#ifdef TONEMAP_IN_SHADER
+#import bevy_core_pipeline::tonemapping::tone_mapping
+#endif
 #import spatial_viewer::base_billboard_common::{
     BaseBillboardUniforms,
     GpuBaseInstance,
@@ -56,8 +60,12 @@ fn fragment(in: BaseVertexOutput) -> @location(0) vec4<f32> {
     if color.a < 0.05 {
         discard;
     }
-    return color;
+    var out_color = color;
 #else
-    return vec4<f32>(color.rgb, 1.0);
+    var out_color = vec4<f32>(color.rgb, 1.0);
 #endif
+#ifdef TONEMAP_IN_SHADER
+    out_color = tone_mapping(out_color, view.color_grading);
+#endif
+    return out_color;
 }

@@ -371,6 +371,11 @@ pub struct BillboardStats {
     /// that hoards textures nobody can see.
     pub visible_billboards: usize,
     pub visible_textured: usize,
+    pub visible_hero: usize,
+    /// Importance-weighted perceptual quality across visible billboards in
+    /// `[0.0, 1.0]` (`1.0` = full-res Hero, smooth rolloff for 128 px Base
+    /// tiles, `0.0` = untextured marker).
+    pub perceptual_quality: f32,
     /// How alpha classification split this run's encode work: surfaces
     /// taking the fast opaque BC7 preset versus those needing the
     /// alpha-aware one, with the encode time each group actually cost.

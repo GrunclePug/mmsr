@@ -141,6 +141,12 @@ const REPROJECT_EXPECTED_AXIS_LABELS: [&str; 3] = ["Row", "Column", "Layer"];
 const PATROL_ROW_SPACING_FACTOR: f32 = 2.0;
 const PATROL_MAX_ROWS: usize = 24;
 
+/// System set carrying the unconditional end-of-`PostUpdate` stage stamp so
+/// telemetry collectors can order strictly after it without duplicating the
+/// stamp.
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PostUpdateProbeSet;
+
 /// Wall-clock stamps taken at the boundaries of the main-thread update so a
 /// slow frame can be attributed to the update systems (and which stage of
 /// them) rather than to rendering or presentation. Stamps are taken by
@@ -148,7 +154,7 @@ const PATROL_MAX_ROWS: usize = 24;
 #[derive(Resource, Default)]
 pub struct FrameStageProbe {
     stamps: Vec<(&'static str, Instant)>,
-    last_frame_cpu_ms: Option<f32>,
+    previous_frame_stages: Vec<(&'static str, f64)>,
 }
 
 impl FrameStageProbe {
@@ -157,32 +163,26 @@ impl FrameStageProbe {
     }
 
     /// Discards the previous frame's stamps so a frame always measures
-    /// itself.
-    ///
-    /// The `stamp_stage` systems are installed unconditionally, but the
-    /// consumers that drain them (`collect_telemetry` and the in-app
-    /// benchmark) are both opt-in. Without an unconditional reset the vector
-    /// grew by one entry per stage per frame for the life of the process.
+    /// itself, preserving the completed stage breakdown (including
+    /// `update_end` and `post_update`) for `benchmark::run_benchmark` to align
+    /// with Bevy's frame delta.
     pub(crate) fn begin_frame(&mut self) {
-        if let (Some((_, first)), Some((_, last))) = (self.stamps.first(), self.stamps.last()) {
-            if self.stamps.len() >= 2 {
-                self.last_frame_cpu_ms =
-                    Some(last.saturating_duration_since(*first).as_secs_f32() * 1_000.0);
-            }
-        }
+        self.previous_frame_stages = if self.stamps.len() >= 2 {
+            self.stage_durations_ms()
+        } else {
+            Vec::new()
+        };
         self.stamps.clear();
-    }
-
-    /// Main-thread CPU update duration (milliseconds) measured across the
-    /// previous frame's stage stamps, independent of vsync / presentation wait.
-    pub(crate) fn last_frame_cpu_ms(&self) -> Option<f32> {
-        self.last_frame_cpu_ms
     }
 
     /// Stage durations for the frame being measured, without draining them,
     /// so several consumers can read the same frame.
     pub(crate) fn frame_stage_durations_ms(&self) -> Vec<(&'static str, f64)> {
-        self.stage_durations_ms()
+        if !self.previous_frame_stages.is_empty() {
+            self.previous_frame_stages.clone()
+        } else {
+            self.stage_durations_ms()
+        }
     }
 
     /// Milliseconds spent between each consecutive pair of stamps, keyed by
@@ -246,13 +246,13 @@ impl Plugin for PerformanceHarnessPlugin {
         app.insert_resource(harness)
             .init_resource::<FrameStageProbe>()
             .add_systems(PreUpdate, drive_timeline.after(InputSystems))
-            // Telemetry runs at the end of PostUpdate so the stage probe has
-            // seen the whole main-thread update, including transform
-            // propagation and UI layout.
+            // Telemetry runs at the end of PostUpdate after the unconditional
+            // `post_update` stage stamp so the probe covers transform
+            // propagation and UI layout without duplicating the stamp.
             .add_systems(
                 PostUpdate,
-                (stamp_stage("post_update"), collect_telemetry)
-                    .chain()
+                collect_telemetry
+                    .after(PostUpdateProbeSet)
                     .after(TransformSystems::Propagate)
                     .after(UiSystems::Layout),
             );

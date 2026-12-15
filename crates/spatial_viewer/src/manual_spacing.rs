@@ -74,7 +74,6 @@ use spatial_viewer_ui::{
 
 use crate::axis_gizmo::cursor_over_axis_gizmo;
 use crate::base_atlas::{combine_billboard_hit, BaseAtlasChunkEntity, BaseBillboardAtlas};
-use crate::base_tile_loader::BaseTileLoader;
 use crate::catalog_load::CatalogLoadTask;
 use crate::folder_labels::{FolderHandleHit, FolderHandleKind, FolderHandles};
 use crate::folders::{
@@ -86,6 +85,7 @@ use crate::image_loading::{
 };
 use crate::image_morph::ImageMorph;
 use crate::point_cloud::{PointCloud, ViewBounds};
+use crate::tier_classifier::TierClassifier;
 use crate::video_controls::{ray_plane_hit, ray_rect_hit};
 use crate::video_strip::{nearest_strip_hit, VideoStripHitQuery};
 use crate::{cursor_to_render_target_position, ExplorerScene, FlyCamera, SceneRenderTarget};
@@ -744,7 +744,7 @@ pub struct SelectionDragStores<'w> {
     placeable_moves: MessageWriter<'w, PlaceableMoved>,
     morph: Res<'w, ImageMorph>,
     base_atlas: Option<ResMut<'w, BaseBillboardAtlas>>,
-    base_loader: Option<ResMut<'w, BaseTileLoader>>,
+    tier_classifier: Option<ResMut<'w, TierClassifier>>,
     control_panel: Option<Res<'w, ControlPanelState>>,
     view_bounds: Option<Res<'w, ViewBounds>>,
 }
@@ -1642,8 +1642,8 @@ fn move_point(
     if let Some(atlas) = stores.base_atlas.as_deref_mut() {
         atlas.set_position(image_id, position, base_chunk_aabbs);
     }
-    if let Some(loader) = stores.base_loader.as_deref_mut() {
-        loader.update_pending_position(image_id, position);
+    if let Some(classifier) = stores.tier_classifier.as_deref_mut() {
+        classifier.set_position(image_id, position);
     }
     if let Some(point_index) = stores.index.get(image_id) {
         if let Some(point) = stores.scene.image_points.get_mut(point_index) {

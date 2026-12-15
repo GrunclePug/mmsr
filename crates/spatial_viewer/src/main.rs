@@ -77,6 +77,7 @@ mod catalog_session;
 mod cli;
 mod kind_tile;
 mod label_font;
+mod tier_classifier;
 mod tile_cache;
 use label_font::load_label_font;
 mod controls_store;
@@ -141,9 +142,7 @@ use base_atlas::{
     sync_base_atlas_frame, BaseAtlasPlugin, BaseAtlasRenderBridge, BaseBillboardAtlas,
     BaseBillboardMaterial,
 };
-use base_tile_loader::{
-    flush_tile_cache_on_exit, receive_base_tiles, schedule_base_tile_loads, BaseTileLoader,
-};
+use base_tile_loader::{flush_tile_cache_on_exit, receive_base_tiles, BaseTileLoader};
 use bevy::render::storage::ShaderStorageBuffer;
 use billboard_menu::{
     billboard_menu_systems, BillboardMenuCommand, BillboardMenuTarget, ClipboardHandle,
@@ -169,7 +168,7 @@ use folders::{
 };
 use image_loading::{
     billboard_rotation, create_billboard_mesh, face_billboards_to_camera,
-    publish_image_loading_stats, receive_image_loads, schedule_image_loads,
+    publish_image_loading_stats, receive_image_loads, schedule_tiered_billboard_loads,
     spawn_visible_coordinate_labels, update_billboard_coordinate_label_visibility,
     update_decode_budget, BillboardAxisLabels, BillboardLabelFont, BillboardPoint,
     BillboardWorldSize, ImageLoadingState, MediaBillboard, PreparedPendingIndex,
@@ -196,6 +195,7 @@ use session_stream::{
     SessionStreamTask,
 };
 use sources_store::load_last_sources;
+use tier_classifier::{PointResidencySnapshot, TierClassifier};
 use tile_cache::TileCacheConfig;
 use trajectories::{handle_trajectory_actions, sync_trajectory_overlay, TrajectoryPaths};
 use video_controls::{
@@ -227,6 +227,7 @@ struct TileCacheOverrides {
 struct BaseAtlasSetup<'w> {
     atlas: ResMut<'w, BaseBillboardAtlas>,
     bridge: ResMut<'w, BaseAtlasRenderBridge>,
+    classifier: ResMut<'w, TierClassifier>,
     materials: ResMut<'w, Assets<BaseBillboardMaterial>>,
     storage_buffers: Res<'w, Assets<ShaderStorageBuffer>>,
     overrides: Option<Res<'w, TileCacheOverrides>>,
@@ -239,6 +240,7 @@ struct BaseAtlasHandoff<'w> {
     atlas: Option<ResMut<'w, BaseBillboardAtlas>>,
     bridge: Option<ResMut<'w, BaseAtlasRenderBridge>>,
     loader: Option<ResMut<'w, BaseTileLoader>>,
+    classifier: Option<ResMut<'w, TierClassifier>>,
     materials: Option<ResMut<'w, Assets<BaseBillboardMaterial>>>,
     meshes: Option<ResMut<'w, Assets<Mesh>>>,
     storage_buffers: Option<Res<'w, Assets<ShaderStorageBuffer>>>,
@@ -328,8 +330,29 @@ const MIN_WINDOW_HEIGHT: f32 = 540.0;
 /// concurrency buys throughput only until it starts costing frames.
 const NON_DECODE_THREAD_RESERVE: usize = 8;
 
+#[cfg(target_os = "linux")]
+fn lower_background_worker_priority() {
+    // On Linux NPTL, `setpriority(PRIO_PROCESS, 0, nice)` adjusts only the
+    // calling thread's scheduling niceness without requiring privileges.
+    // Running background decode/BC7 threads at nice +10 keeps them from
+    // preempting the main, PostUpdate, or Vulkan render threads under load
+    // while still saturating idle cores. Bevy's async `PipelineCache` also
+    // shares `AsyncComputeTaskPool`, which is acceptable since shader
+    // compilation is already off the main thread.
+    const PRIO_PROCESS: i32 = 0;
+    const BACKGROUND_WORKER_NICE: i32 = 10;
+    extern "C" {
+        fn setpriority(which: i32, who: u32, prio: i32) -> i32;
+    }
+    // SAFETY: Linux NPTL `setpriority(PRIO_PROCESS, 0, prio)` adjusts only the
+    // calling thread's scheduling niceness and returns an error code on failure.
+    unsafe {
+        let _ = setpriority(PRIO_PROCESS, 0, BACKGROUND_WORKER_NICE);
+    }
+}
+
 /// Sizes Bevy's task pools so the async-compute pool can actually run
-/// `decode_budget` concurrent decodes.
+/// `decode_budget` concurrent decodes without preempting render/ECS threads.
 ///
 /// Every poster and video first-frame decode is dispatched onto
 /// `AsyncComputeTaskPool` by [`background_work::spawn_background`], and
@@ -343,16 +366,33 @@ const NON_DECODE_THREAD_RESERVE: usize = 8;
 /// shrinks below Bevy's own default.
 fn media_decode_task_pool_options(decode_budget: usize) -> TaskPoolOptions {
     const BEVY_DEFAULT_ASYNC_COMPUTE_THREADS: usize = 4;
+    const MAX_ECS_COMPUTE_THREADS: usize = 8;
     let total_threads = bevy::tasks::available_parallelism();
     let spare = total_threads.saturating_sub(NON_DECODE_THREAD_RESERVE);
     let decode_threads = decode_budget
         .min(spare)
         .max(BEVY_DEFAULT_ASYNC_COMPUTE_THREADS);
+    let compute_threads = total_threads
+        .saturating_sub(decode_threads + 2)
+        .clamp(1, MAX_ECS_COMPUTE_THREADS)
+        .min(total_threads.max(1));
+    #[cfg(target_os = "linux")]
+    let on_decode_spawn: Option<std::sync::Arc<dyn Fn() + Send + Sync + 'static>> =
+        Some(std::sync::Arc::new(lower_background_worker_priority));
+    #[cfg(not(target_os = "linux"))]
+    let on_decode_spawn = None;
     TaskPoolOptions {
         async_compute: TaskPoolThreadAssignmentPolicy {
             min_threads: decode_threads,
             max_threads: decode_threads,
             // Ignored once min and max agree, but must stay in range.
+            percent: 1.0,
+            on_thread_spawn: on_decode_spawn,
+            on_thread_destroy: None,
+        },
+        compute: TaskPoolThreadAssignmentPolicy {
+            min_threads: compute_threads,
+            max_threads: compute_threads,
             percent: 1.0,
             on_thread_spawn: None,
             on_thread_destroy: None,
@@ -849,6 +889,7 @@ fn main() -> Result<()> {
         .add_plugins(ImageMorphPlugin)
         .add_plugins(PointCloudPlugin)
         .add_plugins(BaseAtlasPlugin)
+        .init_resource::<TierClassifier>()
         .add_plugins(video_texture::VideoTexturePlugin)
         .add_plugins(live_windows::LiveWindowsPlugin)
         .add_plugins(performance::PerformanceHarnessPlugin)
@@ -1069,11 +1110,9 @@ fn main() -> Result<()> {
                                 !loading.uploads_paused()
                             }),
                             performance::stamp_stage("video_frames"),
-                            // What is in flight is about to be elsewhere.
-                            schedule_image_loads
-                                .run_if(billboards_active)
-                                .run_if(not(morph_in_flight)),
-                            schedule_base_tile_loads
+                            // Unified per-frame differentiable tier classification
+                            // across Base tiles and full-res Heroes.
+                            schedule_tiered_billboard_loads
                                 .run_if(billboards_active)
                                 .run_if(not(morph_in_flight)),
                         )
@@ -1247,7 +1286,13 @@ fn main() -> Result<()> {
         )
         .add_systems(
             PostUpdate,
-            performance::stamp_stage("update_end").before(TransformSystems::Propagate),
+            (
+                performance::stamp_stage("update_end").before(TransformSystems::Propagate),
+                performance::stamp_stage("post_update")
+                    .in_set(performance::PostUpdateProbeSet)
+                    .after(TransformSystems::Propagate)
+                    .after(bevy::ui::UiSystems::Layout),
+            ),
         );
 
     app.world_mut()
@@ -1368,12 +1413,20 @@ fn setup_scene(
         scene.image_concurrency,
         scene.max_texture_side,
     );
+    loading.configure_encoding(texture_encoding, scene.max_texture_side);
     if let Some(session) = &session {
         let (budget, yielding) = session.gpu_policy(slider_budget);
         loading.set_session_gpu_policy(budget, yielding);
     }
     let effective_budget = loading.total_texture_budget_bytes();
     let loading_uploads_paused = loading.uploads_paused();
+    let any_scored = loading.any_scored();
+    let mut initial_classifier_bytes: Vec<(usize, usize)> = Vec::new();
+    for point in &scene.image_points {
+        if point.is_decodable() {
+            initial_classifier_bytes.push((point.image_id, loading.point_texture_bytes(point)));
+        }
+    }
     commands.insert_resource(loading);
     commands.insert_resource(NavigationSettings::new(
         scene.camera_speed,
@@ -1447,7 +1500,7 @@ fn setup_scene(
             effective_budget,
             false,
         );
-        base_loader.reset_for_points(
+        let hydrated_ids = base_loader.reset_for_points(
             &scene.image_points,
             Some(&base_setup.video_times),
             &base_setup.atlas,
@@ -1455,6 +1508,22 @@ fn setup_scene(
             true,
             loading_uploads_paused,
         );
+        let mut bytes_by_id = initial_classifier_bytes
+            .into_iter()
+            .collect::<std::collections::HashMap<_, _>>();
+        base_setup.classifier.rebuild_for_points(
+            &scene.image_points,
+            any_scored,
+            |point| {
+                bytes_by_id
+                    .remove(&point.image_id)
+                    .unwrap_or(4 * 1024 * 1024)
+            },
+            |_| PointResidencySnapshot::default(),
+        );
+        base_setup
+            .classifier
+            .mark_cached_on_disk_batch(&hydrated_ids);
     }
     commands.insert_resource(base_loader);
     let decodable = scene
@@ -1778,6 +1847,12 @@ fn apply_experimental_camera_pipeline_on_spawn(
     }
     if want_hdr {
         entity.insert((Hdr, bevy_tonemapping(experimental.tonemapping)));
+    } else {
+        // Non-HDR billboards display sRGB artwork directly; leaving Bevy's
+        // default TonyMcMapface curve active compresses peak white (1.0 -> ~0.8)
+        // on StandardMaterial Hero surfaces and makes them look dimmed/washed
+        // out next to source images and Tier-0 tiles.
+        entity.insert(Tonemapping::None);
     }
     if effective.view_upscaling {
         entity.insert((
@@ -2095,6 +2170,9 @@ fn sync_renderer_handoff(
         if let Some(loader) = params.base.loader.as_deref_mut() {
             loader.cancel_all();
         }
+        if let Some(classifier) = params.base.classifier.as_deref_mut() {
+            classifier.rebuild_for_points(&[], false, |_| 0, |_| PointResidencySnapshot::default());
+        }
         if let (Some(atlas), Some(bridge), Some(base_mats)) = (
             params.base.atlas.as_deref_mut(),
             params.base.bridge.as_deref_mut(),
@@ -2141,7 +2219,7 @@ fn sync_renderer_handoff(
                 params.loading_state.total_texture_budget_bytes(),
                 false,
             );
-            if let Some(loader) = params.base.loader.as_deref_mut() {
+            let hydrated_ids = if let Some(loader) = params.base.loader.as_deref_mut() {
                 loader.reset_for_points(
                     &params.scene.image_points,
                     Some(&params.base.video_times),
@@ -2149,7 +2227,19 @@ fn sync_renderer_handoff(
                     params.scene.image_concurrency,
                     true,
                     params.loading_state.uploads_paused(),
+                )
+            } else {
+                Vec::new()
+            };
+            if let Some(classifier) = params.base.classifier.as_deref_mut() {
+                let any_scored = params.loading_state.any_scored();
+                classifier.rebuild_for_points(
+                    &params.scene.image_points,
+                    any_scored,
+                    |point| params.loading_state.point_texture_bytes(point),
+                    |_| PointResidencySnapshot::default(),
                 );
+                classifier.mark_cached_on_disk_batch(&hydrated_ids);
             }
         }
     }
@@ -2185,7 +2275,7 @@ fn sync_scene_camera_experimental_pipeline(
     let want_tonemapping = if want_hdr {
         bevy_tonemapping(experimental.tonemapping)
     } else {
-        Tonemapping::TonyMcMapface
+        Tonemapping::None
     };
 
     for (
@@ -3737,10 +3827,9 @@ mod tests {
         initialize(&mut world, sync_experimental_settings);
         initialize(&mut world, sync_renderer_handoff);
         initialize(&mut world, sync_scene_camera_experimental_pipeline);
-        initialize(&mut world, schedule_image_loads);
+        initialize(&mut world, schedule_tiered_billboard_loads);
         initialize(&mut world, receive_image_loads);
         initialize(&mut world, publish_image_loading_stats);
-        initialize(&mut world, schedule_base_tile_loads);
         initialize(&mut world, receive_base_tiles);
         initialize(&mut world, sync_base_atlas_frame);
         initialize(&mut world, flush_tile_cache_on_exit);
@@ -3789,6 +3878,11 @@ mod tests {
             .get::<splat::composite::ViewUpscalingCamera>(camera)
             .is_none());
         assert!(app.world().get::<Hdr>(camera).is_none());
+        assert_eq!(
+            app.world().get::<Tonemapping>(camera),
+            Some(&Tonemapping::None),
+            "default non-HDR camera must disable filmic tonemapping so unlit Hero billboards keep true sRGB brightness"
+        );
         assert!(app.world().get::<DepthPrepass>(camera).is_none());
         assert!(app.world().get::<MotionVectorPrepass>(camera).is_none());
 
@@ -3798,7 +3892,7 @@ mod tests {
             experimental.gaussian_splats = true;
             experimental.hdr = true;
             experimental.dlss_quality = spatial_viewer_ui::DlssQuality::Quality;
-            experimental.tonemapping = ExperimentalTonemapping::None;
+            experimental.tonemapping = ExperimentalTonemapping::TonyMcMapface;
         }
         app.update();
         assert!(app
@@ -3812,7 +3906,7 @@ mod tests {
         assert!(app.world().get::<Hdr>(camera).is_some());
         assert_eq!(
             app.world().get::<Tonemapping>(camera),
-            Some(&Tonemapping::None)
+            Some(&Tonemapping::TonyMcMapface)
         );
         assert!(app.world().get::<DepthPrepass>(camera).is_some());
         assert!(app.world().get::<MotionVectorPrepass>(camera).is_some());
@@ -3834,6 +3928,10 @@ mod tests {
             .get::<splat::composite::ViewUpscalingCamera>(camera)
             .is_none());
         assert!(app.world().get::<Hdr>(camera).is_none());
+        assert_eq!(
+            app.world().get::<Tonemapping>(camera),
+            Some(&Tonemapping::None)
+        );
         assert!(app.world().get::<DepthPrepass>(camera).is_none());
         assert!(app.world().get::<MotionVectorPrepass>(camera).is_none());
     }

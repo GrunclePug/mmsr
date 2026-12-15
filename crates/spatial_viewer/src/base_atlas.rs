@@ -1012,14 +1012,6 @@ impl BaseBillboardAtlas {
         self.tile_owner.len()
     }
 
-    pub fn has_free_tile_slot(&self) -> bool {
-        self.resident_tile_count < self.tile_owner.len()
-    }
-
-    pub fn all_points_tiled(&self) -> bool {
-        !self.image_ids.is_empty() && self.resident_tile_count >= self.image_ids.len()
-    }
-
     pub fn has_tile(&self, image_id: usize) -> bool {
         self.id_to_slot
             .get(&image_id)
@@ -1417,17 +1409,33 @@ impl BaseBillboardAtlas {
     }
 
     /// Installs an encoded Tier-0 tile into the GPU atlas for `image_id`.
-    /// Evicts the farthest resident tile if the atlas capacity is full.
-    /// Returns `Some(evicted_image_id)` when an existing tile was displaced so
-    /// the caller can restore its point-cloud marker if not covered by Hero.
+    /// Evicts the preferred victim (or the farthest resident tile) if the atlas
+    /// capacity is full. Returns `Some(evicted_image_id)` when an existing tile
+    /// was displaced so the caller can restore its point-cloud marker if not
+    /// covered by Hero.
     #[allow(clippy::too_many_arguments)]
     pub fn install_tile(
         &mut self,
         image_id: usize,
         tile: EncodedBaseTile,
         bridge: &mut BaseAtlasRenderBridge,
+        chunk_vis: Option<&mut Query<&mut Visibility, With<BaseAtlasChunkEntity>>>,
+        camera_pos: Vec3,
+    ) -> Option<usize> {
+        self.install_tile_with_victim(image_id, tile, bridge, chunk_vis, camera_pos, None)
+    }
+
+    /// Like [`Self::install_tile`], honoring a classifier-selected
+    /// `preferred_victim` image id in O(1) when the atlas is full.
+    #[allow(clippy::too_many_arguments)]
+    pub fn install_tile_with_victim(
+        &mut self,
+        image_id: usize,
+        tile: EncodedBaseTile,
+        bridge: &mut BaseAtlasRenderBridge,
         mut chunk_vis: Option<&mut Query<&mut Visibility, With<BaseAtlasChunkEntity>>>,
         camera_pos: Vec3,
+        preferred_victim: Option<usize>,
     ) -> Option<usize> {
         let &slot = self.id_to_slot.get(&image_id)?;
         let slot_idx = slot as usize;
@@ -1444,9 +1452,15 @@ impl BaseBillboardAtlas {
             self.resident_tile_count += 1;
             free
         } else {
-            // Atlas full (only happens when catalog > base VRAM cap): evict the
-            // resident tile farthest from the camera.
-            let victim_tile = self.find_farthest_tile_slot(camera_pos, slot)?;
+            // Atlas full: prefer the classifier's lowest-importance victim in
+            // O(1), falling back to the resident tile farthest from camera.
+            let preferred_slot = preferred_victim
+                .filter(|&vid| vid != image_id)
+                .and_then(|vid| self.id_to_slot.get(&vid).copied())
+                .map(|v_inst| self.tile_slots[v_inst as usize])
+                .filter(|&t| t != INVALID_TILE_SLOT);
+            let victim_tile =
+                preferred_slot.or_else(|| self.find_farthest_tile_slot(camera_pos, slot))?;
             let victim_inst_slot = self.tile_owner[victim_tile as usize];
             if victim_inst_slot != INVALID_TILE_SLOT {
                 let v_idx = victim_inst_slot as usize;
@@ -2113,6 +2127,7 @@ pub(crate) struct BaseFrameSyncContext<'w> {
     loading: Option<Res<'w, crate::image_loading::ImageLoadingState>>,
     cloud: Option<ResMut<'w, crate::point_cloud::PointCloud>>,
     loader: Option<ResMut<'w, crate::base_tile_loader::BaseTileLoader>>,
+    classifier: Option<ResMut<'w, crate::tier_classifier::TierClassifier>>,
     scene: Option<Res<'w, crate::ExplorerScene>>,
     video_times: crate::video_controls::OptionalVideoStillTimes<'w>,
 }
@@ -2152,16 +2167,27 @@ pub(crate) fn sync_base_atlas_frame(
                         }
                     }
                 }
+                if let Some(classifier) = sync_ctx.classifier.as_deref_mut() {
+                    for &id in &evicted {
+                        classifier.set_resident_base(id, false);
+                    }
+                }
             }
             if (!evicted.is_empty() || grew) && !loading.uploads_paused() {
                 if let (Some(loader), Some(scene)) =
                     (sync_ctx.loader.as_deref_mut(), sync_ctx.scene.as_deref())
                 {
-                    loader.requeue_missing(
+                    let indexed = loader.requeue_missing(
                         &scene.image_points,
                         Some(&sync_ctx.video_times),
                         &atlas,
                     );
+                    if let Some(classifier) = sync_ctx.classifier.as_deref_mut() {
+                        classifier.clear_base_failures();
+                        for id in indexed {
+                            classifier.set_cached_on_disk(id, true);
+                        }
+                    }
                 }
             }
         }

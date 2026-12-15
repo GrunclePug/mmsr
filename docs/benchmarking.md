@@ -8,16 +8,22 @@ uses), decode/upload pipeline counters, and CPU, memory and per-render-pass GPU
 timings read from Bevy's diagnostics. GPU pass times are real timestamp queries
 on Vulkan and DX12, and CPU-side pass time elsewhere.
 
-The full record — every stage, the twelve slowest frames with their individual
-breakdowns, and the hardware counters — is written to
+The full record — every stage (including `post_update` and `outside_update_ms`),
+tail frame times (`p95`, `p99`, `p99.9` 0.1% worst, `max`, and counts over
+16.7 / 33.3 / 50 ms), time-in-view-to-loaded latencies (`time_to_base_ms`,
+`time_to_hero_ms`), mean perceptual quality, the slowest frames with their
+individual breakdowns, and the hardware counters — is written to
 `%LOCALAPPDATA%\spatial_viewer\benchmarks\benchmark-<unix-seconds>.json`
 (`$XDG_CONFIG_HOME/spatial_viewer/benchmarks/` elsewhere); the panel shows a
 summary and the path.
 
 To script a run, use `--benchmark <seconds>`. The viewer loads the catalog,
-waits for the loader to go quiet, then sweeps the camera across the catalog for
-that many seconds so loading, quality refresh and eviction all stay active,
-writes the report, prints its path and exits:
+waits for the loader to go quiet (or starts immediately when
+`VIEWER_BENCH_IMMEDIATE=1` is set to measure cold-start streaming), then sweeps
+the camera across the catalog (or flies straight into the interior with
+`VIEWER_BENCH_TRAJECTORY=cube_center`) for that many seconds so loading, quality
+refresh and eviction all stay active, writes the report, prints its path and
+exits:
 
 ```powershell
 cargo run --release -p spatial_viewer -- --limit 3000 --benchmark 20

@@ -25,7 +25,7 @@ use spatial_api::{PointStatus, ProjectionPoint};
 
 use crate::{
     axis_gizmo::{render_label_text_with_shadow, LabelShadow, LabelTextLine, AXIS_TEXT_COLORS},
-    background_work::{spawn_background, CancelToken, CompletedWork},
+    background_work::{drop_in_background_if_ready, spawn_background, CancelToken, CompletedWork},
     base_atlas::{BaseAtlasChunkEntity, BaseAtlasRenderBridge, BaseBillboardAtlas},
     base_tile_loader::BaseTileLoader,
     decode_budget::DecodeBudget,
@@ -33,11 +33,12 @@ use crate::{
     load_sampling::load_utility_at,
     media_decode::{
         billboard_surface_bytes, billboard_surface_to_bevy_image, decode_video_still,
-        encode_base_tile_from_decoded, encode_billboard_surface, encode_still_billboard_surface,
-        open_image_file, BillboardTextureEncoding, BillboardTextureFormat, DecodedBillboardImage,
-        EncodedBaseTile, SurfaceEncodeTally,
+        encode_base_tile_from_decoded, encode_billboard_surface,
+        encode_still_billboard_surface_dynamic, open_image_dynamic, BillboardTextureEncoding,
+        BillboardTextureFormat, DecodedBillboardImage, EncodedBaseTile, SurfaceEncodeTally,
     },
     point_cloud::{PointCloud, ViewBounds},
+    tier_classifier::{BillboardTier, ClassifierView, FrameVisibilitySummary, TierClassifier},
     tile_cache::{tile_cache_key_with_rev, TileDiskCache, TileStamp},
     video_controls::VideoStillTimes,
     FlyCamera,
@@ -105,14 +106,6 @@ const COARSE_CELL_SPAN: i32 = 4;
 /// displace before a decode is started to replace them. See
 /// [`DisplacementBar::ToStart`].
 const BILLBOARD_REPLACEMENT_START_VALUE_RATIO: f32 = 4.0;
-/// Minimum projected screen height (in render pixels along the camera approach
-/// segment) before a point already covered by a 128 px Tier-0 base atlas tile
-/// promotes to a full-res BC7 Hero surface.
-pub(crate) const HERO_PROMOTE_SCREEN_PX: f32 = 144.0;
-/// Lower bound of the Hero hysteresis band: resident Hero billboards covered by
-/// Tier-0 stay unpenalized above this size and only yield priority smoothly
-/// once they shrink below it.
-pub(crate) const HERO_DEMOTE_SCREEN_PX: f32 = 96.0;
 
 /// What an item's saved settings are kept under: `point:` and its key when
 /// it has one, else its path. A path-keyed entry saved by an earlier version
@@ -220,7 +213,15 @@ impl BillboardSurfaceAssets {
             materials.remove(material.id());
         }
         if let Some(texture) = &self.texture_handle {
-            images.remove(texture.id());
+            if let Some(removed) = images.remove(texture.id()) {
+                if removed
+                    .data
+                    .as_ref()
+                    .is_some_and(|d| d.len() >= 1024 * 1024)
+                {
+                    drop_in_background_if_ready(removed);
+                }
+            }
         }
     }
 }
@@ -440,16 +441,11 @@ pub struct ImageLoadingState {
     effective_budget_override: Option<usize>,
     gpu_yield: bool,
     budget_draining: bool,
-    /// True while unscheduled `pending` points may still fit or be admitted;
-    /// cleared once consecutive scheduling passes find no admissible pending
-    /// candidate so large catalogs settle `decode_backlog()` to zero when parked.
-    pending_admissible: bool,
-    inadmissible_passes: u8,
-    /// Tracks Tier-0 atlas saturation and base-decode failure revision so Hero
-    /// immediately wakes `pending_admissible` when points become uncovered by
-    /// Tier-0 and eligible for Hero fallback.
-    last_tier0_full: bool,
-    last_base_failed_rev: u64,
+    /// Latest live visibility and perceptual quality summary emitted by
+    /// [`TierClassifier::classify_frame`] (replaces the old periodic scan timer).
+    last_visibility: Option<FrameVisibilitySummary>,
+    /// Exact Hero schedulable count from the latest classifier pass, when active.
+    last_schedulable_hero: Option<usize>,
     /// VRAM ceiling for resident Hero billboard textures (the user's slider
     /// minus the Tier-0 base atlas reservation).
     texture_budget_bytes: usize,
@@ -574,13 +570,13 @@ struct BillboardSurfaceLayout {
 
 #[derive(Clone, Copy)]
 pub(crate) struct SchedulingView {
-    position: Vec3,
-    forward: Vec3,
+    pub(crate) position: Vec3,
+    pub(crate) forward: Vec3,
     /// Where the camera is expected to be after
     /// [`BILLBOARD_QUALITY_LOOKAHEAD_SECONDS`] of travel at its current
     /// velocity, clamped to [`BILLBOARD_QUALITY_LOOKAHEAD_MAX_STEPS`] scene
     /// steps. Equal to `position` when the camera is stationary.
-    lookahead_position: Vec3,
+    pub(crate) lookahead_position: Vec3,
 }
 
 impl SchedulingView {
@@ -591,7 +587,7 @@ impl SchedulingView {
     /// Evaluating the segment rather than only the nearer endpoint prevents a
     /// point directly ahead of the camera from flipping to behind-camera
     /// alignment once `lookahead_position` passes it during flight.
-    fn approach_distance_and_alignment(self, position: Vec3) -> (f32, f32) {
+    pub(crate) fn approach_distance_and_alignment(self, position: Vec3) -> (f32, f32) {
         let travel = self.lookahead_position - self.position;
         let travel_len_sq = travel.length_squared();
         let closest_on_segment = if travel_len_sq <= f32::EPSILON {
@@ -655,10 +651,6 @@ impl SpatialCell {
 enum SearchNodeKind {
     Coarse(SpatialCell),
     Fine(SpatialCell),
-    /// Directly seeded candidate (e.g. a Tier-0 decode failure outside the
-    /// distance-pruned region), keyed by `image_id` first so equal-value ties
-    /// break deterministically by `image_id ASC`, matching the fine-cell scan.
-    Direct(usize, PendingCandidate),
 }
 
 /// A coarse or fine spatial cell waiting to be explored by the branch-and-bound
@@ -730,12 +722,6 @@ pub struct SpatialPendingIndex {
     coarse_cells: HashMap<SpatialCell, CoarsePendingCell>,
     slots: HashMap<usize, PendingCandidate>,
     len: usize,
-    /// Number of pending `PointStatus::Generating` items (ineligible for Tier-0
-    /// static tiles, so Hero distance pruning waits while any are pending).
-    generating_pending: usize,
-    /// Maximum `point.scale` seen across inserted pending points, used for exact
-    /// branch-and-bound distance pruning when Tier-0 handles the far field.
-    max_scale: f32,
     /// Per-frame priority queue scratch, kept to reuse its allocation.
     walk_heap: BinaryHeap<SearchNode>,
 }
@@ -752,7 +738,6 @@ impl ImageLoadingState {
         _max_texture_side: u32,
     ) -> Self {
         let pending = PreparedPendingIndex::new(points);
-        let pending_admissible = !pending.index.is_empty();
         Self {
             pending: pending.index,
             scored_points: pending.scored_points,
@@ -768,10 +753,8 @@ impl ImageLoadingState {
             effective_budget_override: None,
             gpu_yield: false,
             budget_draining: false,
-            pending_admissible,
-            inadmissible_passes: 0,
-            last_tier0_full: false,
-            last_base_failed_rev: 0,
+            last_visibility: None,
+            last_schedulable_hero: None,
             texture_budget_bytes,
             total_texture_budget_bytes: texture_budget_bytes,
             max_in_flight: max_in_flight.max(1),
@@ -790,6 +773,18 @@ impl ImageLoadingState {
             #[cfg(test)]
             ignore_receive_time_budget: false,
         }
+    }
+
+    /// Configures negotiated GPU encoding and max texture side ahead of the
+    /// initial [`TierClassifier`] build so startup VRAM weights match runtime.
+    pub(crate) fn configure_encoding(
+        &mut self,
+        encoding: BillboardTextureEncoding,
+        max_texture_side: u32,
+    ) {
+        self.texture_format = encoding.format;
+        self.device_max_texture_side = encoding.max_texture_side;
+        self.max_texture_side = max_texture_side;
     }
 
     /// Replaces every loading structure for a new point set, with the
@@ -819,10 +814,8 @@ impl ImageLoadingState {
         self.evicted_ids.clear();
         self.observed_bytes.clear();
         self.completed = CompletedWork::default();
-        self.pending_admissible = !self.pending.is_empty();
-        self.inadmissible_passes = 0;
-        self.last_tier0_full = false;
-        self.last_base_failed_rev = 0;
+        self.last_visibility = None;
+        self.last_schedulable_hero = None;
         self.texture_budget_bytes = self
             .effective_budget_override
             .unwrap_or(texture_budget_bytes);
@@ -920,10 +913,8 @@ impl ImageLoadingState {
                 })
                 .collect(),
         );
-        self.pending_admissible = !self.pending.is_empty();
-        self.inadmissible_passes = 0;
-        self.last_tier0_full = false;
-        self.last_base_failed_rev = 0;
+        self.last_visibility = None;
+        self.last_schedulable_hero = None;
         Some(retired)
     }
 
@@ -978,15 +969,11 @@ impl ImageLoadingState {
             }
             record.point = next.clone();
         } else if next.is_decodable() {
-            if !self.in_flight.contains_key(&id) && !self.failed.contains_key(&id) {
-                let visual_changed = previous.visual() != visual || !previous.is_decodable();
-                if !self.pending.replace_in_place(id, next.clone()) {
-                    self.return_to_pending(next.clone());
-                }
-                if visual_changed {
-                    self.pending_admissible = true;
-                    self.inadmissible_passes = 0;
-                }
+            if !self.in_flight.contains_key(&id)
+                && !self.failed.contains_key(&id)
+                && !self.pending.replace_in_place(id, next.clone())
+            {
+                self.return_to_pending(next.clone());
             }
         } else if self.pending.remove(id).is_some() {
             self.coverage_revision += 1;
@@ -1026,10 +1013,10 @@ impl ImageLoadingState {
         result: ImageLoadResult,
         images: &mut Assets<Image>,
         materials: &mut Assets<StandardMaterial>,
-    ) {
+    ) -> bool {
         remove_uploaded_billboard_surface(&result.uploaded_surface, images, materials);
         let id = result.point.image_id;
-        if self
+        let removed = if self
             .in_flight
             .get(&id)
             .is_some_and(|load| load.cancel.same_work(&result.cancel))
@@ -1037,7 +1024,12 @@ impl ImageLoadingState {
             if let Some(load) = self.in_flight.remove(&id) {
                 self.return_to_pending(load.point);
             }
-        }
+            true
+        } else {
+            false
+        };
+        drop_in_background_if_ready(result);
+        removed
     }
 
     fn return_to_pending(&mut self, point: BillboardPoint) {
@@ -1130,7 +1122,7 @@ impl ImageLoadingState {
     /// Effective decoded VRAM cost of `point` under the current format,
     /// resolution cap, and any previously observed decode size for unprobed
     /// media.
-    fn point_texture_bytes(&self, point: &BillboardPoint) -> usize {
+    pub(crate) fn point_texture_bytes(&self, point: &BillboardPoint) -> usize {
         estimate_point_texture_bytes(
             point,
             self.max_texture_side,
@@ -1138,6 +1130,18 @@ impl ImageLoadingState {
             self.texture_format,
             &self.observed_bytes,
         )
+    }
+
+    pub(crate) fn last_upload_bytes(&self) -> usize {
+        self.last_upload_bytes
+    }
+
+    pub(crate) fn is_failed(&self, image_id: usize) -> bool {
+        self.failed.contains_key(&image_id)
+    }
+
+    pub(crate) fn any_scored(&self) -> bool {
+        self.scored_points != 0
     }
 
     /// Committed-byte reduction from evicting resident `image_id` now.
@@ -1214,29 +1218,28 @@ impl ImageLoadingState {
         self.loaded.contains_key(&image_id)
     }
 
+    pub(crate) fn resident_bytes_of(&self, image_id: usize) -> Option<usize> {
+        self.loaded
+            .get(&image_id)
+            .map(|record| record.resident_bytes)
+    }
+
     pub(crate) fn is_in_flight(&self, image_id: usize) -> bool {
         self.in_flight.contains_key(&image_id)
     }
 
-    pub(crate) fn coverage_revision(&self) -> u64 {
-        self.coverage_revision
-    }
-
-    /// Outstanding decode and upload demand for the session viewport.
-    ///
-    /// Counts only work in progress, queued uploads, resident replacements, and
-    /// pending points that currently have budget headroom and have not been
-    /// rejected as inadmissible on the latest scheduling pass.
+    /// Outstanding Hero decode and upload demand for the session viewport.
     pub fn decode_backlog(&self) -> u32 {
         let active = self
             .in_flight
             .len()
             .saturating_add(self.completed.len())
             .saturating_add(self.resident_replacements().count());
-        let pending = if self.pending_admissible
-            && !self.uploads_paused()
-            && self.committed_texture_bytes() < self.effective_texture_budget_bytes()
-        {
+        let pending = if self.uploads_paused() || self.effective_texture_budget_bytes() == 0 {
+            0
+        } else if let Some(schedulable) = self.last_schedulable_hero {
+            schedulable
+        } else if self.committed_texture_bytes() < self.effective_texture_budget_bytes() {
             self.pending.len()
         } else {
             0
@@ -1252,16 +1255,12 @@ impl ImageLoadingState {
         navigation: &NavigationSettings,
         bounds: &ViewBounds,
     ) -> usize {
+        if let Some(schedulable) = self.last_schedulable_hero {
+            return schedulable.min(self.max_in_flight);
+        }
         let valuation = self.scheduling_valuation(camera, navigation, bounds);
-        let first_loads = if self.pending_admissible {
-            self.pending.len()
-        } else {
-            // Keep minimal ready headroom so approaching or hovering a Tier-0
-            // billboard promotes immediately without keeping DecodeBudget at
-            // full concurrency when all remaining pending points are far field.
-            self.pending.len().min(2)
-        };
-        (first_loads + self.schedulable_replacements(valuation).count()).min(self.max_in_flight)
+        (self.pending.len() + self.schedulable_replacements(valuation).count())
+            .min(self.max_in_flight)
     }
 
     fn scheduling_valuation<'a>(
@@ -1275,9 +1274,6 @@ impl ImageLoadingState {
             bounds,
             reference_distance: navigation.reference_distance,
             any_scored: self.scored_points != 0,
-            promotion: ScreenPromotionContext::default(),
-            base_atlas: None,
-            base_loader: None,
         }
     }
 
@@ -1356,10 +1352,6 @@ impl ImageLoadingState {
             budget < previous
                 || (budget == previous && self.budget_draining && !self.yield_complete())
         });
-        if budget > self.total_texture_budget_bytes && !self.pending.is_empty() {
-            self.pending_admissible = true;
-            self.inadmissible_passes = 0;
-        }
         self.effective_budget_override = Some(budget);
         self.texture_budget_bytes = budget;
         self.total_texture_budget_bytes = budget;
@@ -1603,7 +1595,8 @@ pub(crate) fn update_decode_budget(
 #[derive(SystemParam)]
 pub(crate) struct BaseScheduleContext<'w, 's> {
     atlas: Option<ResMut<'w, BaseBillboardAtlas>>,
-    loader: Option<Res<'w, BaseTileLoader>>,
+    loader: Option<ResMut<'w, BaseTileLoader>>,
+    classifier: Option<ResMut<'w, TierClassifier>>,
     hover: Option<Res<'w, BillboardHover>>,
     world_size: Option<Res<'w, BillboardWorldSize>>,
     windows: Query<'w, 's, &'static Window, With<PrimaryWindow>>,
@@ -1611,13 +1604,16 @@ pub(crate) struct BaseScheduleContext<'w, 's> {
 }
 
 impl BaseScheduleContext<'_, '_> {
-    fn promotion_context(&self) -> ScreenPromotionContext {
-        promotion_context_from_queries(
-            self.windows.single().ok(),
-            self.camera_proj.single().ok(),
-            self.world_size.as_deref().map_or(0.0, |s| s.0),
-            self.hover.as_deref().and_then(BillboardHover::image_id),
-        )
+    fn focal_length_px(&self) -> f32 {
+        camera_focal_length_px(self.windows.single().ok(), self.camera_proj.single().ok())
+    }
+
+    fn billboard_world_size(&self) -> f32 {
+        self.world_size.as_deref().map_or(0.0, |s| s.0)
+    }
+
+    fn hovered_image_id(&self) -> Option<usize> {
+        self.hover.as_deref().and_then(BillboardHover::image_id)
     }
 }
 
@@ -1626,6 +1622,7 @@ pub(crate) struct BaseReceiveContext<'w, 's> {
     atlas: Option<ResMut<'w, BaseBillboardAtlas>>,
     bridge: Option<ResMut<'w, BaseAtlasRenderBridge>>,
     loader: Option<ResMut<'w, BaseTileLoader>>,
+    classifier: Option<ResMut<'w, TierClassifier>>,
     hover: Option<Res<'w, BillboardHover>>,
     scene: Option<Res<'w, crate::ExplorerScene>>,
     point_index: Option<Res<'w, crate::manual_spacing::ImagePointIndex>>,
@@ -1636,24 +1633,30 @@ pub(crate) struct BaseReceiveContext<'w, 's> {
 }
 
 impl BaseReceiveContext<'_, '_> {
-    fn promotion_context(&self, billboard_world_size: f32) -> ScreenPromotionContext {
-        promotion_context_from_queries(
-            self.windows.single().ok(),
-            self.camera_proj.single().ok(),
+    fn classifier_view<'a>(
+        &self,
+        scheduling: SchedulingView,
+        bounds: &'a ViewBounds,
+        reference_distance: f32,
+        billboard_world_size: f32,
+    ) -> ClassifierView<'a> {
+        ClassifierView {
+            scheduling,
+            bounds,
+            reference_distance,
+            focal_length_px: camera_focal_length_px(
+                self.windows.single().ok(),
+                self.camera_proj.single().ok(),
+            ),
             billboard_world_size,
-            self.hover.as_deref().and_then(BillboardHover::image_id),
-        )
+            hovered_image_id: self.hover.as_deref().and_then(BillboardHover::image_id),
+        }
     }
 }
 
-fn promotion_context_from_queries(
-    window: Option<&Window>,
-    projection: Option<&Projection>,
-    billboard_world_size: f32,
-    hovered_image_id: Option<usize>,
-) -> ScreenPromotionContext {
+fn camera_focal_length_px(window: Option<&Window>, projection: Option<&Projection>) -> f32 {
     let viewport_h = window.map_or(0.0, |w| w.resolution.physical_height() as f32);
-    let focal_length_px = match projection {
+    match projection {
         Some(Projection::Perspective(p)) if viewport_h > 0.0 && p.fov > 0.0 => {
             (viewport_h * 0.5) / (p.fov * 0.5).tan().max(1e-4)
         }
@@ -1661,11 +1664,6 @@ fn promotion_context_from_queries(
             viewport_h / o.area.height()
         }
         _ => 0.0,
-    };
-    ScreenPromotionContext {
-        focal_length_px,
-        billboard_world_size,
-        hovered_image_id,
     }
 }
 
@@ -1675,8 +1673,91 @@ fn billboard_work_paused(pause_menu: &PauseMenuState, catalog: Option<&StartMenu
             && catalog.is_some_and(|catalog| catalog.loading))
 }
 
+fn classifier_eviction_order(
+    state: &ImageLoadingState,
+    view: &ClassifierView<'_>,
+    classifier: &TierClassifier,
+    base_atlas: Option<&BaseBillboardAtlas>,
+) -> Vec<usize> {
+    let mut valued: Vec<(f32, usize)> = state
+        .loaded
+        .keys()
+        .map(|&id| {
+            let has_base = classifier.effective_has_base_for_id(id)
+                || base_atlas.is_some_and(|atlas| atlas.has_tile(id));
+            (
+                classifier.hero_retention_density_for_id(id, view, has_base),
+                id,
+            )
+        })
+        .collect();
+    valued.sort_unstable_by(|left, right| {
+        left.0
+            .total_cmp(&right.0)
+            .then_with(|| left.1.cmp(&right.1))
+    });
+    valued.into_iter().map(|(_, id)| id).collect()
+}
+
 #[allow(clippy::too_many_arguments)]
-pub fn schedule_image_loads(
+fn replacement_victims_by_classifier(
+    state: &ImageLoadingState,
+    candidate: &BillboardPoint,
+    candidate_bytes: usize,
+    candidate_has_base: bool,
+    view: &ClassifierView<'_>,
+    classifier: &TierClassifier,
+    base_atlas: Option<&BaseBillboardAtlas>,
+    eviction_order: &[usize],
+    reserved: &HashSet<usize>,
+    require_margin: bool,
+) -> Option<Vec<usize>> {
+    let candidate_density =
+        classifier.hero_retention_density_for_id(candidate.image_id, view, candidate_has_base);
+    if candidate_density <= 0.0 {
+        return None;
+    }
+    let ratio = if require_margin {
+        classifier.displacement_ratio()
+    } else {
+        1.0
+    };
+    let mut excess = state
+        .committed_texture_bytes()
+        .saturating_add(candidate_bytes)
+        .saturating_sub(state.texture_budget_bytes);
+    let mut victims = Vec::new();
+    for &image_id in eviction_order {
+        if excess == 0 {
+            break;
+        }
+        if reserved.contains(&image_id) {
+            continue;
+        }
+        let Some(resident) = state.loaded.get(&image_id) else {
+            continue;
+        };
+        let res_has_base = classifier.effective_has_base_for_id(image_id)
+            || base_atlas.is_some_and(|atlas| atlas.has_tile(image_id));
+        let res_density = classifier.hero_retention_density_for_id(image_id, view, res_has_base);
+        if candidate_density <= res_density * ratio {
+            return None;
+        }
+        excess = excess.saturating_sub(resident.resident_bytes);
+        victims.push(image_id);
+    }
+    (excess == 0).then_some(victims)
+}
+
+/// Unified per-frame DOP billboard tier classifier and worker dispatcher.
+///
+/// Evaluates every billboard in a single flat SoA pass via [`TierClassifier`]
+/// and dispatches both Tier-0 Base tile decodes and full-resolution Hero
+/// decodes through the shared [`DecodeBudget`], with zero wall-clock timers,
+/// zero binary screen-size cliffs, and identical retention-density math across
+/// admission and eviction.
+#[allow(clippy::too_many_arguments)]
+pub fn schedule_tiered_billboard_loads(
     mut commands: Commands,
     mut state: ResMut<ImageLoadingState>,
     controls: Res<BillboardControls>,
@@ -1693,39 +1774,380 @@ pub fn schedule_image_loads(
     mut cloud: ResMut<PointCloud>,
     mut base_ctx: BaseScheduleContext,
 ) {
-    let promo = base_ctx.promotion_context();
+    let focal_length_px = base_ctx.focal_length_px();
+    let billboard_world_size = base_ctx.billboard_world_size();
+    let hovered_image_id = base_ctx.hovered_image_id();
     let base_tile_bc1 = base_ctx.atlas.as_deref().map(BaseBillboardAtlas::use_bc1);
     let tile_cache = base_ctx.loader.as_deref().map(BaseTileLoader::cache);
-    schedule_image_loads_tiered(
-        &mut commands,
-        &mut state,
-        &controls,
-        &pause_menu,
-        catalog.as_deref(),
-        &navigation,
-        &view_bounds,
-        *texture_encoding,
-        &mut budget,
-        |point| initial_video_still_seconds(point, &video_still_times),
-        camera_query.single().ok(),
-        &mut images,
-        &mut materials,
-        &mut cloud,
-        base_ctx.atlas.as_deref_mut(),
-        base_ctx.loader.as_deref(),
-        promo,
-        |state, point, texture_limit, still_secs, victims| {
-            start_image_load_with_base(
+
+    if let Some(classifier) = base_ctx.classifier.as_deref_mut() {
+        schedule_tiered_billboard_loads_with_dispatch(
+            &mut commands,
+            &mut state,
+            &controls,
+            &pause_menu,
+            catalog.as_deref(),
+            &navigation,
+            &view_bounds,
+            *texture_encoding,
+            &mut budget,
+            |point| initial_video_still_seconds(point, &video_still_times),
+            camera_query.single().ok(),
+            focal_length_px,
+            billboard_world_size,
+            hovered_image_id,
+            &mut images,
+            &mut materials,
+            &mut cloud,
+            base_ctx.atlas.as_deref_mut(),
+            base_ctx.loader.as_deref_mut(),
+            classifier,
+            |state, point, texture_limit, still_secs, victims, has_base| {
+                // Skip redundant BC1 downsample + cache write when Tier-0
+                // already holds a resident tile for this image.
+                let piggyback = if has_base { None } else { base_tile_bc1 };
+                start_image_load_with_base(
+                    state,
+                    point,
+                    texture_limit,
+                    still_secs,
+                    victims,
+                    piggyback,
+                    tile_cache.clone(),
+                );
+            },
+            |loader, image_id, use_bc1| loader.dispatch_image_id(image_id, use_bc1),
+        );
+    } else {
+        schedule_hero_only_with_dispatcher(
+            &mut commands,
+            &mut state,
+            &controls,
+            &pause_menu,
+            catalog.as_deref(),
+            &navigation,
+            &view_bounds,
+            *texture_encoding,
+            &mut budget,
+            |point| initial_video_still_seconds(point, &video_still_times),
+            camera_query.single().ok(),
+            &mut images,
+            &mut materials,
+            &mut cloud,
+            base_ctx.atlas.as_deref_mut(),
+            |state, point, texture_limit, still_secs, victims| {
+                start_image_load_with_base(
+                    state,
+                    point,
+                    texture_limit,
+                    still_secs,
+                    victims,
+                    base_tile_bc1,
+                    tile_cache.clone(),
+                );
+            },
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn schedule_tiered_billboard_loads_with_dispatch(
+    commands: &mut Commands,
+    state: &mut ImageLoadingState,
+    controls: &BillboardControls,
+    pause_menu: &PauseMenuState,
+    catalog: Option<&StartMenuState>,
+    navigation: &NavigationSettings,
+    view_bounds: &ViewBounds,
+    texture_encoding: BillboardTextureEncoding,
+    budget: &mut DecodeBudget,
+    video_still_seconds_for: impl Fn(&BillboardPoint) -> Option<f32>,
+    camera: Option<(&Transform, &FlyCamera)>,
+    focal_length_px: f32,
+    billboard_world_size: f32,
+    hovered_image_id: Option<usize>,
+    images: &mut Assets<Image>,
+    materials: &mut Assets<StandardMaterial>,
+    cloud: &mut PointCloud,
+    mut base_atlas: Option<&mut BaseBillboardAtlas>,
+    mut base_loader: Option<&mut BaseTileLoader>,
+    classifier: &mut TierClassifier,
+    mut dispatch_hero: impl FnMut(
+        &mut ImageLoadingState,
+        BillboardPoint,
+        u32,
+        Option<f32>,
+        Vec<usize>,
+        bool,
+    ),
+    mut dispatch_base: impl FnMut(&mut BaseTileLoader, usize, bool) -> bool,
+) {
+    if let Some(loader) = base_loader.as_deref_mut() {
+        loader.sync_config(controls);
+    }
+    let paused = billboard_work_paused(pause_menu, catalog);
+    if paused && state.effective_budget_override.is_none() {
+        return;
+    }
+    let encoding_changed = state.texture_format != texture_encoding.format
+        || state.max_texture_side != controls.max_texture_side
+        || state.device_max_texture_side != texture_encoding.max_texture_side;
+    state.texture_format = texture_encoding.format;
+    state.max_texture_side = controls.max_texture_side;
+    state.device_max_texture_side = texture_encoding.max_texture_side;
+    if encoding_changed && !classifier.is_empty() {
+        classifier.refresh_estimated_hero_bytes(|id| {
+            state
+                .pending
+                .get(id)
+                .map(|point| state.point_texture_bytes(point))
+        });
+    }
+
+    let total_budget = state
+        .effective_budget_override
+        .unwrap_or_else(|| controls.texture_budget_bytes());
+    let base_reserved = base_atlas.as_deref().map_or(0, |atlas| {
+        let total_points = state.pending.len() + state.loaded.len() + state.in_flight.len();
+        atlas
+            .allocated_vram_bytes()
+            .max(atlas.planned_vram_bytes(total_points, total_budget))
+            .min(total_budget)
+    });
+    let next_budget = total_budget.saturating_sub(base_reserved);
+    state.total_texture_budget_bytes = total_budget;
+    state.texture_budget_bytes = next_budget;
+    if paused
+        && !state.uploads_paused()
+        && !(state.effective_budget_override.is_some() && state.cache_over_limit())
+    {
+        return;
+    }
+
+    let sched_view = scheduling_view(camera, navigation);
+    let clf_view = ClassifierView {
+        scheduling: sched_view,
+        bounds: view_bounds,
+        reference_distance: navigation.reference_distance,
+        focal_length_px,
+        billboard_world_size,
+        hovered_image_id,
+    };
+
+    state.cancel_unreachable_loads(sched_view, view_bounds);
+
+    if state.cache_over_limit() {
+        let eviction_order = if !classifier.is_empty() {
+            classifier_eviction_order(state, &clf_view, classifier, base_atlas.as_deref())
+        } else {
+            state.eviction_order(Valuation {
+                view: sched_view,
+                bounds: view_bounds,
+                reference_distance: navigation.reference_distance,
+                any_scored: state.scored_points != 0,
+            })
+        };
+        for image_id in eviction_order {
+            if !state.cache_over_limit() {
+                break;
+            }
+            if state.committed_reduction_if_evicted(image_id) == 0 {
+                continue;
+            }
+            evict_loaded_billboard(
+                commands,
                 state,
-                point,
-                texture_limit,
-                still_secs,
-                victims,
-                base_tile_bc1,
-                tile_cache.clone(),
+                image_id,
+                images,
+                materials,
+                cloud,
+                base_atlas.as_deref_mut(),
+                Some(classifier),
+                EvictionCause::OverBudget,
             );
-        },
+        }
+    }
+
+    if paused || state.uploads_paused() || total_budget == 0 {
+        state.last_schedulable_hero = Some(0);
+        if let Some(loader) = base_loader.as_deref_mut() {
+            loader.set_frame_classification_hints(None, Some(0));
+        }
+        return;
+    }
+
+    let base_in_flight = base_loader
+        .as_deref()
+        .map_or(0, BaseTileLoader::in_flight_count);
+    let total_in_flight = state.in_flight.len().saturating_add(base_in_flight);
+    let worker_slots = state
+        .max_in_flight
+        .saturating_sub(total_in_flight)
+        .min(budget.remaining());
+
+    let (base_active, base_capacity, base_resident, base_use_bc1) = match base_atlas.as_deref() {
+        Some(atlas) => (
+            atlas.is_active(),
+            atlas.tile_capacity(),
+            atlas.resident_tile_count(),
+            atlas.use_bc1(),
+        ),
+        None => (false, 0, 0, true),
+    };
+    let mut reserved_heroes = state.reserved_victims();
+
+    // Ask for modest extra headroom beyond `worker_slots` so if a Hero
+    // candidate reserves a victim that another Hero candidate in the same frame
+    // would also need, the dispatcher moves cleanly to the next ranked work
+    // item without leaving a worker slot idle.
+    let candidate_limit = if worker_slots > 0 {
+        worker_slots
+            .saturating_mul(2)
+            .max(worker_slots.saturating_add(8))
+    } else {
+        0
+    };
+    let classification = classifier.classify_frame(
+        &clf_view,
+        state.texture_budget_bytes,
+        state.committed_texture_bytes(),
+        &reserved_heroes,
+        base_active,
+        base_capacity,
+        base_resident,
+        candidate_limit,
     );
+
+    state.last_visibility = Some(classification.visibility);
+    state.last_schedulable_hero = classification.schedulable_hero_known;
+    if let Some(loader) = base_loader.as_deref_mut() {
+        loader.set_frame_classification_hints(
+            classification.base_eviction_victim,
+            classification.schedulable_base_known,
+        );
+    }
+
+    if worker_slots == 0 || classification.dispatches.is_empty() {
+        return;
+    }
+
+    let mut dispatched = 0usize;
+    let mut hero_eviction_order: Option<Vec<usize>> = None;
+    for action in classification.dispatches {
+        if dispatched >= worker_slots || budget.remaining() == 0 {
+            break;
+        }
+        match action.tier {
+            BillboardTier::Base => {
+                if let Some(loader) = base_loader.as_deref_mut() {
+                    if dispatch_base(loader, action.image_id, base_use_bc1) {
+                        budget.take_allowance(1);
+                        classifier.set_in_flight(action.image_id, BillboardTier::Base);
+                        dispatched += 1;
+                    }
+                }
+            }
+            BillboardTier::Hero => {
+                if action.is_replacement {
+                    if reserved_heroes.contains(&action.image_id)
+                        || state.in_flight.contains_key(&action.image_id)
+                    {
+                        continue;
+                    }
+                    let Some(point) = state.loaded.get(&action.image_id).map(|r| r.point.clone())
+                    else {
+                        continue;
+                    };
+                    if budget.take_allowance(1) == 0 {
+                        break;
+                    }
+                    let has_base = base_atlas
+                        .as_deref()
+                        .is_some_and(|atlas| atlas.has_tile(point.image_id));
+                    let texture_limit =
+                        billboard_texture_limit(controls, texture_encoding, point.is_video);
+                    let video_still_seconds = video_still_seconds_for(&point);
+                    dispatch_hero(
+                        state,
+                        point,
+                        texture_limit,
+                        video_still_seconds,
+                        vec![action.image_id],
+                        has_base,
+                    );
+                    classifier.set_in_flight(action.image_id, BillboardTier::Hero);
+                    dispatched += 1;
+                } else {
+                    if state.loaded.contains_key(&action.image_id)
+                        || state.in_flight.contains_key(&action.image_id)
+                    {
+                        continue;
+                    }
+                    let Some(point) = state.pending.remove(action.image_id) else {
+                        continue;
+                    };
+                    let effective_has_base = classifier.effective_has_base_for_id(point.image_id)
+                        || base_atlas
+                            .as_deref()
+                            .is_some_and(|atlas| atlas.has_tile(point.image_id));
+                    let reserved_victims = if state.cache_is_full_for(&point) {
+                        let order = hero_eviction_order.get_or_insert_with(|| {
+                            classifier_eviction_order(
+                                state,
+                                &clf_view,
+                                classifier,
+                                base_atlas.as_deref(),
+                            )
+                        });
+                        let cand_bytes = state.point_texture_bytes(&point);
+                        let Some(victims) = replacement_victims_by_classifier(
+                            state,
+                            &point,
+                            cand_bytes,
+                            effective_has_base,
+                            &clf_view,
+                            classifier,
+                            base_atlas.as_deref(),
+                            order,
+                            &reserved_heroes,
+                            true,
+                        ) else {
+                            state.return_to_pending(point);
+                            continue;
+                        };
+                        victims
+                    } else {
+                        Vec::new()
+                    };
+                    if budget.take_allowance(1) == 0 {
+                        state.return_to_pending(point);
+                        break;
+                    }
+                    for &victim in &reserved_victims {
+                        reserved_heroes.insert(victim);
+                    }
+                    let has_base = base_atlas
+                        .as_deref()
+                        .is_some_and(|atlas| atlas.has_tile(point.image_id));
+                    let texture_limit =
+                        billboard_texture_limit(controls, texture_encoding, point.is_video);
+                    let video_still_seconds = video_still_seconds_for(&point);
+                    state.coverage_revision += 1;
+                    dispatch_hero(
+                        state,
+                        point,
+                        texture_limit,
+                        video_still_seconds,
+                        reserved_victims,
+                        has_base,
+                    );
+                    classifier.set_in_flight(action.image_id, BillboardTier::Hero);
+                    dispatched += 1;
+                }
+            }
+            BillboardTier::Unloaded => {}
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1747,7 +2169,7 @@ pub(crate) fn schedule_image_loads_with_dispatcher(
     cloud: &mut PointCloud,
     dispatch: impl FnMut(&mut ImageLoadingState, BillboardPoint, u32, Option<f32>, Vec<usize>),
 ) {
-    schedule_image_loads_tiered(
+    schedule_hero_only_with_dispatcher(
         commands,
         state,
         controls,
@@ -1763,14 +2185,12 @@ pub(crate) fn schedule_image_loads_with_dispatcher(
         materials,
         cloud,
         None,
-        None,
-        ScreenPromotionContext::default(),
         dispatch,
     );
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn schedule_image_loads_tiered(
+fn schedule_hero_only_with_dispatcher(
     commands: &mut Commands,
     state: &mut ImageLoadingState,
     controls: &BillboardControls,
@@ -1785,9 +2205,7 @@ pub(crate) fn schedule_image_loads_tiered(
     images: &mut Assets<Image>,
     materials: &mut Assets<StandardMaterial>,
     cloud: &mut PointCloud,
-    mut base_atlas: Option<&mut BaseBillboardAtlas>,
-    base_loader: Option<&BaseTileLoader>,
-    promotion: ScreenPromotionContext,
+    base_atlas: Option<&mut BaseBillboardAtlas>,
     mut dispatch: impl FnMut(&mut ImageLoadingState, BillboardPoint, u32, Option<f32>, Vec<usize>),
 ) {
     let paused = billboard_work_paused(pause_menu, catalog);
@@ -1808,20 +2226,6 @@ pub(crate) fn schedule_image_loads_tiered(
             .min(total_budget)
     });
     let next_budget = total_budget.saturating_sub(base_reserved);
-    let tier0_full = base_atlas.as_deref().is_some_and(|atlas| {
-        atlas.is_active() && atlas.tile_capacity() > 0 && !atlas.has_free_tile_slot()
-    });
-    let base_failed_rev = base_loader.map_or(0, BaseTileLoader::failed_revision);
-    let tier0_uncovered_event =
-        (tier0_full && !state.last_tier0_full) || base_failed_rev != state.last_base_failed_rev;
-    state.last_tier0_full = tier0_full;
-    state.last_base_failed_rev = base_failed_rev;
-    if (next_budget > state.texture_budget_bytes || tier0_uncovered_event)
-        && !state.pending.is_empty()
-    {
-        state.pending_admissible = true;
-        state.inadmissible_passes = 0;
-    }
     state.total_texture_budget_bytes = total_budget;
     state.texture_budget_bytes = next_budget;
     if paused
@@ -1831,39 +2235,22 @@ pub(crate) fn schedule_image_loads_tiered(
         return;
     }
 
-    let base_valuation = Valuation {
+    let valuation = Valuation {
         view: scheduling_view(camera, navigation),
         bounds: view_bounds,
         reference_distance: navigation.reference_distance,
         any_scored: state.scored_points != 0,
-        promotion,
-        base_atlas: None,
-        base_loader: None,
     };
 
-    // Free workers held by decodes the camera has put out of reach before
-    // this frame's scheduling looks for capacity.
-    state.cancel_unreachable_loads(base_valuation.view, view_bounds);
+    state.cancel_unreachable_loads(valuation.view, view_bounds);
 
     evict_over_cache_limit(
-        commands,
-        state,
-        images,
-        materials,
-        cloud,
-        base_atlas.as_deref_mut(),
-        base_valuation,
+        commands, state, images, materials, cloud, base_atlas, valuation,
     );
 
     if paused || state.uploads_paused() || state.texture_budget_bytes == 0 {
         return;
     }
-
-    let valuation = Valuation {
-        base_atlas: base_atlas.as_deref(),
-        base_loader,
-        ..base_valuation
-    };
 
     let capacity = state
         .max_in_flight
@@ -1926,19 +2313,12 @@ pub(crate) fn schedule_image_loads_tiered(
         );
     }
     if first_load_slots > 0 {
-        const INADMISSIBLE_BACKLOG_PASSES: u8 = 3;
-        if state.pending.is_empty() {
-            state.pending_admissible = false;
-            state.inadmissible_passes = 0;
-        } else if started_first_load || deferred_first_load {
-            state.pending_admissible = true;
-            state.inadmissible_passes = 0;
-        } else {
-            state.inadmissible_passes = state.inadmissible_passes.saturating_add(1);
-            if state.inadmissible_passes >= INADMISSIBLE_BACKLOG_PASSES {
-                state.pending_admissible = false;
-            }
-        }
+        state.last_schedulable_hero =
+            if state.pending.is_empty() || (!started_first_load && !deferred_first_load) {
+                Some(0)
+            } else {
+                Some(state.pending.len())
+            };
     }
 }
 
@@ -1947,9 +2327,6 @@ fn initial_video_still_seconds(point: &BillboardPoint, times: &VideoStillTimes) 
         .decodes_video_still()
         .then(|| times.still_seconds(point.image_id, &point.settings_key()))
 }
-
-const COVERAGE_SCAN_INTERVAL: Duration = Duration::from_millis(100);
-const COVERAGE_LARGE_CATALOG: usize = 2_000;
 
 #[derive(Clone, Copy, PartialEq)]
 struct CoverageView {
@@ -1961,8 +2338,6 @@ struct CoverageView {
 #[derive(Default)]
 pub(crate) struct LoadingStatsCache {
     scanned_view: Option<CoverageView>,
-    previous_view: Option<CoverageView>,
-    last_scan: Option<Instant>,
     coverage_revision: Option<u64>,
     base_resident_tiles: usize,
     resident_bytes: usize,
@@ -1975,40 +2350,33 @@ impl LoadingStatsCache {
         state: &ImageLoadingState,
         base_atlas: Option<&BaseBillboardAtlas>,
         view: CoverageView,
-        now: Instant,
     ) {
-        let base_tiles = base_atlas.map_or(0, BaseBillboardAtlas::resident_tile_count);
         let revision_changed = self.coverage_revision != Some(state.coverage_revision);
-        let base_changed = self.base_resident_tiles != base_tiles;
-        let moving = self
-            .previous_view
-            .replace(view)
-            .is_some_and(|previous| previous != view);
-        let view_changed = self.scanned_view != Some(view);
-        let large =
-            state.pending.len().saturating_add(state.loaded.len()) >= COVERAGE_LARGE_CATALOG;
-        let scan_due = self
-            .last_scan
-            .is_none_or(|last| now - last >= COVERAGE_SCAN_INTERVAL);
-        let view_scan_due = view_changed && (!moving || !large || scan_due);
-        let base_scan_due = base_changed && (!large || scan_due);
-        if revision_changed || view_scan_due || base_scan_due {
-            let pose = view.pose.unwrap_or(Transform::IDENTITY);
-            let forward = if view.pose.is_some() {
-                *pose.forward()
-            } else {
-                Vec3::Z
-            };
-            self.counts = visible_coverage_counts(
-                state,
-                base_atlas,
-                pose.translation,
-                forward,
-                view.max_distance,
-            );
+        if let Some(vis) = state.last_visibility {
+            // Exact per-frame counts produced for free by TierClassifier.
+            self.counts = (vis.visible_billboards, vis.visible_textured);
             self.scanned_view = Some(view);
-            self.last_scan = Some(now);
-            self.base_resident_tiles = base_tiles;
+        } else {
+            let base_tiles = base_atlas.map_or(0, BaseBillboardAtlas::resident_tile_count);
+            let base_changed = self.base_resident_tiles != base_tiles;
+            let view_changed = self.scanned_view != Some(view);
+            if revision_changed || view_changed || base_changed {
+                let pose = view.pose.unwrap_or(Transform::IDENTITY);
+                let forward = if view.pose.is_some() {
+                    *pose.forward()
+                } else {
+                    Vec3::Z
+                };
+                self.counts = visible_coverage_counts(
+                    state,
+                    base_atlas,
+                    pose.translation,
+                    forward,
+                    view.max_distance,
+                );
+                self.scanned_view = Some(view);
+                self.base_resident_tiles = base_tiles;
+            }
         }
         if revision_changed {
             self.resident_bytes = state.resident_texture_bytes();
@@ -2035,9 +2403,7 @@ pub(crate) fn publish_image_loading_stats(
     stats.failed = state.failed.len();
     stats.in_flight = state.in_flight.len();
     stats.pending = state.pending.len();
-    // Every pending point is now schedulable: candidates are weighted rather
-    // than deferred, so nothing sits in the index ineligible for selection.
-    stats.schedulable_pending = state.pending.len();
+    stats.schedulable_pending = state.last_schedulable_hero.unwrap_or(state.pending.len());
     stats.uploaded_textures = state
         .last_upload_count
         .saturating_add(base_loader_ref.map_or(0, BaseTileLoader::last_upload_count));
@@ -2065,7 +2431,7 @@ pub(crate) fn publish_image_loading_stats(
             .map(|window| window.resolution.physical_size()),
         max_distance: billboard_orientation_max_distance(&navigation),
     };
-    cache.update(&state, base_atlas_ref, view, Instant::now());
+    cache.update(&state, base_atlas_ref, view);
     stats.texture_bytes_used = state
         .committed_with_resident_bytes(cache.resident_bytes)
         .saturating_add(base_vram);
@@ -2075,9 +2441,26 @@ pub(crate) fn publish_image_loading_stats(
         state.texture_budget_bytes
     };
 
-    let (visible, textured) = cache.counts;
-    stats.visible_billboards = visible;
-    stats.visible_textured = textured;
+    if let Some(vis) = state.last_visibility {
+        stats.visible_billboards = vis.visible_billboards;
+        stats.visible_textured = vis.visible_textured;
+        stats.visible_hero = vis.visible_hero;
+        stats.perceptual_quality = if vis.perceptual_weight_sum > 0.0 {
+            (vis.perceptual_quality_sum / vis.perceptual_weight_sum) as f32
+        } else {
+            1.0
+        };
+    } else {
+        let (visible, textured) = cache.counts;
+        stats.visible_billboards = visible;
+        stats.visible_textured = textured;
+        stats.visible_hero = stats.loaded.min(visible);
+        stats.perceptual_quality = if visible > 0 {
+            (textured as f32 / visible as f32).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+    }
 
     let tally = &state.encode_tally;
     stats.encode_opaque_surfaces = tally.opaque_surfaces;
@@ -2152,7 +2535,12 @@ pub fn receive_image_loads(
     state.last_upload_bytes = 0;
     if state.uploads_paused() || state.texture_budget_bytes == 0 {
         while let Some(completed) = state.completed.pop_front() {
-            state.discard_decode(completed, &mut images, &mut materials);
+            let id = completed.point.image_id;
+            if state.discard_decode(completed, &mut images, &mut materials) {
+                if let Some(clf) = base_ctx.classifier.as_deref_mut() {
+                    clf.set_in_flight(id, BillboardTier::Unloaded);
+                }
+            }
         }
         return;
     }
@@ -2162,7 +2550,6 @@ pub fn receive_image_loads(
 
     let frame_start = Instant::now();
     let view = scheduling_view(camera_query.single().ok(), &navigation);
-    let promotion = base_ctx.promotion_context(billboard_world_size.0);
     let mut uploaded_textures = 0;
     let mut uploaded_bytes = 0usize;
     let mut spawned_billboards = 0;
@@ -2215,7 +2602,12 @@ pub fn receive_image_loads(
         }
 
         if completed.cancel.is_cancelled() {
-            state.discard_decode(completed, &mut images, &mut materials);
+            let id = completed.point.image_id;
+            if state.discard_decode(completed, &mut images, &mut materials) {
+                if let Some(clf) = base_ctx.classifier.as_deref_mut() {
+                    clf.set_in_flight(id, BillboardTier::Unloaded);
+                }
+            }
             continue;
         }
 
@@ -2229,6 +2621,7 @@ pub fn receive_image_loads(
                 &mut images,
                 &mut materials,
             );
+            drop_in_background_if_ready(completed);
             continue;
         };
         if in_flight.texture_limit != completed.texture_limit {
@@ -2236,12 +2629,16 @@ pub fn receive_image_loads(
                 .in_flight
                 .remove(&completed.point.image_id)
                 .expect("in-flight load was inspected above");
+            if let Some(clf) = base_ctx.classifier.as_deref_mut() {
+                clf.set_in_flight(completed.point.image_id, BillboardTier::Unloaded);
+            }
             remove_uploaded_billboard_surface(
                 &completed.uploaded_surface,
                 &mut images,
                 &mut materials,
             );
             state.return_to_pending(in_flight.point);
+            drop_in_background_if_ready(completed);
             continue;
         }
 
@@ -2282,6 +2679,17 @@ pub fn receive_image_loads(
         }
 
         state.in_flight.remove(&point.image_id);
+        if let Some(clf) = base_ctx.classifier.as_deref_mut() {
+            clf.set_in_flight(point.image_id, BillboardTier::Unloaded);
+        }
+        let had_base_before_piggyback = base_ctx
+            .classifier
+            .as_deref()
+            .is_some_and(|clf| clf.effective_has_base_for_id(point.image_id))
+            || base_ctx
+                .atlas
+                .as_deref()
+                .is_some_and(|atlas| atlas.has_tile(point.image_id));
         let piggyback_tile = completed.base_tile.take();
         match completed.result {
             Ok(decoded) => {
@@ -2302,8 +2710,14 @@ pub fn receive_image_loads(
                                 if let Some(loader) = base_ctx.loader.as_deref_mut() {
                                     loader.mark_tiled(point.image_id);
                                 }
+                                if let Some(clf) = base_ctx.classifier.as_deref_mut() {
+                                    clf.set_resident_base(point.image_id, true);
+                                }
                             }
                             if let Some(victim_id) = evicted {
+                                if let Some(clf) = base_ctx.classifier.as_deref_mut() {
+                                    clf.set_resident_base(victim_id, false);
+                                }
                                 if !state.is_loaded(victim_id) {
                                     cloud.set_point_visible(victim_id, true);
                                 }
@@ -2341,6 +2755,9 @@ pub fn receive_image_loads(
                             bytes: resident_bytes,
                         },
                     );
+                    if let Some(clf) = base_ctx.classifier.as_deref_mut() {
+                        clf.set_estimated_hero_bytes(point.image_id, resident_bytes);
+                    }
                 }
 
                 if let Some(record) = state.loaded.get(&point.image_id) {
@@ -2367,6 +2784,9 @@ pub fn receive_image_loads(
                         state
                             .preserved_surface_sizes
                             .insert(completed.point.image_id);
+                        if let Some(clf) = base_ctx.classifier.as_deref_mut() {
+                            clf.set_revised_hero(completed.point.image_id, false);
+                        }
                         state.coverage_revision += 1;
                         continue;
                     }
@@ -2403,6 +2823,10 @@ pub fn receive_image_loads(
                     state
                         .preserved_surface_sizes
                         .remove(&completed.point.image_id);
+                    if let Some(clf) = base_ctx.classifier.as_deref_mut() {
+                        clf.set_resident_hero(completed.point.image_id, true, Some(resident_bytes));
+                        clf.set_revised_hero(completed.point.image_id, false);
+                    }
                     state.coverage_revision += 1;
                     continue;
                 }
@@ -2410,17 +2834,41 @@ pub fn receive_image_loads(
                 // A new billboard needs room. Residents are evicted only once
                 // it is certain their combined room admits it; otherwise it
                 // is dropped and nothing is displaced.
-                let victims = {
-                    let valuation = Valuation {
-                        view,
-                        bounds: &view_bounds,
-                        reference_distance: navigation.reference_distance,
-                        any_scored: state.scored_points != 0,
-                        promotion,
-                        base_atlas: base_ctx.atlas.as_deref(),
-                        base_loader: base_ctx.loader.as_deref(),
-                    };
-                    if state.cache_is_full_for_bytes(resident_bytes) {
+                let victims = if state.cache_is_full_for_bytes(resident_bytes) {
+                    if let Some(clf) = base_ctx.classifier.as_deref().filter(|clf| !clf.is_empty())
+                    {
+                        let clf_view = base_ctx.classifier_view(
+                            view,
+                            &view_bounds,
+                            navigation.reference_distance,
+                            billboard_world_size.0,
+                        );
+                        let order = classifier_eviction_order(
+                            &state,
+                            &clf_view,
+                            clf,
+                            base_ctx.atlas.as_deref(),
+                        );
+                        let reserved = state.reserved_victims();
+                        replacement_victims_by_classifier(
+                            &state,
+                            &point,
+                            resident_bytes,
+                            had_base_before_piggyback,
+                            &clf_view,
+                            clf,
+                            base_ctx.atlas.as_deref(),
+                            &order,
+                            &reserved,
+                            false,
+                        )
+                    } else {
+                        let valuation = Valuation {
+                            view,
+                            bounds: &view_bounds,
+                            reference_distance: navigation.reference_distance,
+                            any_scored: state.scored_points != 0,
+                        };
                         let eviction_order = state.eviction_order(valuation);
                         state.replacement_victims(
                             &point,
@@ -2428,9 +2876,9 @@ pub fn receive_image_loads(
                             &eviction_order,
                             DisplacementBar::OnArrival(resident_bytes),
                         )
-                    } else {
-                        Some(Vec::new())
                     }
+                } else {
+                    Some(Vec::new())
                 };
                 let Some(victims) = victims else {
                     remove_uploaded_billboard_surface(
@@ -2461,6 +2909,7 @@ pub fn receive_image_loads(
                         &mut materials,
                         &mut cloud,
                         base_ctx.atlas.as_deref_mut(),
+                        base_ctx.classifier.as_deref_mut(),
                         EvictionCause::Arrival,
                     );
                 }
@@ -2516,6 +2965,9 @@ pub fn receive_image_loads(
                     state.preserved_surface_sizes.remove(&point.image_id);
                 }
                 state.coverage_revision += 1;
+                if let Some(clf) = base_ctx.classifier.as_deref_mut() {
+                    clf.set_resident_hero(point.image_id, true, Some(resident_bytes));
+                }
                 state.loaded.insert(
                     point.image_id,
                     LoadedBillboardRecord {
@@ -2536,6 +2988,9 @@ pub fn receive_image_loads(
                     &mut materials,
                 );
                 state.failed.insert(point.image_id, point.visual());
+                if let Some(clf) = base_ctx.classifier.as_deref_mut() {
+                    clf.set_hero_failed(point.image_id, true);
+                }
                 eprintln!("Failed to load image {}: {error}", point.image_id);
             }
         }
@@ -2895,13 +3350,7 @@ fn evict_over_cache_limit(
     if !state.cache_over_limit() {
         return;
     }
-    let eviction_order = {
-        let eval = Valuation {
-            base_atlas: base_atlas.as_deref(),
-            ..valuation
-        };
-        state.eviction_order(eval)
-    };
+    let eviction_order = state.eviction_order(valuation);
     // Skip residents whose eviction would not reduce committed bytes (i.e. a
     // reserved victim whose entire size is already credited to cover its
     // reserving load's incoming size). Oversized reserved victims do reduce
@@ -2922,6 +3371,7 @@ fn evict_over_cache_limit(
             materials,
             cloud,
             base_atlas.as_deref_mut(),
+            None,
             EvictionCause::OverBudget,
         );
     }
@@ -2945,6 +3395,7 @@ fn evict_loaded_billboard(
     materials: &mut Assets<StandardMaterial>,
     cloud: &mut PointCloud,
     base_atlas: Option<&mut BaseBillboardAtlas>,
+    classifier: Option<&mut TierClassifier>,
     cause: EvictionCause,
 ) {
     // Any refresh still decoding for this billboard is now for a texture
@@ -2955,11 +3406,13 @@ fn evict_loaded_billboard(
     let Some(record) = state.loaded.remove(&image_id) else {
         return;
     };
+    if let Some(clf) = classifier {
+        clf.clear_hero_in_flight_for_id(image_id);
+        clf.set_resident_hero(image_id, false, None);
+    }
     state.coverage_revision += 1;
     state.revised_residents.remove(&image_id);
     state.preserved_surface_sizes.remove(&image_id);
-    state.pending_admissible = true;
-    state.inadmissible_passes = 0;
     commands.entity(record.entity).despawn();
     record.surface_assets.remove(images, materials);
     let demoted_to_base = if let Some(atlas) = base_atlas {
@@ -3105,12 +3558,12 @@ fn decode_and_encode_billboard(
         return (Err("missing display face".to_owned()), false, None);
     };
     let path = Path::new(face_path);
-    match open_image_file(path) {
+    match open_image_dynamic(path) {
         Ok(source) => {
             if cancel.is_cancelled() {
                 return (Err("Decode cancelled".to_owned()), false, None);
             }
-            let (encoded, base_tile) = match encode_still_billboard_surface(
+            let (encoded, base_tile) = match encode_still_billboard_surface_dynamic(
                 source,
                 texture_limit,
                 texture_format,
@@ -3182,7 +3635,7 @@ fn decode_billboard_image(
         .display_face_path
         .as_deref()
         .context("missing display face")?;
-    let decoded = open_image_file(Path::new(path)).and_then(|source| {
+    let decoded = crate::media_decode::open_image_file(Path::new(path)).and_then(|source| {
         if cancel.is_cancelled() {
             anyhow::bail!("cancelled");
         }
@@ -3217,7 +3670,15 @@ fn remove_uploaded_billboard_surface(
         return;
     };
     materials.remove(surface.material_handle.id());
-    images.remove(surface.texture_handle.id());
+    if let Some(removed) = images.remove(surface.texture_handle.id()) {
+        if removed
+            .data
+            .as_ref()
+            .is_some_and(|d| d.len() >= 1024 * 1024)
+        {
+            drop_in_background_if_ready(removed);
+        }
+    }
 }
 
 fn attach_billboard_surface(
@@ -3319,8 +3780,6 @@ impl SpatialPendingIndex {
             coarse_cells: HashMap::new(),
             slots: HashMap::new(),
             len: 0,
-            generating_pending: 0,
-            max_scale: 1.0,
             walk_heap: BinaryHeap::new(),
         };
         for point in points {
@@ -3329,14 +3788,17 @@ impl SpatialPendingIndex {
         index
     }
 
+    fn get(&self, image_id: usize) -> Option<&BillboardPoint> {
+        let slot = self.slots.get(&image_id)?;
+        self.cells.get(&slot.cell)?.points.get(slot.index)
+    }
+
     fn insert(&mut self, point: BillboardPoint) {
         if !point.is_decodable() || self.slots.contains_key(&point.image_id) {
             return;
         }
         let cell = self.cell_for(point.position);
         let is_scored = point.score.is_some();
-        let is_generating = point.status == PointStatus::Generating;
-        self.max_scale = self.max_scale.max(point.scale);
         let inserted_fine = !self.cells.contains_key(&cell);
         let entry = self.cells.entry(cell).or_default();
         self.slots.insert(
@@ -3357,9 +3819,6 @@ impl SpatialPendingIndex {
         if is_scored {
             coarse.scored_count += 1;
         }
-        if is_generating {
-            self.generating_pending += 1;
-        }
         self.len += 1;
     }
 
@@ -3375,17 +3834,7 @@ impl SpatialPendingIndex {
         };
         let was_scored = existing.score.is_some();
         let now_scored = next.score.is_some();
-        let was_generating = existing.status == PointStatus::Generating;
-        let now_generating = next.status == PointStatus::Generating;
-        self.max_scale = self.max_scale.max(next.scale);
         *existing = next;
-        if was_generating != now_generating {
-            if now_generating {
-                self.generating_pending += 1;
-            } else {
-                self.generating_pending = self.generating_pending.saturating_sub(1);
-            }
-        }
         if was_scored != now_scored {
             let coarse = self
                 .coarse_cells
@@ -3445,44 +3894,6 @@ impl SpatialPendingIndex {
         } else {
             0.0
         };
-        let seg_min = valuation
-            .view
-            .position
-            .min(valuation.view.lookahead_position);
-        let seg_max = valuation
-            .view
-            .position
-            .max(valuation.view.lookahead_position);
-        // Gate distant points behind `HERO_PROMOTE_SCREEN_PX` per point only
-        // when Tier-0 either already owns a tile for that point or can still
-        // tile it (free atlas slot + tracked by BaseTileLoader). Enable fast
-        // coarse/fine spatial distance pruning whenever the base loader seeded
-        // the catalog and the atlas has room (or every point is tiled); any
-        // individual base-decode failures outside the promote range are seeded
-        // directly into the heap in O(|failed_ids|) so one corrupt file never
-        // forces a full-catalog scan.
-        let tier0_active = valuation
-            .base_atlas
-            .is_some_and(|atlas| atlas.is_active() && atlas.tile_capacity() > 0);
-        let max_promote_dist = if valuation.tier0_can_prune_distant_cells()
-            && self.generating_pending == 0
-            && valuation.promotion.is_active()
-        {
-            let promo = valuation.promotion;
-            Some(
-                (promo.billboard_world_size * self.max_scale.max(1.0) * promo.focal_length_px)
-                    / HERO_PROMOTE_SCREEN_PX,
-            )
-        } else {
-            None
-        };
-        let box_within_promote_range = |minimum: Vec3, maximum: Vec3| -> bool {
-            let Some(limit) = max_promote_dist else {
-                return true;
-            };
-            let gap = (minimum - seg_max).max(seg_min - maximum).max(Vec3::ZERO);
-            gap.length_squared() <= limit * limit
-        };
 
         for (&coarse_cell, entry) in &self.coarse_cells {
             let minimum = Vec3::new(
@@ -3491,9 +3902,6 @@ impl SpatialPendingIndex {
                 coarse_cell.z as f32,
             ) * coarse_span;
             let maximum = minimum + Vec3::splat(coarse_span);
-            if !box_within_promote_range(minimum, maximum) {
-                continue;
-            }
             let bound = box_value_bound(minimum, maximum, entry.scored_count > 0, valuation);
             if bound > initial_floor {
                 heap.push(SearchNode {
@@ -3510,87 +3918,6 @@ impl SpatialPendingIndex {
         let mut slack_floor = 0.0f32;
         let mut admissible_cells_visited = 0usize;
         let mut total_fine_cells_visited = 0usize;
-        let mut probed_hover_id = None;
-
-        // When Tier-0 gates distant points, probe the hovered point directly in
-        // O(1) so inspecting any distant billboard promotes it immediately.
-        if tier0_active {
-            if let Some(hover_id) = valuation.promotion.hovered_image_id {
-                if let Some(&slot) = self.slots.get(&hover_id) {
-                    if let Some(point) = self
-                        .cells
-                        .get(&slot.cell)
-                        .and_then(|entry| entry.points.get(slot.index))
-                    {
-                        probed_hover_id = Some(hover_id);
-                        let value = valuation.of_point(point);
-                        if value > 0.0 {
-                            let bytes = point_bytes(point);
-                            match gate.classify(bytes, value) {
-                                AdmissionKind::Blocked => {}
-                                AdmissionKind::FreeRoom => {
-                                    insert_top_k(
-                                        &mut selected,
-                                        capacity,
-                                        (value, hover_id, true, slot),
-                                    );
-                                }
-                                AdmissionKind::Displacement => {
-                                    insert_top_k(
-                                        &mut selected,
-                                        capacity,
-                                        (value, hover_id, false, slot),
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Seed any still-pending Tier-0 decode failures sitting outside the
-        // distance-pruned region directly into the best-first heap so Hero
-        // tries them without forcing a full-catalog spatial scan.
-        if max_promote_dist.is_some() {
-            if let Some(loader) = valuation.base_loader {
-                for &failed_id in loader.failed_ids() {
-                    if probed_hover_id == Some(failed_id) {
-                        continue;
-                    }
-                    let Some(&slot) = self.slots.get(&failed_id) else {
-                        continue;
-                    };
-                    let coarse = slot.cell.coarse();
-                    let coarse_min =
-                        Vec3::new(coarse.x as f32, coarse.y as f32, coarse.z as f32) * coarse_span;
-                    let coarse_max = coarse_min + Vec3::splat(coarse_span);
-                    let fine_min =
-                        Vec3::new(slot.cell.x as f32, slot.cell.y as f32, slot.cell.z as f32)
-                            * self.cell_size;
-                    let fine_max = fine_min + Vec3::splat(self.cell_size);
-                    if box_within_promote_range(coarse_min, coarse_max)
-                        && box_within_promote_range(fine_min, fine_max)
-                    {
-                        continue;
-                    }
-                    let Some(point) = self
-                        .cells
-                        .get(&slot.cell)
-                        .and_then(|entry| entry.points.get(slot.index))
-                    else {
-                        continue;
-                    };
-                    let value = valuation.of_point(point);
-                    if value > initial_floor {
-                        heap.push(SearchNode {
-                            bound: value,
-                            kind: SearchNodeKind::Direct(point.image_id, slot),
-                        });
-                    }
-                }
-            }
-        }
 
         let evaluate_candidate = |point: &BillboardPoint,
                                   slot: PendingCandidate,
@@ -3598,18 +3925,6 @@ impl SpatialPendingIndex {
                                   max_blocked_value: &mut f32,
                                   slack_floor: &mut f32|
          -> bool {
-            if probed_hover_id == Some(point.image_id) {
-                return false;
-            }
-            if tier0_active
-                && point.status != PointStatus::Generating
-                && valuation.tier0_covers_point(point.image_id)
-                && !valuation
-                    .promotion
-                    .allows_hero_promotion(point, valuation.view)
-            {
-                return false;
-            }
             let value = valuation.of_point(point);
             if value <= 0.0 {
                 return false;
@@ -3669,9 +3984,6 @@ impl SpatialPendingIndex {
                             Vec3::new(fine_cell.x as f32, fine_cell.y as f32, fine_cell.z as f32)
                                 * self.cell_size;
                         let maximum = minimum + Vec3::splat(self.cell_size);
-                        if !box_within_promote_range(minimum, maximum) {
-                            continue;
-                        }
                         let bound =
                             box_value_bound(minimum, maximum, entry.scored_count > 0, valuation);
                         if bound > stop_bound {
@@ -3703,30 +4015,6 @@ impl SpatialPendingIndex {
                         }
                     }
                     if cell_admitted {
-                        admissible_cells_visited += 1;
-                    }
-                    if admissible_cells_visited >= BILLBOARD_PENDING_CELLS_PER_FRAME
-                        || total_fine_cells_visited >= BILLBOARD_PENDING_SCAN_CELLS_PER_FRAME
-                    {
-                        break;
-                    }
-                }
-                SearchNodeKind::Direct(_, slot) => {
-                    let Some(point) = self
-                        .cells
-                        .get(&slot.cell)
-                        .and_then(|entry| entry.points.get(slot.index))
-                    else {
-                        continue;
-                    };
-                    total_fine_cells_visited += 1;
-                    if evaluate_candidate(
-                        point,
-                        slot,
-                        &mut selected,
-                        &mut max_blocked_value,
-                        &mut slack_floor,
-                    ) {
                         admissible_cells_visited += 1;
                     }
                     if admissible_cells_visited >= BILLBOARD_PENDING_CELLS_PER_FRAME
@@ -3810,9 +4098,6 @@ impl SpatialPendingIndex {
             }
         }
         self.slots.remove(&point.image_id);
-        if point.status == PointStatus::Generating {
-            self.generating_pending = self.generating_pending.saturating_sub(1);
-        }
         self.len -= 1;
         point
     }
@@ -4089,128 +4374,18 @@ fn candidate_value(
     load_utility_at(distance, alignment, reference_distance)
 }
 
-/// Camera projection parameters used to gate Hero promotion with hysteresis
-/// once a point already has a 128 px Tier-0 tile in [`BaseBillboardAtlas`].
-#[derive(Clone, Copy, Default)]
-pub(crate) struct ScreenPromotionContext {
-    /// Perspective `viewport_h / (2 * tan(fov / 2))` or orthographic
-    /// `viewport_h / area_h`. `<= 0.0` disables screen-size gating (used by
-    /// headless tests without a camera projection).
-    pub focal_length_px: f32,
-    pub billboard_world_size: f32,
-    pub hovered_image_id: Option<usize>,
-}
-
-impl ScreenPromotionContext {
-    pub(crate) fn is_active(self) -> bool {
-        self.focal_length_px > 0.0 && self.billboard_world_size > 0.0
-    }
-
-    pub(crate) fn projected_screen_px(self, point: &BillboardPoint, view: SchedulingView) -> f32 {
-        if !self.is_active() {
-            return f32::INFINITY;
-        }
-        let (distance, _) = view.approach_distance_and_alignment(point.position);
-        let world_extent = self.billboard_world_size * point.scale.max(0.0);
-        if distance <= 1e-4 {
-            return f32::INFINITY;
-        }
-        (world_extent * self.focal_length_px) / distance
-    }
-
-    pub(crate) fn allows_hero_promotion(
-        self,
-        point: &BillboardPoint,
-        view: SchedulingView,
-    ) -> bool {
-        if !self.is_active() || self.hovered_image_id == Some(point.image_id) {
-            return true;
-        }
-        self.projected_screen_px(point, view) >= HERO_PROMOTE_SCREEN_PX
-    }
-
-    pub(crate) fn resident_demote_multiplier(
-        self,
-        point: &BillboardPoint,
-        view: SchedulingView,
-    ) -> f32 {
-        if !self.is_active() || self.hovered_image_id == Some(point.image_id) {
-            return 1.0;
-        }
-        let px = self.projected_screen_px(point, view);
-        if px >= HERO_DEMOTE_SCREEN_PX {
-            1.0
-        } else {
-            0.25 + 0.75 * (px / HERO_DEMOTE_SCREEN_PX).clamp(0.0, 1.0)
-        }
-    }
-}
-
 /// What a billboard is worth to the cache this frame, combining its
-/// spatial utility and any match score.
-///
-/// Every cache decision reads this one number — which pending point to draw,
-/// which resident to evict, whether an arrival may displace a resident — so
-/// the three cannot disagree. When they used separate scores, the sampler
-/// proposed images the admission test refused, and eviction picked victims
-/// admission would have kept.
+/// spatial utility and any match score (used by standalone Hero-only unit tests
+/// that run without [`TierClassifier`]).
 #[derive(Clone, Copy)]
 struct Valuation<'a> {
     view: SchedulingView,
     bounds: &'a ViewBounds,
     reference_distance: f32,
     any_scored: bool,
-    promotion: ScreenPromotionContext,
-    base_atlas: Option<&'a BaseBillboardAtlas>,
-    base_loader: Option<&'a BaseTileLoader>,
 }
 
 impl Valuation<'_> {
-    /// True when Tier-0 already owns a resident tile for `image_id` or can
-    /// still tile it (free atlas slot and tracked by the base loader).
-    fn tier0_covers_point(&self, image_id: usize) -> bool {
-        if self.bounds.drawn_elsewhere.is_some() {
-            return false;
-        }
-        let Some(atlas) = self.base_atlas else {
-            return false;
-        };
-        if !atlas.is_active() || atlas.tile_capacity() == 0 {
-            return false;
-        }
-        if atlas.has_tile(image_id) {
-            return true;
-        }
-        if !atlas.has_free_tile_slot() {
-            return false;
-        }
-        self.base_loader
-            .is_none_or(|loader| loader.is_tracked(image_id))
-    }
-
-    /// True when coarse/fine spatial distance pruning can skip distant cells
-    /// safely because every non-generating point is covered by Tier-0 unless
-    /// explicitly listed in `base_loader.failed_ids()` (which are seeded
-    /// directly into the search heap).
-    fn tier0_can_prune_distant_cells(&self) -> bool {
-        if self.bounds.drawn_elsewhere.is_some() {
-            return false;
-        }
-        let Some(atlas) = self.base_atlas else {
-            return false;
-        };
-        if !atlas.is_active() || atlas.tile_capacity() == 0 {
-            return false;
-        }
-        if atlas.all_points_tiled() {
-            return true;
-        }
-        if !atlas.has_free_tile_slot() {
-            return false;
-        }
-        self.base_loader
-            .is_none_or(BaseTileLoader::seeded_for_atlas)
-    }
     fn of_point(&self, point: &BillboardPoint) -> f32 {
         candidate_value(
             point.position,
@@ -4222,15 +4397,7 @@ impl Valuation<'_> {
     }
 
     fn of_resident(&self, point: &BillboardPoint) -> f32 {
-        let base = self.of_point(point);
-        if self
-            .base_atlas
-            .is_some_and(|atlas| atlas.has_tile(point.image_id))
-        {
-            base * self.promotion.resident_demote_multiplier(point, self.view)
-        } else {
-            base
-        }
+        self.of_point(point)
     }
 
     fn max_score_multiplier(&self) -> f32 {
@@ -4778,9 +4945,6 @@ mod tests {
             bounds,
             reference_distance: 1.0,
             any_scored: false,
-            promotion: ScreenPromotionContext::default(),
-            base_atlas: None,
-            base_loader: None,
         }
     }
 
@@ -4866,9 +5030,6 @@ mod tests {
             bounds,
             reference_distance: navigation.reference_distance,
             any_scored: false,
-            promotion: ScreenPromotionContext::default(),
-            base_atlas: None,
-            base_loader: None,
         };
         let gate = AdmissionGate::open();
         let candidates = pending.select_candidates(capacity, valuation, &gate, |point| {
@@ -4977,9 +5138,6 @@ mod tests {
             bounds: &bounds,
             reference_distance: 1.0,
             any_scored: false,
-            promotion: ScreenPromotionContext::default(),
-            base_atlas: None,
-            base_loader: None,
         };
         let eviction_order = state.eviction_order(valuation);
         let mut drawing = Duration::ZERO;
@@ -5306,36 +5464,32 @@ mod tests {
     }
 
     #[test]
-    fn coverage_reuses_stationary_counts_and_refreshes_after_motion_and_queue_changes() {
-        let points = (0..COVERAGE_LARGE_CATALOG)
+    fn coverage_reuses_stationary_counts_and_refreshes_immediately_on_view_and_queue_changes() {
+        let count = 2_000usize;
+        let points = (0..count)
             .map(|id| test_point(id, Vec3::NEG_Z * 5.0))
             .collect();
         let mut state = ImageLoadingState::new(points, 1024, 1, 0);
         let mut cache = LoadingStatsCache::default();
-        let now = Instant::now();
         let mut view = CoverageView {
             pose: Some(Transform::IDENTITY),
             window_size: Some(UVec2::new(1280, 720)),
             max_distance: 100.0,
         };
-        cache.update(&state, None, view, now);
-        assert_eq!(cache.counts, (COVERAGE_LARGE_CATALOG, 0));
-        cache.update(&state, None, view, now + COVERAGE_SCAN_INTERVAL);
-        assert_eq!(cache.last_scan, Some(now));
+        cache.update(&state, None, view);
+        assert_eq!(cache.counts, (count, 0));
 
+        // Turning away updates immediately on the same frame with zero timer lag.
         view.pose = Some(Transform::from_rotation(Quat::from_rotation_y(
             std::f32::consts::PI,
         )));
-        let moving = now + Duration::from_millis(10);
-        cache.update(&state, None, view, moving);
-        assert_eq!(cache.last_scan, Some(now));
-        cache.update(&state, None, view, moving);
+        cache.update(&state, None, view);
         assert_eq!(cache.counts, (0, 0));
 
         view.pose = Some(Transform::IDENTITY);
-        state.return_to_pending(test_point(COVERAGE_LARGE_CATALOG, Vec3::NEG_Z * 5.0));
-        cache.update(&state, None, view, moving);
-        assert_eq!(cache.counts, (COVERAGE_LARGE_CATALOG + 1, 0));
+        state.return_to_pending(test_point(count, Vec3::NEG_Z * 5.0));
+        cache.update(&state, None, view);
+        assert_eq!(cache.counts, (count + 1, 0));
     }
 
     #[test]
@@ -5702,7 +5856,7 @@ mod tests {
             .init_resource::<Assets<Image>>()
             .init_resource::<Assets<StandardMaterial>>()
             .init_resource::<PointCloud>()
-            .add_systems(Update, schedule_image_loads);
+            .add_systems(Update, schedule_tiered_billboard_loads);
         app
     }
 
@@ -5938,7 +6092,10 @@ mod tests {
             .init_resource::<Assets<Image>>()
             .init_resource::<Assets<StandardMaterial>>()
             .init_resource::<PointCloud>()
-            .add_systems(Update, (schedule_image_loads, receive_image_loads).chain());
+            .add_systems(
+                Update,
+                (schedule_tiered_billboard_loads, receive_image_loads).chain(),
+            );
         let point = sized_point(1, Vec3::Z, 256);
         let sibling = sized_point(2, Vec3::Z * 3.0, 256);
         let (first, _) = make_test_resident(app.world_mut(), point.clone());
@@ -7650,71 +7807,101 @@ mod tests {
     }
 
     #[test]
-    fn tiered_hysteresis_gates_far_base_tiles_and_promotes_near_and_hovered_points() {
-        // 1440p viewport with 60° vertical FOV => focal_length_px ≈ 1247.08.
-        // With world_size = 1.0, HERO_PROMOTE_SCREEN_PX (144 px) corresponds to
-        // distance <= 1247.08 / 144 ≈ 8.66 units.
-        let near = sized_point(1, Vec3::Z * 4.0, 1024); // ~312 px -> promotes
-        let mid_far = sized_point(2, Vec3::Z * 25.0, 1024); // ~50 px -> stays Tier-0
-        let hovered_far = sized_point(3, Vec3::Z * 50.0, 1024); // ~25 px, hovered -> promotes
+    fn unified_classifier_dispatches_near_hero_and_midfield_base_and_promotes_hovered_immediately()
+    {
+        let near = sized_point(1, Vec3::NEG_Z * 4.0, 2048); // very close -> direct Hero
+        let mid_far = sized_point(2, Vec3::NEG_Z * 45.0, 2048); // mid-field -> fast Base first
+        let hovered_far = sized_point(3, Vec3::NEG_Z * 80.0, 2048); // far hovered -> Hero!
         let points = vec![near.clone(), mid_far.clone(), hovered_far.clone()];
         let budget = 256 * 1024 * 1024;
 
-        // All 3 points have Tier-0 tiles installed (activates coarse/fine pruning too).
-        let (atlas, _bridge) = build_test_base_atlas(&points, budget, &[1, 2, 3]);
-        assert_eq!(atlas.resident_tile_count(), 3);
+        let (mut atlas, _bridge) = build_test_base_atlas(&points, budget, &[]);
+        let mut loader = BaseTileLoader::in_memory(8);
+        loader.reset_for_points(&points, None, &atlas, 8, false, false);
 
-        let mut state = ImageLoadingState::new(points, budget, 8, 0);
-        state.texture_format = BillboardTextureFormat::Bc7;
+        let mut state = ImageLoadingState::new(points.clone(), budget, 8, 0);
+        let encoding = BillboardTextureEncoding {
+            format: BillboardTextureFormat::Bc7,
+            max_texture_side: 16_384,
+        };
+        state.configure_encoding(encoding, 0);
+        let mut classifier = TierClassifier::default();
+        classifier.rebuild_for_points(
+            &points,
+            false,
+            |p| state.point_texture_bytes(p),
+            |_| crate::tier_classifier::PointResidencySnapshot::default(),
+        );
+
+        let mut world = World::new();
+        let mut queue = bevy::ecs::world::CommandQueue::default();
+        let mut images = Assets::<Image>::default();
+        let mut materials = Assets::<StandardMaterial>::default();
+        let mut cloud = PointCloud::default();
+        let controls = BillboardControls::new(256, 0);
+        let mut pause_menu = PauseMenuState::default();
+        pause_menu.resume();
+        let nav = NavigationSettings::new(4.0, 4.0);
         let bounds = ViewBounds::default();
-        let view = stationary_view(Vec3::ZERO, Vec3::Z);
+        let mut decode_budget = DecodeBudget::new(8);
+        decode_budget.update(8, 0, 0.016);
+        let cam_t = Transform::IDENTITY;
+        let cam_fly = FlyCamera {
+            yaw: 0.0,
+            pitch: 0.0,
+            sensitivity: 0.0025,
+            velocity: Vec3::ZERO,
+            velocity_response: 6.5,
+        };
         let focal_length_px = (1440.0 * 0.5) / (60.0f32.to_radians() * 0.5).tan();
 
-        // Without hover, only point 1 (>= 144 px) promotes; far tiled points 2 & 3 stay Tier-0.
-        let promo_no_hover = ScreenPromotionContext {
-            focal_length_px,
-            billboard_world_size: 1.0,
-            hovered_image_id: None,
-        };
-        let valuation = Valuation {
-            view,
-            bounds: &bounds,
-            reference_distance: 1.0,
-            any_scored: false,
-            promotion: promo_no_hover,
-            base_atlas: Some(&atlas),
-            base_loader: None,
-        };
-        let drawn = state.draw_load_candidates(valuation, 4);
-        assert_eq!(
-            drawn.iter().map(|p| p.image_id).collect::<Vec<_>>(),
-            vec![1],
-            "only points projecting >= HERO_PROMOTE_SCREEN_PX should promote when base-tiled"
-        );
+        let mut hero_dispatched = Vec::new();
+        let mut base_dispatched = Vec::new();
+        {
+            let mut commands = Commands::new(&mut queue, &world);
+            schedule_tiered_billboard_loads_with_dispatch(
+                &mut commands,
+                &mut state,
+                &controls,
+                &pause_menu,
+                None,
+                &nav,
+                &bounds,
+                encoding,
+                &mut decode_budget,
+                |_| None,
+                Some((&cam_t, &cam_fly)),
+                focal_length_px,
+                4.0,
+                Some(3),
+                &mut images,
+                &mut materials,
+                &mut cloud,
+                Some(&mut atlas),
+                Some(&mut loader),
+                &mut classifier,
+                |_state, point, _, _, _, _| {
+                    hero_dispatched.push(point.image_id);
+                },
+                |_loader, id, _| {
+                    base_dispatched.push(id);
+                    true
+                },
+            );
+        }
+        queue.apply(&mut world);
 
-        // Hovering distant point 3 overrides the distance gate via O(1) hover probe.
-        let promo_hovered = ScreenPromotionContext {
-            hovered_image_id: Some(3),
-            ..promo_no_hover
-        };
-        let valuation_hover = Valuation {
-            promotion: promo_hovered,
-            ..valuation
-        };
-        let drawn_hover = state.draw_load_candidates(valuation_hover, 4);
-        assert_eq!(
-            drawn_hover.iter().map(|p| p.image_id).collect::<Vec<_>>(),
-            vec![3],
-            "hovered distant Tier-0 billboard must promote immediately"
+        assert!(
+            hero_dispatched.contains(&1),
+            "very close untextured image must go direct to Hero"
         );
-
-        // Resident hysteresis: above HERO_DEMOTE_SCREEN_PX (96 px) stays 1.0;
-        // well below 96 px scales down smoothly toward 0.25.
-        assert_eq!(promo_no_hover.resident_demote_multiplier(&near, view), 1.0);
-        assert!(promo_no_hover.resident_demote_multiplier(&mid_far, view) < 0.7);
-        assert_eq!(
-            promo_hovered.resident_demote_multiplier(&hovered_far, view),
-            1.0
+        assert!(
+            hero_dispatched.contains(&3),
+            "hovered distant image must promote immediately to Hero"
+        );
+        assert!(
+            base_dispatched.contains(&2),
+            "mid-field untextured image must dispatch to fast Base first"
         );
     }
 
@@ -7785,6 +7972,7 @@ mod tests {
                 &mut materials,
                 &mut cloud,
                 Some(&mut atlas),
+                None,
                 EvictionCause::Arrival,
             );
             evict_loaded_billboard(
@@ -7795,6 +7983,7 @@ mod tests {
                 &mut materials,
                 &mut cloud,
                 Some(&mut atlas),
+                None,
                 EvictionCause::Arrival,
             );
         }
@@ -7857,288 +8046,263 @@ mod tests {
     }
 
     #[test]
-    fn session_gpu_policy_with_base_reservation_does_not_reset_inadmissible_passes() {
-        let point = sized_point(1, Vec3::new(0.0, 0.0, -10.0), 4096);
-        let mut state = ImageLoadingState::new(vec![point], 256 * 1024 * 1024, 2, 0);
-        let total_budget = 256 * 1024 * 1024;
-        state.set_session_gpu_policy(total_budget, false);
-        // Simulate Tier-0 reserving 32 MiB out of the 256 MiB session ceiling.
-        state.texture_budget_bytes = total_budget - 32 * 1024 * 1024;
-        state.pending_admissible = false;
-        state.inadmissible_passes = 2;
-
-        // Re-applying the unchanged session budget on the next frame must NOT
-        // look like budget growth or reset inadmissible_passes.
-        state.set_session_gpu_policy(total_budget, false);
-        assert_eq!(state.inadmissible_passes, 2);
-        assert!(!state.pending_admissible);
-        assert_eq!(state.decode_backlog(), 0);
-    }
-
-    #[test]
-    fn tiered_hero_gates_far_untiled_points_on_cold_start_while_allowing_generating_and_near() {
-        let near = sized_point(1, Vec3::Z * 4.0, 1024); // ~312 px -> promotes
-        let far_ready = sized_point(2, Vec3::Z * 25.0, 1024); // ~50 px -> stays Tier-0 even untiled
-        let far_hovered = sized_point(3, Vec3::Z * 50.0, 1024); // ~25 px, hovered -> promotes
-        let mut far_generating = sized_point(4, Vec3::Z * 40.0, 1024);
-        far_generating.status = PointStatus::Generating;
+    fn receive_base_tiles_failures_unlock_hero_fallback_through_classifier() {
         let points = vec![
-            near.clone(),
-            far_ready.clone(),
-            far_hovered.clone(),
-            far_generating.clone(),
+            sized_point(10, Vec3::new(0.0, 0.0, -40.0), 512),
+            sized_point(5, Vec3::new(0.0, 0.0, -50.0), 512),
         ];
         let budget = 256 * 1024 * 1024;
-
-        // Cold atlas: 0 resident tiles, active with capacity > 0.
-        let (atlas, _bridge) = build_test_base_atlas(&points, budget, &[]);
-        assert_eq!(atlas.resident_tile_count(), 0);
-        assert!(atlas.tile_capacity() > 0);
-
-        let mut state = ImageLoadingState::new(points.clone(), budget, 8, 0);
-        state.texture_format = BillboardTextureFormat::Bc7;
-        let bounds = ViewBounds::default();
-        let view = stationary_view(Vec3::ZERO, Vec3::Z);
-        let focal_length_px = (1440.0 * 0.5) / (60.0f32.to_radians() * 0.5).tan();
-        let promo = ScreenPromotionContext {
-            focal_length_px,
-            billboard_world_size: 1.0,
-            hovered_image_id: Some(3),
-        };
-        let valuation = Valuation {
-            view,
-            bounds: &bounds,
-            reference_distance: 1.0,
-            any_scored: false,
-            promotion: promo,
-            base_atlas: Some(&atlas),
-            base_loader: None,
-        };
-        let mut drawn: Vec<usize> = state
-            .draw_load_candidates(valuation, 4)
-            .into_iter()
-            .map(|p| p.image_id)
-            .collect();
-        drawn.sort_unstable();
-        assert_eq!(
-            drawn,
-            vec![1, 3, 4],
-            "cold-start Hero must promote near, hovered, and Generating points while leaving distant Ready points to Tier-0"
-        );
-
-        // When atlas has 0 tile capacity (e.g. inactive/tiny fallback), Hero falls
-        // back to ungated mode so distant points still load.
-        let (empty_atlas, _) = build_test_base_atlas(&points, 0, &[]);
-        assert_eq!(empty_atlas.tile_capacity(), 0);
-        let valuation_ungated = Valuation {
-            base_atlas: Some(&empty_atlas),
-            ..valuation
-        };
-        let remaining = state.draw_load_candidates(valuation_ungated, 4);
-        assert_eq!(
-            remaining.iter().map(|p| p.image_id).collect::<Vec<_>>(),
-            vec![2]
-        );
-    }
-
-    #[test]
-    fn full_base_atlas_and_failed_base_decodes_fall_back_to_hero_for_uncovered_points() {
-        let points: Vec<BillboardPoint> = (0..8)
-            .map(|id| sized_point(id, Vec3::Z * (30.0 + id as f32), 512))
-            .collect();
-        let budget = 256 * 1024 * 1024;
-        let view = stationary_view(Vec3::ZERO, Vec3::Z);
-        let bounds = ViewBounds::default();
-        let focal_length_px = (1440.0 * 0.5) / (60.0f32.to_radians() * 0.5).tan();
-        let promo = ScreenPromotionContext {
-            focal_length_px,
-            billboard_world_size: 1.0,
-            hovered_image_id: None,
-        };
-
-        // Case 1: Full atlas (capacity 4, 4 tiles resident) with 8 distant points.
-        // Points 0..4 stay on Tier-0, while uncovered points 4..8 fall back to Hero.
-        let mut world = World::new();
-        let mut meshes = Assets::<Mesh>::default();
-        let images = Assets::<Image>::default();
-        let buffers = Assets::<bevy::render::storage::ShaderStorageBuffer>::default();
-        let mut materials = Assets::<crate::base_atlas::BaseBillboardMaterial>::default();
-        let mut small_atlas = BaseBillboardAtlas::default();
-        small_atlas.configure_device(
-            BillboardTextureEncoding {
-                format: BillboardTextureFormat::Bc7,
-                max_texture_side: 256, // 2x2 = 4 tiles per layer
-            },
-            1,
-        );
-        let mut bridge = BaseAtlasRenderBridge::default();
-        let mut queue = bevy::ecs::world::CommandQueue::default();
-        {
-            let mut commands = Commands::new(&mut queue, &world);
-            small_atlas.rebuild_for_points(
-                &mut commands,
-                &mut meshes,
-                &images,
-                &buffers,
-                &mut materials,
-                &mut bridge,
-                &points,
-                1.0,
-                budget,
-                false,
-            );
-        }
-        queue.apply(&mut world);
-        assert_eq!(small_atlas.tile_capacity(), 4);
-        for id in 0..4 {
-            small_atlas.install_tile(
-                id,
-                EncodedBaseTile {
-                    source_size: UVec2::splat(512),
-                    avg_rgba: [128, 128, 128, 255],
-                    has_alpha: false,
-                    bc1: true,
-                    mips: vec![0u8; crate::media_decode::BASE_TILE_BC1_BYTES],
-                },
-                &mut bridge,
-                None,
-                Vec3::ZERO,
-            );
-        }
-        assert!(!small_atlas.has_free_tile_slot());
-
-        let mut state = ImageLoadingState::new(points.clone(), budget, 8, 0);
-        state.texture_format = BillboardTextureFormat::Bc7;
-        let full_val = Valuation {
-            view,
-            bounds: &bounds,
-            reference_distance: 1.0,
-            any_scored: false,
-            promotion: promo,
-            base_atlas: Some(&small_atlas),
-            base_loader: None,
-        };
-        let mut drawn: Vec<usize> = state
-            .draw_load_candidates(full_val, 8)
-            .into_iter()
-            .map(|p| p.image_id)
-            .collect();
-        drawn.sort_unstable();
-        assert_eq!(
-            drawn,
-            vec![4, 5, 6, 7],
-            "when the base atlas is full, untiled overflow points must fall back to Hero"
-        );
-
-        // Case 2: Atlas has free slots, BaseTileLoader tracks 0..3 except point 3
-        // (dropped/untracked after a failed base decode) -> Hero picks up only 3.
-        let subset = points[..4].to_vec();
-        let (open_atlas, _) = build_test_base_atlas(&subset, budget, &[]);
-        assert!(open_atlas.has_free_tile_slot());
+        let (atlas, _) = build_test_base_atlas(&points, budget, &[]);
         let mut loader = BaseTileLoader::in_memory(4);
-        loader.cancel_all();
-        for p in &points[..3] {
-            loader.enqueue_point(p, None);
-        }
-        assert!(!loader.seeded_for_atlas());
-        let mut subset_state = ImageLoadingState::new(subset, budget, 8, 0);
-        subset_state.texture_format = BillboardTextureFormat::Bc7;
-        let partial_val = Valuation {
-            view,
-            bounds: &bounds,
-            reference_distance: 1.0,
-            any_scored: false,
-            promotion: promo,
-            base_atlas: Some(&open_atlas),
-            base_loader: Some(&loader),
-        };
-        let fallback_ids: Vec<usize> = subset_state
-            .draw_load_candidates(partial_val, 8)
-            .into_iter()
-            .map(|p| p.image_id)
-            .collect();
-        assert_eq!(
-            fallback_ids,
-            vec![3],
-            "an untiled point no longer tracked by BaseTileLoader must fall back to Hero while tracked points stay gated"
+        loader.reset_for_points(&points, None, &atlas, 4, false, false);
+        loader.push_completed_failure_for_test(5, crate::base_atlas::point_visual_hash(&points[1]));
+
+        let mut clf = TierClassifier::default();
+        clf.rebuild_for_points(
+            &points,
+            false,
+            |_| 4 * 1024 * 1024,
+            |_| crate::tier_classifier::PointResidencySnapshot::default(),
         );
 
-        // Case 3: Seeded catalog with failed base decodes routed through the
-        // real `receive_base_tiles` system keeps spatial distance pruning
-        // active while Hero still picks up the failed distant points directly,
-        // breaking equal-value ties strictly by `image_id ASC`.
-        let tied_pos = Vec3::new(0.0, 0.0, 50.0);
-        let tied_points = vec![
-            sized_point(10, Vec3::new(0.0, 0.0, 40.0), 512),
-            sized_point(5, tied_pos, 512),
-            sized_point(3, tied_pos, 512),
-            sized_point(11, Vec3::new(0.0, 0.0, 60.0), 512),
-        ];
-        // Insert id 5 before id 3 at the exact same position to verify Direct
-        // tie-breaking ignores slot index order and picks smaller image_id (3).
-        let (seeded_atlas, _) = build_test_base_atlas(&tied_points, budget, &[]);
-        let mut seeded_loader = BaseTileLoader::in_memory(4);
-        seeded_loader.reset_for_points(&tied_points, None, &seeded_atlas, 4, false, false);
-        seeded_loader.push_completed_failure_for_test(
-            5,
-            crate::base_atlas::point_visual_hash(&tied_points[1]),
-        );
-        seeded_loader.push_completed_failure_for_test(
-            3,
-            crate::base_atlas::point_visual_hash(&tied_points[2]),
-        );
         let mut app = App::new();
-        app.insert_resource(seeded_loader)
-            .insert_resource(seeded_atlas)
+        app.insert_resource(loader)
+            .insert_resource(atlas)
             .insert_resource(BaseAtlasRenderBridge::default())
-            .insert_resource(ImageLoadingState::new(tied_points.clone(), budget, 8, 0))
+            .insert_resource(ImageLoadingState::new(points.clone(), budget, 8, 0))
+            .insert_resource(clf)
             .insert_resource(spatial_viewer_ui::PauseMenuState::default())
             .insert_resource(crate::point_cloud::PointCloud::default())
             .add_systems(Update, crate::base_tile_loader::receive_base_tiles);
         app.update();
 
-        let seeded_loader = app.world().resource::<BaseTileLoader>();
-        let seeded_atlas = app.world().resource::<BaseBillboardAtlas>();
-        assert!(seeded_loader.seeded_for_atlas());
-        assert!(seeded_loader.failed_ids().contains(&5));
-        assert!(seeded_loader.failed_ids().contains(&3));
-        assert_eq!(seeded_loader.failed_revision(), 2);
-
-        let mut failed_state = ImageLoadingState::new(tied_points, budget, 8, 0);
-        failed_state.texture_format = BillboardTextureFormat::Bc7;
-        let failed_val = Valuation {
-            view,
+        let bounds = ViewBounds::default();
+        let view = ClassifierView {
+            scheduling: stationary_view(Vec3::ZERO, Vec3::NEG_Z),
             bounds: &bounds,
-            reference_distance: 1.0,
-            any_scored: false,
-            promotion: promo,
-            base_atlas: Some(seeded_atlas),
-            base_loader: Some(seeded_loader),
+            reference_distance: 4.0,
+            focal_length_px: 1200.0,
+            billboard_world_size: 4.0,
+            hovered_image_id: None,
         };
-        assert!(
-            failed_val.tier0_can_prune_distant_cells(),
-            "failed base decodes must not disable coarse/fine spatial pruning for healthy points"
+        let mut clf = app.world_mut().resource_mut::<TierClassifier>();
+        let out = clf.classify_frame(&view, budget, 0, &HashSet::new(), true, 1024, 0, 8);
+        let d5 = out
+            .dispatches
+            .iter()
+            .find(|d| d.image_id == 5)
+            .expect("failed Base tile must be dispatched to Hero fallback");
+        assert_eq!(d5.tier, BillboardTier::Hero);
+        let d10 = out
+            .dispatches
+            .iter()
+            .find(|d| d.image_id == 10)
+            .expect("healthy distant point must still dispatch");
+        assert_eq!(d10.tier, BillboardTier::Base);
+    }
+
+    #[test]
+    fn hero_arrival_with_piggybacked_base_tile_uses_pre_piggyback_valuation() {
+        // Resident 1 is untiled and farther away (z = -60); candidate 2 is
+        // closer (z = -30), was dispatched untiled, and arrives with a
+        // piggybacked Base tile. Because the piggyback tile installs before the
+        // Hero eviction check, valuing candidate 2 as "already has Base" would
+        // slash its density by (1 - qb) and reject it after a full BC7 decode.
+        // Using `had_base_before_piggyback` keeps dispatch and arrival aligned.
+        let p_far = sized_point(1, Vec3::new(0.0, 0.0, -60.0), 1024);
+        let p_mid = sized_point(2, Vec3::new(0.0, 0.0, -30.0), 1024);
+        let bytes = p_mid.texture_bytes(BillboardTextureFormat::Bc7);
+        let points = vec![p_far.clone(), p_mid.clone()];
+        let (atlas, _) = build_test_base_atlas(&points, 64 * 1024 * 1024, &[2]);
+        let mut clf = TierClassifier::default();
+        clf.rebuild_for_points(
+            &points,
+            false,
+            |_| bytes,
+            |id| crate::tier_classifier::PointResidencySnapshot {
+                resident_hero: id == 1,
+                resident_base: id == 2,
+                ..Default::default()
+            },
         );
-        let first_drawn: Vec<usize> = failed_state
-            .draw_load_candidates(failed_val, 1)
-            .into_iter()
-            .map(|p| p.image_id)
-            .collect();
+        let mut state = ImageLoadingState::new(vec![p_mid.clone()], bytes, 4, 0);
+        state.texture_format = BillboardTextureFormat::Bc7;
+        state.loaded.insert(
+            1,
+            LoadedBillboardRecord {
+                visual: p_far.visual(),
+                resident_bytes: bytes,
+                point: p_far,
+                entity: Entity::PLACEHOLDER,
+                texture_side: 1024,
+                texture_limit: 0,
+                surface_assets: BillboardSurfaceAssets::default(),
+            },
+        );
+        let bounds = ViewBounds::default();
+        let view = ClassifierView {
+            scheduling: stationary_view(Vec3::ZERO, Vec3::NEG_Z),
+            bounds: &bounds,
+            reference_distance: 4.0,
+            focal_length_px: 1200.0,
+            billboard_world_size: 4.0,
+            hovered_image_id: None,
+        };
+        let order = classifier_eviction_order(&state, &view, &clf, Some(&atlas));
+        let victims_pre_piggyback = replacement_victims_by_classifier(
+            &state,
+            &p_mid,
+            bytes,
+            false,
+            &view,
+            &clf,
+            Some(&atlas),
+            &order,
+            &HashSet::new(),
+            false,
+        );
         assert_eq!(
-            first_drawn,
-            vec![3],
-            "equal-value Direct failed points must break ties deterministically by image_id ASC"
+            victims_pre_piggyback,
+            Some(vec![1]),
+            "arrival must value an untiled Hero with its pre-piggyback Base state"
         );
-        let second_drawn: Vec<usize> = failed_state
-            .draw_load_candidates(failed_val, 8)
-            .into_iter()
-            .map(|p| p.image_id)
-            .collect();
-        assert_eq!(
-            second_drawn,
-            vec![5],
-            "Hero must pick up the remaining distant failed base decode while keeping healthy distant points gated"
-        );
-        assert!(failed_state.draw_load_candidates(failed_val, 8).is_empty());
+    }
+
+    #[test]
+    fn classifier_and_dispatcher_agree_bit_for_bit_across_random_full_vram_states() {
+        // Differential property test (N3): across 64 randomized heterogeneous
+        // full-VRAM states with varied image sizes (1..16 MiB), positions,
+        // Base residency, and reserved residents, every Hero candidate admitted
+        // by `TierClassifier::classify_frame` must be accepted with
+        // `Some(victims)` by `replacement_victims_by_classifier` under the same
+        // reserved set (zero dead dispatches).
+        let bounds = ViewBounds::default();
+        let view = ClassifierView {
+            scheduling: stationary_view(Vec3::ZERO, Vec3::NEG_Z),
+            bounds: &bounds,
+            reference_distance: 4.0,
+            focal_length_px: 1200.0,
+            billboard_world_size: 4.0,
+            hovered_image_id: None,
+        };
+        let mb = 1024 * 1024usize;
+        let mut seed = 0x5EED_CAFE_1234_5678u64;
+        let mut next_u32 = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 32) as u32
+        };
+
+        for trial in 0..64 {
+            let n = 24usize;
+            let mut points = Vec::with_capacity(n);
+            let mut bytes_by_id = HashMap::new();
+            let mut has_base_ids = Vec::new();
+            for id in 0..n {
+                let z = -3.0 - ((next_u32() % 90) as f32);
+                let x = ((next_u32() % 40) as f32) - 20.0;
+                let size_mb = 1 + (next_u32() % 12) as usize;
+                let pt = sized_point(id, Vec3::new(x, 0.0, z), 1024);
+                bytes_by_id.insert(id, size_mb * mb);
+                if (next_u32() & 1) == 0 {
+                    has_base_ids.push(id);
+                }
+                points.push(pt);
+            }
+            let (atlas, _) = build_test_base_atlas(&points, 128 * mb, &has_base_ids);
+
+            let budget = (16 + (next_u32() % 24) as usize) * mb;
+            let mut resident_ids = HashSet::new();
+            let mut committed = 0usize;
+            for id in 0..10 {
+                let b = bytes_by_id[&id];
+                if committed + b <= budget {
+                    committed += b;
+                    resident_ids.insert(id);
+                }
+            }
+            let mut reserved = HashSet::new();
+            for &id in &resident_ids {
+                if (next_u32() % 4) == 0 {
+                    reserved.insert(id);
+                }
+            }
+
+            let mut state = ImageLoadingState::new(Vec::new(), budget, 8, 0);
+            state.texture_format = BillboardTextureFormat::Bc7;
+            for pt in &points {
+                let b = bytes_by_id[&pt.image_id];
+                if resident_ids.contains(&pt.image_id) {
+                    state.loaded.insert(
+                        pt.image_id,
+                        LoadedBillboardRecord {
+                            visual: pt.visual(),
+                            resident_bytes: b,
+                            point: pt.clone(),
+                            entity: Entity::PLACEHOLDER,
+                            texture_side: 1024,
+                            texture_limit: 0,
+                            surface_assets: BillboardSurfaceAssets::default(),
+                        },
+                    );
+                } else {
+                    state.return_to_pending(pt.clone());
+                }
+            }
+            let mut clf = TierClassifier::default();
+            clf.rebuild_for_points(
+                &points,
+                false,
+                |p| bytes_by_id[&p.image_id],
+                |id| crate::tier_classifier::PointResidencySnapshot {
+                    resident_hero: resident_ids.contains(&id),
+                    resident_base: atlas.has_tile(id),
+                    ..Default::default()
+                },
+            );
+
+            let out = clf.classify_frame(
+                &view,
+                budget,
+                committed,
+                &reserved,
+                true,
+                1024,
+                has_base_ids.len(),
+                12,
+            );
+            let order = classifier_eviction_order(&state, &view, &clf, Some(&atlas));
+            for action in out.dispatches {
+                if action.tier != BillboardTier::Hero || action.is_replacement {
+                    continue;
+                }
+                let pt = &points[action.image_id];
+                let cand_bytes = bytes_by_id[&pt.image_id];
+                if !state.cache_is_full_for_bytes(cand_bytes) {
+                    continue;
+                }
+                let cand_has_base =
+                    clf.effective_has_base_for_id(pt.image_id) || atlas.has_tile(pt.image_id);
+                let victims = replacement_victims_by_classifier(
+                    &state,
+                    pt,
+                    cand_bytes,
+                    cand_has_base,
+                    &view,
+                    &clf,
+                    Some(&atlas),
+                    &order,
+                    &reserved,
+                    true,
+                );
+                assert!(
+                    victims.is_some(),
+                    "trial {trial}: classifier admitted Hero {} ({} MiB) but dispatcher refused it",
+                    pt.image_id,
+                    cand_bytes / mb
+                );
+            }
+        }
     }
 }
