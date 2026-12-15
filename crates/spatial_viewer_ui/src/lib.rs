@@ -2641,6 +2641,7 @@ pub enum BillboardStat {
     Axis,
     Entities,
     Loaded,
+    MidTiles,
     BaseTiles,
     Pending,
     InFlight,
@@ -2662,7 +2663,11 @@ pub fn update_billboard_text(
     for (mut text, text_kind) in &mut text_query {
         match text_kind {
             ViewerUiText::BillboardsSummary => {
-                let displayed = billboard_stats.loaded.max(billboard_stats.base_tiled);
+                let displayed = billboard_stats
+                    .unique_covered
+                    .max(billboard_stats.loaded)
+                    .max(billboard_stats.mid_tiled)
+                    .max(billboard_stats.base_tiled);
                 **text = format!(
                     "Billboards {:>5}/{:<5}",
                     displayed, billboard_stats.entity_count
@@ -2708,6 +2713,7 @@ pub fn update_billboard_text(
             BillboardStat::Axis => billboard_facing.axis.label().to_owned(),
             BillboardStat::Entities => stats.entity_count.to_string(),
             BillboardStat::Loaded => stats.loaded.to_string(),
+            BillboardStat::MidTiles => stats.mid_tiled.to_string(),
             BillboardStat::BaseTiles => stats.base_tiled.to_string(),
             BillboardStat::Pending => stats.pending.to_string(),
             BillboardStat::InFlight => stats.in_flight.to_string(),
@@ -3898,6 +3904,7 @@ fn spawn_billboard_stats(parent: &mut ChildSpawnerCommands) {
         ("Axis", BillboardStat::Axis),
         ("Entities", BillboardStat::Entities),
         ("Hero", BillboardStat::Loaded),
+        ("Mid atlas", BillboardStat::MidTiles),
         ("Base atlas", BillboardStat::BaseTiles),
         ("Pending", BillboardStat::Pending),
         ("In flight", BillboardStat::InFlight),
@@ -5025,5 +5032,73 @@ mod tests {
             fonts.text_font(theme, hud_style::TextRole::Label).font,
             hud_style::GEIST_MONO
         );
+    }
+
+    #[test]
+    fn mid_atlas_stat_and_billboards_summary_reflect_three_tier_coverage() {
+        let mut app = App::new();
+        app.insert_resource(BillboardFacingSettings::default())
+            .insert_resource(BillboardControls::new(6144, 0))
+            .insert_resource(BillboardStats {
+                entity_count: 500,
+                loaded: 40,
+                mid_tiled: 120,
+                base_tiled: 200,
+                unique_covered: 260,
+                ..default()
+            })
+            .add_systems(Startup, |mut commands: Commands| {
+                spawn_viewer_ui(&mut commands);
+            })
+            .add_systems(Update, update_billboard_text);
+
+        app.update();
+
+        let read_summary = |world: &mut World| -> String {
+            world
+                .query::<(&ViewerUiText, &Text)>()
+                .iter(world)
+                .find_map(|(kind, text)| {
+                    matches!(kind, ViewerUiText::BillboardsSummary).then(|| text.0.clone())
+                })
+                .expect("BillboardsSummary exists")
+        };
+        let read_stat = |world: &mut World, target: fn(&BillboardStat) -> bool| -> String {
+            world
+                .query::<(&BillboardStat, &Text)>()
+                .iter(world)
+                .find_map(|(stat, text)| target(stat).then(|| text.0.clone()))
+                .expect("BillboardStat exists")
+        };
+
+        assert_eq!(
+            read_stat(app.world_mut(), |s| matches!(s, BillboardStat::Loaded)),
+            "40"
+        );
+        assert_eq!(
+            read_stat(app.world_mut(), |s| matches!(s, BillboardStat::MidTiles)),
+            "120"
+        );
+        assert_eq!(
+            read_stat(app.world_mut(), |s| matches!(s, BillboardStat::BaseTiles)),
+            "200"
+        );
+        assert_eq!(read_summary(app.world_mut()), "Billboards   260/500  ");
+
+        // Fallback when `unique_covered == 0` (e.g. partial test fixtures):
+        // falls back to `max(loaded, mid_tiled, base_tiled)`.
+        {
+            let mut stats = app.world_mut().resource_mut::<BillboardStats>();
+            stats.loaded = 15;
+            stats.mid_tiled = 80;
+            stats.base_tiled = 50;
+            stats.unique_covered = 0;
+        }
+        app.update();
+        assert_eq!(
+            read_stat(app.world_mut(), |s| matches!(s, BillboardStat::MidTiles)),
+            "80"
+        );
+        assert_eq!(read_summary(app.world_mut()), "Billboards    80/500  ");
     }
 }
