@@ -58,7 +58,7 @@ pub struct ViewUpscalingCamera;
 /// The format an HDR `ViewTarget` uses, and therefore the format anything
 /// standing in for one must match.
 ///
-/// Named here rather than spelled out at each use so the staged DLSS input
+/// Named here so the fallback blit's input
 /// cannot drift from the target it is copied out of.
 #[cfg(any(feature = "dlss", test))]
 pub const VIEW_UPSCALING_FORMAT: TextureFormat = ViewTarget::TEXTURE_FORMAT_HDR;
@@ -473,83 +473,8 @@ pub const VIEW_TARGET_UPSCALING_USAGES: TextureUsages = TextureUsages::STORAGE_B
     .union(TextureUsages::COPY_DST)
     .union(TextureUsages::COPY_SRC);
 
-/// Replaces the prepass motion texture with one DLSS can be handed.
-///
-/// Bevy allocates `prepass_motion_vectors_textures` with
-/// `RENDER_ATTACHMENT | TEXTURE_BINDING` and offers no hook to widen that, the
-/// way `CameraMainTextureUsages` does for the view target. NGX will not read an
-/// attachment in place (see `DlssRenderState::stage_input`), so the motion has
-/// to be copied -- and a copy source needs `COPY_SRC`.
-///
-/// Rather than copy, this swaps the whole attachment for an identical texture
-/// that has the flag. It runs in `RenderSystems::PrepareResources` explicitly
-/// after `prepare_prepass_textures` and before anything draws into it, so the
-/// prepass, the composite's motion merge and the upscale all see the same
-/// texture. Without it the MESH motion never reaches NGX, which reconstructs
-/// the cubes as if they were stationary -- visibly lagging the camera, which is
-/// the artifact whole-view upscaling exists to remove.
-pub fn replace_motion_prepass_texture(
-    mut texture_cache: ResMut<bevy::render::texture::TextureCache>,
-    render_device: Res<RenderDevice>,
-    mut views: UpscaledPrepassViews,
-) {
-    for mut prepass_textures in &mut views {
-        let Some(motion) = prepass_textures.motion_vectors.as_ref() else {
-            continue;
-        };
-        if motion
-            .texture
-            .texture
-            .usage()
-            .contains(TextureUsages::COPY_SRC)
-        {
-            continue;
-        }
-        let size = motion.texture.texture.size();
-        let replacement = texture_cache.get(
-            &render_device,
-            TextureDescriptor {
-                label: Some("prepass_motion_vectors_textures (dlss)"),
-                size,
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: TextureDimension::D2,
-                format: MOTION_VECTOR_PREPASS_FORMAT,
-                usage: TextureUsages::RENDER_ATTACHMENT
-                    | TextureUsages::TEXTURE_BINDING
-                    | TextureUsages::COPY_SRC,
-                view_formats: &[],
-            },
-        );
-        // Cleared to zero, which the prepass convention reads as "no motion" --
-        // the same starting point Bevy's own attachment has.
-        prepass_textures.motion_vectors = Some(bevy::render::texture::ColorAttachment::new(
-            replacement,
-            None,
-            None,
-            Some(LinearRgba::BLACK),
-        ));
-    }
-}
-
-/// The upscaled view's prepass textures, for the motion replacement above.
-///
-/// Named because the filter pair is the point -- only the upscaled view's
-/// motion is handed to DLSS -- and inlining it trips clippy's complex-type lint.
-type UpscaledPrepassViews<'w, 's> = Query<
-    'w,
-    's,
-    &'static mut ViewPrepassTextures,
-    (With<ViewUpscalingCamera>, With<MotionVectorPrepass>),
->;
-
-/// What the depth texture must allow: DLSS samples it.
-pub const DEPTH_UPSCALING_USAGES: TextureUsages =
-    TextureUsages::TEXTURE_BINDING.union(TextureUsages::COPY_SRC);
-
-/// The depth format a `Camera3d` view target uses.
-#[cfg(feature = "dlss")]
-pub const VIEW_DEPTH_FORMAT: TextureFormat = bevy::core_pipeline::core_3d::CORE_3D_DEPTH_FORMAT;
+/// DLSS samples the depth texture after the main pass.
+pub const DEPTH_UPSCALING_USAGES: TextureUsages = TextureUsages::TEXTURE_BINDING;
 
 /// Stale `MainPassResolutionOverride` entries left behind when a camera stops
 /// using whole-view upscaling.

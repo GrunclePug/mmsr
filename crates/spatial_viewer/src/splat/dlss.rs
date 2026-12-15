@@ -731,8 +731,50 @@ impl DlssContext {
             .resolutions()
     }
 
-    /// Encodes the upscale.
+    /// wgpu 27 defers ordinary passes and copies until the encoder is finished.
+    /// dlss_wgpu records Vulkan commands immediately through as_hal_mut. In a
+    /// shared encoder NGX runs first, reading the previous frame with today's
+    /// jitter. Bevy queues this buffer after all producers and before any
+    /// consumers, without a separate queue submission or a CPU wait.
     pub fn encode(
+        &self,
+        render_context: &mut bevy::render::renderer::RenderContext,
+        adapter: &bevy::render::renderer::RenderAdapter,
+        inputs: DlssInputs<'_>,
+    ) -> Result<(), String> {
+        if self.built_for.view_upscaling {
+            // Vulkan writes are invisible to wgpu's initialization tracker.
+            // Give the target a tracked write before NGX, or the first post
+            // pass can lazily clear the result. Layer outputs start filled.
+            drop(
+                render_context
+                    .command_encoder()
+                    .begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("Initialize DLSS view output"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: inputs.output,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        ..default()
+                    }),
+            );
+        }
+        let mut encoder = render_context.render_device().create_command_encoder(
+            &wgpu::CommandEncoderDescriptor {
+                label: Some("DLSS"),
+            },
+        );
+        self.evaluate(&mut encoder, adapter, inputs)?;
+        render_context.add_command_buffer(encoder.finish());
+        Ok(())
+    }
+
+    fn evaluate(
         &self,
         command_encoder: &mut wgpu::CommandEncoder,
         adapter: &bevy::render::renderer::RenderAdapter,
@@ -863,7 +905,7 @@ fn feature_flags(view_upscaling: bool, feature: DlssFeature) -> dlss_wgpu::DlssF
     }
 }
 
-/// Render-world DLSS context, staging textures, and encode-error latch shared
+/// Render-world DLSS context, guide pass and encode-error latch shared
 /// between [`prepare_dlss_state`], [`SplatLayerDlssNode`], and
 /// [`DlssViewUpscaleNode`].
 ///
@@ -885,18 +927,6 @@ pub struct DlssRenderState {
     /// `DlssRuntimeError`, latch `failed_config`, and drop to `DlssState::OFF`
     /// on the following frame.
     encode_error: std::sync::Arc<std::sync::Mutex<Option<(FeatureConfig, String)>>>,
-    /// The colour NGX actually reads, copied out of the view target.
-    ///
-    /// See [`Self::stage_input`] for why the copy is necessary. Cached across
-    /// frames and rebuilt only when the render resolution changes, so the
-    /// steady state is one blit of the rendered subrect per frame.
-    staged_color: std::sync::Mutex<Option<StagedInput>>,
-    /// The motion vectors NGX actually reads, copied out of the prepass
-    /// texture for the same reason.
-    staged_motion: std::sync::Mutex<Option<StagedInput>>,
-    /// The depth NGX actually reads, copied out of the view depth texture for
-    /// the same reason.
-    staged_depth: std::sync::Mutex<Option<StagedInput>>,
     /// Builds Ray Reconstruction's guide buffers. Created with the first RR
     /// frame, so a Super Resolution session never compiles its shader.
     guide_pass: std::sync::Mutex<Option<super::dlss_guides::GuidePass>>,
@@ -1069,29 +1099,9 @@ fn guide_camera(
     }
 }
 
-/// A render-resolution copy of an attachment, for NGX to read.
-#[cfg(feature = "dlss")]
-struct StagedInput {
-    texture: wgpu::Texture,
-    view: wgpu::TextureView,
-    size: UVec2,
-}
-
 #[cfg(feature = "dlss")]
 impl DlssRenderState {
     fn clear_gpu_caches(&mut self) {
-        *self
-            .staged_color
-            .get_mut()
-            .expect("the staged colour lock is never poisoned") = None;
-        *self
-            .staged_motion
-            .get_mut()
-            .expect("the staged motion lock is never poisoned") = None;
-        *self
-            .staged_depth
-            .get_mut()
-            .expect("the staged depth lock is never poisoned") = None;
         *self
             .guide_pass
             .get_mut()
@@ -1107,97 +1117,6 @@ impl DlssRenderState {
             .encode_error
             .lock()
             .expect("the DLSS encode error lock is never poisoned") = Some((config, message));
-    }
-
-    /// Copies the rendered subrect out of the view target for NGX to read.
-    ///
-    /// NGX will not read Bevy's view target in place. Handed
-    /// `post_process_write().source` directly, the upscale returns `Ok` and
-    /// writes a uniformly dark frame whose contents do not depend on the input
-    /// at all -- a synthetic composite painting solid red, per-pixel noise or a
-    /// grid over the whole viewport produces three identical near-black
-    /// results. Copying those same pixels into a texture this state owns and
-    /// passing that instead produces the correct image, with everything else
-    /// about the encode unchanged.
-    ///
-    /// What distinguishes the copy is not the format, the size, the usage
-    /// flags, or the texture view: a staged `Rgba16Float` works at render
-    /// resolution and at output resolution, with and without
-    /// `RENDER_ATTACHMENT`, while a fresh view over the view target's own
-    /// texture still fails. What is left is that the view target was written
-    /// as a render attachment by the main pass and the composite earlier in
-    /// this same command encoder, and NGX reads it through raw Vulkan
-    /// (`as_hal_mut`) rather than through wgpu -- so wgpu never inserts the
-    /// barrier that read needs, and `transition_resources` from outside
-    /// `dlss_wgpu` cannot supply it either, because `dlss_wgpu` immediately
-    /// transitions the same textures again for its own barrier list.
-    ///
-    /// A `copy_texture_to_texture` is a wgpu-tracked operation, so wgpu does
-    /// emit the barriers around it, and the staged texture is untouched by any
-    /// render pass. The cost is one blit of the rendered subrect -- 800x500 at
-    /// quality -- against an upscale that reads it many times.
-    ///
-    /// The layer-only path never needed this because it hands NGX a texture
-    /// this crate created and only ever wrote from a compute pass.
-    fn stage_input<'a>(
-        staged: &'a mut Option<StagedInput>,
-        render_context: &mut bevy::render::renderer::RenderContext,
-        source: &wgpu::Texture,
-        format: wgpu::TextureFormat,
-        size: UVec2,
-        label: &'static str,
-    ) -> &'a wgpu::TextureView {
-        if staged.as_ref().is_none_or(|current| current.size != size) {
-            let texture = render_context.render_device().wgpu_device().create_texture(
-                &wgpu::TextureDescriptor {
-                    label: Some(label),
-                    size: wgpu::Extent3d {
-                        width: size.x,
-                        height: size.y,
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format,
-                    // `STORAGE_BINDING` is what makes `dlss_wgpu` describe a
-                    // colour resource to NGX as read-write, matching the view
-                    // target it stands in for. Depth formats cannot be
-                    // storage-bound at all, and NGX only samples depth, so it
-                    // is asked for only where it is legal.
-                    usage: wgpu::TextureUsages::COPY_DST
-                        | wgpu::TextureUsages::TEXTURE_BINDING
-                        | if format.is_depth_stencil_format() {
-                            wgpu::TextureUsages::RENDER_ATTACHMENT
-                        } else {
-                            wgpu::TextureUsages::STORAGE_BINDING
-                        },
-                    view_formats: &[],
-                },
-            );
-            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-            *staged = Some(StagedInput {
-                texture,
-                view,
-                size,
-            });
-        }
-        let staged = staged
-            .as_ref()
-            .expect("the staged input was just created if it was missing");
-        // Only the rendered subrect: the rest of the view target holds whatever
-        // was there before the resolution override shrank the main pass, and
-        // `partial_texture_size` already tells NGX to read exactly this much.
-        render_context.command_encoder().copy_texture_to_texture(
-            source.as_image_copy(),
-            staged.texture.as_image_copy(),
-            wgpu::Extent3d {
-                width: size.x,
-                height: size.y,
-                depth_or_array_layers: 1,
-            },
-        );
-        &staged.view
     }
 
     /// The jitter this frame was rendered with.
@@ -1409,7 +1328,7 @@ impl bevy::render::render_graph::Node for SplatLayerDlssNode {
         let adapter = world.resource::<bevy::render::renderer::RenderAdapter>();
 
         if let Err(error) = context.encode(
-            render_context.command_encoder(),
+            render_context,
             adapter,
             DlssInputs {
                 color: &color.texture_view,
@@ -1528,48 +1447,9 @@ impl bevy::render::render_graph::ViewNode for DlssViewUpscaleNode {
         // after which the target's "current" side is the upscaled one.
         let post_process = view_target.post_process_write();
 
-        let mut staged = render_state
-            .staged_color
-            .lock()
-            .expect("the staged colour lock is never poisoned");
-        let color = DlssRenderState::stage_input(
-            &mut staged,
-            render_context,
-            post_process.source_texture,
-            super::composite::VIEW_UPSCALING_FORMAT,
-            resolutions.render,
-            "dlss staged colour",
-        );
-
-        let mut staged_motion = render_state
-            .staged_motion
-            .lock()
-            .expect("the staged motion lock is never poisoned");
-        let motion_view = DlssRenderState::stage_input(
-            &mut staged_motion,
-            render_context,
-            &motion.texture.texture,
-            bevy::core_pipeline::prepass::MOTION_VECTOR_PREPASS_FORMAT,
-            resolutions.render,
-            "dlss staged motion",
-        );
-
-        let mut staged_depth = render_state
-            .staged_depth
-            .lock()
-            .expect("the staged depth lock is never poisoned");
-        // Full size rather than the rendered subrect: wgpu refuses partial
-        // copies of depth formats, and `partial_texture_size` tells NGX to read
-        // only the rendered subrect.
-        let depth_view = DlssRenderState::stage_input(
-            &mut staged_depth,
-            render_context,
-            &view_depth.texture,
-            super::composite::VIEW_DEPTH_FORMAT,
-            resolutions.upscaled,
-            "dlss staged depth",
-        );
-
+        // Read the attachments only after their producer has been queued.
+        // The main-pass depth also includes the splat composite.
+        let depth_view = view_depth.view();
         let mut guide_pass = render_state
             .guide_pass
             .lock()
@@ -1596,12 +1476,12 @@ impl bevy::render::render_graph::ViewNode for DlssViewUpscaleNode {
         };
 
         if let Err(error) = context.encode(
-            render_context.command_encoder(),
+            render_context,
             adapter,
             DlssInputs {
-                color,
+                color: post_process.source,
                 depth: depth_view,
-                motion: motion_view,
+                motion: &motion.texture.default_view,
                 output: post_process.destination,
                 jitter,
                 render_size: resolutions.render,
@@ -1616,12 +1496,29 @@ impl bevy::render::render_graph::ViewNode for DlssViewUpscaleNode {
             },
         ) {
             warn!("DLSS view upscale failed: {error}");
-            // `post_process_write()` already flipped `ViewTarget` to
-            // `destination`. Bilinearly map the rendered `staged_color` subrect
-            // (`resolutions.render`) across the full `destination`
-            // (`resolutions.upscaled`) so tonemapping receives a full-screen
-            // image on this frame, then latch the error for next frame.
+            // The fallback samples an entire texture. Only on failure, copy
+            // the rendered subrect so the rest of the target stays out of it.
             let device = render_context.render_device().wgpu_device().clone();
+            let size = wgpu::Extent3d {
+                width: resolutions.render.x,
+                height: resolutions.render.y,
+                depth_or_array_layers: 1,
+            };
+            let crop = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("DLSS fallback input"),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: super::composite::VIEW_UPSCALING_FORMAT,
+                usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            render_context.command_encoder().copy_texture_to_texture(
+                post_process.source_texture.as_image_copy(),
+                crop.as_image_copy(),
+                size,
+            );
             let mut blit = render_state
                 .fallback_blit
                 .lock()
@@ -1630,7 +1527,7 @@ impl bevy::render::render_graph::ViewNode for DlssViewUpscaleNode {
             pass.encode(
                 &device,
                 render_context.command_encoder(),
-                color,
+                &crop.create_view(&default()),
                 post_process.destination,
                 resolutions.upscaled,
                 true,
@@ -1669,6 +1566,9 @@ pub fn write_back_dlss_state(
         main_world.insert_resource(runtime_error.clone());
     }
 }
+
+#[cfg(all(test, feature = "dlss"))]
+mod frame_test;
 
 #[cfg(test)]
 mod tests {
@@ -1717,12 +1617,7 @@ mod tests {
     ///   `TRANSFER_DST`. Without it the clear is rejected
     ///   (`VUID-vkCmdClearColorImage-image-00002`) and the upscale writes
     ///   nothing at all.
-    /// * `COPY_SRC` -- NGX will not read Bevy's view target in place, so the
-    ///   rendered subrect is copied into a texture the renderer owns and that
-    ///   copy is what NGX reads. See `DlssRenderState::stage_input`.
-    ///
-    /// The staged copy must also match the view target's format, or the blit
-    /// is invalid.
+    /// * `COPY_SRC` lets the bilinear fallback crop the small render area.
     #[test]
     fn the_view_target_allows_everything_the_upscale_needs_of_it() {
         use bevy::render::render_resource::TextureUsages;
@@ -1734,7 +1629,10 @@ mod tests {
                 "DLSS writes a storage image",
             ),
             (TextureUsages::COPY_DST, "NGX clears the output first"),
-            (TextureUsages::COPY_SRC, "the colour input has to be staged"),
+            (
+                TextureUsages::COPY_SRC,
+                "the fallback copies the rendered area",
+            ),
         ] {
             assert!(
                 usages.contains(usage),
@@ -1749,8 +1647,7 @@ mod tests {
         assert_eq!(
             super::super::composite::VIEW_UPSCALING_FORMAT,
             bevy::render::view::ViewTarget::TEXTURE_FORMAT_HDR,
-            "the staged colour is blitted out of an HDR view target, so it \
-             must share that format"
+            "the fallback copies the HDR view's rendered area"
         );
     }
 

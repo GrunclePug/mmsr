@@ -165,9 +165,8 @@ impl GuidePass {
 
     /// Writes the guides for the rendered subrect of `depth`.
     ///
-    /// `depth` may be larger than `render_size` -- the staged depth is copied
-    /// at full size -- and only its top-left `render_size` is read, which is
-    /// the same subrect NGX is told to read of every other input.
+    /// The depth attachment can be larger than the rendered viewport. Read
+    /// the same top-left `render_size` rectangle as NGX.
     pub fn encode(
         &mut self,
         device: &wgpu::Device,

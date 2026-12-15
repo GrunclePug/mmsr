@@ -1419,16 +1419,6 @@ impl Plugin for SplatPlugin {
                 .in_set(RenderSystems::ManageViews)
                 .before(bevy::render::view::prepare_view_targets),
         );
-        render_app.add_systems(
-            Render,
-            // Explicitly ordered after Bevy's `prepare_prepass_textures` inside
-            // `PrepareResources` so the replacement texture with `COPY_SRC`
-            // cannot be overwritten by Bevy's original attachment.
-            composite::replace_motion_prepass_texture
-                .in_set(RenderSystems::PrepareResources)
-                .after(bevy::core_pipeline::core_3d::prepare_prepass_textures),
-        );
-
         // ExtractSchedule is the one schedule with access to both worlds, so
         // the render world's DLSS state is handed back to the main world here.
         #[cfg(feature = "dlss")]

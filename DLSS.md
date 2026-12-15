@@ -246,7 +246,7 @@ precisely so this could be judged live rather than argued about: a screenshot
 goes through its own sRGB conversion and is the wrong instrument for a
 colour-space question.
 
-## Whole-view upscaling: three bugs, and NGX will not read the view target
+## Whole-view upscaling and frame ordering
 
 Stage 2 routes the WHOLE view through DLSS so the meshes stop lagging, and it
 works: `--renderer splats --dlss quality --hdr --tonemapping none` renders
@@ -287,42 +287,39 @@ image ... was created with usage TRANSFER_SRC|SAMPLED|STORAGE|COLOR_ATTACHMENT
 (missing VK_IMAGE_USAGE_TRANSFER_DST_BIT)
 ```
 
-### NGX will not read Bevy's view target in place
+### Keeping DLSS inputs and jitter on the same frame
 
-The last one, and the reason the splats were missing. Handed
-`post_process_write().source` directly, the upscale returns `Ok` and writes a
-uniformly dark frame **whose contents do not depend on the input at all**.
+A stationary skyline jumped by about two output pixels between frames in
+Quality Ray Reconstruction at 1600×1000. The displacement followed the
+difference between consecutive Halton offsets. Disabling jitter hid it.
 
-The decisive test was a synthetic composite: the fragment shader was made to
-paint the whole viewport with content of its own -- solid red, hashed
-per-pixel noise, and a 32px grid -- leaving viewport, depth, motion and alpha
-exactly as the real path has them. All three came out identical, flat at max
-8.0 across the scene region, while the same noise on the native path renders
-at mean 175.8. An upscale whose output is the same for red, noise and
-photographs is not looking at its input.
+In wgpu 27, finishing the encoder records the ordinary render passes, compute
+passes and copies. The Vulkan integration in `dlss_wgpu` 2 records NGX
+immediately through `as_hal_mut`. Sharing an encoder put NGX **before** the
+work that produced its inputs. Direct reads saw an empty target. Copying the
+inputs to persistent textures appeared to help because NGX could read the
+previous frame there, paired with the current frame's jitter.
 
-Copying those same pixels into a texture the node owns and passing THAT fixes
-it completely. `stage_color_input` does this, and it is one blit of the
-rendered subrect (800x500 at quality) against an upscale that reads it many
-times.
+Both paths now give NGX its own command buffer. Bevy's
+`RenderContext::add_command_buffer` orders the scene, guide pass, NGX and
+post-processing in one queue submission. Whole-view DLSS reads the current
+colour, depth and motion attachments directly. A tracked clear initializes
+the destination before the raw Vulkan write so wgpu's first-use clear
+cannot erase the result. The layer-only target already starts initialized.
 
-What distinguishes the copy is none of the obvious things. A staged
-`Rgba16Float` works at render resolution and at output resolution, with and
-without `RENDER_ATTACHMENT`; a freshly created `TextureView` over the view
-target's OWN texture still fails; so do explicit `transition_resources` calls
-on the source, the destination, or both. What is left is that the view target
-was written as a render attachment by the main pass and the composite earlier
-in the same command encoder, and NGX reads it through raw Vulkan
-(`as_hal_mut`) rather than through wgpu -- so wgpu never inserts the barrier
-that read needs, and a barrier added from outside `dlss_wgpu` does not survive,
-because `dlss_wgpu` transitions the same textures again for its own barrier
-list. A `copy_texture_to_texture` IS wgpu-tracked, so wgpu emits the barriers
-around it, and the staged texture is touched by no render pass.
+The camera keeps its normal jitter. Flat backgrounds and planar reflections
+project the sampled ray or surface point into the unjittered source image.
+This keeps screen-space detail aligned with the 3D scene.
 
-The layer-only path never needed any of this: it hands NGX a texture this
-crate created and only ever wrote from a compute pass.
+On a supported Vulkan device with `DLSS_SDK` set, this test alternates solid
+red and blue inputs with history reset. It checks the output of the very
+first frame and the next frame for both Ray Reconstruction and Super Resolution.
 
-### The measured cost
+```sh
+cargo test --locked -p spatial_viewer --features dlss --bin spatial_viewer dlss_reads_the_current_frame -- --ignored
+```
+
+### Historical timings before the command buffer fix
 
 Re-measured on the 270-image catalog at 1600x1000 with the whole view
 upscaled, `VIEWER_SETTLE_FRAMES=200`:
@@ -337,7 +334,7 @@ upscaled, `VIEWER_SETTLE_FRAMES=200`:
 **2.0x at quality**, and the same absolute frame rates as the layer-only path
 (117 / 178 fps) -- the same pixels are rendered, just into a different target.
 
-### Hypotheses tested and ELIMINATED
+### Earlier tests of the blank view target
 
 An earlier version of this table recorded most of these as eliminated, but
 every one of those tests ran while the swap bug was blanking the whole frame --
@@ -353,7 +350,7 @@ against working plumbing:
 | DLSS feature flags | 4 combinations, incl. the layer-only set | identical -- **not flags** |
 | depth and motion textures | swapped for the layer path's `R32Float` / `Rg32Float` | identical -- **not those inputs** |
 | the texture VIEW | a fresh view over the view target's own texture | identical -- **not the view** |
-| image layout / barriers | `transition_resources` on source, destination, both | shifts the VUID, never fixes it -- **not reachable from outside `dlss_wgpu`** |
+| image layout / barriers | `transition_resources` on source, destination, both | the transitions were recorded after NGX in the shared encoder |
 | the Vulkan validation errors | the WORKING layer-only path reports the same ones | **pre-existing `dlss_wgpu` noise, not the bug** |
 | `Hdr` + `DepthPrepass` | `examples/hdr_prepass_repro`, 8 combinations | all identical -- **no such bug** |
 
@@ -524,12 +521,6 @@ Instruments, all environment variables that cost nothing when unset:
 `ultra` run halves the frame rate of every later run until reset. Check the
 `Splat renderer:` line before trusting a benchmark.
 
-**Open:** depth and motion are staged into textures this node owns, like the
-colour. Colour provably needs it; depth and motion were staged on the same
-theory, and nothing has yet shown whether NGX reads them in place correctly.
-If it does, both copies -- and the prepass-texture replacement that exists only
-to make motion copyable -- can go.
-
 ## Status
 
 Super Resolution is implemented and measured. The pipeline is:
@@ -598,7 +589,7 @@ Sky and forward pixels, including billboards and splats, use these guides.
 | specular motion | the surface motion | approximation for moving reflections |
 | background | albedo 0.5, normal facing back along the ray | the RR guide's recommendation for sky |
 
-One compute pass (`dlss_guides.rs`) builds them from the staged depth NGX
+One compute pass (`dlss_guides.rs`) builds them from the same depth NGX
 already reads and the optional deferred texture. Reverse-Z device
 depth is affine in screen space across a plane, so the side whose two
 neighbours extrapolate to the centre's depth is on the same surface. Where a
