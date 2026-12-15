@@ -688,6 +688,7 @@ fn main() -> Result<()> {
         .insert_resource(settings.view)
         .insert_resource(settings.downloads)
         .insert_resource(settings.font)
+        .insert_resource(args.scenery(settings.media.scenery()))
         .init_resource::<HudVisibility>()
         .insert_resource(settings.media)
         .init_resource::<MediaProbes>()

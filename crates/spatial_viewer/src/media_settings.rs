@@ -21,6 +21,7 @@ use std::{
 
 use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
+use spatial_viewer_ui::scenery::ScenerySettings;
 use spatial_viewer_ui::{
     Animation, AnimationSettings, AudioSettings, BillboardControls, DownloadDestination,
     DownloadSettings, ExperimentalSettings, FontSettings, PlaybackSettings, SplatQualityMode,
@@ -197,6 +198,7 @@ pub fn volume_gain(volume: f32) -> f32 {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 struct SettingsFile {
+    scenery: ScenerySettings,
     remember_playback_position: bool,
     remember_camera_position: bool,
     master_volume: f32,
@@ -248,6 +250,7 @@ impl SavedDownloadDestination {
 impl Default for SettingsFile {
     fn default() -> Self {
         Self {
+            scenery: ScenerySettings::default(),
             remember_playback_position: PlaybackSettings::default().remember_position,
             remember_camera_position: ViewSettings::default().remember_camera,
             master_volume: AudioSettings::default().volume(),
@@ -348,6 +351,9 @@ pub struct LoadedSettings {
 
 #[derive(Resource)]
 pub struct MediaSettings {
+    /// The last saved scenery preferences. One-off CLI overrides are local
+    /// to the running scene until the user edits it.
+    scenery: ScenerySettings,
     videos: HashMap<Arc<str>, VideoFileSettings>,
     /// Whether billboards grow on hover. It lives in [`BillboardControls`],
     /// which also holds state that is not saved, so this copy is how a change
@@ -409,8 +415,10 @@ impl MediaSettings {
         Self::from_file(SettingsFile::default(), None)
     }
 
-    fn from_file(saved: SettingsFile, file: Option<PathBuf>) -> Self {
+    fn from_file(mut saved: SettingsFile, file: Option<PathBuf>) -> Self {
+        saved.scenery.sanitize();
         Self {
+            scenery: saved.scenery,
             grow_on_hover: saved.billboard_grow_on_hover,
             tile_cache_enabled: saved.tile_cache_enabled,
             tile_cache_budget_mib: saved
@@ -427,6 +435,17 @@ impl MediaSettings {
             file,
             unsaved_since: None,
             writer: SettingsWriter::new("media settings"),
+        }
+    }
+
+    pub fn scenery(&self) -> &ScenerySettings {
+        &self.scenery
+    }
+
+    fn follow_scenery(&mut self, settings: &Res<ScenerySettings>) {
+        if settings.is_changed() && !settings.is_added() && self.scenery != **settings {
+            self.scenery.clone_from(settings);
+            self.mark_changed();
         }
     }
 
@@ -571,6 +590,7 @@ impl MediaSettings {
 
     fn snapshot(&self, app: AppSettings) -> SettingsFile {
         SettingsFile {
+            scenery: self.scenery.clone(),
             remember_playback_position: app.remember_playback_position,
             remember_camera_position: app.remember_camera_position,
             master_volume: app.master_volume,
@@ -735,6 +755,7 @@ fn write_replacing(file: &Path, contents: &str) -> std::io::Result<()> {
 /// ones the pause menu edits.
 #[allow(clippy::too_many_arguments)]
 pub fn save_media_settings(
+    scenery: Res<ScenerySettings>,
     playback_settings: Res<PlaybackSettings>,
     audio_settings: Res<AudioSettings>,
     animation_settings: Res<AnimationSettings>,
@@ -745,6 +766,7 @@ pub fn save_media_settings(
     experimental_settings: Option<Res<ExperimentalSettings>>,
     mut media_settings: ResMut<MediaSettings>,
 ) {
+    media_settings.follow_scenery(&scenery);
     media_settings.follow_billboard_controls(&billboard_controls);
     media_settings.follow_splat_quality(experimental_settings.as_deref());
     let edited = |changed: bool, added: bool| changed && !added;
@@ -776,6 +798,7 @@ pub fn save_media_settings(
 /// records last-moment state (see `remember_positions_on_exit`).
 #[allow(clippy::too_many_arguments)]
 pub fn save_media_settings_on_exit(
+    scenery: Res<ScenerySettings>,
     mut exit: MessageReader<AppExit>,
     playback_settings: Res<PlaybackSettings>,
     audio_settings: Res<AudioSettings>,
@@ -788,6 +811,7 @@ pub fn save_media_settings_on_exit(
     mut media_settings: ResMut<MediaSettings>,
 ) {
     if exit.read().count() > 0 {
+        media_settings.follow_scenery(&scenery);
         media_settings.follow_billboard_controls(&billboard_controls);
         media_settings.follow_splat_quality(experimental_settings.as_deref());
         media_settings.save(
@@ -862,6 +886,9 @@ mod tests {
     #[test]
     fn settings_round_trip_through_their_file_format() {
         let mut settings = MediaSettings::in_memory();
+        settings
+            .scenery
+            .apply_preset(spatial_viewer_ui::scenery::Preset::Midnight);
         let path: Arc<str> = r"E:\Anime\episode.mkv".into();
         settings.update(&path, |video| {
             video.subtitles = SubtitleChoice::Track(4);
@@ -891,6 +918,7 @@ mod tests {
         assert_eq!(decoded.tile_cache_budget_mib, 256);
         assert_eq!(decoded.splat_quality, "ultra");
         let reloaded_check = MediaSettings::from_file(decoded.clone(), None);
+        assert_eq!(reloaded_check.scenery(), settings.scenery());
         assert!(!reloaded_check.grow_on_hover());
         assert!(!reloaded_check.tile_cache_enabled());
         assert_eq!(reloaded_check.tile_cache_budget_mib(), 256);

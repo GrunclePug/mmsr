@@ -44,6 +44,7 @@ pub use menu_style::{
 mod notices;
 pub mod plugin_surfaces;
 mod plugins_panel;
+pub mod scenery;
 mod score_hud;
 mod session_hud;
 pub use session_hud::{handle_session_hud_buttons, update_session_hud, SessionHudState};

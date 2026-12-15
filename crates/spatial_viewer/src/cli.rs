@@ -7,6 +7,7 @@
 
 use anyhow::{bail, Context, Result};
 use spatial_api::ControlValues;
+use spatial_viewer_ui::scenery::{Background, Preset, ScenerySettings};
 use spatial_viewer_ui::{
     control_values_from_assignments, DlssFeature, DlssQuality, ExperimentalTonemapping,
     SplatQualityMode, DEFAULT_SPLAT_BUDGET_MIB, MAX_SPLAT_FILL_RADIUS, MAX_TILE_CACHE_MIB,
@@ -14,6 +15,14 @@ use spatial_viewer_ui::{
 };
 
 use crate::media_decode::DEFAULT_MAX_VIDEO_FPS;
+
+#[derive(Debug, Clone)]
+enum SceneChoice {
+    Off,
+    Sky,
+    Landscape(Preset),
+    Picture(Background, std::path::PathBuf),
+}
 
 /// Which renderer draws the catalog images.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -40,6 +49,9 @@ impl std::str::FromStr for RendererKind {
 
 #[derive(Debug, Clone)]
 pub struct ViewerArgs {
+    scenery: Option<SceneChoice>,
+    gravity: Option<f32>,
+    solari: bool,
     pub api: String,
     /// File holding the API's per-launch token, from `--api-token-file`.
     pub api_token_file: Option<std::path::PathBuf>,
@@ -114,6 +126,34 @@ pub struct ViewerArgs {
 }
 
 impl ViewerArgs {
+    pub fn scenery(&self, saved: &ScenerySettings) -> ScenerySettings {
+        let mut scene = saved.clone();
+        match &self.scenery {
+            Some(SceneChoice::Off) => scene.background = Background::Off,
+            Some(SceneChoice::Landscape(preset)) => scene.apply_preset(*preset),
+            Some(SceneChoice::Sky | SceneChoice::Picture(..)) => {
+                scene.background = Background::Sky;
+                scene.water = false;
+                scene.terrain = false;
+                scene.physics = false;
+                if let Some(SceneChoice::Picture(kind, path)) = &self.scenery {
+                    scene.background = *kind;
+                    scene.image = Some(path.clone());
+                }
+            }
+            None if !scene.enabled() && (self.solari || self.gravity.is_some()) => {
+                scene.apply_preset(Preset::Lagoon);
+            }
+            None => {}
+        }
+        if let Some(gravity) = self.gravity {
+            scene.gravity = gravity;
+            scene.physics = true;
+        }
+        scene.solari |= self.solari;
+        scene
+    }
+
     pub fn parse() -> Result<Self> {
         let mut parsed = Self::parse_args(std::env::args().skip(1))?;
         parsed.api_token = resolve_api_token(
@@ -127,6 +167,9 @@ impl ViewerArgs {
     fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Self> {
         let mut control_assignments: Vec<String> = Vec::new();
         let mut parsed = Self {
+            scenery: None,
+            gravity: None,
+            solari: false,
             api: "http://127.0.0.1:8765".to_owned(),
             api_token_file: None,
             api_token: None,
@@ -219,6 +262,36 @@ impl ViewerArgs {
                         args.next(),
                     )?));
                 }
+                "--scenery" => {
+                    parsed.scenery = Some(match required_value(&flag, args.next())?.as_str() {
+                        "off" => SceneChoice::Off,
+                        "sky" => SceneChoice::Sky,
+                        "lagoon" => SceneChoice::Landscape(Preset::Lagoon),
+                        "sunset" => SceneChoice::Landscape(Preset::Sunset),
+                        "alpine" => SceneChoice::Landscape(Preset::Alpine),
+                        "midnight" => SceneChoice::Landscape(Preset::Midnight),
+                        value => bail!("Unknown scenery '{value}'. Choose off, sky, lagoon, sunset, alpine or midnight."),
+                    });
+                }
+                "--panorama" | "--background-image" => {
+                    let kind = if flag == "--panorama" {
+                        Background::Panorama
+                    } else {
+                        Background::Image
+                    };
+                    parsed.scenery = Some(SceneChoice::Picture(
+                        kind,
+                        required_value(&flag, args.next())?.into(),
+                    ));
+                }
+                "--gravity" => {
+                    let gravity = parse_value(&flag, args.next())?;
+                    if !(-20.0..=40.0).contains(&gravity) {
+                        bail!("--gravity must be in -20..=40");
+                    }
+                    parsed.gravity = Some(gravity);
+                }
+                "--solari" => parsed.solari = true,
                 "--renderer" => parsed.renderer = parse_value(&flag, args.next())?,
                 "--splat-budget-mib" => {
                     let value: u32 = parse_value(&flag, args.next())?;
@@ -419,6 +492,13 @@ OPTIONS:
     --ui-gallery <DIR>    Capture every UI page/panel offline into DIR (no API
                           required) and write sheet.png, index.html, and stamp.json
 
+SCENERY OPTIONS (also available in Pause -> Scenery):
+    --scenery <SCENE>     off, sky, lagoon, sunset, alpine, or midnight
+    --background-image <PATH>  Fill the background with a stationary image
+    --panorama <PATH>     Wrap an equirectangular image around the camera
+    --gravity <VALUE>     Enable physics, -20 to 40 world units/s² (positive falls)
+    --solari              Raytrace terrain on supported GPUs (solari or dlss build)
+
 EXPERIMENTAL OPTIONS (also toggleable live from Pause -> Experimental):
     --renderer <KIND>     billboards (default) or splats. `splats` renders from
                           precomputed .splat sidecars with stochastic gaussian point
@@ -459,6 +539,30 @@ mod tests {
 
     fn parse(args: &[&str]) -> Result<ViewerArgs> {
         ViewerArgs::parse_args(args.iter().map(|arg| (*arg).to_owned()))
+    }
+
+    #[test]
+    fn scenery_overrides_are_session_local_and_order_independent() {
+        let saved = ScenerySettings::default();
+        let parse_scene = |args: &[&str]| parse(args).unwrap().scenery(&saved);
+        assert_eq!(parse_scene(&[]), saved);
+        let a = parse_scene(&["--gravity", "-2", "--scenery", "sunset", "--solari"]);
+        let b = parse_scene(&["--solari", "--scenery", "sunset", "--gravity", "-2"]);
+        assert_eq!(a, b);
+        assert!(a.solari && a.physics && a.water && a.terrain);
+        assert_eq!(a.gravity, -2.0);
+        assert!(!saved.enabled());
+        let photo = parse_scene(&["--panorama", "lake.jpg"]);
+        assert_eq!(photo.background, Background::Panorama);
+        assert!(!photo.water && !photo.terrain && !photo.physics);
+        assert_eq!(photo.image, Some("lake.jpg".into()));
+        for args in [
+            ["--gravity", "nan"],
+            ["--gravity", "100"],
+            ["--scenery", "invalid"],
+        ] {
+            assert!(parse(&args).is_err());
+        }
     }
 
     #[test]

@@ -12,6 +12,7 @@ bevy = { version = "0.18.1", default-features = true }
 cosmic-text = { version = "0.16", features = ["shape-run-cache"] }
 spatial_api = { path = "../spatial_api" }
 spatial_theme = { path = "../spatial_theme" }
+serde.workspace = true
 serde_json.workspace = true
 # Ctrl+V in text boxes, for pasting URLs.
 arboard = { version = "3", default-features = false }

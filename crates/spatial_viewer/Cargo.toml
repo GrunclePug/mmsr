@@ -6,11 +6,13 @@ license.workspace = true
 rust-version.workspace = true
 
 [features]
+# Keep ray tracing and its additional GPU allocations opt-in.
+solari = ["bevy/bevy_solari"]
 # NVIDIA DLSS Super Resolution & Ray Reconstruction. Off by default because
 # building it requires the NVIDIA DLSS SDK, the Vulkan SDK and clang on the
 # build machine (see ../../DLSS.md); a checkout without them still builds and
 # runs cleanly, and reports DLSS as unavailable when requested.
-dlss = ["dep:dlss_wgpu", "dep:uuid", "dep:wgpu"]
+dlss = ["solari", "dep:dlss_wgpu", "dep:uuid", "dep:wgpu"]
 
 [dependencies]
 ab_glyph = "0.2"
