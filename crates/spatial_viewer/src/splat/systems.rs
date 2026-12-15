@@ -787,10 +787,12 @@ mod tests {
 
     /// Builds a point cloud holding `ids`, for the marker tests below.
     fn cloud_with(ids: &[usize]) -> PointCloud {
-        use crate::point_cloud::{PointCloudMaterial, PointCloudPoint};
+        use crate::point_cloud::{PointCloudMaterial, PointCloudPoint, PointCloudRenderBridge};
         let mut world = World::new();
         world.init_resource::<Assets<Mesh>>();
+        world.init_resource::<Assets<bevy::render::storage::ShaderStorageBuffer>>();
         world.init_resource::<Assets<PointCloudMaterial>>();
+        world.init_resource::<PointCloudRenderBridge>();
         let points: Vec<PointCloudPoint> = ids
             .iter()
             .enumerate()
@@ -802,12 +804,30 @@ mod tests {
             .collect();
         let mut cloud = PointCloud::default();
         world.resource_scope(|world, mut meshes: Mut<Assets<Mesh>>| {
-            world.resource_scope(|world, mut materials: Mut<Assets<PointCloudMaterial>>| {
-                let mut queue = bevy::ecs::world::CommandQueue::default();
-                let mut commands = Commands::new(&mut queue, world);
-                cloud.rebuild(&mut commands, &mut meshes, &mut materials, points, 0.2);
-                queue.apply(world);
-            });
+            world.resource_scope(
+                |world, buffers: Mut<Assets<bevy::render::storage::ShaderStorageBuffer>>| {
+                    world.resource_scope(
+                        |world, mut materials: Mut<Assets<PointCloudMaterial>>| {
+                            world.resource_scope(
+                                |world, mut bridge: Mut<PointCloudRenderBridge>| {
+                                    let mut queue = bevy::ecs::world::CommandQueue::default();
+                                    let mut commands = Commands::new(&mut queue, world);
+                                    cloud.rebuild(
+                                        &mut commands,
+                                        &mut meshes,
+                                        &buffers,
+                                        &mut materials,
+                                        &mut bridge,
+                                        points,
+                                        0.2,
+                                    );
+                                    queue.apply(world);
+                                },
+                            );
+                        },
+                    );
+                },
+            );
         });
         cloud
     }

@@ -537,6 +537,8 @@ fn run_scenario(scenario: &BenchScenario) -> BenchMetrics {
         .init_resource::<Assets<Image>>()
         .init_resource::<Assets<StandardMaterial>>()
         .init_resource::<Assets<PointCloudMaterial>>()
+        .init_resource::<Assets<bevy::render::storage::ShaderStorageBuffer>>()
+        .init_resource::<crate::point_cloud::PointCloudRenderBridge>()
         .init_resource::<PointCloud>()
         .init_resource::<crate::tier_classifier::BillboardTierStore>()
         .add_systems(Update, receive_image_loads);
@@ -555,18 +557,33 @@ fn run_scenario(scenario: &BenchScenario) -> BenchMetrics {
         let world = app.world_mut();
         world.resource_scope(|world, mut cloud: Mut<PointCloud>| {
             world.resource_scope(|world, mut meshes: Mut<Assets<Mesh>>| {
-                world.resource_scope(|world, mut materials: Mut<Assets<PointCloudMaterial>>| {
-                    let mut queue = bevy::ecs::world::CommandQueue::default();
-                    let mut commands = Commands::new(&mut queue, world);
-                    cloud.rebuild(
-                        &mut commands,
-                        &mut meshes,
-                        &mut materials,
-                        cloud_points,
-                        0.25,
-                    );
-                    queue.apply(world);
-                });
+                world.resource_scope(
+                    |world, buffers: Mut<Assets<bevy::render::storage::ShaderStorageBuffer>>| {
+                        world.resource_scope(
+                            |world, mut materials: Mut<Assets<PointCloudMaterial>>| {
+                                world.resource_scope(
+                                    |world,
+                                     mut bridge: Mut<
+                                        crate::point_cloud::PointCloudRenderBridge,
+                                    >| {
+                                        let mut queue = bevy::ecs::world::CommandQueue::default();
+                                        let mut commands = Commands::new(&mut queue, world);
+                                        cloud.rebuild(
+                                            &mut commands,
+                                            &mut meshes,
+                                            &buffers,
+                                            &mut materials,
+                                            &mut bridge,
+                                            cloud_points,
+                                            0.25,
+                                        );
+                                        queue.apply(world);
+                                    },
+                                );
+                            },
+                        );
+                    },
+                );
             });
         });
     }

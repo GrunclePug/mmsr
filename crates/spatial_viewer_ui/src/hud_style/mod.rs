@@ -157,6 +157,7 @@ fn add_style_systems(app: &mut App) {
             PostUpdate,
             HudMaterialSystems
                 .after(UiSystems::Layout)
+                .after(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate)
                 .before(AssetEventSystems),
         )
         .add_systems(

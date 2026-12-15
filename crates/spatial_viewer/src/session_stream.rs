@@ -815,10 +815,12 @@ impl SessionStreamTask {
         let budget_bytes = loading.total_texture_budget_bytes();
         let atlas_vram = base_atlas.map_or(0, BaseBillboardAtlas::allocated_vram_bytes);
         let retiring_vram = base_bridge.map_or(0, BaseAtlasRenderBridge::retiring_vram_bytes);
+        let staging_vram = base_bridge.map_or(0, BaseAtlasRenderBridge::staging_ring_bytes);
         let committed_vram = loading
             .committed_texture_bytes()
             .saturating_add(atlas_vram)
-            .saturating_add(retiring_vram);
+            .saturating_add(retiring_vram)
+            .saturating_add(staging_vram);
         let gpu_released = base_bridge.is_none_or(|bridge| !bridge.has_pending_gpu_release());
         let vram_within_target = committed_vram <= budget_bytes && gpu_released;
         self.yielded =
@@ -1775,6 +1777,7 @@ pub(crate) fn apply_session_gpu_policy(
     mut loading: ResMut<ImageLoadingState>,
     mut base_loader: Option<ResMut<BaseTileLoader>>,
     mut mid_loader: Option<ResMut<MidTileLoader>>,
+    mut base_bridge: Option<ResMut<crate::base_atlas::BaseAtlasRenderBridge>>,
     mut tiers: ResMut<crate::tier_classifier::BillboardTierStore>,
     base_atlas: Option<Res<crate::base_atlas::BaseBillboardAtlas>>,
     scene: Option<Res<ExplorerScene>>,
@@ -1793,6 +1796,18 @@ pub(crate) fn apply_session_gpu_policy(
     let was_paused = loading.uploads_paused();
     loading.set_session_gpu_policy_constrained(budget, yielding, constrained);
     let is_paused = loading.uploads_paused();
+    if is_paused {
+        if let Some(bridge) = base_bridge.as_deref_mut() {
+            // Release any retained atlas staging ring immediately on GPU yield
+            // (including same-budget manual or server yields where
+            // `enforce_total_budget` sees no budget decrease).
+            if (!was_paused || bridge.staging_ring_bytes() > 0)
+                && !bridge.has_pending_staging_release()
+            {
+                bridge.queue_staging_release();
+            }
+        }
+    }
     if is_paused && !was_paused {
         if let Some(loader) = base_loader.as_deref_mut() {
             loader.cancel_workers_keep_pending(&mut tiers);

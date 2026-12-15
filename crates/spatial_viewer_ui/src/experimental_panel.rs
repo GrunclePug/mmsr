@@ -14,8 +14,9 @@ use crate::menu_style::{
     spawn_toggle_row, spawn_tray, KeyRow, MenuInk, MenuText, PANEL_GAP,
 };
 use crate::{
-    set_button_color, set_disabled_switch, ButtonInteractionQuery, PauseMenuState, PauseScreen,
-    UiButtonColorQuery, UiTextQuery, ViewerNotices, ViewerUiButton, ViewerUiPanel, ViewerUiText,
+    set_button_color, set_disabled_switch, set_text_if_neq, ButtonInteractionQuery, PauseMenuState,
+    PauseScreen, UiButtonColorQuery, UiTextQuery, ViewerNotices, ViewerUiButton, ViewerUiPanel,
+    ViewerUiText,
 };
 
 const DIMMED_ALPHA: f32 = 0.35;
@@ -857,18 +858,51 @@ pub fn handle_experimental_buttons(
     }
 }
 
-pub fn update_experimental_text(settings: Res<ExperimentalSettings>, mut text_query: UiTextQuery) {
-    let mark = |checked: bool| if checked { "X" } else { "" }.to_owned();
+pub fn update_experimental_text(
+    settings: Res<ExperimentalSettings>,
+    pause_menu: Option<Res<PauseMenuState>>,
+    added: Query<(), Added<ViewerUiText>>,
+    mut initialized: Local<bool>,
+    mut was_open: Local<bool>,
+    mut text_query: UiTextQuery,
+) {
+    let open = pause_menu
+        .as_deref()
+        .is_none_or(|menu| menu.paused && menu.screen == PauseScreen::Experimental);
+    if !open {
+        *was_open = false;
+        return;
+    }
+    let just_opened = !*was_open;
+    if *initialized && !just_opened && !settings.is_changed() && added.is_empty() {
+        return;
+    }
+    *initialized = true;
+    *was_open = true;
+
+    let mark = |checked: bool| if checked { "X" } else { "" };
     for (mut text, text_kind) in &mut text_query {
         match *text_kind {
-            ViewerUiText::ExperimentalSplatsMark => **text = mark(settings.splats_active()),
-            ViewerUiText::ExperimentalSplatStatus => **text = settings.splat_status_summary(),
-            ViewerUiText::ExperimentalSplatTuning => **text = settings.splat_tuning_summary(),
-            ViewerUiText::ExperimentalSplatJitterMark => **text = mark(settings.splat_jitter),
-            ViewerUiText::ExperimentalDlssStatus => **text = settings.dlss_status_summary(),
-            ViewerUiText::ExperimentalHdrMark => **text = mark(settings.hdr),
+            ViewerUiText::ExperimentalSplatsMark => {
+                set_text_if_neq(&mut text, mark(settings.splats_active()));
+            }
+            ViewerUiText::ExperimentalSplatStatus => {
+                set_text_if_neq(&mut text, settings.splat_status_summary());
+            }
+            ViewerUiText::ExperimentalSplatTuning => {
+                set_text_if_neq(&mut text, settings.splat_tuning_summary());
+            }
+            ViewerUiText::ExperimentalSplatJitterMark => {
+                set_text_if_neq(&mut text, mark(settings.splat_jitter));
+            }
+            ViewerUiText::ExperimentalDlssStatus => {
+                set_text_if_neq(&mut text, settings.dlss_status_summary());
+            }
+            ViewerUiText::ExperimentalHdrMark => {
+                set_text_if_neq(&mut text, mark(settings.hdr));
+            }
             ViewerUiText::ExperimentalTonemappingLabel => {
-                **text = settings.tonemapping_button_label();
+                set_text_if_neq(&mut text, settings.tonemapping_button_label());
             }
             _ => {}
         }
@@ -904,19 +938,37 @@ pub fn scroll_experimental_screen(
         return;
     };
     if !pause_menu.paused || pause_menu.screen != PauseScreen::Experimental {
-        scroll.y = 0.0;
+        if scroll.y != 0.0 {
+            scroll.y = 0.0;
+        }
         return;
     }
     let scale = viewport.inverse_scale_factor();
     let max_scroll = ((content.size().y - viewport.size().y) * scale).max(0.0);
-    scroll.y = (scroll.y - pixels).clamp(0.0, max_scroll);
+    let next_y = (scroll.y - pixels).clamp(0.0, max_scroll);
+    if scroll.y != next_y {
+        scroll.y = next_y;
+    }
 }
 
+type AddedExperimentalButtons<'w, 's> =
+    Query<'w, 's, (), Or<(Added<ViewerUiButton>, Added<DimmedWhileSplatsOff>)>>;
+
+#[allow(clippy::too_many_arguments)]
 pub fn update_experimental_button_colors(
     settings: Res<ExperimentalSettings>,
+    changed_interactions: Query<(), (With<ViewerUiButton>, Changed<Interaction>)>,
+    added: AddedExperimentalButtons,
+    mut initialized: Local<bool>,
     mut button_query: UiButtonColorQuery,
     mut dimmed_texts: Query<&mut TextColor, With<DimmedWhileSplatsOff>>,
 ) {
+    if *initialized && !settings.is_changed() && changed_interactions.is_empty() && added.is_empty()
+    {
+        return;
+    }
+    *initialized = true;
+
     let splats_available = settings.splats_available();
     let splats_on = settings.splats_active();
     let dlss_available = settings.dlss_available();

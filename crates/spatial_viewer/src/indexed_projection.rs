@@ -376,7 +376,7 @@ mod tests {
                 let mut next = point(id);
                 next.position = [round as f32, id as f32, 0.0];
                 next.mutable_position = true;
-                if pseudo_random(&mut seed) % 3 == 0 {
+                if pseudo_random(&mut seed).is_multiple_of(3) {
                     next.caps = vec![(pseudo_random(&mut seed) % 5) as u16];
                 }
                 upserts.push(next);

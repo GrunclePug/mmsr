@@ -880,26 +880,34 @@ pub fn handle_selection_and_drag(
     mut stores: SelectionDragStores,
     mut queries: SelectionDragQueries,
 ) {
-    let selection = &mut *selection;
     if pause_menu.paused {
         mouse_motion.clear();
         mouse_wheel.clear();
-        selection.press = None;
-        selection_box.rect = None;
+        if selection.press.is_some() {
+            selection.press = None;
+        }
+        if selection_box.rect.is_some() {
+            selection_box.rect = None;
+        }
         return;
     }
 
-    // Release first: a click settles the selection (see `ClickRelease`),
-    // a finished free drag optionally snaps the dropped items to the
-    // layout grid, and any move publishes the new positions to the
-    // teleport targets. An axis drag already stepped on the grid live.
+    // Fast path when idle: avoid mutably dereferencing `SelectionState` on
+    // every frame when Select is not held and no press is active.
     if !input.pressed(Action::Select) {
+        if selection.press.is_none() {
+            mouse_motion.clear();
+            return;
+        }
+        let selection = &mut *selection;
         if let Some(press) = selection.press.take() {
             if let PressKind::Box {
                 extend, dragging, ..
             } = press.kind
             {
-                selection_box.rect = None;
+                if selection_box.rect.is_some() {
+                    selection_box.rect = None;
+                }
                 if !dragging {
                     selection.press_empty(extend);
                 }
@@ -973,6 +981,8 @@ pub fn handle_selection_and_drag(
         mouse_motion.clear();
         return;
     }
+
+    let selection = &mut *selection;
 
     if input.just_pressed(Action::Select) {
         mouse_motion.clear();

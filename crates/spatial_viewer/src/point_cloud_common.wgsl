@@ -1,7 +1,7 @@
-// Shared minimum screen-space footprint calculation for point-cloud marker
-// cubes, imported by both `point_cloud.wgsl` and `point_cloud_prepass.wgsl` so
-// the forward pass and depth/motion-vector prepasses stay mathematically
-// identical.
+// Shared minimum screen-space footprint calculation and GPU point-state layout
+// for point-cloud marker cubes, imported by both `point_cloud.wgsl` and
+// `point_cloud_prepass.wgsl` so the forward pass and depth/motion-vector
+// prepasses stay mathematically identical.
 
 #define_import_path spatial_viewer::point_cloud_common
 
@@ -13,6 +13,40 @@ const MIN_SCREEN_PX: f32 = 2.0;
 const MAX_EXPANSION_SCALE: f32 = 256.0;
 const FACE_FADE_LOW_PX: f32 = 1.75;
 const FACE_FADE_HIGH_PX: f32 = 4.0;
+
+// Clip-space coordinate outside the view frustum used to discard hidden,
+// sliced, or withheld point-cloud cubes with zero fragments and no NaNs.
+const POINT_CLIP_COLLAPSE: vec4<f32> = vec4<f32>(0.0, 0.0, 2.0, 1.0);
+
+struct GpuPointState {
+    // xyz = center in local chunk space, w = edge length (> 0 visible, <= 0 hidden).
+    center_and_size: vec4<f32>,
+    // Previous frame center/size for exact motion-vector prepass.
+    prev_center_and_size: vec4<f32>,
+    // Linear RGBA marker color.
+    color: vec4<f32>,
+};
+
+struct PointSlotLookup {
+    valid: bool,
+    slot: u32,
+};
+
+struct ExpandedPointVertex {
+    world_pos: vec3<f32>,
+    projected_px: f32,
+};
+
+fn decode_point_slot(slot_encoded: f32, point_count: u32) -> PointSlotLookup {
+    if slot_encoded < 0.0 {
+        return PointSlotLookup(false, 0u);
+    }
+    let slot = u32(slot_encoded + 0.5);
+    if slot >= point_count {
+        return PointSlotLookup(false, 0u);
+    }
+    return PointSlotLookup(true, slot);
+}
 
 // Returns `(expansion_scale, unexpanded_projected_px)` in main-pass render
 // pixels for a cube centered at `center_world` with edge length `point_size`.
@@ -37,4 +71,25 @@ fn compute_expansion(
     );
     let scale = select(1.0, clamp(depth_capped, 1.0, MAX_EXPANSION_SCALE), in_front);
     return vec2<f32>(scale, projected_px);
+}
+
+fn expand_point_vertex(
+    center_world: vec3<f32>,
+    world_offset: vec3<f32>,
+    point_size: f32,
+    clip_from_world: mat4x4<f32>,
+    clip_from_view: mat4x4<f32>,
+    main_pass_viewport_height: f32,
+) -> ExpandedPointVertex {
+    let expansion = compute_expansion(
+        center_world,
+        point_size,
+        clip_from_world,
+        clip_from_view,
+        main_pass_viewport_height,
+    );
+    return ExpandedPointVertex(
+        center_world + world_offset * expansion.x,
+        expansion.y,
+    );
 }

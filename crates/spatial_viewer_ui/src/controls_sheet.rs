@@ -763,8 +763,21 @@ fn warnings_text(
 pub fn update_controls_sheet_colors(
     bindings: Res<ControlBindings>,
     editor: Res<BindingEditor>,
+    changed_interactions: Query<(), (With<ControlsSheetButton>, Changed<Interaction>)>,
+    added: Query<(), Added<ControlsSheetButton>>,
+    mut initialized: Local<bool>,
     mut buttons: Query<(&ControlsSheetButton, &Interaction, ButtonFace), With<Button>>,
 ) {
+    if *initialized
+        && !bindings.is_changed()
+        && !editor.is_changed()
+        && changed_interactions.is_empty()
+        && added.is_empty()
+    {
+        return;
+    }
+    *initialized = true;
+
     for (button, interaction, color) in &mut buttons {
         let (available, active) = match *button {
             ControlsSheetButton::Slot(slot) => (true, editor.capturing() == Some(slot)),

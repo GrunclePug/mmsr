@@ -17,9 +17,10 @@ use std::{
     collections::{HashMap, HashSet},
     hash::{Hash, Hasher},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering},
         Arc, Mutex,
     },
+    time::{Duration, Instant},
 };
 
 use bevy::{
@@ -102,6 +103,12 @@ const MID_GROWTH_LAYER_STEPS: &[u32] = &[4, 8, 16, 24, 32, 40, 48];
 /// at 10.7 KiB/tile — hydrates 9k cached tiles in ~0.6s at 60Hz / ~0.15s at
 /// 240Hz without spiking frame staging bandwidth).
 pub const BASE_ATLAS_MAX_UPLOADS_PER_FRAME: usize = 256;
+/// Idle duration before freeing the reusable GPU tile staging ring (replaces a
+/// 60-frame counter that freed staging after 250 ms at 240Hz).
+const STAGING_RING_IDLE_RETENTION: Duration = Duration::from_secs(10);
+/// Hard byte ceiling on retained GPU staging-ring buffers between upload bursts
+/// so transient spikes never hold >32 MiB indefinitely.
+const STAGING_RING_MAX_RETAINED_BYTES: u64 = 32 * 1024 * 1024;
 
 pub const BASE_FLAG_HAS_TILE: u32 = 1 << 0;
 pub const BASE_FLAG_HIDDEN_BY_HERO: u32 = 1 << 1;
@@ -581,6 +588,7 @@ struct AtlasGpuAck {
     has_render_app: Arc<AtomicBool>,
     applied_gen: Arc<AtomicU64>,
     retiring_allocs: Arc<Mutex<Vec<(u64, usize)>>>,
+    staging_ring_bytes: Arc<AtomicUsize>,
 }
 
 /// Main-world bridge holding reserved render handles and queued GPU operations
@@ -602,6 +610,7 @@ pub struct BaseAtlasRenderBridge {
     pending_mid_atlas_alloc: Option<AtlasAllocCommand>,
     pending_mid_atlas_release: bool,
     pending_mid_tile_uploads: Vec<GpuTileUpload>,
+    pending_staging_release: bool,
     pending_instance_capacity: Option<u32>,
     pending_instance_patches: Vec<GpuInstancePatch>,
     issued_gpu_gen: u64,
@@ -620,6 +629,7 @@ impl BaseAtlasRenderBridge {
         self.pending_atlas_alloc = None;
         self.pending_tile_uploads.clear();
         self.pending_atlas_release = true;
+        self.pending_staging_release = true;
         self.note_gpu_transition(retiring_bytes, true);
     }
 
@@ -636,7 +646,17 @@ impl BaseAtlasRenderBridge {
         self.pending_mid_atlas_alloc = None;
         self.pending_mid_tile_uploads.clear();
         self.pending_mid_atlas_release = true;
+        self.pending_staging_release = true;
         self.note_gpu_transition(retiring_bytes, true);
+    }
+
+    pub fn queue_staging_release(&mut self) {
+        self.pending_staging_release = true;
+        self.note_gpu_transition(0, true);
+    }
+
+    pub fn has_pending_staging_release(&self) -> bool {
+        self.pending_staging_release
     }
 
     fn note_gpu_transition(&mut self, retiring_bytes: usize, is_release: bool) {
@@ -658,6 +678,17 @@ impl BaseAtlasRenderBridge {
             return false;
         }
         self.gpu_ack.applied_gen.load(AtomicOrdering::Acquire) < self.issued_release_gen
+    }
+
+    /// Retained GPU staging-ring buffer bytes currently live in `RenderApp`
+    /// (`0` in headless tests without `RenderApp` or after yield/idle free).
+    pub fn staging_ring_bytes(&self) -> usize {
+        if !self.gpu_ack.has_render_app.load(AtomicOrdering::Acquire) {
+            return 0;
+        }
+        self.gpu_ack
+            .staging_ring_bytes
+            .load(AtomicOrdering::Acquire)
     }
 
     /// Bytes of previously allocated atlas `Texture2DArray` memory still
@@ -688,7 +719,38 @@ impl BaseAtlasRenderBridge {
     }
 
     #[cfg(test)]
+    pub(crate) fn simulate_staging_ring_bytes_for_test(&self, bytes: usize) {
+        self.gpu_ack
+            .has_render_app
+            .store(true, AtomicOrdering::Release);
+        self.gpu_ack
+            .staging_ring_bytes
+            .store(bytes, AtomicOrdering::Release);
+    }
+
+    #[cfg(test)]
     pub(crate) fn simulate_render_app_ack_for_test(&self) {
+        self.gpu_ack
+            .staging_ring_bytes
+            .store(0, AtomicOrdering::Release);
+        self.gpu_ack
+            .applied_gen
+            .store(self.issued_gpu_gen, AtomicOrdering::Release);
+        if let Ok(mut list) = self.gpu_ack.retiring_allocs.lock() {
+            list.retain(|&(gen, _)| gen > self.issued_gpu_gen);
+        }
+    }
+
+    /// Simulates one `RenderApp` extract+prepare pass: drops retained staging
+    /// bytes ONLY if `pending_staging_release` was actually queued by main-world
+    /// systems, then advances `applied_gen`.
+    #[cfg(test)]
+    pub(crate) fn simulate_render_app_step_for_test(&mut self) {
+        if std::mem::take(&mut self.pending_staging_release) {
+            self.gpu_ack
+                .staging_ring_bytes
+                .store(0, AtomicOrdering::Release);
+        }
         self.gpu_ack
             .applied_gen
             .store(self.issued_gpu_gen, AtomicOrdering::Release);
@@ -712,6 +774,7 @@ struct ExtractedBaseAtlasCommands {
     mid_atlas_alloc: Option<AtlasAllocCommand>,
     mid_atlas_release: bool,
     mid_tile_uploads: Vec<GpuTileUpload>,
+    staging_release: bool,
     instance_capacity: Option<u32>,
     instance_patches: Vec<GpuInstancePatch>,
     gpu_gen: u64,
@@ -735,7 +798,35 @@ struct BaseAtlasGpuState {
     staging_ring: [Option<(Buffer, u64)>; 2],
     staging_ring_cursor: usize,
     staging_bytes: Vec<u8>,
-    idle_upload_frames: u32,
+    idle_since: Option<Instant>,
+}
+
+impl BaseAtlasGpuState {
+    fn staging_ring_total_bytes(&self) -> u64 {
+        self.staging_ring
+            .iter()
+            .filter_map(|slot| slot.as_ref().map(|(_, cap)| *cap))
+            .sum()
+    }
+
+    fn clear_staging(&mut self) {
+        self.staging_ring = [None, None];
+        self.staging_bytes = Vec::new();
+        self.idle_since = None;
+    }
+
+    fn enforce_staging_cap(&mut self, recently_used_slot: usize) {
+        if self.staging_ring_total_bytes() <= STAGING_RING_MAX_RETAINED_BYTES {
+            return;
+        }
+        // Drop the other slot first to keep the most recently used buffer if it fits.
+        let other = (recently_used_slot + 1) % self.staging_ring.len();
+        self.staging_ring[other] = None;
+        if self.staging_ring_total_bytes() > STAGING_RING_MAX_RETAINED_BYTES {
+            self.staging_ring[recently_used_slot] = None;
+            self.staging_bytes = Vec::new();
+        }
+    }
 }
 
 /// Registers the instanced dual-tier (Base + Mid) billboard shaders, material,
@@ -803,6 +894,7 @@ fn extract_base_atlas_commands(
     extracted
         .mid_tile_uploads
         .append(&mut bridge.pending_mid_tile_uploads);
+    extracted.staging_release = std::mem::take(&mut bridge.pending_staging_release);
     extracted.instance_capacity = bridge.pending_instance_capacity.take();
     extracted.instance_patches.clear();
     extracted
@@ -1215,14 +1307,18 @@ fn prepare_base_atlas_gpu(
         &mut shared_encoder,
     );
 
-    if released_any && extracted.tile_uploads.is_empty() && extracted.mid_tile_uploads.is_empty() {
-        gpu_state.staging_ring = [None, None];
-        gpu_state.staging_bytes = Vec::new();
-        gpu_state.idle_upload_frames = 0;
+    let free_staging_after_submit = released_any || extracted.staging_release;
+    let mut used_staging_slot: Option<usize> = None;
+
+    if free_staging_after_submit
+        && extracted.tile_uploads.is_empty()
+        && extracted.mid_tile_uploads.is_empty()
+    {
+        gpu_state.clear_staging();
     }
 
     if !extracted.tile_uploads.is_empty() || !extracted.mid_tile_uploads.is_empty() {
-        gpu_state.idle_upload_frames = 0;
+        gpu_state.idle_since = None;
         let base_est = extracted.tile_uploads.len()
             * if gpu_state.base.allocated_format == Some(AtlasTileFormat::Bc1) {
                 16 * 1024
@@ -1278,6 +1374,7 @@ fn prepare_base_atlas_gpu(
             let needed = gpu_state.staging_bytes.len() as u64;
             let slot = gpu_state.staging_ring_cursor % gpu_state.staging_ring.len();
             gpu_state.staging_ring_cursor = gpu_state.staging_ring_cursor.wrapping_add(1);
+            used_staging_slot = Some(slot);
             let need_realloc = gpu_state.staging_ring[slot]
                 .as_ref()
                 .is_none_or(|(_, cap)| *cap < needed);
@@ -1335,11 +1432,9 @@ fn prepare_base_atlas_gpu(
     } else if gpu_state.staging_ring.iter().any(Option::is_some)
         || !gpu_state.staging_bytes.is_empty()
     {
-        gpu_state.idle_upload_frames = gpu_state.idle_upload_frames.saturating_add(1);
-        if gpu_state.idle_upload_frames >= 60 {
-            gpu_state.staging_ring = [None, None];
-            gpu_state.staging_bytes = Vec::new();
-            gpu_state.idle_upload_frames = 0;
+        let idle_since = *gpu_state.idle_since.get_or_insert_with(Instant::now);
+        if idle_since.elapsed() >= STAGING_RING_IDLE_RETENTION {
+            gpu_state.clear_staging();
         }
     }
 
@@ -1399,6 +1494,12 @@ fn prepare_base_atlas_gpu(
         render_queue.submit([encoder.finish()]);
     }
 
+    if free_staging_after_submit {
+        gpu_state.clear_staging();
+    } else if let Some(slot) = used_staging_slot {
+        gpu_state.enforce_staging_cap(slot);
+    }
+
     if !extracted.instance_patches.is_empty() {
         if let Some(gpu_buf) = gpu_buffers.get(instances_id) {
             let cap = gpu_state.allocated_instances;
@@ -1419,6 +1520,10 @@ fn prepare_base_atlas_gpu(
     }
 
     if let Some(ack) = extracted.gpu_ack.as_ref() {
+        ack.staging_ring_bytes.store(
+            gpu_state.staging_ring_total_bytes().min(usize::MAX as u64) as usize,
+            AtomicOrdering::Release,
+        );
         ack.applied_gen
             .store(extracted.gpu_gen, AtomicOrdering::Release);
         if let Ok(mut list) = ack.retiring_allocs.lock() {
@@ -1451,7 +1556,7 @@ pub fn spawn_atlas_pipeline_warmup(
             Mesh3d(mesh.clone()),
             MeshMaterial3d(opaque_mat),
             Transform::IDENTITY,
-            Visibility::Inherited,
+            Visibility::Visible,
             NoFrustumCulling,
             NotShadowCaster,
             Name::new("atlas opaque pipeline warmup"),
@@ -1462,7 +1567,7 @@ pub fn spawn_atlas_pipeline_warmup(
             Mesh3d(mesh),
             MeshMaterial3d(masked_mat),
             Transform::IDENTITY,
-            Visibility::Inherited,
+            Visibility::Visible,
             NoFrustumCulling,
             NotShadowCaster,
             Name::new("atlas masked pipeline warmup"),
@@ -1606,6 +1711,11 @@ pub struct BaseBillboardAtlas {
 
     // --- Static spatial chunks ---
     chunks: Vec<BaseChunk>,
+    /// Mirrors `HeroSurfaceReadinessBridge::atlas_pipeline_ready()`. While
+    /// `false`, live `BaseAtlasChunkEntity` entities stay `Visibility::Hidden`
+    /// so live atlas tiles never draw over still-visible `PointCloud` cubes
+    /// during initial warm-up or after a pipeline-generation reset.
+    pipeline_ready: bool,
     /// Previous frame camera state for motion-vector prepass consistency.
     prev_camera: Option<(Vec3, Vec3, Vec3, f32, f32)>,
 }
@@ -1652,12 +1762,47 @@ impl Default for BaseBillboardAtlas {
             dirty_slots: Vec::new(),
             dirty_bits: Vec::new(),
             chunks: Vec::new(),
+            pipeline_ready: true,
             prev_camera: None,
         }
     }
 }
 
 impl BaseBillboardAtlas {
+    pub fn set_pipeline_ready_flag(&mut self, ready: bool) {
+        self.pipeline_ready = ready;
+    }
+
+    /// Keeps live `BaseAtlasChunkEntity` visibility atomically aligned with
+    /// `atlas_pipeline_ready`: hidden while pipelines warm up or recompile
+    /// (warm-up sentinel entities lack `BaseAtlasChunkEntity` and remain
+    /// `Visibility::Visible`), and revealed on the exact frame `PointCloud`
+    /// hides atlas-covered markers.
+    pub fn sync_chunk_visibility_for_pipeline(
+        &mut self,
+        ready: bool,
+        chunk_vis: &mut Query<&mut Visibility, With<BaseAtlasChunkEntity>>,
+    ) {
+        self.pipeline_ready = ready;
+        for chunk in &self.chunks {
+            let opaque_vis = if ready {
+                Visibility::Visible
+            } else {
+                Visibility::Hidden
+            };
+            if let Ok(mut vis) = chunk_vis.get_mut(chunk.opaque_entity) {
+                vis.set_if_neq(opaque_vis);
+            }
+            let masked_vis = if ready && chunk.alpha_tiled_count > 0 {
+                Visibility::Visible
+            } else {
+                Visibility::Hidden
+            };
+            if let Ok(mut vis) = chunk_vis.get_mut(chunk.masked_entity) {
+                vis.set_if_neq(masked_vis);
+            }
+        }
+    }
     pub fn configure_device(&mut self, encoding: BillboardTextureEncoding, max_array_layers: u32) {
         self.use_bc1 = encoding.format == BillboardTextureFormat::Bc7;
         self.mid_use_bc7 = encoding.format == BillboardTextureFormat::Bc7;
@@ -2128,10 +2273,10 @@ impl BaseBillboardAtlas {
         let chunk_idx = self.chunk_of_slot[slot_idx] as usize;
         if now_alpha {
             self.chunks[chunk_idx].alpha_tiled_count += 1;
-            if self.chunks[chunk_idx].alpha_tiled_count == 1 {
+            if self.chunks[chunk_idx].alpha_tiled_count == 1 && self.pipeline_ready {
                 if let Some(vis_q) = chunk_vis.as_deref_mut() {
                     if let Ok(mut vis) = vis_q.get_mut(self.chunks[chunk_idx].masked_entity) {
-                        *vis = Visibility::Inherited;
+                        vis.set_if_neq(Visibility::Visible);
                     }
                 }
             }
@@ -2141,7 +2286,7 @@ impl BaseBillboardAtlas {
             if self.chunks[chunk_idx].alpha_tiled_count == 0 {
                 if let Some(vis_q) = chunk_vis.as_deref_mut() {
                     if let Ok(mut vis) = vis_q.get_mut(self.chunks[chunk_idx].masked_entity) {
-                        *vis = Visibility::Hidden;
+                        vis.set_if_neq(Visibility::Hidden);
                     }
                 }
             }
@@ -2693,7 +2838,11 @@ impl BaseBillboardAtlas {
                     Mesh3d(mesh.clone()),
                     MeshMaterial3d(opaque_mat.clone()),
                     Transform::IDENTITY,
-                    Visibility::Inherited,
+                    if self.pipeline_ready {
+                        Visibility::Visible
+                    } else {
+                        Visibility::Hidden
+                    },
                     aabb,
                     NoAutoAabb,
                     NotShadowCaster,
@@ -2706,8 +2855,8 @@ impl BaseBillboardAtlas {
                     Mesh3d(mesh.clone()),
                     MeshMaterial3d(masked_mat.clone()),
                     Transform::IDENTITY,
-                    if alpha_tiled_count > 0 {
-                        Visibility::Inherited
+                    if self.pipeline_ready && alpha_tiled_count > 0 {
+                        Visibility::Visible
                     } else {
                         Visibility::Hidden
                     },
@@ -3399,12 +3548,19 @@ impl BaseBillboardAtlas {
                 }
             }
         }
+        let budget_shrunk = total_budget_bytes == 0
+            || self
+                .last_applied_budget_bytes
+                .is_some_and(|prev| total_budget_bytes < prev);
         let budget_or_cap_changed = self.last_applied_budget_bytes != Some(total_budget_bytes)
             || self.last_applied_hero_side_cap != effective_hero_side_cap;
         self.pending_budget_change = None;
         self.last_applied_budget_bytes = Some(total_budget_bytes);
         self.last_applied_hero_side_cap = effective_hero_side_cap;
         self.last_applied_was_override = immediate_override;
+        if budget_shrunk && bridge.staging_ring_bytes() > 0 {
+            bridge.queue_staging_release();
+        }
         // Preserve `mid_growth_pending_bytes` across no-op frames with an
         // unchanged budget/cap (e.g. steady session ceiling) so Hero honors the
         // growth reservation before Mid retries.

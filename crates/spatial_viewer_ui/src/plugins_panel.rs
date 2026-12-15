@@ -33,9 +33,9 @@ use crate::menu_style::{
 use crate::text_entry::{TextEntry, TextEntryBox, TextEntryTarget};
 use crate::text_field_view::{spawn_text_field_viewport, TextFieldBinding};
 use crate::{
-    display_if, set_button_color, set_disabled_button_color, set_disabled_switch,
-    ButtonInteractionQuery, PauseMenuState, PauseScreen, Step, UiButtonColorQuery, UiPanelQuery,
-    UiTextQuery, ViewerUiButton, ViewerUiPanel, ViewerUiText,
+    display_if, set_button_color, set_disabled_button_color, set_disabled_switch, set_field,
+    set_text_if_neq, ButtonInteractionQuery, PauseMenuState, PauseScreen, Step, UiButtonColorQuery,
+    UiPanelQuery, UiTextQuery, ViewerUiButton, ViewerUiPanel, ViewerUiText,
 };
 
 /// Plugins shown on each page.
@@ -2624,46 +2624,73 @@ pub fn tick_plugins_panel(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn update_plugins_text(
     panel: Res<PluginsPanel>,
     text_entry: Res<TextEntry>,
+    pause_menu: Option<Res<PauseMenuState>>,
+    added: Query<(), Added<ViewerUiText>>,
+    mut initialized: Local<bool>,
+    mut was_open: Local<bool>,
     mut text_query: UiTextQuery,
 ) {
+    let open = pause_menu
+        .as_deref()
+        .is_none_or(|menu| menu.paused && menu.screen == PauseScreen::Plugins);
+    if !open {
+        *was_open = false;
+        return;
+    }
+    let just_opened = !*was_open;
+    let changed = panel.is_changed() || text_entry.is_changed();
+    if *initialized && !just_opened && !changed && added.is_empty() {
+        return;
+    }
+    *initialized = true;
+    *was_open = true;
+
     let config = panel.open_config();
     for (mut text, kind) in &mut text_query {
         match *kind {
-            ViewerUiText::PluginsStatus => **text = panel.status_line(),
+            ViewerUiText::PluginsStatus => set_text_if_neq(&mut text, panel.status_line()),
             ViewerUiText::PluginsPageLabel => {
-                **text = format!("{} / {}", panel.page + 1, panel.page_count())
+                set_text_if_neq(
+                    &mut text,
+                    format!("{} / {}", panel.page + 1, panel.page_count()),
+                );
             }
             ViewerUiText::PluginRowTitle(index) => {
-                **text = panel
+                let value = panel
                     .plugin_at(index)
                     .map(|plugin| truncated(&format!("{}  v{}", plugin.name, plugin.version), 60))
                     .unwrap_or_default();
+                set_text_if_neq(&mut text, value);
             }
             ViewerUiText::PluginRowBadges(index) => {
-                **text = panel.plugin_at(index).map(badges).unwrap_or_default();
+                let value = panel.plugin_at(index).map(badges).unwrap_or_default();
+                set_text_if_neq(&mut text, value);
             }
             ViewerUiText::PluginRowDetail(index) => {
-                **text = panel.plugin_at(index).map(detail_line).unwrap_or_default();
+                let value = panel.plugin_at(index).map(detail_line).unwrap_or_default();
+                set_text_if_neq(&mut text, value);
             }
             ViewerUiText::PluginRowStatus(index) => {
-                **text = panel
+                let value = panel
                     .plugin_at(index)
                     .map(|plugin| status_label(plugin.status))
-                    .unwrap_or_default()
-                    .to_owned();
+                    .unwrap_or_default();
+                set_text_if_neq(&mut text, value);
             }
             ViewerUiText::PluginRowViewerModules(index) => {
-                **text = panel
+                let value = panel
                     .plugin_at(index)
                     .map(|plugin| panel.viewer_modules_summary_text(plugin))
                     .unwrap_or_default();
+                set_text_if_neq(&mut text, value);
             }
             ViewerUiText::PluginConfirmText(index) => {
                 let here = |id: &str| panel.plugin_at(index).is_some_and(|plugin| plugin.id == id);
-                **text = panel
+                let value = panel
                     .confirm
                     .as_ref()
                     .filter(|pending| here(&pending.plugin_id))
@@ -2676,83 +2703,97 @@ pub fn update_plugins_text(
                             .map(PendingUninstall::text)
                     })
                     .unwrap_or_default();
+                set_text_if_neq(&mut text, value);
             }
             ViewerUiText::PluginSpecValue => {
-                **text = if let Some(before) = text_entry.before_text(TextEntryTarget::PluginSpec) {
-                    before.to_owned()
-                } else if panel.spec.is_empty() {
-                    "owner/repo, owner/repo//subdir@1.2.0 or path:/abs/dir".to_owned()
-                } else {
-                    panel.spec.clone()
-                };
+                let value =
+                    if let Some(before) = text_entry.before_text(TextEntryTarget::PluginSpec) {
+                        before.to_owned()
+                    } else if panel.spec.is_empty() {
+                        "owner/repo, owner/repo//subdir@1.2.0 or path:/abs/dir".to_owned()
+                    } else {
+                        panel.spec.clone()
+                    };
+                set_text_if_neq(&mut text, value);
             }
             ViewerUiText::PluginRollbackText => {
-                **text = panel
+                let value = panel
                     .rollback
                     .as_ref()
                     .map(PendingRollback::text)
                     .unwrap_or_default();
+                set_text_if_neq(&mut text, value);
             }
             ViewerUiText::PluginPlanSummary => {
-                **text = panel
+                let value = panel
                     .plan
                     .as_ref()
                     .map(PlanReview::summary)
                     .unwrap_or_default();
+                set_text_if_neq(&mut text, value);
             }
             ViewerUiText::PluginPlanDisclosure => {
-                **text = panel
+                let value = panel
                     .plan
                     .as_ref()
                     .map(PlanReview::disclosure)
                     .unwrap_or_default();
+                set_text_if_neq(&mut text, value);
             }
             ViewerUiText::PluginPlanPreflight => {
-                **text = panel
+                let value = panel
                     .plan
                     .as_ref()
                     .map(PlanReview::preflight)
                     .unwrap_or_default();
+                set_text_if_neq(&mut text, value);
             }
             ViewerUiText::PluginPlanLoss => {
-                **text = panel
+                let value = panel
                     .plan
                     .as_ref()
                     .map(PlanReview::loss)
                     .unwrap_or_default();
+                set_text_if_neq(&mut text, value);
             }
             ViewerUiText::PluginPlanMore => {
-                **text = panel
+                let value = panel
                     .plan
                     .as_ref()
                     .map(PlanReview::paging_text)
                     .unwrap_or_default();
+                set_text_if_neq(&mut text, value);
             }
             ViewerUiText::PluginPlanNodeTitle(index) => {
-                **text = plan_node(&panel, index).map(node_title).unwrap_or_default();
+                let value = plan_node(&panel, index).map(node_title).unwrap_or_default();
+                set_text_if_neq(&mut text, value);
             }
             ViewerUiText::PluginPlanNodeMeta(index) => {
-                **text = plan_node(&panel, index).map(node_meta).unwrap_or_default();
+                let value = plan_node(&panel, index).map(node_meta).unwrap_or_default();
+                set_text_if_neq(&mut text, value);
             }
             ViewerUiText::PluginPlanNodePermissions(index) => {
-                **text = plan_node(&panel, index)
+                let value = plan_node(&panel, index)
                     .map(node_permissions)
                     .unwrap_or_default();
+                set_text_if_neq(&mut text, value);
             }
             ViewerUiText::PluginPlanNodeAdded(index) => {
-                **text = plan_node(&panel, index)
+                let value = plan_node(&panel, index)
                     .map(node_added_permissions)
                     .unwrap_or_default();
+                set_text_if_neq(&mut text, value);
             }
             ViewerUiText::PluginInstallText => {
-                **text = panel
+                let value = panel
                     .install
                     .as_ref()
                     .map(InstallProgress::text)
                     .unwrap_or_default();
+                set_text_if_neq(&mut text, value);
             }
             ViewerUiText::PluginDetailTitle => {
-                **text = match &panel.detail {
+                let value = match &panel.detail {
                     Some((id, kind)) => {
                         let name = panel
                             .plugins
@@ -2769,16 +2810,18 @@ pub fn update_plugins_text(
                     }
                     None => String::new(),
                 };
+                set_text_if_neq(&mut text, value);
             }
             ViewerUiText::PluginFieldLabel(index) => {
-                **text = config
+                let value = config
                     .as_ref()
                     .and_then(|(_, fields)| fields.get(index))
-                    .map(|field| field.label.clone())
+                    .map(|field| field.label.as_str())
                     .unwrap_or_default();
+                set_text_if_neq(&mut text, value);
             }
             ViewerUiText::PluginFieldValue(index) => {
-                **text = match &config {
+                let value = match &config {
                     Some((plugin, fields)) => match fields.get(index) {
                         Some(_)
                             if panel.editing_field == Some(index)
@@ -2807,9 +2850,10 @@ pub fn update_plugins_text(
                     },
                     None => String::new(),
                 };
+                set_text_if_neq(&mut text, value);
             }
             ViewerUiText::PluginFieldChoice(index) => {
-                **text = match &config {
+                let value = match &config {
                     Some((plugin, fields)) => match fields.get(index) {
                         Some(field) => match field_form(field) {
                             FieldForm::Choice(ChoiceForm::Checkbox { .. }) => {
@@ -2825,16 +2869,18 @@ pub fn update_plugins_text(
                     },
                     None => String::new(),
                 };
+                set_text_if_neq(&mut text, value);
             }
             ViewerUiText::PluginFieldOption(index, key) => {
-                **text = config
+                let value = config
                     .as_ref()
                     .and_then(|(_, fields)| fields.get(index))
                     .map(|field| truncated(&choice_option_label(field, key), DETAIL_VALUE_CHARS))
                     .unwrap_or_default();
+                set_text_if_neq(&mut text, value);
             }
             ViewerUiText::PluginLogText => {
-                **text = log_text(&panel);
+                set_text_if_neq(&mut text, log_text(&panel));
             }
             _ => {}
         }
@@ -2849,8 +2895,15 @@ fn plan_node(panel: &PluginsPanel, index: usize) -> Option<&PluginInstallPlanNod
 /// Colors each row's status badge by its plugin's status.
 fn style_plugin_status(
     panel: Res<PluginsPanel>,
+    added: Query<(), Added<ViewerUiText>>,
+    mut initialized: Local<bool>,
     mut badges: Query<(&ViewerUiText, &mut MenuText)>,
 ) {
+    if *initialized && !panel.is_changed() && added.is_empty() {
+        return;
+    }
+    *initialized = true;
+
     for (kind, mut ink) in &mut badges {
         if let ViewerUiText::PluginRowStatus(index) = *kind {
             if let Some(plugin) = panel.plugin_at(index) {
@@ -2905,80 +2958,171 @@ fn log_text(panel: &PluginsPanel) -> String {
 pub fn update_plugins_panels(
     pause_menu: Res<PauseMenuState>,
     panel: Res<PluginsPanel>,
+    added: Query<(), Added<ViewerUiPanel>>,
+    mut initialized: Local<bool>,
+    mut was_open: Local<bool>,
     mut panel_query: UiPanelQuery,
 ) {
+    let open = pause_menu.paused && pause_menu.screen == PauseScreen::Plugins;
+    if !open {
+        let needs_hide = !*initialized || *was_open || !added.is_empty();
+        *initialized = true;
+        *was_open = false;
+        if !needs_hide {
+            return;
+        }
+        for (mut node, kind) in &mut panel_query {
+            if matches!(kind, ViewerUiPanel::PausePlugins) {
+                set_field(&mut node, |node| &mut node.display, Display::None);
+            }
+        }
+        return;
+    }
+    let just_opened = !*was_open;
+    if *initialized
+        && !just_opened
+        && !pause_menu.is_changed()
+        && !panel.is_changed()
+        && added.is_empty()
+    {
+        return;
+    }
+    *initialized = true;
+    *was_open = true;
+
     let config = panel.open_config();
     let field_count = config.as_ref().map_or(0, |(_, fields)| fields.len());
     let detail = panel.detail.as_ref().map(|(_, kind)| *kind);
     for (mut node, kind) in &mut panel_query {
         match *kind {
             ViewerUiPanel::PausePlugins => {
-                node.display =
-                    display_if(pause_menu.paused && pause_menu.screen == PauseScreen::Plugins);
+                set_field(&mut node, |node| &mut node.display, Display::Flex);
             }
             ViewerUiPanel::PluginRow(index) => {
-                node.display = display_if(panel.plugin_at(index).is_some());
-            }
-            ViewerUiPanel::PluginRowViewerModules(index) => {
-                node.display = display_if(
-                    panel
-                        .plugin_at(index)
-                        .is_some_and(|plugin| !plugin.viewer_modules.is_empty()),
+                set_field(
+                    &mut node,
+                    |node| &mut node.display,
+                    display_if(panel.plugin_at(index).is_some()),
                 );
             }
-            ViewerUiPanel::PluginsPager => node.display = display_if(panel.page_count() > 1),
+            ViewerUiPanel::PluginRowViewerModules(index) => {
+                set_field(
+                    &mut node,
+                    |node| &mut node.display,
+                    display_if(
+                        panel
+                            .plugin_at(index)
+                            .is_some_and(|plugin| !plugin.viewer_modules.is_empty()),
+                    ),
+                );
+            }
+            ViewerUiPanel::PluginsPager => {
+                set_field(
+                    &mut node,
+                    |node| &mut node.display,
+                    display_if(panel.page_count() > 1),
+                );
+            }
             ViewerUiPanel::PluginConfirm(index) => {
                 let here = |id: &str| panel.plugin_at(index).is_some_and(|plugin| plugin.id == id);
-                node.display = display_if(
-                    panel
-                        .confirm
-                        .as_ref()
-                        .is_some_and(|pending| here(&pending.plugin_id))
-                        || panel
-                            .uninstall
+                set_field(
+                    &mut node,
+                    |node| &mut node.display,
+                    display_if(
+                        panel
+                            .confirm
                             .as_ref()
-                            .is_some_and(|pending| here(&pending.plugin_id)),
+                            .is_some_and(|pending| here(&pending.plugin_id))
+                            || panel
+                                .uninstall
+                                .as_ref()
+                                .is_some_and(|pending| here(&pending.plugin_id)),
+                    ),
                 );
             }
             ViewerUiPanel::PluginInstallBar => {
-                node.display = display_if(
-                    panel.connected && panel.support == Support::Supported && panel.loaded,
+                set_field(
+                    &mut node,
+                    |node| &mut node.display,
+                    display_if(
+                        panel.connected && panel.support == Support::Supported && panel.loaded,
+                    ),
                 );
             }
             ViewerUiPanel::PluginRollbackPrompt => {
-                node.display = display_if(panel.rollback.is_some());
+                set_field(
+                    &mut node,
+                    |node| &mut node.display,
+                    display_if(panel.rollback.is_some()),
+                );
             }
-            ViewerUiPanel::PluginPlan => node.display = display_if(panel.plan.is_some()),
+            ViewerUiPanel::PluginPlan => {
+                set_field(
+                    &mut node,
+                    |node| &mut node.display,
+                    display_if(panel.plan.is_some()),
+                );
+            }
             ViewerUiPanel::PluginPlanNode(index) => {
-                node.display = display_if(plan_node(&panel, index).is_some());
+                set_field(
+                    &mut node,
+                    |node| &mut node.display,
+                    display_if(plan_node(&panel, index).is_some()),
+                );
             }
             ViewerUiPanel::PluginPlanPager => {
-                node.display = display_if(
-                    panel
-                        .plan
-                        .as_ref()
-                        .is_some_and(|plan| plan.page_count() > 1),
+                set_field(
+                    &mut node,
+                    |node| &mut node.display,
+                    display_if(
+                        panel
+                            .plan
+                            .as_ref()
+                            .is_some_and(|plan| plan.page_count() > 1),
+                    ),
                 );
             }
             ViewerUiPanel::PluginInstallProgress => {
-                node.display = display_if(panel.install.is_some());
+                set_field(
+                    &mut node,
+                    |node| &mut node.display,
+                    display_if(panel.install.is_some()),
+                );
             }
-            ViewerUiPanel::PluginDetail => node.display = display_if(detail.is_some()),
+            ViewerUiPanel::PluginDetail => {
+                set_field(
+                    &mut node,
+                    |node| &mut node.display,
+                    display_if(detail.is_some()),
+                );
+            }
             ViewerUiPanel::PluginField(index) => {
-                node.display = display_if(index < field_count);
+                set_field(
+                    &mut node,
+                    |node| &mut node.display,
+                    display_if(index < field_count),
+                );
             }
             ViewerUiPanel::PluginFieldPart(index, part) => {
                 let shown = config
                     .as_ref()
                     .and_then(|(_, fields)| fields.get(index).map(field_form))
                     .is_some_and(|form| form.shows(part));
-                node.display = display_if(shown);
+                set_field(&mut node, |node| &mut node.display, display_if(shown));
             }
             ViewerUiPanel::PluginConfigActions => {
-                node.display = display_if(detail == Some(PluginDetail::Config));
+                set_field(
+                    &mut node,
+                    |node| &mut node.display,
+                    display_if(detail == Some(PluginDetail::Config)),
+                );
             }
             ViewerUiPanel::PluginLogs => {
-                node.display = display_if(detail == Some(PluginDetail::Logs));
+                set_field(
+                    &mut node,
+                    |node| &mut node.display,
+                    display_if(detail == Some(PluginDetail::Logs)),
+                );
             }
             _ => {}
         }
@@ -2987,8 +3131,16 @@ pub fn update_plugins_panels(
 
 pub fn update_plugins_button_colors(
     panel: Res<PluginsPanel>,
+    changed_interactions: Query<(), (With<ViewerUiButton>, Changed<Interaction>)>,
+    added: Query<(), Added<ViewerUiButton>>,
+    mut initialized: Local<bool>,
     mut button_query: UiButtonColorQuery,
 ) {
+    if *initialized && !panel.is_changed() && changed_interactions.is_empty() && added.is_empty() {
+        return;
+    }
+    *initialized = true;
+
     let config_open = panel.open_config();
     for (button, interaction, color) in &mut button_query {
         let enabled_when = |plugin_index: usize, applies: fn(&PluginSummary) -> bool| {

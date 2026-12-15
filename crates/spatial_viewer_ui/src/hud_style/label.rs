@@ -103,11 +103,22 @@ pub fn layout_engraved_labels(
     mut commands: Commands,
     theme: Res<HudTheme>,
     fonts: Res<HudFonts>,
+    changed: Query<(), Changed<EngravedLabel>>,
+    mut initialized: Local<bool>,
     mut labels: Query<(Entity, Ref<EngravedLabel>, &mut Node, Option<&Children>)>,
     mut glyphs: Query<(&mut TextFont, &mut TextColor), With<EngravedGlyph>>,
 ) {
+    if *initialized && !theme.is_changed() && !fonts.is_changed() && changed.is_empty() {
+        return;
+    }
+    let first_run = !*initialized;
+    *initialized = true;
+
     let tracking = Val::Px(theme.typography.uppercase_tracking_px);
     for (entity, label, mut node, children) in &mut labels {
+        if !first_run && !label.is_changed() && !theme.is_changed() && !fonts.is_changed() {
+            continue;
+        }
         if node.column_gap != tracking {
             node.column_gap = tracking;
         }
@@ -126,7 +137,7 @@ pub fn layout_engraved_labels(
                     ));
                 }
             });
-        } else if theme.is_changed() || fonts.is_changed() {
+        } else if first_run || theme.is_changed() || fonts.is_changed() {
             let mut restyle = glyphs.iter_many_mut(children.into_iter().flatten());
             while let Some((mut glyph_font, mut glyph_color)) = restyle.fetch_next() {
                 glyph_font.set_if_neq(font.clone());

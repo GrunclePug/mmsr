@@ -187,7 +187,7 @@ use media_settings::{save_media_settings, save_media_settings_on_exit, MediaSett
 use mid_tile_loader::{receive_mid_tiles, sync_atlas_point_cloud_hiding, MidTileLoader};
 use point_cloud::{
     apply_point_cloud_edits, spawn_boundary_walls, update_view_bounds, PointCloud,
-    PointCloudMaterial, PointCloudPlugin, ViewBounds,
+    PointCloudMaterial, PointCloudPlugin, PointCloudRenderBridge, ViewBounds,
 };
 use scores::{
     navigate_scores, sync_score_rims, update_score_point_colors, ScoreMatches, ScoreRimAssets,
@@ -230,6 +230,7 @@ struct TileCacheOverrides {
 struct BaseAtlasSetup<'w> {
     atlas: ResMut<'w, BaseBillboardAtlas>,
     bridge: ResMut<'w, BaseAtlasRenderBridge>,
+    point_cloud_bridge: ResMut<'w, PointCloudRenderBridge>,
     tiers: ResMut<'w, BillboardTierStore>,
     hero_readiness: Option<ResMut<'w, HeroSurfaceReadinessBridge>>,
     materials: ResMut<'w, Assets<BaseBillboardMaterial>>,
@@ -1424,6 +1425,9 @@ fn setup_scene(
             &mut base_setup.bridge,
         );
         hero_readiness.set_atlas_warmup_entities(atlas_opaque, atlas_masked);
+        base_setup
+            .atlas
+            .set_pipeline_ready_flag(hero_readiness.atlas_pipeline_ready());
     }
     commands.insert_resource(BillboardWorldSize(scene.billboard_world_size));
     commands.insert_resource(FolderShellAssets::new(
@@ -1610,7 +1614,9 @@ fn setup_scene(
     cloud.rebuild(
         &mut commands,
         &mut meshes,
+        &base_setup.storage_buffers,
         &mut point_cloud_materials,
+        &mut base_setup.point_cloud_bridge,
         point_cloud_points(&scene.image_points),
         point_size,
     );
@@ -1783,7 +1789,7 @@ fn create_probe_texture() -> Image {
     let mut data = Vec::with_capacity((SIZE * SIZE * 4) as usize);
     for y in 0..SIZE {
         for x in 0..SIZE {
-            let checker = ((x / CELL) + (y / CELL)) % 2 == 0;
+            let checker = ((x / CELL) + (y / CELL)).is_multiple_of(2);
             if checker {
                 data.extend_from_slice(&[255, 0, 255, 255]);
             } else {
@@ -2481,9 +2487,11 @@ fn sync_render_target_presentation(
     let Ok(window) = windows.single() else {
         return;
     };
-    let size = window.resolution.size();
+    let target_scale = window.resolution.size().extend(1.0);
     for mut transform in &mut canvases {
-        transform.scale = size.extend(1.0);
+        if transform.scale != target_scale {
+            transform.scale = target_scale;
+        }
     }
 }
 
@@ -2697,7 +2705,9 @@ fn apply_render_resolution_requests(
     mut camera_query: RenderTargetCameraQuery,
     canvas_query: Query<&MeshMaterial2d<ColorMaterial>, With<RenderedSceneCanvas>>,
 ) {
-    let _resolution_changed = settings.take_resolution_changed();
+    if settings.has_pending_resolution() {
+        let _resolution_changed = settings.take_resolution_changed();
+    }
     let Ok(window) = windows.single() else {
         return;
     };
@@ -2742,6 +2752,9 @@ fn apply_navigation_ui_requests(
     morph: Res<ImageMorph>,
     mut query: Query<(&mut Transform, &mut FlyCamera)>,
 ) {
+    if !navigation.has_navigation_request() {
+        return;
+    }
     let Some(request) = navigation.take_navigation_request() else {
         return;
     };
@@ -2863,10 +2876,19 @@ fn fly_camera_controls(
     } else {
         movement_from_actions(forward, right, up, |action| input.controls.pressed(action))
     };
-    navigation_settings.update_cruise_pressure(movement, camera.velocity, input.time.delta_secs());
+    let next_pressure = navigation_settings.next_cruise_pressure(
+        movement,
+        camera.velocity,
+        input.time.delta_secs(),
+    );
+    if next_pressure != navigation_settings.cruise_pressure {
+        navigation_settings.cruise_pressure = next_pressure;
+    }
     let status = navigation_status(&navigation_settings).with_velocity_multiplier(shift_multiplier);
     let target_speed = status.effective_speed;
-    navigation_settings.status = status;
+    if navigation_settings.status != status {
+        navigation_settings.status = status;
+    }
 
     let target_velocity = if movement.length_squared() > 0.0 {
         movement.normalize() * target_speed
@@ -2953,9 +2975,11 @@ fn manage_right_drag_cursor(
         // Released before the drag threshold: a click, not a look.
         right_clicks.write(WorldRightClick);
     }
-    state.anchor = None;
-    state.accumulated_motion = 0.0;
-    state.dragging = false;
+    if state.anchor.is_some() || state.accumulated_motion != 0.0 || state.dragging {
+        state.anchor = None;
+        state.accumulated_motion = 0.0;
+        state.dragging = false;
+    }
 }
 
 /// The center of the window, in logical pixels.
@@ -3133,6 +3157,9 @@ fn apply_axis_gizmo_requests(
     mut axis_gizmo: ResMut<AxisGizmoState>,
     mut query: Query<(&mut Transform, &mut FlyCamera)>,
 ) {
+    if !axis_gizmo.has_pending_request() {
+        return;
+    }
     let orientation = if let Some(face) = axis_gizmo.take_requested_face() {
         Some((axis_gizmo_view_direction(face), axis_gizmo_up_vector(face)))
     } else {

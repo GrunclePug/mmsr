@@ -59,9 +59,9 @@ use crate::{
     media_decode::{
         billboard_surface_bytes, billboard_surface_to_bevy_image, decode_video_still,
         effective_hero_side_cap, encode_base_tile_from_decoded, encode_billboard_surface,
-        encode_mid_tile_from_decoded, encode_mid_tile_from_dynamic,
-        encode_still_billboard_surface_dynamic, encode_still_billboard_surface_dynamic_ref,
-        open_image_dynamic, BillboardTextureEncoding, BillboardTextureFormat,
+        encode_mid_tile_from_captured_mip, encode_mid_tile_from_decoded,
+        encode_mid_tile_from_dynamic, encode_still_billboard_surface_with_piggybacks,
+        open_image_dynamic, BillboardTextureEncoding, BillboardTextureFormat, CapturedHeroMip,
         DecodedBillboardImage, DecodedImage, EncodedBaseTile, SurfaceEncodeTally,
     },
     mid_tile_loader::{MidTileLoader, MidTileWorkResult},
@@ -1030,6 +1030,10 @@ pub struct ImageLoadingState {
     failed: HashMap<usize, BillboardVisual>,
     completed: CompletedWork<ImageLoadResult>,
     decode_workers: Arc<AtomicUsize>,
+    /// Active post-Hero Mid piggyback tails still running on worker threads
+    /// after Hero completion was pushed to `completed`, so scheduler admission
+    /// and `yield_complete()` never under-count them.
+    piggyback_tail_active: Arc<AtomicUsize>,
     effective_budget_override: Option<usize>,
     gpu_yield: bool,
     budget_draining: bool,
@@ -1363,6 +1367,7 @@ impl ImageLoadingState {
             failed: HashMap::new(),
             completed: CompletedWork::default(),
             decode_workers: Arc::default(),
+            piggyback_tail_active: Arc::default(),
             effective_budget_override: None,
             gpu_yield: false,
             budget_draining: false,
@@ -2342,6 +2347,7 @@ impl ImageLoadingState {
         self.in_flight.is_empty()
             && self.pending_ready.is_empty()
             && self.decode_workers.load(AtomicOrdering::Acquire) == 0
+            && self.piggyback_tail_active.load(AtomicOrdering::Acquire) == 0
             && self.completed.is_empty()
             && !self.cache_over_limit()
     }
@@ -3331,9 +3337,11 @@ pub(crate) fn schedule_tiered_billboard_loads_with_dispatch_3tier(
     let mid_in_flight = mid_loader
         .as_deref()
         .map_or(0, MidTileLoader::in_flight_count);
+    let piggyback_tail = state.piggyback_tail_active.load(AtomicOrdering::Acquire);
     let total_in_flight = state
         .in_flight
         .len()
+        .saturating_add(piggyback_tail)
         .saturating_add(base_in_flight)
         .saturating_add(mid_in_flight);
     let worker_slots = state
@@ -3857,42 +3865,43 @@ pub(crate) fn publish_image_loading_stats(
     let total_atlas_vram = base_atlas_ref.map_or(0, BaseBillboardAtlas::allocated_vram_bytes);
     let base_vram = base_atlas_ref.map_or(0, BaseBillboardAtlas::base_allocated_vram_bytes);
     let mid_vram = base_atlas_ref.map_or(0, BaseBillboardAtlas::mid_allocated_vram_bytes);
-    stats.loaded = state.loaded.len();
-    stats.failed = state.failed.len();
-    stats.in_flight = state.in_flight.len();
-    stats.pending = state.pending.len();
-    stats.schedulable_pending = state.last_schedulable_hero.unwrap_or(state.pending.len());
-    stats.uploaded_textures = state
+    let mut next = *stats;
+    next.loaded = state.loaded.len();
+    next.failed = state.failed.len();
+    next.in_flight = state.in_flight.len();
+    next.pending = state.pending.len();
+    next.schedulable_pending = state.last_schedulable_hero.unwrap_or(state.pending.len());
+    next.uploaded_textures = state
         .last_upload_count
         .saturating_add(base_loader_ref.map_or(0, BaseTileLoader::last_upload_count))
         .saturating_add(mid_loader_ref.map_or(0, MidTileLoader::last_upload_count));
-    stats.uploaded_bytes = state
+    next.uploaded_bytes = state
         .last_upload_bytes
         .saturating_add(base_loader_ref.map_or(0, BaseTileLoader::last_upload_bytes))
         .saturating_add(mid_loader_ref.map_or(0, MidTileLoader::last_upload_bytes));
-    stats.upload_queue = state
+    next.upload_queue = state
         .completed
         .len()
         .saturating_add(state.pending_ready.len());
-    stats.base_tiled = base_atlas_ref.map_or(0, BaseBillboardAtlas::resident_tile_count);
-    stats.base_in_flight = base_loader_ref.map_or(0, BaseTileLoader::in_flight_count);
-    stats.base_busy = base_loader_ref.is_some_and(|loader| !loader.workers_idle());
-    stats.base_vram_bytes = base_vram;
-    stats.mid_tiled = base_atlas_ref.map_or(0, BaseBillboardAtlas::mid_resident_tile_count);
-    stats.mid_in_flight = mid_loader_ref.map_or(0, MidTileLoader::in_flight_count);
-    stats.mid_busy = mid_loader_ref.is_some_and(|loader| !loader.workers_idle());
-    stats.mid_vram_bytes = mid_vram;
-    stats.unique_covered = tiers.as_deref().map_or(
-        stats.loaded.saturating_add(stats.base_tiled),
+    next.base_tiled = base_atlas_ref.map_or(0, BaseBillboardAtlas::resident_tile_count);
+    next.base_in_flight = base_loader_ref.map_or(0, BaseTileLoader::in_flight_count);
+    next.base_busy = base_loader_ref.is_some_and(|loader| !loader.workers_idle());
+    next.base_vram_bytes = base_vram;
+    next.mid_tiled = base_atlas_ref.map_or(0, BaseBillboardAtlas::mid_resident_tile_count);
+    next.mid_in_flight = mid_loader_ref.map_or(0, MidTileLoader::in_flight_count);
+    next.mid_busy = mid_loader_ref.is_some_and(|loader| !loader.workers_idle());
+    next.mid_vram_bytes = mid_vram;
+    next.unique_covered = tiers.as_deref().map_or(
+        next.loaded.saturating_add(next.base_tiled),
         BillboardTierStore::unique_covered_count,
     );
     if let Some(loader) = base_loader_ref {
         let cs = loader.cache_stats();
-        stats.tile_cache_enabled = cs.enabled;
-        stats.tile_cache_demoted = cs.demoted_to_memory_only;
-        stats.tile_cache_entries = cs.entry_count;
-        stats.tile_cache_used_bytes = cs.used_bytes;
-        stats.tile_cache_max_bytes = cs.max_bytes;
+        next.tile_cache_enabled = cs.enabled;
+        next.tile_cache_demoted = cs.demoted_to_memory_only;
+        next.tile_cache_entries = cs.entry_count;
+        next.tile_cache_used_bytes = cs.used_bytes;
+        next.tile_cache_max_bytes = cs.max_bytes;
     }
     let view = CoverageView {
         pose: camera_query.single().ok().copied(),
@@ -3903,32 +3912,32 @@ pub(crate) fn publish_image_loading_stats(
         max_distance: billboard_orientation_max_distance(&navigation),
     };
     cache.update(&state, base_atlas_ref, view);
-    stats.texture_bytes_used = state
+    next.texture_bytes_used = state
         .committed_with_resident_bytes(cache.resident_bytes)
         .saturating_add(total_atlas_vram);
-    stats.texture_budget_bytes = if base_atlas_ref.is_some() {
+    next.texture_budget_bytes = if base_atlas_ref.is_some() {
         state.total_texture_budget_bytes
     } else {
         state.texture_budget_bytes
     };
 
     if let Some(vis) = state.last_visibility {
-        stats.visible_billboards = vis.visible_billboards;
-        stats.visible_textured = vis.visible_textured;
-        stats.visible_mid = vis.visible_mid;
-        stats.visible_hero = vis.visible_hero;
-        stats.perceptual_quality = if vis.perceptual_weight_sum > 0.0 {
+        next.visible_billboards = vis.visible_billboards;
+        next.visible_textured = vis.visible_textured;
+        next.visible_mid = vis.visible_mid;
+        next.visible_hero = vis.visible_hero;
+        next.perceptual_quality = if vis.perceptual_weight_sum > 0.0 {
             (vis.perceptual_quality_sum / vis.perceptual_weight_sum) as f32
         } else {
             1.0
         };
     } else {
         let (visible, textured) = cache.counts;
-        stats.visible_billboards = visible;
-        stats.visible_textured = textured;
-        stats.visible_mid = 0;
-        stats.visible_hero = stats.loaded.min(visible);
-        stats.perceptual_quality = if visible > 0 {
+        next.visible_billboards = visible;
+        next.visible_textured = textured;
+        next.visible_mid = 0;
+        next.visible_hero = next.loaded.min(visible);
+        next.perceptual_quality = if visible > 0 {
             (textured as f32 / visible as f32).clamp(0.0, 1.0)
         } else {
             1.0
@@ -3936,13 +3945,14 @@ pub(crate) fn publish_image_loading_stats(
     }
 
     let tally = &state.encode_tally;
-    stats.encode_opaque_surfaces = tally.opaque_surfaces;
-    stats.encode_mixed_surfaces = tally.mixed_surfaces;
-    stats.encode_opaque_texels = tally.opaque_texels;
-    stats.encode_mixed_texels = tally.mixed_texels;
-    stats.encode_opaque_nanos = tally.opaque_encode_nanos;
-    stats.encode_mixed_nanos = tally.mixed_encode_nanos;
-    stats.cache_churn = state.cache_churn;
+    next.encode_opaque_surfaces = tally.opaque_surfaces;
+    next.encode_mixed_surfaces = tally.mixed_surfaces;
+    next.encode_opaque_texels = tally.opaque_texels;
+    next.encode_mixed_texels = tally.mixed_texels;
+    next.encode_opaque_nanos = tally.opaque_encode_nanos;
+    next.encode_mixed_nanos = tally.mixed_encode_nanos;
+    next.cache_churn = state.cache_churn;
+    stats.set_if_neq(next);
 }
 
 /// Points near enough and in front of the camera to be worth showing, and
@@ -4982,9 +4992,15 @@ pub fn face_billboards_to_camera(
     mut last_snapshot: Local<Option<BillboardFacingSnapshot>>,
 ) {
     if billboard_work_paused(&pause_menu, catalog.as_deref()) {
-        stats.orientation_updated = 0;
-        stats.orientation_checked = 0;
-        stats.orientation_skipped = billboard_query.iter().len();
+        let skipped = billboard_query.iter().len();
+        if stats.orientation_updated != 0
+            || stats.orientation_checked != 0
+            || stats.orientation_skipped != skipped
+        {
+            stats.orientation_updated = 0;
+            stats.orientation_checked = 0;
+            stats.orientation_skipped = skipped;
+        }
         return;
     }
     let Ok(camera_transform) = camera_query.single() else {
@@ -5040,9 +5056,14 @@ pub fn face_billboards_to_camera(
         );
         updated += 1;
     }
-    stats.orientation_updated = updated;
-    stats.orientation_checked = checked;
-    stats.orientation_skipped = skipped;
+    if stats.orientation_updated != updated
+        || stats.orientation_checked != checked
+        || stats.orientation_skipped != skipped
+    {
+        stats.orientation_updated = updated;
+        stats.orientation_checked = checked;
+        stats.orientation_skipped = skipped;
+    }
 }
 
 fn billboard_should_update(
@@ -5425,11 +5446,69 @@ struct MidPiggybackRequest {
 }
 
 enum MidPiggybackSource {
+    HeroMip(CapturedHeroMip),
     Still(image::DynamicImage),
     VideoFrame {
         frame: DecodedImage,
         source_size: Option<UVec2>,
     },
+}
+
+struct HeroWorkerGuard {
+    workers: Arc<AtomicUsize>,
+    fallback: Option<(
+        CompletedWork<ImageLoadResult>,
+        BillboardPoint,
+        u32,
+        CancelToken,
+    )>,
+}
+
+impl HeroWorkerGuard {
+    fn new(
+        workers: Arc<AtomicUsize>,
+        completed: CompletedWork<ImageLoadResult>,
+        point: BillboardPoint,
+        texture_limit: u32,
+        cancel: CancelToken,
+    ) -> Self {
+        workers.fetch_add(1, AtomicOrdering::AcqRel);
+        Self {
+            workers,
+            fallback: Some((completed, point, texture_limit, cancel)),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.fallback = None;
+    }
+}
+
+impl Drop for HeroWorkerGuard {
+    fn drop(&mut self) {
+        if let Some((completed, point, texture_limit, cancel)) = self.fallback.take() {
+            completed.push(ImageLoadResult {
+                point,
+                texture_limit,
+                encode_tally: SurfaceEncodeTally::default(),
+                encode_tally_counted: false,
+                result: Err("decode worker panicked".to_owned()),
+                cancel,
+                uploaded_surface: None,
+                used_fallback: false,
+                base_tile: None,
+            });
+        }
+        self.workers.fetch_sub(1, AtomicOrdering::Release);
+    }
+}
+
+struct PiggybackTailGuard(Arc<AtomicUsize>);
+
+impl Drop for PiggybackTailGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, AtomicOrdering::Release);
+    }
 }
 
 struct MidWorkerGuard(Arc<AtomicUsize>);
@@ -5494,7 +5573,17 @@ fn start_image_load_with_base_and_mid(
     let texture_format = state.texture_format;
     let completed = state.completed.clone();
     let workers = state.decode_workers.clone();
-    workers.fetch_add(1, AtomicOrdering::Relaxed);
+    let piggyback_tail = state.piggyback_tail_active.clone();
+    // Construct the RAII worker guard BEFORE spawning so even a task dropped
+    // before running (or panicking mid-decode) pushes a failed completion and
+    // decrements `decode_workers`, never stranding `in_flight` or `yield_complete()`.
+    let mut hero_guard = HeroWorkerGuard::new(
+        workers,
+        completed.clone(),
+        point.clone(),
+        texture_limit,
+        cancel.clone(),
+    );
     spawn_background(move || {
         let piggyback_bc1 = (point.status != PointStatus::Generating)
             .then_some(base_tile_bc1)
@@ -5517,8 +5606,22 @@ fn start_image_load_with_base_and_mid(
             .as_ref()
             .map(|decoded| decoded.encode_tally)
             .unwrap_or_default();
+        // Acquire RAII tail guards BEFORE delivering Hero to the main thread so
+        // scheduler admission (`total_in_flight`) and `yield_complete()` never
+        // observe a gap where this active worker thread is uncounted.
+        let pending_mid_tail = match (mid_piggyback, mid_source) {
+            (Some(req), Some(source)) if !used_fallback && !cancel.is_cancelled() => {
+                piggyback_tail.fetch_add(1, AtomicOrdering::AcqRel);
+                let tail_guard = PiggybackTailGuard(piggyback_tail);
+                req.workers_active.fetch_add(1, AtomicOrdering::AcqRel);
+                let mid_guard = MidWorkerGuard(Arc::clone(&req.workers_active));
+                Some((req, source, tail_guard, mid_guard))
+            }
+            _ => None,
+        };
         // Deliver Hero immediately BEFORE encoding the optional post-Hero Mid
         // piggyback so Hero latency sees zero added overhead.
+        hero_guard.disarm();
         completed.push(ImageLoadResult {
             point,
             texture_limit,
@@ -5530,11 +5633,13 @@ fn start_image_load_with_base_and_mid(
             used_fallback,
             base_tile,
         });
-        if let (Some(req), Some(source)) = (mid_piggyback, mid_source) {
-            if !used_fallback && !cancel.is_cancelled() {
-                req.workers_active.fetch_add(1, AtomicOrdering::Relaxed);
-                let _mid_guard = MidWorkerGuard(Arc::clone(&req.workers_active));
+        drop(hero_guard);
+        if let Some((req, source, _tail_guard, _mid_guard)) = pending_mid_tail {
+            if !cancel.is_cancelled() {
                 let tile = match source {
+                    MidPiggybackSource::HeroMip(mip) => {
+                        Some(encode_mid_tile_from_captured_mip(&mip, req.use_bc7))
+                    }
                     MidPiggybackSource::Still(img) => {
                         encode_mid_tile_from_dynamic(&img, req.use_bc7)
                     }
@@ -5555,7 +5660,6 @@ fn start_image_load_with_base_and_mid(
                 }
             }
         }
-        workers.fetch_sub(1, AtomicOrdering::Release);
     });
 }
 
@@ -5631,29 +5735,25 @@ fn decode_and_encode_billboard(
             if cancel.is_cancelled() {
                 return (Err("Decode cancelled".to_owned()), false, None, None);
             }
-            let (encoded, base_tile, mid_source) = if want_mid_source {
-                match encode_still_billboard_surface_dynamic_ref(
-                    &source,
-                    texture_limit,
-                    texture_format,
-                    piggyback_base_bc1,
-                ) {
-                    Ok((encoded, base_tile)) => {
-                        (encoded, base_tile, Some(MidPiggybackSource::Still(source)))
-                    }
-                    Err(error) => return (Err(error.to_string()), false, None, None),
-                }
-            } else {
-                match encode_still_billboard_surface_dynamic(
+            let (encoded, base_tile, mid_source) =
+                match encode_still_billboard_surface_with_piggybacks(
                     source,
                     texture_limit,
                     texture_format,
                     piggyback_base_bc1,
+                    want_mid_source,
                 ) {
-                    Ok((encoded, base_tile)) => (encoded, base_tile, None),
+                    Ok((encoded, base_tile, Some(mip), _)) => {
+                        (encoded, base_tile, Some(MidPiggybackSource::HeroMip(mip)))
+                    }
+                    Ok((encoded, base_tile, None, Some(fallback_src))) => (
+                        encoded,
+                        base_tile,
+                        Some(MidPiggybackSource::Still(fallback_src)),
+                    ),
+                    Ok((encoded, base_tile, None, None)) => (encoded, base_tile, None),
                     Err(error) => return (Err(error.to_string()), false, None, None),
-                }
-            };
+                };
             if cancel.is_cancelled() {
                 return (Err("Decode cancelled".to_owned()), false, None, None);
             }
@@ -10040,14 +10140,18 @@ mod tests {
         let mut materials = Assets::<StandardMaterial>::default();
         let mut cloud = PointCloud::default();
         let mut meshes = Assets::<Mesh>::default();
+        let buffers = Assets::<bevy::render::storage::ShaderStorageBuffer>::default();
         let mut cloud_mats = Assets::<crate::point_cloud::PointCloudMaterial>::default();
+        let mut pc_bridge = crate::point_cloud::PointCloudRenderBridge::default();
         let mut queue = bevy::ecs::world::CommandQueue::default();
         {
             let mut commands = Commands::new(&mut queue, &world);
             cloud.rebuild(
                 &mut commands,
                 &mut meshes,
+                &buffers,
                 &mut cloud_mats,
+                &mut pc_bridge,
                 vec![
                     crate::point_cloud::PointCloudPoint {
                         image_id: 1,
@@ -12041,13 +12145,16 @@ mod tests {
                 let mut loader = world.remove_resource::<BaseTileLoader>().unwrap();
                 let mut mid_loader = world.remove_resource::<MidTileLoader>().unwrap();
                 let mut tiers = world.remove_resource::<BillboardTierStore>().unwrap();
+                let mut pc_bridge = crate::point_cloud::PointCloudRenderBridge::default();
                 let mut cloud = {
                     let mut commands = Commands::new(&mut q, world);
                     let mut c = PointCloud::default();
                     c.rebuild(
                         &mut commands,
                         &mut meshes,
+                        &buffers,
                         &mut pc_mats,
+                        &mut pc_bridge,
                         point_cloud_points(pts),
                         0.12,
                     );
@@ -13288,6 +13395,7 @@ mod tests {
         let mut tiers = BillboardTierStore::default();
         tiers.rebuild_for_points(std::slice::from_ref(&pt), false, |_| 4 * 1024 * 1024);
         let mut cloud = PointCloud::default();
+        let mut pc_bridge = crate::point_cloud::PointCloudRenderBridge::default();
         let mut state = ImageLoadingState::new(vec![pt.clone()], 64 * 1024 * 1024, 4, 0);
         let mut queue = bevy::ecs::world::CommandQueue::default();
         {
@@ -13295,7 +13403,9 @@ mod tests {
             cloud.rebuild(
                 &mut commands,
                 &mut meshes,
+                &buffers,
                 &mut pc_mats,
+                &mut pc_bridge,
                 vec![crate::point_cloud::PointCloudPoint {
                     image_id: 1,
                     position: pt.position,
@@ -13501,5 +13611,184 @@ mod tests {
             tiers.is_mid_in_flight(11),
             "non-hovered in-flight Mid job id=11 must remain untouched"
         );
+    }
+
+    #[test]
+    fn worker_raii_guards_release_on_panic_and_piggyback_tail_gates_admission_and_yield() {
+        // End-to-end panic unwind test across BOTH active and GPU-yield states:
+        // a panicking Hero task must decrement `decode_workers`, push a failed
+        // completion into `state.completed`, allow `receive_image_loads` to
+        // clear `in_flight`, reservations, and `tiers.hero_in_flight`, and
+        // unblock `yield_complete()`.
+        for gpu_yield in [false, true] {
+            let mut p = test_point(7, Vec3::new(0.0, 0.0, -5.0));
+            p.source_size = Some(UVec2::new(1024, 1024));
+            let mut state = ImageLoadingState::new(vec![p.clone()], 64 * 1024 * 1024, 2, 0);
+            state.ignore_receive_time_budget = true;
+            if gpu_yield {
+                state.set_session_gpu_policy_constrained(64 * 1024 * 1024, true, true);
+            }
+            let cancel = CancelToken::new();
+            state.in_flight.insert(
+                p.image_id,
+                InFlightLoad {
+                    point: p.clone(),
+                    texture_limit: 2048,
+                    cancel: cancel.clone(),
+                    reserved_victims: vec![99],
+                },
+            );
+            let mut tiers = BillboardTierStore::default();
+            tiers.rebuild_for_points(std::slice::from_ref(&p), false, |_| 4 * 1024 * 1024);
+            tiers.set_hero_in_flight(p.image_id, true);
+
+            let guard = HeroWorkerGuard::new(
+                Arc::clone(&state.decode_workers),
+                state.completed.clone(),
+                p.clone(),
+                2048,
+                cancel,
+            );
+            state
+                .piggyback_tail_active
+                .fetch_add(1, AtomicOrdering::AcqRel);
+            let tail_guard = PiggybackTailGuard(Arc::clone(&state.piggyback_tail_active));
+            assert!(!state.yield_complete());
+
+            let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                let _hero_guard = guard;
+                let _tail_guard = tail_guard;
+                panic!("simulated worker panic");
+            }));
+            assert!(unwind.is_err());
+            assert_eq!(
+                state.decode_workers.load(AtomicOrdering::Acquire),
+                0,
+                "HeroWorkerGuard must decrement decode_workers on unwind"
+            );
+            assert_eq!(
+                state.piggyback_tail_active.load(AtomicOrdering::Acquire),
+                0,
+                "PiggybackTailGuard must decrement piggyback_tail_active on unwind"
+            );
+            assert!(
+                !state.completed.is_empty(),
+                "HeroWorkerGuard drop must enqueue panic fallback completion"
+            );
+
+            let mut app = App::new();
+            let mut pause_menu = PauseMenuState::default();
+            pause_menu.resume();
+            let mut meshes = Assets::<Mesh>::default();
+            let bb_mesh = BillboardMesh(meshes.add(Rectangle::new(1.0, 1.0)));
+            app.insert_resource(state)
+                .insert_resource(pause_menu)
+                .insert_resource(bb_mesh)
+                .insert_resource(BillboardWorldSize(4.68))
+                .insert_resource(NavigationSettings::new(4.68, 20.0))
+                .insert_resource(ViewBounds::default())
+                .insert_resource(Assets::<Image>::default())
+                .insert_resource(Assets::<StandardMaterial>::default())
+                .insert_resource(PointCloud::default())
+                .insert_resource(tiers)
+                .add_systems(Update, receive_image_loads);
+            app.update();
+
+            let state = app.world().resource::<ImageLoadingState>();
+            let tiers = app.world().resource::<BillboardTierStore>();
+            assert!(
+                state.in_flight.is_empty(),
+                "receive_image_loads must remove panicked in_flight entry (gpu_yield={gpu_yield})"
+            );
+            assert!(
+                !tiers.is_hero_in_flight(p.image_id),
+                "tiers hero_in_flight bit must clear after panicked Hero completion"
+            );
+            assert!(
+                state.yield_complete(),
+                "yield_complete() must unblock after panicked Hero completion drains (gpu_yield={gpu_yield})"
+            );
+        }
+
+        // Verify `piggyback_tail_active` blocks `yield_complete()` AND consumes a
+        // scheduler worker slot in `schedule_tiered_billboard_loads`.
+        let mut p = test_point(1, Vec3::new(0.0, 0.0, -5.0));
+        p.source_size = Some(UVec2::new(1024, 1024));
+        let mut state = ImageLoadingState::new(vec![p.clone()], 64 * 1024 * 1024, 1, 0);
+        assert!(state.yield_complete());
+        state
+            .piggyback_tail_active
+            .store(1, AtomicOrdering::Release);
+        assert!(
+            !state.yield_complete(),
+            "yield_complete() must stay false while a post-Hero Mid piggyback tail is active"
+        );
+
+        let world = World::new();
+        let mut queue = bevy::ecs::world::CommandQueue::default();
+        let mut images = Assets::<Image>::default();
+        let mut materials = Assets::<StandardMaterial>::default();
+        let mut cloud = PointCloud::default();
+        let mut tiers = BillboardTierStore::default();
+        tiers.rebuild_for_points(std::slice::from_ref(&p), false, |_| 4 * 1024 * 1024);
+        let controls = BillboardControls::new(4096, 64);
+        let mut pause_menu = PauseMenuState::default();
+        pause_menu.resume();
+        let nav = NavigationSettings::new(4.68, 20.0);
+        let bounds = ViewBounds::default();
+        let encoding = BillboardTextureEncoding {
+            format: BillboardTextureFormat::Bc7,
+            max_texture_side: 4096,
+        };
+        let mut budget = DecodeBudget::new(1);
+        let cam_t = Transform::from_translation(Vec3::ZERO);
+        let fly = FlyCamera {
+            yaw: 0.0,
+            pitch: 0.0,
+            sensitivity: 0.0025,
+            velocity: Vec3::ZERO,
+            velocity_response: 10.0,
+        };
+        let mut dispatched = Vec::new();
+        {
+            let mut commands = Commands::new(&mut queue, &world);
+            schedule_tiered_billboard_loads_with_dispatch_3tier(
+                &mut commands,
+                &mut state,
+                &controls,
+                &pause_menu,
+                None,
+                &nav,
+                &bounds,
+                encoding,
+                &mut budget,
+                |_| None,
+                Some((&cam_t, &fly)),
+                1200.0,
+                4.68,
+                None,
+                0.0,
+                true,
+                &mut images,
+                &mut materials,
+                &mut cloud,
+                None,
+                None,
+                None,
+                &mut tiers,
+                |_, pt, _, _, _, _, _| dispatched.push(pt.image_id),
+                |_, _, _, _| false,
+                |_, _, _, _, _| false,
+            );
+        }
+        assert!(
+            dispatched.is_empty(),
+            "with max_in_flight=1 and piggyback_tail_active=1, scheduler must not over-admit"
+        );
+
+        state
+            .piggyback_tail_active
+            .store(0, AtomicOrdering::Release);
+        assert!(state.yield_complete());
     }
 }

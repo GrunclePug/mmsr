@@ -3445,3 +3445,158 @@ fn partial_nonzero_gpu_yield_waits_for_committed_vram_and_render_app_release() {
     assert!(session.yielded);
     assert_eq!(session.yield_ack_seq, 7);
 }
+
+#[test]
+fn yield_ack_accounts_for_retained_atlas_staging_ring_bytes() {
+    let mut session = SessionStreamTask::from_health(
+        HealthResponse {
+            status: "ok".into(),
+            capabilities: vec![
+                CAPABILITY_DELTA_STREAM.to_owned(),
+                CAPABILITY_ACTIVITY_EVENTS.to_owned(),
+                CAPABILITY_GPU_YIELD_ACK.to_owned(),
+            ],
+        },
+        Some(512),
+    )
+    .expect("session");
+    session.accept_frame(SessionFrame {
+        id: "session-1".into(),
+        epoch: 1,
+        coord_revision: 1,
+    });
+    session.lend_gpu_to_plugins = true;
+    session.accept_activity("session-1", 1, 9, true, Some(0), None, None);
+
+    let mut loading = ImageLoadingState::new(Vec::new(), 0, 4, 0);
+    loading.set_session_gpu_policy(0, true);
+    loading.set_budgets_for_test(0, 0);
+
+    let mut bridge = BaseAtlasRenderBridge::default();
+    // Simulate a 16 MiB retained staging ring still alive in RenderApp while
+    // yielding to 0 MiB: yield MUST NOT ack until RenderApp frees staging.
+    bridge.simulate_staging_ring_bytes_for_test(mib_bytes(16));
+    bridge.queue_staging_release();
+    session.update_yield_ack(&loading, None, Some(&bridge), None, None);
+    assert!(
+        !session.yielded,
+        "GPU yield to 0 MiB must NOT ack while atlas staging ring bytes are still retained"
+    );
+    assert_ne!(session.yield_ack_seq, 9);
+
+    // Once RenderApp processes the staging release and reports 0 staging bytes,
+    // yield acks cleanly.
+    bridge.simulate_render_app_ack_for_test();
+    session.update_yield_ack(&loading, None, Some(&bridge), None, None);
+    assert!(session.yielded);
+    assert_eq!(session.yield_ack_seq, 9);
+}
+
+#[test]
+fn same_budget_gpu_yield_releases_atlas_staging_ring_and_acks_without_manual_queue() {
+    // Test BOTH a same-budget server yield (target == slider == 512 MiB) AND
+    // a manual GPU yield (`manual_yield = true` with no budget decrease):
+    // `apply_session_gpu_policy` must automatically queue a staging release
+    // even when `enforce_total_budget` sees no budget shrink!
+    for manual_yield in [false, true] {
+        let mut session = SessionStreamTask::from_health(
+            HealthResponse {
+                status: "ok".into(),
+                capabilities: vec![
+                    CAPABILITY_DELTA_STREAM.to_owned(),
+                    CAPABILITY_ACTIVITY_EVENTS.to_owned(),
+                    CAPABILITY_GPU_YIELD_ACK.to_owned(),
+                ],
+            },
+            Some(512),
+        )
+        .expect("session");
+        session.accept_frame(SessionFrame {
+            id: "session-1".into(),
+            epoch: 1,
+            coord_revision: 1,
+        });
+        session.lend_gpu_to_plugins = true;
+        if manual_yield {
+            session.manual_yield = true;
+        } else {
+            // Same-budget server yield: target_mib == slider (512 MiB).
+            session.accept_activity("session-1", 1, 11, true, Some(512), None, None);
+        }
+
+        let bridge = BaseAtlasRenderBridge::default();
+        bridge.simulate_staging_ring_bytes_for_test(mib_bytes(24));
+        assert_eq!(bridge.staging_ring_bytes(), mib_bytes(24));
+        assert!(!bridge.has_pending_staging_release());
+
+        let mut app = App::new();
+        let hud = SessionHudState {
+            lend_gpu_to_plugins: true,
+            ..Default::default()
+        };
+        app.insert_resource(session)
+            .init_resource::<spatial_viewer_ui::ControlBindings>()
+            .init_resource::<spatial_viewer_ui::ControlInputState>()
+            .init_resource::<spatial_viewer_ui::TypingFocus>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .insert_resource(PauseMenuState::default())
+            .insert_resource(BillboardControls::new(512, 0))
+            .insert_resource(hud)
+            .insert_resource(ImageLoadingState::new(Vec::new(), mib_bytes(512), 4, 0))
+            .insert_resource(bridge)
+            .insert_resource(crate::tier_classifier::BillboardTierStore::default())
+            .add_systems(Update, apply_session_gpu_policy);
+
+        // Run `apply_session_gpu_policy` — NO manual `queue_staging_release()`!
+        app.update();
+
+        let bridge = app.world().resource::<BaseAtlasRenderBridge>();
+        assert!(
+            bridge.has_pending_staging_release(),
+            "same-budget yield (manual={manual_yield}) must automatically queue staging release"
+        );
+        assert!(
+            bridge.has_pending_gpu_release(),
+            "queued staging release must gate yield ack until RenderApp processes it"
+        );
+
+        // Before RenderApp processes the release, `update_yield_ack` must NOT ack.
+        app.world_mut()
+            .resource_scope(|world, mut session: Mut<SessionStreamTask>| {
+                let loading = world.resource::<ImageLoadingState>();
+                let bridge = world.resource::<BaseAtlasRenderBridge>();
+                session.update_yield_ack(loading, None, Some(bridge), None, None);
+                assert!(
+                    !session.yielded,
+                    "yield must wait for RenderApp staging release before acking"
+                );
+            });
+
+        // Simulate one RenderApp step (drops staging ONLY if pending_staging_release was true).
+        app.world_mut()
+            .resource_mut::<BaseAtlasRenderBridge>()
+            .simulate_render_app_step_for_test();
+        assert_eq!(
+            app.world()
+                .resource::<BaseAtlasRenderBridge>()
+                .staging_ring_bytes(),
+            0,
+            "staging ring bytes must drop to 0 on the very next RenderApp pass"
+        );
+
+        app.world_mut()
+            .resource_scope(|world, mut session: Mut<SessionStreamTask>| {
+                let loading = world.resource::<ImageLoadingState>();
+                let bridge = world.resource::<BaseAtlasRenderBridge>();
+                session.update_yield_ack(loading, None, Some(bridge), None, None);
+                assert!(
+                    session.yielded,
+                    "yield must ack cleanly once RenderApp drops staging ring (manual={manual_yield})"
+                );
+                if !manual_yield {
+                    assert_eq!(session.yield_ack_seq, 11);
+                }
+            });
+    }
+}

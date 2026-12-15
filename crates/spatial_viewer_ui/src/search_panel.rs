@@ -9,8 +9,8 @@ use crate::hud_style::{ui_color, Chassis, HudKey, HudTheme, LabelInk, TextRole};
 use crate::text_entry::{TextEntry, TextEntryBox, TextEntryTarget};
 use crate::text_field_view::{spawn_text_field_viewport, TextFieldBinding};
 use crate::{
-    display_if, expanded_panel, pill_node, spawn_pill_button, ButtonInteractionQuery, UiPanelQuery,
-    UiTextQuery, ViewerUiButton, ViewerUiPanel, ViewerUiText,
+    display_if, expanded_panel, pill_node, set_field, set_text_if_neq, spawn_pill_button,
+    ButtonInteractionQuery, UiPanelQuery, UiTextQuery, ViewerUiButton, ViewerUiPanel, ViewerUiText,
 };
 
 const COLLAPSED_WIDTH: f32 = 190.0;
@@ -148,9 +148,16 @@ pub fn apply_search_typing(
 pub fn update_search_text(
     controls: Res<SearchControls>,
     text_entry: Res<TextEntry>,
+    added: Query<(), Added<ViewerUiText>>,
+    mut initialized: Local<bool>,
     mut text_query: UiTextQuery,
 ) {
+    if *initialized && !controls.is_changed() && !text_entry.is_changed() && added.is_empty() {
+        return;
+    }
+    *initialized = true;
     let editing = text_entry.before_text(TextEntryTarget::Search);
+
     for (mut text, text_kind) in &mut text_query {
         let shown = match *text_kind {
             ViewerUiText::SearchSummary => search_summary(&controls),
@@ -161,35 +168,68 @@ pub fn update_search_text(
             ViewerUiText::SearchResults => results_line(&controls),
             _ => continue,
         };
-        if **text != shown {
-            **text = shown;
-        }
+        set_text_if_neq(&mut text, shown);
     }
 }
 
-pub fn update_search_panels(controls: Res<SearchControls>, mut panel_query: UiPanelQuery) {
+pub fn update_search_panels(
+    controls: Res<SearchControls>,
+    added: Query<(), Added<ViewerUiPanel>>,
+    mut initialized: Local<bool>,
+    mut panel_query: UiPanelQuery,
+) {
+    if *initialized && !controls.is_changed() && added.is_empty() {
+        return;
+    }
+    *initialized = true;
+
     for (mut node, panel) in &mut panel_query {
         match panel {
             ViewerUiPanel::SearchPill => {
-                node.width = Val::Px(if controls.pill_expanded {
+                let width = Val::Px(if controls.pill_expanded {
                     EXPANDED_WIDTH
                 } else {
                     COLLAPSED_WIDTH
                 });
+                set_field(&mut node, |node| &mut node.width, width);
             }
-            ViewerUiPanel::SearchExpanded => node.display = display_if(controls.pill_expanded),
+            ViewerUiPanel::SearchExpanded => {
+                set_field(
+                    &mut node,
+                    |node| &mut node.display,
+                    display_if(controls.pill_expanded),
+                );
+            }
             _ => {}
         }
     }
 }
 
+type AddedSearchControls<'w, 's> =
+    Query<'w, 's, (), Or<(Added<ViewerUiButton>, Added<TextEntryBox>)>>;
+
+#[allow(clippy::too_many_arguments)]
 pub fn update_search_button_colors(
     controls: Res<SearchControls>,
     text_entry: Res<TextEntry>,
     theme: Res<HudTheme>,
+    changed_fields: Query<(), (With<TextEntryBox>, Changed<Interaction>)>,
+    added: AddedSearchControls,
+    mut initialized: Local<bool>,
     mut keys: Query<(&ViewerUiButton, &mut HudKey)>,
     mut fields: Query<(&TextEntryBox, &Interaction, &mut Outline)>,
 ) {
+    if *initialized
+        && !controls.is_changed()
+        && !text_entry.is_changed()
+        && !theme.is_changed()
+        && changed_fields.is_empty()
+        && added.is_empty()
+    {
+        return;
+    }
+    *initialized = true;
+
     for (button, key) in &mut keys {
         let disabled = match button {
             ViewerUiButton::SelectSearchMatches => controls.shown_count == 0,

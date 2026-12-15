@@ -1258,25 +1258,37 @@ pub(crate) fn sync_layout_a(
         Query<&mut Node, With<RunTrayRoot>>,
         Query<&mut Node, With<PoolsAddToggleButton>>,
     )>,
+    mut initialized: Local<bool>,
+    mut was_shown: Local<bool>,
 ) {
     let show_ws = pause.discovering() && panel.workspace == DiscoveryWorkspace::Pools;
-    for mut node in &mut layout_a.p0() {
-        node.display = display_if(show_ws);
-        if show_ws {
-            node.flex_direction = if panel.compact {
-                FlexDirection::Column
-            } else {
-                FlexDirection::Row
-            };
-            node.overflow = if panel.compact {
-                Overflow::scroll_y()
-            } else {
-                Overflow::DEFAULT
-            };
-        }
-    }
     if !show_ws {
+        let needs_hide = !*initialized || *was_shown;
+        *initialized = true;
+        *was_shown = false;
+        if needs_hide {
+            for mut node in &mut layout_a.p0() {
+                crate::set_field(&mut node, |node| &mut node.display, Display::None);
+            }
+        }
         return;
+    }
+    *initialized = true;
+    *was_shown = true;
+    for mut node in &mut layout_a.p0() {
+        crate::set_field(&mut node, |node| &mut node.display, Display::Flex);
+        let dir = if panel.compact {
+            FlexDirection::Column
+        } else {
+            FlexDirection::Row
+        };
+        crate::set_field(&mut node, |node| &mut node.flex_direction, dir);
+        let overflow = if panel.compact {
+            Overflow::scroll_y()
+        } else {
+            Overflow::DEFAULT
+        };
+        crate::set_field(&mut node, |node| &mut node.overflow, overflow);
     }
 
     let compact = panel.compact;
@@ -1831,13 +1843,25 @@ pub(crate) fn sync_footer_a(
         Query<&mut HudToggle, With<PoolsFooterRankToggle>>,
         Query<(&mut Node, &mut HudKey), With<PoolsFooterCancelButton>>,
     )>,
+    mut initialized: Local<bool>,
+    mut was_shown: Local<bool>,
 ) {
     let show_ws = pause.discovering() && panel.workspace == DiscoveryWorkspace::Pools;
-    for mut node in &mut footer_a.p0() {
-        node.display = display_if(show_ws);
-    }
     if !show_ws {
+        let needs_hide = !*initialized || *was_shown;
+        *initialized = true;
+        *was_shown = false;
+        if needs_hide {
+            for mut node in &mut footer_a.p0() {
+                crate::set_field(&mut node, |node| &mut node.display, Display::None);
+            }
+        }
         return;
+    }
+    *initialized = true;
+    *was_shown = true;
+    for mut node in &mut footer_a.p0() {
+        crate::set_field(&mut node, |node| &mut node.display, Display::Flex);
     }
 
     let running = panel.pools.job_running();

@@ -57,7 +57,8 @@ use crate::image_loading::{
 use crate::manual_spacing::{ImagePointIndex, SelectionHighlights, SelectionState};
 use crate::mid_tile_loader::MidTileLoader;
 use crate::point_cloud::{
-    PointCloud, PointCloudLayout, PointCloudMaterial, PointCloudPoint, ViewBounds,
+    PointCloud, PointCloudLayout, PointCloudMaterial, PointCloudPoint, PointCloudRenderBridge,
+    ViewBounds,
 };
 use crate::scores::scored_point_color;
 use crate::session_stream::SessionStreamTask;
@@ -804,6 +805,7 @@ pub(crate) fn sync_billboard_tier_stores_for_points(
         storage_buffers,
     ) {
         if atlas.is_active() {
+            atlas.set_pipeline_ready_flag(atlas_pipeline_ready);
             atlas.rebuild_for_points_with_cap(
                 commands,
                 meshes,
@@ -884,6 +886,7 @@ pub(crate) struct SceneReloadAssets<'w> {
     pub(crate) meshes: ResMut<'w, Assets<Mesh>>,
     pub(crate) materials: ResMut<'w, Assets<StandardMaterial>>,
     pub(crate) point_cloud_materials: ResMut<'w, Assets<PointCloudMaterial>>,
+    pub(crate) point_cloud_bridge: ResMut<'w, PointCloudRenderBridge>,
     pub(crate) images: ResMut<'w, Assets<Image>>,
     pub(crate) base_atlas: Option<ResMut<'w, BaseBillboardAtlas>>,
     pub(crate) base_bridge: Option<ResMut<'w, BaseAtlasRenderBridge>>,
@@ -892,7 +895,7 @@ pub(crate) struct SceneReloadAssets<'w> {
     pub(crate) hero_readiness: Option<Res<'w, crate::image_loading::HeroSurfaceReadinessBridge>>,
     pub(crate) tiers: ResMut<'w, crate::tier_classifier::BillboardTierStore>,
     pub(crate) base_materials: Option<ResMut<'w, Assets<BaseBillboardMaterial>>>,
-    pub(crate) storage_buffers: Option<Res<'w, Assets<ShaderStorageBuffer>>>,
+    pub(crate) storage_buffers: Res<'w, Assets<ShaderStorageBuffer>>,
 }
 
 pub(crate) fn point_cloud_points(image_points: &[BillboardPoint]) -> Vec<PointCloudPoint> {
@@ -1617,7 +1620,9 @@ pub(crate) fn apply_projection_to_scene(
     cloud.rebuild_from_layout(
         commands,
         &mut assets.meshes,
+        &assets.storage_buffers,
         &mut assets.point_cloud_materials,
+        &mut assets.point_cloud_bridge,
         point_cloud_layout,
     );
     *gizmo_labels = AxisGizmoLabels::new(axis_labels.clone(), projection.axis_pole_labels.clone());
@@ -1695,7 +1700,7 @@ pub(crate) fn apply_projection_to_scene(
         assets.base_atlas.as_deref_mut(),
         assets.base_bridge.as_deref_mut(),
         assets.base_materials.as_deref_mut(),
-        assets.storage_buffers.as_deref(),
+        Some(&assets.storage_buffers),
         assets.base_loader.as_deref_mut(),
         assets.mid_loader.as_deref_mut(),
         Some(&scene_queries.video_still_times),
@@ -2539,10 +2544,12 @@ pub(crate) mod tests {
         app.insert_resource(ImageLoadingState::new(Vec::new(), 8, 1, 64));
         app.init_resource::<crate::tier_classifier::BillboardTierStore>();
         app.init_resource::<PointCloud>();
+        app.init_resource::<PointCloudRenderBridge>();
         app.init_resource::<ViewBounds>();
         app.init_resource::<Assets<Mesh>>();
         app.init_resource::<Assets<StandardMaterial>>();
         app.init_resource::<Assets<PointCloudMaterial>>();
+        app.init_resource::<Assets<ShaderStorageBuffer>>();
         app.init_resource::<Assets<Image>>();
         let camera = app
             .world_mut()

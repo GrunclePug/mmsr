@@ -1077,7 +1077,11 @@ impl PatrolPath {
         let row_progress = progress * self.rows as f32;
         let row = (row_progress.floor() as usize).min(self.rows - 1);
         let along = (row_progress - row as f32).min(1.0);
-        let x_fraction = if row % 2 == 0 { along } else { 1.0 - along };
+        let x_fraction = if row.is_multiple_of(2) {
+            along
+        } else {
+            1.0 - along
+        };
         Vec3::new(
             self.minimum.x + extent.x * x_fraction,
             self.minimum.y + extent.y * progress,

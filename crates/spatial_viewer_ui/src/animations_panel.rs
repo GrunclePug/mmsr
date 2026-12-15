@@ -12,9 +12,9 @@ use crate::menu_style::{
     menu_chassis, spawn_menu_body, spawn_menu_head, spawn_menu_key, spawn_toggle_row, spawn_tray,
 };
 use crate::{
-    set_button_color, set_disabled_button_color, set_disabled_switch, spawn_settings_slider,
-    ButtonInteractionQuery, PauseScreen, UiButtonColorQuery, UiTextQuery, ViewerUiButton,
-    ViewerUiPanel, ViewerUiText,
+    set_button_color, set_disabled_button_color, set_disabled_switch, set_field, set_text_if_neq,
+    spawn_settings_slider, ButtonInteractionQuery, PauseMenuState, PauseScreen, UiButtonColorQuery,
+    UiTextQuery, ViewerUiButton, ViewerUiPanel, ViewerUiText,
 };
 
 const MIN_DURATION_SCALE: f32 = 0.25;
@@ -274,27 +274,74 @@ pub fn handle_animation_buttons(
     }
 }
 
-pub fn update_animation_text(settings: Res<AnimationSettings>, mut text_query: UiTextQuery) {
-    let mark = |checked: bool| if checked { "X" } else { "" }.to_owned();
+pub fn update_animation_text(
+    settings: Res<AnimationSettings>,
+    pause_menu: Option<Res<PauseMenuState>>,
+    added: Query<(), Added<ViewerUiText>>,
+    mut initialized: Local<bool>,
+    mut was_open: Local<bool>,
+    mut text_query: UiTextQuery,
+) {
+    let open = pause_menu
+        .as_deref()
+        .is_none_or(|menu| menu.paused && menu.screen == PauseScreen::Animations);
+    if !open {
+        *was_open = false;
+        return;
+    }
+    let just_opened = !*was_open;
+    if *initialized && !just_opened && !settings.is_changed() && added.is_empty() {
+        return;
+    }
+    *initialized = true;
+    *was_open = true;
+
+    let mark = |checked: bool| if checked { "X" } else { "" };
     for (mut text, text_kind) in &mut text_query {
         match *text_kind {
-            ViewerUiText::AnimationsDisabledMark => **text = mark(settings.all_disabled),
-            ViewerUiText::AnimationScaleSummary => **text = settings.duration_scale_label(),
+            ViewerUiText::AnimationsDisabledMark => {
+                set_text_if_neq(&mut text, mark(settings.all_disabled));
+            }
+            ViewerUiText::AnimationScaleSummary => {
+                set_text_if_neq(&mut text, settings.duration_scale_label());
+            }
             ViewerUiText::AnimationMark(animation) => {
-                **text = mark(settings.is_turned_on(animation));
+                set_text_if_neq(&mut text, mark(settings.is_turned_on(animation)));
             }
             _ => {}
         }
     }
 }
 
+type AddedAnimationPanels<'w, 's> =
+    Query<'w, 's, (), Or<(Added<ViewerUiPanel>, Added<DimmedWhileAnimationsDisabled>)>>;
+
 /// Sizes the scale slider's fill and dims what "Disable animations"
 /// overrides.
+#[allow(clippy::too_many_arguments)]
 pub fn update_animation_panels(
     settings: Res<AnimationSettings>,
+    pause_menu: Option<Res<PauseMenuState>>,
+    added: AddedAnimationPanels,
+    mut initialized: Local<bool>,
+    mut was_open: Local<bool>,
     mut panels: Query<(&ViewerUiPanel, &mut Node, &mut BackgroundColor)>,
     mut texts: DimmableTextQuery,
 ) {
+    let open = pause_menu
+        .as_deref()
+        .is_none_or(|menu| menu.paused && menu.screen == PauseScreen::Animations);
+    if !open {
+        *was_open = false;
+        return;
+    }
+    let just_opened = !*was_open;
+    if *initialized && !just_opened && !settings.is_changed() && added.is_empty() {
+        return;
+    }
+    *initialized = true;
+    *was_open = true;
+
     let alpha = if settings.all_disabled {
         DIMMED_ALPHA
     } else {
@@ -302,8 +349,14 @@ pub fn update_animation_panels(
     };
     for (panel, mut node, mut color) in &mut panels {
         if let ViewerUiPanel::AnimationScaleFill = panel {
-            node.width = Val::Percent(settings.slider_percent());
-            color.0.set_alpha(alpha);
+            set_field(
+                &mut node,
+                |node| &mut node.width,
+                Val::Percent(settings.slider_percent()),
+            );
+            if color.0.alpha() != alpha {
+                color.0.set_alpha(alpha);
+            }
         }
     }
     for (mut color, text_kind) in &mut texts {
@@ -322,8 +375,17 @@ pub fn update_animation_panels(
 
 pub fn update_animation_button_colors(
     settings: Res<AnimationSettings>,
+    changed_interactions: Query<(), (With<ViewerUiButton>, Changed<Interaction>)>,
+    added: Query<(), Added<ViewerUiButton>>,
+    mut initialized: Local<bool>,
     mut button_query: UiButtonColorQuery,
 ) {
+    if *initialized && !settings.is_changed() && changed_interactions.is_empty() && added.is_empty()
+    {
+        return;
+    }
+    *initialized = true;
+
     for (button, interaction, color) in &mut button_query {
         match *button {
             ViewerUiButton::ToggleAnimationsDisabled => {

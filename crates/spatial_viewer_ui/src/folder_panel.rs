@@ -7,8 +7,8 @@ use bevy::prelude::*;
 use crate::hud_chrome::{spawn_hud_key_row, spawn_hud_toggle};
 use crate::hud_style::{Chassis, HudToggle};
 use crate::{
-    display_if, expanded_panel, pill_node, spawn_pill_button, ButtonInteractionQuery, UiPanelQuery,
-    UiTextQuery, ViewerUiButton, ViewerUiPanel, ViewerUiText,
+    display_if, expanded_panel, pill_node, set_field, set_text_if_neq, spawn_pill_button,
+    ButtonInteractionQuery, UiPanelQuery, UiTextQuery, ViewerUiButton, ViewerUiPanel, ViewerUiText,
 };
 
 const COLLAPSED_WIDTH: f32 = 190.0;
@@ -155,26 +155,61 @@ pub fn handle_folder_buttons(
     }
 }
 
-pub fn update_folder_text(controls: Res<FolderControls>, mut text_query: UiTextQuery) {
+pub fn update_folder_text(
+    controls: Res<FolderControls>,
+    added: Query<(), Added<ViewerUiText>>,
+    mut initialized: Local<bool>,
+    mut was_expanded: Local<bool>,
+    mut text_query: UiTextQuery,
+) {
+    if !controls.pill_expanded {
+        *was_expanded = false;
+        return;
+    }
+    let just_opened = !*was_expanded;
+    if *initialized && !just_opened && !controls.is_changed() && added.is_empty() {
+        return;
+    }
+    *initialized = true;
+    *was_expanded = true;
+
     for (mut text, text_kind) in &mut text_query {
         if matches!(text_kind, ViewerUiText::FolderSummary) {
-            **text = folder_summary(controls.folder_count, controls.open_count);
+            set_text_if_neq(
+                &mut text,
+                folder_summary(controls.folder_count, controls.open_count),
+            );
         }
     }
 }
 
-pub fn update_folder_panels(controls: Res<FolderControls>, mut panel_query: UiPanelQuery) {
+pub fn update_folder_panels(
+    controls: Res<FolderControls>,
+    added: Query<(), Added<ViewerUiPanel>>,
+    mut initialized: Local<bool>,
+    mut panel_query: UiPanelQuery,
+) {
+    if *initialized && !controls.is_changed() && added.is_empty() {
+        return;
+    }
+    *initialized = true;
+
     for (mut node, panel) in &mut panel_query {
         match panel {
             ViewerUiPanel::FolderPill => {
-                node.width = Val::Px(if controls.pill_expanded {
+                let width = Val::Px(if controls.pill_expanded {
                     EXPANDED_WIDTH
                 } else {
                     COLLAPSED_WIDTH
                 });
+                set_field(&mut node, |node| &mut node.width, width);
             }
             ViewerUiPanel::FolderExpanded => {
-                node.display = display_if(controls.pill_expanded);
+                set_field(
+                    &mut node,
+                    |node| &mut node.display,
+                    display_if(controls.pill_expanded),
+                );
             }
             _ => {}
         }
@@ -183,8 +218,15 @@ pub fn update_folder_panels(controls: Res<FolderControls>, mut panel_query: UiPa
 
 pub fn update_folder_button_colors(
     controls: Res<FolderControls>,
+    added: Query<(), Added<ViewerUiText>>,
+    mut initialized: Local<bool>,
     mut toggles: Query<(&ViewerUiText, &mut HudToggle)>,
 ) {
+    if *initialized && !controls.is_changed() && added.is_empty() {
+        return;
+    }
+    *initialized = true;
+
     for (mark, toggle) in &mut toggles {
         let on = match mark {
             ViewerUiText::FolderTagsMark => controls.display.tags,

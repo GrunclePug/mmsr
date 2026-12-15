@@ -40,8 +40,8 @@ use crate::{
     },
     manual_spacing::ImagePointIndex,
     media_decode::{
-        decode_video_still, encode_base_tile_from_decoded, encode_base_tile_from_dynamic,
-        encode_mid_tile_from_decoded, encode_mid_tile_from_dynamic, open_image_dynamic,
+        decode_video_still, encode_mid_and_optional_base_tile_from_decoded_cancellable,
+        encode_mid_and_optional_base_tile_from_dynamic_cancellable, open_image_dynamic,
         EncodedBaseTile, EncodedMidTile, BASE_TILE_SIDE, MID_TILE_SIDE,
     },
     point_cloud::{PointCloud, ViewBounds},
@@ -631,14 +631,13 @@ fn decode_single_mid_tile(
         if cancel.is_cancelled() {
             return (None, None);
         }
-        let mid = encode_mid_tile_from_decoded(&frame, meta.source_size, use_bc7);
-        let base = if mid.is_some() && !cancel.is_cancelled() {
-            piggyback_base_bc1
-                .and_then(|bc1| encode_base_tile_from_decoded(&frame, meta.source_size, bc1))
-        } else {
-            None
-        };
-        (mid, base)
+        encode_mid_and_optional_base_tile_from_decoded_cancellable(
+            &frame,
+            meta.source_size,
+            use_bc7,
+            piggyback_base_bc1,
+            || cancel.is_cancelled(),
+        )
     } else {
         let Ok(source) = open_image_dynamic(path) else {
             return (None, None);
@@ -646,13 +645,12 @@ fn decode_single_mid_tile(
         if cancel.is_cancelled() {
             return (None, None);
         }
-        let mid = encode_mid_tile_from_dynamic(&source, use_bc7);
-        let base = if mid.is_some() && !cancel.is_cancelled() {
-            piggyback_base_bc1.and_then(|bc1| encode_base_tile_from_dynamic(&source, bc1))
-        } else {
-            None
-        };
-        (mid, base)
+        encode_mid_and_optional_base_tile_from_dynamic_cancellable(
+            &source,
+            use_bc7,
+            piggyback_base_bc1,
+            || cancel.is_cancelled(),
+        )
     };
 
     if let (Some(tile), Some(cache)) = (base_tile.as_ref(), base_cache) {
@@ -1105,26 +1103,38 @@ pub(crate) fn receive_mid_tiles(
     loader.last_upload_bytes = uploaded_bytes;
 }
 
-/// Synchronizes `PointCloud` visibility across `atlas_pipeline_ready`
-/// transitions:
-/// - When `atlas_pipeline_ready` flips `false -> true`, hides `PointCloud`
-///   markers for all non-Hero resident Base/Mid tiles atomically on that frame.
-/// - When `atlas_pipeline_ready` flips `true -> false` (live HDR/tonemapping/
-///   prepass pipeline-gen reset), immediately restores `PointCloud` markers
-///   for all non-Hero resident Base/Mid tiles so shaders never recompile over
-///   a black hole.
+/// Synchronizes live `BaseAtlasChunkEntity` visibility AND `PointCloud`
+/// marker hiding atomically across `atlas_pipeline_ready` transitions:
+/// - While `!atlas_pipeline_ready` (initial warm-up or live HDR/tonemapping/
+///   prepass pipeline-gen reset), live `BaseAtlasChunkEntity` chunks stay
+///   `Visibility::Hidden` (while the warm-up sentinels stay `Visibility::Visible`
+///   to compile pipelines and emit the readiness ack) and `PointCloud` markers
+///   stay visible so both never draw simultaneously and no black hole appears.
+/// - On the exact frame `atlas_pipeline_ready` flips `false -> true`, flips
+///   live `BaseAtlasChunkEntity` to `Visibility::Visible` in the SAME frame
+///   that `PointCloud` hides all non-Hero resident Base/Mid markers.
+/// - On the exact frame `atlas_pipeline_ready` flips `true -> false`, hides
+///   live `BaseAtlasChunkEntity` back to `Visibility::Hidden` in the SAME frame
+///   that `PointCloud` restores markers.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn sync_atlas_point_cloud_hiding(
-    atlas: Res<BaseBillboardAtlas>,
+    mut atlas: ResMut<BaseBillboardAtlas>,
     hero_state: Res<ImageLoadingState>,
     hero_readiness: Option<Res<HeroSurfaceReadinessBridge>>,
     mut cloud: ResMut<PointCloud>,
-    mut synced_ready: Local<bool>,
+    mut chunk_vis: Query<&mut Visibility, With<BaseAtlasChunkEntity>>,
+    added_chunks: Query<(), Added<BaseAtlasChunkEntity>>,
+    mut synced_ready: Local<Option<bool>>,
 ) {
     let ready = hero_readiness
         .as_deref()
         .is_none_or(HeroSurfaceReadinessBridge::atlas_pipeline_ready);
+    let edge = *synced_ready != Some(ready);
+    if edge || !added_chunks.is_empty() {
+        atlas.sync_chunk_visibility_for_pipeline(ready, &mut chunk_vis);
+    }
     if !ready {
-        if *synced_ready && atlas.is_active() {
+        if *synced_ready == Some(true) && atlas.is_active() {
             for id in atlas.resident_tile_ids() {
                 if !hero_state.is_drawable(id) {
                     cloud.set_point_visible(id, true);
@@ -1136,13 +1146,14 @@ pub(crate) fn sync_atlas_point_cloud_hiding(
                 }
             }
         }
-        *synced_ready = false;
+        *synced_ready = Some(false);
         return;
     }
-    if *synced_ready || !atlas.is_active() {
+    if *synced_ready == Some(true) || !atlas.is_active() {
+        *synced_ready = Some(true);
         return;
     }
-    *synced_ready = true;
+    *synced_ready = Some(true);
     for id in atlas.resident_tile_ids() {
         if !hero_state.is_drawable(id) {
             cloud.set_point_visible(id, false);
@@ -1161,8 +1172,8 @@ mod tests {
     use crate::{
         catalog_load::point_cloud_points,
         media_decode::{
-            BillboardTextureEncoding, BillboardTextureFormat, BASE_TILE_BC1_BYTES,
-            MID_TILE_BC7_BYTES,
+            encode_mid_tile_from_dynamic, BillboardTextureEncoding, BillboardTextureFormat,
+            BASE_TILE_BC1_BYTES, MID_TILE_BC7_BYTES,
         },
         point_cloud::{apply_point_cloud_edits, PointCloudMaterial},
     };
@@ -1236,6 +1247,7 @@ mod tests {
         let buffers = Assets::<bevy::render::storage::ShaderStorageBuffer>::default();
         let mut base_mats = Assets::<BaseBillboardMaterial>::default();
         let mut pc_mats = Assets::<PointCloudMaterial>::default();
+        let mut pc_bridge = crate::point_cloud::PointCloudRenderBridge::default();
         let mut cloud = PointCloud::default();
         let mut queue = bevy::ecs::world::CommandQueue::default();
         {
@@ -1243,7 +1255,9 @@ mod tests {
             cloud.rebuild(
                 &mut commands,
                 &mut meshes,
+                &buffers,
                 &mut pc_mats,
+                &mut pc_bridge,
                 point_cloud_points(&points),
                 0.12,
             );
@@ -1274,9 +1288,21 @@ mod tests {
             "128px image must be skipped by eligible_for_mid_tile"
         );
 
-        // Start with atlas_pipeline_ready = false so PointCloud stays visible while shaders compile!
+        // Start with atlas_pipeline_ready = false so PointCloud stays visible
+        // AND live BaseAtlasChunkEntity meshes stay Hidden while warm-up
+        // sentinels remain Visible to compile shaders!
         let mut readiness = HeroSurfaceReadinessBridge::new(true);
         readiness.set_atlas_pipeline_ready_for_test(false);
+        let (warmup_opaque, warmup_masked) = crate::base_atlas::spawn_atlas_pipeline_warmup(
+            &mut app.world_mut().commands(),
+            &mut meshes,
+            &images,
+            &buffers,
+            &mut base_mats,
+            &mut bridge,
+        );
+        readiness.set_atlas_warmup_entities(warmup_opaque, warmup_masked);
+        app.world_mut().flush();
 
         let state = ImageLoadingState::new(points.clone(), 6 * gib, 4, 0);
         app.insert_resource(state)
@@ -1315,6 +1341,14 @@ mod tests {
             Projection::Perspective(PerspectiveProjection::default()),
         ));
 
+        let live_chunk_visibilities = |world: &mut World| -> Vec<Visibility> {
+            world
+                .query_filtered::<&Visibility, With<BaseAtlasChunkEntity>>()
+                .iter(world)
+                .copied()
+                .collect()
+        };
+
         // Deliver Mid + Mid->Base piggyback for id=1 while atlas_pipeline_ready == false.
         let hash1 = point_visual_hash(&points[0]);
         app.world()
@@ -1337,17 +1371,40 @@ mod tests {
             app.world().resource::<PointCloud>().is_point_visible(1),
             "PointCloud must remain visible until atlas_pipeline_ready flips true"
         );
+        let hidden_chunks = live_chunk_visibilities(app.world_mut());
+        assert!(!hidden_chunks.is_empty());
+        assert!(
+            hidden_chunks.iter().all(|v| *v == Visibility::Hidden),
+            "live BaseAtlasChunkEntity meshes must stay Hidden while !atlas_pipeline_ready, got: {hidden_chunks:?}"
+        );
+        assert_eq!(
+            *app.world().get::<Visibility>(warmup_opaque).unwrap(),
+            Visibility::Visible,
+            "warm-up opaque sentinel must stay Visible while pipelines compile"
+        );
+        assert_eq!(
+            *app.world().get::<Visibility>(warmup_masked).unwrap(),
+            Visibility::Visible,
+            "warm-up masked sentinel must stay Visible while pipelines compile"
+        );
 
-        // Once atlas_pipeline_ready becomes true, sync_atlas_point_cloud_hiding hides PointCloud!
+        // Once atlas_pipeline_ready becomes true, sync_atlas_point_cloud_hiding
+        // flips live BaseAtlasChunkEntity to Visible AND hides PointCloud on the SAME frame!
         app.world_mut()
             .resource_mut::<HeroSurfaceReadinessBridge>()
             .set_atlas_pipeline_ready_for_test(true);
         app.update();
         assert!(!app.world().resource::<PointCloud>().is_point_visible(1));
+        let visible_chunks = live_chunk_visibilities(app.world_mut());
+        assert!(
+            visible_chunks.contains(&Visibility::Visible),
+            "live opaque BaseAtlasChunkEntity must flip Visible atomically on atlas_pipeline_ready"
+        );
 
         // Live pipeline-gen reset (`atlas_pipeline_ready: true -> false`):
-        // PointCloud marker MUST restore immediately (zero black-hole frame!)
-        // and hide again once readiness returns!
+        // Live chunks MUST hide back to Hidden in the SAME frame PointCloud restores
+        // fallback markers (zero double-draw, zero black hole!), while warm-up
+        // sentinels remain Visible!
         app.world_mut()
             .resource_mut::<HeroSurfaceReadinessBridge>()
             .bump_view_pipeline_gen();
@@ -1356,11 +1413,28 @@ mod tests {
             app.world().resource::<PointCloud>().is_point_visible(1),
             "dropping atlas_pipeline_ready on a live pipeline-gen change must restore PointCloud fallback"
         );
+        let rehidden_chunks = live_chunk_visibilities(app.world_mut());
+        assert!(
+            rehidden_chunks.iter().all(|v| *v == Visibility::Hidden),
+            "live BaseAtlasChunkEntity meshes must flip back to Hidden on pipeline-gen reset, got: {rehidden_chunks:?}"
+        );
+        assert_eq!(
+            *app.world().get::<Visibility>(warmup_opaque).unwrap(),
+            Visibility::Visible
+        );
+        assert_eq!(
+            *app.world().get::<Visibility>(warmup_masked).unwrap(),
+            Visibility::Visible
+        );
         app.world_mut()
             .resource_mut::<HeroSurfaceReadinessBridge>()
             .set_atlas_pipeline_ready_for_test(true);
         app.update();
         assert!(!app.world().resource::<PointCloud>().is_point_visible(1));
+        assert!(
+            live_chunk_visibilities(app.world_mut()).contains(&Visibility::Visible),
+            "live BaseAtlasChunkEntity must reveal again once pipeline readiness recovers"
+        );
 
         // Evicting id=1 on GPU yield reveals PointCloud and rebakes its urgent chunk same frame!
         app.world_mut()
@@ -1425,6 +1499,7 @@ mod tests {
         let buffers = Assets::<bevy::render::storage::ShaderStorageBuffer>::default();
         let mut base_mats = Assets::<BaseBillboardMaterial>::default();
         let mut pc_mats = Assets::<PointCloudMaterial>::default();
+        let mut pc_bridge = crate::point_cloud::PointCloudRenderBridge::default();
         let mut cloud = PointCloud::default();
         let budget_4layers = 400 * 1024 * 1024usize;
         let mut queue = bevy::ecs::world::CommandQueue::default();
@@ -1433,7 +1508,9 @@ mod tests {
             cloud.rebuild(
                 &mut commands,
                 &mut meshes,
+                &buffers,
                 &mut pc_mats,
+                &mut pc_bridge,
                 point_cloud_points(&points),
                 0.12,
             );

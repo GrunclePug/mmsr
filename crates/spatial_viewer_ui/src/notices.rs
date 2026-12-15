@@ -76,13 +76,17 @@ pub fn update_viewer_notices(
     notices.age(time.elapsed_secs_f64());
     let text = notices.text();
     for (mut shown, kind) in &mut text_query {
-        if matches!(*kind, ViewerUiText::Notices) && **shown != text {
-            **shown = text.clone();
+        if matches!(*kind, ViewerUiText::Notices) {
+            crate::set_text_if_neq(&mut shown, &text);
         }
     }
     for (mut node, panel) in &mut panel_query {
         if matches!(*panel, ViewerUiPanel::Notices) {
-            node.display = crate::display_if(!notices.messages.is_empty());
+            crate::set_field(
+                &mut node,
+                |node| &mut node.display,
+                crate::display_if(!notices.messages.is_empty()),
+            );
         }
     }
 }

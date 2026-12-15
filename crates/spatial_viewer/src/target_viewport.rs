@@ -976,13 +976,21 @@ fn sync_target_viewport_camera_and_target(
     let live = pause.discovering() && panel.is_target_viewport_live();
     let vp_size = overlay_layout.viewport_size;
     let active = live && vp_size.x >= 16.0 && vp_size.y >= 16.0;
-    camera.is_active = active;
-    viewport_tex.active = active;
-    viewport_tex.logical_size = vp_size;
-    *msaa = Msaa::Sample4;
+    if camera.is_active != active {
+        camera.is_active = active;
+    }
+    if viewport_tex.active != active {
+        viewport_tex.active = active;
+    }
+    if viewport_tex.logical_size != vp_size {
+        viewport_tex.logical_size = vp_size;
+    }
+    msaa.set_if_neq(Msaa::Sample4);
 
     let clear_col = ui_color(theme.void.background.bottom);
-    camera.clear_color = ClearColorConfig::Custom(clear_col);
+    if !matches!(camera.clear_color, ClearColorConfig::Custom(c) if c == clear_col) {
+        camera.clear_color = ClearColorConfig::Custom(clear_col);
+    }
     if !active {
         return;
     }
@@ -1812,7 +1820,7 @@ mod tests {
             panic!("expected u32 indices");
         };
         let mut signed_vol6 = 0.0_f32;
-        for tri in idx.chunks_exact(3) {
+        for tri in idx.as_chunks::<3>().0 {
             let p0 = Vec3::from_array(pos[tri[0] as usize]);
             let p1 = Vec3::from_array(pos[tri[1] as usize]);
             let p2 = Vec3::from_array(pos[tri[2] as usize]);
@@ -1842,7 +1850,7 @@ mod tests {
         let Indices::U32(lidx) = locked.indices().expect("locked indices") else {
             panic!("expected u32 indices");
         };
-        for tri in lidx.chunks_exact(3) {
+        for tri in lidx.as_chunks::<3>().0 {
             let p0 = Vec3::from_array(lpos[tri[0] as usize]);
             let p1 = Vec3::from_array(lpos[tri[1] as usize]);
             let p2 = Vec3::from_array(lpos[tri[2] as usize]);

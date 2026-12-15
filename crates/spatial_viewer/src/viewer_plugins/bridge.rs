@@ -2315,7 +2315,12 @@ mod tests {
                 .shadow_pixels(&surface_key)
                 .expect("radar shadow pixels exist");
             assert_eq!(pixels.len(), 256 * 256 * 4);
-            let non_zero = pixels.chunks_exact(4).filter(|px| px[3] > 0).count();
+            let non_zero = pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|px| px[3] > 0)
+                .count();
             assert!(
                 non_zero > 1000,
                 "expected spatial-minimap to draw non-empty radar pixels, got {non_zero} opaque px"
@@ -2766,7 +2771,12 @@ mod tests {
             .resource::<PluginSurfaceTextures>()
             .shadow_pixels(&chart_key)
             .expect("histogram shadow pixels exist");
-        let opaque_px = chart_pixels.chunks_exact(4).filter(|px| px[3] > 0).count();
+        let opaque_px = chart_pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[3] > 0)
+            .count();
         assert!(
             opaque_px > 500,
             "expected catalog-lens to render non-empty histogram pixels, got {opaque_px}"

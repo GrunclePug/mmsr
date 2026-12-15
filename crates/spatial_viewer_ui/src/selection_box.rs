@@ -40,13 +40,13 @@ pub fn update_selection_box(
     for mut node in &mut nodes {
         match selection_box.rect {
             Some(rect) => {
-                node.display = Display::Flex;
-                node.left = Val::Px(rect.min.x);
-                node.top = Val::Px(rect.min.y);
-                node.width = Val::Px(rect.width());
-                node.height = Val::Px(rect.height());
+                crate::set_field(&mut node, |node| &mut node.display, Display::Flex);
+                crate::set_field(&mut node, |node| &mut node.left, Val::Px(rect.min.x));
+                crate::set_field(&mut node, |node| &mut node.top, Val::Px(rect.min.y));
+                crate::set_field(&mut node, |node| &mut node.width, Val::Px(rect.width()));
+                crate::set_field(&mut node, |node| &mut node.height, Val::Px(rect.height()));
             }
-            None => node.display = Display::None,
+            None => crate::set_field(&mut node, |node| &mut node.display, Display::None),
         }
     }
 }

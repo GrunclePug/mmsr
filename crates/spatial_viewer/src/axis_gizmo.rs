@@ -510,25 +510,35 @@ pub fn update_axis_gizmo_viewport(
         .and_then(|window| axis_gizmo_canvas_layout(window.resolution.size()));
     let Some(layout) = layout else {
         for mut camera in &mut cameras {
-            camera.is_active = false;
+            if camera.is_active {
+                camera.is_active = false;
+            }
         }
         for (_, _, mut visibility) in &mut canvases {
-            *visibility = Visibility::Hidden;
+            visibility.set_if_neq(Visibility::Hidden);
         }
         return;
     };
 
     for mut camera in &mut cameras {
-        camera.is_active = true;
+        if !camera.is_active {
+            camera.is_active = true;
+        }
     }
     let window_size = windows
         .single()
         .map(|window| window.resolution.size())
         .unwrap_or(Vec2::ZERO);
+    let target_size = Some(Vec2::splat(layout.size));
+    let target_translation = axis_gizmo_canvas_translation(window_size, layout);
     for (mut sprite, mut transform, mut visibility) in &mut canvases {
-        sprite.custom_size = Some(Vec2::splat(layout.size));
-        transform.translation = axis_gizmo_canvas_translation(window_size, layout);
-        *visibility = Visibility::Visible;
+        if sprite.custom_size != target_size {
+            sprite.custom_size = target_size;
+        }
+        if transform.translation != target_translation {
+            transform.translation = target_translation;
+        }
+        visibility.set_if_neq(Visibility::Visible);
     }
 }
 
@@ -544,8 +554,13 @@ pub fn sync_axis_gizmo_camera(
     };
 
     let forward = main_transform.rotation.mul_vec3(Vec3::NEG_Z);
-    gizmo_transform.translation = -forward * GIZMO_CAMERA_DISTANCE;
-    gizmo_transform.rotation = main_transform.rotation;
+    let target_translation = -forward * GIZMO_CAMERA_DISTANCE;
+    if gizmo_transform.translation != target_translation {
+        gizmo_transform.translation = target_translation;
+    }
+    if gizmo_transform.rotation != main_transform.rotation {
+        gizmo_transform.rotation = main_transform.rotation;
+    }
 }
 
 pub fn sync_axis_gizmo_labels(
@@ -557,8 +572,13 @@ pub fn sync_axis_gizmo_labels(
     };
     let camera_backward = camera_transform.rotation.mul_vec3(Vec3::Z);
     for (label, mut label_transform) in &mut labels {
-        label_transform.translation = label.anchor + camera_backward * label.camera_depth_offset;
-        label_transform.rotation = camera_transform.rotation;
+        let target_translation = label.anchor + camera_backward * label.camera_depth_offset;
+        if label_transform.translation != target_translation {
+            label_transform.translation = target_translation;
+        }
+        if label_transform.rotation != camera_transform.rotation {
+            label_transform.rotation = camera_transform.rotation;
+        }
     }
 }
 
@@ -1781,7 +1801,7 @@ mod tests {
             ((subdivisions + 1) * (subdivisions + 2) / 2) as usize
         );
         assert_eq!(indices.len() / 3, (subdivisions * subdivisions) as usize);
-        for triangle in indices.chunks_exact(3) {
+        for triangle in indices.as_chunks::<3>().0 {
             let [a, b, c] = [
                 positions[triangle[0] as usize],
                 positions[triangle[1] as usize],

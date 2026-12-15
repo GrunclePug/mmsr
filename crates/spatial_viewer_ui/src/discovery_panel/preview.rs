@@ -754,24 +754,36 @@ pub(crate) fn sync_stage(
         Query<&mut Node, With<PreviewRail>>,
         Query<&mut EngravedLabel, With<PreviewCounterLabel>>,
     )>,
+    mut initialized: Local<bool>,
+    mut was_open: Local<bool>,
 ) {
     let open_digest = if pause.discovering() && panel.workspace == DiscoveryWorkspace::Review {
         panel.review.preview_digest.as_deref()
     } else {
         None
     };
+    if open_digest.is_none() && *initialized && !*was_open {
+        return;
+    }
 
     // Opaque: the covered toolbar and grid stay laid out underneath but must
     // not show through, so the only controls in view are live ones.
     let scrim_col = ui_color(theme.void.background.bottom.with_alpha(1.0));
     let edge_col = ui_color(theme.border.subtle);
     let sem = panel.semantic_active();
-    let vis = panel.review.visible_indices(sem);
+    let vis = if open_digest.is_some() {
+        panel.review.visible_indices(sem)
+    } else {
+        Vec::new()
+    };
     let found = open_digest.and_then(|d| {
         vis.iter()
             .position(|&i| panel.review.items[i].digest == d)
             .map(|pos| (pos, &panel.review.items[vis[pos]]))
     });
+
+    *initialized = true;
+    *was_open = found.is_some();
 
     // The covered workspace keeps its layout (the grid must not move) but
     // draws nothing, so no covered text or tile peeks past the overlay.
@@ -784,16 +796,20 @@ pub(crate) fn sync_stage(
         vis.set_if_neq(covered);
     }
     for (mut node, mut bg, mut edge) in &mut stage_q.p0() {
-        node.display = display_if(found.is_some());
-        bg.0 = scrim_col;
-        *edge = BorderColor::all(edge_col);
+        crate::set_field(
+            &mut node,
+            |node| &mut node.display,
+            display_if(found.is_some()),
+        );
+        bg.set_if_neq(BackgroundColor(scrim_col));
+        edge.set_if_neq(BorderColor::all(edge_col));
     }
     let Some((pos, item)) = found else {
         for (mut img, mut node) in &mut stage_q.p3() {
             if img.image != Handle::default() {
                 img.image = Handle::default();
             }
-            node.display = Display::None;
+            crate::set_field(&mut node, |node| &mut node.display, Display::None);
         }
         return;
     };

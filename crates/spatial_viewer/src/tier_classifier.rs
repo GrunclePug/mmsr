@@ -124,6 +124,7 @@ pub const ST_MID_REDUNDANT: u32 = 1 << 16;
 /// restores Hero eligibility).
 pub const ST_HERO_REDUNDANT: u32 = 1 << 17;
 
+const ST_ANY_RESIDENT: u32 = ST_RESIDENT_BASE | ST_RESIDENT_MID | ST_RESIDENT_HERO;
 const ST_ANY_ACTIVE_WORK: u32 =
     ST_IN_FLIGHT_BASE | ST_IN_FLIGHT_MID | ST_IN_FLIGHT_HERO | ST_STAGED_HERO;
 const ST_ACTIVE_WORK_NON_MID: u32 = ST_IN_FLIGHT_BASE | ST_IN_FLIGHT_HERO | ST_STAGED_HERO;
@@ -538,6 +539,9 @@ pub struct BillboardTierStore {
     mid_slots: Vec<u32>,
     hero_slots: Vec<u32>,
     revised_slots: Vec<u32>,
+    /// Incremental O(1) count of slots with at least one resident tier
+    /// (`ST_RESIDENT_BASE | ST_RESIDENT_MID | ST_RESIDENT_HERO`).
+    unique_covered: usize,
     base_failed_revision: u64,
     /// Tracks whether any slot may hold `ST_IN_FLIGHT_BASE | ST_STAGED_BASE |
     /// ST_CACHED_BASE` so `clear_base_workers()` is O(1) on paused frames once
@@ -599,6 +603,7 @@ impl BillboardTierStore {
             mid_slots: Vec::new(),
             hero_slots: Vec::new(),
             revised_slots: Vec::new(),
+            unique_covered: 0,
             base_failed_revision: 0,
             base_workers_dirty: false,
             mid_workers_dirty: false,
@@ -690,6 +695,7 @@ impl BillboardTierStore {
         self.mid_slots.clear();
         self.hero_slots.clear();
         self.revised_slots.clear();
+        self.unique_covered = 0;
         self.base_workers_dirty = false;
         self.mid_workers_dirty = false;
         self.reservoir.clear();
@@ -848,11 +854,18 @@ impl BillboardTierStore {
     pub fn set_resident_base(&mut self, image_id: usize, resident: bool) {
         if let Some(&slot) = self.id_to_slot.get(&image_id) {
             let i = slot as usize;
+            let was_cov = (self.state[i] & ST_ANY_RESIDENT) != 0;
             if resident {
                 self.state[i] |= ST_RESIDENT_BASE;
                 self.state[i] &= !(ST_BASE_FAILED | ST_CACHED_BASE);
+                if !was_cov {
+                    self.unique_covered += 1;
+                }
             } else if (self.state[i] & ST_RESIDENT_BASE) != 0 {
                 self.state[i] &= !ST_RESIDENT_BASE;
+                if was_cov && (self.state[i] & ST_ANY_RESIDENT) == 0 {
+                    self.unique_covered = self.unique_covered.saturating_sub(1);
+                }
                 self.zero_base_streak = 0;
                 self.zero_mid_streak = 0;
                 self.zero_hero_streak = 0;
@@ -862,7 +875,12 @@ impl BillboardTierStore {
 
     pub fn clear_all_resident_base(&mut self) {
         for st in &mut self.state {
-            *st &= !ST_RESIDENT_BASE;
+            if (*st & ST_RESIDENT_BASE) != 0 {
+                *st &= !ST_RESIDENT_BASE;
+                if (*st & ST_ANY_RESIDENT) == 0 {
+                    self.unique_covered = self.unique_covered.saturating_sub(1);
+                }
+            }
         }
         self.zero_base_streak = 0;
         self.zero_mid_streak = 0;
@@ -1006,15 +1024,22 @@ impl BillboardTierStore {
             return;
         };
         let i = slot as usize;
+        let was_cov = (self.state[i] & ST_ANY_RESIDENT) != 0;
         let was_mid = (self.state[i] & ST_RESIDENT_MID) != 0;
         if resident {
             self.state[i] |= ST_RESIDENT_MID;
             self.state[i] &= !ST_MID_FAILED;
+            if !was_cov {
+                self.unique_covered += 1;
+            }
             if !was_mid {
                 self.mid_slots.push(slot);
             }
         } else if was_mid {
             self.state[i] &= !ST_RESIDENT_MID;
+            if was_cov && (self.state[i] & ST_ANY_RESIDENT) == 0 {
+                self.unique_covered = self.unique_covered.saturating_sub(1);
+            }
             if let Some(pos) = self.mid_slots.iter().position(|&s| s == slot) {
                 self.mid_slots.swap_remove(pos);
             }
@@ -1025,7 +1050,13 @@ impl BillboardTierStore {
 
     pub fn clear_all_resident_mid(&mut self) {
         for &slot in &self.mid_slots {
-            self.state[slot as usize] &= !ST_RESIDENT_MID;
+            let st = &mut self.state[slot as usize];
+            if (*st & ST_RESIDENT_MID) != 0 {
+                *st &= !ST_RESIDENT_MID;
+                if (*st & ST_ANY_RESIDENT) == 0 {
+                    self.unique_covered = self.unique_covered.saturating_sub(1);
+                }
+            }
         }
         self.mid_slots.clear();
         self.zero_mid_streak = 0;
@@ -1102,12 +1133,18 @@ impl BillboardTierStore {
     }
 
     /// Counts unique decodable images covered by at least one resident tier
-    /// (Base, Mid, or Hero).
+    /// (Base, Mid, or Hero) in O(1).
+    #[inline]
     pub fn unique_covered_count(&self) -> usize {
-        self.state
-            .iter()
-            .filter(|&&st| (st & (ST_RESIDENT_BASE | ST_RESIDENT_MID | ST_RESIDENT_HERO)) != 0)
-            .count()
+        debug_assert_eq!(
+            self.unique_covered,
+            self.state
+                .iter()
+                .filter(|&&st| (st & ST_ANY_RESIDENT) != 0)
+                .count(),
+            "incremental unique_covered diverged from resident state bits"
+        );
+        self.unique_covered
     }
 
     // --- Authoritative Hero tier state mutators ---
@@ -1122,6 +1159,7 @@ impl BillboardTierStore {
             return;
         };
         let i = slot as usize;
+        let was_cov = (self.state[i] & ST_ANY_RESIDENT) != 0;
         let was_hero = (self.state[i] & ST_RESIDENT_HERO) != 0;
         if let Some(bytes) = actual_bytes {
             let b = bytes.min(u32::MAX as usize) as u32;
@@ -1131,6 +1169,9 @@ impl BillboardTierStore {
         if resident {
             self.state[i] |= ST_RESIDENT_HERO;
             self.state[i] &= !(ST_HERO_FAILED | ST_IN_FLIGHT_HERO | ST_STAGED_HERO);
+            if !was_cov {
+                self.unique_covered += 1;
+            }
             if !was_hero {
                 self.hero_slots.push(slot);
             }
@@ -1138,6 +1179,9 @@ impl BillboardTierStore {
             self.zero_hero_streak = 0;
         } else {
             self.state[i] &= !ST_RESIDENT_HERO;
+            if was_cov && (self.state[i] & ST_ANY_RESIDENT) == 0 {
+                self.unique_covered = self.unique_covered.saturating_sub(1);
+            }
             if was_hero {
                 if let Some(pos) = self.hero_slots.iter().position(|&s| s == slot) {
                     self.hero_slots.swap_remove(pos);
@@ -1277,10 +1321,14 @@ impl BillboardTierStore {
                 let i = slot as usize;
                 self.scales[i] = 0.0;
                 self.frame_eval_stamp[i] = 0;
+                let was_cov = (self.state[i] & ST_ANY_RESIDENT) != 0;
                 let was_mid = (self.state[i] & ST_RESIDENT_MID) != 0;
                 let was_hero = (self.state[i] & ST_RESIDENT_HERO) != 0;
                 let was_revised = (self.state[i] & ST_REVISED_HERO) != 0;
                 self.state[i] = 0;
+                if was_cov {
+                    self.unique_covered = self.unique_covered.saturating_sub(1);
+                }
                 if was_mid {
                     if let Some(pos) = self.mid_slots.iter().position(|&s| s == slot) {
                         self.mid_slots.swap_remove(pos);
@@ -3717,7 +3765,7 @@ pub(crate) fn debug_audit_tier_store(
     hero_readiness: Option<Res<crate::image_loading::HeroSurfaceReadinessBridge>>,
 ) {
     *frame = frame.wrapping_add(1);
-    if (*frame % 120) == 0 && !store.is_empty() {
+    if (*frame).is_multiple_of(120) && !store.is_empty() {
         let atlas_ready = hero_readiness
             .as_deref()
             .is_none_or(crate::image_loading::HeroSurfaceReadinessBridge::atlas_pipeline_ready);
@@ -5706,5 +5754,54 @@ mod tests {
         store.zero_hero_streak = 99;
         store.set_base_failed(3, true);
         assert_eq!(store.zero_hero_streak, 0);
+    }
+
+    #[test]
+    fn incremental_unique_covered_count_matches_brute_force_across_all_transitions() {
+        let mut pts: Vec<BillboardPoint> = (1..=6)
+            .map(|id| test_point(id, Vec3::new(id as f32 * 2.0, 0.0, -5.0), 1024))
+            .collect();
+        let mut store = BillboardTierStore::default();
+        store.rebuild_for_points(&pts, false, |_| 4 * 1024 * 1024);
+        assert_eq!(store.unique_covered_count(), 0);
+
+        // Overlapping Base + Mid + Hero on id=1 counts once.
+        store.set_resident_base(1, true);
+        assert_eq!(store.unique_covered_count(), 1);
+        store.set_resident_mid(1, true);
+        store.set_resident_hero(1, true, Some(4 * 1024 * 1024));
+        assert_eq!(store.unique_covered_count(), 1);
+
+        // Distinct tiers on ids 2, 3, 4.
+        store.set_resident_base(2, true);
+        store.set_resident_mid(3, true);
+        store.set_resident_hero(4, true, Some(4 * 1024 * 1024));
+        assert_eq!(store.unique_covered_count(), 4);
+
+        // Removing Base from id=1 leaves it covered by Mid+Hero; removing from id=2 drops it.
+        store.set_resident_base(1, false);
+        assert_eq!(store.unique_covered_count(), 4);
+        store.set_resident_base(2, false);
+        assert_eq!(store.unique_covered_count(), 3);
+
+        // Bulk clears preserve items covered by remaining tiers.
+        store.set_resident_base(2, true);
+        store.set_resident_base(5, true);
+        assert_eq!(store.unique_covered_count(), 5);
+        store.clear_all_resident_base();
+        assert_eq!(store.unique_covered_count(), 3); // ids 1, 3, 4
+
+        store.clear_all_resident_mid();
+        assert_eq!(store.unique_covered_count(), 2); // ids 1 (Hero), 4 (Hero)
+
+        // Non-decodable patch_point clears residency and decrements counter.
+        pts[0].display_face_path = None;
+        pts[0].tile = None;
+        store.patch_point(&pts[0], false, 0, true);
+        assert_eq!(store.unique_covered_count(), 1); // id 4
+
+        // Rebuilding resets cleanly to 0.
+        store.rebuild_for_points(&pts, false, |_| 4 * 1024 * 1024);
+        assert_eq!(store.unique_covered_count(), 0);
     }
 }

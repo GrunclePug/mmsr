@@ -1539,13 +1539,25 @@ pub(crate) fn sync_toolbar(
         Query<&mut Node, With<ReviewSizeLabel>>,
         Query<(&mut Node, &mut HudSegmented), With<ReviewSizeTrack>>,
     )>,
+    mut initialized: Local<bool>,
+    mut was_shown: Local<bool>,
 ) {
     let show_ws = pause.discovering() && panel.workspace == DiscoveryWorkspace::Review;
-    for mut node in &mut tb_q.p0() {
-        node.display = display_if(show_ws);
-    }
     if !show_ws {
+        let needs_hide = !*initialized || *was_shown;
+        *initialized = true;
+        *was_shown = false;
+        if needs_hide {
+            for mut node in &mut tb_q.p0() {
+                crate::set_field(&mut node, |node| &mut node.display, Display::None);
+            }
+        }
         return;
+    }
+    *initialized = true;
+    *was_shown = true;
+    for mut node in &mut tb_q.p0() {
+        crate::set_field(&mut node, |node| &mut node.display, Display::Flex);
     }
 
     let compact = panel.compact;
@@ -2305,7 +2317,7 @@ fn footer_shedding(
     (picker_w, show_sel_keys, show_save_to, cta_w, discard_label)
 }
 
-#[allow(clippy::type_complexity)]
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub(crate) fn sync_footer_dest(
     panel: Res<Panel>,
     pause: Res<PauseMenuState>,
@@ -2323,13 +2335,25 @@ pub(crate) fn sync_footer_dest(
         Query<(&mut Node, &mut HoverTip), With<ReviewDestSingleRow>>,
         Query<&mut Text, With<ReviewDestSingleLabel>>,
     )>,
+    mut initialized: Local<bool>,
+    mut was_shown: Local<bool>,
 ) {
     let show_ws = pause.discovering() && panel.workspace == DiscoveryWorkspace::Review;
-    for mut node in &mut dest_q.p0() {
-        node.display = display_if(show_ws);
-    }
     if !show_ws {
+        let needs_hide = !*initialized || *was_shown;
+        *initialized = true;
+        *was_shown = false;
+        if needs_hide {
+            for mut node in &mut dest_q.p0() {
+                crate::set_field(&mut node, |node| &mut node.display, Display::None);
+            }
+        }
         return;
+    }
+    *initialized = true;
+    *was_shown = true;
+    for mut node in &mut dest_q.p0() {
+        crate::set_field(&mut node, |node| &mut node.display, Display::Flex);
     }
 
     let dests = &panel.pools.destinations;
