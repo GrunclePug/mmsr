@@ -51,6 +51,7 @@ use crate::{
     point_cloud::{update_view_bounds, ViewBounds},
     session_stream::report_session_viewport,
     splat::SplatActive,
+    tier_classifier::BillboardTierStore,
     video_controls::ray_rect_hit,
     viewer_plugins::bridge::{collect_and_apply_sandbox_outputs, ViewerPluginsRuntime},
     ExplorerScene, FlyCamera, NavigationTargets,
@@ -362,11 +363,13 @@ impl Surroundings<'_, '_> {
 }
 
 /// Starts and ends morphs, and moves what is loaded along with them.
+#[allow(clippy::too_many_arguments)]
 fn drive_morph(
     time: Res<Time<Real>>,
     mut morph: ResMut<ImageMorph>,
     scene: Res<ExplorerScene>,
     mut loading: ResMut<ImageLoadingState>,
+    mut tiers: ResMut<BillboardTierStore>,
     mut navigation_targets: ResMut<NavigationTargets>,
     surroundings: Surroundings,
     mut billboards: Query<(&MediaBillboard, &mut Transform), Without<FlyCamera>>,
@@ -375,7 +378,7 @@ fn drive_morph(
     morph.thumbnails.receive();
     morph
         .thumbnails
-        .set_paused(morph.run.is_none() && loading.decode_backlog() > 0);
+        .set_paused(morph.run.is_none() && loading.decode_backlog_with_tiers(Some(&tiers)) > 0);
 
     let mut over = surroundings.splats_active();
     if let Some(run) = &mut morph.run {
@@ -430,8 +433,12 @@ fn drive_morph(
     if landed {
         let points = run.as_shown(&scene.image_points);
         navigation_targets.replace_positions(points.iter().map(|point| point.position));
+        for point in &points {
+            tiers.set_position(point.image_id, point.position);
+        }
         let dropped = loading.update_points(points);
         debug_assert!(dropped.is_some_and(|dropped| dropped.is_empty()));
+        loading.sync_hero_bits_for_loaded(&mut tiers);
         if run.returning {
             morph.run = None;
         }

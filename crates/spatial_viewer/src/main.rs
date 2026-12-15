@@ -196,7 +196,7 @@ use session_stream::{
     SessionStreamTask,
 };
 use sources_store::load_last_sources;
-use tier_classifier::{PointResidencySnapshot, TierClassifier};
+use tier_classifier::BillboardTierStore;
 use tile_cache::TileCacheConfig;
 use trajectories::{handle_trajectory_actions, sync_trajectory_overlay, TrajectoryPaths};
 use video_controls::{
@@ -228,7 +228,7 @@ struct TileCacheOverrides {
 struct BaseAtlasSetup<'w> {
     atlas: ResMut<'w, BaseBillboardAtlas>,
     bridge: ResMut<'w, BaseAtlasRenderBridge>,
-    classifier: ResMut<'w, TierClassifier>,
+    tiers: ResMut<'w, BillboardTierStore>,
     hero_readiness: Option<ResMut<'w, HeroSurfaceReadinessBridge>>,
     materials: ResMut<'w, Assets<BaseBillboardMaterial>>,
     storage_buffers: Res<'w, Assets<ShaderStorageBuffer>>,
@@ -242,7 +242,7 @@ struct BaseAtlasHandoff<'w> {
     atlas: Option<ResMut<'w, BaseBillboardAtlas>>,
     bridge: Option<ResMut<'w, BaseAtlasRenderBridge>>,
     loader: Option<ResMut<'w, BaseTileLoader>>,
-    classifier: Option<ResMut<'w, TierClassifier>>,
+    tiers: ResMut<'w, BillboardTierStore>,
     materials: Option<ResMut<'w, Assets<BaseBillboardMaterial>>>,
     meshes: Option<ResMut<'w, Assets<Mesh>>>,
     storage_buffers: Option<Res<'w, Assets<ShaderStorageBuffer>>>,
@@ -888,7 +888,7 @@ fn main() -> Result<()> {
         .add_plugins(PointCloudPlugin)
         .add_plugins(BaseAtlasPlugin)
         .add_plugins(HeroReadinessPlugin)
-        .init_resource::<TierClassifier>()
+        .init_resource::<BillboardTierStore>()
         .add_plugins(video_texture::VideoTexturePlugin)
         .add_plugins(live_windows::LiveWindowsPlugin)
         .add_plugins(performance::PerformanceHarnessPlugin)
@@ -1123,6 +1123,8 @@ fn main() -> Result<()> {
                             receive_image_loads.run_if(billboards_active),
                             commit_ready_hero_billboards.run_if(billboards_active),
                             receive_base_tiles.run_if(billboards_active),
+                            #[cfg(debug_assertions)]
+                            tier_classifier::debug_audit_tier_store.run_if(billboards_active),
                             launch_revealed_images,
                         )
                             .chain(),
@@ -1494,10 +1496,24 @@ fn setup_scene(
         .as_deref()
         .is_some_and(|active| active.0);
     if splat_starting {
-        base_setup
-            .atlas
-            .set_active(false, &mut base_setup.bridge, &mut base_setup.materials);
+        base_setup.tiers.rebuild_for_points(&[], false, |_| 0);
+        base_setup.atlas.set_active(
+            false,
+            &mut base_setup.bridge,
+            &mut base_setup.materials,
+            &mut base_setup.tiers,
+        );
     } else {
+        let mut bytes_by_id = initial_classifier_bytes
+            .into_iter()
+            .collect::<std::collections::HashMap<_, _>>();
+        base_setup
+            .tiers
+            .rebuild_for_points(&scene.image_points, any_scored, |point| {
+                bytes_by_id
+                    .remove(&point.image_id)
+                    .unwrap_or(4 * 1024 * 1024)
+            });
         base_setup.atlas.rebuild_for_points(
             &mut commands,
             &mut meshes,
@@ -1509,31 +1525,17 @@ fn setup_scene(
             scene.billboard_world_size,
             effective_budget,
             false,
+            &mut base_setup.tiers,
         );
-        let hydrated_ids = base_loader.reset_for_points(
+        let _ = base_loader.reset_for_points(
             &scene.image_points,
             Some(&base_setup.video_times),
             &base_setup.atlas,
             scene.image_concurrency,
             true,
             loading_uploads_paused,
+            &mut base_setup.tiers,
         );
-        let mut bytes_by_id = initial_classifier_bytes
-            .into_iter()
-            .collect::<std::collections::HashMap<_, _>>();
-        base_setup.classifier.rebuild_for_points(
-            &scene.image_points,
-            any_scored,
-            |point| {
-                bytes_by_id
-                    .remove(&point.image_id)
-                    .unwrap_or(4 * 1024 * 1024)
-            },
-            |_| PointResidencySnapshot::default(),
-        );
-        base_setup
-            .classifier
-            .mark_cached_on_disk_batch(&hydrated_ids);
     }
     commands.insert_resource(base_loader);
     let decodable = scene
@@ -2178,17 +2180,15 @@ fn sync_renderer_handoff(
             params.billboard_controls.max_texture_side,
         );
         if let Some(loader) = params.base.loader.as_deref_mut() {
-            loader.cancel_all();
+            loader.cancel_all(&mut params.base.tiers);
         }
-        if let Some(classifier) = params.base.classifier.as_deref_mut() {
-            classifier.rebuild_for_points(&[], false, |_| 0, |_| PointResidencySnapshot::default());
-        }
+        params.base.tiers.rebuild_for_points(&[], false, |_| 0);
         if let (Some(atlas), Some(bridge), Some(base_mats)) = (
             params.base.atlas.as_deref_mut(),
             params.base.bridge.as_deref_mut(),
             params.base.materials.as_deref_mut(),
         ) {
-            atlas.set_active(false, bridge, base_mats);
+            atlas.set_active(false, bridge, base_mats, &mut params.base.tiers);
             for point in &params.scene.image_points {
                 if point.is_decodable() {
                     params.cloud.set_point_visible(point.image_id, true);
@@ -2209,49 +2209,34 @@ fn sync_renderer_handoff(
             params.scene.image_concurrency,
             params.billboard_controls.max_texture_side,
         );
-        if let (Some(atlas), Some(bridge), Some(base_mats), Some(meshes), Some(storage_buffers)) = (
+        if let (Some(atlas), Some(bridge), Some(base_mats), Some(_), Some(_)) = (
             params.base.atlas.as_deref_mut(),
             params.base.bridge.as_deref_mut(),
             params.base.materials.as_deref_mut(),
-            params.base.meshes.as_deref_mut(),
+            params.base.meshes.as_deref(),
             params.base.storage_buffers.as_deref(),
         ) {
-            atlas.set_active(true, bridge, base_mats);
-            atlas.rebuild_for_points(
-                &mut params.commands,
-                meshes,
-                &params.images,
-                storage_buffers,
-                base_mats,
-                bridge,
-                &params.scene.image_points,
-                params.scene.billboard_world_size,
-                params.loading_state.total_texture_budget_bytes(),
-                false,
-            );
-            let hydrated_ids = if let Some(loader) = params.base.loader.as_deref_mut() {
-                loader.reset_for_points(
-                    &params.scene.image_points,
-                    Some(&params.base.video_times),
-                    atlas,
-                    params.scene.image_concurrency,
-                    true,
-                    params.loading_state.uploads_paused(),
-                )
-            } else {
-                Vec::new()
-            };
-            if let Some(classifier) = params.base.classifier.as_deref_mut() {
-                let any_scored = params.loading_state.any_scored();
-                classifier.rebuild_for_points(
-                    &params.scene.image_points,
-                    any_scored,
-                    |point| params.loading_state.point_texture_bytes(point),
-                    |_| PointResidencySnapshot::default(),
-                );
-                classifier.mark_cached_on_disk_batch(&hydrated_ids);
-            }
+            atlas.set_active(true, bridge, base_mats, &mut params.base.tiers);
         }
+        crate::catalog_load::sync_billboard_tier_stores_for_points(
+            &mut params.commands,
+            &params.scene.image_points,
+            params.scene.billboard_world_size,
+            params.scene.image_concurrency,
+            false,
+            true,
+            &params.loading_state,
+            None,
+            params.base.meshes.as_deref_mut(),
+            &params.images,
+            params.base.atlas.as_deref_mut(),
+            params.base.bridge.as_deref_mut(),
+            params.base.materials.as_deref_mut(),
+            params.base.storage_buffers.as_deref(),
+            params.base.loader.as_deref_mut(),
+            Some(&params.base.video_times),
+            &mut params.base.tiers,
+        );
     }
 }
 

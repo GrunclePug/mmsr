@@ -85,7 +85,7 @@ use crate::image_loading::{
 };
 use crate::image_morph::ImageMorph;
 use crate::point_cloud::{PointCloud, ViewBounds};
-use crate::tier_classifier::TierClassifier;
+use crate::tier_classifier::BillboardTierStore;
 use crate::video_controls::{ray_plane_hit, ray_rect_hit};
 use crate::video_strip::{nearest_strip_hit, VideoStripHitQuery};
 use crate::{cursor_to_render_target_position, ExplorerScene, FlyCamera, SceneRenderTarget};
@@ -744,7 +744,7 @@ pub struct SelectionDragStores<'w> {
     placeable_moves: MessageWriter<'w, PlaceableMoved>,
     morph: Res<'w, ImageMorph>,
     base_atlas: Option<ResMut<'w, BaseBillboardAtlas>>,
-    tier_classifier: Option<ResMut<'w, TierClassifier>>,
+    tiers: ResMut<'w, BillboardTierStore>,
     control_panel: Option<Res<'w, ControlPanelState>>,
     view_bounds: Option<Res<'w, ViewBounds>>,
 }
@@ -1642,9 +1642,7 @@ fn move_point(
     if let Some(atlas) = stores.base_atlas.as_deref_mut() {
         atlas.set_position(image_id, position, base_chunk_aabbs);
     }
-    if let Some(classifier) = stores.tier_classifier.as_deref_mut() {
-        classifier.set_position(image_id, position);
-    }
+    stores.tiers.set_position(image_id, position);
     if let Some(point_index) = stores.index.get(image_id) {
         if let Some(point) = stores.scene.image_points.get_mut(point_index) {
             if point.image_id == image_id {
@@ -2548,6 +2546,7 @@ mod tests {
             .init_resource::<CatalogLoadTask>()
             .init_resource::<FolderViewState>()
             .init_resource::<ImageMorph>()
+            .init_resource::<BillboardTierStore>()
             .add_systems(Update, handle_selection_and_drag);
         app.world_mut().spawn((
             FlyCamera {

@@ -538,6 +538,7 @@ fn run_scenario(scenario: &BenchScenario) -> BenchMetrics {
         .init_resource::<Assets<StandardMaterial>>()
         .init_resource::<Assets<PointCloudMaterial>>()
         .init_resource::<PointCloud>()
+        .init_resource::<crate::tier_classifier::BillboardTierStore>()
         .add_systems(Update, receive_image_loads);
 
     // Populate PointCloud + ViewBounds for ultra-dense catalogs (> 60k points)
@@ -1483,7 +1484,7 @@ fn fifty_thousand_tiered_billboards_stay_within_vram_with_fast_scheduling() {
     use crate::base_atlas::{BaseAtlasRenderBridge, BaseBillboardAtlas, BaseBillboardMaterial};
     use crate::image_loading::schedule_tiered_billboard_loads_with_dispatch;
     use crate::media_decode::{EncodedBaseTile, BASE_TILE_BC1_BYTES};
-    use crate::tier_classifier::{PointResidencySnapshot, TierClassifier};
+    use crate::tier_classifier::{audit_state_consistency, BillboardTierStore};
 
     let point_count = 50_000usize;
     let budget_mib = 6144u32; // 6 GiB default slider
@@ -1529,6 +1530,8 @@ fn fifty_thousand_tiered_billboards_stay_within_vram_with_fast_scheduling() {
     let mut atlas = BaseBillboardAtlas::default();
     atlas.configure_device(encoding, 256);
     let mut bridge = BaseAtlasRenderBridge::default();
+    let mut tiers = BillboardTierStore::default();
+    tiers.rebuild_for_points(&points, false, |p| state.point_texture_bytes(p));
     let mut meshes = Assets::<Mesh>::default();
     let images = Assets::<Image>::default();
     let buffers = Assets::<bevy::render::storage::ShaderStorageBuffer>::default();
@@ -1547,6 +1550,7 @@ fn fifty_thousand_tiered_billboards_stay_within_vram_with_fast_scheduling() {
             REF_DISTANCE,
             budget_bytes,
             false,
+            &mut tiers,
         );
     }
     queue.apply(app.world_mut());
@@ -1559,7 +1563,7 @@ fn fifty_thousand_tiered_billboards_stay_within_vram_with_fast_scheduling() {
             bc1: true,
             mips: vec![0u8; BASE_TILE_BC1_BYTES],
         };
-        atlas.install_tile(id, tile, &mut bridge, None, Vec3::ZERO);
+        atlas.install_tile(id, tile, &mut bridge, None, Vec3::ZERO, &mut tiers);
     }
     assert_eq!(atlas.resident_tile_count(), point_count);
     let base_vram = atlas.allocated_vram_bytes();
@@ -1567,17 +1571,6 @@ fn fifty_thousand_tiered_billboards_stay_within_vram_with_fast_scheduling() {
         base_vram < 600 * MIB,
         "50k BC1 base atlas should sit around ~525 MiB, got {} MiB",
         base_vram / MIB
-    );
-
-    let mut classifier = TierClassifier::default();
-    classifier.rebuild_for_points(
-        &points,
-        false,
-        |p| state.point_texture_bytes(p),
-        |_| PointResidencySnapshot {
-            resident_base: true,
-            ..Default::default()
-        },
     );
 
     let camera_entity = app
@@ -1596,7 +1589,7 @@ fn fifty_thousand_tiered_billboards_stay_within_vram_with_fast_scheduling() {
     app.insert_resource(state)
         .insert_resource(atlas)
         .insert_resource(bridge)
-        .insert_resource(classifier)
+        .insert_resource(tiers)
         .insert_resource(BillboardControls::new(budget_mib, 0))
         .insert_resource(pause_menu)
         .insert_resource(BillboardMesh(Handle::default()))
@@ -1695,7 +1688,7 @@ fn fifty_thousand_tiered_billboards_stay_within_vram_with_fast_scheduling() {
             let mut queue = bevy::ecs::world::CommandQueue::default();
             world.resource_scope(|world, mut state: Mut<ImageLoadingState>| {
                 world.resource_scope(|world, mut atlas: Mut<BaseBillboardAtlas>| {
-                    world.resource_scope(|world, mut clf: Mut<TierClassifier>| {
+                    world.resource_scope(|world, mut tiers: Mut<BillboardTierStore>| {
                         world.resource_scope(|world, mut budget: Mut<DecodeBudget>| {
                             world.resource_scope(|world, mut images: Mut<Assets<Image>>| {
                                 world.resource_scope(
@@ -1723,7 +1716,7 @@ fn fifty_thousand_tiered_billboards_stay_within_vram_with_fast_scheduling() {
                                                     &mut cloud,
                                                     Some(&mut atlas),
                                                     None,
-                                                    &mut clf,
+                                                    &mut tiers,
                                                     |state, point, texture_limit, _, victims, _| {
                                                         let (_, true_size, decode_secs) =
                                                             meta_by_id[&point.image_id];
@@ -1744,7 +1737,7 @@ fn fifty_thousand_tiered_billboards_stay_within_vram_with_fast_scheduling() {
                                                             true_source_size: true_size,
                                                         });
                                                     },
-                                                    |_, _, _| false,
+                                                    |_, _, _, _| false,
                                                 );
                                             },
                                         );
@@ -1762,6 +1755,10 @@ fn fifty_thousand_tiered_billboards_stay_within_vram_with_fast_scheduling() {
 
         let state = app.world().resource::<ImageLoadingState>();
         let atlas = app.world().resource::<BaseBillboardAtlas>();
+        let tiers = app.world().resource::<BillboardTierStore>();
+        if frame % 40 == 0 || frame + 1 == total_frames {
+            audit_state_consistency(tiers, state, atlas, None);
+        }
         let combined = state.resident_bytes() + atlas.allocated_vram_bytes();
         peak_combined_bytes = peak_combined_bytes.max(combined);
     }

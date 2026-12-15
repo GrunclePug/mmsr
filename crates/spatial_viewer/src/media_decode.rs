@@ -2281,7 +2281,7 @@ fn resize_rgb_linear(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32)
         let src_row = &src[y * src_stride..(y + 1) * src_stride];
         let dst_row = &mut horiz[y * dw..(y + 1) * dw];
         let mut w_off = 0usize;
-        for dx in 0..dw {
+        for (dx, dst_px) in dst_row.iter_mut().enumerate() {
             let start = xw.starts[dx];
             let len = xw.lens[dx];
             let ws = &xw.weights[w_off..w_off + len];
@@ -2295,7 +2295,7 @@ fn resize_rgb_linear(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32)
                 g += f32::from(srgb_to_lin[src_row[p + 1] as usize]) * w;
                 b += f32::from(srgb_to_lin[src_row[p + 2] as usize]) * w;
             }
-            dst_row[dx] = [r, g, b];
+            *dst_px = [r, g, b];
         }
     }
 
@@ -2348,7 +2348,7 @@ fn resize_rgba_linear(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32
             let src_row = &src[y * src_stride..(y + 1) * src_stride];
             let dst_row = &mut horiz[y * dw..(y + 1) * dw];
             let mut w_off = 0usize;
-            for dx in 0..dw {
+            for (dx, dst_px) in dst_row.iter_mut().enumerate() {
                 let start = xw.starts[dx];
                 let len = xw.lens[dx];
                 let ws = &xw.weights[w_off..w_off + len];
@@ -2362,7 +2362,7 @@ fn resize_rgba_linear(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32
                     g += f32::from(srgb_to_lin[src_row[p + 1] as usize]) * w;
                     b += f32::from(srgb_to_lin[src_row[p + 2] as usize]) * w;
                 }
-                dst_row[dx] = [r, g, b];
+                *dst_px = [r, g, b];
             }
         }
         let mut dst = vec![0u8; dw * dh * 4];
@@ -2402,7 +2402,7 @@ fn resize_rgba_linear(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32
         let src_row = &src[y * src_stride..(y + 1) * src_stride];
         let dst_row = &mut horiz[y * dw..(y + 1) * dw];
         let mut w_off = 0usize;
-        for dx in 0..dw {
+        for (dx, dst_px) in dst_row.iter_mut().enumerate() {
             let start = xw.starts[dx];
             let len = xw.lens[dx];
             let ws = &xw.weights[w_off..w_off + len];
@@ -2419,7 +2419,7 @@ fn resize_rgba_linear(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32
                 b += f32::from(srgb_to_lin[src_row[p + 2] as usize]) * aw;
                 a += aw;
             }
-            dst_row[dx] = [r, g, b, a];
+            *dst_px = [r, g, b, a];
         }
     }
 

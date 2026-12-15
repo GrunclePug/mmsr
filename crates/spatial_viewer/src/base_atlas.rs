@@ -55,6 +55,7 @@ use crate::{
     },
     point_cloud::ViewBounds,
     splat::SplatActive,
+    tier_classifier::BillboardTierStore,
     FlyCamera,
 };
 
@@ -1023,6 +1024,14 @@ impl BaseBillboardAtlas {
             .is_some_and(|&slot| self.tile_slots[slot as usize] != INVALID_TILE_SLOT)
     }
 
+    #[cfg(any(test, debug_assertions))]
+    pub(crate) fn resident_tile_ids(&self) -> impl Iterator<Item = usize> + '_ {
+        self.image_ids
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, &id)| (self.tile_slots[slot] != INVALID_TILE_SLOT).then_some(id))
+    }
+
     pub fn visual_hash_of(&self, image_id: usize) -> Option<u64> {
         self.id_to_slot
             .get(&image_id)
@@ -1147,7 +1156,12 @@ impl BaseBillboardAtlas {
         world_size: f32,
         total_budget_bytes: usize,
         preserve_tiles: bool,
+        tiers: &mut BillboardTierStore,
     ) {
+        // Derivation contract: clear all Base residency bits up front and re-set
+        // ONLY the tiles that survive into the rebuilt atlas below.
+        tiers.clear_all_resident_base();
+
         // Capture existing tiles so folder open/close or rearrangements keep
         // every resident GPU tile in place with zero re-uploads.
         let mut preserved: HashMap<usize, (u64, u32, [f32; 2], u32)> = if preserve_tiles {
@@ -1286,6 +1300,7 @@ impl BaseBillboardAtlas {
                         & !(BASE_FLAG_HIDDEN_BY_HERO | BASE_FLAG_WITHHELD | BASE_FLAG_SCORE_DIMMED);
                     self.tile_owner[old_tile as usize] = slot;
                     self.resident_tile_count += 1;
+                    tiers.set_resident_base(point.image_id, true);
                 }
             }
             if point.score.is_none() {
@@ -1430,8 +1445,9 @@ impl BaseBillboardAtlas {
         bridge: &mut BaseAtlasRenderBridge,
         chunk_vis: Option<&mut Query<&mut Visibility, With<BaseAtlasChunkEntity>>>,
         camera_pos: Vec3,
+        tiers: &mut BillboardTierStore,
     ) -> Option<usize> {
-        self.install_tile_with_victim(image_id, tile, bridge, chunk_vis, camera_pos, None)
+        self.install_tile_with_victim(image_id, tile, bridge, chunk_vis, camera_pos, None, tiers)
     }
 
     /// Like [`Self::install_tile`], honoring a classifier-selected
@@ -1445,6 +1461,7 @@ impl BaseBillboardAtlas {
         mut chunk_vis: Option<&mut Query<&mut Visibility, With<BaseAtlasChunkEntity>>>,
         camera_pos: Vec3,
         preferred_victim: Option<usize>,
+        tiers: &mut BillboardTierStore,
     ) -> Option<usize> {
         let &slot = self.id_to_slot.get(&image_id)?;
         let slot_idx = slot as usize;
@@ -1554,6 +1571,11 @@ impl BaseBillboardAtlas {
             use_bc1: tile.bc1,
             mips: tile.mips,
         });
+
+        if let Some(vid) = evicted_id {
+            tiers.set_resident_base(vid, false);
+        }
+        tiers.set_resident_base(image_id, true);
 
         evicted_id
     }
@@ -1722,14 +1744,17 @@ impl BaseBillboardAtlas {
         image_id: usize,
         new_point: &BillboardPoint,
         chunk_vis: Option<&mut Query<&mut Visibility, With<BaseAtlasChunkEntity>>>,
+        tiers: &mut BillboardTierStore,
     ) {
         let Some(&slot) = self.id_to_slot.get(&image_id) else {
+            tiers.set_resident_base(image_id, false);
             return;
         };
         let slot_idx = slot as usize;
         self.visual_hashes[slot_idx] = point_visual_hash(new_point);
         let tile_slot = self.tile_slots[slot_idx];
         if tile_slot == INVALID_TILE_SLOT {
+            tiers.set_resident_base(image_id, false);
             return;
         }
         let was_alpha = (self.gpu_instances[slot_idx].flags() & BASE_FLAG_HAS_ALPHA) != 0;
@@ -1737,6 +1762,7 @@ impl BaseBillboardAtlas {
         self.tile_owner[tile_slot as usize] = INVALID_TILE_SLOT;
         self.free_tile_slots.push(tile_slot);
         self.resident_tile_count = self.resident_tile_count.saturating_sub(1);
+        tiers.set_resident_base(image_id, false);
 
         let old_flags = self.gpu_instances[slot_idx].flags();
         self.gpu_instances[slot_idx].tile_slot = INVALID_TILE_SLOT;
@@ -1772,6 +1798,7 @@ impl BaseBillboardAtlas {
         bridge: &mut BaseAtlasRenderBridge,
         materials: &mut Assets<BaseBillboardMaterial>,
         mut chunk_vis: Option<&mut Query<&mut Visibility, With<BaseAtlasChunkEntity>>>,
+        tiers: &mut BillboardTierStore,
     ) -> (Vec<usize>, bool) {
         let count = self.gpu_instances.len();
         if !self.active || count == 0 {
@@ -1881,7 +1908,9 @@ impl BaseBillboardAtlas {
                         }
                     }
                 }
-                evicted.push(self.image_ids[idx]);
+                let evicted_id = self.image_ids[idx];
+                tiers.set_resident_base(evicted_id, false);
+                evicted.push(evicted_id);
             }
             self.tile_owner.truncate(target_slots);
             self.free_tile_slots = low_free;
@@ -1932,11 +1961,15 @@ impl BaseBillboardAtlas {
         active: bool,
         bridge: &mut BaseAtlasRenderBridge,
         materials: &mut Assets<BaseBillboardMaterial>,
+        tiers: &mut BillboardTierStore,
     ) {
         if self.active == active {
             return;
         }
         self.active = active;
+        if !active {
+            tiers.clear_all_resident_base();
+        }
         if !active && self.allocated_layers > 0 {
             self.allocated_layers = 0;
             self.resident_tile_count = 0;
@@ -2178,7 +2211,7 @@ pub(crate) struct BaseFrameSyncContext<'w> {
     loading: Option<Res<'w, crate::image_loading::ImageLoadingState>>,
     cloud: Option<ResMut<'w, crate::point_cloud::PointCloud>>,
     loader: Option<ResMut<'w, crate::base_tile_loader::BaseTileLoader>>,
-    classifier: Option<ResMut<'w, crate::tier_classifier::TierClassifier>>,
+    tiers: ResMut<'w, BillboardTierStore>,
     scene: Option<Res<'w, crate::ExplorerScene>>,
     video_times: crate::video_controls::OptionalVideoStillTimes<'w>,
 }
@@ -2201,7 +2234,7 @@ pub(crate) fn sync_base_atlas_frame(
     camera_query: Query<&Transform, With<FlyCamera>>,
 ) {
     let active = !splat_active.0;
-    atlas.set_active(active, &mut bridge, &mut materials);
+    atlas.set_active(active, &mut bridge, &mut materials, &mut sync_ctx.tiers);
     if active {
         if let Some(loading) = sync_ctx.loading.as_deref() {
             let (evicted, grew) = atlas.enforce_budget(
@@ -2209,6 +2242,7 @@ pub(crate) fn sync_base_atlas_frame(
                 &mut bridge,
                 &mut materials,
                 Some(&mut chunk_vis),
+                &mut sync_ctx.tiers,
             );
             if !evicted.is_empty() {
                 if let Some(cloud) = sync_ctx.cloud.as_deref_mut() {
@@ -2218,27 +2252,17 @@ pub(crate) fn sync_base_atlas_frame(
                         }
                     }
                 }
-                if let Some(classifier) = sync_ctx.classifier.as_deref_mut() {
-                    for &id in &evicted {
-                        classifier.set_resident_base(id, false);
-                    }
-                }
             }
             if (!evicted.is_empty() || grew) && !loading.uploads_paused() {
                 if let (Some(loader), Some(scene)) =
                     (sync_ctx.loader.as_deref_mut(), sync_ctx.scene.as_deref())
                 {
-                    let indexed = loader.requeue_missing(
+                    loader.requeue_missing(
                         &scene.image_points,
                         Some(&sync_ctx.video_times),
                         &atlas,
+                        &mut sync_ctx.tiers,
                     );
-                    if let Some(classifier) = sync_ctx.classifier.as_deref_mut() {
-                        classifier.clear_base_failures();
-                        for id in indexed {
-                            classifier.set_cached_on_disk(id, true);
-                        }
-                    }
                 }
             }
         }
@@ -2529,6 +2553,7 @@ mod tests {
             1,
         );
         let mut bridge = BaseAtlasRenderBridge::default();
+        let mut tiers = BillboardTierStore::default();
 
         let points: Vec<BillboardPoint> = (0..6)
             .map(|i| {
@@ -2539,6 +2564,7 @@ mod tests {
                 )
             })
             .collect();
+        tiers.rebuild_for_points(&points, false, |_| 4 * 1024 * 1024);
 
         {
             let mut commands = world.commands();
@@ -2557,6 +2583,7 @@ mod tests {
                 4.0,
                 64 * 1024 * 1024,
                 false,
+                &mut tiers,
             );
         }
         assert_eq!(atlas.tile_capacity(), 4);
@@ -2569,17 +2596,27 @@ mod tests {
                 &mut bridge,
                 None,
                 Vec3::ZERO,
+                &mut tiers,
             );
             assert!(evicted.is_none());
+            assert!(tiers.is_resident_base(i));
         }
         assert_eq!(atlas.resident_tile_count(), 4);
 
         // 5th tile must evict the farthest resident (image_id 3 at z = -40).
-        let evicted =
-            atlas.install_tile(4, test_tile(200, 300, false), &mut bridge, None, Vec3::ZERO);
+        let evicted = atlas.install_tile(
+            4,
+            test_tile(200, 300, false),
+            &mut bridge,
+            None,
+            Vec3::ZERO,
+            &mut tiers,
+        );
         assert_eq!(evicted, Some(3));
         assert!(!atlas.has_tile(3));
+        assert!(!tiers.is_resident_base(3));
         assert!(atlas.has_tile(4));
+        assert!(tiers.is_resident_base(4));
         assert_eq!(atlas.resident_tile_count(), 4);
 
         // Toggle Hero hide/show and verify coalesced dirty patch upload.
@@ -2610,10 +2647,12 @@ mod tests {
             2,
         );
         let mut bridge = BaseAtlasRenderBridge::default();
+        let mut tiers = BillboardTierStore::default();
         let points = vec![
             test_point(10, Vec3::new(0.0, 0.0, -10.0), UVec2::new(1000, 1000)),
             test_point(20, Vec3::new(0.0, 0.0, -20.0), UVec2::new(1000, 1000)),
         ];
+        tiers.rebuild_for_points(&points, false, |_| 4 * 1024 * 1024);
         {
             let mut commands = world.commands();
             let mut meshes = Assets::<Mesh>::default();
@@ -2631,6 +2670,7 @@ mod tests {
                 4.0,
                 64 * 1024 * 1024,
                 false,
+                &mut tiers,
             );
         }
         atlas.install_tile(
@@ -2639,6 +2679,7 @@ mod tests {
             &mut bridge,
             None,
             Vec3::ZERO,
+            &mut tiers,
         );
         atlas.install_tile(
             20,
@@ -2646,6 +2687,7 @@ mod tests {
             &mut bridge,
             None,
             Vec3::ZERO,
+            &mut tiers,
         );
 
         let cam = GlobalTransform::from_translation(Vec3::ZERO);
@@ -2691,6 +2733,7 @@ mod tests {
             4,
         );
         let mut bridge = BaseAtlasRenderBridge::default();
+        let mut tiers = BillboardTierStore::default();
         let mut meshes = Assets::<Mesh>::default();
         let images = Assets::<Image>::default();
         let buffers = Assets::<ShaderStorageBuffer>::default();
@@ -2699,6 +2742,7 @@ mod tests {
         let all_points: Vec<BillboardPoint> = (0..8)
             .map(|i| test_point(i, Vec3::new(i as f32, 0.0, -10.0), UVec2::splat(256)))
             .collect();
+        tiers.rebuild_for_points(&all_points, false, |_| 4 * 1024 * 1024);
         // Budget big enough for 4 layers (per_layer ~43 KiB -> 2 MiB gives 4 layers).
         let big_budget = 2 * 1024 * 1024;
         {
@@ -2714,11 +2758,19 @@ mod tests {
                 4.0,
                 big_budget,
                 false,
+                &mut tiers,
             );
         }
         assert_eq!(atlas.tile_capacity(), 8);
         for i in 0..8 {
-            atlas.install_tile(i, test_tile(256, 256, false), &mut bridge, None, Vec3::ZERO);
+            atlas.install_tile(
+                i,
+                test_tile(256, 256, false),
+                &mut bridge,
+                None,
+                Vec3::ZERO,
+                &mut tiers,
+            );
         }
         // Clear pending extract state to simulate tiles already resident on GPU.
         bridge.pending_atlas_alloc = None;
@@ -2735,6 +2787,7 @@ mod tests {
             .collect();
         assert_eq!(high_points.len(), 4);
 
+        tiers.rebuild_for_points(&high_points, false, |_| 4 * 1024 * 1024);
         {
             let mut commands = world.commands();
             atlas.rebuild_for_points(
@@ -2748,10 +2801,12 @@ mod tests {
                 4.0,
                 big_budget,
                 true,
+                &mut tiers,
             );
         }
         // Same-frame enforce_budget with unchanged budget must NOT shrink or evict.
-        let (evicted, grew) = atlas.enforce_budget(big_budget, &mut bridge, &mut materials, None);
+        let (evicted, grew) =
+            atlas.enforce_budget(big_budget, &mut bridge, &mut materials, None, &mut tiers);
         assert!(
             evicted.is_empty(),
             "shrinking point count must not evict surviving tiles"
@@ -2759,14 +2814,20 @@ mod tests {
         assert!(!grew);
         for p in &high_points {
             assert!(atlas.has_tile(p.image_id));
+            assert!(tiers.is_resident_base(p.image_id));
         }
 
         // Now shrink budget so max_layers == 1: all 4 surviving layer-1 tiles
         // must relocate into the 4 free layer-0 slots with zero evictions!
         let one_layer_budget = atlas.bytes_per_layer() * 5; // 20% = 1 layer
         assert_eq!(atlas.max_layers_for_budget(one_layer_budget), 1);
-        let (evicted_shrink, grew_shrink) =
-            atlas.enforce_budget(one_layer_budget, &mut bridge, &mut materials, None);
+        let (evicted_shrink, grew_shrink) = atlas.enforce_budget(
+            one_layer_budget,
+            &mut bridge,
+            &mut materials,
+            None,
+            &mut tiers,
+        );
         assert!(
             evicted_shrink.is_empty(),
             "high-layer tiles should relocate into free low slots instead of evicting"
@@ -2792,6 +2853,7 @@ mod tests {
         let mut world = World::new();
         let mut atlas = BaseBillboardAtlas::default();
         let mut bridge = BaseAtlasRenderBridge::default();
+        let mut tiers = BillboardTierStore::default();
         let mut meshes = Assets::<Mesh>::default();
         let images = Assets::<Image>::default();
         let buffers = Assets::<ShaderStorageBuffer>::default();
@@ -2812,6 +2874,7 @@ mod tests {
                 world_size,
                 64 * 1024 * 1024,
                 false,
+                &mut tiers,
             );
         }
         world.flush();
@@ -2840,12 +2903,13 @@ mod tests {
         let mut world = World::new();
         let mut atlas = BaseBillboardAtlas::default();
         let mut bridge = BaseAtlasRenderBridge::default();
+        let mut tiers = BillboardTierStore::default();
         let mut meshes = Assets::<Mesh>::default();
         let images = Assets::<Image>::default();
         let buffers = Assets::<ShaderStorageBuffer>::default();
         let mut materials = Assets::<BaseBillboardMaterial>::default();
 
-        atlas.set_active(false, &mut bridge, &mut materials);
+        atlas.set_active(false, &mut bridge, &mut materials, &mut tiers);
         let points: Vec<BillboardPoint> = (0..16)
             .map(|i| test_point(i, Vec3::new(i as f32, 0.0, -10.0), UVec2::splat(256)))
             .collect();
@@ -2862,6 +2926,7 @@ mod tests {
                 4.0,
                 256 * 1024 * 1024,
                 false,
+                &mut tiers,
             );
         }
         assert!(!atlas.is_active());
@@ -2938,6 +3003,7 @@ mod tests {
             .init_asset::<BaseBillboardMaterial>()
             .init_resource::<BaseBillboardAtlas>()
             .init_resource::<BaseAtlasRenderBridge>()
+            .init_resource::<BillboardTierStore>()
             .init_resource::<BillboardFacingSettings>()
             .init_resource::<ViewBounds>()
             .init_resource::<spatial_viewer_ui::ControlPanelState>()
@@ -2950,6 +3016,7 @@ mod tests {
             let mut queue = bevy::ecs::world::CommandQueue::default();
             let mut atlas = world.remove_resource::<BaseBillboardAtlas>().unwrap();
             let mut bridge = world.remove_resource::<BaseAtlasRenderBridge>().unwrap();
+            let mut tiers = world.remove_resource::<BillboardTierStore>().unwrap();
             let mut meshes = world.remove_resource::<Assets<Mesh>>().unwrap();
             let images = world.remove_resource::<Assets<Image>>().unwrap();
             let buffers = world
@@ -2958,6 +3025,7 @@ mod tests {
             let mut materials = world
                 .remove_resource::<Assets<BaseBillboardMaterial>>()
                 .unwrap();
+            tiers.rebuild_for_points(&points, false, |_| 4 * 1024 * 1024);
             {
                 let mut commands = Commands::new(&mut queue, world);
                 atlas.rebuild_for_points(
@@ -2971,11 +3039,13 @@ mod tests {
                     4.0,
                     256 * 1024 * 1024,
                     false,
+                    &mut tiers,
                 );
             }
             queue.apply(world);
             world.insert_resource(atlas);
             world.insert_resource(bridge);
+            world.insert_resource(tiers);
             world.insert_resource(meshes);
             world.insert_resource(images);
             world.insert_resource(buffers);

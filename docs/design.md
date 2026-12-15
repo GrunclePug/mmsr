@@ -169,24 +169,26 @@ The billboard renderer splits display into two decoupled tiers under the single
 - **Tier-2 Hero Full-Res BC7 (`ImageLoadingState`)**: Keeps the source-resolution
   BC7 pipeline for near quality, using the remaining VRAM budget after the base atlas
   slice, with direct RGB→BC7 compression that avoids intermediate RGBA8 expansion.
-- **Differentiable DOP Tier Classifier (`TierClassifier`)**: Replaces binary screen-height
-  thresholds, hysteresis latches, and frame-rate throttle timers in tier scheduling with a
-  continuous per-frame classification pass over flat SoA arrays (`positions`, `extents`,
-  `base_bytes`, `hero_bytes`, `tier_state`, `cached_on_disk`). (GPU upload pacing and
-  disk-cache flush/hydration I/O retain bounded per-frame/flush limits.) Each point's
-  importance and smooth perceptual quality gap between Untiled → Base → Hero are scored
-  against a scale-invariant VRAM shadow price and exact all-or-nothing multi-victim
-  displacement prefix table to emit a ranked per-frame dispatch queue across the shared
-  decode budget: close or hovered images go straight to Hero (piggybacking their
-  `128×128` BC1 tile only when missing), mid-field and distant images stream into Tier-0,
-  and large catalogs (50k+) use a prime-strided temporal reservoir to bound per-frame
-  scheduling work. Hero promotions wait for render-world `PreparedMaterial`, bind-group,
-  and specialized render-pipeline readiness before hiding Tier-0 Base tiles, and Hero
-  eviction clears `HIDDEN_BY_HERO` so images demote smoothly back to Tier-0 instead of
-  popping to cubes. Default SDR rendering and `--hdr` (unless `--tonemapping <name>` is
-  explicitly passed, matching the UI HDR toggle) use `Tonemapping::None`, and
-  `base_billboard.wgsl` applies the same score dimming and `tone_mapping` hook when
-  active, so Tier-0 and Hero match luminance in both SDR and HDR modes.
+- **Authoritative SoA Tier Store & Zero-`sqrt` SIMD Classifier (`BillboardTierStore`)**:
+  Stores per-point geometry, VRAM/decode costs, and packed `u32` residency, in-flight,
+  staged, failure, and revision flags in one authoritative flat SoA table (rebuilt by
+  derivation from physical owners and mechanically verified by `audit_state_consistency`).
+  Each frame runs a two-pass zero-`sqrt`, zero-`powf` classification pipeline: Pass 1
+  evaluates active slots once via a runtime-dispatched AVX2+FMA 8-wide SIMD kernel (with a
+  portable 8-wide fallback) into reusable `frame_w`/`frame_qb` scratch buffers (fusing a
+  zero-`sqrt` visibility gate for live coverage telemetry), and Pass 2 reads those exact
+  scores for Hero shadow pricing, Base victim selection, unified dispatch ranking, and
+  same-frame eviction checks with bit-identical (`to_bits()`) admission/eviction parity.
+  Close or hovered images go straight to Hero (piggybacking their `128×128` BC1 tile only
+  when missing), mid-field and distant images stream into Tier-0, and large catalogs
+  (50k+) use a 64-slot block-strided temporal reservoir so per-frame CPU stays O(1)-bounded.
+  Hero promotions wait for render-world `PreparedMaterial`, bind-group, and specialized
+  render-pipeline readiness before hiding Tier-0 Base tiles, and Hero eviction clears
+  `HIDDEN_BY_HERO` so images demote smoothly back to Tier-0 instead of popping to cubes.
+  Default SDR rendering and `--hdr` (unless `--tonemapping <name>` is explicitly passed,
+  matching the UI HDR toggle) use `Tonemapping::None`, and `base_billboard.wgsl` applies
+  the same score dimming and `tone_mapping` hook when active, so Tier-0 and Hero match
+  luminance in both SDR and HDR modes.
 
 #### Bounded single-file tile cache (disk-backed vs. RAM-only mode)
 

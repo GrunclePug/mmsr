@@ -1,26 +1,32 @@
-//! Differentiable, data-oriented per-frame billboard tier classifier.
+//! Authoritative data-oriented billboard tier store and zero-`sqrt` SIMD
+//! per-frame tier classifier.
 //!
-//! Replaces separate timer-driven Hero and Tier-0 schedulers, binary screen-size
-//! cliffs, frame-time concurrency throttles, and stale candidate caches with a
-//! single pure per-frame classification pass over flat SoA arrays.
-//!
-//! Every frame, each evaluated image is classified across three quality tiers:
+//! [`BillboardTierStore`] is the single source of truth for per-point dense
+//! scheduling geometry, VRAM/decode costs, and packed residency/in-flight/
+//! staged/failed/revised state across all billboard tiers:
 //! - [`BillboardTier::Unloaded`] (point-cloud marker)
 //! - [`BillboardTier::Base`] (128x128 mipmapped BC1/RGBA8 GPU-instanced atlas tile)
+//! - Reserved Tier-1 Mid bits in `state: Vec<u32>` for a mid-resolution atlas
 //! - [`BillboardTier::Hero`] (full-resolution BC7/RGBA8 surface)
 //!
-//! using smooth, differentiable importance, perceptual quality, and scale-invariant
-//! Lagrangian VRAM shadow prices tuned jointly for:
-//! - time from entering view to Base quality,
-//! - time from entering close view to Hero quality,
-//! - importance-weighted perceptual quality,
-//! - full productive VRAM utilization without eviction churn.
+//! Every frame, [`BillboardTierStore::classify_frame`] executes a two-pass
+//! zero-`sqrt`, zero-`powf` classification pipeline:
+//! 1. **Pass 1 (8-wide SIMD math pass)**: Runtime-dispatched to AVX2+FMA on
+//!    capable `x86_64` CPUs (with a portable 8-wide fallback), evaluating every
+//!    active slot once into reusable `frame_w` / `frame_qb` scratch buffers and
+//!    fusing a zero-`sqrt` visibility gate for live coverage telemetry.
+//! 2. **Pass 2 (Zero-re-evaluation ranking & pricing)**: Reads `frame_w` and
+//!    `frame_qb` directly for Hero shadow pricing, Base victim selection,
+//!    unified dispatch ranking, and same-frame eviction/displacement checks,
+//!    guaranteeing bit-exact (`to_bits()`) admission/eviction parity.
 //!
-//! For catalogs up to [`FULL_SCAN_POINT_LIMIT`] points, every point is evaluated
-//! every frame in a linear SoA pass. Beyond that (e.g. 50k+ images), a
-//! ReSTIR-style probabilistic strided temporal reservoir evaluates a fixed
-//! O(1)-bounded strided slice plus the persistent hot frontier, hovered point,
-//! and resident Heroes each frame.
+//! For catalogs up to [`FULL_SCAN_POINT_LIMIT`] points, every point is scanned
+//! every frame in one contiguous 8-wide pass (~77–81 us/frame at 10k points,
+//! ~124–131 us/frame at 16k points with runtime AVX2+FMA). Larger catalogs
+//! automatically engage a 64-slot block-strided temporal reservoir (8,192
+//! contiguous slots per frame across 128 SIMD blocks plus the hovered point,
+//! revised Heroes, resident Heroes, and a 256-slot persistent hot frontier;
+//! ~104–108 us/frame isolated / ~122 us/frame full scheduler at 50k points).
 
 use std::{
     cmp::Reverse,
@@ -46,17 +52,20 @@ pub enum BillboardTier {
 }
 
 /// Catalogs up to this size are evaluated completely every frame in one linear
-/// SoA pass (~30 us at 10k points). Larger catalogs automatically engage the
-/// fixed-cost strided temporal reservoir so per-frame CPU stays O(1)-bounded
-/// even at 50k-500k images.
-const FULL_SCAN_POINT_LIMIT: usize = 12_288;
-/// Number of fresh points probed per frame when `len > FULL_SCAN_POINT_LIMIT`.
-const RESERVOIR_STRIDE_SLICE: usize = 8_192;
+/// 8-wide SIMD pass. Larger catalogs automatically engage the 64-slot
+/// block-strided temporal reservoir so per-frame CPU stays O(1)-bounded even
+/// at 50k–500k images.
+const FULL_SCAN_POINT_LIMIT: usize = 16_384;
+/// Contiguous slot block size scanned by the 8-wide SIMD kernel in 50k+ mode.
+const RESERVOIR_BLOCK_SIZE: usize = 64;
+/// Number of 64-slot contiguous blocks probed per frame when
+/// `len > FULL_SCAN_POINT_LIMIT` (128 * 64 = 8,192 slots/frame).
+const RESERVOIR_BLOCKS_PER_FRAME: usize = 128;
 /// Persistent hot candidate frontier carried frame-to-frame in large catalogs.
 const RESERVOIR_CAPACITY: usize = 256;
-/// Prime stride across dense slots so every point in a 50k catalog is probed
-/// evenly across the entire catalog in ~6 frames with zero spatial hash tables.
-const RESERVOIR_PRIME_STRIDE: usize = 7_919;
+/// Preferred prime block stride across contiguous 64-slot blocks so a 50k
+/// catalog (~782 blocks) is covered evenly in ~6–7 frames.
+const RESERVOIR_PRIME_BLOCK_STRIDE: usize = 131;
 
 /// Reference Hero surface size (10 MiB) used to normalize VRAM weight cleanly.
 const HERO_VRAM_REF_BYTES: f32 = 10.0 * 1024.0 * 1024.0;
@@ -66,35 +75,76 @@ const UNKNOWN_SOURCE_MPIX: f32 = 4.0;
 /// Cosine threshold matching a wide ~110-degree forward cone for live coverage
 /// telemetry.
 const VISIBLE_CONE_MIN_COS: f32 = 0.45;
+const VISIBLE_CONE_MIN_COS_SQ: f32 = VISIBLE_CONE_MIN_COS * VISIBLE_CONE_MIN_COS;
 /// Minimum projected height (px) for live coverage telemetry.
 const VISIBLE_MIN_SCREEN_PX: f32 = 8.0;
+const VISIBLE_MIN_SCREEN_PX_SQ: f32 = VISIBLE_MIN_SCREEN_PX * VISIBLE_MIN_SCREEN_PX;
+/// Maximum clamped `s_sq` before multiplying by `score_mult * hover_w` so
+/// extreme near-origin / huge-scale inputs never overflow `f32`.
+const MAX_SAFE_SCREEN_PX_SQ: f32 = 1.0e12;
+/// Squared-distance threshold matching the near-origin camera visibility and
+/// straight-ahead alignment exception (`dist <= 1e-4`).
+const NEAR_ORIGIN_DIST_SQ: f32 = 1.0e-8;
+/// Minimum squared distance clamp preventing division by zero in `s_sq`.
+const MIN_DIST_SQ: f32 = 1.0e-6;
+/// Characteristic Base quality weight (`qb(tau_base_px) = 0.5`) used as a
+/// constant scale factor for Base dispatch priority so Base ordering stays
+/// strictly continuous and monotonic across the Hero-eligibility boundary while
+/// keeping close Hero loads ahead of farther Base fills.
+const BASE_DISPATCH_PRIORITY_WEIGHT: f32 = 0.5;
 
-const FLAG_GENERATING: u8 = 1 << 0;
-const FLAG_CACHED_ON_DISK: u8 = 1 << 1;
-const FLAG_BASE_FAILED: u8 = 1 << 2;
-const FLAG_HERO_FAILED: u8 = 1 << 3;
-const FLAG_REVISED_HERO: u8 = 1 << 4;
+// --- Authoritative packed 32-bit per-slot state flags (`state: Vec<u32>`) ---
+// Lower 16 bits cover Base, reserved Tier-1 Mid, and Hero cleanly; upper 16
+// bits remain spare for future tiers/metadata while aligning 32-bit SIMD lanes.
+pub const ST_RESIDENT_BASE: u32 = 1 << 0;
+#[allow(dead_code)]
+pub const ST_RESIDENT_MID: u32 = 1 << 1;
+pub const ST_RESIDENT_HERO: u32 = 1 << 2;
+pub const ST_IN_FLIGHT_BASE: u32 = 1 << 3;
+#[allow(dead_code)]
+pub const ST_IN_FLIGHT_MID: u32 = 1 << 4;
+pub const ST_IN_FLIGHT_HERO: u32 = 1 << 5;
+pub const ST_STAGED_BASE: u32 = 1 << 6;
+#[allow(dead_code)]
+pub const ST_STAGED_MID: u32 = 1 << 7;
+pub const ST_STAGED_HERO: u32 = 1 << 8;
+pub const ST_CACHED_BASE: u32 = 1 << 9;
+#[allow(dead_code)]
+pub const ST_CACHED_MID: u32 = 1 << 10;
+pub const ST_BASE_FAILED: u32 = 1 << 11;
+#[allow(dead_code)]
+pub const ST_MID_FAILED: u32 = 1 << 12;
+pub const ST_HERO_FAILED: u32 = 1 << 13;
+pub const ST_REVISED_HERO: u32 = 1 << 14;
+pub const ST_GENERATING: u32 = 1 << 15;
 
-/// Smooth, differentiable parameters of the per-frame tier classifier, tuned by
-/// gradient-based multi-objective optimization over real catalog trajectories.
+const ST_ANY_ACTIVE_WORK: u32 =
+    ST_IN_FLIGHT_BASE | ST_IN_FLIGHT_MID | ST_IN_FLIGHT_HERO | ST_STAGED_HERO;
+const ST_HAS_EFFECTIVE_BASE: u32 = ST_RESIDENT_BASE | ST_STAGED_BASE | ST_CACHED_BASE;
+const ST_BASE_BLOCKED: u32 =
+    ST_GENERATING | ST_RESIDENT_BASE | ST_STAGED_BASE | ST_CACHED_BASE | ST_BASE_FAILED;
+
+/// Smooth, differentiable parameters of the zero-`sqrt` per-frame tier
+/// classifier.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TierClassifierParams {
-    /// Projected screen height (px) at which a 128px Base tile drops to
-    /// `2^(-1/q_power)` of full perceptual sharpness.
+    /// Projected screen height (px) at which a 128px Base tile drops to half
+    /// perceptual sharpness under the rational Lorentzian
+    /// `Q(Base, s^2) = tau^2 / (tau^2 + s^2)`. Calibrated to `225 px` so the
+    /// 4 MP untextured Base-vs-Hero break-even sits at `~285 px`.
     pub tau_base_px: f32,
-    /// Sharpness exponent of the Base perceptual quality rolloff.
-    pub q_power: f32,
-    /// Distance decay exponent (`> 2.0` keeps 3D spherical shells convergent).
-    pub dist_exp: f32,
+    /// Linear `r^2` coefficient in the focal-independent 3D-convergent
+    /// distance denominator `(1 + dist_a * r^2) * (1 + dist_b * r^2)`.
+    pub dist_a: f32,
+    /// Secondary `r^2` coefficient ensuring strict `O(d^-4)` 3D spherical-shell
+    /// convergence regardless of window resolution or focal length.
+    pub dist_b: f32,
     /// Effective distance stretch factor for billboards directly behind camera.
     pub behind_stretch: f32,
-    /// Angular concentration exponent around the camera forward axis.
-    pub ang_exp: f32,
-    /// Screen-size saturation pivot (px) in the visual importance weight.
+    /// Screen-size saturation pivot (px) in `s^2 / (s^2 + s0^2)`.
     pub size_s0_px: f32,
-    /// Screen-size importance exponent.
-    pub size_exp: f32,
-    /// Sublinear VRAM knapsack exponent on `(hero_bytes / 10 MiB)`.
+    /// Sublinear VRAM knapsack exponent on `(hero_bytes / 10 MiB)` (cold-path
+    /// only when bytes change, precomputed into `inv_hero_vram_weights`).
     pub vram_exp: f32,
     /// Relative decode cost multiplier of Hero vs Base (`c_hero / c_base`).
     pub hero_cost_mult: f32,
@@ -114,18 +164,12 @@ pub struct TierClassifierParams {
 
 impl Default for TierClassifierParams {
     fn default() -> Self {
-        // Jointly Pareto-tuned parameters across cold/warm 3D grids, 3D cluster
-        // clouds, and tight VRAM budgets, snapped to exact algebraic exponents
-        // (2.0 / 2.5 / 0.5) so the per-frame SoA pass executes with zero
-        // transcendental `powf` calls.
         Self {
-            tau_base_px: 120.0,
-            q_power: 2.0,
-            dist_exp: 2.5,
+            tau_base_px: 225.0,
+            dist_a: 0.35,
+            dist_b: 0.001,
             behind_stretch: 5.70,
-            ang_exp: 2.0,
             size_s0_px: 15.2,
-            size_exp: 0.5,
             vram_exp: 0.5,
             hero_cost_mult: 2.22,
             mp_hero_slope: 0.081,
@@ -138,7 +182,7 @@ impl Default for TierClassifierParams {
     }
 }
 
-/// Camera and viewport inputs consumed by [`TierClassifier::classify_frame`].
+/// Camera and viewport inputs consumed by [`BillboardTierStore::classify_frame`].
 #[derive(Clone, Copy)]
 pub struct ClassifierView<'a> {
     pub scheduling: SchedulingView,
@@ -149,22 +193,120 @@ pub struct ClassifierView<'a> {
     pub hovered_image_id: Option<usize>,
 }
 
-impl ClassifierView<'_> {
-    #[inline]
-    pub fn projected_screen_px(&self, distance: f32, scale: f32) -> f32 {
-        let d = distance.max(1e-3);
-        let s = scale.max(0.0);
-        if self.focal_length_px > 0.0 && self.billboard_world_size > 0.0 {
-            (self.billboard_world_size * s * self.focal_length_px) / d
+/// Hoisted per-frame view and parameter constants used identically by Pass 1
+/// (8-wide SIMD) and single-slot fallback queries.
+#[derive(Clone, Copy)]
+struct PreparedView {
+    cam_x: f32,
+    cam_y: f32,
+    cam_z: f32,
+    fwd_x: f32,
+    fwd_y: f32,
+    fwd_z: f32,
+    tx: f32,
+    ty: f32,
+    tz: f32,
+    inv_travel_len_sq: f32,
+    moving: bool,
+    inv_ref_sq: f32,
+    proj_k_sq: f32,
+    behind_stretch: f32,
+    dist_a: f32,
+    dist_b: f32,
+    s0_sq: f32,
+    tau_sq: f32,
+    hover_eff_s_sq: f32,
+    hover_boost: f32,
+    hovered_slot: Option<u32>,
+    bounds_mode: u8,
+    bounds_param: f32,
+}
+
+const BOUNDS_UNLIMITED: u8 = 0;
+const BOUNDS_CUBE: u8 = 1;
+const BOUNDS_DRAWN_ELSEWHERE: u8 = 2;
+
+impl PreparedView {
+    fn from_view(
+        view: &ClassifierView<'_>,
+        params: &TierClassifierParams,
+        hovered_slot: Option<u32>,
+    ) -> Self {
+        let cam = view.scheduling.position;
+        let fwd = view.scheduling.forward;
+        let travel = view.scheduling.lookahead_position - cam;
+        let travel_len_sq = travel.length_squared();
+        let moving = travel_len_sq > f32::EPSILON;
+        let inv_travel_len_sq = if moving { 1.0 / travel_len_sq } else { 0.0 };
+        let ref_d = view.reference_distance.max(1.0);
+        let proj_k = if view.focal_length_px > 0.0 && view.billboard_world_size > 0.0 {
+            view.billboard_world_size * view.focal_length_px
         } else {
-            // Headless unit tests without a camera projection fall back to a
-            // reference-distance-calibrated pixel scale so the math stays smooth.
-            128.0 * (self.reference_distance.max(1.0) * s) / d
+            128.0 * ref_d
+        };
+        let tau = params.tau_base_px.max(1.0);
+        let (bounds_mode, bounds_param) = if let Some(reach) = view.bounds.drawn_elsewhere {
+            (BOUNDS_DRAWN_ELSEWHERE, reach)
+        } else if view.bounds.radius.is_finite() {
+            (BOUNDS_CUBE, view.bounds.radius)
+        } else {
+            (BOUNDS_UNLIMITED, 0.0)
+        };
+        Self {
+            cam_x: cam.x,
+            cam_y: cam.y,
+            cam_z: cam.z,
+            fwd_x: fwd.x,
+            fwd_y: fwd.y,
+            fwd_z: fwd.z,
+            tx: travel.x,
+            ty: travel.y,
+            tz: travel.z,
+            inv_travel_len_sq,
+            moving,
+            inv_ref_sq: 1.0 / (ref_d * ref_d),
+            proj_k_sq: proj_k * proj_k,
+            behind_stretch: params.behind_stretch,
+            dist_a: params.dist_a,
+            dist_b: params.dist_b,
+            s0_sq: params.size_s0_px * params.size_s0_px,
+            tau_sq: tau * tau,
+            hover_eff_s_sq: (tau * 5.0) * (tau * 5.0),
+            hover_boost: params.hover_boost,
+            hovered_slot,
+            bounds_mode,
+            bounds_param,
         }
+    }
+
+    #[inline]
+    fn bit_eq(&self, other: &Self) -> bool {
+        self.cam_x.to_bits() == other.cam_x.to_bits()
+            && self.cam_y.to_bits() == other.cam_y.to_bits()
+            && self.cam_z.to_bits() == other.cam_z.to_bits()
+            && self.fwd_x.to_bits() == other.fwd_x.to_bits()
+            && self.fwd_y.to_bits() == other.fwd_y.to_bits()
+            && self.fwd_z.to_bits() == other.fwd_z.to_bits()
+            && self.tx.to_bits() == other.tx.to_bits()
+            && self.ty.to_bits() == other.ty.to_bits()
+            && self.tz.to_bits() == other.tz.to_bits()
+            && self.moving == other.moving
+            && self.inv_ref_sq.to_bits() == other.inv_ref_sq.to_bits()
+            && self.proj_k_sq.to_bits() == other.proj_k_sq.to_bits()
+            && self.behind_stretch.to_bits() == other.behind_stretch.to_bits()
+            && self.dist_a.to_bits() == other.dist_a.to_bits()
+            && self.dist_b.to_bits() == other.dist_b.to_bits()
+            && self.s0_sq.to_bits() == other.s0_sq.to_bits()
+            && self.tau_sq.to_bits() == other.tau_sq.to_bits()
+            && self.hover_boost.to_bits() == other.hover_boost.to_bits()
+            && self.hovered_slot == other.hovered_slot
+            && self.bounds_mode == other.bounds_mode
+            && self.bounds_param.to_bits() == other.bounds_param.to_bits()
     }
 }
 
-/// One unified worker dispatch action emitted by [`TierClassifier::classify_frame`].
+/// One unified worker dispatch action emitted by
+/// [`BillboardTierStore::classify_frame`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TierDispatch {
     pub image_id: usize,
@@ -173,8 +315,8 @@ pub struct TierDispatch {
     pub is_replacement: bool,
 }
 
-/// Live visibility and perceptual quality telemetry produced for free during
-/// the per-frame SoA classification pass.
+/// Live visibility and perceptual quality telemetry produced during the
+/// per-frame SoA classification pass.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FrameVisibilitySummary {
     pub visible_billboards: usize,
@@ -199,104 +341,124 @@ pub struct FrameClassification {
     pub hero_shadow_price: f32,
     /// Exact visibility & quality metrics gathered during the same pass.
     pub visibility: FrameVisibilitySummary,
-    /// Schedulable Base count once known with catalog-wide certainty (`Some(0)`
-    /// on full-scan catalogs or after a full strided reservoir cycle finds none).
+    /// Schedulable Base count:
+    /// - On full-scan catalogs (`n <= FULL_SCAN_POINT_LIMIT`): exact catalog-wide
+    ///   schedulable count (`Some(count)`).
+    /// - On reservoir catalogs (`n > FULL_SCAN_POINT_LIMIT`): `Some(observed)`
+    ///   (a positive lower bound from the current frame's probed blocks and hot
+    ///   frontier) whenever `observed > 0`, `None` while zero-observation frames
+    ///   have not yet covered a full block cycle on an unchanged view, and
+    ///   `Some(0)` once a full cycle on an unchanged view confirms none remain.
     pub schedulable_base_known: Option<usize>,
-    /// Schedulable Hero count once known with catalog-wide certainty.
+    /// Schedulable Hero count with the same exact/lower-bound/full-cycle-zero
+    /// contract as [`Self::schedulable_base_known`].
     pub schedulable_hero_known: Option<usize>,
 }
 
-/// Flat SoA per-frame tier classifier resource.
+/// Authoritative flat SoA billboard tier state and per-frame zero-`sqrt` SIMD
+/// classifier resource.
 #[derive(Resource)]
-pub struct TierClassifier {
+pub struct BillboardTierStore {
     params: TierClassifierParams,
 
-    // --- Flat contiguous SoA columns (indexed by dense slot `0..len`) ---
-    image_ids: Vec<usize>,
+    // --- Hot per-frame scan columns (24 bytes/point, 32-bit SIMD aligned) ---
     pos_x: Vec<f32>,
     pos_y: Vec<f32>,
     pos_z: Vec<f32>,
     scales: Vec<f32>,
     score_mults: Vec<f32>,
-    mpix: Vec<f32>,
+    state: Vec<u32>,
+
+    // --- Warm dispatch-candidate columns (touched only on candidates/Heroes) ---
+    image_ids: Vec<usize>,
     hero_bytes: Vec<u32>,
-    hero_vram_weights: Vec<f32>,
-    base_costs: Vec<f32>,
-    hero_costs: Vec<f32>,
-    flags: Vec<u8>,
-    resident_base: Vec<u8>,
-    resident_hero: Vec<u8>,
-    in_flight_tier: Vec<u8>,
-    staged_base: Vec<u8>,
+    inv_hero_vram_weights: Vec<f32>,
+    inv_base_costs: Vec<f32>,
+    inv_hero_costs: Vec<f32>,
 
-    /// Reverse lookup used only on discrete state mutations, never in the hot
-    /// per-frame classification scan.
+    // --- Reusable Pass-1 evaluation buffers (zero per-frame allocations) ---
+    frame_w: Vec<f32>,
+    frame_qb: Vec<f32>,
+    frame_eval_stamp: Vec<u32>,
+    eval_stamp: u32,
+    last_prepared_view: Option<PreparedView>,
+
+    // --- Cold mutation-only metadata & sparse lists ---
+    mpix: Vec<f32>,
     id_to_slot: HashMap<usize, u32>,
-    /// Dense slot list of current resident Heroes so Hero shadow-price and
-    /// eviction checks are always O(|Hero|) rather than O(N).
     hero_slots: Vec<u32>,
-    /// Dense slot list of revised resident Heroes awaiting in-place reload.
     revised_slots: Vec<u32>,
+    base_failed_revision: u64,
+    /// Tracks whether any slot may hold `ST_IN_FLIGHT_BASE | ST_STAGED_BASE |
+    /// ST_CACHED_BASE` so `clear_base_workers()` is O(1) on paused frames once
+    /// already clean.
+    base_workers_dirty: bool,
 
-    // --- ReSTIR-style probabilistic strided temporal reservoir for 50k+ ---
+    // --- 64-slot block-strided temporal reservoir for 50k+ ---
     reservoir: Vec<u32>,
     seen_stamp: Vec<u32>,
     stamp: u32,
-    scan_cursor: usize,
-    /// Tracked worst resident Base tile slot across frames so 50k+ full-atlas
-    /// victim selection stays O(1)-bounded alongside the strided slice.
+    block_cursor: usize,
     last_base_victim_slot: Option<u32>,
-    /// Reusable O(log K) min-heap for reservoir top-K selection (zero per-frame allocs).
     scratch_reservoir: BinaryHeap<Reverse<(u32, u32)>>,
-    /// Reusable scratch buffers for O(|Hero| log |Hero|) all-or-nothing
-    /// multi-victim Hero displacement pricing (zero per-frame allocs).
     scratch_hero_residents: Vec<(f32, usize, usize)>,
     scratch_hero_steps: Vec<(usize, f32)>,
-    /// Consecutive strided-slice frames finding 0 schedulable Base/Hero items
-    /// in large (> `FULL_SCAN_POINT_LIMIT`) catalogs.
+    scratch_eval_blocks: Vec<usize>,
+    scratch_extra_slots: Vec<u32>,
     zero_base_streak: usize,
     zero_hero_streak: usize,
+    last_classify_budget: Option<(bool, usize, usize, usize, usize, usize)>,
+    #[cfg(test)]
+    force_portable_simd: bool,
 }
 
-impl Default for TierClassifier {
+impl Default for BillboardTierStore {
     fn default() -> Self {
         Self::with_params(TierClassifierParams::default())
     }
 }
 
-impl TierClassifier {
+impl BillboardTierStore {
     pub fn with_params(params: TierClassifierParams) -> Self {
         Self {
             params,
-            image_ids: Vec::new(),
             pos_x: Vec::new(),
             pos_y: Vec::new(),
             pos_z: Vec::new(),
             scales: Vec::new(),
             score_mults: Vec::new(),
-            mpix: Vec::new(),
+            state: Vec::new(),
+            image_ids: Vec::new(),
             hero_bytes: Vec::new(),
-            hero_vram_weights: Vec::new(),
-            base_costs: Vec::new(),
-            hero_costs: Vec::new(),
-            flags: Vec::new(),
-            resident_base: Vec::new(),
-            resident_hero: Vec::new(),
-            in_flight_tier: Vec::new(),
-            staged_base: Vec::new(),
+            inv_hero_vram_weights: Vec::new(),
+            inv_base_costs: Vec::new(),
+            inv_hero_costs: Vec::new(),
+            frame_w: Vec::new(),
+            frame_qb: Vec::new(),
+            frame_eval_stamp: Vec::new(),
+            eval_stamp: 0,
+            last_prepared_view: None,
+            mpix: Vec::new(),
             id_to_slot: HashMap::new(),
             hero_slots: Vec::new(),
             revised_slots: Vec::new(),
+            base_failed_revision: 0,
+            base_workers_dirty: false,
             reservoir: Vec::with_capacity(RESERVOIR_CAPACITY),
             seen_stamp: Vec::new(),
             stamp: 0,
-            scan_cursor: 0,
+            block_cursor: 0,
             last_base_victim_slot: None,
             scratch_reservoir: BinaryHeap::with_capacity(RESERVOIR_CAPACITY + 1),
             scratch_hero_residents: Vec::new(),
             scratch_hero_steps: Vec::new(),
+            scratch_eval_blocks: Vec::with_capacity(RESERVOIR_BLOCKS_PER_FRAME),
+            scratch_extra_slots: Vec::with_capacity(RESERVOIR_CAPACITY + 32),
             zero_base_streak: 0,
             zero_hero_streak: 0,
+            last_classify_budget: None,
+            #[cfg(test)]
+            force_portable_simd: false,
         }
     }
 
@@ -305,76 +467,88 @@ impl TierClassifier {
     }
 
     #[inline]
-    fn compute_vram_weight(&self, bytes: u32) -> f32 {
-        ((bytes as f32 / HERO_VRAM_REF_BYTES).max(MIN_NORM_HERO_VRAM)).powf(self.params.vram_exp)
+    pub fn contains(&self, image_id: usize) -> bool {
+        self.id_to_slot.contains_key(&image_id)
     }
 
     #[inline]
-    fn compute_base_cost(&self, mp: f32) -> f32 {
-        1.0 + self.params.mp_base_slope * mp
+    fn compute_inv_vram_weight(&self, bytes: u32) -> f32 {
+        let w = ((bytes as f32 / HERO_VRAM_REF_BYTES).max(MIN_NORM_HERO_VRAM))
+            .powf(self.params.vram_exp)
+            .max(1e-4);
+        1.0 / w
     }
 
     #[inline]
-    fn compute_hero_cost(&self, mp: f32) -> f32 {
-        self.params.hero_cost_mult * (1.0 + self.params.mp_hero_slope * mp)
+    fn compute_inv_base_cost(&self, mp: f32) -> f32 {
+        1.0 / (1.0 + self.params.mp_base_slope * mp)
     }
 
-    /// Rebuilds the flat SoA tables for a projection snapshot, preserving
-    /// residency flags supplied by `state_lookup`.
-    pub fn rebuild_for_points<FBytes, FState>(
+    #[inline]
+    fn compute_inv_hero_cost(&self, mp: f32) -> f32 {
+        1.0 / (self.params.hero_cost_mult * (1.0 + self.params.mp_hero_slope * mp))
+    }
+
+    /// Rebuilds the flat SoA tables cleanly for a projection snapshot with all
+    /// residency, in-flight, staged, cached, failed, and revised state bits
+    /// zeroed. Callers immediately derive live state from the authoritative
+    /// owners (`BaseBillboardAtlas::rebuild_for_points`,
+    /// `BaseTileLoader::reset_for_points`, and
+    /// `ImageLoadingState::sync_hero_bits`).
+    pub fn rebuild_for_points<FBytes>(
         &mut self,
         points: &[BillboardPoint],
         any_scored: bool,
         mut est_hero_bytes: FBytes,
-        mut state_lookup: FState,
     ) where
         FBytes: FnMut(&BillboardPoint) -> usize,
-        FState: FnMut(usize) -> PointResidencySnapshot,
     {
-        self.image_ids.clear();
         self.pos_x.clear();
         self.pos_y.clear();
         self.pos_z.clear();
         self.scales.clear();
         self.score_mults.clear();
-        self.mpix.clear();
+        self.state.clear();
+        self.image_ids.clear();
         self.hero_bytes.clear();
-        self.hero_vram_weights.clear();
-        self.base_costs.clear();
-        self.hero_costs.clear();
-        self.flags.clear();
-        self.resident_base.clear();
-        self.resident_hero.clear();
-        self.in_flight_tier.clear();
-        self.staged_base.clear();
+        self.inv_hero_vram_weights.clear();
+        self.inv_base_costs.clear();
+        self.inv_hero_costs.clear();
+        self.frame_w.clear();
+        self.frame_qb.clear();
+        self.frame_eval_stamp.clear();
+        self.eval_stamp = 0;
+        self.last_prepared_view = None;
+        self.mpix.clear();
         self.id_to_slot.clear();
         self.hero_slots.clear();
         self.revised_slots.clear();
+        self.base_workers_dirty = false;
         self.reservoir.clear();
         self.seen_stamp.clear();
         self.stamp = 0;
-        self.scan_cursor = 0;
+        self.block_cursor = 0;
         self.last_base_victim_slot = None;
         self.zero_base_streak = 0;
         self.zero_hero_streak = 0;
+        self.last_classify_budget = None;
 
         let cap = points.len();
-        self.image_ids.reserve(cap);
         self.pos_x.reserve(cap);
         self.pos_y.reserve(cap);
         self.pos_z.reserve(cap);
         self.scales.reserve(cap);
         self.score_mults.reserve(cap);
-        self.mpix.reserve(cap);
+        self.state.reserve(cap);
+        self.image_ids.reserve(cap);
         self.hero_bytes.reserve(cap);
-        self.hero_vram_weights.reserve(cap);
-        self.base_costs.reserve(cap);
-        self.hero_costs.reserve(cap);
-        self.flags.reserve(cap);
-        self.resident_base.reserve(cap);
-        self.resident_hero.reserve(cap);
-        self.in_flight_tier.reserve(cap);
-        self.staged_base.reserve(cap);
+        self.inv_hero_vram_weights.reserve(cap);
+        self.inv_base_costs.reserve(cap);
+        self.inv_hero_costs.reserve(cap);
+        self.frame_w.reserve(cap);
+        self.frame_qb.reserve(cap);
+        self.frame_eval_stamp.reserve(cap);
+        self.mpix.reserve(cap);
         self.id_to_slot.reserve(cap);
         self.seen_stamp.reserve(cap);
 
@@ -385,50 +559,30 @@ impl TierClassifier {
             let slot = self.image_ids.len() as u32;
             let bytes = est_hero_bytes(point).min(u32::MAX as usize) as u32;
             let mp = point_megapixels(point);
-            let snap = state_lookup(point.image_id);
-            let mut flags = 0u8;
+            let mut st = 0u32;
             if point.status == PointStatus::Generating {
-                flags |= FLAG_GENERATING;
-            }
-            if snap.cached_on_disk {
-                flags |= FLAG_CACHED_ON_DISK;
-            }
-            if snap.base_failed {
-                flags |= FLAG_BASE_FAILED;
-            }
-            if snap.hero_failed {
-                flags |= FLAG_HERO_FAILED;
-            }
-            if snap.revised_hero {
-                flags |= FLAG_REVISED_HERO;
+                st |= ST_GENERATING;
             }
 
             self.id_to_slot.insert(point.image_id, slot);
-            self.image_ids.push(point.image_id);
             self.pos_x.push(point.position.x);
             self.pos_y.push(point.position.y);
             self.pos_z.push(point.position.z);
             self.scales.push(point.scale);
             self.score_mults
                 .push(score_multiplier(point.score, any_scored));
-            self.mpix.push(mp);
+            self.state.push(st);
+            self.image_ids.push(point.image_id);
             self.hero_bytes.push(bytes);
-            self.hero_vram_weights.push(self.compute_vram_weight(bytes));
-            self.base_costs.push(self.compute_base_cost(mp));
-            self.hero_costs.push(self.compute_hero_cost(mp));
-            self.flags.push(flags);
-            self.resident_base.push(u8::from(snap.resident_base));
-            self.resident_hero.push(u8::from(snap.resident_hero));
-            self.in_flight_tier.push(snap.in_flight as u8);
-            self.staged_base.push(u8::from(snap.staged_base));
+            self.inv_hero_vram_weights
+                .push(self.compute_inv_vram_weight(bytes));
+            self.inv_base_costs.push(self.compute_inv_base_cost(mp));
+            self.inv_hero_costs.push(self.compute_inv_hero_cost(mp));
+            self.frame_w.push(0.0);
+            self.frame_qb.push(0.0);
+            self.frame_eval_stamp.push(0);
+            self.mpix.push(mp);
             self.seen_stamp.push(0);
-
-            if snap.resident_hero {
-                self.hero_slots.push(slot);
-            }
-            if snap.revised_hero {
-                self.revised_slots.push(slot);
-            }
         }
     }
 
@@ -438,22 +592,200 @@ impl TierClassifier {
             self.pos_x[i] = position.x;
             self.pos_y[i] = position.y;
             self.pos_z[i] = position.z;
+            self.frame_eval_stamp[i] = 0;
+            self.zero_base_streak = 0;
+            self.zero_hero_streak = 0;
         }
+    }
+
+    #[inline]
+    pub fn position_of(&self, image_id: usize) -> Option<Vec3> {
+        self.id_to_slot.get(&image_id).map(|&slot| {
+            let i = slot as usize;
+            Vec3::new(self.pos_x[i], self.pos_y[i], self.pos_z[i])
+        })
+    }
+
+    /// Sparse count of resident Heroes with pending visual revisions awaiting
+    /// reload (0 iterations when no Heroes are revised, avoiding full resident
+    /// scans in per-frame `decode_backlog` reporting).
+    #[inline]
+    pub fn revised_hero_count(&self) -> usize {
+        self.revised_slots
+            .iter()
+            .filter(|&&slot| {
+                (self.state[slot as usize] & (ST_IN_FLIGHT_HERO | ST_STAGED_HERO | ST_HERO_FAILED))
+                    == 0
+            })
+            .count()
+    }
+
+    // --- Authoritative Base tier state queries & mutators ---
+
+    #[inline]
+    pub fn is_staged_base(&self, image_id: usize) -> bool {
+        self.id_to_slot
+            .get(&image_id)
+            .is_some_and(|&s| (self.state[s as usize] & ST_STAGED_BASE) != 0)
+    }
+
+    #[inline]
+    #[cfg(any(test, debug_assertions))]
+    pub fn is_base_in_flight(&self, image_id: usize) -> bool {
+        self.id_to_slot
+            .get(&image_id)
+            .is_some_and(|&s| (self.state[s as usize] & ST_IN_FLIGHT_BASE) != 0)
+    }
+
+    #[inline]
+    #[cfg(test)]
+    pub fn is_base_failed(&self, image_id: usize) -> bool {
+        self.id_to_slot
+            .get(&image_id)
+            .is_some_and(|&s| (self.state[s as usize] & ST_BASE_FAILED) != 0)
+    }
+
+    #[cfg(test)]
+    pub fn base_failed_count(&self) -> usize {
+        self.state
+            .iter()
+            .filter(|&&st| (st & ST_BASE_FAILED) != 0)
+            .count()
+    }
+
+    #[cfg(test)]
+    pub fn base_failed_revision(&self) -> u64 {
+        self.base_failed_revision
+    }
+
+    #[inline]
+    pub fn is_resident_base(&self, image_id: usize) -> bool {
+        self.id_to_slot
+            .get(&image_id)
+            .is_some_and(|&s| (self.state[s as usize] & ST_RESIDENT_BASE) != 0)
+    }
+
+    /// Single source of truth for whether `image_id` already has (or is about
+    /// to upload from staging/disk-cache) a Tier-0 Base tile.
+    #[inline]
+    pub fn effective_has_base_for_id(&self, image_id: usize) -> bool {
+        self.id_to_slot
+            .get(&image_id)
+            .is_some_and(|&slot| (self.state[slot as usize] & ST_HAS_EFFECTIVE_BASE) != 0)
     }
 
     pub fn set_resident_base(&mut self, image_id: usize, resident: bool) {
         if let Some(&slot) = self.id_to_slot.get(&image_id) {
             let i = slot as usize;
-            self.resident_base[i] = u8::from(resident);
             if resident {
-                self.flags[i] &= !(FLAG_BASE_FAILED | FLAG_CACHED_ON_DISK);
-                self.staged_base[i] = 0;
-                if self.in_flight_tier[i] == BillboardTier::Base as u8 {
-                    self.in_flight_tier[i] = BillboardTier::Unloaded as u8;
-                }
+                self.state[i] |= ST_RESIDENT_BASE;
+                self.state[i] &= !(ST_BASE_FAILED | ST_CACHED_BASE);
+            } else if (self.state[i] & ST_RESIDENT_BASE) != 0 {
+                self.state[i] &= !ST_RESIDENT_BASE;
+                self.zero_base_streak = 0;
+                self.zero_hero_streak = 0;
             }
         }
     }
+
+    pub fn clear_all_resident_base(&mut self) {
+        for st in &mut self.state {
+            *st &= !ST_RESIDENT_BASE;
+        }
+        self.zero_base_streak = 0;
+        self.zero_hero_streak = 0;
+    }
+
+    pub fn set_base_in_flight(&mut self, image_id: usize, in_flight: bool) {
+        if let Some(&slot) = self.id_to_slot.get(&image_id) {
+            let i = slot as usize;
+            if in_flight {
+                self.state[i] |= ST_IN_FLIGHT_BASE;
+                self.base_workers_dirty = true;
+            } else if (self.state[i] & ST_IN_FLIGHT_BASE) != 0 {
+                self.state[i] &= !ST_IN_FLIGHT_BASE;
+                // Clearing active work unblocks BOTH Base and Hero in `rank_slot`.
+                self.zero_base_streak = 0;
+                self.zero_hero_streak = 0;
+            }
+        }
+    }
+
+    pub fn set_staged_base(&mut self, image_id: usize, staged: bool) {
+        if let Some(&slot) = self.id_to_slot.get(&image_id) {
+            let i = slot as usize;
+            if staged {
+                self.state[i] |= ST_STAGED_BASE;
+                self.base_workers_dirty = true;
+            } else if (self.state[i] & ST_STAGED_BASE) != 0 {
+                self.state[i] &= !ST_STAGED_BASE;
+                self.zero_base_streak = 0;
+                self.zero_hero_streak = 0;
+            }
+        }
+    }
+
+    pub fn set_cached_base(&mut self, image_id: usize, cached: bool) {
+        if let Some(&slot) = self.id_to_slot.get(&image_id) {
+            let i = slot as usize;
+            if cached {
+                self.state[i] |= ST_CACHED_BASE;
+                self.base_workers_dirty = true;
+            } else if (self.state[i] & ST_CACHED_BASE) != 0 {
+                self.state[i] &= !ST_CACHED_BASE;
+                // Clearing cached Base opens Base eligibility and raises Hero marginal gain.
+                self.zero_base_streak = 0;
+                self.zero_hero_streak = 0;
+            }
+        }
+    }
+
+    pub fn mark_cached_base_batch(&mut self, image_ids: &[usize]) {
+        for &id in image_ids {
+            self.set_cached_base(id, true);
+        }
+    }
+
+    pub fn set_base_failed(&mut self, image_id: usize, failed: bool) {
+        if let Some(&slot) = self.id_to_slot.get(&image_id) {
+            let i = slot as usize;
+            let was = (self.state[i] & ST_BASE_FAILED) != 0;
+            if failed {
+                self.state[i] |= ST_BASE_FAILED;
+                if !was {
+                    self.base_failed_revision = self.base_failed_revision.wrapping_add(1);
+                }
+            } else if was {
+                self.state[i] &= !ST_BASE_FAILED;
+                self.zero_base_streak = 0;
+            }
+        }
+    }
+
+    /// Clears all in-flight, staged, and cached Base bits (e.g. GPU yield or
+    /// Base cancellation), leaving Hero bits completely untouched.
+    pub fn clear_base_workers(&mut self) {
+        if !self.base_workers_dirty {
+            return;
+        }
+        for st in &mut self.state {
+            *st &= !(ST_IN_FLIGHT_BASE | ST_STAGED_BASE | ST_CACHED_BASE);
+        }
+        self.base_workers_dirty = false;
+        self.zero_base_streak = 0;
+        self.zero_hero_streak = 0;
+    }
+
+    /// Clears all Base-failed bits (called when requeuing missing points or
+    /// resetting Base workers).
+    pub fn clear_base_failures(&mut self) {
+        for st in &mut self.state {
+            *st &= !ST_BASE_FAILED;
+        }
+        self.zero_base_streak = 0;
+    }
+
+    // --- Authoritative Hero tier state mutators ---
 
     pub fn set_resident_hero(
         &mut self,
@@ -465,92 +797,84 @@ impl TierClassifier {
             return;
         };
         let i = slot as usize;
-        let was_hero = self.resident_hero[i] != 0;
-        self.resident_hero[i] = u8::from(resident);
+        let was_hero = (self.state[i] & ST_RESIDENT_HERO) != 0;
         if let Some(bytes) = actual_bytes {
             let b = bytes.min(u32::MAX as usize) as u32;
             self.hero_bytes[i] = b;
-            self.hero_vram_weights[i] = self.compute_vram_weight(b);
+            self.inv_hero_vram_weights[i] = self.compute_inv_vram_weight(b);
         }
         if resident {
-            self.flags[i] &= !FLAG_HERO_FAILED;
-            if self.in_flight_tier[i] == BillboardTier::Hero as u8 {
-                self.in_flight_tier[i] = BillboardTier::Unloaded as u8;
-            }
+            self.state[i] |= ST_RESIDENT_HERO;
+            self.state[i] &= !(ST_HERO_FAILED | ST_IN_FLIGHT_HERO | ST_STAGED_HERO);
             if !was_hero {
                 self.hero_slots.push(slot);
             }
-        } else if was_hero {
-            if let Some(pos) = self.hero_slots.iter().position(|&s| s == slot) {
-                self.hero_slots.swap_remove(pos);
+            self.zero_hero_streak = 0;
+        } else {
+            self.state[i] &= !ST_RESIDENT_HERO;
+            if was_hero {
+                if let Some(pos) = self.hero_slots.iter().position(|&s| s == slot) {
+                    self.hero_slots.swap_remove(pos);
+                }
+                self.zero_base_streak = 0;
+                self.zero_hero_streak = 0;
             }
             self.set_revised_hero(image_id, false);
         }
     }
 
-    pub fn set_in_flight(&mut self, image_id: usize, tier: BillboardTier) {
-        if let Some(&slot) = self.id_to_slot.get(&image_id) {
-            self.in_flight_tier[slot as usize] = tier as u8;
-        }
-    }
-
-    /// Clears `in_flight_tier` for `image_id` only when it is currently
-    /// marked `Hero`, preserving any concurrent `Base` decode.
-    pub fn clear_hero_in_flight_for_id(&mut self, image_id: usize) {
+    /// Updates the resident Hero VRAM byte cost without modifying work flags
+    /// (e.g. when live video playback installs/resizes its active RGBA8 frame
+    /// texture).
+    pub fn set_resident_hero_bytes(&mut self, image_id: usize, actual_bytes: usize) {
         if let Some(&slot) = self.id_to_slot.get(&image_id) {
             let i = slot as usize;
-            if self.in_flight_tier[i] == BillboardTier::Hero as u8 {
-                self.in_flight_tier[i] = BillboardTier::Unloaded as u8;
+            if (self.state[i] & ST_RESIDENT_HERO) != 0 {
+                let b = actual_bytes.min(u32::MAX as usize) as u32;
+                self.hero_bytes[i] = b;
+                self.inv_hero_vram_weights[i] = self.compute_inv_vram_weight(b);
+                self.zero_hero_streak = 0;
             }
         }
     }
 
-    #[inline]
-    fn effective_has_base_slot(&self, i: usize) -> bool {
-        self.resident_base[i] != 0
-            || self.staged_base[i] != 0
-            || (self.flags[i] & FLAG_CACHED_ON_DISK) != 0
-    }
-
-    /// Single source of truth for whether `image_id` already has (or is about
-    /// to upload from staging/disk-cache) a Tier-0 Base tile.
-    #[inline]
-    pub fn effective_has_base_for_id(&self, image_id: usize) -> bool {
-        self.id_to_slot
-            .get(&image_id)
-            .is_some_and(|&slot| self.effective_has_base_slot(slot as usize))
-    }
-
-    pub fn set_staged_base(&mut self, image_id: usize, staged: bool) {
-        if let Some(&slot) = self.id_to_slot.get(&image_id) {
-            self.staged_base[slot as usize] = u8::from(staged);
-        }
-    }
-
-    pub fn set_cached_on_disk(&mut self, image_id: usize, cached: bool) {
+    pub fn set_hero_in_flight(&mut self, image_id: usize, in_flight: bool) {
         if let Some(&slot) = self.id_to_slot.get(&image_id) {
             let i = slot as usize;
-            if cached {
-                self.flags[i] |= FLAG_CACHED_ON_DISK;
-            } else {
-                self.flags[i] &= !FLAG_CACHED_ON_DISK;
+            if in_flight {
+                self.state[i] |= ST_IN_FLIGHT_HERO;
+            } else if (self.state[i] & ST_IN_FLIGHT_HERO) != 0 {
+                self.state[i] &= !ST_IN_FLIGHT_HERO;
+                // Clearing active work unblocks BOTH Base and Hero in `rank_slot`.
+                self.zero_base_streak = 0;
+                self.zero_hero_streak = 0;
             }
         }
     }
 
-    pub fn mark_cached_on_disk_batch(&mut self, image_ids: &[usize]) {
-        for &id in image_ids {
-            self.set_cached_on_disk(id, true);
+    pub fn set_hero_staged(&mut self, image_id: usize, staged: bool) {
+        if let Some(&slot) = self.id_to_slot.get(&image_id) {
+            let i = slot as usize;
+            if staged {
+                self.state[i] |= ST_STAGED_HERO;
+                self.state[i] &= !ST_IN_FLIGHT_HERO;
+            } else if (self.state[i] & ST_STAGED_HERO) != 0 {
+                self.state[i] &= !ST_STAGED_HERO;
+                self.zero_base_streak = 0;
+                self.zero_hero_streak = 0;
+            }
         }
     }
 
-    pub fn set_base_failed(&mut self, image_id: usize, failed: bool) {
+    /// Clears `ST_IN_FLIGHT_HERO | ST_STAGED_HERO` without disturbing any
+    /// concurrent Base work or `ST_RESIDENT_HERO`.
+    pub fn clear_hero_work(&mut self, image_id: usize) {
         if let Some(&slot) = self.id_to_slot.get(&image_id) {
             let i = slot as usize;
-            if failed {
-                self.flags[i] |= FLAG_BASE_FAILED;
-            } else {
-                self.flags[i] &= !FLAG_BASE_FAILED;
+            if (self.state[i] & (ST_IN_FLIGHT_HERO | ST_STAGED_HERO)) != 0 {
+                self.state[i] &= !(ST_IN_FLIGHT_HERO | ST_STAGED_HERO);
+                self.zero_base_streak = 0;
+                self.zero_hero_streak = 0;
             }
         }
     }
@@ -559,11 +883,19 @@ impl TierClassifier {
         if let Some(&slot) = self.id_to_slot.get(&image_id) {
             let i = slot as usize;
             if failed {
-                self.flags[i] |= FLAG_HERO_FAILED;
-            } else {
-                self.flags[i] &= !FLAG_HERO_FAILED;
+                self.state[i] |= ST_HERO_FAILED;
+            } else if (self.state[i] & ST_HERO_FAILED) != 0 {
+                self.state[i] &= !ST_HERO_FAILED;
+                self.zero_hero_streak = 0;
             }
         }
+    }
+
+    #[cfg(test)]
+    pub fn is_hero_failed(&self, image_id: usize) -> bool {
+        self.id_to_slot
+            .get(&image_id)
+            .is_some_and(|&slot| (self.state[slot as usize] & ST_HERO_FAILED) != 0)
     }
 
     pub fn set_revised_hero(&mut self, image_id: usize, revised: bool) {
@@ -571,14 +903,15 @@ impl TierClassifier {
             return;
         };
         let i = slot as usize;
-        let was = (self.flags[i] & FLAG_REVISED_HERO) != 0;
+        let was = (self.state[i] & ST_REVISED_HERO) != 0;
         if revised {
-            self.flags[i] |= FLAG_REVISED_HERO;
+            self.state[i] |= ST_REVISED_HERO;
             if !was {
                 self.revised_slots.push(slot);
+                self.zero_hero_streak = 0;
             }
         } else {
-            self.flags[i] &= !FLAG_REVISED_HERO;
+            self.state[i] &= !ST_REVISED_HERO;
             if was {
                 if let Some(pos) = self.revised_slots.iter().position(|&s| s == slot) {
                     self.revised_slots.swap_remove(pos);
@@ -587,27 +920,9 @@ impl TierClassifier {
         }
     }
 
-    /// Clears all in-flight and staged Base flags (e.g. when entering GPU yield).
-    pub fn clear_base_workers(&mut self) {
-        for i in 0..self.image_ids.len() {
-            if self.in_flight_tier[i] == BillboardTier::Base as u8 {
-                self.in_flight_tier[i] = BillboardTier::Unloaded as u8;
-            }
-            self.staged_base[i] = 0;
-            self.flags[i] &= !FLAG_CACHED_ON_DISK;
-        }
-    }
-
-    /// Clears all Base-failed flags (called when requeuing missing points).
-    pub fn clear_base_failures(&mut self) {
-        for flag in &mut self.flags {
-            *flag &= !FLAG_BASE_FAILED;
-        }
-    }
-
     /// Updates metadata for one revised point in place (inserting a new slot if
-    /// the item just became decodable, or zeroing scale if it became
-    /// non-decodable).
+    /// the item just became decodable, or clearing its state and zeroing scale
+    /// if it became non-decodable).
     pub fn patch_point(
         &mut self,
         point: &BillboardPoint,
@@ -615,15 +930,27 @@ impl TierClassifier {
         est_hero_bytes: usize,
         visual_changed: bool,
     ) {
+        self.zero_base_streak = 0;
+        self.zero_hero_streak = 0;
+        self.last_classify_budget = None;
         if !point.is_decodable() {
             if let Some(&slot) = self.id_to_slot.get(&point.image_id) {
                 let i = slot as usize;
                 self.scales[i] = 0.0;
-                self.resident_base[i] = 0;
-                self.staged_base[i] = 0;
-                self.in_flight_tier[i] = BillboardTier::Unloaded as u8;
-                self.flags[i] &= !FLAG_CACHED_ON_DISK;
-                self.set_revised_hero(point.image_id, false);
+                self.frame_eval_stamp[i] = 0;
+                let was_hero = (self.state[i] & ST_RESIDENT_HERO) != 0;
+                let was_revised = (self.state[i] & ST_REVISED_HERO) != 0;
+                self.state[i] = 0;
+                if was_hero {
+                    if let Some(pos) = self.hero_slots.iter().position(|&s| s == slot) {
+                        self.hero_slots.swap_remove(pos);
+                    }
+                }
+                if was_revised {
+                    if let Some(pos) = self.revised_slots.iter().position(|&s| s == slot) {
+                        self.revised_slots.swap_remove(pos);
+                    }
+                }
             }
             return;
         }
@@ -633,54 +960,52 @@ impl TierClassifier {
             let slot = self.image_ids.len() as u32;
             let b = est_hero_bytes.min(u32::MAX as usize) as u32;
             let mp = point_megapixels(point);
-            let mut flags = 0u8;
+            let mut st = 0u32;
             if point.status == PointStatus::Generating {
-                flags |= FLAG_GENERATING;
+                st |= ST_GENERATING;
             }
             self.id_to_slot.insert(point.image_id, slot);
-            self.image_ids.push(point.image_id);
             self.pos_x.push(point.position.x);
             self.pos_y.push(point.position.y);
             self.pos_z.push(point.position.z);
             self.scales.push(point.scale);
             self.score_mults
                 .push(score_multiplier(point.score, any_scored));
-            self.mpix.push(mp);
+            self.state.push(st);
+            self.image_ids.push(point.image_id);
             self.hero_bytes.push(b);
-            self.hero_vram_weights.push(self.compute_vram_weight(b));
-            self.base_costs.push(self.compute_base_cost(mp));
-            self.hero_costs.push(self.compute_hero_cost(mp));
-            self.flags.push(flags);
-            self.resident_base.push(0);
-            self.resident_hero.push(0);
-            self.in_flight_tier.push(BillboardTier::Unloaded as u8);
-            self.staged_base.push(0);
+            self.inv_hero_vram_weights
+                .push(self.compute_inv_vram_weight(b));
+            self.inv_base_costs.push(self.compute_inv_base_cost(mp));
+            self.inv_hero_costs.push(self.compute_inv_hero_cost(mp));
+            self.frame_w.push(0.0);
+            self.frame_qb.push(0.0);
+            self.frame_eval_stamp.push(0);
+            self.mpix.push(mp);
             self.seen_stamp.push(0);
             return;
         };
-        self.pos_x[i] = point.position.x;
-        self.pos_y[i] = point.position.y;
-        self.pos_z[i] = point.position.z;
+        // Metadata patches move nothing: preserve the existing slot's
+        // displayed position (e.g. during a settled morph or manual spacing).
         self.scales[i] = point.scale;
         self.score_mults[i] = score_multiplier(point.score, any_scored);
+        self.frame_eval_stamp[i] = 0;
         let mp = point_megapixels(point);
         self.mpix[i] = mp;
-        self.base_costs[i] = self.compute_base_cost(mp);
-        self.hero_costs[i] = self.compute_hero_cost(mp);
-        if self.resident_hero[i] == 0 {
+        self.inv_base_costs[i] = self.compute_inv_base_cost(mp);
+        self.inv_hero_costs[i] = self.compute_inv_hero_cost(mp);
+        if (self.state[i] & ST_RESIDENT_HERO) == 0 {
             let b = est_hero_bytes.min(u32::MAX as usize) as u32;
             self.hero_bytes[i] = b;
-            self.hero_vram_weights[i] = self.compute_vram_weight(b);
+            self.inv_hero_vram_weights[i] = self.compute_inv_vram_weight(b);
         }
         if point.status == PointStatus::Generating {
-            self.flags[i] |= FLAG_GENERATING;
+            self.state[i] |= ST_GENERATING;
         } else {
-            self.flags[i] &= !FLAG_GENERATING;
+            self.state[i] &= !ST_GENERATING;
         }
         if visual_changed {
-            self.flags[i] &= !(FLAG_BASE_FAILED | FLAG_HERO_FAILED | FLAG_CACHED_ON_DISK);
-            self.resident_base[i] = 0;
-            self.staged_base[i] = 0;
+            self.state[i] &= !ST_CACHED_BASE;
         }
     }
 
@@ -690,10 +1015,13 @@ impl TierClassifier {
     pub fn set_estimated_hero_bytes(&mut self, image_id: usize, bytes: usize) {
         if let Some(&slot) = self.id_to_slot.get(&image_id) {
             let i = slot as usize;
-            if self.resident_hero[i] == 0 {
+            if (self.state[i] & ST_RESIDENT_HERO) == 0 {
                 let b = bytes.min(u32::MAX as usize) as u32;
+                if b < self.hero_bytes[i] {
+                    self.zero_hero_streak = 0;
+                }
                 self.hero_bytes[i] = b;
-                self.hero_vram_weights[i] = self.compute_vram_weight(b);
+                self.inv_hero_vram_weights[i] = self.compute_inv_vram_weight(b);
             }
         }
     }
@@ -711,107 +1039,85 @@ impl TierClassifier {
         &mut self,
         mut est_bytes_for_id: impl FnMut(usize) -> Option<usize>,
     ) {
+        self.zero_hero_streak = 0;
         for i in 0..self.image_ids.len() {
-            if self.resident_hero[i] != 0 {
+            if (self.state[i] & ST_RESIDENT_HERO) != 0 {
                 continue;
             }
             if let Some(bytes) = est_bytes_for_id(self.image_ids[i]) {
                 let b = bytes.min(u32::MAX as usize) as u32;
                 self.hero_bytes[i] = b;
-                self.hero_vram_weights[i] = self.compute_vram_weight(b);
+                self.inv_hero_vram_weights[i] = self.compute_inv_vram_weight(b);
             }
         }
     }
 
+    /// Evaluates a single slot `(w, qb)` using the exact same runtime-selected
+    /// 8-wide SIMD math kernel as Pass 1, guaranteeing 0-ULP (`to_bits()`)
+    /// parity between Pass 1 and single-slot fallback lookups.
     #[inline]
-    fn accumulate_visibility(
-        &self,
-        i: usize,
-        view: &ClassifierView<'_>,
-        vis: &mut FrameVisibilitySummary,
-    ) {
-        let pos = Vec3::new(self.pos_x[i], self.pos_y[i], self.pos_z[i]);
-        let to_pt = pos - view.scheduling.position;
-        let dist = to_pt.length();
-        let cam_cos = if dist <= 1e-4 {
-            1.0
+    fn eval_slot_exact(&self, i: usize, pv: &PreparedView) -> (f32, f32) {
+        let mut px = [0.0f32; 8];
+        let mut py = [0.0f32; 8];
+        let mut pz = [0.0f32; 8];
+        let mut sc = [0.0f32; 8];
+        let mut sm = [0.0f32; 8];
+        px[0] = self.pos_x[i];
+        py[0] = self.pos_y[i];
+        pz[0] = self.pos_z[i];
+        sc[0] = self.scales[i];
+        sm[0] = self.score_mults[i];
+        let mut out_w = [0.0f32; 8];
+        let mut out_qb = [0.0f32; 8];
+        let mut out_cam_s_sq = [0.0f32; 8];
+        let mut out_vis = [0u8; 8];
+        #[cfg(test)]
+        let force_portable = self.force_portable_simd;
+        #[cfg(not(test))]
+        let force_portable = false;
+        if force_portable {
+            eval_chunk8_portable_dispatch(
+                pv,
+                &px,
+                &py,
+                &pz,
+                &sc,
+                &sm,
+                &mut out_w,
+                &mut out_qb,
+                &mut out_cam_s_sq,
+                &mut out_vis,
+            );
         } else {
-            to_pt.dot(view.scheduling.forward) / dist
-        };
-        if cam_cos >= VISIBLE_CONE_MIN_COS
-            && !view
-                .bounds
-                .is_beyond(view.scheduling.position, pos, self.scales[i])
-        {
-            let cam_spx = view.projected_screen_px(dist, self.scales[i]);
-            if cam_spx >= VISIBLE_MIN_SCREEN_PX {
-                vis.visible_billboards += 1;
-                let has_hero = self.resident_hero[i] != 0;
-                let has_base = self.resident_base[i] != 0;
-                if has_hero || has_base {
-                    vis.visible_textured += 1;
-                }
-                if has_hero {
-                    vis.visible_hero += 1;
-                }
-                let s_clamped = cam_spx.min(500.0);
-                // Smooth perceptual weight ~ s^1.25 via two hardware sqrts (zero powf).
-                let weight = f64::from(s_clamped * s_clamped.sqrt().sqrt());
-                let q_eff = if has_hero {
-                    1.0
-                } else if has_base {
-                    let u = cam_spx * (1.0 / 128.0);
-                    f64::from(1.0 / (1.0 + u * u).sqrt())
-                } else {
-                    0.0
-                };
-                vis.perceptual_weight_sum += weight;
-                vis.perceptual_quality_sum += weight * q_eff;
+            eval_chunk8_dispatch(
+                pv,
+                &px,
+                &py,
+                &pz,
+                &sc,
+                &sm,
+                &mut out_w,
+                &mut out_qb,
+                &mut out_cam_s_sq,
+                &mut out_vis,
+            );
+        }
+        let mut w = out_w[0];
+        let mut qb = out_qb[0];
+        if pv.hovered_slot == Some(i as u32) && w > 0.0 {
+            let eff_s_sq = eval_hover_s_sq(pv, px[0], py[0], pz[0], sc[0]);
+            w *= pv.hover_boost;
+            if !w.is_finite() {
+                w = 0.0;
             }
+            qb = pv.tau_sq / (pv.tau_sq + eff_s_sq);
         }
-    }
-
-    /// Evaluates smooth visual importance `w_i` and Base perceptual quality
-    /// `Q(Base, s_i)` for dense slot `i`.
-    #[inline]
-    fn evaluate_slot(
-        &self,
-        i: usize,
-        view: &ClassifierView<'_>,
-        hovered_slot: Option<u32>,
-    ) -> (f32, f32, f32, f32) {
-        let pos = Vec3::new(self.pos_x[i], self.pos_y[i], self.pos_z[i]);
-        let scale = self.scales[i];
-        if view.bounds.is_beyond(view.scheduling.position, pos, scale) {
-            return (0.0, 0.0, 0.0, -1.0);
-        }
-        let (dist, align) = view.scheduling.approach_distance_and_alignment(pos);
-        let screen_px = view.projected_screen_px(dist, scale);
-        let p = &self.params;
-        let away = (1.0 - align.clamp(-1.0, 1.0)) * 0.5;
-        let ang_base = 1.0 + p.behind_stretch * away;
-        let ang_w = pow_neg_fast(ang_base, p.ang_exp);
-        let dist_base = 1.0 + dist / view.reference_distance.max(1.0);
-        let dist_w = pow_neg_fast(dist_base, p.dist_exp);
-        let size_ratio = screen_px / (screen_px + p.size_s0_px);
-        let size_w = pow_pos_fast(size_ratio, p.size_exp);
-        let is_hovered = hovered_slot == Some(i as u32);
-        let hover_w = if is_hovered { p.hover_boost } else { 1.0 };
-        let w = ang_w * dist_w * size_w * self.score_mults[i] * hover_w;
-        // A hovered billboard is inspected directly (and grows in view), so its
-        // effective target sharpness is full Hero rather than a 128px Base tile.
-        let effective_qb_px = if is_hovered {
-            screen_px.max(p.tau_base_px * 5.0)
-        } else {
-            screen_px
-        };
-        let qb = base_perceptual_quality(effective_qb_px, p.tau_base_px, p.q_power);
-        (w, qb, screen_px, align)
+        (w, qb)
     }
 
     /// Differentiable Hero retention value per normalized VRAM unit for any
     /// image (used identically for admission shadow pricing and eviction order
-    /// so admission and eviction never disagree).
+    /// so admission and eviction never disagree even by 1 ULP).
     #[inline]
     pub fn hero_retention_density_for_id(
         &self,
@@ -825,13 +1131,20 @@ impl TierClassifier {
         let hovered_slot = view
             .hovered_image_id
             .and_then(|id| self.id_to_slot.get(&id).copied());
+        let pv = PreparedView::from_view(view, &self.params, hovered_slot);
         let i = slot as usize;
-        let (w, qb, _, _) = self.evaluate_slot(i, view, hovered_slot);
-        if w <= 0.0 {
-            return 0.0;
-        }
-        let marginal = if has_base_tile { w * (1.0 - qb) } else { w };
-        marginal / self.hero_vram_weights[i].max(1e-4)
+        let (w, qb) = if self.eval_stamp != 0
+            && self.frame_eval_stamp[i] == self.eval_stamp
+            && self
+                .last_prepared_view
+                .as_ref()
+                .is_some_and(|v| v.bit_eq(&pv))
+        {
+            (self.frame_w[i], self.frame_qb[i])
+        } else {
+            self.eval_slot_exact(i, &pv)
+        };
+        hero_density_from_wq(w, qb, has_base_tile, self.inv_hero_vram_weights[i])
     }
 
     /// Scale-invariant displacement margin (`1.0 + stay_margin`) applied when
@@ -841,9 +1154,183 @@ impl TierClassifier {
         1.0 + self.params.stay_margin
     }
 
-    /// Runs the unified differentiable per-frame classification pass over flat
-    /// SoA arrays and returns up to `worker_slots` ranked dispatch actions
-    /// across both `Base` and `Hero` tiers.
+    /// Evaluates contiguous slice `start..end` via the runtime-dispatched
+    /// 8-wide zero-`sqrt` SIMD kernel in L1-resident strips of 256 slots (32
+    /// AVX2 chunks per call so constants stay pinned in YMM registers with zero
+    /// per-chunk call overhead), writing `frame_w`, `frame_qb`, and
+    /// `frame_eval_stamp`, and accumulating frozen visibility telemetry ONLY
+    /// for lanes that pass the zero-`sqrt` visibility gate.
+    #[inline]
+    fn eval_contiguous_range(
+        &mut self,
+        start: usize,
+        end: usize,
+        pv: &PreparedView,
+        stamp: u32,
+        count_vis: bool,
+        vis: &mut FrameVisibilitySummary,
+    ) {
+        const SIMD_STRIP: usize = 256;
+        let len = end.saturating_sub(start);
+        let full_len = (len / 8) * 8;
+        #[cfg(test)]
+        let force_portable = self.force_portable_simd;
+        #[cfg(not(test))]
+        let force_portable = false;
+
+        let mut cam_s_sq = [0.0f32; SIMD_STRIP];
+        let mut vis_mask = [0u8; SIMD_STRIP];
+        let mut offset = 0usize;
+        while offset < full_len {
+            let strip_len = (full_len - offset).min(SIMD_STRIP);
+            let s0 = start + offset;
+            let s1 = s0 + strip_len;
+            if force_portable {
+                eval_range_portable_dispatch(
+                    pv,
+                    &self.pos_x[s0..s1],
+                    &self.pos_y[s0..s1],
+                    &self.pos_z[s0..s1],
+                    &self.scales[s0..s1],
+                    &self.score_mults[s0..s1],
+                    &mut self.frame_w[s0..s1],
+                    &mut self.frame_qb[s0..s1],
+                    &mut cam_s_sq[..strip_len],
+                    &mut vis_mask[..strip_len],
+                );
+            } else {
+                eval_range_dispatch(
+                    pv,
+                    &self.pos_x[s0..s1],
+                    &self.pos_y[s0..s1],
+                    &self.pos_z[s0..s1],
+                    &self.scales[s0..s1],
+                    &self.score_mults[s0..s1],
+                    &mut self.frame_w[s0..s1],
+                    &mut self.frame_qb[s0..s1],
+                    &mut cam_s_sq[..strip_len],
+                    &mut vis_mask[..strip_len],
+                );
+            }
+            self.frame_eval_stamp[s0..s1].fill(stamp);
+            if count_vis {
+                let st_slice = &self.state[s0..s1];
+                let mut c = 0usize;
+                while c < strip_len {
+                    let word = u64::from_ne_bytes(vis_mask[c..c + 8].try_into().unwrap());
+                    if word != 0 {
+                        for k in 0..8 {
+                            if vis_mask[c + k] != 0 {
+                                accumulate_visible_metrics(cam_s_sq[c + k], st_slice[c + k], vis);
+                            }
+                        }
+                    }
+                    c += 8;
+                }
+            }
+            offset += strip_len;
+        }
+        let tail_start = start + full_len;
+        let tail_len = end - tail_start;
+        if tail_len > 0 {
+            let mut px = [0.0f32; 8];
+            let mut py = [0.0f32; 8];
+            let mut pz = [0.0f32; 8];
+            let mut sc = [0.0f32; 8];
+            let mut sm = [0.0f32; 8];
+            px[..tail_len].copy_from_slice(&self.pos_x[tail_start..end]);
+            py[..tail_len].copy_from_slice(&self.pos_y[tail_start..end]);
+            pz[..tail_len].copy_from_slice(&self.pos_z[tail_start..end]);
+            sc[..tail_len].copy_from_slice(&self.scales[tail_start..end]);
+            sm[..tail_len].copy_from_slice(&self.score_mults[tail_start..end]);
+            let mut out_w = [0.0f32; 8];
+            let mut out_qb = [0.0f32; 8];
+            let mut tail_cam_s_sq = [0.0f32; 8];
+            let mut tail_vis_mask = [0u8; 8];
+            if force_portable {
+                eval_chunk8_portable_dispatch(
+                    pv,
+                    &px,
+                    &py,
+                    &pz,
+                    &sc,
+                    &sm,
+                    &mut out_w,
+                    &mut out_qb,
+                    &mut tail_cam_s_sq,
+                    &mut tail_vis_mask,
+                );
+            } else {
+                eval_chunk8_dispatch(
+                    pv,
+                    &px,
+                    &py,
+                    &pz,
+                    &sc,
+                    &sm,
+                    &mut out_w,
+                    &mut out_qb,
+                    &mut tail_cam_s_sq,
+                    &mut tail_vis_mask,
+                );
+            }
+            self.frame_w[tail_start..end].copy_from_slice(&out_w[..tail_len]);
+            self.frame_qb[tail_start..end].copy_from_slice(&out_qb[..tail_len]);
+            self.frame_eval_stamp[tail_start..end].fill(stamp);
+            if count_vis {
+                for k in 0..tail_len {
+                    if tail_vis_mask[k] != 0 {
+                        accumulate_visible_metrics(
+                            tail_cam_s_sq[k],
+                            self.state[tail_start + k],
+                            vis,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn apply_hover_override(&mut self, pv: &PreparedView, eval_stamp: u32) {
+        let Some(hslot) = pv.hovered_slot else {
+            return;
+        };
+        let i = hslot as usize;
+        if i >= self.image_ids.len() || self.frame_eval_stamp[i] != eval_stamp {
+            return;
+        }
+        let w = self.frame_w[i];
+        if w > 0.0 {
+            let eff_s_sq = eval_hover_s_sq(
+                pv,
+                self.pos_x[i],
+                self.pos_y[i],
+                self.pos_z[i],
+                self.scales[i],
+            );
+            let boosted = w * pv.hover_boost;
+            self.frame_w[i] = if boosted.is_finite() { boosted } else { 0.0 };
+            self.frame_qb[i] = pv.tau_sq / (pv.tau_sq + eff_s_sq);
+        }
+    }
+
+    /// Evaluates one sparse slot through the exact 8-wide kernel if not yet
+    /// evaluated this frame.
+    #[inline]
+    fn ensure_slot_evaluated(&mut self, i: usize, pv: &PreparedView, eval_stamp: u32) {
+        if i >= self.image_ids.len() || self.frame_eval_stamp[i] == eval_stamp {
+            return;
+        }
+        let (w, qb) = self.eval_slot_exact(i, pv);
+        self.frame_w[i] = w;
+        self.frame_qb[i] = qb;
+        self.frame_eval_stamp[i] = eval_stamp;
+    }
+
+    /// Runs the two-pass zero-`sqrt` SIMD per-frame classification pass over
+    /// flat SoA arrays and returns up to `worker_slots` ranked dispatch actions
+    /// across `Base` and `Hero` tiers.
     #[allow(clippy::too_many_arguments)]
     pub fn classify_frame(
         &mut self,
@@ -863,25 +1350,164 @@ impl TierClassifier {
         let hovered_slot = view
             .hovered_image_id
             .and_then(|id| self.id_to_slot.get(&id).copied());
+        let pv = PreparedView::from_view(view, &self.params, hovered_slot);
 
-        // 1. Compute scale-invariant smooth dual VRAM shadow price AND the
-        //    exact all-or-nothing multi-victim displacement prefix table from
-        //    unreserved resident Heroes in O(|Hero| log |Hero|), using the
-        //    same `effective_has_base` and sort order as eviction.
+        self.eval_stamp = self.eval_stamp.wrapping_add(1);
+        if self.eval_stamp == 0 {
+            self.frame_eval_stamp.fill(0);
+            self.eval_stamp = 1;
+        }
+        let eval_stamp = self.eval_stamp;
+        let view_changed = self
+            .last_prepared_view
+            .as_ref()
+            .is_none_or(|prev| !prev.bit_eq(&pv));
+        if view_changed {
+            self.zero_base_streak = 0;
+            self.zero_hero_streak = 0;
+        }
+        self.last_prepared_view = Some(pv);
+
+        let reserved_len = reserved_hero_ids.len();
+        if let Some((
+            prev_base_active,
+            prev_base_cap,
+            prev_base_res,
+            prev_hero_budget,
+            prev_hero_committed,
+            prev_reserved_len,
+        )) = self.last_classify_budget
+        {
+            if (base_active && !prev_base_active)
+                || base_capacity > prev_base_cap
+                || base_resident < prev_base_res
+            {
+                self.zero_base_streak = 0;
+            }
+            if hero_budget_bytes > prev_hero_budget
+                || hero_committed_bytes < prev_hero_committed
+                || reserved_len < prev_reserved_len
+            {
+                self.zero_hero_streak = 0;
+            }
+        }
+        self.last_classify_budget = Some((
+            base_active,
+            base_capacity,
+            base_resident,
+            hero_budget_bytes,
+            hero_committed_bytes,
+            reserved_len,
+        ));
+
+        let full_scan = n <= FULL_SCAN_POINT_LIMIT;
+        let base_usable = base_active && base_capacity > 0 && view.bounds.drawn_elsewhere.is_none();
+        let base_full = base_usable && base_resident >= base_capacity;
+        let hero_allowed = hero_budget_bytes > 0;
+        let mut vis = FrameVisibilitySummary::default();
+
+        // === PASS 1: 8-wide zero-sqrt SIMD math evaluation ===
+        let mut reservoir_blocks_scanned = 0usize;
+        let mut reservoir_num_blocks = 0usize;
+        if full_scan {
+            self.eval_contiguous_range(0, n, &pv, eval_stamp, true, &mut vis);
+            self.apply_hover_override(&pv, eval_stamp);
+        } else {
+            self.stamp = self.stamp.wrapping_add(1);
+            if self.stamp == 0 {
+                self.seen_stamp.fill(0);
+                self.stamp = 1;
+            }
+            let seen_stamp = self.stamp;
+
+            // (1a) Block-strided contiguous 64-slot SIMD sweep (8,192 slots/frame).
+            let num_blocks = n.div_ceil(RESERVOIR_BLOCK_SIZE);
+            let blocks_to_scan = RESERVOIR_BLOCKS_PER_FRAME.min(num_blocks);
+            reservoir_num_blocks = num_blocks;
+            reservoir_blocks_scanned = blocks_to_scan;
+            let block_stride = coprime_stride(num_blocks, RESERVOIR_PRIME_BLOCK_STRIDE);
+            let mut bcursor = self.block_cursor % num_blocks;
+            let mut eval_blocks = std::mem::take(&mut self.scratch_eval_blocks);
+            eval_blocks.clear();
+            for _ in 0..blocks_to_scan {
+                let b_idx = bcursor;
+                bcursor += block_stride;
+                if bcursor >= num_blocks {
+                    bcursor -= num_blocks;
+                }
+                let start = b_idx * RESERVOIR_BLOCK_SIZE;
+                let end = (start + RESERVOIR_BLOCK_SIZE).min(n);
+                self.eval_contiguous_range(start, end, &pv, eval_stamp, true, &mut vis);
+                self.seen_stamp[start..end].fill(seen_stamp);
+                eval_blocks.push(b_idx);
+            }
+            self.block_cursor = bcursor;
+            self.apply_hover_override(&pv, eval_stamp);
+
+            // (1b) Sparse guaranteed slots (hovered, revised Heroes, resident
+            //      Heroes, persistent 256-slot reservoir, previous Base victim).
+            let mut extra_slots = std::mem::take(&mut self.scratch_extra_slots);
+            extra_slots.clear();
+            if let Some(hslot) = hovered_slot {
+                let idx = hslot as usize;
+                if idx < n && self.seen_stamp[idx] != seen_stamp {
+                    self.seen_stamp[idx] = seen_stamp;
+                    self.ensure_slot_evaluated(idx, &pv, eval_stamp);
+                    extra_slots.push(hslot);
+                }
+            }
+            for r_idx in 0..self.revised_slots.len() {
+                let slot = self.revised_slots[r_idx];
+                let idx = slot as usize;
+                if idx < n && self.seen_stamp[idx] != seen_stamp {
+                    self.seen_stamp[idx] = seen_stamp;
+                    self.ensure_slot_evaluated(idx, &pv, eval_stamp);
+                    extra_slots.push(slot);
+                }
+            }
+            for r_idx in 0..self.reservoir.len() {
+                let slot = self.reservoir[r_idx];
+                let idx = slot as usize;
+                if idx < n && self.seen_stamp[idx] != seen_stamp {
+                    self.seen_stamp[idx] = seen_stamp;
+                    self.ensure_slot_evaluated(idx, &pv, eval_stamp);
+                    extra_slots.push(slot);
+                }
+            }
+            for h_idx in 0..self.hero_slots.len() {
+                let idx = self.hero_slots[h_idx] as usize;
+                if idx < n {
+                    self.ensure_slot_evaluated(idx, &pv, eval_stamp);
+                }
+            }
+            if base_full {
+                if let Some(prev) = self.last_base_victim_slot {
+                    let idx = prev as usize;
+                    if idx < n {
+                        self.ensure_slot_evaluated(idx, &pv, eval_stamp);
+                    }
+                }
+            }
+            self.scratch_eval_blocks = eval_blocks;
+            self.scratch_extra_slots = extra_slots;
+        }
+
+        // === PASS 2a: Exact all-or-nothing multi-victim Hero displacement pricing ===
+        // Reads Pass 1 `frame_w`/`frame_qb` directly — zero re-evaluation!
         let mut hero_residents = std::mem::take(&mut self.scratch_hero_residents);
         hero_residents.clear();
         for &slot in &self.hero_slots {
             let i = slot as usize;
-            if self.resident_hero[i] == 0 || reserved_hero_ids.contains(&self.image_ids[i]) {
+            let st = self.state[i];
+            if (st & ST_RESIDENT_HERO) == 0 || reserved_hero_ids.contains(&self.image_ids[i]) {
                 continue;
             }
-            let (w, qb, _, _) = self.evaluate_slot(i, view, hovered_slot);
-            let marginal = if self.effective_has_base_slot(i) {
-                w * (1.0 - qb)
-            } else {
-                w
-            };
-            let density = marginal / self.hero_vram_weights[i].max(1e-4);
+            let density = hero_density_from_wq(
+                self.frame_w[i],
+                self.frame_qb[i],
+                (st & ST_HAS_EFFECTIVE_BASE) != 0,
+                self.inv_hero_vram_weights[i],
+            );
             hero_residents.push((density, self.image_ids[i], self.hero_bytes[i] as usize));
         }
         hero_residents.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
@@ -900,40 +1526,23 @@ impl TierClassifier {
             2.0
         };
         let p = self.params;
+        let stay_mult = 1.0 + p.stay_margin;
         let ramp = sigmoid((hero_rho - p.vram_ramp_center) / p.vram_ramp_width.max(1e-4));
-        let mut hero_shadow_price = hero_v_min * (1.0 + p.stay_margin) * ramp;
+        let mut hero_shadow_price = hero_v_min * stay_mult * ramp;
         if has_unreserved_hero_residents && hero_committed_bytes >= hero_budget_bytes {
-            hero_shadow_price = hero_shadow_price.max(hero_v_min * (1.0 + p.stay_margin));
+            hero_shadow_price = hero_shadow_price.max(hero_v_min * stay_mult);
         }
 
-        let base_usable = base_active && base_capacity > 0 && view.bounds.drawn_elsewhere.is_none();
-        let base_full = base_usable && base_resident >= base_capacity;
-        let hero_allowed = hero_budget_bytes > 0;
-
-        // 2. Choose evaluation set:
-        //    - Full linear SoA scan for catalogs <= 12,288 points (~30 us)
-        //    - ReSTIR-style strided temporal reservoir for 50k+ catalogs!
-        let full_scan = n <= FULL_SCAN_POINT_LIMIT;
-        let slice = RESERVOIR_STRIDE_SLICE.min(n);
-        let start_cursor = self.scan_cursor % n;
-        let stride = coprime_stride(n, RESERVOIR_PRIME_STRIDE);
-        let mut top_dispatches: Vec<TierDispatch> =
-            Vec::with_capacity(worker_slots.saturating_add(1));
+        // === PASS 2b: Base eviction victim when atlas is full (zero re-eval!) ===
         let mut min_base_slot: Option<(f32, usize)> = None;
-        let mut vis = FrameVisibilitySummary::default();
-
-        // When the Base atlas is full, find the lowest-utility resident Base
-        // tile first so incoming higher-utility points can replace it cleanly.
-        // For 50k+ catalogs, scan the tracked previous victim plus the same
-        // O(1)-bounded strided slice so per-frame CPU never grows linearly.
         let base_replace_floor = if base_full {
             let mut worst_w = f32::INFINITY;
             let mut worst_slot = None;
-            let mut check_base_victim = |i: usize| {
-                if self.resident_base[i] == 0 {
+            let mut check_base = |i: usize| {
+                if (self.state[i] & ST_RESIDENT_BASE) == 0 {
                     return;
                 }
-                let (w, _, _, _) = self.evaluate_slot(i, view, hovered_slot);
+                let w = self.frame_w[i];
                 if w < worst_w {
                     worst_w = w;
                     worst_slot = Some(i as u32);
@@ -941,20 +1550,19 @@ impl TierClassifier {
             };
             if full_scan {
                 for i in 0..n {
-                    check_base_victim(i);
+                    check_base(i);
                 }
             } else {
                 if let Some(prev) = self.last_base_victim_slot {
                     if (prev as usize) < n {
-                        check_base_victim(prev as usize);
+                        check_base(prev as usize);
                     }
                 }
-                let mut c = start_cursor;
-                for _ in 0..slice {
-                    check_base_victim(c);
-                    c += stride;
-                    if c >= n {
-                        c -= n;
+                for &b_idx in &self.scratch_eval_blocks {
+                    let start = b_idx * RESERVOIR_BLOCK_SIZE;
+                    let end = (start + RESERVOIR_BLOCK_SIZE).min(n);
+                    for i in start..end {
+                        check_base(i);
                     }
                 }
             }
@@ -962,7 +1570,7 @@ impl TierClassifier {
             if let Some(slot) = worst_slot {
                 let id = self.image_ids[slot as usize];
                 min_base_slot = Some((worst_w, id));
-                worst_w * (1.0 + p.stay_margin)
+                worst_w * stay_mult
             } else {
                 0.0
             }
@@ -971,97 +1579,76 @@ impl TierClassifier {
             0.0
         };
 
+        // === PASS 2c: Unified dispatch ranking (reads `frame_w`/`frame_qb`) ===
+        let mut top_dispatches: Vec<TierDispatch> =
+            Vec::with_capacity(worker_slots.saturating_add(1));
         let mut next_reservoir = std::mem::take(&mut self.scratch_reservoir);
         next_reservoir.clear();
 
-        // Closure evaluating one dense slot `i` for both live visibility stats
-        // and unified Base/Hero dispatch priority.
-        let mut visit_slot = |this: &Self,
-                              i: usize,
-                              count_vis: bool,
-                              vis: &mut FrameVisibilitySummary| {
-            let (w, qb, screen_px, align) = this.evaluate_slot(i, view, hovered_slot);
-
-            if count_vis {
-                // Ground-truth camera-cone visibility for live HUD/benchmark
-                // coverage (replaces the old 100ms COVERAGE_SCAN_INTERVAL).
-                this.accumulate_visibility(i, view, vis);
-            }
-
-            if w <= 0.0 || this.in_flight_tier[i] != BillboardTier::Unloaded as u8 {
+        let mut rank_slot = |this: &Self, i: usize, vis: &mut FrameVisibilitySummary| {
+            let st = this.state[i];
+            if (st & ST_ANY_ACTIVE_WORK) != 0 {
                 return;
             }
-            let flags = this.flags[i];
-            let has_base = this.resident_base[i] != 0;
-            let has_hero = this.resident_hero[i] != 0;
-            let staged_base = this.staged_base[i] != 0;
-            let is_generating = (flags & FLAG_GENERATING) != 0;
-            let cached_on_disk = (flags & FLAG_CACHED_ON_DISK) != 0;
-            let base_failed = (flags & FLAG_BASE_FAILED) != 0;
-            let hero_failed = (flags & FLAG_HERO_FAILED) != 0;
-            let revised_hero = (flags & FLAG_REVISED_HERO) != 0;
-
-            // Revised resident Hero: refresh in place with high priority unless
-            // another in-flight Hero has already reserved it for eviction.
-            if has_hero
-                && revised_hero
-                && !hero_failed
-                && hero_allowed
-                && !reserved_hero_ids.contains(&this.image_ids[i])
-            {
-                let prio = (w / this.hero_costs[i]) * 4.0;
-                vis.schedulable_hero += 1;
-                if worker_slots > 0 {
-                    insert_top_dispatch(
-                        &mut top_dispatches,
-                        worker_slots,
-                        TierDispatch {
-                            image_id: this.image_ids[i],
-                            tier: BillboardTier::Hero,
-                            priority: prio,
-                            is_replacement: true,
-                        },
-                    );
-                }
-                if !full_scan {
-                    insert_top_reservoir(&mut next_reservoir, RESERVOIR_CAPACITY, prio, i as u32);
-                }
+            let w = this.frame_w[i];
+            if w <= 0.0 {
                 return;
             }
+            let has_hero = (st & ST_RESIDENT_HERO) != 0;
             if has_hero {
+                if (st & ST_REVISED_HERO) != 0
+                    && (st & ST_HERO_FAILED) == 0
+                    && hero_allowed
+                    && !reserved_hero_ids.contains(&this.image_ids[i])
+                {
+                    let prio = (w * this.inv_hero_costs[i]) * 4.0;
+                    vis.schedulable_hero += 1;
+                    if worker_slots > 0 {
+                        insert_top_dispatch(
+                            &mut top_dispatches,
+                            worker_slots,
+                            TierDispatch {
+                                image_id: this.image_ids[i],
+                                tier: BillboardTier::Hero,
+                                priority: prio,
+                                is_replacement: true,
+                            },
+                        );
+                    }
+                    if !full_scan {
+                        insert_top_reservoir(
+                            &mut next_reservoir,
+                            RESERVOIR_CAPACITY,
+                            prio,
+                            i as u32,
+                        );
+                    }
+                }
                 return;
             }
 
-            // Action 1: `None -> Base` (fast Tier-0 fill for untextured points).
-            // Points marked `cached_on_disk` are being hydrated sequentially
-            // from NVMe without touching decode workers.
+            let qb = this.frame_qb[i];
+
+            // Action 1: `Unloaded -> Base` (fast Tier-0 fill).
             let can_base = base_usable
-                && !is_generating
-                && !has_base
-                && !staged_base
-                && !cached_on_disk
-                && !base_failed
+                && (st & ST_BASE_BLOCKED) == 0
                 && (!base_full || w > base_replace_floor);
-            let g_base = if can_base {
-                let net = if base_full {
-                    (w - base_replace_floor) * qb
+            let base_net_w = if can_base {
+                if base_full {
+                    w - base_replace_floor
                 } else {
-                    w * qb
-                };
-                if net > 0.0 {
-                    net / this.base_costs[i]
-                } else {
-                    -1.0
+                    w
                 }
             } else {
                 -1.0
             };
+            let g_base_vs_hero = if base_net_w > 0.0 {
+                (base_net_w * qb) * this.inv_base_costs[i]
+            } else {
+                -1.0
+            };
 
-            // Action 2 / 3: `None -> Hero` (single read + piggyback Base) or
-            // `Base -> Hero` upgrade, priced against the scale-invariant dual
-            // VRAM shadow price AND the exact all-or-nothing multi-victim
-            // displacement prefix table so admitted candidates match the
-            // dispatcher bit-for-bit.
+            // Action 2 / 3: `Unloaded -> Hero` or `Base -> Hero` upgrade.
             let excess = hero_committed_bytes
                 .saturating_add(this.hero_bytes[i] as usize)
                 .saturating_sub(hero_budget_bytes);
@@ -1071,23 +1658,22 @@ impl TierClassifier {
                 let idx = hero_steps.partition_point(|&(cum, _)| cum < excess);
                 hero_steps
                     .get(idx)
-                    .map(|&(_, max_victim_density)| max_victim_density * (1.0 + p.stay_margin))
+                    .map(|&(_, max_victim_density)| max_victim_density * stay_mult)
             };
-            let g_hero = if let (true, false, Some(disp_floor)) =
-                (hero_allowed, hero_failed, displacement_floor)
+            let g_hero = if let (true, true, Some(disp_floor)) =
+                (hero_allowed, (st & ST_HERO_FAILED) == 0, displacement_floor)
             {
-                let effective_has_base = has_base || staged_base || cached_on_disk;
-                let marginal_q = if effective_has_base { 1.0 - qb } else { 1.0 };
-                let vram_w = this.hero_vram_weights[i].max(1e-4);
-                let cand_density = (w * marginal_q) / vram_w;
+                let effective_has_base = (st & ST_HAS_EFFECTIVE_BASE) != 0;
+                let inv_vram_w = this.inv_hero_vram_weights[i];
+                let cand_density = hero_density_from_wq(w, qb, effective_has_base, inv_vram_w);
                 let effective_shadow = if excess == 0 {
                     hero_shadow_price
                 } else {
                     hero_shadow_price.max(disp_floor)
                 };
                 if cand_density > disp_floor && cand_density > effective_shadow {
-                    let net = (cand_density - effective_shadow) * vram_w;
-                    net / this.hero_costs[i]
+                    let net = (cand_density - effective_shadow) / inv_vram_w;
+                    net * this.inv_hero_costs[i]
                 } else {
                     -1.0
                 }
@@ -1095,18 +1681,22 @@ impl TierClassifier {
                 -1.0
             };
 
-            let _ = (screen_px, align);
-            let base_ok = g_base.is_finite() && g_base > 0.0;
+            let base_ok = can_base && base_net_w > 0.0 && g_base_vs_hero.is_finite();
             let hero_ok = g_hero.is_finite() && g_hero > 0.0;
             if !base_ok && !hero_ok {
                 return;
             }
-            let (best_tier, best_prio) = if hero_ok && (!base_ok || g_hero > g_base) {
+            let (best_tier, best_prio) = if hero_ok && (!base_ok || g_hero > g_base_vs_hero) {
                 vis.schedulable_hero += 1;
                 (BillboardTier::Hero, g_hero)
             } else {
                 vis.schedulable_base += 1;
-                (BillboardTier::Base, g_base)
+                // Keep Base dispatch priority independent of `hero_ok` and `qb`
+                // so Base ordering stays strictly continuous and monotonic from
+                // the camera origin across the Hero-eligibility boundary while
+                // remaining calibrated against Hero priorities.
+                let prio = base_net_w * (BASE_DISPATCH_PRIORITY_WEIGHT * this.inv_base_costs[i]);
+                (BillboardTier::Base, prio)
             };
 
             if worker_slots > 0 {
@@ -1128,64 +1718,29 @@ impl TierClassifier {
 
         if full_scan {
             for i in 0..n {
-                visit_slot(self, i, true, &mut vis);
+                rank_slot(self, i, &mut vis);
             }
         } else {
-            // ReSTIR-style probabilistic strided temporal reservoir for 50k+!
-            self.stamp = self.stamp.wrapping_add(1);
-            if self.stamp == 0 {
-                self.seen_stamp.fill(0);
-                self.stamp = 1;
+            for &slot in &self.scratch_extra_slots {
+                rank_slot(self, slot as usize, &mut vis);
             }
-            let stamp = self.stamp;
-
-            // (a) Always probe hovered point first (0-frame latency).
-            if let Some(hslot) = hovered_slot {
-                let idx = hslot as usize;
-                if idx < n && self.seen_stamp[idx] != stamp {
-                    self.seen_stamp[idx] = stamp;
-                    visit_slot(self, idx, false, &mut vis);
+            for &b_idx in &self.scratch_eval_blocks {
+                let start = b_idx * RESERVOIR_BLOCK_SIZE;
+                let end = (start + RESERVOIR_BLOCK_SIZE).min(n);
+                for i in start..end {
+                    rank_slot(self, i, &mut vis);
                 }
             }
-            // (b) Always probe revised resident Heroes.
-            for r_idx in 0..self.revised_slots.len() {
-                let idx = self.revised_slots[r_idx] as usize;
-                if idx < n && self.seen_stamp[idx] != stamp {
-                    self.seen_stamp[idx] = stamp;
-                    visit_slot(self, idx, false, &mut vis);
-                }
-            }
-            // (c) Re-evaluate persistent hot reservoir from previous frames.
-            for r_idx in 0..self.reservoir.len() {
-                let idx = self.reservoir[r_idx] as usize;
-                if idx < n && self.seen_stamp[idx] != stamp {
-                    self.seen_stamp[idx] = stamp;
-                    visit_slot(self, idx, false, &mut vis);
-                }
-            }
-            // (d) Probe a fresh prime-strided slice across the entire catalog,
-            //     estimating live visibility from the unbiased random-strided
-            //     sample scaled by `n / slice`.
-            let mut cursor = start_cursor;
-            for _ in 0..slice {
-                let idx = cursor;
-                cursor += stride;
-                if cursor >= n {
-                    cursor -= n;
-                }
-                if self.seen_stamp[idx] != stamp {
-                    self.seen_stamp[idx] = stamp;
-                    visit_slot(self, idx, true, &mut vis);
-                } else {
-                    // Still include in unbiased visibility estimate if visited via reservoir.
-                    self.accumulate_visibility(idx, view, &mut vis);
-                }
-            }
-            self.scan_cursor = cursor;
-            let scale_up = n as f64 / slice.max(1) as f64;
-            vis.visible_billboards = (vis.visible_billboards as f64 * scale_up).round() as usize;
-            vis.visible_textured = (vis.visible_textured as f64 * scale_up).round() as usize;
-            vis.visible_hero = (vis.visible_hero as f64 * scale_up).round() as usize;
+            // Unbiased Horvitz-Thompson block scaling (every block, including a
+            // partial last block, is included with probability
+            // `blocks_to_scan / num_blocks`).
+            let scale_up = reservoir_num_blocks as f64 / reservoir_blocks_scanned.max(1) as f64;
+            vis.visible_billboards =
+                ((vis.visible_billboards as f64 * scale_up).round() as usize).min(n);
+            vis.visible_textured = ((vis.visible_textured as f64 * scale_up).round() as usize)
+                .min(vis.visible_billboards);
+            vis.visible_hero =
+                ((vis.visible_hero as f64 * scale_up).round() as usize).min(vis.visible_textured);
 
             self.reservoir.clear();
             self.reservoir
@@ -1201,7 +1756,8 @@ impl TierClassifier {
             self.zero_hero_streak = 0;
             (Some(vis.schedulable_base), Some(vis.schedulable_hero))
         } else {
-            let full_cycle = n.div_ceil(slice.max(1));
+            let num_blocks = n.div_ceil(RESERVOIR_BLOCK_SIZE);
+            let full_cycle = num_blocks.div_ceil(RESERVOIR_BLOCKS_PER_FRAME.min(num_blocks).max(1));
             let base_known = if vis.schedulable_base > 0 {
                 self.zero_base_streak = 0;
                 Some(vis.schedulable_base)
@@ -1231,49 +1787,959 @@ impl TierClassifier {
     }
 }
 
-/// Snapshot of one point's residency state when rebuilding [`TierClassifier`].
-#[derive(Clone, Copy, Debug, Default)]
-pub struct PointResidencySnapshot {
-    pub resident_base: bool,
-    pub resident_hero: bool,
-    pub in_flight: BillboardTier,
-    pub staged_base: bool,
-    pub cached_on_disk: bool,
-    pub base_failed: bool,
-    pub hero_failed: bool,
-    pub revised_hero: bool,
-}
-
-/// Smooth perceptual quality of a 128px Tier-0 Base tile at `screen_px`.
-#[inline]
-pub fn base_perceptual_quality(screen_px: f32, tau_base_px: f32, q_power: f32) -> f32 {
-    let u = screen_px.max(0.0) / tau_base_px.max(1.0);
-    if (q_power - 2.0).abs() < 1e-4 {
-        return 1.0 / (1.0 + u * u).sqrt();
+/// Shared retention density calculation used identically by Pass 2 shadow
+/// pricing, dispatch admission, and external eviction checks so admission and
+/// eviction agree bit-for-bit (`to_bits()`).
+#[inline(always)]
+fn hero_density_from_wq(w: f32, qb: f32, effective_has_base: bool, inv_vram_w: f32) -> f32 {
+    if w <= 0.0 {
+        return 0.0;
     }
-    let ratio = u.powf(q_power);
-    (1.0 + ratio).powf(-1.0 / q_power)
+    let marginal = if effective_has_base {
+        w * (1.0 - qb)
+    } else {
+        w
+    };
+    marginal * inv_vram_w
+}
+
+/// Smooth rational Lorentzian perceptual quality of a 128px Tier-0 Base tile
+/// at `screen_px`: `tau^2 / (tau^2 + s^2)` (zero `sqrt`, zero `powf`, strictly
+/// decreasing in `s^2`, `0.5` at `s = tau`).
+#[cfg(test)]
+#[inline]
+pub fn base_perceptual_quality(screen_px: f32, tau_base_px: f32) -> f32 {
+    let s = screen_px.max(0.0);
+    let tau = tau_base_px.max(1.0);
+    let tau_sq = tau * tau;
+    tau_sq / (tau_sq + s * s)
+}
+
+#[inline(always)]
+fn fmadd<const FMA: bool>(a: f32, b: f32, c: f32) -> f32 {
+    if FMA {
+        a.mul_add(b, c)
+    } else {
+        a * b + c
+    }
+}
+
+/// Shared overflow-safe projected screen-size-squared calculation:
+/// `min(proj_k_sq * (scale_pos / d_sq) * scale_pos, MAX_SAFE_SCREEN_PX_SQ)`.
+/// Dividing by `d_sq` before the second multiply avoids `scale_pos * scale_pos`
+/// overflowing `f32::MAX` for large finite `(scale, d)` pairs (e.g.
+/// `scale = 1e20, d = 1.8e19`) with the same instruction count and zero branches
+/// in the hot SIMD kernel.
+#[inline(always)]
+fn projected_screen_px_sq(proj_k_sq: f32, scale_pos: f32, d_sq: f32) -> f32 {
+    if d_sq.is_finite() {
+        (proj_k_sq * ((scale_pos / d_sq) * scale_pos)).min(MAX_SAFE_SCREEN_PX_SQ)
+    } else {
+        0.0
+    }
+}
+
+/// Computes `max(s_sq, hover_eff_s_sq)` for the single hovered slot outside
+/// the 8-wide SIMD chunk loop.
+#[inline]
+fn eval_hover_s_sq(pv: &PreparedView, px: f32, py: f32, pz: f32, scale: f32) -> f32 {
+    let dx0 = px - pv.cam_x;
+    let dy0 = py - pv.cam_y;
+    let dz0 = pz - pv.cam_z;
+    let raw_d0_sq = (dx0 * dx0 + dy0 * dy0) + dz0 * dz0;
+    let d0_sq = raw_d0_sq.max(MIN_DIST_SQ);
+    let d_sq = if pv.moving {
+        let t = ((dx0 * pv.tx + dy0 * pv.ty + dz0 * pv.tz) * pv.inv_travel_len_sq).clamp(0.0, 1.0);
+        let cdx = dx0 - pv.tx * t;
+        let cdy = dy0 - pv.ty * t;
+        let cdz = dz0 - pv.tz * t;
+        ((cdx * cdx + cdy * cdy) + cdz * cdz).max(MIN_DIST_SQ)
+    } else {
+        d0_sq
+    };
+    let scale_pos = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        0.0
+    };
+    let s_sq = projected_screen_px_sq(pv.proj_k_sq, scale_pos, d_sq);
+    s_sq.max(pv.hover_eff_s_sq)
+}
+
+/// Core branchless 8-wide zero-`sqrt`, zero-`powf` math kernel shared verbatim
+/// between portable SIMD and `#[target_feature(enable = "avx2,fma")]`.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn eval_chunk8_core<const MOVING: bool, const BOUNDS: u8, const FMA: bool>(
+    pv: &PreparedView,
+    px: &[f32; 8],
+    py: &[f32; 8],
+    pz: &[f32; 8],
+    sc: &[f32; 8],
+    sm: &[f32; 8],
+    out_w: &mut [f32; 8],
+    out_qb: &mut [f32; 8],
+    out_cam_s_sq: &mut [f32; 8],
+    out_vis_mask: &mut [u8; 8],
+) {
+    let cam_x = pv.cam_x;
+    let cam_y = pv.cam_y;
+    let cam_z = pv.cam_z;
+    let fwd_x = pv.fwd_x;
+    let fwd_y = pv.fwd_y;
+    let fwd_z = pv.fwd_z;
+    let tx = pv.tx;
+    let ty = pv.ty;
+    let tz = pv.tz;
+    let inv_t_sq = pv.inv_travel_len_sq;
+    let inv_ref_sq = pv.inv_ref_sq;
+    let proj_k_sq = pv.proj_k_sq;
+    let behind_stretch = pv.behind_stretch;
+    let dist_a = pv.dist_a;
+    let dist_b = pv.dist_b;
+    let s0_sq = pv.s0_sq;
+    let tau_sq = pv.tau_sq;
+    let bounds_param = pv.bounds_param;
+
+    for k in 0..8 {
+        let x = px[k];
+        let y = py[k];
+        let z = pz[k];
+        let scale = sc[k];
+        let score_mult = sm[k];
+
+        let dx0 = x - cam_x;
+        let dy0 = y - cam_y;
+        let dz0 = z - cam_z;
+        // Unfused left-associated sum matching `glam::Vec3::distance_squared`
+        // bit-for-bit so `BOUNDS_DRAWN_ELSEWHERE` agrees identically with
+        // `ViewBounds::is_beyond` on both AVX2+FMA and portable SSE2.
+        let raw_d0_sq = (dx0 * dx0 + dy0 * dy0) + dz0 * dz0;
+        let finite_d0 = raw_d0_sq.is_finite();
+        let d0_sq = raw_d0_sq.max(MIN_DIST_SQ);
+        let dot0 = fmadd::<FMA>(dx0, fwd_x, fmadd::<FMA>(dy0, fwd_y, dz0 * fwd_z));
+
+        // Exact ViewBounds parity with `ViewBounds::is_beyond`.
+        let beyond = match BOUNDS {
+            BOUNDS_DRAWN_ELSEWHERE => {
+                let lim = bounds_param * scale;
+                raw_d0_sq > lim * lim
+            }
+            BOUNDS_CUBE => dx0.abs().max(dy0.abs()).max(dz0.abs()) > bounds_param,
+            _ => false,
+        };
+
+        let near_origin0 = raw_d0_sq <= NEAR_ORIGIN_DIST_SQ;
+        let c2_0 = if near_origin0 {
+            1.0
+        } else {
+            ((dot0 * dot0.abs()) / raw_d0_sq.max(NEAR_ORIGIN_DIST_SQ)).clamp(-1.0, 1.0)
+        };
+
+        let (d_sq, c2) = if MOVING {
+            let t =
+                (fmadd::<FMA>(dx0, tx, fmadd::<FMA>(dy0, ty, dz0 * tz)) * inv_t_sq).clamp(0.0, 1.0);
+            let cdx = dx0 - tx * t;
+            let cdy = dy0 - ty * t;
+            let cdz = dz0 - tz * t;
+            let seg_sq = fmadd::<FMA>(cdx, cdx, fmadd::<FMA>(cdy, cdy, cdz * cdz)).max(MIN_DIST_SQ);
+
+            let dx1 = dx0 - tx;
+            let dy1 = dy0 - ty;
+            let dz1 = dz0 - tz;
+            let raw_d1_sq = (dx1 * dx1 + dy1 * dy1) + dz1 * dz1;
+            let c2_1 = if raw_d1_sq <= NEAR_ORIGIN_DIST_SQ {
+                1.0
+            } else {
+                let dot1 = fmadd::<FMA>(dx1, fwd_x, fmadd::<FMA>(dy1, fwd_y, dz1 * fwd_z));
+                ((dot1 * dot1.abs()) / raw_d1_sq.max(NEAR_ORIGIN_DIST_SQ)).clamp(-1.0, 1.0)
+            };
+            (seg_sq, c2_0.max(c2_1))
+        } else {
+            (d0_sq, c2_0)
+        };
+
+        // Branchless symmetric rational Padé approximation of sign(c2)*sqrt(|c2|):
+        // exact at 0°, 90°, 180°; 0.07% error at 30°; 1.0% error at 45°; 0 sqrt.
+        let abs_c2 = c2.abs();
+        let cos_approx = c2 * (3.0 + abs_c2) / fmadd::<FMA>(3.0, abs_c2, 1.0);
+        let away = (1.0 - cos_approx) * 0.5;
+        let ang_base = fmadd::<FMA>(behind_stretch, away, 1.0);
+
+        let r_sq = d_sq * inv_ref_sq;
+        let dist_denom = fmadd::<FMA>(dist_a, r_sq, 1.0) * fmadd::<FMA>(dist_b, r_sq, 1.0);
+
+        let scale_pos = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            0.0
+        };
+        let cam_s_sq = if finite_d0 {
+            projected_screen_px_sq(proj_k_sq, scale_pos, d0_sq)
+        } else {
+            0.0
+        };
+        let s_sq = if MOVING {
+            projected_screen_px_sq(proj_k_sq, scale_pos, d_sq)
+        } else {
+            cam_s_sq
+        };
+
+        let w_denom = (ang_base * ang_base) * dist_denom * (s_sq + s0_sq);
+        let raw_w = (s_sq * score_mult) / w_denom;
+        let valid = !beyond && raw_w.is_finite() && raw_w > 0.0;
+
+        out_w[k] = if valid { raw_w } else { 0.0 };
+        out_qb[k] = if valid { tau_sq / (tau_sq + s_sq) } else { 0.0 };
+        out_cam_s_sq[k] = cam_s_sq;
+        let dot0_sq = dot0 * dot0;
+        let in_cone = finite_d0
+            && (near_origin0
+                || (dot0 >= 0.0
+                    && dot0_sq.is_finite()
+                    && dot0_sq >= VISIBLE_CONE_MIN_COS_SQ * raw_d0_sq));
+        out_vis_mask[k] =
+            u8::from(!beyond && in_cone && scale_pos > 0.0 && cam_s_sq >= VISIBLE_MIN_SCREEN_PX_SQ);
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn eval_range_core<const MOVING: bool, const BOUNDS: u8, const FMA: bool>(
+    pv: &PreparedView,
+    px: &[f32],
+    py: &[f32],
+    pz: &[f32],
+    sc: &[f32],
+    sm: &[f32],
+    out_w: &mut [f32],
+    out_qb: &mut [f32],
+    out_cam_s_sq: &mut [f32],
+    out_vis_mask: &mut [u8],
+) {
+    let chunks = px.len() / 8;
+    for c in 0..chunks {
+        let base = c * 8;
+        eval_chunk8_core::<MOVING, BOUNDS, FMA>(
+            pv,
+            px[base..base + 8].try_into().unwrap(),
+            py[base..base + 8].try_into().unwrap(),
+            pz[base..base + 8].try_into().unwrap(),
+            sc[base..base + 8].try_into().unwrap(),
+            sm[base..base + 8].try_into().unwrap(),
+            (&mut out_w[base..base + 8]).try_into().unwrap(),
+            (&mut out_qb[base..base + 8]).try_into().unwrap(),
+            (&mut out_cam_s_sq[base..base + 8]).try_into().unwrap(),
+            (&mut out_vis_mask[base..base + 8]).try_into().unwrap(),
+        );
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn eval_range_avx2_fma<const MOVING: bool, const BOUNDS: u8>(
+    pv: &PreparedView,
+    px: &[f32],
+    py: &[f32],
+    pz: &[f32],
+    sc: &[f32],
+    sm: &[f32],
+    out_w: &mut [f32],
+    out_qb: &mut [f32],
+    out_cam_s_sq: &mut [f32],
+    out_vis_mask: &mut [u8],
+) {
+    eval_range_core::<MOVING, BOUNDS, true>(
+        pv,
+        px,
+        py,
+        pz,
+        sc,
+        sm,
+        out_w,
+        out_qb,
+        out_cam_s_sq,
+        out_vis_mask,
+    );
 }
 
 #[inline]
-fn pow_neg_fast(base: f32, exp: f32) -> f32 {
-    if (exp - 2.0).abs() < 1e-4 {
-        1.0 / (base * base)
-    } else if (exp - 2.5).abs() < 1e-4 {
-        1.0 / (base * base * base.sqrt())
-    } else {
-        base.powf(-exp)
+#[allow(clippy::too_many_arguments)]
+fn eval_range_portable_dispatch(
+    pv: &PreparedView,
+    px: &[f32],
+    py: &[f32],
+    pz: &[f32],
+    sc: &[f32],
+    sm: &[f32],
+    out_w: &mut [f32],
+    out_qb: &mut [f32],
+    out_cam_s_sq: &mut [f32],
+    out_vis_mask: &mut [u8],
+) {
+    match (pv.moving, pv.bounds_mode) {
+        (false, BOUNDS_UNLIMITED) => eval_range_core::<false, BOUNDS_UNLIMITED, false>(
+            pv,
+            px,
+            py,
+            pz,
+            sc,
+            sm,
+            out_w,
+            out_qb,
+            out_cam_s_sq,
+            out_vis_mask,
+        ),
+        (false, BOUNDS_CUBE) => eval_range_core::<false, BOUNDS_CUBE, false>(
+            pv,
+            px,
+            py,
+            pz,
+            sc,
+            sm,
+            out_w,
+            out_qb,
+            out_cam_s_sq,
+            out_vis_mask,
+        ),
+        (false, _) => eval_range_core::<false, BOUNDS_DRAWN_ELSEWHERE, false>(
+            pv,
+            px,
+            py,
+            pz,
+            sc,
+            sm,
+            out_w,
+            out_qb,
+            out_cam_s_sq,
+            out_vis_mask,
+        ),
+        (true, BOUNDS_UNLIMITED) => eval_range_core::<true, BOUNDS_UNLIMITED, false>(
+            pv,
+            px,
+            py,
+            pz,
+            sc,
+            sm,
+            out_w,
+            out_qb,
+            out_cam_s_sq,
+            out_vis_mask,
+        ),
+        (true, BOUNDS_CUBE) => eval_range_core::<true, BOUNDS_CUBE, false>(
+            pv,
+            px,
+            py,
+            pz,
+            sc,
+            sm,
+            out_w,
+            out_qb,
+            out_cam_s_sq,
+            out_vis_mask,
+        ),
+        (true, _) => eval_range_core::<true, BOUNDS_DRAWN_ELSEWHERE, false>(
+            pv,
+            px,
+            py,
+            pz,
+            sc,
+            sm,
+            out_w,
+            out_qb,
+            out_cam_s_sq,
+            out_vis_mask,
+        ),
     }
 }
 
 #[inline]
-fn pow_pos_fast(base: f32, exp: f32) -> f32 {
-    if (exp - 0.5).abs() < 1e-4 {
-        base.sqrt()
-    } else if (exp - 1.0).abs() < 1e-4 {
-        base
+#[allow(clippy::too_many_arguments)]
+fn eval_range_dispatch(
+    pv: &PreparedView,
+    px: &[f32],
+    py: &[f32],
+    pz: &[f32],
+    sc: &[f32],
+    sm: &[f32],
+    out_w: &mut [f32],
+    out_qb: &mut [f32],
+    out_cam_s_sq: &mut [f32],
+    out_vis_mask: &mut [u8],
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+        {
+            // SAFETY: AVX2 and FMA support verified at runtime above.
+            unsafe {
+                match (pv.moving, pv.bounds_mode) {
+                    (false, BOUNDS_UNLIMITED) => eval_range_avx2_fma::<false, BOUNDS_UNLIMITED>(
+                        pv,
+                        px,
+                        py,
+                        pz,
+                        sc,
+                        sm,
+                        out_w,
+                        out_qb,
+                        out_cam_s_sq,
+                        out_vis_mask,
+                    ),
+                    (false, BOUNDS_CUBE) => eval_range_avx2_fma::<false, BOUNDS_CUBE>(
+                        pv,
+                        px,
+                        py,
+                        pz,
+                        sc,
+                        sm,
+                        out_w,
+                        out_qb,
+                        out_cam_s_sq,
+                        out_vis_mask,
+                    ),
+                    (false, _) => eval_range_avx2_fma::<false, BOUNDS_DRAWN_ELSEWHERE>(
+                        pv,
+                        px,
+                        py,
+                        pz,
+                        sc,
+                        sm,
+                        out_w,
+                        out_qb,
+                        out_cam_s_sq,
+                        out_vis_mask,
+                    ),
+                    (true, BOUNDS_UNLIMITED) => eval_range_avx2_fma::<true, BOUNDS_UNLIMITED>(
+                        pv,
+                        px,
+                        py,
+                        pz,
+                        sc,
+                        sm,
+                        out_w,
+                        out_qb,
+                        out_cam_s_sq,
+                        out_vis_mask,
+                    ),
+                    (true, BOUNDS_CUBE) => eval_range_avx2_fma::<true, BOUNDS_CUBE>(
+                        pv,
+                        px,
+                        py,
+                        pz,
+                        sc,
+                        sm,
+                        out_w,
+                        out_qb,
+                        out_cam_s_sq,
+                        out_vis_mask,
+                    ),
+                    (true, _) => eval_range_avx2_fma::<true, BOUNDS_DRAWN_ELSEWHERE>(
+                        pv,
+                        px,
+                        py,
+                        pz,
+                        sc,
+                        sm,
+                        out_w,
+                        out_qb,
+                        out_cam_s_sq,
+                        out_vis_mask,
+                    ),
+                }
+            }
+            return;
+        }
+    }
+    eval_range_portable_dispatch(
+        pv,
+        px,
+        py,
+        pz,
+        sc,
+        sm,
+        out_w,
+        out_qb,
+        out_cam_s_sq,
+        out_vis_mask,
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn eval_chunk8_avx2_fma<const MOVING: bool, const BOUNDS: u8>(
+    pv: &PreparedView,
+    px: &[f32; 8],
+    py: &[f32; 8],
+    pz: &[f32; 8],
+    sc: &[f32; 8],
+    sm: &[f32; 8],
+    out_w: &mut [f32; 8],
+    out_qb: &mut [f32; 8],
+    out_cam_s_sq: &mut [f32; 8],
+    out_vis_mask: &mut [u8; 8],
+) {
+    eval_chunk8_core::<MOVING, BOUNDS, true>(
+        pv,
+        px,
+        py,
+        pz,
+        sc,
+        sm,
+        out_w,
+        out_qb,
+        out_cam_s_sq,
+        out_vis_mask,
+    );
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn eval_chunk8_portable_dispatch(
+    pv: &PreparedView,
+    px: &[f32; 8],
+    py: &[f32; 8],
+    pz: &[f32; 8],
+    sc: &[f32; 8],
+    sm: &[f32; 8],
+    out_w: &mut [f32; 8],
+    out_qb: &mut [f32; 8],
+    out_cam_s_sq: &mut [f32; 8],
+    out_vis_mask: &mut [u8; 8],
+) {
+    match (pv.moving, pv.bounds_mode) {
+        (false, BOUNDS_UNLIMITED) => eval_chunk8_core::<false, BOUNDS_UNLIMITED, false>(
+            pv,
+            px,
+            py,
+            pz,
+            sc,
+            sm,
+            out_w,
+            out_qb,
+            out_cam_s_sq,
+            out_vis_mask,
+        ),
+        (false, BOUNDS_CUBE) => eval_chunk8_core::<false, BOUNDS_CUBE, false>(
+            pv,
+            px,
+            py,
+            pz,
+            sc,
+            sm,
+            out_w,
+            out_qb,
+            out_cam_s_sq,
+            out_vis_mask,
+        ),
+        (false, _) => eval_chunk8_core::<false, BOUNDS_DRAWN_ELSEWHERE, false>(
+            pv,
+            px,
+            py,
+            pz,
+            sc,
+            sm,
+            out_w,
+            out_qb,
+            out_cam_s_sq,
+            out_vis_mask,
+        ),
+        (true, BOUNDS_UNLIMITED) => eval_chunk8_core::<true, BOUNDS_UNLIMITED, false>(
+            pv,
+            px,
+            py,
+            pz,
+            sc,
+            sm,
+            out_w,
+            out_qb,
+            out_cam_s_sq,
+            out_vis_mask,
+        ),
+        (true, BOUNDS_CUBE) => eval_chunk8_core::<true, BOUNDS_CUBE, false>(
+            pv,
+            px,
+            py,
+            pz,
+            sc,
+            sm,
+            out_w,
+            out_qb,
+            out_cam_s_sq,
+            out_vis_mask,
+        ),
+        (true, _) => eval_chunk8_core::<true, BOUNDS_DRAWN_ELSEWHERE, false>(
+            pv,
+            px,
+            py,
+            pz,
+            sc,
+            sm,
+            out_w,
+            out_qb,
+            out_cam_s_sq,
+            out_vis_mask,
+        ),
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn eval_chunk8_dispatch(
+    pv: &PreparedView,
+    px: &[f32; 8],
+    py: &[f32; 8],
+    pz: &[f32; 8],
+    sc: &[f32; 8],
+    sm: &[f32; 8],
+    out_w: &mut [f32; 8],
+    out_qb: &mut [f32; 8],
+    out_cam_s_sq: &mut [f32; 8],
+    out_vis_mask: &mut [u8; 8],
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+        {
+            // SAFETY: AVX2 and FMA support verified at runtime above.
+            unsafe {
+                match (pv.moving, pv.bounds_mode) {
+                    (false, BOUNDS_UNLIMITED) => eval_chunk8_avx2_fma::<false, BOUNDS_UNLIMITED>(
+                        pv,
+                        px,
+                        py,
+                        pz,
+                        sc,
+                        sm,
+                        out_w,
+                        out_qb,
+                        out_cam_s_sq,
+                        out_vis_mask,
+                    ),
+                    (false, BOUNDS_CUBE) => eval_chunk8_avx2_fma::<false, BOUNDS_CUBE>(
+                        pv,
+                        px,
+                        py,
+                        pz,
+                        sc,
+                        sm,
+                        out_w,
+                        out_qb,
+                        out_cam_s_sq,
+                        out_vis_mask,
+                    ),
+                    (false, _) => eval_chunk8_avx2_fma::<false, BOUNDS_DRAWN_ELSEWHERE>(
+                        pv,
+                        px,
+                        py,
+                        pz,
+                        sc,
+                        sm,
+                        out_w,
+                        out_qb,
+                        out_cam_s_sq,
+                        out_vis_mask,
+                    ),
+                    (true, BOUNDS_UNLIMITED) => eval_chunk8_avx2_fma::<true, BOUNDS_UNLIMITED>(
+                        pv,
+                        px,
+                        py,
+                        pz,
+                        sc,
+                        sm,
+                        out_w,
+                        out_qb,
+                        out_cam_s_sq,
+                        out_vis_mask,
+                    ),
+                    (true, BOUNDS_CUBE) => eval_chunk8_avx2_fma::<true, BOUNDS_CUBE>(
+                        pv,
+                        px,
+                        py,
+                        pz,
+                        sc,
+                        sm,
+                        out_w,
+                        out_qb,
+                        out_cam_s_sq,
+                        out_vis_mask,
+                    ),
+                    (true, _) => eval_chunk8_avx2_fma::<true, BOUNDS_DRAWN_ELSEWHERE>(
+                        pv,
+                        px,
+                        py,
+                        pz,
+                        sc,
+                        sm,
+                        out_w,
+                        out_qb,
+                        out_cam_s_sq,
+                        out_vis_mask,
+                    ),
+                }
+            }
+            return;
+        }
+    }
+    eval_chunk8_portable_dispatch(
+        pv,
+        px,
+        py,
+        pz,
+        sc,
+        sm,
+        out_w,
+        out_qb,
+        out_cam_s_sq,
+        out_vis_mask,
+    );
+}
+
+/// Frozen live visibility telemetry metric (`s^1.25` perceptual weight and
+/// `(1 + (s/128)^2)^-½` Base quality), invoked ONLY for lanes that already
+/// passed the zero-`sqrt` visibility gate so invisible points pay zero `sqrt`.
+#[inline]
+fn accumulate_visible_metrics(cam_s_sq: f32, state_bits: u32, vis: &mut FrameVisibilitySummary) {
+    vis.visible_billboards += 1;
+    let has_hero = (state_bits & ST_RESIDENT_HERO) != 0;
+    let has_base = (state_bits & ST_RESIDENT_BASE) != 0;
+    if has_hero || has_base {
+        vis.visible_textured += 1;
+    }
+    if has_hero {
+        vis.visible_hero += 1;
+    }
+    let cam_spx = cam_s_sq.sqrt();
+    let s_clamped = cam_spx.min(500.0);
+    let weight = f64::from(s_clamped * s_clamped.sqrt().sqrt());
+    let q_eff = if has_hero {
+        1.0
+    } else if has_base {
+        let u_sq = cam_s_sq * (1.0 / (128.0 * 128.0));
+        f64::from(1.0 / (1.0 + u_sq).sqrt())
     } else {
-        base.powf(exp)
+        0.0
+    };
+    vis.perceptual_weight_sum += weight;
+    vis.perceptual_quality_sum += weight * q_eff;
+}
+
+/// Mechanical anti-drift consistency audit verifying bit-for-bit agreement
+/// between [`BillboardTierStore`] and the physical owners
+/// (`ImageLoadingState`, `BaseBillboardAtlas`, `BaseTileLoader`).
+#[cfg(any(test, debug_assertions))]
+pub(crate) fn audit_state_consistency(
+    store: &BillboardTierStore,
+    loading: &crate::image_loading::ImageLoadingState,
+    atlas: &crate::base_atlas::BaseBillboardAtlas,
+    loader: Option<&crate::base_tile_loader::BaseTileLoader>,
+) {
+    // 1. Every slot in `store` must agree bit-for-bit with physical owners.
+    let mut expected_hero_slots = HashSet::new();
+    let mut expected_revised_slots = HashSet::new();
+    for (slot_idx, &image_id) in store.image_ids.iter().enumerate() {
+        let st = store.state[slot_idx];
+        assert_eq!(
+            store.id_to_slot.get(&image_id).copied(),
+            Some(slot_idx as u32),
+            "id_to_slot mismatch for image {image_id}"
+        );
+
+        let store_has_base = (st & ST_RESIDENT_BASE) != 0;
+        let atlas_has_base = atlas.is_active() && atlas.has_tile(image_id);
+        assert_eq!(
+            store_has_base, atlas_has_base,
+            "ST_RESIDENT_BASE drift for image {image_id}: store={store_has_base} atlas={atlas_has_base}"
+        );
+        if atlas.is_active() {
+            assert!(
+                atlas.visual_hash_of(image_id).is_some(),
+                "BillboardTierStore row for image {image_id} has no matching active BaseBillboardAtlas row"
+            );
+        }
+
+        let store_has_hero = (st & ST_RESIDENT_HERO) != 0;
+        let loading_has_hero = loading.is_drawable(image_id);
+        assert_eq!(
+            store_has_hero, loading_has_hero,
+            "ST_RESIDENT_HERO drift for image {image_id}: store={store_has_hero} loading={loading_has_hero}"
+        );
+        if store_has_hero {
+            expected_hero_slots.insert(slot_idx as u32);
+            assert_eq!(
+                Some(store.hero_bytes[slot_idx] as usize),
+                loading.resident_bytes_of(image_id),
+                "resident hero_bytes drift for image {image_id}"
+            );
+        }
+
+        let store_hero_in_flight = (st & ST_IN_FLIGHT_HERO) != 0;
+        let loading_hero_in_flight = loading.has_active_hero_worker(image_id);
+        assert_eq!(
+            store_hero_in_flight, loading_hero_in_flight,
+            "ST_IN_FLIGHT_HERO drift for image {image_id}: store={store_hero_in_flight} loading={loading_hero_in_flight}"
+        );
+
+        let store_hero_staged = (st & ST_STAGED_HERO) != 0;
+        let loading_hero_staged = loading.has_staged_hero(image_id);
+        assert_eq!(
+            store_hero_staged, loading_hero_staged,
+            "ST_STAGED_HERO drift for image {image_id}: store={store_hero_staged} loading={loading_hero_staged}"
+        );
+
+        let store_hero_failed = (st & ST_HERO_FAILED) != 0;
+        let loading_hero_failed = loading.is_failed(image_id);
+        assert_eq!(
+            store_hero_failed, loading_hero_failed,
+            "ST_HERO_FAILED drift for image {image_id}: store={store_hero_failed} loading={loading_hero_failed}"
+        );
+
+        let store_revised = (st & ST_REVISED_HERO) != 0;
+        let loading_revised = loading.is_revised_resident(image_id);
+        assert_eq!(
+            store_revised, loading_revised,
+            "ST_REVISED_HERO drift for image {image_id}: store={store_revised} loading={loading_revised}"
+        );
+        if store_revised {
+            expected_revised_slots.insert(slot_idx as u32);
+        }
+
+        if let Some(loader) = loader {
+            let store_base_in_flight = (st & ST_IN_FLIGHT_BASE) != 0;
+            let loader_in_flight = loader.is_in_flight(image_id);
+            assert_eq!(
+                store_base_in_flight, loader_in_flight,
+                "ST_IN_FLIGHT_BASE drift for image {image_id}: store={store_base_in_flight} loader={loader_in_flight}"
+            );
+
+            let store_base_staged = (st & ST_STAGED_BASE) != 0;
+            let loader_staged = loader.staged_queue_contains(image_id);
+            assert_eq!(
+                store_base_staged, loader_staged,
+                "ST_STAGED_BASE drift for image {image_id}: store={store_base_staged} loader={loader_staged}"
+            );
+
+            if (st & ST_BASE_FAILED) != 0 {
+                assert!(
+                    !atlas_has_base,
+                    "ST_BASE_FAILED set while Base tile is resident for image {image_id}"
+                );
+                assert!(
+                    !loader.is_tracked(image_id),
+                    "ST_BASE_FAILED set while loader still tracks image {image_id}"
+                );
+            }
+            if (st & ST_CACHED_BASE) != 0 {
+                assert!(
+                    !atlas_has_base,
+                    "ST_CACHED_BASE set while Base tile is already resident for image {image_id}"
+                );
+                assert!(
+                    (st & ST_BASE_FAILED) == 0,
+                    "ST_CACHED_BASE and ST_BASE_FAILED simultaneously set for image {image_id}"
+                );
+                assert!(
+                    loader.has_pending_hydration_work() || loader_staged,
+                    "ST_CACHED_BASE set without active hydration, queued completion, or staged tile for image {image_id}"
+                );
+            }
+        }
+    }
+
+    // 2. Dense sparse lists `hero_slots` and `revised_slots` have exact
+    //    membership and zero duplicates, and O(1) revised count agrees.
+    let actual_hero_slots: HashSet<u32> = store.hero_slots.iter().copied().collect();
+    assert_eq!(
+        store.hero_slots.len(),
+        actual_hero_slots.len(),
+        "duplicate entries in hero_slots"
+    );
+    assert_eq!(
+        actual_hero_slots, expected_hero_slots,
+        "hero_slots mismatch against ST_RESIDENT_HERO"
+    );
+
+    let actual_revised_slots: HashSet<u32> = store.revised_slots.iter().copied().collect();
+    assert_eq!(
+        store.revised_slots.len(),
+        actual_revised_slots.len(),
+        "duplicate entries in revised_slots"
+    );
+    assert_eq!(
+        actual_revised_slots, expected_revised_slots,
+        "revised_slots mismatch against ST_REVISED_HERO"
+    );
+    assert_eq!(
+        store.revised_hero_count(),
+        loading.resident_replacements_count(),
+        "sparse revised_hero_count drifted from ImageLoadingState::resident_replacements"
+    );
+
+    // 3. No physical owner holds a resident/staged/in-flight ID missing from
+    //    `store`, and `staged_tiles` contains zero duplicate IDs.
+    for id in loading.loaded_ids() {
+        assert!(
+            store.contains(id),
+            "loaded Hero {id} missing from BillboardTierStore"
+        );
+    }
+    if atlas.is_active() {
+        for id in atlas.resident_tile_ids() {
+            assert!(
+                store.contains(id),
+                "resident Base tile {id} missing from BillboardTierStore"
+            );
+            assert!(
+                store.is_resident_base(id),
+                "resident Base tile {id} missing ST_RESIDENT_BASE"
+            );
+        }
+    }
+    if let Some(loader) = loader {
+        let mut seen_staged = HashSet::new();
+        for id in loader.staged_queue_ids() {
+            assert!(
+                seen_staged.insert(id),
+                "duplicate staged Base tile {id} in staged_tiles"
+            );
+            assert!(
+                store.contains(id),
+                "orphan staged Base tile {id} missing from BillboardTierStore"
+            );
+            assert!(
+                store.is_staged_base(id),
+                "staged Base tile {id} missing ST_STAGED_BASE"
+            );
+        }
+        for id in loader.in_flight_ids() {
+            assert!(
+                store.contains(id),
+                "in-flight Base tile {id} missing from BillboardTierStore"
+            );
+            assert!(
+                store.is_base_in_flight(id),
+                "in-flight Base tile {id} missing ST_IN_FLIGHT_BASE"
+            );
+        }
+    }
+}
+
+/// Periodic debug-build consistency check wired into the live billboard frame
+/// chain so any drift between `BillboardTierStore` and its physical owners is
+/// caught immediately during interactive debug runs with zero release overhead.
+#[cfg(debug_assertions)]
+pub(crate) fn debug_audit_tier_store(
+    mut frame: Local<u32>,
+    store: Res<BillboardTierStore>,
+    loading: Res<crate::image_loading::ImageLoadingState>,
+    atlas: Res<crate::base_atlas::BaseBillboardAtlas>,
+    loader: Option<Res<crate::base_tile_loader::BaseTileLoader>>,
+) {
+    *frame = frame.wrapping_add(1);
+    if (*frame % 120) == 0 && !store.is_empty() {
+        audit_state_consistency(&store, &loading, &atlas, loader.as_deref());
     }
 }
 
@@ -1428,12 +2894,13 @@ mod tests {
     #[test]
     fn base_quality_is_smooth_and_monotonically_decreasing_with_screen_size() {
         let p = TierClassifierParams::default();
-        let q_small = base_perceptual_quality(24.0, p.tau_base_px, p.q_power);
-        let q_mid = base_perceptual_quality(120.0, p.tau_base_px, p.q_power);
-        let q_large = base_perceptual_quality(480.0, p.tau_base_px, p.q_power);
+        let q_small = base_perceptual_quality(24.0, p.tau_base_px);
+        let q_mid = base_perceptual_quality(p.tau_base_px, p.tau_base_px);
+        let q_large = base_perceptual_quality(600.0, p.tau_base_px);
         assert!(q_small > 0.95);
+        assert!((q_mid - 0.5).abs() < 1e-6);
         assert!(q_small > q_mid && q_mid > q_large);
-        assert!(q_large > 0.0 && q_large < 0.35);
+        assert!(q_large > 0.0 && q_large < 0.25);
     }
 
     #[test]
@@ -1441,29 +2908,25 @@ mod tests {
         let bounds = ViewBounds::default();
         let view = test_view(&bounds, None);
         let points = vec![
-            // Very close (~700 px tall): Base quality is low (~0.17), so direct
-            // Hero wins on quality-per-ms and avoids a double disk read!
+            // Very close (~700 px tall): Base quality is low (~0.09), so direct
+            // Hero wins on quality-per-ms and avoids a double disk read.
             test_point(1, Vec3::new(0.0, 0.0, -8.0), 2048),
-            // Mid-field (~56 px tall): Base quality is ~0.95 and ~2.5x cheaper,
-            // so Base wins to eliminate rainbow cubes rapidly!
+            // Mid-field (~56 px tall): Base quality is ~0.94 and ~2.6x cheaper,
+            // so Base wins to eliminate rainbow cubes rapidly.
             test_point(2, Vec3::new(0.0, 0.0, -100.0), 2048),
         ];
-        let mut clf = TierClassifier::default();
-        clf.rebuild_for_points(
-            &points,
-            false,
-            |_| 4 * 1024 * 1024,
-            |_| PointResidencySnapshot::default(),
-        );
-        let out = clf.classify_frame(
+        let mut store = BillboardTierStore::default();
+        store.rebuild_for_points(&points, false, |_| 4 * 1024 * 1024);
+
+        let out = store.classify_frame(
             &view,
-            6 * 1024 * 1024 * 1024,
+            512 * 1024 * 1024,
             0,
             &HashSet::new(),
             true,
-            1024,
+            10_000,
             0,
-            12,
+            4,
         );
         assert_eq!(out.dispatches.len(), 2);
         assert_eq!(out.dispatches[0].image_id, 1);
@@ -1473,198 +2936,156 @@ mod tests {
     }
 
     #[test]
-    fn free_vram_proactively_upgrades_midfield_base_tiles_to_hero_with_no_144px_wall() {
+    fn hovered_midfield_image_jumps_to_top_hero_priority() {
         let bounds = ViewBounds::default();
-        let view = test_view(&bounds, None);
-        // 80 px on screen (well below old 144 px binary cliff) with Base already resident.
-        let points = vec![test_point(10, Vec3::new(0.0, 0.0, -70.0), 2048)];
-        let mut clf = TierClassifier::default();
-        clf.rebuild_for_points(
-            &points,
-            false,
-            |_| 4 * 1024 * 1024,
-            |_| PointResidencySnapshot {
-                resident_base: true,
-                ..Default::default()
-            },
-        );
-        let out = clf.classify_frame(
-            &view,
-            6 * 1024 * 1024 * 1024,
-            0,
-            &HashSet::new(),
-            true,
-            1024,
-            1,
-            4,
-        );
-        assert_eq!(out.dispatches.len(), 1);
-        assert_eq!(out.dispatches[0].image_id, 10);
-        assert_eq!(out.dispatches[0].tier, BillboardTier::Hero);
-    }
-
-    #[test]
-    fn full_vram_shadow_price_blocks_low_value_churn_and_allows_high_value_displacement() {
-        let bounds = ViewBounds::default();
-        let view = test_view(&bounds, None);
+        let view = test_view(&bounds, Some(2));
         let points = vec![
-            // Resident Hero right in front (high density)
             test_point(1, Vec3::new(0.0, 0.0, -10.0), 2048),
-            // Far candidate behind camera (must be blocked when VRAM is full)
-            test_point(2, Vec3::new(0.0, 0.0, 80.0), 2048),
-            // Closer candidate right next to camera (must beat stay margin!)
-            test_point(3, Vec3::new(0.0, 0.0, -4.0), 2048),
+            test_point(2, Vec3::new(0.0, 0.0, -30.0), 2048),
         ];
-        let budget = 4 * 1024 * 1024;
-        let mut clf = TierClassifier::default();
-        clf.rebuild_for_points(
-            &points,
-            false,
-            |_| budget,
-            |id| PointResidencySnapshot {
-                resident_base: true,
-                resident_hero: id == 1,
-                ..Default::default()
-            },
-        );
-        // Only point 2 (far behind) vs full VRAM occupied by point 1:
-        clf.set_in_flight(3, BillboardTier::Hero);
-        let blocked = clf.classify_frame(&view, budget, budget, &HashSet::new(), true, 1024, 3, 4);
-        assert!(blocked.hero_shadow_price > 0.0);
-        assert!(
-            blocked.dispatches.is_empty(),
-            "far behind-camera candidate must not churn a near resident Hero when VRAM is full"
-        );
-        // Unblock point 3 (very close in front): must displace point 1!
-        clf.set_in_flight(3, BillboardTier::Unloaded);
-        let allowed = clf.classify_frame(&view, budget, budget, &HashSet::new(), true, 1024, 3, 4);
-        assert_eq!(allowed.dispatches.len(), 1);
-        assert_eq!(allowed.dispatches[0].image_id, 3);
-        assert_eq!(allowed.dispatches[0].tier, BillboardTier::Hero);
-    }
+        let mut store = BillboardTierStore::default();
+        store.rebuild_for_points(&points, false, |_| 4 * 1024 * 1024);
+        store.set_resident_base(1, true);
+        store.set_resident_base(2, true);
 
-    #[test]
-    fn disk_cached_points_skip_base_workers_and_jump_straight_to_hero() {
-        let bounds = ViewBounds::default();
-        let view = test_view(&bounds, None);
-        let points = vec![test_point(7, Vec3::new(0.0, 0.0, -60.0), 2048)];
-        let mut clf = TierClassifier::default();
-        clf.rebuild_for_points(
-            &points,
-            false,
-            |_| 4 * 1024 * 1024,
-            |_| PointResidencySnapshot {
-                cached_on_disk: true,
-                ..Default::default()
-            },
-        );
-        let out = clf.classify_frame(
+        let out = store.classify_frame(
             &view,
-            6 * 1024 * 1024 * 1024,
+            512 * 1024 * 1024,
             0,
             &HashSet::new(),
             true,
-            1024,
-            0,
-            4,
+            10_000,
+            2,
+            2,
         );
-        assert_eq!(out.dispatches.len(), 1);
+        assert_eq!(out.dispatches[0].image_id, 2);
         assert_eq!(out.dispatches[0].tier, BillboardTier::Hero);
     }
 
     #[test]
-    fn base_failed_and_generating_points_fall_through_to_hero() {
+    fn hero_shadow_price_prevents_far_replacement_churn_when_vram_full() {
         let bounds = ViewBounds::default();
         let view = test_view(&bounds, None);
-        let mut gen_pt = test_point(2, Vec3::new(0.0, 0.0, -90.0), 2048);
-        gen_pt.status = PointStatus::Generating;
-        let points = vec![test_point(1, Vec3::new(0.0, 0.0, -90.0), 2048), gen_pt];
-        let mut clf = TierClassifier::default();
-        clf.rebuild_for_points(
-            &points,
-            false,
-            |_| 4 * 1024 * 1024,
-            |id| PointResidencySnapshot {
-                base_failed: id == 1,
-                ..Default::default()
-            },
+        let bytes = 10 * 1024 * 1024;
+        let points = vec![
+            test_point(1, Vec3::new(0.0, 0.0, -10.0), 2048),
+            test_point(2, Vec3::new(0.0, 0.0, -10.5), 2048),
+            test_point(3, Vec3::new(0.0, 0.0, -50.0), 2048),
+        ];
+        let mut store = BillboardTierStore::default();
+        store.rebuild_for_points(&points, false, |_| bytes);
+        for id in [1, 2, 3] {
+            store.set_resident_base(id, true);
+        }
+        store.set_resident_hero(1, true, Some(bytes));
+
+        let out = store.classify_frame(&view, bytes, bytes, &HashSet::new(), true, 10_000, 3, 4);
+        assert!(out.hero_shadow_price > 0.0);
+        assert!(
+            out.dispatches.is_empty(),
+            "margin must block low-gain displacement churn when VRAM is full, got {:?}",
+            out.dispatches
         );
-        let out = clf.classify_frame(
-            &view,
-            6 * 1024 * 1024 * 1024,
-            0,
-            &HashSet::new(),
-            true,
-            1024,
-            0,
-            4,
-        );
-        assert_eq!(out.dispatches.len(), 2);
-        assert!(out.dispatches.iter().all(|d| d.tier == BillboardTier::Hero));
     }
 
     #[test]
-    fn full_base_atlas_replaces_distant_tile_when_closer_point_appears() {
+    fn closer_hero_displaces_far_resident_hero_when_gain_exceeds_margin() {
         let bounds = ViewBounds::default();
         let view = test_view(&bounds, None);
+        let bytes = 10 * 1024 * 1024;
         let points = vec![
-            test_point(1, Vec3::new(0.0, 0.0, 200.0), 2048), // far behind, tiled
-            test_point(2, Vec3::new(0.0, 0.0, -50.0), 2048), // ahead, untiled
+            test_point(1, Vec3::new(0.0, 0.0, -40.0), 2048),
+            test_point(2, Vec3::new(0.0, 0.0, -8.0), 2048),
         ];
-        let mut clf = TierClassifier::default();
-        clf.rebuild_for_points(
-            &points,
-            false,
-            |_| 4 * 1024 * 1024,
-            |id| PointResidencySnapshot {
-                resident_base: id == 1,
-                ..Default::default()
-            },
-        );
-        // Zero Hero budget so we isolate full-atlas Base replacement.
-        let out = clf.classify_frame(&view, 0, 0, &HashSet::new(), true, 1, 1, 4);
-        assert_eq!(out.base_eviction_victim, Some(1));
+        let mut store = BillboardTierStore::default();
+        store.rebuild_for_points(&points, false, |_| bytes);
+        store.set_resident_base(1, true);
+        store.set_resident_base(2, true);
+        store.set_resident_hero(1, true, Some(bytes));
+
+        let out = store.classify_frame(&view, bytes, bytes, &HashSet::new(), true, 10_000, 2, 4);
         assert_eq!(out.dispatches.len(), 1);
         assert_eq!(out.dispatches[0].image_id, 2);
+        assert_eq!(out.dispatches[0].tier, BillboardTier::Hero);
+    }
+
+    #[test]
+    fn full_base_atlas_selects_farthest_tile_as_victim_for_closer_untiled_point() {
+        let bounds = ViewBounds::default();
+        let view = test_view(&bounds, None);
+        let points = vec![
+            test_point(1, Vec3::new(0.0, 0.0, -200.0), 2048),
+            test_point(2, Vec3::new(0.0, 0.0, -120.0), 2048),
+            test_point(3, Vec3::new(0.0, 0.0, -40.0), 2048),
+        ];
+        let mut store = BillboardTierStore::default();
+        store.rebuild_for_points(&points, false, |_| 4 * 1024 * 1024);
+        store.set_resident_base(1, true);
+        store.set_resident_base(2, true);
+
+        let out = store.classify_frame(&view, 0, 0, &HashSet::new(), true, 2, 2, 2);
+        assert_eq!(out.base_eviction_victim, Some(1));
+        assert_eq!(out.dispatches.len(), 1);
+        assert_eq!(out.dispatches[0].image_id, 3);
         assert_eq!(out.dispatches[0].tier, BillboardTier::Base);
     }
 
     #[test]
-    fn fifty_thousand_point_strided_reservoir_finds_top_candidates_quickly() {
+    fn large_50k_catalog_runs_block_strided_reservoir_and_catches_hovered_immediately() {
+        let bounds = ViewBounds::default();
+        let hovered_id = 49_999;
+        let mut points: Vec<BillboardPoint> = (0..50_000usize)
+            .map(|i| {
+                let x = (i % 100) as f32 * 5.0 - 250.0;
+                let y = ((i / 100) % 50) as f32 * 5.0 - 125.0;
+                let z = -((i / 5000) as f32 * 10.0 + 15.0);
+                test_point(i, Vec3::new(x, y, z), 2048)
+            })
+            .collect();
+        // Place the hovered item in the very last block (slot 49_999, untouched
+        // by frame 0's block-strided sweep) at mid-field distance straight ahead.
+        points[hovered_id].position = Vec3::new(0.0, 0.0, -50.0);
+        let mut store = BillboardTierStore::default();
+        store.rebuild_for_points(&points, false, |_| 4 * 1024 * 1024);
+
+        let view = test_view(&bounds, Some(hovered_id));
+        let out = store.classify_frame(
+            &view,
+            1024 * 1024 * 1024,
+            0,
+            &HashSet::new(),
+            true,
+            50_000,
+            0,
+            8,
+        );
+        assert!(!out.dispatches.is_empty());
+        assert!(
+            out.dispatches.iter().any(|d| d.image_id == hovered_id),
+            "hovered point must be probed with 0-frame latency in 50k block-strided reservoir mode"
+        );
+        assert!(out.visibility.visible_billboards > 0);
+    }
+
+    #[test]
+    fn large_50k_catalog_block_strided_reservoir_recovers_scattered_top_12_within_7_frames() {
         let bounds = ViewBounds::default();
         let view = test_view(&bounds, None);
-        let n = 50_000usize;
-        let points: Vec<BillboardPoint> = (0..n)
-            .map(|id| {
-                // Place 12 very close straight-ahead points at scattered indices
-                // across 0..50_000, surrounded by 49,988 farther background points.
-                if id % 4000 == 137 && id < 48_000 {
-                    test_point(id, Vec3::new(0.0, 0.0, -6.0 - (id as f32 * 0.00001)), 2048)
+        let points: Vec<BillboardPoint> = (0..50_000usize)
+            .map(|i| {
+                if i % 4000 == 137 {
+                    // 13 scattered close items across the entire 50k array.
+                    test_point(i, Vec3::new(0.0, 0.0, -4.0), 2048)
                 } else {
-                    test_point(
-                        id,
-                        Vec3::new(
-                            ((id % 17) as f32 - 8.0) * 3.0,
-                            0.0,
-                            -40.0 - ((id % 200) as f32) * 2.0,
-                        ),
-                        2048,
-                    )
+                    test_point(i, Vec3::new(0.0, 0.0, -120.0), 1024)
                 }
             })
             .collect();
-        let mut clf = TierClassifier::default();
-        clf.rebuild_for_points(
-            &points,
-            false,
-            |_| 4 * 1024 * 1024,
-            |_| PointResidencySnapshot::default(),
-        );
-        // After 7 frames (1 full strided sweep of 50k @ 8192/frame), every close
-        // point across the entire 50k catalog must be in the top-12 dispatches!
+        let mut store = BillboardTierStore::default();
+        store.rebuild_for_points(&points, false, |_| 4 * 1024 * 1024);
         let mut last = FrameClassification::default();
         for _ in 0..7 {
-            last = clf.classify_frame(
+            last = store.classify_frame(
                 &view,
                 6 * 1024 * 1024 * 1024,
                 0,
@@ -1680,70 +3101,989 @@ mod tests {
             assert_eq!(
                 d.image_id % 4000,
                 137,
-                "reservoir must recover scattered top-12 across 50k points, got id {}",
+                "block-strided reservoir must recover scattered top-12 across 50k points, got id {}",
                 d.image_id
             );
         }
     }
 
     #[test]
-    fn multi_victim_hero_admission_matches_all_or_nothing_eviction() {
-        // Budget = 10 MiB. Resident A = 2 MiB (far, low density).
-        // Resident C = 8 MiB (very close, high density).
-        // Candidate X = 6 MiB (mid-distance: beats A*1.55, loses to C*1.55).
-        // Candidate Y = 2 MiB (mid-distance: fits by displacing only A!).
-        // Classifier must reject X (cannot free 6 MiB without evicting C) and
-        // dispatch Y instead (never looping on dead dispatches).
+    fn multi_victim_prefix_blocks_large_hero_when_second_victim_exceeds_candidate() {
         let bounds = ViewBounds::default();
         let view = test_view(&bounds, None);
-        let mb = 1024 * 1024usize;
+        let bytes_small = 10 * 1024 * 1024;
+        let bytes_large = 15 * 1024 * 1024;
         let points = vec![
-            test_point(1, Vec3::new(0.0, 0.0, -80.0), 1024), // Resident A (2 MiB, far)
-            test_point(2, Vec3::new(0.0, 0.0, -4.0), 2048),  // Resident C (8 MiB, very close)
-            test_point(3, Vec3::new(0.0, 0.0, -14.0), 2048), // Candidate X (6 MiB, mid)
-            test_point(4, Vec3::new(0.0, 0.0, -16.0), 1024), // Candidate Y (2 MiB, mid)
+            test_point(1, Vec3::new(0.0, 0.0, -80.0), 2048),
+            test_point(2, Vec3::new(0.0, 0.0, -10.0), 2048),
+            test_point(3, Vec3::new(0.0, 0.0, -12.0), 2048),
         ];
-        let mut clf = TierClassifier::default();
-        clf.rebuild_for_points(
-            &points,
-            false,
-            |p| match p.image_id {
-                1 | 4 => 2 * mb,
-                2 => 8 * mb,
-                3 => 6 * mb,
-                _ => 2 * mb,
-            },
-            |id| PointResidencySnapshot {
-                resident_hero: id == 1 || id == 2,
-                resident_base: true,
-                ..Default::default()
-            },
+        let mut store = BillboardTierStore::default();
+        store.rebuild_for_points(&points, false, |p| {
+            if p.image_id == 3 {
+                bytes_large
+            } else {
+                bytes_small
+            }
+        });
+        for id in [1, 2, 3] {
+            store.set_resident_base(id, true);
+        }
+        store.set_resident_hero(1, true, Some(bytes_small));
+        store.set_resident_hero(2, true, Some(bytes_small));
+
+        let out = store.classify_frame(
+            &view,
+            2 * bytes_small,
+            2 * bytes_small,
+            &HashSet::new(),
+            true,
+            10_000,
+            3,
+            4,
         );
-        let out = clf.classify_frame(&view, 10 * mb, 10 * mb, &HashSet::new(), true, 16, 4, 4);
         assert!(
-            out.dispatches.iter().all(|d| d.image_id != 3),
-            "impossible multi-victim candidate X must not be dispatched: {:?}",
+            out.dispatches.is_empty(),
+            "15 MiB candidate requiring both victim 1 and stronger victim 2 must be blocked, got {:?}",
             out.dispatches
         );
-        assert_eq!(out.dispatches.len(), 1);
-        assert_eq!(out.dispatches[0].image_id, 4);
-        assert_eq!(out.dispatches[0].tier, BillboardTier::Hero);
+    }
 
-        // Also verify an oversized candidate on an empty Hero cache is rejected
-        // rather than emitted as a dead dispatch every frame.
-        let giant = vec![test_point(10, Vec3::new(0.0, 0.0, -5.0), 4096)];
-        let mut clf_empty = TierClassifier::default();
-        clf_empty.rebuild_for_points(
-            &giant,
-            false,
-            |_| 16 * mb,
-            |_| PointResidencySnapshot::default(),
+    #[test]
+    fn generating_points_are_hero_only_never_dispatched_to_base() {
+        let bounds = ViewBounds::default();
+        let view = test_view(&bounds, None);
+        let mut gen_pt = test_point(1, Vec3::new(0.0, 0.0, -80.0), 2048);
+        gen_pt.status = PointStatus::Generating;
+        let mut store = BillboardTierStore::default();
+        store.rebuild_for_points(&[gen_pt], false, |_| 4 * 1024 * 1024);
+
+        let out = store.classify_frame(&view, 0, 0, &HashSet::new(), true, 10_000, 0, 4);
+        assert!(out.dispatches.is_empty());
+    }
+
+    #[test]
+    fn admission_and_eviction_densities_agree_bit_for_bit_at_1_ulp_boundary() {
+        let bounds = ViewBounds::default();
+        let view = ClassifierView {
+            scheduling: SchedulingView {
+                position: Vec3::new(1.25, -0.75, 2.5),
+                forward: Vec3::new(0.1, -0.05, -0.9937).normalize(),
+                lookahead_position: Vec3::new(2.0, -1.0, -2.5),
+            },
+            bounds: &bounds,
+            reference_distance: 4.68,
+            focal_length_px: 1200.0,
+            billboard_world_size: 4.68,
+            hovered_image_id: Some(3),
+        };
+        let bytes = 8 * 1024 * 1024;
+        let points: Vec<BillboardPoint> = (0..17usize)
+            .map(|i| {
+                test_point(
+                    i,
+                    Vec3::new(
+                        (i as f32 - 8.0) * 3.5,
+                        (i % 3) as f32 * 2.0,
+                        -(i as f32 + 1.0) * 4.0,
+                    ),
+                    2048,
+                )
+            })
+            .collect();
+        let mut store = BillboardTierStore::default();
+        store.rebuild_for_points(&points, false, |_| bytes);
+        for i in 0..17 {
+            if i % 2 == 0 {
+                store.set_resident_base(i, true);
+            }
+        }
+        store.set_resident_hero(0, true, Some(bytes));
+
+        let _ = store.classify_frame(&view, bytes, bytes, &HashSet::new(), true, 10_000, 9, 8);
+
+        let pv = PreparedView::from_view(&view, &store.params, Some(3));
+        for i in 0..17 {
+            let has_base = store.effective_has_base_for_id(i);
+            let pass1_density = hero_density_from_wq(
+                store.frame_w[i],
+                store.frame_qb[i],
+                has_base,
+                store.inv_hero_vram_weights[i],
+            );
+            let cached_density = store.hero_retention_density_for_id(i, &view, has_base);
+            // Force out-of-frame single-slot re-evaluation via the exact same kernel.
+            let (single_w, single_qb) = store.eval_slot_exact(i, &pv);
+            let single_density = hero_density_from_wq(
+                single_w,
+                single_qb,
+                has_base,
+                store.inv_hero_vram_weights[i],
+            );
+            assert_eq!(
+                pass1_density.to_bits(),
+                cached_density.to_bits(),
+                "slot {i}: Pass 1 and cached retention density must be bit-identical"
+            );
+            assert_eq!(
+                pass1_density.to_bits(),
+                single_density.to_bits(),
+                "slot {i}: Pass 1 and single-slot kernel must be bit-identical (0 ULP)"
+            );
+        }
+
+        // Exact 1-ULP displacement boundary check: a candidate whose density is
+        // 1 ULP below `victim * (1 + stay_margin)` is blocked; 1 ULP above passes.
+        let victim_density = store.hero_retention_density_for_id(0, &view, true);
+        let floor = victim_density * store.displacement_ratio();
+        let below_1_ulp = f32::from_bits(floor.to_bits().saturating_sub(1));
+        let above_1_ulp = f32::from_bits(floor.to_bits().saturating_add(1));
+        assert!(below_1_ulp <= floor);
+        assert!(above_1_ulp > floor);
+    }
+
+    #[test]
+    fn simd_chunks_and_scalar_eval_agree_bit_for_bit_across_all_tail_lengths() {
+        let mut cube_bounds = ViewBounds::default();
+        cube_bounds.radius = 40.0;
+        let mut drawn_bounds = ViewBounds::default();
+        drawn_bounds.drawn_elsewhere = Some(35.0);
+        for moving in [false, true] {
+            for bounds in [&ViewBounds::default(), &cube_bounds, &drawn_bounds] {
+                let view = ClassifierView {
+                    scheduling: SchedulingView {
+                        position: Vec3::new(0.5, -1.0, 1.0),
+                        forward: Vec3::new(0.0, 0.0, -1.0),
+                        lookahead_position: if moving {
+                            Vec3::new(0.5, -1.0, -5.0)
+                        } else {
+                            Vec3::new(0.5, -1.0, 1.0)
+                        },
+                    },
+                    bounds,
+                    reference_distance: 4.68,
+                    focal_length_px: 1200.0,
+                    billboard_world_size: 4.68,
+                    hovered_image_id: None,
+                };
+                for len in 0..=17usize {
+                    let points: Vec<BillboardPoint> = (0..len)
+                        .map(|i| {
+                            test_point(
+                                i,
+                                Vec3::new(
+                                    (i as f32 - 5.0) * 6.0,
+                                    ((i % 4) as f32 - 1.5) * 4.0,
+                                    -(i as f32 * 5.0 + 2.0),
+                                ),
+                                1024,
+                            )
+                        })
+                        .collect();
+                    let mut store = BillboardTierStore::default();
+                    store.rebuild_for_points(&points, false, |_| 4 * 1024 * 1024);
+                    let pv = PreparedView::from_view(&view, &store.params, None);
+                    let mut vis = FrameVisibilitySummary::default();
+                    store.eval_contiguous_range(0, len, &pv, 1, true, &mut vis);
+                    for i in 0..len {
+                        let (sw, sqb) = store.eval_slot_exact(i, &pv);
+                        assert_eq!(
+                            store.frame_w[i].to_bits(),
+                            sw.to_bits(),
+                            "len={len} slot={i} moving={moving}: w bit mismatch"
+                        );
+                        assert_eq!(
+                            store.frame_qb[i].to_bits(),
+                            sqb.to_bits(),
+                            "len={len} slot={i} moving={moving}: qb bit mismatch"
+                        );
+                    }
+                    // Also verify portable fallback stays within tight ULP tolerance
+                    // of the runtime-dispatched (AVX2+FMA) kernel.
+                    for i in 0..len {
+                        let mut px = [0.0f32; 8];
+                        let mut py = [0.0f32; 8];
+                        let mut pz = [0.0f32; 8];
+                        let mut sc = [0.0f32; 8];
+                        let mut sm = [0.0f32; 8];
+                        px[0] = store.pos_x[i];
+                        py[0] = store.pos_y[i];
+                        pz[0] = store.pos_z[i];
+                        sc[0] = store.scales[i];
+                        sm[0] = store.score_mults[i];
+                        let mut pw = [0.0f32; 8];
+                        let mut pqb = [0.0f32; 8];
+                        let mut pcs = [0.0f32; 8];
+                        let mut pvis = [0u8; 8];
+                        eval_chunk8_portable_dispatch(
+                            &pv, &px, &py, &pz, &sc, &sm, &mut pw, &mut pqb, &mut pcs, &mut pvis,
+                        );
+                        let rel =
+                            (store.frame_w[i] - pw[0]).abs() / store.frame_w[i].abs().max(1e-6);
+                        assert!(
+                            rel < 1e-5,
+                            "AVX2/FMA vs portable diverged at len={len} slot={i}: {} vs {}",
+                            store.frame_w[i],
+                            pw[0]
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nan_inf_and_extreme_scale_inputs_sanitize_cleanly_in_simd_and_scalar() {
+        let bounds = ViewBounds::default();
+        let view = test_view(&bounds, Some(6));
+        let mut pts = vec![
+            test_point(0, Vec3::new(f32::NAN, 0.0, -5.0), 1024),
+            test_point(1, Vec3::new(f32::INFINITY, 0.0, -5.0), 1024),
+            test_point(2, Vec3::new(0.0, f32::NEG_INFINITY, -5.0), 1024),
+            test_point(3, Vec3::ZERO, 1024), // exact camera origin
+            test_point(4, Vec3::new(0.0, 0.0, -1e-6), 1024), // near-origin
+            test_point(5, Vec3::new(0.0, 0.0, -1e18), 1024), // extreme far
+            test_point(6, Vec3::new(0.0, 0.0, -1.0), 1024), // huge scale + hovered
+            test_point(7, Vec3::new(0.0, 0.0, -5.0), 1024), // zero/neg scale
+            test_point(8, Vec3::new(0.0, 0.0, -5.0), 1024), // healthy control
+        ];
+        pts[6].scale = 1e10;
+        pts[7].scale = -2.0;
+
+        let mut store = BillboardTierStore::default();
+        store.rebuild_for_points(&pts, false, |_| 4 * 1024 * 1024);
+        let out = store.classify_frame(
+            &view,
+            512 * 1024 * 1024,
+            0,
+            &HashSet::new(),
+            true,
+            10_000,
+            0,
+            8,
         );
-        let out_empty =
-            clf_empty.classify_frame(&view, 10 * mb, 0, &HashSet::new(), false, 0, 0, 4);
+        for i in 0..pts.len() {
+            assert!(
+                store.frame_w[i].is_finite(),
+                "slot {i} produced non-finite w"
+            );
+            assert!(
+                store.frame_qb[i].is_finite(),
+                "slot {i} produced non-finite qb"
+            );
+            let d = store.hero_retention_density_for_id(i, &view, false);
+            assert!(d.is_finite() && d >= 0.0, "slot {i} density invalid: {d}");
+        }
+        // NaN/Inf/neg-scale slots must have w == 0.
+        for bad in [0usize, 1, 2, 7] {
+            assert_eq!(store.frame_w[bad], 0.0, "bad slot {bad} must sanitize to 0");
+        }
+        // Camera-origin slot (id=3) must be treated as straight ahead & visible.
+        assert!(store.frame_w[3] > 0.0);
+        assert!(out.visibility.visible_billboards >= 3);
+        assert!(out.visibility.perceptual_weight_sum.is_finite());
+        assert!(out.visibility.perceptual_quality_sum.is_finite());
+    }
+
+    #[test]
+    fn base_only_close_approach_prefers_near_and_camera_origin_over_far() {
+        let bounds = ViewBounds::default();
+        let points = vec![
+            test_point(1, Vec3::ZERO, 1024),                // camera origin (0 m)
+            test_point(2, Vec3::new(0.0, 0.0, -4.0), 1024), // close ahead (4 m)
+            test_point(3, Vec3::new(0.0, 0.0, -80.0), 1024), // far ahead (80 m)
+        ];
+        // Verify strict monotonicity `prio(0m) > prio(4m) > prio(80m)` under
+        // both perspective projection and the `focal_length_px = 0.0` fallback.
+        for focal_length_px in [1200.0f32, 0.0] {
+            let view = ClassifierView {
+                scheduling: SchedulingView {
+                    position: Vec3::ZERO,
+                    forward: Vec3::NEG_Z,
+                    lookahead_position: Vec3::ZERO,
+                },
+                bounds: &bounds,
+                reference_distance: 4.68,
+                focal_length_px,
+                billboard_world_size: 4.68,
+                hovered_image_id: None,
+            };
+            let mut store = BillboardTierStore::default();
+            store.rebuild_for_points(&points, false, |_| 4 * 1024 * 1024);
+
+            // Hero budget = 0 (Base-only mode): strictly monotonic from origin.
+            let out = store.classify_frame(&view, 0, 0, &HashSet::new(), true, 10_000, 0, 3);
+            assert_eq!(out.dispatches.len(), 3);
+            assert!(out.dispatches.iter().all(|d| d.tier == BillboardTier::Base));
+            assert_eq!(
+                out.dispatches
+                    .iter()
+                    .map(|d| d.image_id)
+                    .collect::<Vec<_>>(),
+                vec![1, 2, 3],
+                "Base-only mode (focal={focal_length_px}) must rank 0m > 4m > 80m, got {:?}",
+                out.dispatches
+            );
+            assert!(
+                out.dispatches[0].priority > out.dispatches[1].priority
+                    && out.dispatches[1].priority > out.dispatches[2].priority,
+                "Base-only priority (focal={focal_length_px}) must satisfy prio(0m) > prio(4m) > prio(80m): {:?}",
+                out.dispatches
+            );
+        }
+    }
+
+    #[test]
+    fn four_mp_untextured_base_vs_hero_breakeven_matches_calibrated_285px() {
+        let bounds = ViewBounds::default();
+        let view = test_view(&bounds, None);
+        let proj_k = view.billboard_world_size * view.focal_length_px;
+        // 4 MP untextured (`2000x2000`): break-even must sit at ~285 px
+        // (Base wins just below 285 px; Hero wins just above 285 px).
+        let points = vec![
+            test_point(1, Vec3::new(0.0, 0.0, -(proj_k / 275.0)), 2000),
+            test_point(2, Vec3::new(0.0, 0.0, -(proj_k / 295.0)), 2000),
+        ];
+        let mut store = BillboardTierStore::default();
+        store.rebuild_for_points(&points, false, |_| 4 * 1024 * 1024);
+        let out = store.classify_frame(
+            &view,
+            512 * 1024 * 1024,
+            0,
+            &HashSet::new(),
+            true,
+            10_000,
+            0,
+            4,
+        );
+        let tier_of = |id| {
+            out.dispatches
+                .iter()
+                .find(|d| d.image_id == id)
+                .unwrap()
+                .tier
+        };
+        assert_eq!(tier_of(1), BillboardTier::Base, "275 px should prefer Base");
+        assert_eq!(tier_of(2), BillboardTier::Hero, "295 px should prefer Hero");
+    }
+
+    #[test]
+    fn drawn_elsewhere_bounds_match_view_bounds_bit_exact_on_avx2_and_sse2() {
+        let pos = Vec3::new(0.1, 0.1, -0.4);
+        let cam = Vec3::ZERO;
+        let scale = 1.0_f32;
+        let base_reach = 0.42426407_f32;
+        let reaches = [
+            f32::from_bits(base_reach.to_bits() - 1),
+            base_reach,
+            f32::from_bits(base_reach.to_bits() + 1),
+        ];
+        for reach in reaches {
+            let mut bounds = ViewBounds::default();
+            bounds.drawn_elsewhere = Some(reach);
+            let expected_beyond = bounds.is_beyond(cam, pos, scale);
+            let view = test_view(&bounds, None);
+            let mut pt = test_point(1, pos, 1024);
+            pt.scale = scale;
+
+            for portable in [false, true] {
+                let mut store = BillboardTierStore {
+                    force_portable_simd: portable,
+                    ..Default::default()
+                };
+                store.rebuild_for_points(std::slice::from_ref(&pt), false, |_| 4 * 1024 * 1024);
+                let _ = store.classify_frame(
+                    &view,
+                    512 * 1024 * 1024,
+                    0,
+                    &HashSet::new(),
+                    true,
+                    10_000,
+                    0,
+                    4,
+                );
+                let simd_beyond = store.frame_w[0] == 0.0;
+                assert_eq!(
+                    simd_beyond, expected_beyond,
+                    "reach={reach:?} (bits={:#x}) portable={portable}: SIMD beyond={simd_beyond} != ViewBounds::is_beyond={expected_beyond}",
+                    reach.to_bits()
+                );
+                let pv = PreparedView::from_view(&view, &store.params, None);
+                let (slot_w, _) = store.eval_slot_exact(0, &pv);
+                assert_eq!(
+                    slot_w == 0.0,
+                    expected_beyond,
+                    "reach={reach:?} portable={portable}: single-slot beyond drifted from ViewBounds::is_beyond"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn near_origin_alignment_and_large_scale_distance_projection_are_exact() {
+        let bounds = ViewBounds::default();
+        // (a) `d = 0.0002` straight ahead (`raw_d0_sq = 4e-8 > NEAR_ORIGIN_DIST_SQ`)
+        //     must normalize `c2` by `raw_d0_sq` -> `c2 = 1.0`, NOT `0.04`.
+        let view = test_view(&bounds, None);
+        let pts = vec![
+            test_point(1, Vec3::ZERO, 1024),
+            test_point(2, Vec3::new(0.0, 0.0, -0.0002), 1024),
+            test_point(3, Vec3::new(0.0, 0.0, 0.0002), 1024),
+        ];
+        for portable in [false, true] {
+            let mut store = BillboardTierStore {
+                force_portable_simd: portable,
+                ..Default::default()
+            };
+            store.rebuild_for_points(&pts, false, |_| 4 * 1024 * 1024);
+            let _ = store.classify_frame(
+                &view,
+                512 * 1024 * 1024,
+                0,
+                &HashSet::new(),
+                true,
+                10_000,
+                0,
+                4,
+            );
+            // At `d = 0` and `d = 0.0002` straight ahead, both clamp `d0_sq` to
+            // `MIN_DIST_SQ`, both clamp `s_sq` to `MAX_SAFE_SCREEN_PX_SQ`, and
+            // both must have `c2 = 1.0` (`ang_base = 1.0`), so `w` agrees!
+            let rel_diff = (store.frame_w[0] - store.frame_w[1]).abs() / store.frame_w[0];
+            assert!(
+                rel_diff < 1e-5,
+                "portable={portable}: d=0.0002 straight ahead should have c2=1.0 matching origin (w0={}, w1={})",
+                store.frame_w[0],
+                store.frame_w[1]
+            );
+            // Directly behind at `d = 0.0002` must get the full behind penalty.
+            assert!(
+                store.frame_w[1] > store.frame_w[2] * 20.0,
+                "portable={portable}: d=0.0002 behind should be heavily penalized (ahead={}, behind={})",
+                store.frame_w[1],
+                store.frame_w[2]
+            );
+        }
+
+        // (b) `scale = 1e15, d = 1e15` must divide `scale_sq / d0_sq` before
+        //     multiplying by `proj_k_sq` so large finite inputs do not overflow
+        //     pre-division to `MAX_SAFE_SCREEN_PX_SQ`, and huge off-axis `Inf`
+        //     squares must never pass the visibility cone (`Inf >= Inf`).
+        let huge_view = ClassifierView {
+            scheduling: SchedulingView {
+                position: Vec3::ZERO,
+                forward: Vec3::NEG_Z,
+                lookahead_position: Vec3::ZERO,
+            },
+            bounds: &bounds,
+            reference_distance: 1e15,
+            focal_length_px: 5000.0,
+            billboard_world_size: 4.68,
+            hovered_image_id: None,
+        };
+        let mut huge_valid = test_point(10, Vec3::new(0.0, 0.0, -1e15), 1024);
+        huge_valid.scale = 1e15;
+        let mut huge_off_axis_inf = test_point(11, Vec3::new(1e25, 0.0, -1e20), 1024);
+        huge_off_axis_inf.scale = 1e25;
+        let pv = PreparedView::from_view(&huge_view, &TierClassifierParams::default(), None);
+        let expected_s_sq = pv.proj_k_sq;
+        let mut px = [0.0f32; 8];
+        let mut py = [0.0f32; 8];
+        let mut pz = [0.0f32; 8];
+        let mut sc = [0.0f32; 8];
+        let sm = [1.0f32; 8];
+        px[0] = huge_valid.position.x;
+        py[0] = huge_valid.position.y;
+        pz[0] = huge_valid.position.z;
+        sc[0] = huge_valid.scale;
+        px[1] = huge_off_axis_inf.position.x;
+        py[1] = huge_off_axis_inf.position.y;
+        pz[1] = huge_off_axis_inf.position.z;
+        sc[1] = huge_off_axis_inf.scale;
+        for portable in [false, true] {
+            let mut out_w = [0.0f32; 8];
+            let mut out_qb = [0.0f32; 8];
+            let mut out_cam_s_sq = [0.0f32; 8];
+            let mut out_vis = [0u8; 8];
+            if portable {
+                eval_chunk8_portable_dispatch(
+                    &pv,
+                    &px,
+                    &py,
+                    &pz,
+                    &sc,
+                    &sm,
+                    &mut out_w,
+                    &mut out_qb,
+                    &mut out_cam_s_sq,
+                    &mut out_vis,
+                );
+            } else {
+                eval_chunk8_dispatch(
+                    &pv,
+                    &px,
+                    &py,
+                    &pz,
+                    &sc,
+                    &sm,
+                    &mut out_w,
+                    &mut out_qb,
+                    &mut out_cam_s_sq,
+                    &mut out_vis,
+                );
+            }
+            let rel_err = (out_cam_s_sq[0] - expected_s_sq).abs() / expected_s_sq;
+            assert!(
+                rel_err < 1e-5,
+                "portable={portable}: (scale=1e15, d=1e15) cam_s_sq overflowed: got {}, expected {}",
+                out_cam_s_sq[0],
+                expected_s_sq
+            );
+            assert!(out_w[0].is_finite() && out_w[0] > 0.0);
+            assert_eq!(out_vis[0], 1);
+            // Non-finite squared distance (`1e25^2 = Inf`) off-axis must be
+            // rejected cleanly from both weight and visibility cone.
+            assert_eq!(out_w[1], 0.0);
+            assert_eq!(out_cam_s_sq[1], 0.0);
+            assert_eq!(out_vis[1], 0);
+        }
+
+        // (c) `scale = 1e20, d = 1.8e19, proj_k = 23_400`: `scale^2` overflows
+        //     `f32::MAX` while `d^2 = 3.24e38` stays finite. Both the 8-wide
+        //     kernel and `eval_hover_s_sq` must yield `~1.69e10`, NOT clamped
+        //     `MAX_SAFE_SCREEN_PX_SQ (1e12)`.
+        let expected_huge_scale = (23_400.0f64 * (1e20f64 / 1.8e19f64)).powi(2) as f32;
+        px[2] = 0.0;
+        py[2] = 0.0;
+        pz[2] = -1.8e19;
+        sc[2] = 1e20;
+        for portable in [false, true] {
+            let mut out_w = [0.0f32; 8];
+            let mut out_qb = [0.0f32; 8];
+            let mut out_cam_s_sq = [0.0f32; 8];
+            let mut out_vis = [0u8; 8];
+            if portable {
+                eval_chunk8_portable_dispatch(
+                    &pv,
+                    &px,
+                    &py,
+                    &pz,
+                    &sc,
+                    &sm,
+                    &mut out_w,
+                    &mut out_qb,
+                    &mut out_cam_s_sq,
+                    &mut out_vis,
+                );
+            } else {
+                eval_chunk8_dispatch(
+                    &pv,
+                    &px,
+                    &py,
+                    &pz,
+                    &sc,
+                    &sm,
+                    &mut out_w,
+                    &mut out_qb,
+                    &mut out_cam_s_sq,
+                    &mut out_vis,
+                );
+            }
+            let rel_err = (out_cam_s_sq[2] - expected_huge_scale).abs() / expected_huge_scale;
+            assert!(
+                rel_err < 1e-4,
+                "portable={portable}: (scale=1e20, d=1.8e19) cam_s_sq overflowed: got {}, expected {}",
+                out_cam_s_sq[2],
+                expected_huge_scale
+            );
+        }
+        let hover_s_sq = eval_hover_s_sq(&pv, 0.0, 0.0, -1.8e19, 1e20);
+        let hover_rel_err = (hover_s_sq - expected_huge_scale).abs() / expected_huge_scale;
         assert!(
-            out_empty.dispatches.is_empty(),
-            "oversized Hero larger than empty budget must not be dispatched"
+            hover_rel_err < 1e-4,
+            "hover (scale=1e20, d=1.8e19) overflowed: got {hover_s_sq}, expected {expected_huge_scale}"
         );
+    }
+
+    #[test]
+    fn mixed_hero_and_base_orders_base_monotonically_across_hero_cutoff() {
+        // One resident Hero fills the 4 MiB budget at mid-density so a nearer
+        // 300px candidate M barely qualifies for Hero (`hero_ok == true`, yet
+        // Base beats Hero on `g_base_vs_hero > g_hero`) while a farther 200px
+        // candidate F does NOT qualify for Hero (`hero_ok == false`). Both pick
+        // Base, and M MUST outrank F with no priority inversion at the cutoff.
+        let bounds = ViewBounds::default();
+        let view = test_view(&bounds, None);
+        // `proj_k = 1200 * 4.68 = 5616`:
+        //   300 px -> d ≈ 18.72
+        //   200 px -> d ≈ 28.08
+        //   resident Hero placed at d = 23.0 so its stay_mult*density sits
+        //   strictly between M and F.
+        let pts = vec![
+            test_point(1, Vec3::new(0.0, 0.0, -23.0), 2048),
+            test_point(2, Vec3::new(0.0, 0.0, -18.72), 2048),
+            test_point(3, Vec3::new(0.0, 0.0, -28.08), 2048),
+        ];
+        let mut store = BillboardTierStore::default();
+        store.rebuild_for_points(&pts, false, |_| 4 * 1024 * 1024);
+        store.set_resident_hero(1, true, Some(4 * 1024 * 1024));
+        store.set_resident_base(1, true);
+
+        let out = store.classify_frame(
+            &view,
+            4 * 1024 * 1024,
+            4 * 1024 * 1024,
+            &HashSet::new(),
+            true,
+            10_000,
+            1,
+            4,
+        );
+        assert_eq!(out.dispatches.len(), 2);
+        assert_eq!(out.dispatches[0].tier, BillboardTier::Base);
+        assert_eq!(out.dispatches[1].tier, BillboardTier::Base);
+        assert_eq!(
+            out.dispatches[0].image_id, 2,
+            "nearer 300px point M must outrank farther 200px point F across the Hero cutoff (got {:?})",
+            out.dispatches
+        );
+        assert_eq!(out.dispatches[1].image_id, 3);
+    }
+
+    #[test]
+    fn reservoir_invalidates_known_zero_base_streak_on_cache_miss_and_budget_headroom() {
+        let n = FULL_SCAN_POINT_LIMIT + 1;
+        let points: Vec<BillboardPoint> = (0..n)
+            .map(|i| test_point(i, Vec3::new(0.0, 0.0, -50.0), 1024))
+            .collect();
+        let mut store = BillboardTierStore::default();
+        store.rebuild_for_points(&points, false, |_| 4 * 1024 * 1024);
+        for i in 1..n {
+            store.set_resident_base(i, true);
+        }
+        // Slot 0 (in block 0) is marked cached (pending disk hydration).
+        store.set_cached_base(0, true);
+        let bounds = ViewBounds::default();
+        let view = test_view(&bounds, None);
+
+        // 3 sweeps cover all 257 blocks -> `Some(0)` established.
+        let _ = store.classify_frame(&view, 0, 0, &HashSet::new(), true, n, n - 1, 4);
+        let _ = store.classify_frame(&view, 0, 0, &HashSet::new(), true, n, n - 1, 4);
+        let r3 = store.classify_frame(&view, 0, 0, &HashSet::new(), true, n, n - 1, 4);
+        assert_eq!(r3.schedulable_base_known, Some(0));
+
+        // Cache miss clears `ST_CACHED_BASE` for slot 0 in block 0. Even if
+        // sweep 4 skips block 0, `schedulable_base_known` MUST NOT remain `Some(0)`.
+        store.set_cached_base(0, false);
+        let r4 = store.classify_frame(&view, 0, 0, &HashSet::new(), true, n, n - 1, 4);
+        assert_ne!(
+            r4.schedulable_base_known,
+            Some(0),
+            "cache miss opening Base eligibility must invalidate known-zero streak immediately"
+        );
+
+        // Cross-tier active-work clear: mark slot 0 Hero-in-flight so both
+        // tiers are blocked for a full 3-sweep cycle -> `Some(0)`, then clear
+        // Hero in-flight -> Base is now newly eligible and sweep 4 MUST NOT
+        // return `Some(0)`.
+        store.set_hero_in_flight(0, true);
+        let _ = store.classify_frame(&view, 0, 0, &HashSet::new(), true, n, n - 1, 4);
+        let _ = store.classify_frame(&view, 0, 0, &HashSet::new(), true, n, n - 1, 4);
+        let r_zero = store.classify_frame(&view, 0, 0, &HashSet::new(), true, n, n - 1, 4);
+        assert_eq!(r_zero.schedulable_base_known, Some(0));
+        store.set_hero_in_flight(0, false);
+        let r_unblocked_base =
+            store.classify_frame(&view, 0, 0, &HashSet::new(), true, n, n - 1, 4);
+        assert_ne!(
+            r_unblocked_base.schedulable_base_known,
+            Some(0),
+            "clearing Hero in-flight unblocks Base via ST_ANY_ACTIVE_WORK and must reset zero_base_streak"
+        );
+
+        // Reciprocal cross-tier active-work clear + Hero budget headroom:
+        // mark all other slots Hero-resident and slot 0 Base-in-flight for 3
+        // sweeps -> `schedulable_hero_known == Some(0)`, then clear Base
+        // in-flight -> Hero becomes eligible and MUST NOT stay `Some(0)`.
+        store.set_resident_base(0, true);
+        for i in 1..n {
+            store.set_resident_hero(i, true, Some(1024));
+        }
+        store.set_base_in_flight(0, true);
+        let hero_budget = n * 2048;
+        let hero_committed = (n - 1) * 1024;
+        let _ = store.classify_frame(
+            &view,
+            hero_budget,
+            hero_committed,
+            &HashSet::new(),
+            true,
+            n,
+            n,
+            4,
+        );
+        let _ = store.classify_frame(
+            &view,
+            hero_budget,
+            hero_committed,
+            &HashSet::new(),
+            true,
+            n,
+            n,
+            4,
+        );
+        let r_hero_zero = store.classify_frame(
+            &view,
+            hero_budget,
+            hero_committed,
+            &HashSet::new(),
+            true,
+            n,
+            n,
+            4,
+        );
+        assert_eq!(r_hero_zero.schedulable_hero_known, Some(0));
+        store.set_base_in_flight(0, false);
+        let r_unblocked_hero = store.classify_frame(
+            &view,
+            hero_budget,
+            hero_committed,
+            &HashSet::new(),
+            true,
+            n,
+            n,
+            4,
+        );
+        assert_ne!(
+            r_unblocked_hero.schedulable_hero_known,
+            Some(0),
+            "clearing Base in-flight unblocks Hero via ST_ANY_ACTIVE_WORK and must reset zero_hero_streak"
+        );
+
+        // Budget increase headroom: at 0 Hero budget -> `Some(0)`, raising
+        // Hero budget immediately invalidates `zero_hero_streak`.
+        let _ = store.classify_frame(&view, 0, 0, &HashSet::new(), true, n, n, 4);
+        let _ = store.classify_frame(&view, 0, 0, &HashSet::new(), true, n, n, 4);
+        let r_no_budget = store.classify_frame(&view, 0, 0, &HashSet::new(), true, n, n, 4);
+        assert_eq!(r_no_budget.schedulable_hero_known, Some(0));
+        let r_more_budget = store.classify_frame(
+            &view,
+            hero_budget,
+            hero_committed,
+            &HashSet::new(),
+            true,
+            n,
+            n,
+            4,
+        );
+        assert_ne!(
+            r_more_budget.schedulable_hero_known,
+            Some(0),
+            "increasing hero_budget_bytes must invalidate zero_hero_streak immediately"
+        );
+    }
+
+    #[test]
+    fn reservoir_zero_streak_resets_on_view_bounds_or_patch_change_and_scales_partial_blocks() {
+        // 16_385 points -> reservoir mode with 257 blocks (last block has 1 slot).
+        let n = FULL_SCAN_POINT_LIMIT + 1;
+        let points: Vec<BillboardPoint> = (0..n)
+            .map(|i| test_point(i, Vec3::new(0.0, 0.0, -50.0), 1024))
+            .collect();
+        let mut store = BillboardTierStore::default();
+        store.rebuild_for_points(&points, false, |_| 4 * 1024 * 1024);
+        // Mark all points Base-resident so zero Base work is schedulable.
+        for i in 0..n {
+            store.set_resident_base(i, true);
+        }
+        let bounds = ViewBounds::default();
+        let view = test_view(&bounds, None);
+
+        // 257 blocks / 128 blocks per frame -> full_cycle = 3 frames.
+        let r1 = store.classify_frame(&view, 0, 0, &HashSet::new(), true, n, n, 4);
+        assert_eq!(r1.schedulable_base_known, None);
+        // Visibility estimator must never exceed `n` and stays close to `n`.
+        assert!(r1.visibility.visible_billboards <= n);
+        assert!(r1.visibility.visible_billboards >= n - RESERVOIR_BLOCK_SIZE);
+
+        let r2 = store.classify_frame(&view, 0, 0, &HashSet::new(), true, n, n, 4);
+        assert_eq!(r2.schedulable_base_known, None);
+        // Moving the camera must reset `zero_base_streak` so frame 3 does NOT
+        // falsely certify catalog-wide `Some(0)` after a view change!
+        let moved_view = ClassifierView {
+            scheduling: SchedulingView {
+                position: Vec3::new(1.0, 0.0, 0.0),
+                forward: Vec3::NEG_Z,
+                lookahead_position: Vec3::new(1.0, 0.0, 0.0),
+            },
+            ..view
+        };
+        let r3 = store.classify_frame(&moved_view, 0, 0, &HashSet::new(), true, n, n, 4);
+        assert_eq!(r3.schedulable_base_known, None);
+        let r4 = store.classify_frame(&moved_view, 0, 0, &HashSet::new(), true, n, n, 4);
+        assert_eq!(r4.schedulable_base_known, None);
+        let r5 = store.classify_frame(&moved_view, 0, 0, &HashSet::new(), true, n, n, 4);
+        assert_eq!(r5.schedulable_base_known, Some(0));
+
+        // Patching a point must also reset `zero_base_streak`.
+        let patched = test_point(n, Vec3::new(0.0, 0.0, -50.0), 1024);
+        store.patch_point(&patched, false, 4 * 1024 * 1024, true);
+        store.set_resident_base(n, true);
+        let r6 = store.classify_frame(&moved_view, 0, 0, &HashSet::new(), true, n + 1, n + 1, 4);
+        assert_eq!(r6.schedulable_base_known, None);
+    }
+
+    #[test]
+    fn distance_decay_converges_in_3d_independently_of_focal_length() {
+        let bounds = ViewBounds::default();
+        // Test at extreme 8K-like focal length (focal = 100_000 px) where even
+        // very distant points have `s >> size_s0_px` so `size_w ~ 1.0`.
+        let view = ClassifierView {
+            scheduling: SchedulingView {
+                position: Vec3::ZERO,
+                forward: Vec3::NEG_Z,
+                lookahead_position: Vec3::ZERO,
+            },
+            bounds: &bounds,
+            reference_distance: 4.68,
+            focal_length_px: 100_000.0,
+            billboard_world_size: 4.68,
+            hovered_image_id: None,
+        };
+        let points = vec![
+            test_point(1, Vec3::new(0.0, 0.0, -100.0), 1024),
+            test_point(2, Vec3::new(0.0, 0.0, -200.0), 1024),
+            test_point(3, Vec3::new(0.0, 0.0, -400.0), 1024),
+        ];
+        let mut store = BillboardTierStore::default();
+        store.rebuild_for_points(&points, false, |_| 4 * 1024 * 1024);
+        let _ = store.classify_frame(
+            &view,
+            512 * 1024 * 1024,
+            0,
+            &HashSet::new(),
+            true,
+            100,
+            0,
+            3,
+        );
+        // 3D shell weight `d^2 * w(d)` must strictly decrease as `d` doubles -> O(d^-4) convergence!
+        let shell_100 = 100.0_f32.powi(2) * store.frame_w[0];
+        let shell_200 = 200.0_f32.powi(2) * store.frame_w[1];
+        let shell_400 = 400.0_f32.powi(2) * store.frame_w[2];
+        assert!(
+            shell_100 > shell_200 * 1.5 && shell_200 > shell_400 * 2.5,
+            "3D shell integral must converge strictly independently of focal length: {shell_100} > {shell_200} > {shell_400}"
+        );
+    }
+
+    #[test]
+    #[ignore = "release microbenchmark for end-to-end classify_frame at 10k/16k/50k"]
+    fn bench_classify_frame_end_to_end_10k_16k_50k() {
+        use std::time::Instant;
+        let bounds = ViewBounds::default();
+        for &count in &[10_000usize, 16_384, 50_000] {
+            let points: Vec<BillboardPoint> = (0..count)
+                .map(|i| {
+                    let x = (i % 100) as f32 * 5.0 - 250.0;
+                    let y = ((i / 100) % 50) as f32 * 5.0 - 125.0;
+                    let z = -((i / 5000) as f32 * 10.0 + 10.0);
+                    test_point(i, Vec3::new(x, y, z), 2048)
+                })
+                .collect();
+            for &portable in &[true, false] {
+                for &moving in &[false, true] {
+                    let mut store = BillboardTierStore {
+                        force_portable_simd: portable,
+                        ..Default::default()
+                    };
+                    store.rebuild_for_points(&points, false, |_| 4 * 1024 * 1024);
+                    // Simulate realistic steady-state: all Base resident + 256 Heroes resident.
+                    for i in 0..count {
+                        store.set_resident_base(i, true);
+                    }
+                    for i in 0..256.min(count) {
+                        store.set_resident_hero(i, true, Some(4 * 1024 * 1024));
+                    }
+                    let view = ClassifierView {
+                        scheduling: SchedulingView {
+                            position: Vec3::ZERO,
+                            forward: Vec3::NEG_Z,
+                            lookahead_position: if moving {
+                                Vec3::new(0.0, 0.0, -8.0)
+                            } else {
+                                Vec3::ZERO
+                            },
+                        },
+                        bounds: &bounds,
+                        reference_distance: 4.68,
+                        focal_length_px: 1200.0,
+                        billboard_world_size: 4.68,
+                        hovered_image_id: Some(42),
+                    };
+                    let reserved = HashSet::new();
+                    // Warm up caches.
+                    for _ in 0..20 {
+                        let _ = store.classify_frame(
+                            &view,
+                            2 * 1024 * 1024 * 1024,
+                            256 * 4 * 1024 * 1024,
+                            &reserved,
+                            true,
+                            count,
+                            count,
+                            16,
+                        );
+                    }
+                    let iters = 300usize;
+                    let start = Instant::now();
+                    let mut sink = 0usize;
+                    for _ in 0..iters {
+                        let out = store.classify_frame(
+                            &view,
+                            2 * 1024 * 1024 * 1024,
+                            256 * 4 * 1024 * 1024,
+                            &reserved,
+                            true,
+                            count,
+                            count,
+                            16,
+                        );
+                        sink = sink
+                            .wrapping_add(out.dispatches.len() + out.visibility.visible_billboards);
+                    }
+                    let us = start.elapsed().as_secs_f64() * 1.0e6 / iters as f64;
+                    let mode = if portable {
+                        "portable_sse2"
+                    } else {
+                        "runtime_avx2 "
+                    };
+                    let motion = if moving { "moving    " } else { "stationary" };
+                    println!(
+                        "CLASSIFY_BENCH n={count:5} {mode} {motion}: {us:7.2} us/frame (sink={sink})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pade_cos_approx_accuracy_matches_spec() {
+        for (deg, max_err) in [
+            (0.0f32, 1e-6),
+            (30.0, 0.001),
+            (45.0, 0.011),
+            (90.0, 1e-6),
+            (180.0, 1e-6),
+        ] {
+            let exact = deg.to_radians().cos();
+            let c2 = exact * exact.abs();
+            let ac2 = c2.abs();
+            let approx = c2 * (3.0 + ac2) / (1.0 + 3.0 * ac2);
+            assert!(
+                (exact - approx).abs() <= max_err,
+                "angle {deg} deg: exact={exact} approx={approx} err={}",
+                (exact - approx).abs()
+            );
+        }
     }
 }

@@ -58,7 +58,7 @@ use crate::image_loading::{ImageLoadingState, MediaBillboard, BILLBOARD_VIDEO_TE
 use crate::manual_spacing::{cursor_world_ray, nearest_billboard_hit, SelectionState};
 use crate::media_probe::{MediaProbe, MediaProbes};
 use crate::media_settings::{MediaSettings, VideoFileSettings};
-use crate::tier_classifier::TierClassifier;
+use crate::tier_classifier::BillboardTierStore;
 use crate::video_stream::{PlaybackPosition, VideoPlaybackState};
 use crate::video_strip::{nearest_strip_hit, VideoStripHitQuery};
 use crate::video_texture::{VideoFrameTexture, VideoFrameUploads};
@@ -1198,7 +1198,7 @@ pub(crate) fn apply_video_playback_frame(
     mut images: ResMut<Assets<Image>>,
     mut frame_uploads: ResMut<VideoFrameUploads>,
     mut loading: Option<ResMut<ImageLoadingState>>,
-    mut classifier: Option<ResMut<TierClassifier>>,
+    mut tiers: ResMut<BillboardTierStore>,
 ) {
     if controls.clocks.is_empty() {
         return;
@@ -1254,9 +1254,7 @@ pub(crate) fn apply_video_playback_frame(
                         &mut images,
                     );
                 }
-                if let Some(clf) = classifier.as_deref_mut() {
-                    clf.set_resident_hero(image_id, true, Some(frame_bytes));
-                }
+                tiers.set_resident_hero_bytes(image_id, frame_bytes);
                 texture
             }
         };

@@ -1751,7 +1751,7 @@ pub(crate) fn apply_session_gpu_policy(
     hud: Option<Res<SessionHudState>>,
     mut loading: ResMut<ImageLoadingState>,
     mut base_loader: Option<ResMut<BaseTileLoader>>,
-    mut tier_classifier: Option<ResMut<crate::tier_classifier::TierClassifier>>,
+    mut tiers: ResMut<crate::tier_classifier::BillboardTierStore>,
     base_atlas: Option<Res<crate::base_atlas::BaseBillboardAtlas>>,
     scene: Option<Res<ExplorerScene>>,
     video_times: crate::video_controls::OptionalVideoStillTimes,
@@ -1769,10 +1769,9 @@ pub(crate) fn apply_session_gpu_policy(
     let is_paused = loading.uploads_paused();
     if is_paused && !was_paused {
         if let Some(loader) = base_loader.as_deref_mut() {
-            loader.cancel_workers_keep_pending();
-        }
-        if let Some(classifier) = tier_classifier.as_deref_mut() {
-            classifier.clear_base_workers();
+            loader.cancel_workers_keep_pending(&mut tiers);
+        } else {
+            tiers.clear_base_workers();
         }
     } else if !is_paused && was_paused {
         if let (Some(loader), Some(atlas), Some(scene)) = (
@@ -1780,11 +1779,8 @@ pub(crate) fn apply_session_gpu_policy(
             base_atlas.as_deref(),
             scene.as_deref(),
         ) {
-            let indexed = loader.requeue_missing(&scene.image_points, Some(&video_times), atlas);
-            if let Some(classifier) = tier_classifier.as_deref_mut() {
-                classifier.clear_base_failures();
-                classifier.mark_cached_on_disk_batch(&indexed);
-            }
+            let _ =
+                loader.requeue_missing(&scene.image_points, Some(&video_times), atlas, &mut tiers);
         }
     }
 }
@@ -2165,6 +2161,7 @@ pub(crate) fn report_session_viewport(
     time: Res<Time<Real>>,
     scene: Res<ExplorerScene>,
     loading: Res<ImageLoadingState>,
+    tiers: Option<Res<crate::tier_classifier::BillboardTierStore>>,
     base_atlas: Option<Res<BaseBillboardAtlas>>,
     base_loader: Option<Res<BaseTileLoader>>,
     camera: Query<(&Transform, &FlyCamera)>,
@@ -2199,7 +2196,9 @@ pub(crate) fn report_session_viewport(
         }
         _ => 0,
     };
-    let decode_backlog = loading.decode_backlog().saturating_add(base_backlog);
+    let decode_backlog = loading
+        .decode_backlog_with_tiers(tiers.as_deref())
+        .saturating_add(base_backlog);
     let yielding = session.yielding();
     session.update_yield_ack(&loading, base_atlas.as_deref(), base_loader.as_deref());
 
