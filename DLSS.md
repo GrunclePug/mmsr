@@ -570,30 +570,36 @@ proportionally more sub-pixel positions.
 
 ## Ray Reconstruction
 
-`--dlss-feature rr` (with `--hdr`, since it reconstructs the whole view)
-replaces Super Resolution with Ray Reconstruction: one network that denoises
-and upscales together, trained on noisy input.
+`--dlss quality --dlss-feature rr` selects a network that denoises and
+upscales together. Billboards automatically enable the HDR target when
+launched with DLSS. For splats, add `--hdr` to reconstruct the whole view.
+The `dlss` build also includes [Solari landscape lighting](docs/scenery.md).
+Try `--scenery sunset --solari --dlss quality --dlss-feature rr`.
 
 ### The guide buffers
 
 RR requires diffuse albedo, specular albedo, normals, roughness and a specular
-guide, all non-optional. They are G-buffer channels this renderer does not
-have, and an earlier reading of the API rejected RR for that reason: invented
-inputs to a trained network give an unpredictable result. What changed is
-that none of them has to be invented. Each states what the scene IS:
+guide. With Solari active, the guide pass reads Bevy's current deferred
+texture for the terrain and trees. It unpacks the 24-bit octahedral normal
+and perceptual roughness, linearizes the base color and uses metallic and
+reflectance to split diffuse and specular terms. The specular estimate
+includes a grazing-angle correction. The forward-rendered water uses a
+planar reflection already composited into its color. It has depth and wave
+motion, but no separate specular hit-distance guide.
+
+Sky and forward pixels, including billboards and splats, use these guides.
 
 | guide | value | why it is true |
 |---|---|---|
 | normals | reconstructed from the merged depth | exact on cube faces, and on billboards in the default all-axes facing mode (see below) |
-| roughness | 1, packed in the normals' alpha | nothing is glossy |
-| diffuse albedo | white | there is no lighting to separate from a texture; the colour IS the surface, so all of it goes to RR as radiance |
-| specular albedo | black | nothing reflects |
-| specular motion | the surface motion | with nothing reflected, the reflected field is the surface's own |
+| roughness | 1, packed in the normals' alpha | forward surfaces have no material buffer |
+| diffuse albedo | white | preserve the full picture as radiance |
+| specular albedo | black | forward reflections are already composited |
+| specular motion | the surface motion | approximation for moving reflections |
 | background | albedo 0.5, normal facing back along the ray | the RR guide's recommendation for sky |
 
 One compute pass (`dlss_guides.rs`) builds them from the staged depth NGX
-already reads, so meshes and splats are covered alike and neither renderer
-writes a G-buffer. Neighbour selection is exact for planes: reverse-Z device
+already reads and the optional deferred texture. Reverse-Z device
 depth is affine in screen space across a plane, so the side whose two
 neighbours extrapolate to the centre's depth is on the same surface. Where a
 pixel has a surface on only one side it takes that side untested, so a

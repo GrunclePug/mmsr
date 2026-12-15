@@ -66,7 +66,8 @@ when paired with an OS-trusted backend plugin.
 ### Zero WASI & Compile-Time Pre-Gate
 - **Zero WASI imports**: Modules may import only the five instance interfaces in
   `spatial:viewer/plugin@1.0.0` (`types`, `ui`, `scene`, `surface`, `host`),
-  the optional `morph` interface described [below](#morphing-the-catalog-spatialviewermorph),
+  the optional [morph](#morphing-the-catalog-spatialviewermorph)
+  and [scenery](#changing-the-scenery-spatialviewerscenery) interfaces,
   plus the two zero-authority `TypeBounds::Eq` type imports (`init-info`,
   `viewer-event`) emitted by `wit-component`. All other imports (including any
   WASI interface, `Func`, `Module`, `Component`, `Value`, or `SubResource` type
@@ -217,6 +218,25 @@ While a module holding `viewer_morph` runs, the right-click menu of an image
 also offers **Use as morph target**. When the last such module stops, the
 layout comes back by itself.
 
+### Changing the scenery (`spatial:viewer/scenery`)
+
+The optional `scenery-access` world exposes two calls. Declare
+`viewer_scenery = true` in the manifest and enable the `scenery` feature
+of `spatial_viewer_sdk` to call them through `spatial_viewer_sdk::scenery`.
+
+- `get-status()` reports the matching preset, if any, and whether the
+  scene, tools, water, physics and camera return are available. Guests
+  receive no filenames, pixels, selected IDs or coordinates.
+- `request(command)` asks the viewer to open its settings, apply a preset,
+  change the camera view, use a tool, restore the layout or disable scenery.
+  A click authorizes one command across the scenery and morph interfaces.
+  The viewer checks the current mode when handling the request and chooses
+  the targets. A guest cannot supply a path, start a file dialog or change
+  arbitrary settings through this interface.
+
+The viewer owns [the scene and its settings](scenery.md). Closing a quick
+panel leaves the current scene in place. Use **Off** to restore the plain view.
+
 ---
 
 ## Authoring with `spatial_viewer_sdk`
@@ -348,6 +368,7 @@ viewer_input = true
 ```
 
 `viewer_morph = true` additionally allows the `morph` interface.
+`viewer_scenery = true` permits the `scenery` interface.
 
 ### Hybrid Backend Permissions
 Hybrid plugins (`runtime = "rust" | "python" | "go" | "luau"` plus
@@ -466,7 +487,15 @@ exceeds its memory/surface limits, or traps at runtime:
   - Clicks call the matching `morph` command. Errors the viewer meets later,
     such as an unreadable file, come back as the status's notice.
 
-### 3. `builtin:catalog-inspector` / `catalog-lens` (Hybrid)
+### 3. `builtin:scenery` (Pure Wasm)
+
+The [Scenery guest](../plugins/scenery/viewer-guest/src/lib.rs) builds
+a compact side panel from the five availability flags. It requests only
+`viewer_ui`, `viewer_input` and `viewer_scenery`. The packaged component
+and its SHA-256 digest live in [plugins/scenery](../plugins/scenery).
+It starts disabled. The viewer's **Pause → Scenery** screen works independently.
+
+### 4. `builtin:catalog-inspector` / `catalog-lens` (Hybrid)
 - **Files**: `plugins/catalog-inspector/spatial-plugin.toml`,
   `plugins/catalog-inspector/viewer-guest/src/{lib.rs, lens.rs}`,
   `plugins/catalog-inspector/viewer/catalog-lens.wasm`.

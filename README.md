@@ -22,6 +22,9 @@ the viewer needs from a server is described in [docs/api.md](docs/api.md).
   The server decides whether changes apply immediately or as a form submission.
 - **Streaming loads.** The server can send the catalog as a series of
   snapshots, so the first files appear while the rest are still being scanned.
+- **[Scenery](docs/scenery.md).** Hang a photo behind the scene, surround
+  it with a panorama, or float the pictures on a lake with moving reflections,
+  shadows, collisions and interactive tools.
 - **URL catalogs.** Besides folders, a catalog can take web pages: the server
   downloads their images and, through yt-dlp, their videos and streams, and
   lays them out as folders by page.
@@ -254,6 +257,17 @@ jumps straight to where it ends; a strip that does not follow the view stays
 put along its video's bottom edge. Moving the view, and billboards turning to
 face it, are not animations. The settings are kept between sessions.
 
+### Scenery
+
+In **Pause → Scenery**, pick **Sunset** and try **Horizon** for a low view
+across the water. Right-click a picture to toss it, set it alight, douse it
+or send out a ripple. **Restore** puts pictures back in their original
+layout and clears the flames. **Return** takes the camera back.
+
+Enable **Scenery** in **Plugins** for a quick-access panel while flying.
+The [scenery guide](docs/scenery.md) covers custom backgrounds, lighting,
+gravity, Solari and Ray Reconstruction.
+
 ### Image Morph
 
 Enable **Image Morph** in **Plugins** to turn the catalog into another image.
@@ -280,6 +294,11 @@ images as their colors come in. They are kept in a small cache for next time.
 --image-concurrency <COUNT>  Concurrent decode workers [default: 12]
 --max-texture-side <PX>      Cap on decoded texture size; 0 = source [default: 0]
 --max-video-fps <FPS>        Cap on video playback rate [default: 60]
+--scenery <SCENE>            off, sky, lagoon, sunset, alpine or midnight
+--background-image <PATH>    Stationary picture covering the view
+--panorama <PATH>            Equirectangular 360° background
+--gravity <VALUE>            Enable physics, from -20 to 40 world units/s²
+--solari                     Request ray-traced landscape lighting
 --benchmark <SECONDS>        Benchmark the catalog once loaded, write a report, exit
 ```
 
