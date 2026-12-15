@@ -135,6 +135,7 @@ pub struct Pipeline {
     initial_scan_complete: bool,
     root_stamps: Vec<Option<SystemTime>>,
     discovery_dirs: BTreeMap<PathBuf, fs_watch::DirIdentity>,
+    discovery_saves: BTreeMap<u64, DiscoverySave>,
     fingerprints: crate::discovery::Fingerprints,
     root_check_due: Instant,
     roots_changed: bool,
@@ -380,6 +381,20 @@ struct MediaProbe {
     cancellation: Arc<AtomicBool>,
 }
 
+struct DiscoverySave {
+    /// A thumbnail backlog can block ordinary GPU work for the whole session.
+    pending: BTreeSet<Enricher>,
+    /// Allow one retry interval to start placement. Fall back to the dock
+    /// when work is stalled or paused, never between in-flight stages.
+    dock_due: Option<Instant>,
+}
+
+enum BatchSource {
+    Column,
+    Split(usize, Vec<u64>),
+    FilteredFresh(Vec<u64>),
+}
+
 #[derive(PartialEq)]
 struct EnrichColumnKey {
     catalog_rev: u64,
@@ -455,6 +470,8 @@ struct LayoutWork {
     id: String,
     catalog_id: String,
     projection_seq: u64,
+    /// Enrichment updates consumed by this projection, across all its slices.
+    enriched_ids: BTreeSet<u64>,
     signature: String,
     request_key: String,
     call: PendingCall,
@@ -785,6 +802,7 @@ impl Pipeline {
             initial_scan_complete: false,
             root_stamps: Vec::new(),
             discovery_dirs: BTreeMap::new(),
+            discovery_saves: BTreeMap::new(),
             fingerprints: Default::default(),
             root_check_due: Instant::now(),
             roots_changed: false,
@@ -1388,6 +1406,9 @@ impl Pipeline {
         } else {
             self.request = request;
             self.request.control_patch.clear();
+        }
+        if !unchanged_sources || self.active_layout() != layout {
+            self.discovery_saves.clear();
         }
         if !unchanged_sources {
             self.save_cache_sync(Instant::now());
@@ -2447,12 +2468,34 @@ impl Pipeline {
         check()?;
         publish()?;
         check()?;
-        anyhow::ensure!(self.live_file(path), "Cannot index approved image");
+        let count = self.catalog.len();
+        let id = self
+            .live_file(path)
+            .ok_or_else(|| anyhow::anyhow!("Cannot index approved image"))?;
+        let Some((plugin, _)) = self.layout_plugin(&self.active_layout()) else {
+            return Ok(());
+        };
+        let pending: BTreeSet<_> = plugin
+            .manifest
+            .enrichers
+            .iter()
+            .filter(|decl| decl.resources == EnricherResource::Gpu)
+            .map(|decl| enricher(plugin, decl))
+            .collect();
+        if !pending.is_empty() && self.catalog.len() > count {
+            self.discovery_saves.insert(
+                id,
+                DiscoverySave {
+                    pending,
+                    dock_due: Some(Instant::now() + PENDING_RETRY_DELAY),
+                },
+            );
+        }
         Ok(())
     }
-    fn live_file(&mut self, path: &Path) -> bool {
+    fn live_file(&mut self, path: &Path) -> Option<u64> {
         self.fingerprints.invalidate(path);
-        let mut changed = false;
+        let mut id = None;
         for (origin, entry) in self
             .source_specs
             .values()
@@ -2474,12 +2517,11 @@ impl Pipeline {
                     self.scan_epoch
                         .key(item.item_key.clone(), Some(item.clone()));
                 }
-                self.catalog.upsert(origin, item);
-                changed = true;
+                id = Some(self.catalog.upsert(origin, item));
             }
         }
-        self.reactive_scene_dirty |= changed;
-        changed
+        self.reactive_scene_dirty |= id.is_some();
+        id
     }
 
     fn poll_fs_watch(&mut self) {
@@ -3132,8 +3174,39 @@ impl Pipeline {
         self.sync_lend_epoch(now);
         self.poll_enrichers();
         self.poll_layout();
+        self.poll_discovery_saves(now);
         self.poll_reactive();
         self.save_cache(now, false);
+    }
+
+    fn poll_discovery_saves(&mut self, now: Instant) {
+        self.discovery_saves.retain(|id, save| {
+            let Some(item) = self.catalog.item(*id) else {
+                return false;
+            };
+            save.pending.retain(|target| {
+                matches!(
+                    item.output_state(target),
+                    None | Some(EnricherItemState::Pending)
+                )
+            });
+            if save.dock_due.is_some_and(|due| due <= now) {
+                let enriching = self.enrichment.iter().any(|((_, target), work)| {
+                    save.pending.contains(target) && work.fences.contains_key(id)
+                });
+                let projecting = self
+                    .pending_layout
+                    .as_ref()
+                    .is_some_and(|work| work.enriched_ids.contains(id));
+                if enriching || projecting {
+                    return true;
+                }
+                save.dock_due = None;
+                self.layouts_rev += 1;
+                self.reactive_scene_dirty = true;
+            }
+            save.dock_due.is_some() || !save.pending.is_empty()
+        });
     }
 
     fn discovery_active(&self) -> bool {
@@ -3267,6 +3340,13 @@ impl Pipeline {
         }
         for retry in self.pending_retry.values() {
             consider(retry.due);
+        }
+        for due in self
+            .discovery_saves
+            .values()
+            .filter_map(|save| save.dock_due)
+        {
+            consider(due);
         }
         let active_layout = self.active_layout();
         if let Some((plugin, _)) = self.layout_plugin(&active_layout) {
@@ -3777,10 +3857,11 @@ impl Pipeline {
             }
             return;
         };
+        let mut enriched_ids = BTreeSet::new();
         if let Some(changes) = self.plugin_layout_changes.get_mut(&plugin_id) {
             if !changes.ids.is_empty() {
                 *self.plugin_layout_rev.entry(plugin_id.clone()).or_default() += 1;
-                changes.ids.clear();
+                enriched_ids = std::mem::take(&mut changes.ids);
                 changes.delay = (changes.delay * 2).min(Duration::from_secs(10));
             }
         }
@@ -3813,6 +3894,7 @@ impl Pipeline {
                     id,
                     catalog_id: params.catalog_id,
                     projection_seq,
+                    enriched_ids,
                     signature,
                     request_key,
                     call,
@@ -3971,6 +4053,7 @@ impl Pipeline {
         self.scheduler.finished(self.session, &task_id);
         for point in &result.points {
             self.catalog.clear_provisional_after_layout(point.item_id);
+            self.discovery_saves.remove(&point.item_id);
         }
         if let Some(submit) = &pending.submit {
             self.accept(submit);
@@ -4211,6 +4294,36 @@ impl Pipeline {
         }
     }
 
+    fn discovery_batch(
+        &self,
+        target: &Enricher,
+        splits: Option<&VecDeque<Vec<u64>>>,
+        ready: impl Fn(&u64) -> bool,
+    ) -> Option<BatchSource> {
+        let pending = |id: &u64| {
+            self.discovery_saves
+                .get(id)
+                .is_some_and(|save| save.pending.contains(target))
+        };
+        // Preserve crash isolation. Only a split made entirely of saves may
+        // bypass idle, and a fresh batch must never draw from a split.
+        let mut retry_ids = BTreeSet::new();
+        for (index, batch) in splits.into_iter().flatten().enumerate() {
+            if batch.iter().all(pending) && batch.iter().any(&ready) {
+                return Some(BatchSource::Split(index, batch.clone()));
+            }
+            retry_ids.extend(batch.iter().copied());
+        }
+        let ids: Vec<_> = self
+            .discovery_saves
+            .keys()
+            .copied()
+            .filter(|id| pending(id) && !retry_ids.contains(id) && ready(id))
+            .take(GPU_ENRICH_BATCH_SIZE)
+            .collect();
+        (!ids.is_empty()).then_some(BatchSource::FilteredFresh(ids))
+    }
+
     fn start_enrichment(&mut self, plugin: &Plugin, decl: &EnricherDecl) {
         let enricher = enricher(plugin, decl);
         let key = (plugin.id.to_string(), enricher.clone());
@@ -4277,9 +4390,50 @@ impl Pipeline {
                 plugin.settings.get("auto_index"),
                 Some(ControlValue::Text(mode)) if mode == "always"
             );
+        let probing = !self.scheduler.stopped(self.session, "core:probe");
+        let plan = EnrichPlan {
+            plugin,
+            decl,
+            enricher: &enricher,
+            controls: &controls,
+            request_id,
+            probing,
+        };
+        let dispatchable = |this: &Self, id: &u64| {
+            let retry = this
+                .pending_retry
+                .get(&(key.0.clone(), enricher.clone(), *id));
+            if retry.is_some_and(|retry| now < retry.due && !has_submit && !run_now) {
+                return false;
+            }
+            matches!(
+                this.enrich_step(&plan, *id, retry.is_some()),
+                EnrichStep::Dispatch(..)
+            )
+        };
+        let splits = self
+            .retry_batches
+            .get(&key)
+            .filter(|splits| !splits.is_empty());
+        let owns_layout = lane == Lane::Gpu
+            && self
+                .layout_plugin(&self.active_layout())
+                .is_some_and(|(owner, _)| owner.id == plugin.id);
+        let save_batch =
+            if owns_layout && !has_submit && !run_now && !self.discovery_saves.is_empty() {
+                self.discovery_batch(&enricher, splits, |id| dispatchable(self, id))
+            } else {
+                None
+            };
+        let saving = save_batch.is_some();
         if lane == Lane::Gpu {
-            self.scheduler
-                .set_bypass_idle(self.session, &task_id, label, lane, always_gpu);
+            self.scheduler.set_bypass_idle(
+                self.session,
+                &task_id,
+                label,
+                lane,
+                always_gpu || saving,
+            );
         }
         let mut resolved_profile = plugin
             .manifest
@@ -4303,7 +4457,6 @@ impl Pipeline {
         let catalog_rev = self.enricher_column_catalog_rev(decl);
         let probe_rev = self.enrich_probe_rev(&key, decl);
         let planning_rev = (catalog_rev, probe_rev);
-        let probing = !self.scheduler.stopped(self.session, "core:probe");
         let controls_sig = signature(&controls);
         let announcement = (
             key.0.clone(),
@@ -4317,10 +4470,7 @@ impl Pipeline {
             .and_then(|camera| camera.request)
             .filter(|request| self.camera_planned.get(&key) != Some(request));
         let around_camera = camera_request.is_some();
-        let has_splits = self
-            .retry_batches
-            .get(&key)
-            .is_some_and(|splits| !splits.is_empty());
+        let has_splits = splits.is_some();
         let has_any_retry = self
             .pending_retry
             .keys()
@@ -4356,10 +4506,7 @@ impl Pipeline {
                 || matches!(auto_index, Some(ControlValue::Text(mode)) if mode == "idle")
                 || (key.0 == "builtin:embeddings" && auto_index.is_none());
             let prefix = format!("score:{}:", plugin.alias);
-            let consumed = self
-                .layout_plugin(&self.active_layout())
-                .is_some_and(|(owner, _)| owner.id == plugin.id)
-                || self.bindings().uses_prefix(&prefix);
+            let consumed = owns_layout || self.bindings().uses_prefix(&prefix);
             if !(background || consumed) {
                 self.scheduler
                     .waiting(self.session, &task_id, label, lane, "Idle");
@@ -4369,6 +4516,7 @@ impl Pipeline {
         if !has_submit
             && !run_now
             && !around_camera
+            && !saving
             && !has_splits
             && self.enrich_idle.get(&key).is_some_and(|(rev, due)| {
                 now < *due && (*rev == planning_rev || self.retry_delay.contains_key(&key))
@@ -4442,18 +4590,6 @@ impl Pipeline {
             );
         }
 
-        let plan = EnrichPlan {
-            plugin,
-            decl,
-            enricher: &enricher,
-            controls: &controls,
-            request_id,
-            probing,
-        };
-        let splits = self
-            .retry_batches
-            .get(&key)
-            .filter(|splits| !splits.is_empty());
         let ranked = |mut ids: Vec<u64>| {
             if self.current_camera().is_some() {
                 ids.sort_by_cached_key(|id| self.distance_to_view(*id));
@@ -4463,13 +4599,9 @@ impl Pipeline {
         // Split retry batches keep their boundaries so a crashing item is
         // still isolated. A camera request ranks each intact split batch by
         // its nearest item against the nearest fresh item that needs work.
-        enum BatchSource {
-            Column,
-            Split(usize, Vec<u64>),
-            FilteredFresh(Vec<u64>),
-        }
-        let source = match splits {
-            Some(splits) if around_camera => {
+        let source = match (save_batch, splits) {
+            (Some(batch), _) => batch,
+            (None, Some(splits)) if around_camera => {
                 let split: BTreeSet<_> = splits.iter().flatten().copied().collect();
                 let fresh: Vec<u64> = self.enrich_columns[&key]
                     .ids
@@ -4478,19 +4610,9 @@ impl Pipeline {
                     .filter(|id| !split.contains(id))
                     .collect();
                 // Rank by exactly what the batch below would send.
-                let dispatchable = |id: &u64| {
-                    let retry = self
-                        .pending_retry
-                        .get(&(key.0.clone(), enricher.clone(), *id));
-                    if retry.is_some_and(|retry| now < retry.due && !has_submit && !run_now) {
-                        return false;
-                    }
-                    let step = self.enrich_step(&plan, *id, retry.is_some());
-                    matches!(step, EnrichStep::Dispatch(..))
-                };
                 let nearest_fresh = fresh
                     .iter()
-                    .find(|id| dispatchable(id))
+                    .find(|id| dispatchable(self, id))
                     .map(|id| self.distance_to_view(*id));
                 let nearest_split = splits
                     .iter()
@@ -4498,7 +4620,7 @@ impl Pipeline {
                     .filter_map(|(index, batch)| {
                         let nearest = batch
                             .iter()
-                            .filter(|id| dispatchable(id))
+                            .filter(|id| dispatchable(self, id))
                             .map(|id| self.distance_to_view(*id))
                             .min()?;
                         Some((nearest, index))
@@ -4510,8 +4632,8 @@ impl Pipeline {
                     None => BatchSource::FilteredFresh(fresh),
                 }
             }
-            Some(splits) => BatchSource::Split(0, ranked(splits[0].clone())),
-            None => BatchSource::Column,
+            (None, Some(splits)) => BatchSource::Split(0, ranked(splits[0].clone())),
+            (None, None) => BatchSource::Column,
         };
         let mut grants = Vec::new();
         let mut fences = BTreeMap::new();
@@ -4759,7 +4881,7 @@ impl Pipeline {
         ) {
             Ok(call) => {
                 self.announced.insert(announcement);
-                if let Some(request) = camera_request {
+                if let Some(request) = camera_request.filter(|_| !saving) {
                     self.camera_planned.insert(key.clone(), request);
                 }
                 let submit = submit_index.and_then(|index| self.submits.remove(index));
@@ -5086,7 +5208,13 @@ impl Pipeline {
                                     due: now,
                                     delay: PENDING_RETRY_DELAY,
                                 });
-                            if changes.ids.is_empty() {
+                            if self
+                                .discovery_saves
+                                .get(&id)
+                                .is_some_and(|save| save.pending.contains(enricher))
+                            {
+                                changes.due = now;
+                            } else if changes.ids.is_empty() {
                                 changes.due = now + changes.delay;
                             }
                             changes.ids.insert(id);
@@ -5145,6 +5273,10 @@ impl Pipeline {
                         .settled
                         .saturating_add(settled_in_batch)
                         .min(column.total);
+                    // A filtered batch can settle the last items out of order.
+                    if column.settled == column.total {
+                        column.cursor = column.ids.len();
+                    }
                     (column.settled, column.total)
                 } else {
                     enricher_progress(&self.catalog, plugin, decl, enricher, &controls)
@@ -5364,19 +5496,19 @@ impl Pipeline {
             GRID.into()
         };
         let bindings = self.bindings();
-        let items = self.catalog.ordered_ready_items();
+        let mut items = self.catalog.ordered_ready_items();
         let reasons = bindings.filter(&items);
-        let eligible: Vec<_> = items
-            .iter()
-            .filter(|item| !reasons.contains_key(&item.id))
-            .map(|item| item.id)
-            .collect();
         let offset = self.request.offset;
         let limit = self.page_limit();
         let grid;
         let frame = if let Some(cached) = self.layouts.get(&active) {
             &cached.result
         } else {
+            let eligible: Vec<_> = items
+                .iter()
+                .filter(|item| !reasons.contains_key(&item.id))
+                .map(|item| item.id)
+                .collect();
             grid = core_builtin::grid(&eligible, &self.values, 0);
             &grid
         };
@@ -5434,7 +5566,19 @@ impl Pipeline {
                 mutable_position: !state.pin_position,
             });
         }
-        let visible_eligible = eligible.iter().filter(|id| !layout_excludes(id)).count();
+        if !self.discovery_saves.is_empty() && !using_grid {
+            items.retain(|item| {
+                self.discovery_saves
+                    .get(&item.id)
+                    .is_none_or(|save| save.dock_due.is_none())
+                    || placed.contains(&item.id)
+                    || reasons.contains_key(&item.id)
+            });
+        }
+        let visible_eligible = items
+            .iter()
+            .filter(|item| !layout_excludes(&item.id) && !reasons.contains_key(&item.id))
+            .count();
         let visible_total = items
             .iter()
             .filter(|item| !layout_excludes(&item.id))
@@ -8997,6 +9141,235 @@ label = "Example"
             status: spatial_api::PluginStatus::Running,
             message: None,
         }
+    }
+
+    fn save_in_busy_layout(
+        pipeline: &mut Pipeline,
+        scratch: &Path,
+    ) -> (Plugin, (String, Enricher), u64) {
+        let (mut plugin, _, key) = enricher_key(pipeline);
+        plugin.manifest.enrichers[0].resources = EnricherResource::Gpu;
+        pipeline.plugins.insert(key.0.clone(), plugin.clone());
+        pipeline
+            .scheduler
+            .viewer_load(pipeline.session, 8000, false, false, Instant::now());
+
+        let root = scratch.join("media");
+        let file = root.join("approved.png");
+        pipeline
+            .index_discovery(&root, &file, fs_watch::dir_identity(&root).unwrap(), || {
+                Ok(std::fs::write(&file, b"image")?)
+            })
+            .unwrap();
+        // The watcher can report the same file while its probe is running.
+        let id = pipeline.live_file(&file).unwrap();
+        (plugin, key, id)
+    }
+
+    fn finish_save(pipeline: &mut Pipeline, key: &(String, Enricher), id: u64) {
+        assert_eq!(dispatched(pipeline, key), BTreeSet::from([id]));
+        let work = pipeline.enrichment.remove(key).unwrap();
+        let output = failure_output(id, &work.fences[&id].0, EnricherItemState::Done);
+        pipeline.finish_enrichment(
+            key,
+            work,
+            Ok(EnrichBatchResult {
+                results: vec![output],
+                ..Default::default()
+            }),
+        );
+    }
+
+    #[test]
+    fn discovery_save_joins_the_active_layout_while_thumbnails_are_loading() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (mut pipeline, ids) = camera_fixture(scratch.path(), 3, 10, fixture_layout(), 2);
+        line_layout(&mut pipeline, on_line(&ids, |index| index as f32));
+        let before = pipeline.cached_scene().unwrap();
+        let (plugin, key, saved) = save_in_busy_layout(&mut pipeline, scratch.path());
+        let decl = &plugin.manifest.enrichers[0];
+        mark_probed(&mut pipeline, &ids);
+        pipeline.start_enrichment(&plugin, decl);
+        assert!(!pipeline.enrichment.contains_key(&key));
+        assert_eq!(
+            pipeline.cached_scene().unwrap().page.points,
+            before.page.points,
+            "a pending save must not flash a separate waiting group"
+        );
+
+        mark_probed(&mut pipeline, &[saved]);
+        report(&mut pipeline, [0.0; 3], true);
+        pipeline.start_enrichment(&plugin, decl);
+        assert!(
+            pipeline.enrichment.contains_key(&key),
+            "save blocked by thumbnail backlog"
+        );
+        let overdue = Instant::now() + PENDING_RETRY_DELAY;
+        pipeline.poll_discovery_saves(overdue);
+        assert_eq!(
+            page_ids(&pipeline).len(),
+            ids.len(),
+            "docked during enrichment"
+        );
+        finish_save(&mut pipeline, &key, saved);
+        assert!(!pipeline.camera_planned.contains_key(&key));
+        let changes = &pipeline.plugin_layout_changes[&key.0];
+        assert_eq!(changes.ids, BTreeSet::from([saved]));
+        assert!(changes.due <= Instant::now());
+        pipeline.plugins.get_mut(&key.0).unwrap().status = spatial_api::PluginStatus::Running;
+        pipeline.poll_layout();
+        assert!(pipeline.pending_layout.is_some());
+        pipeline.poll_discovery_saves(overdue);
+        assert_eq!(
+            pipeline.cached_scene().unwrap().page.points,
+            before.page.points
+        );
+
+        let pending = pipeline.pending_layout.take().unwrap();
+        let mut result = pipeline.layouts[FIXTURE_LAYOUT].result.clone();
+        result.points.push(LayoutPointOutput {
+            item_id: saved,
+            position: [3.0, 0.0, 0.0],
+            ..result.points[0].clone()
+        });
+        pipeline.handle_layout_result(pending, result);
+        assert!(pipeline.discovery_saves.is_empty());
+        let after = pipeline.cached_scene().unwrap();
+        assert_eq!(after.coordinate_frame, before.coordinate_frame);
+        assert_eq!(after.page.total, ids.len() + 1);
+        assert_eq!(after.page.points.len(), ids.len() + 1);
+        assert_eq!(&after.page.points[..ids.len()], &before.page.points);
+        let image = after.page.points.last().unwrap();
+        assert_eq!(image.image_id as u64, saved);
+        assert!(image.group.is_none());
+
+        // Ordinary files must still respect the thumbnail backlog.
+        pipeline.start_enrichment(&plugin, decl);
+        assert!(!pipeline.enrichment.contains_key(&key));
+    }
+
+    #[test]
+    fn discovery_save_is_not_hidden_by_an_unrelated_projection() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (mut pipeline, _) = camera_fixture(scratch.path(), 0, 10, fixture_layout(), 2);
+        line_layout(&mut pipeline, []);
+        let (plugin, key, saved) = save_in_busy_layout(&mut pipeline, scratch.path());
+        mark_probed(&mut pipeline, &[saved]);
+        pipeline.start_enrichment(&plugin, &plugin.manifest.enrichers[0]);
+        finish_save(&mut pipeline, &key, saved);
+        pipeline.plugins.get_mut(&key.0).unwrap().status = spatial_api::PluginStatus::Running;
+        pipeline.poll_layout();
+        let pending = pipeline.pending_layout.take().unwrap();
+        let mut result = pipeline.layouts[FIXTURE_LAYOUT].result.clone();
+        result.unmapped_reasons.insert(saved, "No vector".into());
+        pipeline.handle_layout_result(pending, result);
+
+        let file = scratch.path().join("media/other.png");
+        std::fs::write(&file, b"image").unwrap();
+        pipeline.live_file(&file);
+        pipeline.poll_layout();
+        assert!(pipeline.pending_layout.is_some());
+        pipeline.poll_discovery_saves(Instant::now() + PENDING_RETRY_DELAY);
+        assert!(page_ids(&pipeline).contains(&saved));
+    }
+
+    #[test]
+    fn discovery_save_preserves_a_full_page_with_an_unmapped_file() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (mut pipeline, ids) = camera_fixture(scratch.path(), 3, 3, fixture_layout(), 2);
+        line_layout(&mut pipeline, on_line(&ids[..2], |index| index as f32));
+        let before = page_ids(&pipeline);
+        assert_eq!(before.len(), 3);
+        save_in_busy_layout(&mut pipeline, scratch.path());
+        assert_eq!(page_ids(&pipeline), before);
+    }
+
+    #[test]
+    fn discovery_save_keeps_crash_retries_isolated() {
+        for in_split in [false, true] {
+            let scratch = tempfile::tempdir().unwrap();
+            let (mut pipeline, ids) = camera_fixture(scratch.path(), 2, 10, fixture_layout(), 2);
+            let (plugin, key, saved) = save_in_busy_layout(&mut pipeline, scratch.path());
+            mark_probed(&mut pipeline, &ids);
+            mark_probed(&mut pipeline, &[saved]);
+            let mut retries = VecDeque::from([ids.clone()]);
+            if in_split {
+                retries.push_back(vec![saved]);
+            }
+            pipeline.retry_batches.insert(key.clone(), retries);
+            pipeline.start_enrichment(&plugin, &plugin.manifest.enrichers[0]);
+            assert!(
+                pipeline.enrichment.contains_key(&key),
+                "blocked by an unrelated retry"
+            );
+            finish_save(&mut pipeline, &key, saved);
+            assert_eq!(pipeline.retry_batches[&key], VecDeque::from([ids]));
+        }
+    }
+
+    #[test]
+    fn discovery_save_can_reach_each_gpu_enricher_of_the_layout() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (mut pipeline, _) = camera_fixture(scratch.path(), 0, 10, fixture_layout(), 2);
+        let (plugin, mut second, key) = enricher_key(&pipeline);
+        second.id = "second".into();
+        second.resources = EnricherResource::Gpu;
+        pipeline
+            .plugins
+            .get_mut(&key.0)
+            .unwrap()
+            .manifest
+            .enrichers
+            .push(second.clone());
+        let second_key = (key.0.clone(), enricher(&plugin, &second));
+        let (plugin, key, id) = save_in_busy_layout(&mut pipeline, scratch.path());
+        mark_probed(&mut pipeline, &[id]);
+        pipeline.start_enrichment(&plugin, &plugin.manifest.enrichers[0]);
+        finish_save(&mut pipeline, &key, id);
+        pipeline.poll_discovery_saves(Instant::now() + PENDING_RETRY_DELAY);
+        pipeline.start_enrichment(&plugin, &second);
+        assert!(
+            pipeline.enrichment.contains_key(&second_key),
+            "first enricher consumed the save"
+        );
+        finish_save(&mut pipeline, &second_key, id);
+        pipeline.poll_discovery_saves(Instant::now() + PENDING_RETRY_DELAY);
+        assert!(pipeline.discovery_saves.is_empty());
+    }
+
+    #[test]
+    fn discovery_save_respects_pause_and_finishes_the_last_queued_item() {
+        use spatial_api::TaskControlAction;
+        let scratch = tempfile::tempdir().unwrap();
+        let (mut pipeline, _) = camera_fixture(scratch.path(), 0, 10, fixture_layout(), 2);
+        line_layout(&mut pipeline, []);
+        let (plugin, key, id) = save_in_busy_layout(&mut pipeline, scratch.path());
+        let decl = &plugin.manifest.enrichers[0];
+        let task = enrich_task(&plugin, decl);
+        pipeline.start_enrichment(&plugin, decl);
+        assert!(pipeline
+            .scheduler
+            .control(pipeline.session, &task, TaskControlAction::Pause));
+        mark_probed(&mut pipeline, &[id]);
+        pipeline.start_enrichment(&plugin, decl);
+        assert!(!pipeline.enrichment.contains_key(&key));
+        assert!(pipeline.cached_scene().unwrap().page.points.is_empty());
+        pipeline.poll_discovery_saves(Instant::now() + PENDING_RETRY_DELAY);
+        let pending = pipeline.cached_scene().unwrap();
+        assert_eq!(pending.page.points.len(), 1);
+        assert_eq!(pending.page.points[0].image_id as u64, id);
+        assert!(pending.page.points[0].group.is_some());
+        assert!(pipeline
+            .scheduler
+            .control(pipeline.session, &task, TaskControlAction::Resume));
+        pipeline.start_enrichment(&plugin, decl);
+        finish_save(&mut pipeline, &key, id);
+        pipeline.start_enrichment(&plugin, decl);
+        let summary = pipeline.scheduler.summary(pipeline.session);
+        assert!(
+            summary.tasks.iter().all(|entry| entry.id != task),
+            "{summary:?}"
+        );
     }
 
     #[test]
