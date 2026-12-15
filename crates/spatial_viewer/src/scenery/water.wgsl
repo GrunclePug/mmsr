@@ -97,9 +97,12 @@ fn fragment(in: OceanVertex) -> @location(0) vec4f {
     let sun = water.direction.xyz;
     let light = water.sun.rgb * water.direction.w;
     let fresnel = pow(1.-clamp(dot(to_eye,normal),0.,1.), 4.);
-    let uv = (in.position.xy-view.main_pass_viewport.xy)/view.main_pass_viewport.zw;
+    // The reflection camera uses the original lens. Project the sampled
+    // surface point into its unjittered, vertically mirrored viewport.
+    let projected = view.unjittered_clip_from_world * vec4f(in.world,1.);
+    let uv = 0.5 + 0.5 * projected.xy / projected.w;
     let shift = (view.view_from_world * vec4f(normal-vec3f(0.,1.,0.),0.)).xy;
-    let sample_uv = clamp(vec2f(uv.x,1.-uv.y)+shift*vec2f(0.13,0.22),vec2f(0.001),vec2f(0.999));
+    let sample_uv = clamp(uv+shift*vec2f(0.13,0.22),vec2f(0.001),vec2f(0.999));
     let reflected = textureSampleLevel(reflection,reflection_sampler,sample_uv,0.).rgb;
     var shade = 1.;
     if water.clock.w > 0.5 {

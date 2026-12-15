@@ -93,9 +93,13 @@ fn fragment(in: SkyVertex) -> @location(0) vec4f {
     let camera_ray = view.view_from_clip * vec4f(in.clip, 1., 1.);
     let d = normalize((view.world_from_view * vec4f(camera_ray.xyz, 0.)).xyz);
     if sky.params.x > 1.5 {
-        let ratio = view.main_pass_viewport.z / view.main_pass_viewport.w / sky.params.z;
+        // The photo is fixed to the output viewport. Reproject this
+        // subpixel ray through the original lens so its sample moves with
+        // the rest of the DLSS input, without following the camera.
+        let projected = view.unjittered_clip_from_world * vec4f(d, 0.);
+        let ratio = view.viewport.z / view.viewport.w / sky.params.z;
         let crop = min(vec2f(1.),vec2f(ratio,1./ratio));
-        let uv = 0.5 + in.clip * vec2f(0.5,-0.5) * crop;
+        let uv = 0.5 + (projected.xy / projected.w) * vec2f(0.5,-0.5) * crop;
         let edge = 0.5 / vec2f(textureDimensions(picture));
         return vec4f(textureSampleLevel(picture,picture_sampler,clamp(uv,edge,1.-edge),0.).rgb,1.);
     }
