@@ -611,12 +611,15 @@ impl BaseTileLoader {
             self.candidate_exhausted = false;
         } else if let Some((_, pos, _)) = self.in_flight.get_mut(&image_id) {
             *pos = position;
-        } else if let Some(staged) = self
-            .staged_tiles
-            .iter_mut()
-            .find(|item| item.image_id == image_id)
-        {
-            if let Some((pos, _)) = staged.fallback_pending.as_mut() {
+        } else if self.staged_ids.contains(&image_id) {
+            // Most moving pictures already have a tile. Avoid walking the
+            // staged queue for every floating picture on every frame.
+            if let Some((pos, _)) = self
+                .staged_tiles
+                .iter_mut()
+                .find(|item| item.image_id == image_id)
+                .and_then(|staged| staged.fallback_pending.as_mut())
+            {
                 *pos = position;
             }
         }

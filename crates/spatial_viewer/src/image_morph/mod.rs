@@ -88,6 +88,7 @@ fn add_systems(app: &mut App) {
                 // The last word on where billboards are, before anything is
                 // placed next to them.
                 .after(animate_retiring_billboards)
+                .before(crate::scenery::SceneryUpdate)
                 .before(report_session_viewport),
         )
         .add_systems(

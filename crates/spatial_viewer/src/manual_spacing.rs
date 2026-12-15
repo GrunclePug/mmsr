@@ -384,6 +384,11 @@ impl SelectionState {
         morph.is_displacing() && !(self.selected.is_empty() && self.folders.is_empty())
     }
 
+    fn held_by_physics(&self, simulation: Option<&crate::scenery::Simulation>) -> bool {
+        simulation.is_some_and(|sim| sim.is_displacing())
+            && !(self.selected.is_empty() && self.folders.is_empty())
+    }
+
     fn is_empty(&self) -> bool {
         self.selected.is_empty() && self.folders.is_empty() && self.placeables.is_empty()
     }
@@ -490,7 +495,7 @@ impl SelectionState {
         }
     }
 
-    pub(crate) fn selected(&self) -> impl Iterator<Item = usize> + '_ {
+    pub(crate) fn selected(&self) -> impl ExactSizeIterator<Item = usize> + '_ {
         self.selected.iter().copied()
     }
 
@@ -743,6 +748,7 @@ pub struct SelectionDragStores<'w> {
     folder_view: ResMut<'w, FolderViewState>,
     placeable_moves: MessageWriter<'w, PlaceableMoved>,
     morph: Res<'w, ImageMorph>,
+    simulation: Option<Res<'w, crate::scenery::Simulation>>,
     base_atlas: Option<ResMut<'w, BaseBillboardAtlas>>,
     base_loader: Option<ResMut<'w, BaseTileLoader>>,
     control_panel: Option<Res<'w, ControlPanelState>>,
@@ -880,11 +886,12 @@ pub fn handle_selection_and_drag(
     mut stores: SelectionDragStores,
     mut queries: SelectionDragQueries,
 ) {
-    let selection = &mut *selection;
     if pause_menu.paused {
         mouse_motion.clear();
         mouse_wheel.clear();
-        selection.press = None;
+        if selection.press.is_some() {
+            selection.press = None;
+        }
         selection_box.rect = None;
         return;
     }
@@ -894,7 +901,8 @@ pub fn handle_selection_and_drag(
     // layout grid, and any move publishes the new positions to the
     // teleport targets. An axis drag already stepped on the grid live.
     if !input.pressed(Action::Select) {
-        if let Some(press) = selection.press.take() {
+        if selection.press.is_some() {
+            let press = selection.press.take().unwrap();
             if let PressKind::Box {
                 extend, dragging, ..
             } = press.kind
@@ -924,7 +932,10 @@ pub fn handle_selection_and_drag(
                         real_time.elapsed_secs(),
                     );
                 }
-                if press.moved_any && snap {
+                if press.moved_any
+                    && snap
+                    && !selection.held_by_physics(stores.simulation.as_deref())
+                {
                     snap_images_to_grid(&moving.images, &mut stores, &mut queries, facing.axis);
                 }
             }
@@ -936,7 +947,10 @@ pub fn handle_selection_and_drag(
             }
             // Placeables are no part of the catalog's arrangement.
             let arranged_moved = !(moving.images.is_empty() && moving.folders.is_empty());
-            if press.moved_any && arranged_moved {
+            if press.moved_any
+                && arranged_moved
+                && !selection.held_by_physics(stores.simulation.as_deref())
+            {
                 stores.navigation_targets.replace_positions(
                     stores.scene.image_points.iter().map(|point| point.position),
                 );
@@ -1172,10 +1186,18 @@ pub fn handle_selection_and_drag(
             .read()
             .map(|motion| motion.delta.length())
             .sum();
-        box_select(selection, motion, &stores, &queries, &mut selection_box);
+        box_select(
+            &mut selection,
+            motion,
+            &stores,
+            &queries,
+            &mut selection_box,
+        );
         return;
     }
-    if selection.is_held_by(&stores.morph) {
+    if selection.is_held_by(&stores.morph)
+        || selection.held_by_physics(stores.simulation.as_deref())
+    {
         mouse_motion.clear();
         mouse_wheel.clear();
         return;
@@ -1900,6 +1922,7 @@ pub fn sync_translate_gizmo(
     mut gizmo: ResMut<TranslateGizmo>,
     render_target: Res<SceneRenderTarget>,
     morph: Res<ImageMorph>,
+    simulation: Option<Res<crate::scenery::Simulation>>,
     camera_query: GizmoCameraQuery,
     billboards: GizmoBillboardQuery,
     placeables: GizmoPlaceableQuery,
@@ -1931,7 +1954,10 @@ pub fn sync_translate_gizmo(
         }
     }
     // Arrows only show where pulling one moves something.
-    if selected_count == 0 || selection.is_held_by(&morph) {
+    if selected_count == 0
+        || selection.is_held_by(&morph)
+        || selection.held_by_physics(simulation.as_deref())
+    {
         if let Some(root) = gizmo.root.take() {
             commands.entity(root).despawn();
         }

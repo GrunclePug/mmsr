@@ -40,10 +40,12 @@ use crate::manual_spacing::{cursor_world_ray, nearest_picture_hit};
 use crate::media_decode::{still_frame_arguments, MediaLocation, VideoSource};
 use crate::media_probe::{MediaInfo, MediaProbe, MediaProbes};
 use crate::media_settings::{MediaSettings, SubtitleChoice, VideoFileSettings};
+use crate::scenery::Simulation;
 use crate::video_controls::{format_seconds_mmss, VideoControlsState};
 use crate::video_stream::VideoPlaybackState;
 use crate::video_strip::{nearest_strip_hit, VideoStripHitQuery};
 use crate::{ExplorerScene, FlyCamera};
+use spatial_viewer_ui::scenery::{ScenerySettings, SceneryTool};
 
 const VIDEO_SPEEDS: [f32; 7] = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
 const AUDIO_DELAY_STEP_MS: i32 = 50;
@@ -80,6 +82,7 @@ pub(crate) enum BillboardMenuCommand {
     OpenLinkedPage,
     /// Makes the item's picture the one a plugin morphs the catalog into.
     UseAsMorphTarget,
+    Scenery(SceneryTool),
     /// A row of what the host's plugins offer.
     Action(ItemActionCommand),
     Folder(FolderCommand),
@@ -215,6 +218,7 @@ pub(crate) struct BillboardMenuMedia<'w> {
     actions: ResMut<'w, ItemActions>,
     proxy: Option<Res<'w, bevy::winit::EventLoopProxyWrapper>>,
     morph: Res<'w, ImageMorph>,
+    scenery: Option<Res<'w, ScenerySettings>>,
 }
 
 /// Finds the point for a menu target, including finite catalogs without keys.
@@ -379,6 +383,10 @@ pub(crate) fn open_billboard_menu(
         &scene.projection,
         media.discovery.as_deref(),
         media.morph.is_offered(),
+        media
+            .scenery
+            .as_deref()
+            .filter(|_| !media.morph.is_displacing()),
     );
     target.0 = Some(MenuTarget::Billboard(item));
     menu.open(cursor, model);
@@ -396,6 +404,7 @@ pub(crate) fn refresh_billboard_menu(
     media_settings: Res<MediaSettings>,
     actions: Res<ItemActions>,
     morph: Res<ImageMorph>,
+    scenery: Option<Res<ScenerySettings>>,
     billboards: Query<&MediaBillboard>,
     base_atlas: Option<Res<crate::base_atlas::BaseBillboardAtlas>>,
     target: Res<BillboardMenuTarget>,
@@ -447,11 +456,13 @@ pub(crate) fn refresh_billboard_menu(
         &scene.projection,
         discovery.as_deref(),
         morph.is_offered(),
+        scenery.as_deref().filter(|_| !morph.is_displacing()),
     ));
 }
 
 /// A billboard's menu: a video's or an image's, then what the host's
 /// plugins offer for it.
+#[allow(clippy::too_many_arguments)]
 fn billboard_menu_model(
     item: &MenuItem,
     probes: &MediaProbes,
@@ -460,6 +471,7 @@ fn billboard_menu_model(
     projection: &spatial_api::ProjectionPage,
     discovery: Option<&spatial_viewer_ui::discovery_panel::Panel>,
     offers_morph: bool,
+    scenery: Option<&ScenerySettings>,
 ) -> ContextMenuModel<BillboardMenuCommand> {
     let mut model = if item.is_video {
         video_menu_model(
@@ -490,6 +502,25 @@ fn billboard_menu_model(
     }
     if let Some(detail) = point.and_then(|point| point.score_detail.as_deref()) {
         model.title = format!("{} · {detail}", model.title);
+    }
+    if let Some(scene) = scenery.filter(|s| s.enabled()) {
+        let actions = [
+            ("Ignite", SceneryTool::Ignite, true),
+            ("Douse", SceneryTool::Douse, true),
+            ("Toss", SceneryTool::Toss, scene.physics),
+            ("Ripple", SceneryTool::Ripple, scene.water),
+        ];
+        model.sections.push(ContextMenuSection {
+            heading: Some("Scenery".to_owned()),
+            items: actions
+                .into_iter()
+                .filter(|(_, _, on)| *on)
+                .map(|(label, tool, _)| ContextMenuItem::Action {
+                    label: label.to_owned(),
+                    command: BillboardMenuCommand::Scenery(tool),
+                })
+                .collect(),
+        });
     }
     if offers_morph {
         model.sections.push(ContextMenuSection {
@@ -528,6 +559,7 @@ pub(crate) fn apply_billboard_menu_commands(
     mut menu: ResMut<ContextMenu<BillboardMenuCommand>>,
     mut folder_commands: MessageWriter<FolderCommand>,
     mut morph: ResMut<ImageMorph>,
+    mut simulation: Option<ResMut<Simulation>>,
     scene: Res<ExplorerScene>,
 ) {
     for command in menu.take_activated() {
@@ -582,6 +614,7 @@ pub(crate) fn apply_billboard_menu_commands(
             path,
             settings_key,
             point_key,
+            primary_rev,
             ..
         })) = target.0.as_ref()
         else {
@@ -645,6 +678,18 @@ pub(crate) fn apply_billboard_menu_commands(
             BillboardMenuCommand::RevealInFileBrowser => reveal_in_file_browser(path),
             BillboardMenuCommand::OpenInDefaultApp => open_in_default_app(path),
             BillboardMenuCommand::CopyPath => clipboard.copy(path),
+            BillboardMenuCommand::Scenery(tool) => {
+                if let Some(simulation) = simulation.as_deref_mut() {
+                    if scene.image_points.iter().any(|p| {
+                        p.image_id == *image_id
+                            && p.primary_rev == *primary_rev
+                            && p.point_key == *point_key
+                            && p.path == *path
+                    }) {
+                        simulation.request(*image_id, tool);
+                    }
+                }
+            }
             BillboardMenuCommand::UseAsMorphTarget => {
                 let point = scene
                     .image_points
@@ -1225,6 +1270,7 @@ mod tests {
                 &projection,
                 None,
                 supported,
+                None,
             );
             let offers_morph = model.sections.iter().any(|section| {
                 section.items.iter().any(|item| {
@@ -1586,6 +1632,7 @@ fn discovery_target_menu_requires_all_three_gates() {
             &projection,
             Some(&panel),
             false,
+            None,
         );
         assert_eq!(model.sections.iter().flat_map(|s|&s.items).any(|i|matches!(i,ContextMenuItem::Action{label,command:BillboardMenuCommand::FindSimilar} if label=="Find similar images…")),mask==7);
     }

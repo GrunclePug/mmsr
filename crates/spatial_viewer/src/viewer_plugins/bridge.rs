@@ -142,9 +142,19 @@ pub(crate) struct ViewerPluginsRuntime {
     tracked_panel_states: HashSet<(String, String)>,
     morph_status: Arc<MorphStatus>,
     morph_commands: Vec<MorphCommand>,
+    scenery: spatial_viewer_sandbox::SceneryAvailability,
+    scenery_commands: Vec<spatial_viewer_sandbox::SceneryCommand>,
 }
 
 impl ViewerPluginsRuntime {
+    pub(crate) fn scenery_commands(
+        &mut self,
+        status: spatial_viewer_sandbox::SceneryAvailability,
+    ) -> Vec<spatial_viewer_sandbox::SceneryCommand> {
+        self.scenery = status;
+        std::mem::take(&mut self.scenery_commands)
+    }
+
     /// Whether a running module may control the viewer's morph.
     pub(crate) fn offers_morphs(&self) -> bool {
         self.modules.values().any(LoadedModuleRecord::can_morph)
@@ -199,6 +209,8 @@ impl ViewerPluginsRuntime {
             tracked_panel_states: HashSet::new(),
             morph_status: Arc::default(),
             morph_commands: Vec::new(),
+            scenery: default(),
+            scenery_commands: Vec::new(),
         }
     }
 
@@ -989,6 +1001,7 @@ pub(crate) fn dispatch_sandbox_frame(
     }
 
     input.morph = runtime.morph_status.clone();
+    input.scenery = runtime.scenery;
     runtime.worker.dispatch_frame(input);
 }
 
@@ -1223,6 +1236,7 @@ fn apply_module_frame_output(
         backend_bridge.enqueue_camera_focus(focus);
     }
     runtime.morph_commands.extend(output.morph_commands);
+    runtime.scenery_commands.extend(output.scenery_commands);
     for toast in output.toasts {
         backend_bridge.enqueue_toast(descriptor.plugin_alias.clone(), toast);
     }

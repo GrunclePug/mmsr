@@ -1292,9 +1292,7 @@ impl ImageLoadingState {
         } else if let Some(load) = self.in_flight.get_mut(&image_id) {
             load.point.position = position;
             self.coverage_revision += 1;
-        } else if let Some(mut point) = self.pending.remove(image_id) {
-            point.position = position;
-            self.pending.insert(point);
+        } else if self.pending.move_point(image_id, position) {
             self.coverage_revision += 1;
         }
     }
@@ -3776,6 +3774,23 @@ impl SpatialPendingIndex {
         self.cells.get_mut(&slot.cell)?.points.get_mut(slot.index)
     }
 
+    /// Most floating pictures move within one cell. Preserve the pending
+    /// slot and its score/generation counts until a cell boundary is crossed.
+    fn move_point(&mut self, image_id: usize, position: Vec3) -> bool {
+        let Some(&slot) = self.slots.get(&image_id) else {
+            return false;
+        };
+        if self.cell_for(position) == slot.cell {
+            self.cells.get_mut(&slot.cell).expect("indexed cell").points[slot.index].position =
+                position;
+        } else {
+            let mut point = self.take_slot(slot);
+            point.position = position;
+            self.insert(point);
+        }
+        true
+    }
+
     fn remove(&mut self, image_id: usize) -> Option<BillboardPoint> {
         let slot = *self.slots.get(&image_id)?;
         Some(self.take_slot(slot))
@@ -5336,6 +5351,27 @@ mod tests {
         state.return_to_pending(test_point(COVERAGE_LARGE_CATALOG, Vec3::NEG_Z * 5.0));
         cache.update(&state, None, view, moving);
         assert_eq!(cache.counts, (COVERAGE_LARGE_CATALOG + 1, 0));
+    }
+
+    #[test]
+    fn scenery_motion_preserves_pending_slots_until_crossing_a_cell() {
+        let mut state = ImageLoadingState::new(
+            vec![test_point(1, Vec3::ZERO), test_point(2, Vec3::ZERO)],
+            1024,
+            2,
+            0,
+        );
+        let first = state.pending.slots[&1];
+        let within = Vec3::Y * (state.pending.cell_size * 0.25);
+        state.update_loaded_position(1, within);
+        assert_eq!(state.place_of(1), Some(within));
+        assert_eq!(state.pending.slots[&1].index, first.index);
+        assert_eq!(state.pending.slots[&1].cell, first.cell);
+        state.update_loaded_position(1, within * 8.);
+        assert_eq!(state.place_of(1), Some(within * 8.));
+        assert_ne!(state.pending.slots[&1].cell, first.cell);
+        assert_eq!(state.place_of(2), Some(Vec3::ZERO));
+        assert_eq!(state.pending.len(), 2);
     }
 
     #[test]

@@ -1032,7 +1032,6 @@ impl BaseBillboardAtlas {
             .map(|&slot| self.visual_hashes[slot as usize])
     }
 
-    #[cfg(test)]
     pub fn is_tile_visible_on_base(&self, image_id: usize) -> bool {
         self.id_to_slot
             .get(&image_id)

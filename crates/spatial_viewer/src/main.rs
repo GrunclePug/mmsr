@@ -108,6 +108,7 @@ mod discovery_previews;
 mod performance;
 mod plugins_client;
 mod point_cloud;
+mod scenery;
 mod scores;
 mod search;
 mod session_stream;
@@ -848,6 +849,7 @@ fn main() -> Result<()> {
         .add_plugins(FolderWallPlugin)
         .add_plugins(distance_indicator::DistanceIndicatorPlugin)
         .add_plugins(ImageMorphPlugin)
+        .add_plugins(scenery::SceneryPlugin)
         .add_plugins(spatial_viewer_ui::SceneryPanelPlugin)
         .add_plugins(PointCloudPlugin)
         .add_plugins(BaseAtlasPlugin)
@@ -1574,6 +1576,8 @@ fn setup_scene(
     apply_experimental_camera_pipeline_on_spawn(&mut commands, scene_camera, &experimental);
 
     commands.spawn((
+        scenery::Sun,
+        scenery::shadows(),
         DirectionalLight {
             illuminance: 8_000.0,
             shadows_enabled: false,
@@ -2177,12 +2181,14 @@ type ExperimentalCameraQuery<'w, 's> = Query<
 fn sync_scene_camera_experimental_pipeline(
     mut commands: Commands,
     experimental: Res<ExperimentalSettings>,
+    rays: Option<Res<scenery::RayLighting>>,
     cameras: ExperimentalCameraQuery,
 ) {
     let want_splat_composite = experimental.splats_active();
     let effective = experimental.effective_dlss();
     let want_view_upscaling = effective.view_upscaling;
-    let want_hdr = experimental.hdr || want_view_upscaling;
+    let want_prepass = want_view_upscaling || rays.is_some_and(|r| r.0);
+    let want_hdr = experimental.hdr || want_prepass;
     let want_tonemapping = if want_hdr {
         bevy_tonemapping(experimental.tonemapping)
     } else {
@@ -2224,15 +2230,15 @@ fn sync_scene_camera_experimental_pipeline(
         if current_tonemapping != Some(&want_tonemapping) {
             camera.insert(want_tonemapping);
         }
-        if want_view_upscaling != has_depth_prepass {
-            if want_view_upscaling {
+        if want_prepass != has_depth_prepass {
+            if want_prepass {
                 camera.insert(DepthPrepass);
             } else {
                 camera.remove::<DepthPrepass>();
             }
         }
-        if want_view_upscaling != has_motion_prepass {
-            if want_view_upscaling {
+        if want_prepass != has_motion_prepass {
+            if want_prepass {
                 camera.insert(MotionVectorPrepass);
             } else {
                 camera.remove::<MotionVectorPrepass>();
@@ -2593,6 +2599,7 @@ fn apply_navigation_ui_requests(
     mut targets: ResMut<NavigationTargets>,
     scene: Res<ExplorerScene>,
     morph: Res<ImageMorph>,
+    simulation: Option<Res<scenery::Simulation>>,
     mut query: Query<(&mut Transform, &mut FlyCamera)>,
 ) {
     let Some(request) = navigation.take_navigation_request() else {
@@ -2603,6 +2610,9 @@ fn apply_navigation_ui_requests(
     };
     let forward = transform.rotation.mul_vec3(Vec3::NEG_Z);
     morph.aim(&mut targets);
+    if let Some(simulation) = simulation {
+        simulation.aim(&scene, &mut targets);
+    }
     let Some(target) = navigation_request_target(request, &targets, transform.translation, forward)
     else {
         return;
@@ -2874,6 +2884,7 @@ fn teleport_on_arrow_keys(
     mut targets: ResMut<NavigationTargets>,
     scene: Res<ExplorerScene>,
     morph: Res<ImageMorph>,
+    simulation: Option<Res<scenery::Simulation>>,
     bounds: Res<ViewBounds>,
     mut query: FlyCameraTransformQuery,
     mut last_teleport: Local<Option<TeleportAnchor>>,
@@ -2907,6 +2918,9 @@ fn teleport_on_arrow_keys(
     };
 
     morph.aim(&mut targets);
+    if let Some(simulation) = simulation {
+        simulation.aim(&scene, &mut targets);
+    }
 
     let camera_position = transform.translation;
     let travel_axis = snap_to_dominant_world_axis(transform.rotation.mul_vec3(axis.0) * axis.1);

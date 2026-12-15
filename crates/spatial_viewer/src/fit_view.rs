@@ -74,6 +74,7 @@ pub(crate) fn fit_selection_to_view(
     selection: Res<SelectionState>,
     scene: Res<ExplorerScene>,
     morph: Res<ImageMorph>,
+    simulation: Option<Res<crate::scenery::Simulation>>,
     hover: Res<BillboardHover>,
     billboards: Query<&MediaBillboard>,
     placeables: Query<(Entity, &Placeable, &GlobalTransform, &InheritedVisibility)>,
@@ -88,6 +89,12 @@ pub(crate) fn fit_selection_to_view(
         return;
     };
     let cube_size = scene.billboard_world_size;
+    let shown = |point: &crate::image_loading::BillboardPoint| {
+        simulation
+            .as_deref()
+            .and_then(|sim| sim.position(point.image_id))
+            .unwrap_or_else(|| morph.place_of(point))
+    };
     // Each picture where it rests, square to the view, as it turns to face
     // the camera once it is centered in it.
     let right = camera_transform.rotation * Vec3::X;
@@ -103,12 +110,7 @@ pub(crate) fn fit_selection_to_view(
             .image_points
             .iter()
             .filter(|point| point.scale >= 1.0)
-            .flat_map(|point| {
-                picture(
-                    morph.place_of(point),
-                    Vec2::splat(cube_size * 0.5 * point.scale),
-                )
-            })
+            .flat_map(|point| picture(shown(point), Vec2::splat(cube_size * 0.5 * point.scale)))
             .collect()
     } else {
         // At the size it settles at, grown while under the pointer. What is
@@ -134,7 +136,7 @@ pub(crate) fn fit_selection_to_view(
                     .unwrap_or_else(|| content_half_extents(point.source_size, cube_size))
                     * point.scale
                     * hover.growth(point.image_id);
-                picture(morph.place_of(point), half)
+                picture(shown(point), half)
             })
             .collect()
     };
