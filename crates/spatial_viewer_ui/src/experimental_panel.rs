@@ -505,7 +505,7 @@ impl ExperimentalSettings {
                 "splat layer"
             };
             let mut line = format!(
-                "Active: {} {} ({scope}) - {}x{} -> {}x{}",
+                "Active: {} {} ({scope}) - {}x{} to {}x{}",
                 feature.label(),
                 effective.quality.display_label(),
                 render.x,
@@ -562,6 +562,58 @@ impl ExperimentalSettings {
         let next = (self.splat_fill_radius as i32 + delta).clamp(0, MAX_SPLAT_FILL_RADIUS as i32);
         self.splat_fill_radius = next as u32;
     }
+}
+
+/// Both pause pages use the same controls, status and renderer settings.
+pub(super) fn spawn_dlss_tray(body: &mut ChildSpawnerCommands) {
+    spawn_tray(body, Some("DLSS")).with_children(|tray| {
+        spawn_experimental_text(tray, ViewerUiText::ExperimentalDlssStatus, false);
+        spawn_key_row(
+            tray,
+            &[
+                (ViewerUiButton::SetDlssQuality(DlssQuality::Off), "Off"),
+                (ViewerUiButton::SetDlssQuality(DlssQuality::Dlaa), "DLAA"),
+                (ViewerUiButton::SetDlssQuality(DlssQuality::Auto), "Auto"),
+                (
+                    ViewerUiButton::SetDlssQuality(DlssQuality::Quality),
+                    "Quality",
+                ),
+            ],
+            KeyRow::Segmented,
+        );
+        spawn_key_row(
+            tray,
+            &[
+                (
+                    ViewerUiButton::SetDlssQuality(DlssQuality::Balanced),
+                    "Balanced",
+                ),
+                (
+                    ViewerUiButton::SetDlssQuality(DlssQuality::Performance),
+                    "Perf",
+                ),
+                (
+                    ViewerUiButton::SetDlssQuality(DlssQuality::UltraPerformance),
+                    "Ultra Perf",
+                ),
+            ],
+            KeyRow::Segmented,
+        );
+        spawn_key_row(
+            tray,
+            &[
+                (
+                    ViewerUiButton::SetDlssFeature(DlssFeature::SuperResolution),
+                    "Super Resolution",
+                ),
+                (
+                    ViewerUiButton::SetDlssFeature(DlssFeature::RayReconstruction),
+                    "Ray Reconstruction",
+                ),
+            ],
+            KeyRow::Segmented,
+        );
+    });
 }
 
 fn spawn_experimental_text(
@@ -690,64 +742,7 @@ pub(crate) fn spawn_experimental_screen(overlay: &mut ChildSpawnerCommands) {
                             );
                         });
 
-                        spawn_tray(body, Some("DLSS")).with_children(|tray| {
-                            spawn_experimental_text(
-                                tray,
-                                ViewerUiText::ExperimentalDlssStatus,
-                                false,
-                            );
-                            spawn_key_row(
-                                tray,
-                                &[
-                                    (ViewerUiButton::SetDlssQuality(DlssQuality::Off), "Off"),
-                                    (ViewerUiButton::SetDlssQuality(DlssQuality::Dlaa), "DLAA"),
-                                    (ViewerUiButton::SetDlssQuality(DlssQuality::Auto), "Auto"),
-                                    (
-                                        ViewerUiButton::SetDlssQuality(DlssQuality::Quality),
-                                        "Quality",
-                                    ),
-                                ],
-                                KeyRow::Segmented,
-                            );
-                            spawn_key_row(
-                                tray,
-                                &[
-                                    (
-                                        ViewerUiButton::SetDlssQuality(DlssQuality::Balanced),
-                                        "Balanced",
-                                    ),
-                                    (
-                                        ViewerUiButton::SetDlssQuality(DlssQuality::Performance),
-                                        "Perf",
-                                    ),
-                                    (
-                                        ViewerUiButton::SetDlssQuality(
-                                            DlssQuality::UltraPerformance,
-                                        ),
-                                        "Ultra Perf",
-                                    ),
-                                ],
-                                KeyRow::Segmented,
-                            );
-                            spawn_key_row(
-                                tray,
-                                &[
-                                    (
-                                        ViewerUiButton::SetDlssFeature(
-                                            DlssFeature::SuperResolution,
-                                        ),
-                                        "Super Resolution",
-                                    ),
-                                    (
-                                        ViewerUiButton::SetDlssFeature(
-                                            DlssFeature::RayReconstruction,
-                                        ),
-                                        "Ray Reconstruction",
-                                    ),
-                                ],
-                                KeyRow::Segmented,
-                            );
-                        });
+                        spawn_dlss_tray(body);
 
                         spawn_tray(body, Some("HDR & tonemapping")).with_children(|tray| {
                             spawn_toggle_row(
@@ -1151,7 +1146,7 @@ mod tests {
             DlssFeature::SuperResolution,
         ));
         let dlss_text = settings.dlss_status_summary();
-        assert!(dlss_text.contains("800x500 -> 1600x1000"));
+        assert!(dlss_text.contains("800x500 to 1600x1000"));
         assert!(dlss_text.contains("whole view"));
         assert!(
             dlss_text.is_ascii(),

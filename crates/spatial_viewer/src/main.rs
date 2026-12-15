@@ -848,6 +848,7 @@ fn main() -> Result<()> {
         .add_plugins(FolderWallPlugin)
         .add_plugins(distance_indicator::DistanceIndicatorPlugin)
         .add_plugins(ImageMorphPlugin)
+        .add_plugins(spatial_viewer_ui::SceneryPanelPlugin)
         .add_plugins(PointCloudPlugin)
         .add_plugins(BaseAtlasPlugin)
         .add_plugins(video_texture::VideoTexturePlugin)

@@ -31,6 +31,13 @@ pub enum Preset {
     Midnight,
 }
 
+pub(crate) const PRESETS: [(Preset, &str); 4] = [
+    (Preset::Lagoon, "Lagoon"),
+    (Preset::Sunset, "Sunset"),
+    (Preset::Alpine, "Alpine"),
+    (Preset::Midnight, "Midnight"),
+];
+
 #[derive(Resource, Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ScenerySettings {
@@ -71,7 +78,7 @@ impl Default for ScenerySettings {
             shadow: [94, 139, 187],
             sea: [23, 137, 142],
             azimuth: 204.0,
-            elevation: 19.0,
+            elevation: 30.0,
             sunlight: 1.0,
             clouds: 0.48,
             shadows: true,
@@ -88,6 +95,18 @@ impl Default for ScenerySettings {
 }
 
 impl ScenerySettings {
+    /// Both the pause screen and the guest reflect edits from either panel.
+    pub fn current_preset(&self) -> Option<Preset> {
+        if self.background != Background::Sky {
+            return None;
+        }
+        let mut probe = self.clone();
+        PRESETS.into_iter().find_map(|(preset, _)| {
+            probe.apply_preset(preset);
+            (probe == *self).then_some(preset)
+        })
+    }
+
     /// Change the scene without losing the last file choice or renderer.
     pub fn apply_preset(&mut self, preset: Preset) {
         *self = Self {
@@ -158,15 +177,25 @@ pub enum SceneryTool {
     Restore,
 }
 
-#[derive(Message, Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SceneryView {
+    Horizon,
+    Overlook,
+    Return,
+}
+
+#[derive(Message, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SceneryRequest {
     ChooseImage,
     Tool(SceneryTool),
+    View(SceneryView),
 }
 
 #[derive(Resource, Debug, Default, PartialEq)]
 pub struct SceneryStatus {
     pub choosing: bool,
+    pub can_return: bool,
+    pub tools_paused: bool,
     pub solari_available: bool,
     pub lighting: String,
     pub simulation: String,

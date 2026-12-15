@@ -89,6 +89,11 @@ const SCREENS: &[Screen] = &[
         footer: &[Footer::Viewer(ViewerUiButton::PauseBack)],
     },
     Screen {
+        name: "scenery",
+        panel: ViewerUiPanel::PauseScenery,
+        footer: &[Footer::Viewer(ViewerUiButton::PauseBack)],
+    },
+    Screen {
         name: "discover",
         panel: ViewerUiPanel::Discover,
         footer: &[],
@@ -191,7 +196,8 @@ fn show(app: &mut App, screen: ViewerUiPanel) {
             | ViewerUiPanel::PausePlugins
             | ViewerUiPanel::PauseControls
             | ViewerUiPanel::Discover
-            | ViewerUiPanel::PauseExperimental => false,
+            | ViewerUiPanel::PauseExperimental
+            | ViewerUiPanel::PauseScenery => false,
             _ => continue,
         };
         node.display = crate::display_if(shown);
@@ -374,6 +380,74 @@ fn approval_text_wraps_a_long_unspaced_permission_inside_its_column() {
         }
         // The first node's four lines and the five outside the nodes.
         assert_eq!(shown, 9, "at {size}");
+    }
+}
+
+#[test]
+fn the_scenery_screen_keeps_every_control_inside_its_panel_from_small_to_large_windows() {
+    use crate::{Dial, SceneryControl, SceneryPart};
+
+    for size in [UVec2::new(960, 540), UVec2::new(1600, 1000)] {
+        let mut app = layout_app(size);
+        let world = app.world_mut();
+        // Show the rows only some backgrounds use, so the screen is at its
+        // fullest.
+        let mut panels = world.query::<(&mut Node, &ViewerUiPanel)>();
+        for (mut node, panel) in panels.iter_mut(world) {
+            if matches!(
+                panel,
+                ViewerUiPanel::Scenery(SceneryPart::FileRow | SceneryPart::RotationRow)
+            ) {
+                node.display = Display::Flex;
+            }
+        }
+        show(&mut app, ViewerUiPanel::PauseScenery);
+
+        let world = app.world_mut();
+        let panel = world
+            .query_filtered::<(Entity, &ViewerUiPanel), With<Chassis>>()
+            .iter(world)
+            .find(|(_, panel)| matches!(panel, ViewerUiPanel::PauseScenery))
+            .map(|(entity, _)| entity)
+            .expect("the scenery panel");
+        let panel_rect = rect(world, panel);
+        assert!(panel_rect.max.x <= size.x as f32 && panel_rect.min.x >= 0.0);
+
+        let controls: Vec<(Entity, SceneryControl)> = world
+            .query::<(Entity, &ViewerUiButton)>()
+            .iter(world)
+            .filter_map(|(entity, button)| match *button {
+                ViewerUiButton::Scenery(control) => Some((entity, control)),
+                _ => None,
+            })
+            .collect();
+        assert!(controls.len() >= 30, "found {} controls", controls.len());
+        let mut slider_rows = std::collections::HashMap::new();
+        for (entity, control) in controls {
+            assert!(inside(world, entity, panel), "{control:?} outside");
+            let key = rect(world, entity);
+            let label = format!("{control:?} at {size}: {key:?}");
+            assert!(
+                key.width() >= 24.0 && key.height() >= 20.0,
+                "{label} squashed"
+            );
+            assert!(
+                key.min.x >= panel_rect.min.x - 0.5 && key.max.x <= panel_rect.max.x + 0.5,
+                "{label} spills out of {panel_rect:?}"
+            );
+            if let SceneryControl::Slider(dial) = control {
+                assert!(key.width() >= 100.0, "{label} too narrow to drag");
+                slider_rows.insert(dial, key.center().y.round() as i32);
+            }
+        }
+        // The colour channels share one row, and the sun dials pair up.
+        let row = |dial: Dial| slider_rows[&dial];
+        assert_eq!(row(Dial::Red), row(Dial::Green), "at {size}");
+        assert_eq!(row(Dial::Green), row(Dial::Blue), "at {size}");
+        assert_eq!(row(Dial::Azimuth), row(Dial::Elevation), "at {size}");
+        assert_eq!(row(Dial::Sunlight), row(Dial::Clouds), "at {size}");
+        assert_eq!(row(Dial::Tide), row(Dial::Waves), "at {size}");
+        assert_ne!(row(Dial::Azimuth), row(Dial::Sunlight), "at {size}");
     }
 }
 

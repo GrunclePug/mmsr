@@ -45,6 +45,11 @@ mod notices;
 pub mod plugin_surfaces;
 mod plugins_panel;
 pub mod scenery;
+mod scenery_panel;
+pub use scenery_panel::{
+    Dial, SceneryControl, SceneryPanelPlugin, SceneryPart, SceneryReadout, SceneryUi, Swatch,
+    Switch,
+};
 mod score_hud;
 mod session_hud;
 pub use session_hud::{handle_session_hud_buttons, update_session_hud, SessionHudState};
@@ -675,6 +680,7 @@ define_pause_screens! {
         Windows,
         Plugins,
         Experimental,
+        Scenery,
     }
 }
 
@@ -969,6 +975,7 @@ pub enum ViewerUiButton {
     PauseWindows,
     PausePlugins,
     PauseExperimental,
+    PauseScenery,
     PauseQuit,
     ToggleGaussianSplats,
     SetSplatQuality(SplatQualityMode),
@@ -1062,6 +1069,8 @@ pub enum ViewerUiButton {
     PluginReloadViewerModule(usize),
     /// A row of the menus' combobox, by visible row.
     MenuComboOption(usize),
+    /// A key, switch or slider of the Scenery screen.
+    Scenery(SceneryControl),
 }
 
 #[derive(Component, Clone, Copy)]
@@ -1116,6 +1125,7 @@ pub enum ViewerUiText {
     ExperimentalDlssStatus,
     ExperimentalHdrMark,
     ExperimentalTonemappingLabel,
+    Scenery(SceneryReadout),
     StartStatus,
     SourcesSummary,
     SourceRowLabel(usize),
@@ -1203,6 +1213,9 @@ pub enum ViewerUiPanel {
     PauseControls,
     PauseAnimations,
     PauseExperimental,
+    PauseScenery,
+    /// A part of the Scenery screen that shows, hides or resizes.
+    Scenery(SceneryPart),
     ResolutionScaleFill,
     AudioVolumeFill,
     AnimationScaleFill,
@@ -1789,7 +1802,8 @@ impl PauseMenuState {
             | PauseScreen::Animations
             | PauseScreen::Windows
             | PauseScreen::Plugins
-            | PauseScreen::Experimental => self.screen = PauseScreen::Main,
+            | PauseScreen::Experimental
+            | PauseScreen::Scenery => self.screen = PauseScreen::Main,
             // Opened from the catalog panel's Sources key, not from a menu,
             // so leaving it returns straight to the scene.
             PauseScreen::CatalogOptions | PauseScreen::Discover => self.resume(),
@@ -2418,6 +2432,7 @@ pub fn handle_pause_menu_buttons(
             ViewerUiButton::PauseControls => pause_menu.screen = PauseScreen::Controls,
             ViewerUiButton::PauseAnimations => pause_menu.screen = PauseScreen::Animations,
             ViewerUiButton::PauseExperimental => pause_menu.screen = PauseScreen::Experimental,
+            ViewerUiButton::PauseScenery => pause_menu.screen = PauseScreen::Scenery,
             ViewerUiButton::ToggleRememberPlaybackPosition => {
                 playback_settings.remember_position = !playback_settings.remember_position;
             }
@@ -2943,6 +2958,10 @@ pub fn update_pause_panels(
                 node.display =
                     display_if(pause_menu.paused && pause_menu.screen == PauseScreen::Experimental);
             }
+            ViewerUiPanel::PauseScenery => {
+                node.display =
+                    display_if(pause_menu.paused && pause_menu.screen == PauseScreen::Scenery);
+            }
             ViewerUiPanel::ResolutionScaleFill => {
                 node.width = Val::Percent(render_resolution.slider_percent());
             }
@@ -3100,6 +3119,7 @@ pub fn update_pause_button_colors(
             | ViewerUiButton::PauseControls
             | ViewerUiButton::PauseAnimations
             | ViewerUiButton::PauseExperimental
+            | ViewerUiButton::PauseScenery
             | ViewerUiButton::PauseQuit => false,
             _ => continue,
         };
@@ -3348,6 +3368,7 @@ fn spawn_pause_overlay_at(parent: &mut ChildSpawnerCommands, global_z: Option<i3
                         for (action, label) in [
                             (ViewerUiButton::PauseResume, "Resume"),
                             (ViewerUiButton::PauseSettings, "Settings"),
+                            (ViewerUiButton::PauseScenery, "Scenery"),
                             (ViewerUiButton::PauseWindows, "Windows"),
                             (ViewerUiButton::PausePlugins, "Plugins"),
                             (ViewerUiButton::PauseAnimations, "Animations"),
@@ -3375,6 +3396,7 @@ fn spawn_pause_overlay_at(parent: &mut ChildSpawnerCommands, global_z: Option<i3
         spawn_windows_screen(overlay);
         spawn_plugins_screen(overlay);
         spawn_experimental_screen(overlay);
+        scenery_panel::spawn_scenery_screen(overlay);
         overlay
             .spawn(menu_chassis(ViewerUiPanel::PauseSettings, 380.0))
             .with_children(|settings| {

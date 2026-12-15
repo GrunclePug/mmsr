@@ -36,6 +36,7 @@ use spatial_viewer_ui::discovery_panel::{
     TargetPhase,
 };
 use spatial_viewer_ui::gallery_stamp::{GalleryPageEntry, GalleryStamp};
+use spatial_viewer_ui::scenery::{Preset, ScenerySettings};
 use spatial_viewer_ui::{
     ControlPanelState, PauseMenuState, PauseScreen, PluginsPanel, ViewerNotices,
 };
@@ -110,6 +111,7 @@ impl GalleryPage {
             Self::Pause(PauseScreen::Windows) => "Pause · Live Windows",
             Self::Pause(PauseScreen::Plugins) => "Pause · Plugins",
             Self::Pause(PauseScreen::Experimental) => "Pause · Experimental",
+            Self::Pause(PauseScreen::Scenery) => "Pause · Scenery",
             Self::DiscoverWorkspace(DiscoveryWorkspace::Target) => "Discover · Target 3D",
             Self::DiscoverWorkspace(DiscoveryWorkspace::Pools) => "Discover · Pools & Search",
             Self::DiscoverWorkspace(DiscoveryWorkspace::Review) => "Discover · Review Grid",
@@ -146,6 +148,7 @@ const fn pause_screen_id(screen: PauseScreen) -> &'static str {
         PauseScreen::Windows => "windows",
         PauseScreen::Plugins => "plugins",
         PauseScreen::Experimental => "experimental",
+        PauseScreen::Scenery => "scenery",
     }
 }
 
@@ -227,6 +230,7 @@ pub fn drive(
     mut controls: ResMut<ControlPanelState>,
     mut notices: ResMut<ViewerNotices>,
     mut images: ResMut<Assets<Image>>,
+    mut scenery: Option<ResMut<ScenerySettings>>,
     mut exit: MessageWriter<AppExit>,
 ) {
     run.frame += 1;
@@ -277,6 +281,9 @@ pub fn drive(
             }
             let page = run.pages[run.page_index];
             apply_page(page, &mut pause, &mut panel);
+            if let Some(scenery) = scenery.as_mut() {
+                scenery.set_if_neq(page_scenery(page));
+            }
             run.settle_frames = 0;
             run.phase = Phase::Settling;
         }
@@ -375,6 +382,17 @@ fn apply_page(page: GalleryPage, pause: &mut PauseMenuState, panel: &mut Panel) 
                 panel.review.items.first().map(|item| item.digest.clone());
         }
     }
+}
+
+/// The scenery each page is shown over: the Scenery page shows a preset
+/// so its controls are live; every other page keeps the default, scenery
+/// off. Gallery runs keep settings in memory, so nothing is saved.
+fn page_scenery(page: GalleryPage) -> ScenerySettings {
+    let mut scenery = ScenerySettings::default();
+    if page == GalleryPage::Pause(PauseScreen::Scenery) {
+        scenery.apply_preset(Preset::Lagoon);
+    }
+    scenery
 }
 
 fn finish_gallery(run: &mut UiGalleryRun, exit: &mut MessageWriter<AppExit>) {
