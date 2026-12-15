@@ -36,8 +36,14 @@ fn viewpoint(
     } else {
         scene.bounds.center.y.max(subject)
     };
-    // Look a little across the light so the reflection is off-center.
-    let angle = (settings.azimuth - 14.).to_radians();
+    // Keep low sun and moon reflections in frame. When the light climbs
+    // out of view, turn across the range to pick out the sunlit ridges.
+    let daylight = if settings.terrain && view == SceneryView::Horizon {
+        super::relief::smooth(12., 32., settings.elevation)
+    } else {
+        0.
+    };
+    let angle = (settings.azimuth - 14. + daylight * 143.).to_radians();
     let direction = Vec3::new(angle.sin(), 0., angle.cos());
     // Allow for tall stacks in flight and pictures outside the simulation
     // budget. In a wide collection the old waterline framing can put the
@@ -47,9 +53,11 @@ fn viewpoint(
     } else {
         (scene.bounds.maximum - scene.bounds.minimum).xz().length() * 0.5
     };
+    // Leave an extra picture width for the oblique daylight view.
     let distance = (basin.radius * 0.78)
         .min(radius * 1.3 + unit * 3.0)
-        .max(radius + unit * 2.0);
+        .max(radius + unit * 2.0)
+        + daylight * unit * 1.2;
     let offset = match view {
         SceneryView::Horizon => -direction * distance + Vec3::Y * (0.058 * distance),
         SceneryView::Overlook => {
@@ -94,7 +102,18 @@ pub(super) fn frame(
         } else {
             continue;
         };
-        fly_to_pose(&mut flight, camera, next.translation, next.rotation);
+        // Two low views can be on opposite sides of the collection.
+        // Orbit between them when the camera is already looking inwards.
+        let center = scene.bounds.center.with_y(next.translation.y);
+        let inward = (center - camera.translation).normalize_or_zero();
+        if view == SceneryView::Horizon
+            && camera.forward().dot(inward) > 0.98
+            && inward.y.abs() < 0.15
+        {
+            flight.orbit_to(camera, &next, center);
+        } else {
+            fly_to_pose(&mut flight, camera, next.translation, next.rotation);
+        }
     }
     if status.can_return != saved.is_some() {
         status.can_return = saved.is_some();
@@ -105,6 +124,51 @@ pub(super) fn frame(
 mod tests {
     use super::*;
     use spatial_viewer_ui::scenery::Preset;
+
+    #[test]
+    fn low_sun_and_moon_clear_the_pass_but_high_sun_lights_the_visible_faces() {
+        let mut scene = crate::tests::test_scene();
+        let unit = scene.billboard_world_size;
+        for radius in [0., 3.5, 32., 256.] {
+            let half = Vec3::X * radius * unit;
+            scene.bounds = spatial_geometry::bounds_of([-half, half]);
+            let basin = Basin::new(scene.bounds, unit);
+            let ground = Ground::new(basin, true);
+            for preset in [
+                Preset::Sunset,
+                Preset::Midnight,
+                Preset::Lagoon,
+                Preset::Alpine,
+            ] {
+                let mut settings = ScenerySettings::default();
+                settings.apply_preset(preset);
+                let pose = viewpoint(SceneryView::Horizon, &scene, &settings, Some(&ground));
+                let sun = super::super::render::sun_direction(&settings);
+                let facing = pose.forward().dot(sun);
+                if matches!(preset, Preset::Alpine | Preset::Lagoon) {
+                    assert!(facing < 0., "backlit {preset:?}");
+                    continue;
+                }
+                assert!(facing > 0.9);
+                // The reflected lower limb is the lowest ray. The mirror
+                // clips everything below the water surface.
+                let slope = (settings.elevation.to_radians() - 0.0185).tan();
+                let water = basin.waterline(&settings);
+                let mirror_height = 2. * water - pose.translation.y;
+                for i in 1..=512 {
+                    let distance = basin.radius * i as f32 / 128.;
+                    let at = pose.translation.xz() + sun.xz().normalize() * distance;
+                    let height = mirror_height + slope * distance;
+                    if height > water {
+                        assert!(
+                            ground.height(at) < height,
+                            "{preset:?} reflection eclipsed at {at:?} for radius {radius}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn camera_stops_clear_of_a_wall_of_pictures_even_while_they_fall() {

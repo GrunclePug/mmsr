@@ -5,6 +5,10 @@ flies down to the water and looks across the collection toward the sun.
 Try **Overlook** to see the same pictures from above. **Return** takes you
 back to where you started, even after several changes of view.
 
+With **Terrain** on, try **Lagoon → Horizon** or **Alpine → Horizon** for
+a daylight view across the sunlit peaks. **Horizon** uses the current sun
+angle each time you press it. Changing the light leaves the camera in place.
+
 Scenery starts off. The full controls live in the viewer. To keep a small
 panel of presets, tools and camera buttons on screen while flying, enable
 **Scenery** in **Pause → Plugins**, then confirm the permissions.
@@ -56,6 +60,11 @@ wall spreads its rows across the lake so they can all float. **Collisions**
 uses upright cylinders sized to each picture,
 so turning the camera to face a new direction does not shove its neighbors.
 The ground follows the same triangles as the rendered terrain.
+
+The mountain range grows with the collection. Runoff cuts gullies into the
+slopes, snow collects on sheltered faces and conifers grow in stands below
+the tree line. The same landscape appears in the lake. Distance haze picks
+up the sky, sun and shadow colors without tinting the pictures.
 
 ## Tools
 

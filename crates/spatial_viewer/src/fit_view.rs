@@ -35,13 +35,62 @@ pub(crate) struct CameraFlight {
 struct Flight {
     from: Vec3,
     to: Vec3,
-    /// From and to which way the camera turns along the way, for flights
-    /// that face something; fits keep the camera's direction.
-    turn: Option<(Quat, Quat)>,
+    path: Path,
     elapsed: f32,
 }
 
+enum Path {
+    Straight { turn: Option<(Quat, Quat)> },
+    Orbit { center: Vec3, from: Quat, to: Quat },
+}
+
+impl Flight {
+    fn duration(&self) -> f32 {
+        match self.path {
+            Path::Straight { .. } => FLIGHT_SECONDS,
+            Path::Orbit { from, to, .. } => from.angle_between(to).clamp(0.5, 2.5),
+        }
+    }
+
+    fn sample(&self, progress: f32) -> (Vec3, Option<Quat>) {
+        match self.path {
+            Path::Straight { turn } => {
+                let t = 1.0 - (1.0 - progress).powi(3);
+                (
+                    self.from.lerp(self.to, t),
+                    turn.map(|(from, to)| from.slerp(to, t)),
+                )
+            }
+            Path::Orbit { center, from, to } => {
+                if progress >= 1. {
+                    return (self.to, Some(to));
+                }
+                // Interpolate the offsets in camera space so even a half
+                // turn keeps the subject in view and never cuts through it.
+                let t = progress * progress * (3. - 2. * progress);
+                let rotation = from.slerp(to, t);
+                let start = from.inverse() * (self.from - center);
+                let end = to.inverse() * (self.to - center);
+                (center + rotation * start.lerp(end, t), Some(rotation))
+            }
+        }
+    }
+}
+
 impl CameraFlight {
+    pub(crate) fn orbit_to(&mut self, from: &Transform, to: &Transform, center: Vec3) {
+        self.flight = Some(Flight {
+            from: from.translation,
+            to: to.translation,
+            path: Path::Orbit {
+                center,
+                from: from.rotation,
+                to: to.rotation,
+            },
+            elapsed: 0.,
+        });
+    }
+
     pub(crate) fn is_active(&self) -> bool {
         self.flight.is_some()
     }
@@ -202,7 +251,7 @@ pub(crate) fn fly_to_fit(
     flight.flight = Some(Flight {
         from: camera_transform.translation,
         to: center - camera_transform.forward() * distance,
-        turn: None,
+        path: Path::Straight { turn: None },
         elapsed: 0.0,
     });
 }
@@ -218,7 +267,9 @@ pub(crate) fn fly_to_pose(
     flight.flight = Some(Flight {
         from: camera_transform.translation,
         to: translation,
-        turn: Some((camera_transform.rotation, rotation)),
+        path: Path::Straight {
+            turn: Some((camera_transform.rotation, rotation)),
+        },
         elapsed: 0.0,
     });
 }
@@ -249,15 +300,13 @@ pub(crate) fn fly_camera_to_fit(
     fly_camera.velocity = Vec3::ZERO;
     active.elapsed += animations.animation_seconds(real_time.delta_secs());
     let progress = if animations.plays(Animation::CameraFlights) {
-        (active.elapsed / FLIGHT_SECONDS).min(1.0)
+        (active.elapsed / active.duration()).min(1.0)
     } else {
         1.0
     };
-    // Eases out, so the camera settles into the fitted view.
-    let eased = 1.0 - (1.0 - progress).powi(3);
-    transform.translation = active.from.lerp(active.to, eased);
-    if let Some((from, to)) = active.turn {
-        let rotation = from.slerp(to, eased);
+    let (translation, rotation) = active.sample(progress);
+    transform.translation = translation;
+    if let Some(rotation) = rotation {
         // Mouse look runs before the next flight tick. An interrupted turn
         // must resume at the orientation already on screen.
         let (yaw, pitch) = yaw_pitch_from_rotation(rotation);
@@ -318,6 +367,31 @@ impl CameraFlight {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changing_horizon_views_keeps_the_collection_in_frame() {
+        let center = Vec3::new(100., -6., 4.);
+        let facing = |angle: f32, distance: f32| {
+            let (x, z) = angle.to_radians().sin_cos();
+            Transform::from_translation(center + Vec3::new(x, 0.058, z) * distance)
+                .looking_at(center, Vec3::Y)
+        };
+        let start = facing(329., 7.4);
+        let end = facing(229., 6.2);
+        let mut flight = CameraFlight::default();
+        flight.orbit_to(&start, &end, center);
+        let active = flight.flight.unwrap();
+        for frame in 0..=60 {
+            let (eye, facing) = active.sample(frame as f32 / 60.);
+            assert!(
+                eye.distance(center) >= 6.19,
+                "camera cut inside the row at {eye:?}"
+            );
+            let target = (center - eye).normalize();
+            assert!((facing.unwrap() * Vec3::NEG_Z).dot(target) > 0.999);
+        }
+        assert_eq!(active.sample(1.).0, end.translation);
+    }
 
     #[test]
     fn interrupting_a_turn_resumes_look_from_the_displayed_pose() {
