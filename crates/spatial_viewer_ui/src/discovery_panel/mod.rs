@@ -178,7 +178,8 @@ impl Plugin for DiscoverPanelPlugin {
                 )
                     .chain()
                     .after(handle_shell_input)
-                    .after(preview::handle_input),
+                    .after(preview::handle_input)
+                    .before(crate::hover_tip::update_hover_tip),
             );
     }
 }

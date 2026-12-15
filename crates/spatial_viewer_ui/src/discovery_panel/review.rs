@@ -628,7 +628,7 @@ fn spawn_pooled_tile(parent: &mut ChildSpawnerCommands, row: usize, col: usize) 
                             },
                             Chassis::floating().with_radius(999.0),
                             floating_drop_shadow(),
-                            HoverTip::new("Preview (I)"),
+                            HoverTip::default(),
                             ReviewTilePreviewButton(row, col),
                         ))
                         .with_child((
@@ -650,7 +650,7 @@ fn spawn_pooled_tile(parent: &mut ChildSpawnerCommands, row: usize, col: usize) 
                             },
                             Chassis::floating().with_radius(999.0),
                             floating_drop_shadow(),
-                            HoverTip::new("Open in default app (O)"),
+                            HoverTip::default(),
                             ReviewTileOpenButton(row, col),
                         ))
                         .with_child((
@@ -1915,6 +1915,9 @@ pub(crate) fn sync_tiles_a(
 
     let mut needed_thumbs: Vec<(String, u32)> = Vec::new();
     let mut slot_hovered: Vec<(usize, usize, bool, bool)> = Vec::new();
+    // Keep the focused digest for return to the grid. Its tooltip is drawn
+    // above the whole window, so covered tiles must relinquish UI focus.
+    let grid_active = !panel.preview_open();
 
     for (mut slot, mut node, mut border, mut focus, mut tip, interaction) in &mut tile_a.p1() {
         if skeleton_for_slot(slot.row, slot.col) {
@@ -1929,8 +1932,10 @@ pub(crate) fn sync_tiles_a(
             slot.digest = item.digest.clone();
             slot.bucket = bucket;
             let selected = panel.review.selected.contains(&item.digest);
-            let focused = panel.review.focused_digest.as_deref() == Some(item.digest.as_str());
-            let hovered = *interaction != Interaction::None || sub_btn_hovered(slot.row, slot.col);
+            let focused =
+                grid_active && panel.review.focused_digest.as_deref() == Some(item.digest.as_str());
+            let hovered = grid_active
+                && (*interaction != Interaction::None || sub_btn_hovered(slot.row, slot.col));
             slot_hovered.push((slot.row, slot.col, hovered, focused));
             focus.active = focused;
             if selected {
@@ -1940,14 +1945,18 @@ pub(crate) fn sync_tiles_a(
                 node.border = UiRect::all(Val::Px(1.0));
                 *border = BorderColor::all(if hovered { hover_border } else { subtle_border });
             }
-            let (_, full_dims) = format_tile_dims(
-                item.width,
-                item.height,
-                &item.format,
-                item.bytes,
-                cell_width,
-            );
-            tip.0 = full_dims;
+            if grid_active {
+                tip.0 = format_tile_dims(
+                    item.width,
+                    item.height,
+                    &item.format,
+                    item.bytes,
+                    cell_width,
+                )
+                .1;
+            } else {
+                tip.0.clear();
+            }
         } else {
             node.display = Display::None;
             slot.digest.clear();
@@ -2086,6 +2095,10 @@ pub(crate) fn sync_tiles_b(
     pause: Res<PauseMenuState>,
     theme: Res<HudTheme>,
     pool_meta: Res<ReviewGridPoolMeta>,
+    mut action_tips: Query<
+        (&mut HoverTip, Has<ReviewTilePreviewButton>),
+        Or<(With<ReviewTilePreviewButton>, With<ReviewTileOpenButton>)>,
+    >,
     mut tile_b: ParamSet<(
         Query<(&ReviewTilePillLamp, &mut StatusLamp)>,
         Query<(&ReviewTilePillText, &mut Text)>,
@@ -2098,6 +2111,19 @@ pub(crate) fn sync_tiles_b(
 ) {
     if !pause.discovering() || panel.workspace != DiscoveryWorkspace::Review {
         return;
+    }
+
+    // The hidden row's children keep their old hit boxes until the next layout.
+    for (mut tip, preview) in &mut action_tips {
+        if panel.preview_open() {
+            tip.0.clear();
+        } else if tip.0.is_empty() {
+            tip.0.push_str(if preview {
+                "Preview (I)"
+            } else {
+                "Open in default app (O)"
+            });
+        }
     }
 
     let sem = panel.semantic_active();

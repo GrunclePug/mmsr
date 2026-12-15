@@ -2810,6 +2810,75 @@ mod discover_layout_tests {
     }
 
     #[test]
+    fn preview_hides_tile_tooltips_immediately_and_restores_focus_on_close() {
+        use crate::discovery_panel::review::ReviewTilePreviewButton;
+        use crate::hover_tip::{spawn_hover_tip, HoverTip, HoverTipRoot};
+        use crate::menu_style::FocusRing;
+
+        let mut app = rv_review(UVec2::new(1440, 900), 8);
+        app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+            std::time::Duration::from_millis(200),
+        ));
+        app.world_mut()
+            .commands()
+            .spawn(Node::default())
+            .with_children(spawn_hover_tip);
+        let tile = {
+            let w = app.world_mut();
+            w.query::<(Entity, &ReviewTileSlot)>()
+                .iter(w)
+                .find(|(_, slot)| slot.digest == "dig-000")
+                .unwrap()
+                .0
+        };
+        rv_click(&mut app, tile, 1);
+        let chip = rv_one::<HoverTipRoot>(&mut app);
+        let window = rv_one::<PrimaryWindow>(&mut app);
+        let button = {
+            let w = app.world_mut();
+            w.query::<(Entity, &ReviewTilePreviewButton)>()
+                .iter(w)
+                .find(|(_, b)| b.0 == 0 && b.1 == 0)
+                .unwrap()
+                .0
+        };
+        for target in [tile, button] {
+            let center = logical_rect(app.world(), target).center();
+            app.world_mut()
+                .get_mut::<Window>(window)
+                .unwrap()
+                .set_cursor_position(Some(center));
+            settle(&mut app);
+            assert_eq!(
+                app.world().get::<Visibility>(chip),
+                Some(&Visibility::Inherited)
+            );
+            app.world_mut()
+                .resource_mut::<Panel>()
+                .review
+                .preview_digest = Some("dig-000".into());
+            for _ in 0..5 {
+                app.update();
+                let w = app.world();
+                assert_eq!(
+                    w.get::<Visibility>(chip),
+                    Some(&Visibility::Hidden),
+                    "source {target}"
+                );
+                assert!(!w.get::<FocusRing>(tile).unwrap().active);
+                assert!(w.get::<HoverTip>(target).unwrap().0.is_empty());
+            }
+            app.world_mut()
+                .resource_mut::<Panel>()
+                .review
+                .preview_digest = None;
+            settle(&mut app);
+            assert!(app.world().get::<FocusRing>(tile).unwrap().active);
+            assert!(!app.world().get::<HoverTip>(target).unwrap().0.is_empty());
+        }
+    }
+
+    #[test]
     fn preview_keeps_the_scrolled_review_grid_stable_behind_it() {
         use crate::discovery_panel::review::ReviewGridPoolMeta;
         use crate::menu_style::MenuScrollBody;
