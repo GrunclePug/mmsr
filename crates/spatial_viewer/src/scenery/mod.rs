@@ -9,6 +9,7 @@ mod plugin;
 mod radiance;
 #[cfg(feature = "solari")]
 mod raytrace;
+mod relief;
 mod render;
 mod simulation;
 pub(crate) use simulation::Simulation;

@@ -44,9 +44,11 @@ impl Plugin for EnvironmentRenderer {
     fn build(&self, app: &mut App) {
         embedded_asset!(app, "sky.wgsl");
         embedded_asset!(app, "water.wgsl");
+        embedded_asset!(app, "haze.wgsl");
         app.add_plugins((
             MaterialPlugin::<Sky>::default(),
             MaterialPlugin::<Ocean>::default(),
+            MaterialPlugin::<Haze>::default(),
         ))
         .init_resource::<RayLighting>()
         .add_systems(Startup, detect_renderer)
@@ -349,12 +351,61 @@ impl Material for Ocean {
     }
 }
 
+/// Share the terrain mesh. Blending here gives raster, mirror and traced
+/// views the same air without adding a light source to the traced scene.
+#[derive(Asset, TypePath, AsBindGroup, Clone)]
+struct Haze {
+    #[uniform(0)]
+    origin: Vec4,
+    #[uniform(0)]
+    shadow: Vec4,
+    #[uniform(0)]
+    zenith: Vec4,
+    #[uniform(0)]
+    sun: Vec4,
+    #[uniform(0)]
+    direction: Vec4,
+}
+
+impl Haze {
+    fn new(basin: Basin, settings: &ScenerySettings) -> Self {
+        let linear = |color| tint(color).to_linear().to_vec4();
+        Self {
+            origin: basin.center.extend(basin.radius),
+            shadow: linear(settings.shadow),
+            zenith: linear(settings.sky),
+            sun: linear(settings.sun),
+            direction: sun_direction(settings).extend(settings.sunlight),
+        }
+    }
+}
+
+impl Material for Haze {
+    fn fragment_shader() -> ShaderRef {
+        "embedded://spatial_viewer/scenery/haze.wgsl".into()
+    }
+    fn alpha_mode(&self) -> AlphaMode {
+        AlphaMode::Blend
+    }
+    fn depth_bias(&self) -> f32 {
+        // Draw the atmosphere before transparent objects such as flames.
+        -10. * self.origin.w
+    }
+    fn enable_prepass() -> bool {
+        false
+    }
+    fn enable_shadows() -> bool {
+        false
+    }
+}
+
 #[derive(SystemParam)]
 pub(super) struct Art<'w> {
     meshes: ResMut<'w, Assets<Mesh>>,
     materials: ResMut<'w, Assets<StandardMaterial>>,
     skies: ResMut<'w, Assets<Sky>>,
     oceans: ResMut<'w, Assets<Ocean>>,
+    haze: ResMut<'w, Assets<Haze>>,
     fire: Res<'w, super::fire::Firelight>,
     images: ResMut<'w, Assets<Image>>,
 }
@@ -364,6 +415,12 @@ struct Landscape {
     basin: Basin,
     wet: bool,
     traced: bool,
+}
+
+struct DrawnLandscape {
+    key: Landscape,
+    entities: [Entity; 2],
+    haze: Handle<Haze>,
 }
 
 struct Lake {
@@ -378,7 +435,9 @@ struct Lake {
 pub(super) struct Drawn {
     sky: Option<(Entity, Handle<Sky>)>,
     lake: Option<Lake>,
-    landscape: Option<(Landscape, [Entity; 2])>,
+    landscape: Option<DrawnLandscape>,
+    // Dry meadow and sandy shore. Retain only while terrain is enabled.
+    ground_textures: [Option<Handle<Image>>; 2],
     original_light: Option<(DirectionalLight, Transform)>,
 }
 
@@ -455,20 +514,25 @@ pub(super) fn draw(
         wet: ground.wet,
         traced: rays.0,
     });
-    if drawn.landscape.as_ref().map(|(key, _)| key) != landscape.as_ref() {
-        if let Some((_, entities)) = drawn.landscape.take() {
-            for entity in entities {
+    if drawn.landscape.as_ref().map(|land| &land.key) != landscape.as_ref() {
+        if let Some(land) = drawn.landscape.take() {
+            for entity in land.entities {
                 commands.entity(entity).despawn();
             }
         }
         if let (Some(key), Some(ground)) = (landscape, &surface.ground) {
+            let ground_texture = drawn.ground_textures[usize::from(ground.wet)]
+                .get_or_insert_with(|| art.images.add(terrain::ground_texture(ground.wet)))
+                .clone();
+            let (trees, needles) = terrain::forest(ground, rays.0);
+            let haze = art.haze.add(Haze::new(basin, &settings));
             let entities = [
-                terrain::landscape(ground, rays.0),
-                terrain::forest(ground, rays.0),
+                (terrain::landscape(ground, rays.0), ground_texture),
+                (trees, art.images.add(needles)),
             ]
             .map(|(mesh, texture)| {
                 let material = art.materials.add(StandardMaterial {
-                    base_color_texture: Some(art.images.add(texture)),
+                    base_color_texture: Some(texture),
                     perceptual_roughness: 0.87,
                     // The main deferred lighting pass uses id 1. Solari
                     // owns these pixels. Only the mirror lights id 2 with PBR.
@@ -484,6 +548,11 @@ pub(super) fn draw(
                 let entity = commands
                     .spawn((Mesh3d(mesh.clone()), MeshMaterial3d(material)))
                     .id();
+                commands.entity(entity).with_child((
+                    Mesh3d(mesh.clone()),
+                    MeshMaterial3d(haze.clone()),
+                    NotShadowCaster,
+                ));
                 #[cfg(feature = "solari")]
                 if rays.0 {
                     commands
@@ -492,7 +561,21 @@ pub(super) fn draw(
                 }
                 entity
             });
-            drawn.landscape = Some((key, entities));
+            drawn.landscape = Some(DrawnLandscape {
+                key,
+                entities,
+                haze,
+            });
+        } else {
+            drawn.ground_textures = default();
+        }
+    } else if settings.is_changed() {
+        if let Some(haze) = drawn
+            .landscape
+            .as_ref()
+            .and_then(|land| art.haze.get_mut(&land.haze))
+        {
+            *haze = Haze::new(basin, &settings);
         }
     }
     if !enabled {

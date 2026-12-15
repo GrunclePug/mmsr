@@ -5,7 +5,8 @@ use bevy::prelude::*;
 use spatial_geometry::Bounds3;
 use spatial_viewer_ui::scenery::ScenerySettings;
 
-pub(super) const GRID: usize = 160;
+use super::relief::{self, EXTENT, GRID};
+
 pub(super) const MAX_RIPPLES: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -64,12 +65,11 @@ impl Basin {
     }
 
     pub fn extent(self) -> f32 {
-        3.6 * self.radius
+        EXTENT * self.radius
     }
 }
 
-/// A low shore inside a ring of ridges. The center stays flat enough for
-/// every item to be visible when it lands on dry ground.
+/// The center stays flat enough for every picture to land on dry ground.
 pub(super) struct Ground {
     pub basin: Basin,
     pub wet: bool,
@@ -78,32 +78,11 @@ pub(super) struct Ground {
 
 impl Ground {
     pub fn new(basin: Basin, wet: bool) -> Self {
-        let mut heights = Vec::with_capacity((GRID + 1).pow(2));
-        for row in 0..=GRID {
-            for column in 0..=GRID {
-                let uv = Vec2::new(column as f32, row as f32) / GRID as f32;
-                let p = (2.0 * uv - Vec2::ONE) * (basin.extent() / basin.radius);
-                let coast = p.length() + 0.18 * noise(p * 2.1) + 0.08 * noise(p * 6.1);
-                let ridge = |f: f32| 1.0 - noise(p * f).abs();
-                let rock = (0.58 * ridge(1.9)
-                    + 0.24 * ridge(4.2)
-                    + 0.12 * ridge(8.5)
-                    + 0.06 * ridge(17.0))
-                .powi(3);
-                let foothills = smooth(1.12, 1.85, coast);
-                let peaks = smooth(1.6, 2.9, coast);
-                // Keep an opening to the horizon along the initial sightline.
-                let valley = smooth(0.05, 0.95, (p.x - p.y).abs()) * 0.75 + 0.25;
-                let height =
-                    (0.018 + 0.13 * rock) * foothills + (0.055 + 0.53 * rock) * peaks * valley;
-                let bed = if wet {
-                    -1.9 * (1.0 - smooth(0.8, 1.55, coast))
-                } else {
-                    0.0
-                };
-                heights.push(basin.center.y + basin.radius * height + basin.unit * bed);
-            }
-        }
+        let depth = if wet { basin.unit } else { 0. };
+        let heights = relief::samples()
+            .iter()
+            .map(|sample| basin.center.y + basin.radius * sample.elevation + depth * sample.bed)
+            .collect();
         Self {
             basin,
             wet,
@@ -112,9 +91,7 @@ impl Ground {
     }
 
     pub fn vertex(&self, column: usize, row: usize) -> Vec3 {
-        let local = (Vec2::new(column as f32, row as f32) * (2.0 / GRID as f32) - Vec2::ONE)
-            * self.basin.extent();
-        let xz = self.basin.center.xz() + local;
+        let xz = self.basin.center.xz() + relief::position(column, row) * self.basin.radius;
         Vec3::new(xz.x, self.heights[row * (GRID + 1) + column], xz.y)
     }
 
@@ -134,27 +111,6 @@ impl Ground {
             b + (h[stride] - b) * (1.0 - f.x) + (h[1] - b) * (1.0 - f.y)
         }
     }
-}
-
-fn smooth(start: f32, end: f32, x: f32) -> f32 {
-    let t = ((x - start) / (end - start)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
-
-pub(super) fn noise(point: Vec2) -> f32 {
-    let hash = |cell: Vec2| {
-        let mut n = (cell.x as i32 as u32).wrapping_mul(0x9e3779b9)
-            ^ (cell.y as i32 as u32).wrapping_mul(0x85ebca6b);
-        n = (n ^ (n >> 16)).wrapping_mul(0x7feb352d);
-        n = (n ^ (n >> 15)).wrapping_mul(0x846ca68b);
-        ((n ^ (n >> 16)) as f32 / u32::MAX as f32) * 2.0 - 1.0
-    };
-    let i = point.floor();
-    let f = point - i;
-    let w = f * f * (Vec2::splat(3.0) - f * 2.0);
-    let lo = hash(i).lerp(hash(i + Vec2::X), w.x);
-    let hi = hash(i + Vec2::Y).lerp(hash(i + Vec2::ONE), w.x);
-    lo.lerp(hi, w.y)
 }
 
 #[derive(Default)]
