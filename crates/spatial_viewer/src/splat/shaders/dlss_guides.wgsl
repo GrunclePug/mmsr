@@ -2,10 +2,8 @@
 //
 // RR models a pixel as albedo * lighting: it divides the noisy colour by the
 // albedo, denoises what is left, and multiplies the albedo back in. It needs
-// the material channels of a physically based G-buffer to do that, and this
-// renderer has none -- a splat is RGB and opacity, a cube is a flat colour.
-// So each guide states what the scene actually IS, rather than inventing a
-// material:
+// the material channels of a physically based G-buffer for Solari's terrain
+// and trees. For forward media there is no such buffer. The fallback is:
 //
 //   normals          reconstructed from the merged depth. Exact for the cube
 //                    faces, and for billboards in the default all-axes facing
@@ -14,13 +12,12 @@
 //                    tilted, and the splat depth is each gaussian's CENTRE
 //                    depth, so there the depth steps per gaussian and the
 //                    normal is only approximate.
-//   roughness        1, in the normals' alpha (the packed layout): nothing
-//                    here is glossy.
+//   roughness        1, in the normals' alpha (the packed layout).
 //   diffuse albedo   white. There is no lighting to separate from a texture:
 //                    the colour IS the surface, so the whole image is handed
 //                    over as radiance on a white diffuse surface, and RR
 //                    denoises all of it.
-//   specular albedo  black: no surface reflects anything.
+//   specular albedo  black. Forward reflections are already composited.
 //
 // Background pixels get NVIDIA's recommended sky albedo instead (see
 // `SKY_ALBEDO`), and a normal facing back along the view ray.
@@ -31,7 +28,8 @@ struct GuideUniforms {
     world_from_clip: mat4x4<f32>,
     camera_position: vec4<f32>,
     render_size: vec2<u32>,
-    _padding: vec2<u32>,
+    has_deferred: u32,
+    _padding: u32,
 }
 
 @group(0) @binding(0) var<uniform> uniforms: GuideUniforms;
@@ -40,6 +38,7 @@ struct GuideUniforms {
 @group(0) @binding(2) var normal_roughness: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(3) var diffuse_albedo: texture_storage_2d<rgba8unorm, write>;
 @group(0) @binding(4) var specular_albedo: texture_storage_2d<rgba8unorm, write>;
+@group(0) @binding(5) var deferred: texture_2d<u32>;
 
 /// Device depth of the background under Bevy's infinite reverse-Z.
 const BACKGROUND_DEPTH: f32 = 0.0;
@@ -137,6 +136,33 @@ fn surface_normal(center: vec2<i32>, center_depth: f32) -> vec3<f32> {
     return select(-normal, normal, dot(normal, toward_camera) >= 0.0);
 }
 
+// Bevy 0.18's deferred format packs two 12-bit octahedral coordinates in
+// the low 24 bits of alpha. This standalone wgpu shader cannot #import
+// bevy_pbr::pbr_deferred_types or bevy_solari::gbuffer_utils.
+fn unpack_normal(bits: u32) -> vec3f {
+    let oct = vec2f(vec2u(bits & 4095u,(bits >> 12u) & 4095u))*(2./4095.)-1.;
+    let z = 1.-abs(oct.x)-abs(oct.y);
+    let fold = max(-z,0.);
+    return normalize(vec3f(oct-sign(oct)*fold,z));
+}
+
+fn material_guides(pixel: vec2i, data: vec4u, depth: f32) {
+    let normal = unpack_normal(data.a);
+    let base_rough = unpack4x8unorm(data.r);
+    let base = pow(base_rough.rgb,vec3f(2.2));
+    let roughness = max(base_rough.a,0.03162278);
+    let props = unpack4x8unorm(data.b);
+    let metal = props.g;
+    let diffuse = base*(1.-metal);
+    let f0 = mix(vec3f(0.16*props.r*props.r),base,metal);
+    let eye = normalize(uniforms.camera_position.xyz-world_position(pixel,depth));
+    let grazing = pow(1.-clamp(abs(dot(normal,eye)),0.,1.),5.);
+    let specular = mix(f0,max(f0,vec3f(1.-roughness)),grazing);
+    textureStore(normal_roughness,pixel,vec4f(normal,roughness));
+    textureStore(diffuse_albedo,pixel,vec4f(diffuse,1.));
+    textureStore(specular_albedo,pixel,vec4f(specular,1.));
+}
+
 @compute @workgroup_size(8, 8)
 fn build_guides(@builtin(global_invocation_id) gid: vec3<u32>) {
     if any(gid.xy >= uniforms.render_size) {
@@ -154,6 +180,15 @@ fn build_guides(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
+    if uniforms.has_deferred != 0u {
+        let data = textureLoad(deferred,pixel,0);
+        // The deferred clear can have a nonzero alpha. Only terrain and
+        // trees write packed color and roughness to the first channel.
+        if data.r != 0u {
+            material_guides(pixel,data,device_depth);
+            return;
+        }
+    }
     let normal = surface_normal(pixel, device_depth);
     textureStore(normal_roughness, pixel, vec4<f32>(normal, ROUGHNESS));
     textureStore(diffuse_albedo, pixel, vec4<f32>(SURFACE_DIFFUSE_ALBEDO, 1.0));

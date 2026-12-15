@@ -1585,7 +1585,10 @@ impl bevy::render::render_graph::ViewNode for DlssViewUpscaleNode {
                     &device,
                     queue,
                     render_context.command_encoder(),
-                    depth_view,
+                    super::dlss_guides::GuideSurfaces {
+                        depth: depth_view,
+                        deferred: prepass_textures.deferred_view().map(|v| &**v),
+                    },
                     resolutions.render,
                     &guide_camera(view, temporal_jitter, resolution_override),
                 ))
