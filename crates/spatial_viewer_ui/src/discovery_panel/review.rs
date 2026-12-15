@@ -1584,7 +1584,8 @@ pub(crate) fn sync_grid_layout(
     pause: Res<PauseMenuState>,
     mut pool_meta: ResMut<ReviewGridPoolMeta>,
     grid_wrap_q: Query<(&ComputedNode, &TileGrid), With<ReviewGridViewport>>,
-    scroll_q: Query<(&MenuScrollBody, &ScrollPosition, &ComputedNode)>,
+    scroll_q: Query<(&ScrollPosition, &ComputedNode), With<MenuScrollBody>>,
+    parents: Query<&ChildOf>,
     rows_host_q: Query<(Entity, Option<&Children>), With<ReviewGridRowsHost>>,
     mut grid_q: ParamSet<(
         Query<&mut Node, With<ReviewGridTopSpacer>>,
@@ -1596,6 +1597,9 @@ pub(crate) fn sync_grid_layout(
     if !pause.discovering() || panel.workspace != DiscoveryWorkspace::Review {
         return;
     }
+    let Ok((host, children)) = rows_host_q.single() else {
+        return;
+    };
     let compact = panel.compact;
     let sem = panel.semantic_active();
 
@@ -1625,16 +1629,19 @@ pub(crate) fn sync_grid_layout(
         avail_w = (s.x - 2.0 * GRID_PAD_PX - 10.0).max(132.0);
         view_h = (s.y - 2.0 * GRID_PAD_PX).max(160.0);
     }
-    for (body, scroll, computed) in &scroll_q {
-        if body.0 == PauseScreen::Discover && computed.size().x > 250.0 {
-            scroll_y = scroll.y;
-            let s = computed.size() * computed.inverse_scale_factor();
-            if s.x > 132.0 {
-                avail_w = s.x;
-            }
-            if s.y > 100.0 {
-                view_h = s.y;
-            }
+    // The preview rail scrolls independently above the still-visible grid.
+    // Only the viewport containing these rows determines their virtual window.
+    if let Some((scroll, computed)) = parents
+        .iter_ancestors(host)
+        .find_map(|entity| scroll_q.get(entity).ok())
+    {
+        scroll_y = scroll.y;
+        let s = computed.size() * computed.inverse_scale_factor();
+        if s.x > 132.0 {
+            avail_w = s.x;
+        }
+        if s.y > 100.0 {
+            view_h = s.y;
         }
     }
     panel.review.grid_width = avail_w;
@@ -1693,21 +1700,19 @@ pub(crate) fn sync_grid_layout(
         .required_pool_rows(view_h, layout.row_height)
         .max(vwin.materialized_rows())
         .clamp(1, 32);
-    if let Ok((host, children)) = rows_host_q.single() {
-        if pool_meta.columns != layout.columns || pool_meta.pool_rows < req_rows {
-            if let Some(children) = children {
-                for child in children.iter() {
-                    commands.entity(child).despawn();
-                }
+    if pool_meta.columns != layout.columns || pool_meta.pool_rows < req_rows {
+        if let Some(children) = children {
+            for child in children.iter() {
+                commands.entity(child).despawn();
             }
-            pool_meta.columns = layout.columns;
-            pool_meta.pool_rows = req_rows;
-            commands.entity(host).with_children(|parent| {
-                for r in 0..req_rows {
-                    spawn_pooled_row(parent, r, layout.columns);
-                }
-            });
         }
+        pool_meta.columns = layout.columns;
+        pool_meta.pool_rows = req_rows;
+        commands.entity(host).with_children(|parent| {
+            for r in 0..req_rows {
+                spawn_pooled_row(parent, r, layout.columns);
+            }
+        });
     }
     pool_meta.cell_width = layout.cell_width;
     pool_meta.show_empty = show_empty;

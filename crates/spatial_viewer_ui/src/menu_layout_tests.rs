@@ -2810,6 +2810,47 @@ mod discover_layout_tests {
     }
 
     #[test]
+    fn preview_keeps_the_scrolled_review_grid_stable_behind_it() {
+        use crate::discovery_panel::review::ReviewGridPoolMeta;
+        use crate::menu_style::MenuScrollBody;
+
+        let mut app = rv_review(UVec2::new(1440, 900), 100);
+        let world = app.world_mut();
+        for (body, node, mut scroll) in world
+            .query::<(&MenuScrollBody, &ComputedNode, &mut ScrollPosition)>()
+            .iter_mut(world)
+        {
+            if body.0 == crate::PauseScreen::Discover && node.size().x > 0.0 {
+                scroll.y = 540.0;
+            }
+        }
+        settle(&mut app);
+        let grid = |app: &App| {
+            let review = &app.world().resource::<Panel>().review;
+            let pool = app.world().resource::<ReviewGridPoolMeta>();
+            (
+                review.grid_width,
+                review.grid_height,
+                review.grid_scroll_y,
+                pool.columns,
+                pool.vwin.item_range.clone(),
+            )
+        };
+        let before = grid(&app);
+        assert!(before.2 > 0.0 && before.3 > 1);
+        for digest in [Some("dig-020"), Some("dig-021"), None] {
+            app.world_mut()
+                .resource_mut::<Panel>()
+                .review
+                .preview_digest = digest.map(str::to_owned);
+            for _ in 0..5 {
+                app.update();
+                assert_eq!(grid(&app), before, "preview {digest:?} resized the gallery");
+            }
+        }
+    }
+
+    #[test]
     fn rv_preview_overlay_captures_wheel_from_review_grid() {
         use crate::menu_style::MenuScrollBody;
         use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
