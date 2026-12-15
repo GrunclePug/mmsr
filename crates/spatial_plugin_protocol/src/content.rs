@@ -652,6 +652,10 @@ pub struct EnrichBatchParams {
     pub items: Vec<EnrichBatchItem>,
     #[serde(default)]
     pub control_values: ControlValues,
+    /// Restore existing outputs only. Return Pending on a miss so a normal
+    /// batch can do the work later. Requires `supports_cache_only`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cache_only: bool,
     /// True while a connected viewer explicitly opted in to lending its GPU.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub lend_gpu: bool,

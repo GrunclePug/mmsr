@@ -183,6 +183,18 @@ mod unix {
 
         let query = if texts.is_empty() {
             Ok(None)
+        } else if params.cache_only {
+            let Some(query) = runtime.daemon.cached_query(&query_scope, &texts[0])? else {
+                return Ok(EnrichBatchResult {
+                    results: params
+                        .items
+                        .iter()
+                        .map(|item| item_result(item).with_state(EnricherItemState::Pending))
+                        .collect(),
+                    ..Default::default()
+                });
+            };
+            Ok(Some(query))
         } else {
             runtime
                 .daemon
@@ -496,6 +508,105 @@ mod unix {
         }
     }
 
+    impl BulkState {
+        fn sync_identity(
+            &mut self,
+            runtime: &Runtime,
+            ctx: &PluginContext,
+            wire: &mut Wire<'_, '_>,
+        ) {
+            if self.identity.as_ref() != Some(wire.identity()) {
+                runtime.daemon.disarm_background_watchdog();
+                runtime
+                    .daemon
+                    .release_background_resource_lease_with_wire(Some(wire), Some(ctx));
+                runtime.daemon.gpu.release_background_borrow(ctx);
+                *self = BulkState {
+                    identity: Some(wire.identity().clone()),
+                    ..BulkState::default()
+                };
+            }
+        }
+    }
+
+    impl IndexSnapshot {
+        fn begin_session(&mut self, session: u64) {
+            if self.delivered_session != session {
+                self.delivered.clear();
+                self.delivered_session = session;
+            }
+        }
+
+        fn observe_refreshed(
+            &mut self,
+            scope: &Scope<'_>,
+            items: &[&Input],
+            cache_only: bool,
+        ) -> Result<()> {
+            // Indexing can still be catching up when the viewer becomes idle.
+            // Only advance an edited file's stamp when the row matches its bytes.
+            for item in items {
+                let Some(stamp) = &item.stamp else { continue };
+                if self.changed(item) {
+                    match self.rows.get(&item.path) {
+                        Some(Row::Ready(vector)) if vector.sha256.is_some() => {
+                            if file_sha256(&item.path, scope)? != vector.sha256 {
+                                continue;
+                            }
+                        }
+                        // Only ordinary indexing can settle a changed file
+                        // without a digest or report a terminal failure.
+                        _ if cache_only => continue,
+                        _ => {}
+                    }
+                }
+                self.observed.insert(item.path.clone(), stamp.clone());
+            }
+            Ok(())
+        }
+
+        fn deliver(
+            &mut self,
+            root: &Path,
+            items: Vec<&Input>,
+            results: &mut [Outcome],
+            cache_only: bool,
+        ) {
+            for item in items {
+                if self.changed(item) {
+                    continue;
+                }
+                if let Some(stamp) = &item.stamp {
+                    self.observed.insert(item.path.clone(), stamp.clone());
+                }
+                let mut outcome = match self.rows.get(&item.path) {
+                    Some(row) => {
+                        self.delivered.insert(item.path.clone());
+                        Outcome::from_row(row)
+                    }
+                    None if cache_only => Outcome::pending(),
+                    None if self.retry.is_some() => Outcome::background_pending(),
+                    None => match &self.phase {
+                        IndexPhase::Complete => {
+                            Outcome::not_applicable("File has no indexed embedding")
+                        }
+                        IndexPhase::Failed(reason) => Outcome::failed(reason.clone()),
+                        IndexPhase::Stalled => Outcome::failed("media-index indexing stalled"),
+                        IndexPhase::Paused => Outcome::background_pending(),
+                        _ => Outcome::pending(),
+                    },
+                };
+                if outcome.vector.is_some() {
+                    outcome.search_path = Some(SearchPath {
+                        path: item.path.clone(),
+                        root: root.to_str().map(str::to_owned),
+                    });
+                }
+                results[item.index] = outcome;
+            }
+        }
+    }
+
     fn collect(
         runtime: &Runtime,
         ctx: &PluginContext,
@@ -516,20 +627,12 @@ mod unix {
                 }
             }
         }
+        let mut restore = Vec::new();
         let mut root_failure_reported = false;
         let result = runtime.daemon.with_bulk(scope, |wire| {
-            if bulk.identity.as_ref() != Some(wire.identity()) {
-                runtime.daemon.disarm_background_watchdog();
-                runtime
-                    .daemon
-                    .release_background_resource_lease_with_wire(Some(wire), Some(ctx));
-                runtime.daemon.gpu.release_background_borrow(ctx);
-                *bulk = BulkState {
-                    identity: Some(wire.identity().clone()),
-                    ..BulkState::default()
-                };
-            }
-            if !params.lend_gpu && !runtime.daemon.has_active_resource_lease() {
+            bulk.sync_identity(runtime, ctx, wire);
+            if !params.cache_only && !params.lend_gpu && !runtime.daemon.has_active_resource_lease()
+            {
                 let mut had_background = false;
                 for snapshot in bulk.indexed.values_mut() {
                     if snapshot.started_background_job {
@@ -628,16 +731,24 @@ mod unix {
                 }
             }
 
+            if params.cache_only {
+                // Each root gets its own call below so a dropped connection
+                // cannot prevent subsequent roots from loading.
+                restore.extend(
+                    persistent
+                        .into_iter()
+                        .map(|(root, items)| (root.clone(), items)),
+                );
+                return Ok(());
+            }
+
             // When the viewer newly enables GPU lending (including a fresh
             // lend_gpu_epoch when no batch ran while lending was off), wake
             // GPU-blocked roots once immediately without busy-spinning if VRAM
             // stays short.
             for root in persistent.keys() {
                 if let Some(snapshot) = bulk.indexed.get_mut(*root) {
-                    if snapshot.delivered_session != params.session {
-                        snapshot.delivered.clear();
-                        snapshot.delivered_session = params.session;
-                    }
+                    snapshot.begin_session(params.session);
                     if !params.lend_gpu {
                         snapshot.was_lending = false;
                     } else {
@@ -727,10 +838,7 @@ mod unix {
                     .indexed
                     .entry(root.clone())
                     .or_insert_with(IndexSnapshot::new);
-                if snapshot.delivered_session != params.session {
-                    snapshot.delivered.clear();
-                    snapshot.delivered_session = params.session;
-                }
+                snapshot.begin_session(params.session);
                 if params.lend_gpu {
                     if params.lend_gpu_epoch != 0 {
                         snapshot.last_lend_epoch = params.lend_gpu_epoch;
@@ -760,11 +868,7 @@ mod unix {
                     )
                     .err();
                 scope.check()?;
-                for item in items {
-                    if let Some(stamp) = &item.stamp {
-                        snapshot.observed.insert(item.path.clone(), stamp.clone());
-                    }
-                }
+                snapshot.observe_refreshed(scope, items, false)?;
                 if let Some(error) = error {
                     snapshot.record_error(&error);
                     if !can_reuse_connection(&error) {
@@ -777,37 +881,7 @@ mod unix {
                 let Some(snapshot) = bulk.indexed.get_mut(root) else {
                     continue;
                 };
-                for item in items {
-                    if snapshot.changed(item) {
-                        continue;
-                    }
-                    if let Some(stamp) = &item.stamp {
-                        snapshot.observed.insert(item.path.clone(), stamp.clone());
-                    }
-                    let mut outcome = match snapshot.rows.get(&item.path) {
-                        Some(row) => {
-                            snapshot.delivered.insert(item.path.clone());
-                            Outcome::from_row(row)
-                        }
-                        None if snapshot.retry.is_some() => Outcome::background_pending(),
-                        None => match &snapshot.phase {
-                            IndexPhase::Complete => {
-                                Outcome::not_applicable("File has no indexed embedding")
-                            }
-                            IndexPhase::Failed(reason) => Outcome::failed(reason.clone()),
-                            IndexPhase::Stalled => Outcome::failed("media-index indexing stalled"),
-                            IndexPhase::Paused => Outcome::background_pending(),
-                            _ => Outcome::pending(),
-                        },
-                    };
-                    if outcome.vector.is_some() {
-                        outcome.search_path = Some(SearchPath {
-                            path: item.path.clone(),
-                            root: root.to_str().map(str::to_owned),
-                        });
-                    }
-                    results[item.index] = outcome;
-                }
+                snapshot.deliver(root, items, results, false);
             }
             if let Some(error) = index_error {
                 root_failure_reported = true;
@@ -838,6 +912,34 @@ mod unix {
             }
             Ok(())
         });
+        for (root, items) in restore {
+            let Some(path) = root.to_str() else { continue };
+            let read = runtime.daemon.with_bulk(scope, |wire| {
+                bulk.sync_identity(runtime, ctx, wire);
+                let snapshot = bulk
+                    .indexed
+                    .entry(root.clone())
+                    .or_insert_with(IndexSnapshot::new);
+                snapshot.begin_session(params.session);
+                if items
+                    .iter()
+                    .any(|item| !snapshot.rows.contains_key(&item.path))
+                    || snapshot.files_changed(&items)
+                {
+                    snapshot.refresh_vectors(wire, path, false)?;
+                    snapshot.observe_refreshed(scope, &items, true)?;
+                }
+                Ok(())
+            });
+            if read.is_err() {
+                // A failed cache read leaves missing rows pending. The host
+                // schedules retries and normal indexing when allowed.
+                scope.check()?;
+            }
+            if let Some(snapshot) = bulk.indexed.get_mut(&root) {
+                snapshot.deliver(&root, items, results, true);
+            }
+        }
         let diagnostics = bulk
             .indexed
             .iter()
@@ -987,6 +1089,7 @@ mod unix {
         }
 
         fn invalidate(&mut self, inputs: &[&Input]) {
+            // Keep the previous stamp until observe_refreshed verifies the new row.
             for input in inputs
                 .iter()
                 .filter(|input| self.changed(input))
@@ -996,7 +1099,6 @@ mod unix {
                 self.rows.remove(&input.path);
                 self.delivered.remove(&input.path);
                 self.failures.remove(&input.path);
-                self.observed.remove(&input.path);
             }
             self.started = SystemTime::now();
             self.vectors_cursor = None;
@@ -1806,15 +1908,19 @@ mod unix {
         let Some(known) = known else {
             return Ok(true);
         };
+        Ok(file_sha256(path, scope)?.is_some_and(|actual| actual != known))
+    }
+
+    fn file_sha256(path: &str, scope: &Scope<'_>) -> Result<Option<String>> {
         let Ok(mut file) = fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NONBLOCK)
             .open(path)
         else {
-            return Ok(false);
+            return Ok(None);
         };
         if !file.metadata().is_ok_and(|meta| meta.is_file()) {
-            return Ok(false);
+            return Ok(None);
         }
         let mut sha256 = Sha256::new();
         let mut buffer = [0; 64 * 1024];
@@ -1824,11 +1930,11 @@ mod unix {
                 Ok(0) => break,
                 Ok(count) => count,
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => return Ok(false),
+                Err(_) => return Ok(None),
             };
             sha256.update(&buffer[..count]);
         }
-        Ok(hex::encode(sha256.finalize()) != known)
+        Ok(Some(hex::encode(sha256.finalize())))
     }
 
     #[allow(clippy::too_many_arguments)]

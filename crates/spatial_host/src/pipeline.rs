@@ -4865,6 +4865,7 @@ impl Pipeline {
             session: self.session,
             items: batch,
             control_values: controls,
+            cache_only: false,
             lend_gpu,
             lend_gpu_epoch,
         };

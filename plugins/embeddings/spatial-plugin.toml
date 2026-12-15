@@ -19,6 +19,7 @@ priority = "background"
 [[enrichers]]
 id = "embeddings"
 resources = "gpu"
+supports_cache_only = true
 provides = ["score:similarity"]
 resource_profile = { vram_mib = 2048, yieldable = true, priority = "background" }
 
