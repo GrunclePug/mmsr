@@ -36,8 +36,8 @@ pub const MAX_OUTBOUND_SURFACE_UPDATES_PER_MODULE: usize = 128;
 /// Maximum queued backend calls kept in one module's coalesced outbound slot.
 const MAX_OUTBOUND_BACKEND_CALLS: usize = 16;
 
-/// Maximum unconsumed morph commands retained in the outbound mailbox per module.
-const MAX_OUTBOUND_MORPH_COMMANDS: usize = 16;
+/// Maximum unconsumed commands per scene capability retained in the outbound mailbox per module.
+const MAX_OUTBOUND_SCENE_COMMANDS: usize = 16;
 
 /// Maximum queued toasts kept in one module's coalesced outbound slot.
 const MAX_OUTBOUND_TOASTS: usize = 8;
@@ -283,6 +283,7 @@ impl RuntimeCore {
         dt_seconds: f32,
         scene: Option<SceneSnapshot>,
         morph: Arc<MorphStatus>,
+        scenery: crate::SceneryAvailability,
     ) {
         self.morph = morph;
         let dt = if dt_seconds.is_finite() && dt_seconds >= 0.0 {
@@ -376,6 +377,7 @@ impl RuntimeCore {
                 let rec = self.modules.get_mut(key).expect("module exists");
                 let active_gen = rec.generation;
                 let inst = rec.instance.as_mut().expect("running module has instance");
+                inst.set_scenery(scenery);
                 (
                     active_gen,
                     inst.step_events(
@@ -530,6 +532,7 @@ fn coalesce_frame_output(dst: &mut ModuleFrameOutput, mut src: ModuleFrameOutput
         dst.backend_calls.clear();
         dst.camera_focus = None;
         dst.morph_commands.clear();
+        dst.scenery_commands.clear();
         dst.toasts.clear();
     }
     if src.ui.is_some() {
@@ -554,8 +557,13 @@ fn coalesce_frame_output(dst: &mut ModuleFrameOutput, mut src: ModuleFrameOutput
         dst.camera_focus = src.camera_focus;
     }
     for command in src.morph_commands {
-        if dst.morph_commands.len() < MAX_OUTBOUND_MORPH_COMMANDS {
+        if dst.morph_commands.len() < MAX_OUTBOUND_SCENE_COMMANDS {
             dst.morph_commands.push(command);
+        }
+    }
+    for command in src.scenery_commands {
+        if dst.scenery_commands.len() < MAX_OUTBOUND_SCENE_COMMANDS {
+            dst.scenery_commands.push(command);
         }
     }
     for toast in src.toasts {
@@ -631,6 +639,7 @@ enum WorkerCommand {
 
 #[derive(Default)]
 struct InboundShared {
+    scenery: crate::SceneryAvailability,
     pending_dt_s: f32,
     latest_scene: Option<SceneSnapshot>,
     morph: Arc<MorphStatus>,
@@ -885,7 +894,7 @@ impl SandboxWorker {
                 for (key, events) in input.module_events {
                     core.enqueue_events(&key, events);
                 }
-                core.step_frame(input.dt_seconds, input.scene, input.morph);
+                core.step_frame(input.dt_seconds, input.scene, input.morph, input.scenery);
             }
             WorkerBackend::Threaded(inner) => {
                 let mut guard = inner.inbound.lock().unwrap_or_else(|p| p.into_inner());
@@ -899,6 +908,7 @@ impl SandboxWorker {
                     guard.latest_scene = Some(scene);
                 }
                 guard.morph = input.morph;
+                guard.scenery = input.scenery;
                 for (key, events) in input.module_events {
                     let q = guard.events.entry(key).or_default();
                     for ev in events {
@@ -934,7 +944,7 @@ impl SandboxWorker {
                 for (key, events) in input.module_events {
                     core.enqueue_events(&key, events);
                 }
-                core.step_frame(input.dt_seconds, input.scene, input.morph);
+                core.step_frame(input.dt_seconds, input.scene, input.morph, input.scenery);
                 core.drain_outputs()
             }
             WorkerBackend::Threaded(inner) => {
@@ -1220,7 +1230,7 @@ fn worker_loop(inner: Arc<ThreadedInner>) {
         BTreeMap::new();
 
     loop {
-        let (commands, mut dt_s, mut scene, morph, mut events, mut has_frame, shutdown) = {
+        let (commands, mut dt_s, mut scene, morph, scenery, mut events, mut has_frame, shutdown) = {
             let mut guard = inner.inbound.lock().unwrap_or_else(|p| p.into_inner());
             while !guard.shutdown && !guard.has_frame && guard.commands.is_empty() {
                 guard = inner.wake.wait(guard).unwrap_or_else(|p| p.into_inner());
@@ -1232,7 +1242,16 @@ fn worker_loop(inner: Arc<ThreadedInner>) {
             let events = std::mem::take(&mut guard.events);
             let has_frame = std::mem::take(&mut guard.has_frame);
             let shutdown = guard.shutdown;
-            (commands, dt_s, scene, morph, events, has_frame, shutdown)
+            (
+                commands,
+                dt_s,
+                scene,
+                morph,
+                guard.scenery,
+                events,
+                has_frame,
+                shutdown,
+            )
         };
 
         if shutdown {
@@ -1332,12 +1351,12 @@ fn worker_loop(inner: Arc<ThreadedInner>) {
                     if std::mem::take(&mut has_frame) {
                         let prev_dt = std::mem::take(&mut dt_s);
                         let prev_scene = scene.take();
-                        core.step_frame(prev_dt, prev_scene, morph.clone());
+                        core.step_frame(prev_dt, prev_scene, morph.clone(), scenery);
                     }
                     for (key, evs) in input.module_events {
                         core.enqueue_events(&key, evs);
                     }
-                    core.step_frame(input.dt_seconds, input.scene, input.morph);
+                    core.step_frame(input.dt_seconds, input.scene, input.morph, input.scenery);
                     flush_core_outputs_to_mailbox(&mut core, &inner);
                     let collected = {
                         let mut mailbox = inner.outbound.lock().unwrap_or_else(|p| p.into_inner());
@@ -1388,7 +1407,7 @@ fn worker_loop(inner: Arc<ThreadedInner>) {
             core.enqueue_events(&key, queue.into_iter().collect());
         }
         if has_frame {
-            core.step_frame(dt_s, scene, morph);
+            core.step_frame(dt_s, scene, morph, scenery);
         }
         flush_core_outputs_to_mailbox(&mut core, &inner);
     }
@@ -1429,6 +1448,7 @@ mod tests {
                 radius_cubes: 5.0,
             }),
             morph_commands: vec![],
+            scenery_commands: vec![],
             toasts: vec![ToastMessage {
                 text: "stale".to_owned(),
                 is_error: false,
@@ -1503,6 +1523,7 @@ mod tests {
             backend_calls: vec![],
             camera_focus: None,
             morph_commands: vec![],
+            scenery_commands: vec![],
             toasts: vec![],
             logs: vec![],
         };
@@ -1523,6 +1544,7 @@ mod tests {
                 backend_calls: vec![],
                 camera_focus: None,
                 morph_commands: vec![],
+                scenery_commands: vec![],
                 toasts: vec![],
                 logs: vec![],
             };
@@ -1565,6 +1587,7 @@ mod tests {
                 backend_calls: vec![],
                 camera_focus: None,
                 morph_commands: vec![],
+                scenery_commands: vec![],
                 toasts: vec![],
                 logs: vec![],
             },
@@ -1597,6 +1620,7 @@ mod tests {
                     backend_calls: vec![],
                     camera_focus: None,
                     morph_commands: vec![],
+                    scenery_commands: vec![],
                     toasts: vec![],
                     logs: vec![],
                 },
@@ -1728,6 +1752,7 @@ mod tests {
             backend_calls: vec![],
             camera_focus: None,
             morph_commands: vec![],
+            scenery_commands: vec![],
             toasts: vec![ToastMessage {
                 text: "gen2".to_owned(),
                 is_error: false,
@@ -1768,6 +1793,7 @@ mod tests {
             backend_calls: vec![],
             camera_focus: None,
             morph_commands: vec![],
+            scenery_commands: vec![],
             toasts: vec![ToastMessage {
                 text: "gen3".to_owned(),
                 is_error: false,

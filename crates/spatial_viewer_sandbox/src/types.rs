@@ -137,6 +137,8 @@ pub struct ModulePermissions {
     pub viewer_scene_read: bool,
     pub viewer_input: bool,
     pub viewer_morph: bool,
+    #[serde(default)]
+    pub viewer_scenery: bool,
     /// Explicit action IDs (never `"*"`) permitted for click-gated `dispatch-action`.
     pub viewer_dispatch_actions: Vec<String>,
     /// Explicit allowlist subset of the owning plugin's HTTP routes.
@@ -172,6 +174,7 @@ impl ModulePermissions {
             viewer_scene_read: has("viewer:scene_read"),
             viewer_input: has("viewer:input"),
             viewer_morph: has("viewer:morph"),
+            viewer_scenery: has("viewer:scenery"),
             viewer_dispatch_actions: actions,
             viewer_plugin_http: routes,
         }
@@ -609,6 +612,17 @@ impl PluginEvent {
     }
 }
 
+/// The only state a scenery module can read. No item or file information.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SceneryAvailability {
+    pub enabled: bool,
+    pub tools: bool,
+    pub water: bool,
+    pub physics: bool,
+    pub can_return: bool,
+    pub active_preset: Option<crate::SceneryPreset>,
+}
+
 /// Frame input dispatched from Bevy (or headless tests) into [`crate::SandboxWorker`].
 #[derive(Debug, Clone, Default)]
 pub struct FrameInput {
@@ -617,6 +631,7 @@ pub struct FrameInput {
     pub scene: Option<SceneSnapshot>,
     /// What the viewer's morph is doing, for modules that ask.
     pub morph: Arc<MorphStatus>,
+    pub scenery: SceneryAvailability,
     /// Per-module discrete and interaction events targeted at specific loaded modules.
     pub module_events: BTreeMap<ModuleKey, Vec<PluginEvent>>,
 }
@@ -627,6 +642,7 @@ impl FrameInput {
             dt_seconds,
             scene: None,
             morph: Arc::default(),
+            scenery: SceneryAvailability::default(),
             module_events: BTreeMap::new(),
         }
     }
@@ -1264,6 +1280,7 @@ pub struct ModuleFrameOutput {
     pub backend_calls: Vec<BackendCall>,
     pub camera_focus: Option<CameraFocusRequest>,
     pub morph_commands: Vec<MorphCommand>,
+    pub scenery_commands: Vec<crate::SceneryCommand>,
     pub toasts: Vec<ToastMessage>,
     pub logs: Vec<LogLine>,
 }
@@ -1293,6 +1310,7 @@ impl ModuleFrameOutput {
             backend_calls: Vec::new(),
             camera_focus: None,
             morph_commands: Vec::new(),
+            scenery_commands: Vec::new(),
             toasts: Vec::new(),
             logs,
         }
@@ -1312,6 +1330,7 @@ impl ModuleFrameOutput {
             && self.backend_calls.is_empty()
             && self.camera_focus.is_none()
             && self.morph_commands.is_empty()
+            && self.scenery_commands.is_empty()
             && self.toasts.is_empty()
             && self.logs.is_empty()
     }

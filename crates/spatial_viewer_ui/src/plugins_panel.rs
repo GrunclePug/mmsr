@@ -133,6 +133,9 @@ pub fn format_viewer_permission(token: &str) -> String {
         "viewer:pixel_buffer" => "viewer:pixel_buffer (2D pixel canvas)".to_owned(),
         "viewer:scene_read" => "viewer:scene_read (privacy-scoped scene context)".to_owned(),
         "viewer:input" => "viewer:input (plugin surface pointer and key input)".to_owned(),
+        "viewer:scenery" => {
+            "viewer:scenery (presets, camera views and picture effects on click)".to_owned()
+        }
         "viewer:morph" => {
             "viewer:morph (arrange the catalog into a picture you choose, and preview it)"
                 .to_owned()

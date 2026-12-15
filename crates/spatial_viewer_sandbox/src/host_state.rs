@@ -30,6 +30,7 @@ use crate::wit::spatial::viewer::{
     scene as wit_scene, surface as wit_surface, types as wit_types, ui as wit_ui,
 };
 use crate::wit_morph_access::spatial::viewer::morph as wit_morph;
+use crate::wit_scenery_access::spatial::viewer::scenery as wit_scenery;
 
 /// Maximum host imports allowed during one `on-event` frame slice.
 pub const MAX_HOST_CALLS_PER_FRAME: u32 = 1_024;
@@ -94,10 +95,11 @@ pub(crate) struct HostState {
     click_gesture_active: bool,
     action_dispatched_this_gesture: bool,
     camera_focus_used_this_gesture: bool,
-    morph_command_used_this_gesture: bool,
+    scene_command_used_this_gesture: bool,
 
     // Latest state of the viewer's morph (`viewer_morph` gated)
     morph_status: Arc<MorphStatus>,
+    pub(crate) scenery: crate::SceneryAvailability,
 
     // Cached scene sampling state (`viewer_scene_read` gated)
     sampled_points: Arc<[SampledPoint]>,
@@ -125,6 +127,7 @@ pub(crate) struct HostState {
     pending_backend_calls: Vec<BackendCall>,
     pending_camera_focus: Option<CameraFocusRequest>,
     pending_morph_commands: Vec<MorphCommand>,
+    pending_scenery_commands: Vec<crate::SceneryCommand>,
 
     last_toast_at: Option<Instant>,
     pending_toasts: Vec<ToastMessage>,
@@ -170,8 +173,9 @@ impl HostState {
             click_gesture_active: false,
             action_dispatched_this_gesture: false,
             camera_focus_used_this_gesture: false,
-            morph_command_used_this_gesture: false,
+            scene_command_used_this_gesture: false,
             morph_status: Arc::default(),
+            scenery: crate::SceneryAvailability::default(),
             sampled_points: Arc::from([]),
             sampled_scene_revision: 0,
             panel: None,
@@ -189,6 +193,7 @@ impl HostState {
             pending_backend_calls: Vec::new(),
             pending_camera_focus: None,
             pending_morph_commands: Vec::new(),
+            pending_scenery_commands: Vec::new(),
             last_toast_at: None,
             pending_toasts: Vec::new(),
             log_window_start: now,
@@ -217,7 +222,7 @@ impl HostState {
         self.click_gesture_active = false;
         self.action_dispatched_this_gesture = false;
         self.camera_focus_used_this_gesture = false;
-        self.morph_command_used_this_gesture = false;
+        self.scene_command_used_this_gesture = false;
         self.recorded_fault = None;
     }
 
@@ -231,7 +236,7 @@ impl HostState {
         self.click_gesture_active = false;
         self.action_dispatched_this_gesture = false;
         self.camera_focus_used_this_gesture = false;
-        self.morph_command_used_this_gesture = false;
+        self.scene_command_used_this_gesture = false;
         self.recorded_fault = None;
     }
 
@@ -350,7 +355,7 @@ impl HostState {
         self.click_gesture_active = false;
         self.action_dispatched_this_gesture = false;
         self.camera_focus_used_this_gesture = false;
-        self.morph_command_used_this_gesture = false;
+        self.scene_command_used_this_gesture = false;
 
         let perms = &self.spec.permissions;
         match event {
@@ -572,7 +577,7 @@ impl HostState {
         self.click_gesture_active = false;
         self.action_dispatched_this_gesture = false;
         self.camera_focus_used_this_gesture = false;
-        self.morph_command_used_this_gesture = false;
+        self.scene_command_used_this_gesture = false;
     }
 
     // -----------------------------------------------------------------------
@@ -1181,17 +1186,49 @@ impl HostState {
 
     pub fn morph_request(&mut self, command: MorphCommand) -> Result<(), String> {
         self.ensure_morph_permission()?;
+        self.consume_scene_click()?;
+        self.pending_morph_commands.push(command);
+        Ok(())
+    }
+
+    pub fn scenery_status(&self) -> Result<wit_scenery::Status, String> {
+        self.ensure_scenery_permission()?;
+        Ok(wit_scenery::Status {
+            enabled: self.scenery.enabled,
+            tools: self.scenery.tools,
+            water: self.scenery.water,
+            physics: self.scenery.physics,
+            can_return: self.scenery.can_return,
+            active_preset: self.scenery.active_preset,
+        })
+    }
+
+    pub fn scenery_request(&mut self, command: crate::SceneryCommand) -> Result<(), String> {
+        self.ensure_scenery_permission()?;
+        self.consume_scene_click()?;
+        self.pending_scenery_commands.push(command);
+        Ok(())
+    }
+
+    fn ensure_scenery_permission(&self) -> Result<(), String> {
+        self.spec
+            .permissions
+            .viewer_scenery
+            .then_some(())
+            .ok_or_else(|| "permission denied: viewer_scenery".to_owned())
+    }
+
+    fn consume_scene_click(&mut self) -> Result<(), String> {
         if !self.click_gesture_active {
             return Err(
-                "morph commands require an active user click gesture (ui-click, scene-prim-click, or paired surface-pointer-up)"
+                "scene commands require an active user click gesture (ui-click, scene-prim-click, or paired surface-pointer-up)"
                     .to_owned(),
             );
         }
-        if self.morph_command_used_this_gesture {
-            return Err("at most one morph command is permitted per user click".to_owned());
+        if self.scene_command_used_this_gesture {
+            return Err("at most one scene command is permitted per user click".to_owned());
         }
-        self.morph_command_used_this_gesture = true;
-        self.pending_morph_commands.push(command);
+        self.scene_command_used_this_gesture = true;
         Ok(())
     }
 
@@ -1257,6 +1294,7 @@ impl HostState {
             backend_calls: std::mem::take(&mut self.pending_backend_calls),
             camera_focus: self.pending_camera_focus.take(),
             morph_commands: std::mem::take(&mut self.pending_morph_commands),
+            scenery_commands: std::mem::take(&mut self.pending_scenery_commands),
             toasts: std::mem::take(&mut self.pending_toasts),
             logs: std::mem::take(&mut self.pending_logs),
         })
@@ -1745,6 +1783,30 @@ mod tests {
             ..ModulePermissions::default()
         };
         host
+    }
+
+    #[test]
+    fn scenery_is_permission_and_click_gated_and_cannot_reuse_a_morph_click() {
+        use crate::SceneryCommand::*;
+        let mut host = morph_host(true);
+        host.prepare_event(&PluginEvent::UiClick(1));
+        assert!(host.scenery_status().is_err());
+        assert!(host.scenery_request(Lagoon).is_err());
+        host.spec.permissions.viewer_scenery = true;
+        host.scenery.water = true;
+        assert!(host.scenery_status().unwrap().water);
+        host.prepare_event(&PluginEvent::FrameTick(0.1));
+        assert!(host.scenery_request(Lagoon).is_err());
+        host.prepare_event(&PluginEvent::UiClick(1));
+        host.scenery_request(Lagoon).unwrap();
+        assert!(host.scenery_request(Off).is_err());
+        assert!(host.morph_request(MorphCommand::Stop).is_err());
+        host.disarm_click_gesture();
+        assert!(host.scenery_request(Off).is_err());
+        let output = host.commit_frame().unwrap();
+        assert!(!output.is_noop());
+        assert_eq!(output.scenery_commands, vec![Lagoon]);
+        assert!(host.commit_frame().unwrap().scenery_commands.is_empty());
     }
 
     #[test]

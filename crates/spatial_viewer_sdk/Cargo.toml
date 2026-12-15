@@ -10,6 +10,8 @@ default = []
 json = ["dep:serde", "dep:serde_json"]
 # The `morph` interface, for modules whose manifest grants `viewer_morph`.
 morph = []
+# Preset and effect controls for modules granted viewer_scenery.
+scenery = []
 
 [dependencies]
 serde = { workspace = true, optional = true }

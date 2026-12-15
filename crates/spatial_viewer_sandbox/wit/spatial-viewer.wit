@@ -457,3 +457,46 @@ world plugin {
 world morph-access {
     import morph;
 }
+
+/// Quick controls for the viewer's native scenery. No filenames, catalog
+/// details, selection identifiers or renderer resources cross this interface.
+/// Requires viewer_scenery. A command consumes a click gesture.
+interface scenery {
+    enum preset {
+        lagoon,
+        sunset,
+        alpine,
+        midnight,
+    }
+    record status {
+        enabled: bool,
+        tools: bool,
+        water: bool,
+        physics: bool,
+        can-return: bool,
+        active-preset: option<preset>,
+    }
+    enum command {
+        settings,
+        off,
+        lagoon,
+        sunset,
+        alpine,
+        midnight,
+        ignite,
+        douse,
+        ripple,
+        toss,
+        restore,
+        horizon,
+        overlook,
+        return-view,
+    }
+    get-status: func() -> result<status, string>;
+    request: func(action: command) -> result<_, string>;
+}
+
+/// Optional import. Existing modules need no additional capabilities.
+world scenery-access {
+    import scenery;
+}

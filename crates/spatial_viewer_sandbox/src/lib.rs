@@ -44,6 +44,21 @@ pub mod wit_morph_access {
     });
 }
 
+/// Optional click-driven scenery API, independent of the base plugin world.
+#[allow(clippy::all)]
+pub mod wit_scenery_access {
+    wasmtime::component::bindgen!({
+        path: "wit/spatial-viewer.wit",
+        world: "scenery-access",
+        imports: { default: trappable },
+    });
+}
+
+pub use types::SceneryAvailability;
+pub use wit_scenery_access::spatial::viewer::scenery::{
+    Command as SceneryCommand, Preset as SceneryPreset,
+};
+
 pub use engine::{
     CompiledComponent, CompiledComponentCache, ModuleInstance, SandboxEngine, SandboxError,
     FRAME_EPOCH_MS, HOSTCALL_FUEL_PIXEL_BYTES, HOSTCALL_FUEL_STANDARD_BYTES, INIT_EPOCH_MS,

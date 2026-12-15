@@ -273,6 +273,7 @@ pub struct PluginPermissions {
     pub viewer_scene_read: bool,
     pub viewer_input: bool,
     pub viewer_morph: bool,
+    pub viewer_scenery: bool,
     pub viewer_dispatch_actions: Vec<String>,
     pub viewer_plugin_http: Vec<HttpRouteDecl>,
     pub viewport_events: bool,
@@ -319,6 +320,9 @@ impl PluginPermissions {
         }
         if self.viewer_morph {
             out.push("viewer:morph".to_owned());
+        }
+        if self.viewer_scenery {
+            out.push("viewer:scenery".to_owned());
         }
         for action_id in &self.viewer_dispatch_actions {
             out.push(format!("viewer:dispatch_action:{action_id}"));
@@ -1306,6 +1310,7 @@ viewer_pixel_buffer = true
 viewer_scene_read = true
 viewer_input = true
 viewer_morph = true
+viewer_scenery = true
 "#
         );
         let manifest = PluginManifest::parse_toml(&valid).unwrap();
@@ -1320,6 +1325,7 @@ viewer_morph = true
                 "viewer:pixel_buffer",
                 "viewer:scene_3d",
                 "viewer:scene_read",
+                "viewer:scenery",
                 "viewer:ui",
             ]
         );

@@ -26,6 +26,7 @@ use crate::wit::spatial::viewer::{
     scene as wit_scene, surface as wit_surface, types as wit_types, ui as wit_ui,
 };
 use crate::wit_morph_access::spatial::viewer::morph as wit_morph;
+use crate::wit_scenery_access::spatial::viewer::scenery as wit_scenery;
 
 /// Maximum Wasm call stack size per store (`512 KiB`).
 pub const MAX_WASM_STACK_BYTES: usize = 512 * 1024;
@@ -415,6 +416,10 @@ pub struct ModuleInstance {
 }
 
 impl ModuleInstance {
+    pub(crate) fn set_scenery(&mut self, status: crate::SceneryAvailability) {
+        self.store.data_mut().scenery = status;
+    }
+
     pub fn key(&self) -> &ModuleKey {
         self.store.data().key()
     }
@@ -868,6 +873,28 @@ fn build_zero_wasi_linker(engine: &Engine) -> Result<Linker<HostState>> {
         }
     }
 
+    // 6. spatial:viewer/scenery@1.0.0
+    {
+        let mut scenery = linker.instance("spatial:viewer/scenery@1.0.0")?;
+        scenery.func_wrap(
+            "get-status",
+            |mut caller: StoreContextMut<'_, HostState>,
+             (): ()|
+             -> Result<(Result<wit_scenery::Status, String>,)> {
+                meter_host_call(&mut caller, 0, 1, false)?;
+                Ok((caller.data().scenery_status(),))
+            },
+        )?;
+        scenery.func_wrap(
+            "request",
+            |mut caller: StoreContextMut<'_, HostState>,
+             (action,): (wit_scenery::Command,)|
+             -> Result<(Result<(), String>,)> {
+                meter_host_call(&mut caller, 4, 1, false)?;
+                Ok((caller.data_mut().scenery_request(action),))
+            },
+        )?;
+    }
     Ok(linker)
 }
 

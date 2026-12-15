@@ -1818,6 +1818,7 @@ pub fn all_viewer_permissions() -> ModulePermissions {
         viewer_scene_read: true,
         viewer_input: true,
         viewer_morph: true,
+        viewer_scenery: true,
         viewer_dispatch_actions: vec!["inspect".to_owned()],
         viewer_plugin_http: vec![HttpRouteDecl::new(
             "/catalog/summary",
