@@ -11,9 +11,9 @@
 //! `"Plugin · <alias>"` header bar with a host-owned collapse button, clamped
 //! to at most `420 × 600` logical pixels, anchored into one of three
 //! collision-free HUD slots (`RightColumn`, `LeftStack`, `Floating`), styled
-//! with [`HudTheme`] tokens guarded by WCAG contrast checks, and
-//! unconditionally hidden and input-suspended whenever a modal menu, context
-//! menu, or live OS window holds focus.
+//! with [`HudTheme`] tokens guarded by WCAG contrast checks. Panels remain
+//! visible behind the pause menu, which takes all input. Hiding the HUD,
+//! opening a context menu, or pointing at a live window hides the panels.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
@@ -26,7 +26,9 @@ use bevy::window::PrimaryWindow;
 use spatial_theme::{Gradient, Rgba, Theme};
 
 use crate::hud_chrome::READOUT_WIDTH;
-use crate::hud_frame::{hud_dock_rect, hud_gizmo_rect, hud_safe_frame, HUD_GAP, HUD_INSET};
+use crate::hud_frame::{
+    hud_dock_rect, hud_gizmo_rect, hud_safe_frame, pause_menu_captures_input, HUD_GAP, HUD_INSET,
+};
 use crate::hud_style::{
     chassis_drop_shadow, set_slider_fraction, ui_color, Chassis, DotMatrix, HudFonts,
     HudInteraction, HudKey, HudKeyLabel, HudTheme, HudToggle, TextRole,
@@ -1042,18 +1044,21 @@ pub fn spawn_plugin_hud_layer(parent: &mut ChildSpawnerCommands) {
         });
 }
 
-/// Returns `true` whenever plugin HUD rendering and input MUST be hidden and
-/// suspended unconditionally.
+/// Returns `true` when the HUD is hidden, a context menu is open, or the
+/// pointer is over a live window. The pause scrim just dims the panels.
+fn plugin_panels_hidden(capture: Option<&UiInputCapture>, hud: Option<&HudVisibility>) -> bool {
+    hud.is_some_and(|hud| hud.hidden)
+        || capture.is_some_and(|cap| cap.context_menu_open || cap.pointer_over_live_window)
+}
+
+/// Returns `true` when panels are hidden or the pause menu owns the input.
+/// Plugin input and 3D overlays stay suspended through the closing frame.
 pub fn plugin_hud_suspended(
     pause_menu: Option<&PauseMenuState>,
     capture: Option<&UiInputCapture>,
     hud: Option<&HudVisibility>,
 ) -> bool {
-    pause_menu.is_some_and(|menu| menu.paused)
-        || hud.is_some_and(|hud| hud.hidden)
-        || capture.is_some_and(|cap| {
-            cap.menu_open || cap.context_menu_open || cap.pointer_over_live_window
-        })
+    pause_menu_captures_input(pause_menu, capture) || plugin_panels_hidden(capture, hud)
 }
 
 /// Computes a safe `(left, top)` offset inside [`hud_safe_frame`] for a
@@ -1246,8 +1251,6 @@ pub struct PluginUiRuntimeState {
     /// Tracks which `(module_key, node_id)` currently displays the live typing
     /// caret so blur/submit immediately restores its resting text.
     displayed_text_owner: Option<(String, String)>,
-    /// Cached previous suspension flag so transitions cleanly reset focus once.
-    was_suspended: bool,
 }
 
 /// Registers Surface A retained plugin HUD resources and systems.
@@ -1453,9 +1456,7 @@ fn switch_keyboard_focus(
     });
 }
 
-/// Unconditionally hides [`PluginHudLayer`] and [`PluginRightColumnHost`] and
-/// clears plugin focus/presses whenever modals, hidden HUD, or live OS windows
-/// are active.
+/// Sync panel visibility and release focus and presses when input is suspended.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn sync_plugin_hud_visibility(
     pause_menu: Option<Res<PauseMenuState>>,
@@ -1467,6 +1468,7 @@ pub fn sync_plugin_hud_visibility(
     mut active_text: Option<ResMut<ActivePluginTextInput>>,
     mut keyboard_focus: Option<ResMut<PluginKeyboardFocus>>,
     mut events: ResMut<PluginUiEvents>,
+    mut interactions: Query<&mut Interaction, With<PluginSurfaceInteractive>>,
     mut layer_q: Query<
         &mut Node,
         (
@@ -1493,6 +1495,7 @@ pub fn sync_plugin_hud_visibility(
     >,
 ) {
     let suspended = plugin_hud_suspended(pause_menu.as_deref(), capture.as_deref(), hud.as_deref());
+    let visible = !plugin_panels_hidden(capture.as_deref(), hud.as_deref());
     let has_right_column_panel = surfaces
         .panels
         .values()
@@ -1500,26 +1503,31 @@ pub fn sync_plugin_hud_visibility(
     let has_right_host = !right_host_q.is_empty();
 
     for mut node in &mut layer_q {
-        set_field(&mut node, |n| &mut n.display, display_if(!suspended));
+        set_field(&mut node, |n| &mut n.display, display_if(visible));
     }
     for mut node in &mut right_host_q {
         set_field(
             &mut node,
             |n| &mut n.display,
-            display_if(!suspended && has_right_column_panel),
+            display_if(visible && has_right_column_panel),
         );
     }
     for mut node in &mut right_fallback_q {
         set_field(
             &mut node,
             |n| &mut n.display,
-            display_if(!suspended && !has_right_host && has_right_column_panel),
+            display_if(visible && !has_right_host && has_right_column_panel),
         );
     }
 
     if suspended {
         if let Some(cap) = capture.as_deref_mut() {
             cap.pointer_over_plugin_surface = false;
+        }
+        // Bevy keeps presses alive under a blocking overlay until release.
+        // Cancel them here so a held slider cannot resume its drag.
+        for mut interaction in &mut interactions {
+            interaction.set_if_neq(Interaction::None);
         }
         runtime.active_canvas_presses.clear();
         runtime.hovered_canvases.clear();
@@ -1555,7 +1563,6 @@ pub fn sync_plugin_hud_visibility(
             }
         }
     }
-    runtime.was_suspended = suspended;
 }
 
 #[derive(SystemParam)]
@@ -4146,6 +4153,10 @@ mod tests {
     use spatial_theme::ThemeRegistry;
 
     fn test_app() -> App {
+        test_app_with_right_column(true)
+    }
+
+    fn test_app_with_right_column(with_column: bool) -> App {
         let mut app = App::new();
         app.add_plugins(MinimalPlugins)
             .add_message::<MouseWheel>()
@@ -4169,7 +4180,9 @@ mod tests {
             .commands()
             .entity(root)
             .with_children(|parent| {
-                spawn_plugin_right_column_host(parent);
+                if with_column {
+                    spawn_plugin_right_column_host(parent);
+                }
                 spawn_plugin_hud_layer(parent);
             });
         app.world_mut().flush();
@@ -4504,59 +4517,99 @@ mod tests {
         );
     }
 
+    fn display_of<M: Component>(world: &mut World) -> Display {
+        let mut nodes = world.query_filtered::<&Node, With<M>>();
+        nodes.single(world).unwrap().display
+    }
+
     #[test]
-    fn modal_suspension_unconditionally_hides_layer_and_clears_focus() {
+    fn right_column_panel_loaded_while_paused_stays_visible_without_taking_input() {
+        for with_column in [true, false] {
+            let mut app = test_app_with_right_column(with_column);
+            app.add_systems(PreUpdate, crate::update_ui_input_capture);
+            let mut menu = app.world_mut().resource_mut::<PauseMenuState>();
+            menu.escape_pressed();
+            menu.open_plugins();
+            app.update();
+
+            let host_display = if with_column {
+                display_of::<PluginRightColumnHost>
+            } else {
+                display_of::<PluginRightColumnFallback>
+            };
+            assert_eq!(host_display(app.world_mut()), Display::None);
+            let images = Assets::<Image>::default();
+            app.world_mut()
+                .resource_mut::<PluginUiSurfaces>()
+                .upsert_panel(all_14_widgets_spec(images.reserve_handle()));
+            app.update();
+            assert_eq!(host_display(app.world_mut()), Display::Flex);
+
+            app.world_mut().resource_mut::<PauseMenuState>().resume();
+            app.update();
+            assert_eq!(host_display(app.world_mut()), Display::Flex);
+
+            let world = app.world_mut();
+            world.resource_mut::<PauseMenuState>().escape_pressed();
+            let mut buttons = world.query_filtered::<&mut Interaction, With<PluginButtonControl>>();
+            *buttons.single_mut(world).unwrap() = Interaction::Pressed;
+            app.update();
+            let world = app.world_mut();
+            assert_eq!(host_display(world), Display::Flex);
+            let capture = world.resource::<UiInputCapture>();
+            assert!(!capture.pointer_over_plugin_surface);
+            assert!(world.resource_mut::<PluginUiEvents>().drain().is_empty());
+        }
+    }
+
+    #[test]
+    fn suspension_clears_focus_even_when_panels_stay_visible() {
         let mut app = test_app();
         let images = Assets::<Image>::default();
         app.world_mut()
             .resource_mut::<PluginUiSurfaces>()
             .upsert_panel(all_14_widgets_spec(images.reserve_handle()));
-        app.world_mut().resource_mut::<PluginKeyboardFocus>().holder =
-            Some("minimap::radar".to_owned());
-        app.world_mut()
-            .resource_mut::<TextEntry>()
-            .begin(TextEntryTarget::PluginSurface, "abc");
-        app.world_mut().resource_mut::<ActivePluginTextInput>().0 =
-            Some(("minimap::radar".to_owned(), "inp-1".to_owned()));
-        app.update();
+        let check = |app: &mut App, expected| {
+            let world = app.world_mut();
+            world.resource_mut::<PluginKeyboardFocus>().holder = Some("minimap::radar".to_owned());
+            world
+                .resource_mut::<TextEntry>()
+                .begin(TextEntryTarget::PluginSurface, "abc");
+            world.resource_mut::<ActivePluginTextInput>().0 =
+                Some(("minimap::radar".to_owned(), "inp-1".to_owned()));
+            app.update();
+            let world = app.world_mut();
+            assert_eq!(display_of::<PluginHudLayer>(world), expected);
+            assert_eq!(display_of::<PluginRightColumnHost>(world), expected);
+            assert_eq!(world.resource::<PluginKeyboardFocus>().holder, None);
+            assert!(!world.resource::<TextEntry>().is_active());
+            assert_eq!(world.resource::<ActivePluginTextInput>().0, None);
 
-        let layer_display = |world: &mut World| {
-            let mut q = world.query_filtered::<&Node, With<PluginHudLayer>>();
-            q.single(world).unwrap().display
+            world.resource_mut::<PauseMenuState>().resume();
+            app.insert_resource(UiInputCapture::default())
+                .insert_resource(HudVisibility::default());
+            app.update();
+            let world = app.world_mut();
+            assert_eq!(display_of::<PluginHudLayer>(world), Display::Flex);
+            assert_eq!(display_of::<PluginRightColumnHost>(world), Display::Flex);
         };
-        assert_eq!(layer_display(app.world_mut()), Display::Flex);
 
-        for case in 0..4 {
-            // Reset normal state.
-            app.world_mut().resource_mut::<PauseMenuState>().paused = false;
-            *app.world_mut().resource_mut::<UiInputCapture>() = UiInputCapture::default();
-            app.update();
-            assert_eq!(layer_display(app.world_mut()), Display::Flex);
-
-            match case {
-                0 => app.world_mut().resource_mut::<PauseMenuState>().paused = true,
-                1 => app.world_mut().resource_mut::<UiInputCapture>().menu_open = true,
-                2 => {
-                    app.world_mut()
-                        .resource_mut::<UiInputCapture>()
-                        .context_menu_open = true
-                }
-                _ => {
-                    app.world_mut()
-                        .resource_mut::<UiInputCapture>()
-                        .pointer_over_live_window = true
-                }
-            }
-            app.update();
-            assert_eq!(
-                layer_display(app.world_mut()),
-                Display::None,
-                "modal suspension case {case} must hide PluginHudLayer"
-            );
-            assert_eq!(app.world().resource::<PluginKeyboardFocus>().holder, None);
-            assert!(!app.world().resource::<TextEntry>().is_active());
-            assert_eq!(app.world().resource::<ActivePluginTextInput>().0, None);
-        }
+        // Pause state and the input snapshot differ on the opening and closing frames.
+        app.world_mut().resource_mut::<PauseMenuState>().paused = true;
+        check(&mut app, Display::Flex);
+        app.world_mut().resource_mut::<UiInputCapture>().menu_open = true;
+        check(&mut app, Display::Flex);
+        app.world_mut()
+            .resource_mut::<UiInputCapture>()
+            .context_menu_open = true;
+        check(&mut app, Display::None);
+        app.world_mut()
+            .resource_mut::<UiInputCapture>()
+            .pointer_over_live_window = true;
+        check(&mut app, Display::None);
+        app.world_mut().resource_mut::<HudVisibility>().hidden = true;
+        app.world_mut().resource_mut::<PauseMenuState>().paused = true;
+        check(&mut app, Display::None);
     }
 
     #[test]
@@ -4643,6 +4696,24 @@ mod tests {
             node_id: "sld-1".to_owned(),
             value: 4.0,
         }));
+
+        // Moving the pointer during pause must not resume a held drag.
+        let world = app.world_mut();
+        crate::input_bindings::test_ui_pointer_clear(world);
+        world.resource_mut::<PauseMenuState>().toggle_controls();
+        app.update();
+        let world = app.world_mut();
+        world.resource_mut::<PluginUiEvents>().drain();
+        world
+            .get_mut::<RelativeCursorPosition>(sld_track)
+            .unwrap()
+            .normalized = Some(Vec2::ZERO);
+        world.resource_mut::<PauseMenuState>().toggle_controls();
+        app.update();
+        let world = app.world_mut();
+        let events = world.resource_mut::<PluginUiEvents>().drain();
+        assert!(events.is_empty(), "drag restarted after pause: {events:?}");
+        assert_eq!(world.resource::<PluginKeyboardFocus>().holder, None);
     }
 
     #[test]
@@ -5233,10 +5304,11 @@ mod tests {
             Some("minimap::radar".to_owned());
         app.world_mut().resource_mut::<HudVisibility>().hidden = true;
         app.update();
-        let mut layer_q = app
-            .world_mut()
-            .query_filtered::<&Node, With<PluginHudLayer>>();
-        assert_eq!(layer_q.single(app.world()).unwrap().display, Display::None);
+        assert_eq!(display_of::<PluginHudLayer>(app.world_mut()), Display::None);
+        assert_eq!(
+            display_of::<PluginRightColumnHost>(app.world_mut()),
+            Display::None
+        );
         assert_eq!(app.world().resource::<PluginKeyboardFocus>().holder, None);
         assert!(
             !app.world()

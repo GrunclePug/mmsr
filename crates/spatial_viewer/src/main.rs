@@ -947,7 +947,6 @@ fn main() -> Result<()> {
                         handle_animation_buttons,
                         handle_experimental_buttons,
                         scroll_experimental_screen,
-                        fit_hud_right_column,
                     )
                         .chain(),
                     // Typing reaches the URL draft before the buttons read it.
@@ -1007,6 +1006,8 @@ fn main() -> Result<()> {
             (
                 (
                     toggle_pause_menu,
+                    // A wheel event can arrive with the pause shortcut.
+                    fit_hud_right_column,
                     toggle_hud,
                     manage_right_drag_cursor,
                     show_look_crosshair,
