@@ -257,16 +257,15 @@ pub(crate) fn fly_camera_to_fit(
     let eased = 1.0 - (1.0 - progress).powi(3);
     transform.translation = active.from.lerp(active.to, eased);
     if let Some((from, to)) = active.turn {
-        transform.rotation = from.slerp(to, eased);
+        let rotation = from.slerp(to, eased);
+        // Mouse look runs before the next flight tick. An interrupted turn
+        // must resume at the orientation already on screen.
+        let (yaw, pitch) = yaw_pitch_from_rotation(rotation);
+        fly_camera.yaw = yaw;
+        fly_camera.pitch = pitch;
+        transform.rotation = fly_camera_rotation(yaw, pitch);
     }
     if progress >= 1.0 {
-        if active.turn.is_some() {
-            // Looking around continues from where the flight turned to.
-            let (yaw, pitch) = yaw_pitch_from_rotation(transform.rotation);
-            fly_camera.yaw = yaw;
-            fly_camera.pitch = pitch;
-            transform.rotation = fly_camera_rotation(yaw, pitch);
-        }
         flight.flight = None;
     }
 }
@@ -319,6 +318,53 @@ impl CameraFlight {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interrupting_a_turn_resumes_look_from_the_displayed_pose() {
+        use spatial_viewer_ui::{ControlBindings, ControlInputState, TypingFocus};
+
+        let mut clock = Time::<Real>::default();
+        clock.advance_by(std::time::Duration::from_millis(70));
+        let mut app = App::new();
+        app.insert_resource(clock)
+            .init_resource::<AnimationSettings>()
+            .init_resource::<ControlBindings>()
+            .init_resource::<ControlInputState>()
+            .init_resource::<TypingFocus>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<CameraFlight>()
+            .add_systems(Update, fly_camera_to_fit);
+        let camera = app
+            .world_mut()
+            .spawn((
+                Transform::IDENTITY,
+                FlyCamera {
+                    yaw: 0.,
+                    pitch: 0.,
+                    sensitivity: 0.002,
+                    velocity: Vec3::ZERO,
+                    velocity_response: 6.5,
+                },
+            ))
+            .id();
+        fly_to_pose(
+            &mut app.world_mut().resource_mut::<CameraFlight>(),
+            &Transform::IDENTITY,
+            Vec3::X,
+            fly_camera_rotation(1.5, -0.25),
+        );
+        app.update();
+        assert!(app.world().resource::<CameraFlight>().is_active());
+        let shown = app.world().get::<Transform>(camera).unwrap();
+        let input = app.world().get::<FlyCamera>(camera).unwrap();
+        let resumed = fly_camera_rotation(input.yaw, input.pitch);
+        assert!(shown.forward().dot(resumed * Vec3::NEG_Z) > 0.99999);
+        assert!(
+            shown.up().dot(resumed * Vec3::Y) > 0.99999,
+            "horizon rolls when look resumes"
+        );
+    }
 
     #[test]
     fn a_square_facing_the_camera_fills_the_narrower_side() {
