@@ -1900,6 +1900,16 @@ impl Daemon {
         result
     }
 
+    /// Look up an ordinary search prompt without opening a connection or
+    /// running inference. A new connection invalidates the query cache.
+    pub fn cached_query(&self, scope: &Scope<'_>, prompt: &str) -> Result<Option<Arc<Vector>>> {
+        let query = lock_cancellable(&self.query, || scope.check())?;
+        Ok(query
+            .cache
+            .get(&(String::new(), prompt.to_owned()))
+            .cloned())
+    }
+
     pub fn text(
         &self,
         ctx: &PluginContext,

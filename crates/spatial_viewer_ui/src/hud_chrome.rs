@@ -282,15 +282,35 @@ type InkShapeQuery<'w, 's> = Query<
     (Without<Text>, Without<ImageNode>),
 >;
 
+type ChangedCapIconsQuery<'w, 's> =
+    Query<'w, 's, (), (With<CapIcon>, Or<(Added<CapIcon>, Changed<ChildOf>)>)>;
+
+#[allow(clippy::too_many_arguments)]
 fn style_ink(
     theme: Res<HudTheme>,
     fonts: Res<HudFonts>,
+    changed_ink: Query<(), Changed<HudInk>>,
+    changed_caps: Query<(), Changed<CapButton>>,
+    changed_cap_icons: ChangedCapIconsQuery,
+    mut initialized: Local<bool>,
     caps: Query<Ref<CapButton>>,
     mut text: Query<(Ref<HudInk>, &mut TextFont, &mut TextColor)>,
     mut shapes: InkShapeQuery,
     mut icons: Query<(Ref<HudInk>, &mut ImageNode), Without<CapIcon>>,
     mut cap_icons: Query<(&ChildOf, &mut ImageNode), With<CapIcon>>,
 ) {
+    if *initialized
+        && !theme.is_changed()
+        && !fonts.is_changed()
+        && changed_ink.is_empty()
+        && changed_caps.is_empty()
+        && changed_cap_icons.is_empty()
+    {
+        return;
+    }
+    let first_run = !*initialized;
+    *initialized = true;
+
     let color = |spec: &HudInk| {
         ui_color(match spec.source {
             Ink::Label(ink) => ink.color(&theme),
@@ -298,7 +318,7 @@ fn style_ink(
         })
     };
     for (spec, mut font, mut ink) in &mut text {
-        if spec.is_changed() || theme.is_changed() || fonts.is_changed() {
+        if first_run || spec.is_changed() || theme.is_changed() || fonts.is_changed() {
             let mut next_font = fonts.text_font(&theme, spec.role);
             if matches!(spec.source, Ink::Readout) {
                 next_font.font = fonts.family_or_default(theme.typography.display_family);
@@ -308,12 +328,12 @@ fn style_ink(
         }
     }
     for (spec, mut ink) in &mut shapes {
-        if spec.is_changed() || theme.is_changed() {
+        if first_run || spec.is_changed() || theme.is_changed() {
             ink.set_if_neq(BackgroundColor(color(&spec)));
         }
     }
     for (spec, mut image) in &mut icons {
-        if spec.is_changed() || theme.is_changed() {
+        if first_run || spec.is_changed() || theme.is_changed() {
             let next = color(&spec);
             if image.color != next {
                 image.color = next;
@@ -326,6 +346,9 @@ fn style_ink(
         let Ok(cap) = caps.get(parent.parent()) else {
             continue;
         };
+        if !first_run && !theme.is_changed() && !cap.is_changed() && changed_cap_icons.is_empty() {
+            continue;
+        }
         let next = if cap.disabled { disabled } else { primary };
         if image.color != next {
             image.color = next;
@@ -337,8 +360,18 @@ fn sync_expand_arrows(
     control_panel: Option<Res<ControlPanelState>>,
     navigation: Option<Res<NavigationSettings>>,
     debug: Option<Res<DebugSettings>>,
+    added: Query<(), Added<ExpandArrowTarget>>,
+    mut initialized: Local<bool>,
     mut arrows: Query<(&ExpandArrowTarget, &mut ExpandArrow)>,
 ) {
+    let any_changed = control_panel.as_ref().is_some_and(|r| r.is_changed())
+        || navigation.as_ref().is_some_and(|r| r.is_changed())
+        || debug.as_ref().is_some_and(|r| r.is_changed());
+    if *initialized && !any_changed && added.is_empty() {
+        return;
+    }
+    *initialized = true;
+
     for (target, mut arrow) in &mut arrows {
         let expanded = match target {
             ExpandArrowTarget::ControlPanel => control_panel
@@ -379,13 +412,24 @@ fn ease_out_cubic(t: f32) -> f32 {
     1.0 - inv * inv * inv
 }
 
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn animate_expand_arrows(
     time: Option<Res<Time>>,
     theme: Option<Res<HudTheme>>,
     parents: Query<&ChildOf>,
+    changed_parents: Query<(), Changed<ChildOf>>,
+    mut removed_parents: RemovedComponents<ChildOf>,
     interactions: Query<&Interaction, With<Button>>,
+    changed_interactions: Query<(), (With<Button>, Changed<Interaction>)>,
+    mut initialized: Local<bool>,
     mut arrows: Query<(Entity, &mut ExpandArrow, &mut UiTransform, &mut ImageNode)>,
 ) {
+    let first_run = !*initialized;
+    *initialized = true;
+    let theme_changed = theme.as_ref().is_some_and(|theme| theme.is_changed());
+    let interactions_changed = !changed_interactions.is_empty();
+    let parents_changed = !changed_parents.is_empty() || removed_parents.read().count() > 0;
+
     let dt = time.as_deref().map_or(0.0, Time::delta_secs);
     let step = if dt > 0.0 {
         dt / EXPAND_ARROW_DURATION_SECS
@@ -401,6 +445,16 @@ fn animate_expand_arrows(
     );
     for (entity, mut arrow, mut transform, mut image) in &mut arrows {
         let target = if arrow.expanded { 1.0 } else { 0.0 };
+        let animating = arrow.progress != target;
+        let stale = first_run
+            || animating
+            || arrow.is_changed()
+            || theme_changed
+            || interactions_changed
+            || parents_changed;
+        if !stale {
+            continue;
+        }
         if step > 0.0 {
             if arrow.progress < target {
                 arrow.progress = (arrow.progress + step).min(target);
@@ -430,7 +484,7 @@ fn animate_expand_arrows(
 }
 
 #[derive(Component)]
-enum Readout {
+pub(crate) enum Readout {
     Speed,
     Fps,
 }
@@ -479,20 +533,44 @@ pub(crate) fn spawn_cruise_readout(parent: &mut ChildSpawnerCommands) {
         .with_children(|face| spawn_cap_icon(face, HudIcon::Performance, 15.0));
 }
 
+const FPS_READOUT_INTERVAL_SECS: f64 = 0.2;
+
+#[allow(clippy::too_many_arguments)]
 fn sync_readout(
     navigation: Res<NavigationSettings>,
     performance: Res<PerformanceMetrics>,
+    time: Option<Res<Time<Real>>>,
+    mut last_fps_update_secs: Local<Option<f64>>,
     mut text: Query<(&Readout, &mut Text)>,
     mut matrices: Query<&mut DotMatrix, With<CruiseMeter>>,
     mut perf_cap: Query<(&ViewerUiButton, &mut CapButton), Without<DockCap>>,
 ) {
+    let now_secs = time.as_deref().map(Time::elapsed_secs_f64);
+    let fps_due = match (now_secs, *last_fps_update_secs) {
+        (None, _) => true,
+        (Some(_), None) => true,
+        (Some(now), Some(last)) => now - last >= FPS_READOUT_INTERVAL_SECS || now < last,
+    };
+    let mut updated_fps = false;
     for (kind, mut shown) in &mut text {
-        let next = match kind {
-            Readout::Speed => format!("{:.1}", navigation.status.effective_speed),
-            Readout::Fps => format!("{:.0}", performance.fps),
-        };
-        if shown.0 != next {
-            shown.0 = next;
+        match kind {
+            Readout::Speed => {
+                crate::set_text_if_neq(
+                    &mut shown,
+                    format!("{:.1}", navigation.status.effective_speed),
+                );
+            }
+            Readout::Fps => {
+                if fps_due || shown.0.is_empty() {
+                    crate::set_text_if_neq(&mut shown, format!("{:.0}", performance.fps));
+                    updated_fps = true;
+                }
+            }
+        }
+    }
+    if updated_fps {
+        if let Some(now) = now_secs {
+            *last_fps_update_secs = Some(now);
         }
     }
     for (button, mut cap) in &mut perf_cap {
@@ -509,7 +587,7 @@ fn sync_readout(
 }
 
 #[derive(Component)]
-struct CruiseMeter;
+pub(crate) struct CruiseMeter;
 
 #[derive(Component)]
 struct Dock;

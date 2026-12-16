@@ -1147,17 +1147,21 @@ pub fn format_tile_dims(
 
 /// Formats tile Line 2 (`Match 92%` / `+17.5 vs seed`, or short form `< 170 px`, §8.2).
 pub fn format_tile_match(match_score: f64, delta_raw: f64, cell_width: f32) -> (String, String) {
+    let (pct, delta) = format_match_score(match_score, delta_raw);
+    if cell_width < 170.0 {
+        (pct, delta)
+    } else {
+        (format!("Match {pct}"), format!("{delta} vs seed"))
+    }
+}
+
+/// The match score and its change from the seed in the units every Review
+/// surface shows: `92%` and `+17.5` (percentage points, signed).
+pub fn format_match_score(match_score: f64, delta_raw: f64) -> (String, String) {
     let pct = (match_score * 100.0).round() as i64;
     let delta_pp = delta_raw * 100.0;
     let sign = if delta_pp < 0.0 { "\u{2212}" } else { "+" };
-    if cell_width < 170.0 {
-        (format!("{pct}%"), format!("{sign}{:.1}", delta_pp.abs()))
-    } else {
-        (
-            format!("Match {pct}%"),
-            format!("{sign}{:.1} vs seed", delta_pp.abs()),
-        )
-    }
+    (format!("{pct}%"), format!("{sign}{:.1}", delta_pp.abs()))
 }
 
 /// Chooses the thumbnail bucket (`256`, `384`, `448`) for a cell width in

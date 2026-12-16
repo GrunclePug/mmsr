@@ -55,8 +55,10 @@ use crate::image_loading::{
     BillboardPoint, ImageLoadingState, MediaBillboard, PreparedPendingIndex,
 };
 use crate::manual_spacing::{ImagePointIndex, SelectionHighlights, SelectionState};
+use crate::mid_tile_loader::MidTileLoader;
 use crate::point_cloud::{
-    PointCloud, PointCloudLayout, PointCloudMaterial, PointCloudPoint, ViewBounds,
+    PointCloud, PointCloudLayout, PointCloudMaterial, PointCloudPoint, PointCloudRenderBridge,
+    ViewBounds,
 };
 use crate::scores::scored_point_color;
 use crate::session_stream::SessionStreamTask;
@@ -624,40 +626,31 @@ impl SceneReloadQueries<'_, '_> {
             let drawn = &mut scene.image_points[slot];
             let previous = drawn.clone();
             drawn.update_projection_metadata(point);
-            let visual_changed = previous.display_face_path != drawn.display_face_path
-                || previous.media_rev != drawn.media_rev
-                || previous.tile != drawn.tile
-                || previous.status != drawn.status
-                || previous.is_video != drawn.is_video;
-            if visual_changed {
-                if let Some(atlas) = assets.base_atlas.as_deref_mut() {
-                    atlas.invalidate_tile(id, drawn, Some(&mut self.base_chunk_vis));
-                }
-                if let Some(loader) = assets.base_loader.as_deref_mut() {
-                    loader.enqueue_revised(drawn, Some(&self.video_still_times));
-                }
-                if loading.loaded_entity(id).is_none() {
-                    cloud.set_point_visible(id, true);
-                }
-            }
-            if let Some(retired) = loading.patch_point_metadata(&previous, drawn) {
-                retired
-                    .surface_assets
-                    .remove(&mut assets.images, &mut assets.materials);
-                commands.entity(retired.entity).despawn();
-                if let Some(atlas) = assets.base_atlas.as_deref_mut() {
-                    atlas.set_hidden_by_hero(id, false);
-                }
-                let has_base = assets
-                    .base_atlas
-                    .as_deref()
-                    .is_some_and(|atlas| atlas.has_tile(id));
-                if !has_base {
-                    cloud.set_point_visible(id, true);
-                }
-            } else if let Some(entity) = loading.loaded_entity(id) {
-                if let Ok((_, mut billboard, ..)) = self.billboard_motion.get_mut(entity) {
-                    loading.sync_resident_billboard_metadata(&mut billboard, drawn);
+            let atlas_pipeline_ready = assets
+                .hero_readiness
+                .as_deref()
+                .is_none_or(crate::image_loading::HeroSurfaceReadinessBridge::atlas_pipeline_ready);
+            let retired = patch_billboard_point_stores(
+                commands,
+                &previous,
+                drawn,
+                loading,
+                cloud,
+                &mut assets.images,
+                &mut assets.materials,
+                assets.base_atlas.as_deref_mut(),
+                assets.base_loader.as_deref_mut(),
+                assets.mid_loader.as_deref_mut(),
+                Some(&mut self.base_chunk_vis),
+                Some(&self.video_still_times),
+                atlas_pipeline_ready,
+                &mut assets.tiers,
+            );
+            if !retired {
+                if let Some(entity) = loading.loaded_entity(id) {
+                    if let Ok((_, mut billboard, ..)) = self.billboard_motion.get_mut(entity) {
+                        loading.sync_resident_billboard_metadata(&mut billboard, drawn);
+                    }
                 }
             }
             if previous.is_decodable() != drawn.is_decodable() {
@@ -672,6 +665,220 @@ impl SceneReloadQueries<'_, '_> {
     }
 }
 
+/// Applies one in-place metadata patch across `BaseBillboardAtlas`,
+/// `BaseTileLoader`, `ImageLoadingState`, `PointCloud`, and
+/// `BillboardTierStore` while preserving the point's displayed position
+/// (e.g. during a settled morph). Returns `true` if a resident Hero billboard
+/// was retired and despawned.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn patch_billboard_point_stores(
+    commands: &mut Commands,
+    previous: &BillboardPoint,
+    drawn: &BillboardPoint,
+    loading: &mut ImageLoadingState,
+    cloud: &mut PointCloud,
+    images: &mut Assets<Image>,
+    materials: &mut Assets<StandardMaterial>,
+    mut base_atlas: Option<&mut BaseBillboardAtlas>,
+    base_loader: Option<&mut BaseTileLoader>,
+    mid_loader: Option<&mut MidTileLoader>,
+    base_chunk_vis: Option<&mut Query<&mut Visibility, With<BaseAtlasChunkEntity>>>,
+    video_still_times: Option<&crate::video_controls::OptionalVideoStillTimes>,
+    atlas_pipeline_ready: bool,
+    tiers: &mut crate::tier_classifier::BillboardTierStore,
+) -> bool {
+    let id = drawn.image_id;
+    // Resolve the displayed position before patching either store so a
+    // nonresident Hero that previously failed (and therefore has no
+    // `loading.place_of`) retries at the settled morph's displayed position
+    // instead of reverting to its catalog layout position.
+    let mut drawn_at_display = drawn.clone();
+    if let Some(place) = loading.place_of(id).or_else(|| tiers.position_of(id)) {
+        drawn_at_display.position = place;
+    }
+    if previous.score.is_none() != drawn.score.is_none() {
+        if let Some(atlas) = base_atlas.as_deref_mut() {
+            atlas.set_score_dimmed(id, drawn.score.is_none());
+        }
+    }
+    let visual_changed = previous.display_face_path != drawn.display_face_path
+        || previous.media_rev != drawn.media_rev
+        || previous.tile != drawn.tile
+        || previous.status != drawn.status
+        || previous.is_video != drawn.is_video;
+    if !drawn_at_display.is_decodable() {
+        if let Some(loader) = base_loader {
+            loader.remove_point(id, tiers);
+        }
+        if let Some(loader) = mid_loader {
+            loader.remove_point(id, tiers);
+        }
+        if let Some(atlas) = base_atlas.as_deref_mut() {
+            atlas.invalidate_tile(id, &drawn_at_display, base_chunk_vis, tiers);
+        }
+        if loading.loaded_entity(id).is_none() {
+            cloud.set_point_visible(id, true);
+        }
+    } else if visual_changed {
+        if let Some(atlas) = base_atlas.as_deref_mut() {
+            atlas.invalidate_tile(id, &drawn_at_display, base_chunk_vis, tiers);
+        }
+        if let Some(loader) = base_loader {
+            loader.enqueue_revised(&drawn_at_display, video_still_times, tiers);
+        }
+        if let Some(loader) = mid_loader {
+            loader.enqueue_revised(&drawn_at_display, video_still_times, tiers);
+        }
+        if loading.loaded_entity(id).is_none() {
+            cloud.set_point_visible(id, true);
+        }
+    }
+    let retired = if let Some(retired) = loading.patch_point_metadata(previous, &drawn_at_display) {
+        retired.surface_assets.remove(images, materials);
+        commands.entity(retired.entity).despawn();
+        if let Some(atlas) = base_atlas.as_deref_mut() {
+            atlas.set_hidden_by_hero(id, false);
+        }
+        let has_drawable_atlas = atlas_pipeline_ready
+            && base_atlas
+                .as_deref()
+                .is_some_and(|atlas| atlas.is_active() && atlas.has_any_tile(id));
+        if !has_drawable_atlas {
+            cloud.set_point_visible(id, true);
+        }
+        true
+    } else {
+        false
+    };
+    tiers.patch_point(
+        &drawn_at_display,
+        loading.any_scored(),
+        loading.point_texture_bytes(&drawn_at_display),
+        visual_changed,
+    );
+    loading.sync_hero_bits_for_id(id, tiers);
+    retired
+}
+
+/// Executes the shared 5-step derivation rebuild contract after
+/// `ImageLoadingState` (`update_points` / `reset_with_pending`) has reconciled
+/// Hero ownership:
+/// 2. Rebuilds `BillboardTierStore` cleanly with ALL state bits zeroed.
+/// 3. Rebuilds `BaseBillboardAtlas` (deriving `ST_RESIDENT_BASE` and
+///    `ST_RESIDENT_MID` only for kept tiles, hiding Hero tiles, and hiding
+///    point-cloud markers for preserved Base/Mid tiles once atlas pipelines are
+///    ready).
+/// 4. Resets or cancels `BaseTileLoader` (deriving `ST_CACHED_BASE`) and
+///    `MidTileLoader`.
+/// 5. Derives all Hero residency/work/failure/revision bits and actual
+///    resident bytes via `ImageLoadingState::sync_hero_bits`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sync_billboard_tier_stores_for_points(
+    commands: &mut Commands,
+    image_points: &[BillboardPoint],
+    world_size: f32,
+    image_concurrency: usize,
+    preserve_tiles: bool,
+    begin_new_session: bool,
+    atlas_pipeline_ready: bool,
+    loading_state: &ImageLoadingState,
+    mut cloud: Option<&mut PointCloud>,
+    meshes: Option<&mut Assets<Mesh>>,
+    images: &Assets<Image>,
+    base_atlas: Option<&mut BaseBillboardAtlas>,
+    base_bridge: Option<&mut BaseAtlasRenderBridge>,
+    base_materials: Option<&mut Assets<BaseBillboardMaterial>>,
+    storage_buffers: Option<&Assets<ShaderStorageBuffer>>,
+    base_loader: Option<&mut BaseTileLoader>,
+    mid_loader: Option<&mut MidTileLoader>,
+    video_still_times: Option<&crate::video_controls::OptionalVideoStillTimes>,
+    tiers: &mut crate::tier_classifier::BillboardTierStore,
+) {
+    tiers.rebuild_for_points(image_points, loading_state.any_scored(), |point| {
+        loading_state.point_texture_bytes(point)
+    });
+    let hero_side_cap = loading_state.effective_hero_side_cap();
+    if let (Some(atlas), Some(bridge), Some(base_mats), Some(meshes), Some(storage_buffers)) = (
+        base_atlas,
+        base_bridge,
+        base_materials,
+        meshes,
+        storage_buffers,
+    ) {
+        if atlas.is_active() {
+            atlas.set_pipeline_ready_flag(atlas_pipeline_ready);
+            atlas.rebuild_for_points_with_cap(
+                commands,
+                meshes,
+                images,
+                storage_buffers,
+                base_mats,
+                bridge,
+                image_points,
+                world_size,
+                loading_state.total_texture_budget_bytes(),
+                hero_side_cap,
+                preserve_tiles,
+                tiers,
+            );
+            if preserve_tiles {
+                for point in image_points {
+                    if loading_state.is_drawable(point.image_id) {
+                        atlas.set_hidden_by_hero(point.image_id, true);
+                    } else if atlas_pipeline_ready && atlas.has_any_tile(point.image_id) {
+                        if let Some(cloud) = cloud.as_deref_mut() {
+                            cloud.set_point_visible(point.image_id, false);
+                        }
+                    }
+                }
+            }
+            if let Some(loader) = base_loader {
+                let _ = loader.reset_for_points(
+                    image_points,
+                    video_still_times,
+                    atlas,
+                    image_concurrency,
+                    begin_new_session,
+                    loading_state.uploads_paused(),
+                    tiers,
+                );
+            }
+            if let Some(loader) = mid_loader {
+                loader.reset_for_points(image_points, video_still_times, atlas, tiers);
+            }
+        } else {
+            atlas.rebuild_for_points_with_cap(
+                commands,
+                meshes,
+                images,
+                storage_buffers,
+                base_mats,
+                bridge,
+                image_points,
+                world_size,
+                loading_state.total_texture_budget_bytes(),
+                hero_side_cap,
+                false,
+                tiers,
+            );
+            if let Some(loader) = base_loader {
+                loader.cancel_all(tiers);
+            }
+            if let Some(loader) = mid_loader {
+                loader.cancel_all(tiers);
+            }
+        }
+    } else {
+        if let Some(loader) = base_loader {
+            loader.cancel_all(tiers);
+        }
+        if let Some(loader) = mid_loader {
+            loader.cancel_all(tiers);
+        }
+    }
+    loading_state.sync_hero_bits(tiers);
+}
+
 /// Asset stores a scene reload writes to; bundled so
 /// `poll_catalog_load_task` stays within Bevy's supported system-function
 /// parameter arity.
@@ -680,12 +887,16 @@ pub(crate) struct SceneReloadAssets<'w> {
     pub(crate) meshes: ResMut<'w, Assets<Mesh>>,
     pub(crate) materials: ResMut<'w, Assets<StandardMaterial>>,
     pub(crate) point_cloud_materials: ResMut<'w, Assets<PointCloudMaterial>>,
+    pub(crate) point_cloud_bridge: ResMut<'w, PointCloudRenderBridge>,
     pub(crate) images: ResMut<'w, Assets<Image>>,
     pub(crate) base_atlas: Option<ResMut<'w, BaseBillboardAtlas>>,
     pub(crate) base_bridge: Option<ResMut<'w, BaseAtlasRenderBridge>>,
     pub(crate) base_loader: Option<ResMut<'w, BaseTileLoader>>,
+    pub(crate) mid_loader: Option<ResMut<'w, MidTileLoader>>,
+    pub(crate) hero_readiness: Option<Res<'w, crate::image_loading::HeroSurfaceReadinessBridge>>,
+    pub(crate) tiers: ResMut<'w, crate::tier_classifier::BillboardTierStore>,
     pub(crate) base_materials: Option<ResMut<'w, Assets<BaseBillboardMaterial>>>,
-    pub(crate) storage_buffers: Option<Res<'w, Assets<ShaderStorageBuffer>>>,
+    pub(crate) storage_buffers: Res<'w, Assets<ShaderStorageBuffer>>,
 }
 
 pub(crate) fn point_cloud_points(image_points: &[BillboardPoint]) -> Vec<PointCloudPoint> {
@@ -1161,6 +1372,17 @@ pub(crate) fn effective_streamed_position(
     }
 }
 
+/// Whether `point` produces a decodable [`BillboardPoint`] (matching
+/// [`BillboardPoint::is_decodable`] identically so decodability flips never
+/// take the metadata-only fast path and drift `BaseBillboardAtlas` from
+/// `BillboardTierStore`).
+pub(crate) fn projection_point_is_decodable(point: &ProjectionPoint) -> bool {
+    point.media_type != "query"
+        && (crate::kind_tile::needs_tile(point)
+            || (matches!(point.status, PointStatus::Ready | PointStatus::Generating)
+                && point.display_face_path().is_some()))
+}
+
 /// Whether updating `previous` to `next` preserves the scene layout and can
 /// take the O(1) in-place metadata-patch path without rebuilding the scene or
 /// moving the camera.
@@ -1168,7 +1390,8 @@ pub(crate) fn effective_streamed_position(
 /// Permits placeholder status/progress/preview transitions and in-place
 /// placeholder-to-`Ready` promotions (`is_placeholder_promotion`) whenever
 /// identity (`image_id`, `point_key`), effective stabilized position, group,
-/// and query kind are unchanged.
+/// query kind, and decodability (`BaseBillboardAtlas` / `BillboardTierStore`
+/// row membership) are unchanged.
 #[allow(dead_code)]
 pub(crate) fn point_update_preserves_layout(
     previous: &ProjectionPoint,
@@ -1186,6 +1409,7 @@ pub(crate) fn point_update_preserves_layout(
         && previous.group == next.group
         && (previous.path == next.path || is_placeholder_promotion(previous, next))
         && (previous.media_type == "query") == (next.media_type == "query")
+        && projection_point_is_decodable(previous) == projection_point_is_decodable(next)
 }
 
 /// Whether a stream delta (`upserts`, `removals`) can patch existing points in
@@ -1397,7 +1621,9 @@ pub(crate) fn apply_projection_to_scene(
     cloud.rebuild_from_layout(
         commands,
         &mut assets.meshes,
+        &assets.storage_buffers,
         &mut assets.point_cloud_materials,
+        &mut assets.point_cloud_bridge,
         point_cloud_layout,
     );
     *gizmo_labels = AxisGizmoLabels::new(axis_labels.clone(), projection.axis_pole_labels.clone());
@@ -1460,63 +1686,31 @@ pub(crate) fn apply_projection_to_scene(
         }
         follow_loaded_points(commands, loading_state, &folders, cell, scene_queries);
     }
-    if let (Some(atlas), Some(bridge), Some(base_mats), Some(storage_buffers)) = (
+    let atlas_pipeline_ready = assets
+        .hero_readiness
+        .as_deref()
+        .is_none_or(crate::image_loading::HeroSurfaceReadinessBridge::atlas_pipeline_ready);
+    sync_billboard_tier_stores_for_points(
+        commands,
+        &image_points,
+        cell,
+        scene.image_concurrency,
+        !reset_billboards,
+        reset_billboards,
+        atlas_pipeline_ready,
+        loading_state,
+        Some(cloud),
+        Some(&mut assets.meshes),
+        &assets.images,
         assets.base_atlas.as_deref_mut(),
         assets.base_bridge.as_deref_mut(),
         assets.base_materials.as_deref_mut(),
-        assets.storage_buffers.as_deref(),
-    ) {
-        if atlas.is_active() {
-            let preserve_tiles = !reset_billboards;
-            atlas.rebuild_for_points(
-                commands,
-                &mut assets.meshes,
-                &assets.images,
-                storage_buffers,
-                base_mats,
-                bridge,
-                &image_points,
-                cell,
-                loading_state.total_texture_budget_bytes(),
-                preserve_tiles,
-            );
-            if preserve_tiles {
-                for point in &image_points {
-                    if loading_state.loaded_point(point.image_id).is_some() {
-                        atlas.set_hidden_by_hero(point.image_id, true);
-                    } else if atlas.has_tile(point.image_id) {
-                        cloud.set_point_visible(point.image_id, false);
-                    }
-                }
-            }
-            if let Some(loader) = assets.base_loader.as_deref_mut() {
-                loader.reset_for_points(
-                    &image_points,
-                    Some(&scene_queries.video_still_times),
-                    atlas,
-                    scene.image_concurrency,
-                    reset_billboards,
-                    loading_state.uploads_paused(),
-                );
-            }
-        } else {
-            atlas.rebuild_for_points(
-                commands,
-                &mut assets.meshes,
-                &assets.images,
-                storage_buffers,
-                base_mats,
-                bridge,
-                &image_points,
-                cell,
-                loading_state.total_texture_budget_bytes(),
-                false,
-            );
-            if let Some(loader) = assets.base_loader.as_deref_mut() {
-                loader.cancel_all();
-            }
-        }
-    }
+        Some(&assets.storage_buffers),
+        assets.base_loader.as_deref_mut(),
+        assets.mid_loader.as_deref_mut(),
+        Some(&scene_queries.video_still_times),
+        &mut assets.tiers,
+    );
     drop_in_background(std::mem::replace(navigation_targets, prepared_targets));
     // Manual selection state points at billboards of the outgoing projection;
     // start the new scene with a clean slate and a matching id index.
@@ -2356,11 +2550,14 @@ pub(crate) mod tests {
         app.insert_resource(NavigationSettings::new(2.0, 6.0));
         app.insert_resource(NavigationTargets::from_positions([]));
         app.insert_resource(ImageLoadingState::new(Vec::new(), 8, 1, 64));
+        app.init_resource::<crate::tier_classifier::BillboardTierStore>();
         app.init_resource::<PointCloud>();
+        app.init_resource::<PointCloudRenderBridge>();
         app.init_resource::<ViewBounds>();
         app.init_resource::<Assets<Mesh>>();
         app.init_resource::<Assets<StandardMaterial>>();
         app.init_resource::<Assets<PointCloudMaterial>>();
+        app.init_resource::<Assets<ShaderStorageBuffer>>();
         app.init_resource::<Assets<Image>>();
         let camera = app
             .world_mut()
@@ -3332,5 +3529,218 @@ pub(crate) mod tests {
                 .source_size,
             Some(UVec2::splat(crate::kind_tile::TILE_SIDE))
         );
+    }
+
+    #[test]
+    fn unknown_to_ready_decodability_flip_forces_full_rebuild_keeping_atlas_and_tier_store_in_lockstep(
+    ) {
+        let (mut app, _camera, sender) = catalog_app();
+        app.init_resource::<BaseBillboardAtlas>()
+            .init_resource::<BaseAtlasRenderBridge>()
+            .init_resource::<Assets<BaseBillboardMaterial>>()
+            .init_resource::<Assets<ShaderStorageBuffer>>()
+            .insert_resource(BaseTileLoader::in_memory(4));
+        app.world_mut()
+            .resource_mut::<BaseBillboardAtlas>()
+            .configure_device(
+                crate::media_decode::BillboardTextureEncoding {
+                    format: crate::media_decode::BillboardTextureFormat::Bc7,
+                    max_texture_side: 256,
+                },
+                4,
+            );
+
+        let mut snapshot = test_snapshot(&[(1, [1.0, 2.0, 3.0]), (2, [5.0, 0.0, 0.0])], false);
+        snapshot.projection.points[0].point_key = Some("file:/m/1.png".to_owned());
+        snapshot.projection.points[0].path = "/m/1.png".to_owned();
+        snapshot.projection.points[0].status = PointStatus::Unknown;
+        snapshot.projection.points[1].point_key = Some("file:/m/2.png".to_owned());
+        snapshot.projection.points[1].path = "/m/2.png".to_owned();
+        snapshot.projection.points[1].status = PointStatus::Ready;
+
+        let input = FolderViewState::default().layout_input(
+            test_scene().billboard_world_size,
+            &FolderScene::default(),
+            &ManualArrangement::default(),
+        );
+        assert!(prepare_loaded_catalog(
+            &sender,
+            &mut HashMap::new(),
+            snapshot,
+            &input,
+        ));
+        app.update();
+
+        // Point 1 started `Unknown` (non-decodable) so neither `BaseBillboardAtlas`
+        // nor `BillboardTierStore` holds a row for it.
+        {
+            let tiers = app
+                .world()
+                .resource::<crate::tier_classifier::BillboardTierStore>();
+            let atlas = app.world().resource::<BaseBillboardAtlas>();
+            let loading = app.world().resource::<ImageLoadingState>();
+            let loader = app.world().resource::<BaseTileLoader>();
+            assert!(!tiers.contains(1));
+            assert!(atlas.visual_hash_of(1).is_none());
+            assert!(tiers.contains(2));
+            assert!(atlas.visual_hash_of(2).is_some());
+            crate::tier_classifier::audit_state_consistency(tiers, loading, atlas, Some(loader));
+        }
+
+        // Same-path `Unknown -> Ready` flips decodability, so `delta_preserves_layout`
+        // MUST reject the metadata-only fast path (and likewise for `Ready -> Unknown`).
+        let mut ready_1 = app.world().resource::<ExplorerScene>().projection.points[0].clone();
+        ready_1.status = PointStatus::Ready;
+        let mut unknown_2 = app.world().resource::<ExplorerScene>().projection.points[1].clone();
+        unknown_2.status = PointStatus::Unknown;
+        {
+            let scene = app.world().resource::<ExplorerScene>();
+            let slots = app.world().resource::<ProjectionMetadataSlots>();
+            let stable = StablePositions::default();
+            assert!(
+                !delta_preserves_layout(
+                    std::slice::from_ref(&ready_1),
+                    &[],
+                    &scene.projection,
+                    Some(slots),
+                    &stable,
+                ),
+                "Unknown -> Ready decodability flip must route through full projection rebuild"
+            );
+            assert!(
+                !delta_preserves_layout(
+                    std::slice::from_ref(&unknown_2),
+                    &[],
+                    &scene.projection,
+                    Some(slots),
+                    &stable,
+                ),
+                "Ready -> Unknown decodability flip must route through full projection rebuild"
+            );
+        }
+
+        // Apply the same-path `Unknown -> Ready` projection via the full rebuild
+        // path and confirm `BaseBillboardAtlas`, `BaseTileLoader`, and
+        // `BillboardTierStore` stay in exact lockstep.
+        let mut rebuilt = app.world().resource::<ExplorerScene>().projection.clone();
+        rebuilt.points[0] = ready_1;
+        assert!(prepare_loaded_catalog(
+            &sender,
+            &mut HashMap::new(),
+            LoadedCatalog {
+                panel: Some(ControlPanel::default()),
+                projection: rebuilt,
+                complete: true,
+                roots: None,
+            },
+            &input,
+        ));
+        app.update();
+
+        let tiers = app
+            .world()
+            .resource::<crate::tier_classifier::BillboardTierStore>();
+        let atlas = app.world().resource::<BaseBillboardAtlas>();
+        let loading = app.world().resource::<ImageLoadingState>();
+        let loader = app.world().resource::<BaseTileLoader>();
+        assert!(tiers.contains(1));
+        assert!(
+            atlas.visual_hash_of(1).is_some(),
+            "BaseBillboardAtlas must contain a row matching BillboardTierStore after Unknown -> Ready"
+        );
+        assert!(loader.is_tracked(1));
+        crate::tier_classifier::audit_state_consistency(tiers, loading, atlas, Some(loader));
+    }
+
+    #[test]
+    fn settled_morph_failed_generating_hero_retries_at_displayed_position_on_ready_patch() {
+        use bevy::ecs::system::RunSystemOnce;
+
+        let (mut app, _camera, sender) = catalog_app();
+        let catalog_pos = [100.0, 0.0, -200.0];
+        let morphed_pos = Vec3::new(1.5, 2.0, -5.0);
+        let mut snapshot = test_snapshot(&[(7, catalog_pos)], true);
+        snapshot.projection.points[0].point_key = Some("file:/m/7.png".to_owned());
+        snapshot.projection.points[0].path = "/m/7.png".to_owned();
+        snapshot.projection.points[0].status = PointStatus::Generating;
+
+        let input = FolderViewState::default().layout_input(
+            test_scene().billboard_world_size,
+            &FolderScene::default(),
+            &ManualArrangement::default(),
+        );
+        assert!(prepare_loaded_catalog(
+            &sender,
+            &mut HashMap::new(),
+            snapshot,
+            &input,
+        ));
+        app.update();
+
+        let generating = app.world().resource::<ExplorerScene>().image_points[0].clone();
+        assert_eq!(generating.image_id, 7);
+        let mut ready = generating.clone();
+        ready.status = PointStatus::Ready;
+
+        // Simulate a settled morph landing at `morphed_pos` and the Generating
+        // Hero failing before promotion to Ready (removing it from `pending`).
+        {
+            let mut loading = app.world_mut().resource_mut::<ImageLoadingState>();
+            loading.mark_failed_for_test(&generating);
+            assert!(
+                loading.place_of(7).is_none(),
+                "failed nonresident Hero has no entry in pending/loaded/in_flight"
+            );
+        }
+        {
+            let mut tiers = app
+                .world_mut()
+                .resource_mut::<crate::tier_classifier::BillboardTierStore>();
+            tiers.set_position(7, morphed_pos);
+            tiers.set_hero_failed(7, true);
+        }
+
+        // Apply the in-place `Generating -> Ready` metadata patch while morph is settled.
+        app.world_mut()
+            .run_system_once(
+                move |mut commands: Commands,
+                      mut loading: ResMut<ImageLoadingState>,
+                      mut cloud: ResMut<PointCloud>,
+                      mut images: ResMut<Assets<Image>>,
+                      mut materials: ResMut<Assets<StandardMaterial>>,
+                      mut tiers: ResMut<crate::tier_classifier::BillboardTierStore>| {
+                    let retired = patch_billboard_point_stores(
+                        &mut commands,
+                        &generating,
+                        &ready,
+                        &mut loading,
+                        &mut cloud,
+                        &mut images,
+                        &mut materials,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        true,
+                        &mut tiers,
+                    );
+                    assert!(!retired);
+                },
+            )
+            .unwrap();
+
+        let loading = app.world().resource::<ImageLoadingState>();
+        let tiers = app
+            .world()
+            .resource::<crate::tier_classifier::BillboardTierStore>();
+        assert_eq!(
+            loading.place_of(7),
+            Some(morphed_pos),
+            "retried Hero must enter pending at the settled morph's displayed position, not catalog_pos"
+        );
+        assert_eq!(tiers.position_of(7), Some(morphed_pos));
+        assert!(!loading.is_failed(7));
+        assert!(!tiers.is_hero_failed(7));
     }
 }

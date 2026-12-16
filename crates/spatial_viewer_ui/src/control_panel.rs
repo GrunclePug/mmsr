@@ -2246,16 +2246,45 @@ fn set_text(text: &mut Mut<Text>, value: String) {
     }
 }
 
+type AddedControlTextQuery<'w, 's> = Query<
+    'w,
+    's,
+    (),
+    Or<(
+        Added<ViewerUiText>,
+        Added<ControlWidgetText>,
+        Added<PanelInk>,
+        Added<SectionHeading>,
+    )>,
+>;
+
 /// Fills in the panel's text and keeps its inks in step with the theme.
+#[allow(clippy::too_many_arguments)]
 pub fn update_control_text(
     state: Res<ControlPanelState>,
     theme: Option<Res<HudTheme>>,
     fonts: Option<Res<HudFonts>>,
+    added: AddedControlTextQuery,
+    changed_inks: Query<(), Changed<PanelInk>>,
+    mut initialized: Local<bool>,
     mut shell_text: Query<(&mut Text, &ViewerUiText), Without<ControlWidgetText>>,
     mut widget_text: Query<(&mut Text, &ControlWidgetText)>,
     mut inks: Query<(Ref<PanelInk>, &mut TextFont, &mut TextColor)>,
     mut headings: Query<(&SectionHeading, &mut EngravedLabel)>,
 ) {
+    let theme_changed = theme.as_ref().is_some_and(|theme| theme.is_changed());
+    let fonts_changed = fonts.as_ref().is_some_and(|fonts| fonts.is_changed());
+    if *initialized
+        && !state.is_changed()
+        && !theme_changed
+        && !fonts_changed
+        && added.is_empty()
+        && changed_inks.is_empty()
+    {
+        return;
+    }
+    *initialized = true;
+
     for (mut text, text_kind) in &mut shell_text {
         let value = match text_kind {
             ViewerUiText::ControlPanelSummary => control_summary_text(&state),
@@ -2740,12 +2769,23 @@ type WidgetKeyQuery<'w, 's> = Query<
 /// state: an open select glows, a toggle shows its value, a focused field
 /// takes the focus ring, and disabled controls dim. Hover and press come
 /// from Bevy's `Interaction` through the HUD style systems.
+type AddedControlButtonsQuery<'w, 's> =
+    Query<'w, 's, (), Or<(Added<ViewerUiButton>, Added<ControlWidgetButton>)>>;
+
 pub fn update_control_button_colors(
     state: Res<ControlPanelState>,
     theme: Option<Res<HudTheme>>,
+    added: AddedControlButtonsQuery,
+    mut initialized: Local<bool>,
     mut shell_keys: Query<(&ViewerUiButton, &mut HudKey), Without<ControlWidgetButton>>,
     mut widget_keys: WidgetKeyQuery,
 ) {
+    let theme_changed = theme.as_ref().is_some_and(|theme| theme.is_changed());
+    if *initialized && !state.is_changed() && !theme_changed && added.is_empty() {
+        return;
+    }
+    *initialized = true;
+
     let selected_value = state.open_dropdown_id().and_then(|id| state.values.get(id));
     let is_row_selected = |row_index: usize| {
         state

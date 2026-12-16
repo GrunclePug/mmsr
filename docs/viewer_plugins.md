@@ -116,9 +116,10 @@ when paired with an OS-trusted backend plugin.
   `"Plugin · <alias>"` header with a host-owned collapse button.
 - **WCAG contrast guard**: Semantic tones (`UiTone`) resolve against the active
   viewer theme and are verified against their enclosing surface backdrop.
-- **Modal suspension**: Whenever the Pause menu, context menu, confirmation
-  modal, or HUD hide toggle is active, plugin panels and 3D primitives are
-  hidden and all plugin pointer/keyboard input is suspended.
+- **Pausing** keeps plugin panels visible behind the menu, including panels
+  enabled there. The menu blocks plugin input and hides plugin 3D primitives.
+  Hiding the HUD, opening a context menu, or pointing at a live window hides
+  both panels and primitives and blocks plugin input.
 - **Click-gesture gating**: `host.dispatch-action` and
   `host.request-camera-focus` require an active user click gesture (`ui-click`,
   `scene-prim-click`, or a paired `surface-pointer-down` → `surface-pointer-up`

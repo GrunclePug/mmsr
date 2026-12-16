@@ -598,22 +598,32 @@ pub(crate) fn spawn_rename_prompt(parent: &mut ChildSpawnerCommands) {
 
 pub fn update_rename_prompt(
     entry: Res<TextEntry>,
+    added: Query<(), Added<RenamePromptPart>>,
+    mut initialized: Local<bool>,
     mut panels: Query<(&mut Node, &RenamePromptPart)>,
     mut texts: Query<(&mut Text, &RenamePromptPart)>,
 ) {
+    if *initialized && !entry.is_changed() && added.is_empty() {
+        return;
+    }
+    *initialized = true;
+
     let text = entry.before_text(TextEntryTarget::FolderName);
     for (mut node, part) in &mut panels {
         if *part == RenamePromptPart::Panel {
-            node.display = crate::display_if(text.is_some());
+            crate::set_field(
+                &mut node,
+                |node| &mut node.display,
+                crate::display_if(text.is_some()),
+            );
         }
     }
     let Some(text) = text else {
         return;
     };
     for (mut shown, part) in &mut texts {
-        if *part == RenamePromptPart::Text && shown.0 != text {
-            shown.0.clear();
-            shown.0.push_str(text);
+        if *part == RenamePromptPart::Text {
+            crate::set_text_if_neq(&mut shown, text);
         }
     }
 }

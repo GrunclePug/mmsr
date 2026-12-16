@@ -280,7 +280,7 @@ struct SpatialGrid {
     cells: HashMap<IVec3, Vec<usize>>,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct NavigationStatus {
     pub cruise_pressure: f32,
     pub velocity_multiplier: f32,
@@ -346,7 +346,7 @@ pub struct AxisGizmoState {
     requested_direction: Option<Vec3>,
 }
 
-#[derive(Resource, Default)]
+#[derive(Resource, Default, Clone, Copy, PartialEq)]
 pub struct BillboardStats {
     pub entity_count: usize,
     pub loaded: usize,
@@ -378,6 +378,14 @@ pub struct BillboardStats {
     /// that hoards textures nobody can see.
     pub visible_billboards: usize,
     pub visible_textured: usize,
+    pub visible_mid: usize,
+    pub visible_hero: usize,
+    /// Unique images covered by at least one tier (Base, Mid, or Hero).
+    pub unique_covered: usize,
+    /// Importance-weighted perceptual quality across visible billboards in
+    /// `[0.0, 1.0]` (`1.0` = full-res Hero, smooth rolloff for 512 px Mid and
+    /// 128 px Base tiles, `0.0` = untextured marker).
+    pub perceptual_quality: f32,
     /// How alpha classification split this run's encode work: surfaces
     /// taking the fast opaque BC7 preset versus those needing the
     /// alpha-aware one, with the encode time each group actually cost.
@@ -397,6 +405,13 @@ pub struct BillboardStats {
     /// active work outstanding.
     pub base_busy: bool,
     pub base_vram_bytes: usize,
+    /// Resident Tier-1 GPU-instanced mid atlas tiles (512x512 BC7 + mips).
+    pub mid_tiled: usize,
+    pub mid_in_flight: usize,
+    /// True while Tier-1 mid workers or staged uploads have active work
+    /// outstanding.
+    pub mid_busy: bool,
+    pub mid_vram_bytes: usize,
     /// Tier-0 single-file BC1+zstd disk cache telemetry.
     pub tile_cache_enabled: bool,
     pub tile_cache_demoted: bool,
@@ -696,7 +711,7 @@ pub struct PauseMenuState {
 /// click/drag systems consult this instead of re-deriving UI state so a click
 /// consumed by the UI (buttons, panels, open menus) can never also reach the
 /// 3D scene — including on the exact frame a menu closes.
-#[derive(Resource, Default, Clone, Copy)]
+#[derive(Resource, Default, Clone, Copy, PartialEq, Eq)]
 pub struct UiInputCapture {
     /// The cursor is over an interactive or panel UI node this frame.
     pub pointer_over_ui: bool,
@@ -744,23 +759,42 @@ impl UiInputCapture {
 
 /// Runs in `PreUpdate` after `UiSystems::Focus` so every `Update` system sees
 /// a consistent snapshot of this frame's UI pointer ownership.
+///
+/// Short-circuits the full `&Interaction` scan on steady-state frames where no
+/// `Interaction` component changed or was removed, while always clearing
+/// per-frame world/menu overlay flags cleanly without spurious change marking.
 pub fn update_ui_input_capture(
     mut capture: ResMut<UiInputCapture>,
     pause_menu: Res<PauseMenuState>,
     interactions: Query<&Interaction>,
+    changed_interactions: Query<(), Changed<Interaction>>,
+    mut removed_interactions: RemovedComponents<Interaction>,
+    mut cached_over_ui: Local<Option<bool>>,
 ) {
-    capture.pointer_over_ui = interactions
-        .iter()
-        .any(|interaction| *interaction != Interaction::None);
+    let any_removed = removed_interactions.read().next().is_some();
+    let pointer_over_ui =
+        if cached_over_ui.is_none() || !changed_interactions.is_empty() || any_removed {
+            let over = interactions
+                .iter()
+                .any(|interaction| *interaction != Interaction::None);
+            *cached_over_ui = Some(over);
+            over
+        } else {
+            cached_over_ui.unwrap_or(false)
+        };
     // The catalog options screen only opens with the pause menu, so `paused`
-    // alone covers every menu level.
-    capture.menu_open = pause_menu.paused;
-    // Each open right-click menu sets this again after this system runs.
-    capture.context_menu_open = false;
-    // As are these, by whoever owns windows or plugin surfaces in the world.
-    capture.pointer_over_live_window = false;
-    capture.pointer_over_live_window_bar = false;
-    capture.pointer_over_plugin_surface = false;
+    // alone covers every menu level. Per-frame overlay flags (`context_menu_open`,
+    // `pointer_over_live_window*`, `pointer_over_plugin_surface`) reset here
+    // every frame before their owners re-assert them.
+    let next = UiInputCapture {
+        pointer_over_ui,
+        menu_open: pause_menu.paused,
+        context_menu_open: false,
+        pointer_over_live_window: false,
+        pointer_over_live_window_bar: false,
+        pointer_over_plugin_surface: false,
+    };
+    capture.set_if_neq(next);
 }
 
 #[derive(Resource)]
@@ -1386,8 +1420,37 @@ impl NavigationSettings {
         self.navigation_request = Some(request);
     }
 
+    pub fn has_navigation_request(&self) -> bool {
+        self.navigation_request.is_some()
+    }
+
     pub fn take_navigation_request(&mut self) -> Option<NavigationRequest> {
         self.navigation_request.take()
+    }
+
+    /// Computes the next cruise pressure without mutating `self`, allowing
+    /// callers to skip `ResMut` change marking when idle.
+    pub fn next_cruise_pressure(
+        &self,
+        movement: Vec3,
+        previous_velocity: Vec3,
+        delta_seconds: f32,
+    ) -> f32 {
+        let dt = delta_seconds.max(0.0);
+        let moving = movement.length_squared() > f32::EPSILON;
+        let reversing = moving
+            && previous_velocity.length_squared() > f32::EPSILON
+            && movement
+                .normalize_or_zero()
+                .dot(previous_velocity.normalize_or_zero())
+                < CRUISE_ALIGNMENT_THRESHOLD;
+
+        let next = if moving && !reversing {
+            self.cruise_pressure + CRUISE_RISE_PER_SECOND * dt
+        } else {
+            self.cruise_pressure - CRUISE_DECAY_PER_SECOND * dt
+        };
+        next.clamp(0.0, 1.0)
     }
 
     /// Cruise pressure rises while the camera moves steadily forward and
@@ -1399,22 +1462,8 @@ impl NavigationSettings {
         previous_velocity: Vec3,
         delta_seconds: f32,
     ) {
-        let dt = delta_seconds.max(0.0);
-        let moving = movement.length_squared() > f32::EPSILON;
-        let reversing = moving
-            && previous_velocity.length_squared() > f32::EPSILON
-            && movement
-                .normalize_or_zero()
-                .dot(previous_velocity.normalize_or_zero())
-                < CRUISE_ALIGNMENT_THRESHOLD;
-
-        if moving && !reversing {
-            self.cruise_pressure += CRUISE_RISE_PER_SECOND * dt;
-        } else {
-            self.cruise_pressure -= CRUISE_DECAY_PER_SECOND * dt;
-        }
-
-        self.cruise_pressure = self.cruise_pressure.clamp(0.0, 1.0);
+        self.cruise_pressure =
+            self.next_cruise_pressure(movement, previous_velocity, delta_seconds);
     }
 
     /// Speed multiplier contributed by cruise pressure, in `[1, 1 + gain]`.
@@ -1620,6 +1669,10 @@ impl AxisGizmoState {
         };
         self.selected_face = Some(face);
         self.requested_face = Some(face);
+    }
+
+    pub fn has_pending_request(&self) -> bool {
+        self.requested_face.is_some() || self.requested_direction.is_some()
     }
 
     pub fn take_requested_face(&mut self) -> Option<AxisGizmoFace> {
@@ -1896,6 +1949,10 @@ impl RenderResolutionSettings {
     fn set_scale_from_slider(&mut self, normalized_x: f32) {
         let amount = normalized_x.clamp(0.0, 1.0);
         self.set_scale(MIN_RENDER_SCALE + amount * (MAX_RENDER_SCALE - MIN_RENDER_SCALE));
+    }
+
+    pub fn has_pending_resolution(&self) -> bool {
+        self.pending_resolution
     }
 
     pub fn take_resolution_changed(&mut self) -> bool {
@@ -2635,14 +2692,31 @@ pub fn handle_start_menu_buttons(
     }
 }
 
-pub fn update_navigation_text(navigation: Res<NavigationSettings>, mut text_query: UiTextQuery) {
+pub fn update_navigation_text(
+    navigation: Res<NavigationSettings>,
+    added: Query<(), Added<ViewerUiText>>,
+    mut initialized: Local<bool>,
+    mut was_expanded: Local<bool>,
+    mut text_query: UiTextQuery,
+) {
+    let expanded = navigation.speed_pill_expanded;
+    let expanded_edge = expanded != *was_expanded;
+    if *initialized && !navigation.is_changed() && !expanded_edge && added.is_empty() {
+        return;
+    }
+    *initialized = true;
+    *was_expanded = expanded;
+
     for (mut text, text_kind) in &mut text_query {
         match text_kind {
             ViewerUiText::SpeedSummary => {
-                **text = format!("Speed {:>8.2} u/s", navigation.status.effective_speed);
+                set_text_if_neq(
+                    &mut text,
+                    format!("Speed {:>8.2} u/s", navigation.status.effective_speed),
+                );
             }
-            ViewerUiText::SpeedDetails => {
-                **text = speed_details(&navigation);
+            ViewerUiText::SpeedDetails if expanded => {
+                set_text_if_neq(&mut text, speed_details(&navigation));
             }
             _ => {}
         }
@@ -2654,6 +2728,7 @@ pub enum BillboardStat {
     Axis,
     Entities,
     Loaded,
+    MidTiles,
     BaseTiles,
     Pending,
     InFlight,
@@ -2665,24 +2740,56 @@ pub enum BillboardStat {
     Textured,
 }
 
+type AddedBillboardTextQuery<'w, 's> =
+    Query<'w, 's, (), Or<(Added<ViewerUiText>, Added<BillboardStat>)>>;
+
+#[allow(clippy::too_many_arguments)]
 pub fn update_billboard_text(
     billboard_facing: Res<BillboardFacingSettings>,
     billboard_controls: Res<BillboardControls>,
     billboard_stats: Res<BillboardStats>,
+    added: AddedBillboardTextQuery,
+    mut initialized: Local<bool>,
+    mut was_expanded: Local<bool>,
     mut text_query: UiTextQuery,
     mut stats_query: Query<(&BillboardStat, &mut Text), Without<ViewerUiText>>,
 ) {
+    let expanded = billboard_controls.billboards_pill_expanded;
+    if !expanded {
+        *was_expanded = false;
+        return;
+    }
+    let just_opened = !*was_expanded;
+    let changed = billboard_facing.is_changed()
+        || billboard_controls.is_changed()
+        || billboard_stats.is_changed();
+    if *initialized && !just_opened && !changed && added.is_empty() {
+        return;
+    }
+    *initialized = true;
+    *was_expanded = true;
+
     for (mut text, text_kind) in &mut text_query {
         match text_kind {
             ViewerUiText::BillboardsSummary => {
-                let displayed = billboard_stats.loaded.max(billboard_stats.base_tiled);
-                **text = format!(
-                    "Billboards {:>5}/{:<5}",
-                    displayed, billboard_stats.entity_count
+                let displayed = billboard_stats
+                    .unique_covered
+                    .max(billboard_stats.loaded)
+                    .max(billboard_stats.mid_tiled)
+                    .max(billboard_stats.base_tiled);
+                set_text_if_neq(
+                    &mut text,
+                    format!(
+                        "Billboards {:>5}/{:<5}",
+                        displayed, billboard_stats.entity_count
+                    ),
                 );
             }
             ViewerUiText::BillboardScoreStrength => {
-                **text = format!("{:.0}%", billboard_controls.score_strength() * 100.0);
+                set_text_if_neq(
+                    &mut text,
+                    format!("{:.0}%", billboard_controls.score_strength() * 100.0),
+                );
             }
             ViewerUiText::BillboardTextureBudgetSummary => {
                 let used_gib =
@@ -2690,7 +2797,7 @@ pub fn update_billboard_text(
                 let slider_bytes = billboard_controls.texture_budget_bytes();
                 let slider_gib = billboard_controls.texture_budget_mib as f32 / 1024.0;
                 let active_bytes = billboard_stats.texture_budget_bytes;
-                **text = if active_bytes > 0 && active_bytes < slider_bytes {
+                let summary = if active_bytes > 0 && active_bytes < slider_bytes {
                     format!(
                         "{used_gib:.1}/{slider_gib:.1} GiB (cap {:.1})",
                         active_bytes as f32 / (1024.0 * 1024.0 * 1024.0),
@@ -2698,9 +2805,10 @@ pub fn update_billboard_text(
                 } else {
                     format!("{used_gib:.1}/{slider_gib:.1} GiB")
                 };
+                set_text_if_neq(&mut text, summary);
             }
             ViewerUiText::BillboardTileCacheSummary => {
-                **text = if !billboard_controls.tile_cache_enabled {
+                let summary = if !billboard_controls.tile_cache_enabled {
                     "Off (RAM)".to_owned()
                 } else {
                     let used_mib = billboard_stats.tile_cache_used_bytes as f32 / (1024.0 * 1024.0);
@@ -2711,6 +2819,7 @@ pub fn update_billboard_text(
                         format!("{used_mib:.1}/{cap_mib} MiB")
                     }
                 };
+                set_text_if_neq(&mut text, summary);
             }
             _ => {}
         }
@@ -2721,6 +2830,7 @@ pub fn update_billboard_text(
             BillboardStat::Axis => billboard_facing.axis.label().to_owned(),
             BillboardStat::Entities => stats.entity_count.to_string(),
             BillboardStat::Loaded => stats.loaded.to_string(),
+            BillboardStat::MidTiles => stats.mid_tiled.to_string(),
             BillboardStat::BaseTiles => stats.base_tiled.to_string(),
             BillboardStat::Pending => stats.pending.to_string(),
             BillboardStat::InFlight => stats.in_flight.to_string(),
@@ -2742,40 +2852,80 @@ pub fn update_billboard_text(
                 format!("{}/{}", stats.visible_textured, stats.visible_billboards)
             }
         };
-        text.set_if_neq(Text::new(value));
+        set_text_if_neq(&mut text, value);
     }
 }
 
-pub fn update_debug_text(benchmark: Res<BenchmarkControls>, mut text_query: UiTextQuery) {
+pub fn update_debug_text(
+    benchmark: Res<BenchmarkControls>,
+    debug_settings: Option<Res<DebugSettings>>,
+    added: Query<(), Added<ViewerUiText>>,
+    mut initialized: Local<bool>,
+    mut was_expanded: Local<bool>,
+    mut text_query: UiTextQuery,
+) {
+    let expanded = debug_settings
+        .as_deref()
+        .is_none_or(|settings| settings.debug_pill_expanded);
+    let expanded_edge = expanded != *was_expanded;
+    if *initialized && !benchmark.is_changed() && !expanded_edge && added.is_empty() {
+        return;
+    }
+    *initialized = true;
+    *was_expanded = expanded;
+
     for (mut text, text_kind) in &mut text_query {
         match text_kind {
             ViewerUiText::DebugSummary => {
-                **text = match benchmark.phase {
+                let summary = match benchmark.phase {
                     BenchmarkPhase::Recording => {
                         format!("Bench {:>3.0}%", benchmark.progress * 100.0)
                     }
                     _ => String::new(),
                 };
+                set_text_if_neq(&mut text, summary);
             }
-            ViewerUiText::BenchmarkStatus => **text = benchmark.status_line(),
-            ViewerUiText::BenchmarkDetails => **text = benchmark.detail_lines(),
+            ViewerUiText::BenchmarkStatus if expanded => {
+                set_text_if_neq(&mut text, benchmark.status_line());
+            }
+            ViewerUiText::BenchmarkDetails if expanded => {
+                set_text_if_neq(&mut text, benchmark.detail_lines());
+            }
             _ => {}
         }
     }
 }
 
-pub fn update_performance_text(performance: Res<PerformanceMetrics>, mut text_query: UiTextQuery) {
+pub fn update_performance_text(
+    performance: Res<PerformanceMetrics>,
+    added: Query<(), Added<ViewerUiText>>,
+    mut was_expanded: Local<bool>,
+    mut text_query: UiTextQuery,
+) {
+    if !performance.metrics_pill_expanded {
+        *was_expanded = false;
+        return;
+    }
+    let just_opened = !*was_expanded;
+    if !just_opened && !performance.is_changed() && added.is_empty() {
+        return;
+    }
+    *was_expanded = true;
+
     for (mut text, text_kind) in &mut text_query {
         match text_kind {
             ViewerUiText::PerformanceSummary => {
-                **text = format!("Perf {:>5.0} fps", performance.fps);
+                set_text_if_neq(&mut text, format!("Perf {:>5.0} fps", performance.fps));
             }
             ViewerUiText::PerformanceDetails => {
-                **text = format!(
-                    "{:.1} fps   {:.2} ms   {} samples",
-                    performance.fps,
-                    performance.last_frame_ms,
-                    performance.sample_count()
+                set_text_if_neq(
+                    &mut text,
+                    format!(
+                        "{:.1} fps   {:.2} ms   {} samples",
+                        performance.fps,
+                        performance.last_frame_ms,
+                        performance.sample_count()
+                    ),
                 );
             }
             _ => {}
@@ -2785,83 +2935,168 @@ pub fn update_performance_text(performance: Res<PerformanceMetrics>, mut text_qu
 
 pub fn update_resolution_text(
     render_resolution: Res<RenderResolutionSettings>,
+    pause_menu: Option<Res<PauseMenuState>>,
+    added: Query<(), Added<ViewerUiText>>,
+    mut initialized: Local<bool>,
+    mut was_open: Local<bool>,
     mut text_query: UiTextQuery,
 ) {
+    let open = pause_menu
+        .as_deref()
+        .is_none_or(|menu| menu.paused && menu.screen == PauseScreen::Settings);
+    if !open {
+        *was_open = false;
+        return;
+    }
+    let just_opened = !*was_open;
+    if *initialized && !just_opened && !render_resolution.is_changed() && added.is_empty() {
+        return;
+    }
+    *initialized = true;
+    *was_open = true;
+
     for (mut text, text_kind) in &mut text_query {
         if let ViewerUiText::ResolutionSummary = text_kind {
-            **text = format!("Render scale {:>4}", render_resolution.scale_label());
+            set_text_if_neq(
+                &mut text,
+                format!("Render scale {:>4}", render_resolution.scale_label()),
+            );
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn update_audio_text(
     audio_settings: Res<AudioSettings>,
     playback_settings: Res<PlaybackSettings>,
     view_settings: Res<ViewSettings>,
     download_settings: Res<DownloadSettings>,
+    pause_menu: Option<Res<PauseMenuState>>,
+    added: Query<(), Added<ViewerUiText>>,
+    mut initialized: Local<bool>,
+    mut was_open: Local<bool>,
     mut text_query: UiTextQuery,
 ) {
+    let open = pause_menu
+        .as_deref()
+        .is_none_or(|menu| menu.paused && menu.screen == PauseScreen::Settings);
+    if !open {
+        *was_open = false;
+        return;
+    }
+    let just_opened = !*was_open;
+    let changed = audio_settings.is_changed()
+        || playback_settings.is_changed()
+        || view_settings.is_changed()
+        || download_settings.is_changed();
+    if *initialized && !just_opened && !changed && added.is_empty() {
+        return;
+    }
+    *initialized = true;
+    *was_open = true;
+
     for (mut text, text_kind) in &mut text_query {
         match text_kind {
-            ViewerUiText::DownloadDestinationSummary => **text = download_settings.summary(),
+            ViewerUiText::DownloadDestinationSummary => {
+                set_text_if_neq(&mut text, download_settings.summary());
+            }
             ViewerUiText::AudioVolumeSummary => {
-                **text = format!("Volume {:>4}", audio_settings.volume_label());
+                set_text_if_neq(
+                    &mut text,
+                    format!("Volume {:>4}", audio_settings.volume_label()),
+                );
             }
             ViewerUiText::RememberPlaybackPositionMark => {
-                **text = if playback_settings.remember_position {
-                    "X".to_owned()
-                } else {
-                    String::new()
-                };
+                set_text_if_neq(
+                    &mut text,
+                    if playback_settings.remember_position {
+                        "X"
+                    } else {
+                        ""
+                    },
+                );
             }
             ViewerUiText::RememberCameraMark => {
-                **text = if view_settings.remember_camera {
-                    "X".to_owned()
-                } else {
-                    String::new()
-                };
+                set_text_if_neq(
+                    &mut text,
+                    if view_settings.remember_camera {
+                        "X"
+                    } else {
+                        ""
+                    },
+                );
             }
             _ => {}
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn update_start_text(
     start_menu: Res<StartMenuState>,
     form: Res<SourcesForm>,
     text_entry: Res<TextEntry>,
+    pause_menu: Option<Res<PauseMenuState>>,
+    added: Query<(), Added<ViewerUiText>>,
+    mut initialized: Local<bool>,
+    mut was_open: Local<bool>,
     mut text_query: UiTextQuery,
 ) {
+    let open = pause_menu
+        .as_deref()
+        .is_none_or(PauseMenuState::catalog_options_open);
+    if !open {
+        *was_open = false;
+        return;
+    }
+    let just_opened = !*was_open;
+    let changed = start_menu.is_changed() || form.is_changed() || text_entry.is_changed();
+    if *initialized && !just_opened && !changed && added.is_empty() {
+        return;
+    }
+    *initialized = true;
+    *was_open = true;
+
     for (mut text, text_kind) in &mut text_query {
         if let Some(form_text) =
             sources_panel::source_form_text(*text_kind, &start_menu, &form, &text_entry)
         {
-            if **text != form_text {
-                **text = form_text;
-            }
+            set_text_if_neq(&mut text, form_text);
             continue;
         }
         if let ViewerUiText::StartStatus = text_kind {
-            **text = start_menu.status.clone();
+            set_text_if_neq(&mut text, &start_menu.status);
         }
     }
 }
 
 pub fn update_navigation_panels(
     navigation: Res<NavigationSettings>,
+    added: Query<(), Added<ViewerUiPanel>>,
+    mut initialized: Local<bool>,
     mut panel_query: UiPanelQuery,
 ) {
+    if *initialized && !navigation.is_changed() && added.is_empty() {
+        return;
+    }
+    *initialized = true;
+
     for (mut node, panel) in &mut panel_query {
         match panel {
             ViewerUiPanel::NavigationPill => {
-                node.width = if navigation.speed_pill_expanded {
+                let width = if navigation.speed_pill_expanded {
                     Val::Px(300.0)
                 } else {
                     Val::Px(164.0)
                 };
+                set_field(&mut node, |node| &mut node.width, width);
             }
             ViewerUiPanel::NavigationExpanded => {
-                node.display = display_if(navigation.speed_pill_expanded);
+                set_field(
+                    &mut node,
+                    |node| &mut node.display,
+                    display_if(navigation.speed_pill_expanded),
+                );
             }
             _ => {}
         }
@@ -2870,20 +3105,32 @@ pub fn update_navigation_panels(
 
 pub fn update_billboard_panels(
     billboard_controls: Res<BillboardControls>,
+    added: Query<(), Added<ViewerUiPanel>>,
+    mut initialized: Local<bool>,
     mut panel_query: UiPanelQuery,
     mut meters: Query<(&ViewerUiPanel, &mut hud_style::DotMatrix)>,
 ) {
+    if *initialized && !billboard_controls.is_changed() && added.is_empty() {
+        return;
+    }
+    *initialized = true;
+
     for (mut node, panel) in &mut panel_query {
         match panel {
             ViewerUiPanel::BillboardsPill => {
-                node.width = if billboard_controls.billboards_pill_expanded {
+                let width = if billboard_controls.billboards_pill_expanded {
                     Val::Px(420.0)
                 } else {
                     Val::Px(190.0)
                 };
+                set_field(&mut node, |node| &mut node.width, width);
             }
             ViewerUiPanel::BillboardsExpanded => {
-                node.display = display_if(billboard_controls.billboards_pill_expanded);
+                set_field(
+                    &mut node,
+                    |node| &mut node.display,
+                    display_if(billboard_controls.billboards_pill_expanded),
+                );
             }
             _ => {}
         }
@@ -2909,18 +3156,33 @@ pub fn update_billboard_panels(
     }
 }
 
-pub fn update_debug_panels(debug_settings: Res<DebugSettings>, mut panel_query: UiPanelQuery) {
+pub fn update_debug_panels(
+    debug_settings: Res<DebugSettings>,
+    added: Query<(), Added<ViewerUiPanel>>,
+    mut initialized: Local<bool>,
+    mut panel_query: UiPanelQuery,
+) {
+    if *initialized && !debug_settings.is_changed() && added.is_empty() {
+        return;
+    }
+    *initialized = true;
+
     for (mut node, panel) in &mut panel_query {
         match panel {
             ViewerUiPanel::DebugPill => {
-                node.width = if debug_settings.debug_pill_expanded {
+                let width = if debug_settings.debug_pill_expanded {
                     Val::Px(300.0)
                 } else {
                     Val::Px(164.0)
                 };
+                set_field(&mut node, |node| &mut node.width, width);
             }
             ViewerUiPanel::DebugExpanded => {
-                node.display = display_if(debug_settings.debug_pill_expanded);
+                set_field(
+                    &mut node,
+                    |node| &mut node.display,
+                    display_if(debug_settings.debug_pill_expanded),
+                );
             }
             _ => {}
         }
@@ -2929,78 +3191,164 @@ pub fn update_debug_panels(debug_settings: Res<DebugSettings>, mut panel_query: 
 
 pub fn update_performance_panels(
     performance: Res<PerformanceMetrics>,
+    added: Query<(), Added<ViewerUiPanel>>,
+    mut last_expanded: Local<Option<bool>>,
     mut panel_query: UiPanelQuery,
 ) {
+    let expanded = performance.metrics_pill_expanded;
+    if *last_expanded == Some(expanded) && added.is_empty() {
+        return;
+    }
+    *last_expanded = Some(expanded);
+
     for (mut node, panel) in &mut panel_query {
         if matches!(panel, ViewerUiPanel::PerformanceExpanded) {
-            node.display = display_if(performance.metrics_pill_expanded);
+            set_field(&mut node, |node| &mut node.display, display_if(expanded));
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn update_pause_panels(
     pause_menu: Res<PauseMenuState>,
     render_resolution: Res<RenderResolutionSettings>,
     audio_settings: Res<AudioSettings>,
+    added: Query<(), Added<ViewerUiPanel>>,
+    mut initialized: Local<bool>,
+    mut was_settings_open: Local<bool>,
     mut panel_query: UiPanelQuery,
 ) {
+    let settings_open = pause_menu.paused && pause_menu.screen == PauseScreen::Settings;
+    let settings_just_opened = settings_open && !*was_settings_open;
+    let changed = pause_menu.is_changed()
+        || (settings_open && (render_resolution.is_changed() || audio_settings.is_changed()));
+    if *initialized && !changed && !settings_just_opened && added.is_empty() {
+        *was_settings_open = settings_open;
+        return;
+    }
+    *initialized = true;
+    *was_settings_open = settings_open;
+
     for (mut node, panel) in &mut panel_query {
         match panel {
             ViewerUiPanel::PauseOverlay => {
-                node.display = display_if(pause_menu.paused);
+                set_field(
+                    &mut node,
+                    |node| &mut node.display,
+                    display_if(pause_menu.paused),
+                );
             }
             ViewerUiPanel::PauseMain => {
-                node.display =
-                    display_if(pause_menu.paused && pause_menu.screen == PauseScreen::Main);
+                set_field(
+                    &mut node,
+                    |node| &mut node.display,
+                    display_if(pause_menu.paused && pause_menu.screen == PauseScreen::Main),
+                );
             }
-            ViewerUiPanel::Discover => node.display = display_if(pause_menu.discovering()),
+            ViewerUiPanel::Discover => {
+                set_field(
+                    &mut node,
+                    |node| &mut node.display,
+                    display_if(pause_menu.discovering()),
+                );
+            }
             ViewerUiPanel::PauseSettings => {
-                node.display =
-                    display_if(pause_menu.paused && pause_menu.screen == PauseScreen::Settings);
+                set_field(
+                    &mut node,
+                    |node| &mut node.display,
+                    display_if(settings_open),
+                );
             }
             ViewerUiPanel::PauseControls => {
-                node.display =
-                    display_if(pause_menu.paused && pause_menu.screen == PauseScreen::Controls);
+                set_field(
+                    &mut node,
+                    |node| &mut node.display,
+                    display_if(pause_menu.paused && pause_menu.screen == PauseScreen::Controls),
+                );
             }
             ViewerUiPanel::PauseAnimations => {
-                node.display =
-                    display_if(pause_menu.paused && pause_menu.screen == PauseScreen::Animations);
+                set_field(
+                    &mut node,
+                    |node| &mut node.display,
+                    display_if(pause_menu.paused && pause_menu.screen == PauseScreen::Animations),
+                );
             }
             ViewerUiPanel::PauseExperimental => {
-                node.display =
-                    display_if(pause_menu.paused && pause_menu.screen == PauseScreen::Experimental);
+                set_field(
+                    &mut node,
+                    |node| &mut node.display,
+                    display_if(pause_menu.paused && pause_menu.screen == PauseScreen::Experimental),
+                );
             }
             ViewerUiPanel::PauseScenery => {
-                node.display =
-                    display_if(pause_menu.paused && pause_menu.screen == PauseScreen::Scenery);
+                set_field(
+                    &mut node,
+                    |node| &mut node.display,
+                    display_if(pause_menu.paused && pause_menu.screen == PauseScreen::Scenery),
+                );
             }
-            ViewerUiPanel::ResolutionScaleFill => {
-                node.width = Val::Percent(render_resolution.slider_percent());
+            ViewerUiPanel::ResolutionScaleFill if settings_open => {
+                set_field(
+                    &mut node,
+                    |node| &mut node.width,
+                    Val::Percent(render_resolution.slider_percent()),
+                );
             }
-            ViewerUiPanel::AudioVolumeFill => {
-                node.width = Val::Percent(audio_settings.slider_percent());
+            ViewerUiPanel::AudioVolumeFill if settings_open => {
+                set_field(
+                    &mut node,
+                    |node| &mut node.width,
+                    Val::Percent(audio_settings.slider_percent()),
+                );
             }
             _ => {}
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn update_start_panels(
     pause_menu: Res<PauseMenuState>,
     start_menu: Res<StartMenuState>,
     form: Res<SourcesForm>,
+    added: Query<(), Added<ViewerUiPanel>>,
+    mut initialized: Local<bool>,
+    mut was_open: Local<bool>,
     mut panel_query: UiPanelQuery,
 ) {
+    let open = pause_menu.catalog_options_open();
+    if !open {
+        let needs_hide = !*initialized || *was_open || !added.is_empty();
+        *initialized = true;
+        *was_open = false;
+        if !needs_hide {
+            return;
+        }
+        for (mut node, panel) in &mut panel_query {
+            if matches!(panel, ViewerUiPanel::StartOverlay) {
+                set_field(&mut node, |node| &mut node.display, Display::None);
+            }
+        }
+        return;
+    }
+    let just_opened = !*was_open;
+    let changed = pause_menu.is_changed() || start_menu.is_changed() || form.is_changed();
+    if *initialized && !just_opened && !changed && added.is_empty() {
+        return;
+    }
+    *initialized = true;
+    *was_open = true;
+
     for (mut node, panel) in &mut panel_query {
         match panel {
             ViewerUiPanel::StartOverlay => {
-                node.display = display_if(pause_menu.catalog_options_open());
+                set_field(&mut node, |node| &mut node.display, Display::Flex);
             }
             other => {
                 if let Some(display) =
                     sources_panel::source_form_panel_display(*other, &start_menu, &form)
                 {
-                    node.display = display;
+                    set_field(&mut node, |node| &mut node.display, display);
                 }
             }
         }
@@ -3009,8 +3357,16 @@ pub fn update_start_panels(
 
 pub fn update_navigation_button_colors(
     _navigation: Res<NavigationSettings>,
+    changed_interactions: Query<(), (With<ViewerUiButton>, Changed<Interaction>)>,
+    added: Query<(), Added<ViewerUiButton>>,
+    mut initialized: Local<bool>,
     mut button_query: UiButtonColorQuery,
 ) {
+    if *initialized && changed_interactions.is_empty() && added.is_empty() {
+        return;
+    }
+    *initialized = true;
+
     for (button, interaction, color) in &mut button_query {
         let active = match button {
             ViewerUiButton::Slower
@@ -3023,13 +3379,36 @@ pub fn update_navigation_button_colors(
     }
 }
 
+type AddedBillboardButtonsQuery<'w, 's> = Query<
+    'w,
+    's,
+    (),
+    Or<(
+        Added<ViewerUiButton>,
+        Added<ViewerUiText>,
+        Added<BillboardAxisSegments>,
+    )>,
+>;
+
+#[allow(clippy::too_many_arguments)]
 pub fn update_billboard_button_colors(
     billboard_facing: Res<BillboardFacingSettings>,
     billboard_controls: Res<BillboardControls>,
+    added: AddedBillboardButtonsQuery,
+    mut initialized: Local<bool>,
     mut keys: Query<(&ViewerUiButton, &mut HudKey)>,
     mut toggles: Query<(&ViewerUiText, &mut hud_style::HudToggle)>,
     mut axes: Query<&mut hud_style::HudSegmented, With<BillboardAxisSegments>>,
 ) {
+    if *initialized
+        && !billboard_facing.is_changed()
+        && !billboard_controls.is_changed()
+        && added.is_empty()
+    {
+        return;
+    }
+    *initialized = true;
+
     for (button, key) in &mut keys {
         match button {
             ViewerUiButton::TextureLower
@@ -3064,12 +3443,23 @@ pub fn update_billboard_button_colors(
     }
 }
 
+type AddedDebugButtonsQuery<'w, 's> =
+    Query<'w, 's, (), Or<(Added<ViewerUiButton>, Added<ViewerUiText>)>>;
+
+#[allow(clippy::too_many_arguments)]
 pub fn update_debug_button_colors(
     debug_settings: Res<DebugSettings>,
     benchmark: Res<BenchmarkControls>,
+    added: AddedDebugButtonsQuery,
+    mut initialized: Local<bool>,
     mut keys: Query<(&ViewerUiButton, &mut HudKey)>,
     mut toggles: Query<(&ViewerUiText, &mut HudToggle)>,
 ) {
+    if *initialized && !debug_settings.is_changed() && !benchmark.is_changed() && added.is_empty() {
+        return;
+    }
+    *initialized = true;
+
     for (mark, toggle) in &mut toggles {
         if matches!(mark, ViewerUiText::DistanceIndicatorMark) {
             toggle
@@ -3093,7 +3483,17 @@ pub fn update_debug_button_colors(
     }
 }
 
-pub fn update_performance_button_colors(mut button_query: UiButtonColorQuery) {
+pub fn update_performance_button_colors(
+    changed_interactions: Query<(), (With<ViewerUiButton>, Changed<Interaction>)>,
+    added: Query<(), Added<ViewerUiButton>>,
+    mut initialized: Local<bool>,
+    mut button_query: UiButtonColorQuery,
+) {
+    if *initialized && changed_interactions.is_empty() && added.is_empty() {
+        return;
+    }
+    *initialized = true;
+
     for (button, interaction, color) in &mut button_query {
         if matches!(button, ViewerUiButton::TogglePerformancePill) {
             set_header_color(color, interaction);
@@ -3101,13 +3501,26 @@ pub fn update_performance_button_colors(mut button_query: UiButtonColorQuery) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn update_pause_button_colors(
     pause_menu: Res<PauseMenuState>,
     playback_settings: Res<PlaybackSettings>,
     view_settings: Res<ViewSettings>,
     download_settings: Res<DownloadSettings>,
+    changed_interactions: Query<(), (With<ViewerUiButton>, Changed<Interaction>)>,
+    added: Query<(), Added<ViewerUiButton>>,
+    mut initialized: Local<bool>,
     mut button_query: UiButtonColorQuery,
 ) {
+    let changed = pause_menu.is_changed()
+        || playback_settings.is_changed()
+        || view_settings.is_changed()
+        || download_settings.is_changed();
+    if *initialized && !changed && changed_interactions.is_empty() && added.is_empty() {
+        return;
+    }
+    *initialized = true;
+
     for (button, interaction, color) in &mut button_query {
         let active = match button {
             ViewerUiButton::PauseSettings => pause_menu.screen == PauseScreen::Settings,
@@ -3141,7 +3554,17 @@ pub fn update_pause_button_colors(
 
 /// Colors the settings sliders' tracks. The texture budget slider is a
 /// dot-matrix display that draws its own glass, so it is left alone.
-pub fn update_resolution_button_colors(mut button_query: UiButtonColorQuery) {
+pub fn update_resolution_button_colors(
+    changed_interactions: Query<(), (With<ViewerUiButton>, Changed<Interaction>)>,
+    added: Query<(), Added<ViewerUiButton>>,
+    mut initialized: Local<bool>,
+    mut button_query: UiButtonColorQuery,
+) {
+    if *initialized && changed_interactions.is_empty() && added.is_empty() {
+        return;
+    }
+    *initialized = true;
+
     for (button, interaction, color) in &mut button_query {
         if matches!(
             button,
@@ -3152,11 +3575,25 @@ pub fn update_resolution_button_colors(mut button_query: UiButtonColorQuery) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn update_start_button_colors(
     start_menu: Res<StartMenuState>,
     form: Res<SourcesForm>,
+    changed_interactions: Query<(), (With<ViewerUiButton>, Changed<Interaction>)>,
+    added: Query<(), Added<ViewerUiButton>>,
+    mut initialized: Local<bool>,
     mut button_query: UiButtonColorQuery,
 ) {
+    if *initialized
+        && !start_menu.is_changed()
+        && !form.is_changed()
+        && changed_interactions.is_empty()
+        && added.is_empty()
+    {
+        return;
+    }
+    *initialized = true;
+
     for (button, interaction, color) in &mut button_query {
         match button {
             ViewerUiButton::StartAddFolder
@@ -3192,9 +3629,21 @@ pub fn update_start_button_colors(
 
 pub fn update_perf_graph_bars(
     performance: Res<PerformanceMetrics>,
+    added: Query<(), Added<PerfGraph>>,
+    mut was_expanded: Local<bool>,
     mut graphs: Query<(&PerfGraph, &mut hud_style::DotMatrix)>,
 ) {
     use hud_style::{ColumnLevel, MatrixFill};
+
+    if !performance.metrics_pill_expanded {
+        *was_expanded = false;
+        return;
+    }
+    let just_opened = !*was_expanded;
+    if !just_opened && !performance.is_changed() && added.is_empty() {
+        return;
+    }
+    *was_expanded = true;
 
     for (graph, mut matrix) in &mut graphs {
         let MatrixFill::Levels(levels) = &mut matrix.bypass_change_detection().fill else {
@@ -3918,6 +4367,7 @@ fn spawn_billboard_stats(parent: &mut ChildSpawnerCommands) {
         ("Axis", BillboardStat::Axis),
         ("Entities", BillboardStat::Entities),
         ("Hero", BillboardStat::Loaded),
+        ("Mid atlas", BillboardStat::MidTiles),
         ("Base atlas", BillboardStat::BaseTiles),
         ("Pending", BillboardStat::Pending),
         ("In flight", BillboardStat::InFlight),
@@ -4298,6 +4748,20 @@ pub(crate) fn set_field<T, V: PartialEq>(
     }
     *slot = value;
     target.set_changed();
+}
+
+/// Sets `text` to `value` and marks it changed only when the string actually
+/// differs, avoiding redundant cosmic-text shaping and Taffy relayout on
+/// unchanged UI labels.
+pub(crate) fn set_text_if_neq(text: &mut Mut<Text>, value: impl AsRef<str>) {
+    let next = value.as_ref();
+    let slot = &mut text.bypass_change_detection().0;
+    if slot == next {
+        return;
+    }
+    slot.clear();
+    slot.push_str(next);
+    text.set_changed();
 }
 
 #[allow(clippy::disallowed_methods)]
@@ -5044,6 +5508,675 @@ mod tests {
         assert_eq!(
             fonts.text_font(theme, hud_style::TextRole::Label).font,
             hud_style::GEIST_MONO
+        );
+    }
+
+    #[test]
+    fn mid_atlas_stat_and_billboards_summary_reflect_three_tier_coverage() {
+        let mut controls = BillboardControls::new(6144, 0);
+        controls.billboards_pill_expanded = true;
+        let mut app = App::new();
+        app.insert_resource(BillboardFacingSettings::default())
+            .insert_resource(controls)
+            .insert_resource(BillboardStats {
+                entity_count: 500,
+                loaded: 40,
+                mid_tiled: 120,
+                base_tiled: 200,
+                unique_covered: 260,
+                ..default()
+            })
+            .add_systems(Startup, |mut commands: Commands| {
+                spawn_viewer_ui(&mut commands);
+            })
+            .add_systems(Update, update_billboard_text);
+
+        app.update();
+
+        let read_summary = |world: &mut World| -> String {
+            world
+                .query::<(&ViewerUiText, &Text)>()
+                .iter(world)
+                .find_map(|(kind, text)| {
+                    matches!(kind, ViewerUiText::BillboardsSummary).then(|| text.0.clone())
+                })
+                .expect("BillboardsSummary exists")
+        };
+        let read_stat = |world: &mut World, target: fn(&BillboardStat) -> bool| -> String {
+            world
+                .query::<(&BillboardStat, &Text)>()
+                .iter(world)
+                .find_map(|(stat, text)| target(stat).then(|| text.0.clone()))
+                .expect("BillboardStat exists")
+        };
+
+        assert_eq!(
+            read_stat(app.world_mut(), |s| matches!(s, BillboardStat::Loaded)),
+            "40"
+        );
+        assert_eq!(
+            read_stat(app.world_mut(), |s| matches!(s, BillboardStat::MidTiles)),
+            "120"
+        );
+        assert_eq!(
+            read_stat(app.world_mut(), |s| matches!(s, BillboardStat::BaseTiles)),
+            "200"
+        );
+        assert_eq!(read_summary(app.world_mut()), "Billboards   260/500  ");
+
+        // Fallback when `unique_covered == 0` (e.g. partial test fixtures):
+        // falls back to `max(loaded, mid_tiled, base_tiled)`.
+        {
+            let mut stats = app.world_mut().resource_mut::<BillboardStats>();
+            stats.loaded = 15;
+            stats.mid_tiled = 80;
+            stats.base_tiled = 50;
+            stats.unique_covered = 0;
+        }
+        app.update();
+        assert_eq!(
+            read_stat(app.world_mut(), |s| matches!(s, BillboardStat::MidTiles)),
+            "80"
+        );
+        assert_eq!(read_summary(app.world_mut()), "Billboards    80/500  ");
+    }
+
+    #[test]
+    fn steady_state_flight_dirties_zero_hidden_ui_and_transitions_stay_fresh() {
+        use std::time::Duration;
+
+        use crate::hud_chrome::{CruiseMeter, HudInk, Readout};
+        use crate::hud_style::{
+            ControlMaterial, DotMatrix, DotMatrixMaterial, HudStylePlugin, HudTheme, MatrixFill,
+            StatusLamp,
+        };
+        use bevy::asset::{AssetEvent, AssetPlugin};
+        use bevy::camera::visibility::VisibilityPlugin;
+        use bevy::camera::{ComputedCameraValues, RenderTargetInfo, Viewport};
+        use bevy::input::InputPlugin;
+        use bevy::text::TextPlugin;
+        use bevy::time::TimeUpdateStrategy;
+        use bevy::ui::UiPlugin;
+        use spatial_api::{CrawlBudget, CrawlUsage, DiscoveryJob};
+
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            AssetPlugin::default(),
+            InputPlugin,
+            TransformPlugin,
+            VisibilityPlugin,
+            TextPlugin,
+            UiPlugin,
+            bevy::picking::PickingPlugin,
+            bevy::picking::InteractionPlugin,
+        ))
+        .init_asset::<Mesh>()
+        .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::ZERO))
+        .init_asset::<Shader>()
+        .init_asset::<Image>()
+        .init_asset::<TextureAtlasLayout>()
+        .add_plugins((
+            HudStylePlugin {
+                user_theme_path: None,
+            },
+            MenuStylePlugin,
+            HudFramePlugin,
+            discovery_panel::DiscoverPanelPlugin,
+        ))
+        .insert_resource(NavigationSettings::new(10.0, 10.0))
+        .init_resource::<ControlPanelState>()
+        .init_resource::<BillboardFacingSettings>()
+        .insert_resource(BillboardControls::new(6144, 0))
+        .init_resource::<BillboardStats>()
+        .init_resource::<FolderControls>()
+        .init_resource::<EditControls>()
+        .init_resource::<SearchControls>()
+        .init_resource::<ScoreHudState>()
+        .init_resource::<SessionHudState>()
+        .init_resource::<DebugSettings>()
+        .init_resource::<DistanceLegend>()
+        .init_resource::<BenchmarkControls>()
+        .init_resource::<PerformanceMetrics>()
+        .init_resource::<PauseMenuState>()
+        .init_resource::<RenderResolutionSettings>()
+        .init_resource::<AudioSettings>()
+        .init_resource::<PlaybackSettings>()
+        .init_resource::<ViewSettings>()
+        .init_resource::<DownloadSettings>()
+        .init_resource::<AnimationSettings>()
+        .init_resource::<ExperimentalSettings>()
+        .init_resource::<StartMenuState>()
+        .init_resource::<SourcesForm>()
+        .init_resource::<WindowPicker>()
+        .init_resource::<WindowKeyboardFocus>()
+        .init_resource::<PluginsPanel>()
+        .init_resource::<TextEntry>()
+        .init_resource::<MenuCombobox>()
+        .init_resource::<DiscoverComboState>()
+        .init_resource::<ControlBindings>()
+        .init_resource::<ControlInputState>()
+        .init_resource::<TypingFocus>()
+        .init_resource::<BindingEditor>()
+        .init_resource::<ControlsSheetState>()
+        .init_resource::<HudVisibility>()
+        .init_resource::<SelectionBox>()
+        .init_resource::<ViewerNotices>()
+        .init_resource::<UiInputCapture>()
+        .add_systems(Startup, |mut commands: Commands| {
+            spawn_viewer_ui(&mut commands);
+        })
+        .add_systems(
+            Update,
+            (
+                update_ui_input_capture,
+                update_navigation_text,
+                update_control_text,
+                update_billboard_text,
+                update_folder_text,
+                update_search_text,
+                update_score_hud,
+                update_session_hud,
+                update_debug_text,
+                update_performance_text,
+                update_resolution_text,
+                update_audio_text,
+                update_animation_text,
+                update_experimental_text,
+                update_start_text,
+                update_window_picker_text,
+                update_plugins_text,
+                update_viewer_notices,
+                update_distance_legend,
+            )
+                .chain(),
+        )
+        .add_systems(
+            Update,
+            (
+                update_navigation_panels,
+                update_control_panels,
+                update_billboard_panels,
+                update_folder_panels,
+                update_search_panels,
+                update_debug_panels,
+                update_performance_panels,
+                update_pause_panels,
+                update_animation_panels,
+                update_start_panels,
+                update_window_picker_panels,
+                update_plugins_panels,
+                update_perf_graph_bars,
+                update_rename_prompt,
+                update_controls_sheet,
+                update_hud_panels,
+                update_selection_box,
+                choice_control::update_menu_combobox,
+                scroll_experimental_screen,
+            )
+                .chain(),
+        )
+        .add_systems(
+            Update,
+            (
+                update_navigation_button_colors,
+                update_control_button_colors,
+                update_billboard_button_colors,
+                update_folder_button_colors,
+                update_edit_button_colors,
+                update_search_button_colors,
+                update_debug_button_colors,
+                update_performance_button_colors,
+                update_pause_button_colors,
+                update_resolution_button_colors,
+                update_animation_button_colors,
+                update_experimental_button_colors,
+                update_controls_sheet_colors,
+                update_start_button_colors,
+                update_window_picker_button_colors,
+                update_plugins_button_colors,
+            )
+                .chain(),
+        );
+
+        let size = UVec2::new(1280, 720);
+        app.world_mut().spawn((
+            bevy::window::Window {
+                resolution: bevy::window::WindowResolution::new(size.x, size.y),
+                ..default()
+            },
+            bevy::window::PrimaryWindow,
+        ));
+
+        let step_ms = |app: &mut App, ms: u64| {
+            *app.world_mut().resource_mut::<TimeUpdateStrategy>() =
+                TimeUpdateStrategy::ManualDuration(Duration::from_millis(ms));
+            app.update();
+        };
+
+        // Give the spawned UI camera a viewport so UiPlugin lays out nodes.
+        step_ms(&mut app, 0);
+        {
+            let mut q = app
+                .world_mut()
+                .query_filtered::<&mut Camera, With<Camera2d>>();
+            for mut cam in q.iter_mut(app.world_mut()) {
+                cam.computed = ComputedCameraValues {
+                    target_info: Some(RenderTargetInfo {
+                        physical_size: size,
+                        scale_factor: 1.0,
+                    }),
+                    ..default()
+                };
+                cam.viewport = Some(Viewport {
+                    physical_size: size,
+                    ..default()
+                });
+            }
+        }
+
+        // Start a live pulsing Discover job, open Discover so the header lamp
+        // becomes lit + LivePulse with a live ControlMaterial, then close it.
+        {
+            let mut panel = app.world_mut().resource_mut::<discovery_panel::Panel>();
+            panel.pools.job = Some(DiscoveryJob {
+                task_id: "job-1".into(),
+                usage: CrawlUsage::default(),
+                budget: CrawlBudget::default(),
+                elapsed_ms: 500,
+                staged: 12,
+                skipped: 0,
+                message: "Searching".into(),
+                finished: false,
+                cancelled: false,
+                error: None,
+                pools: Vec::new(),
+            });
+            app.world_mut()
+                .resource_mut::<PauseMenuState>()
+                .open_discovery();
+        }
+        step_ms(&mut app, 0);
+        step_ms(&mut app, 100);
+
+        // Confirm the Discover job lamp actually became lit with a ControlMaterial while open.
+        let read_discover_lamp = |world: &mut World| -> (f32, BoxShadow) {
+            let mut q = world.query_filtered::<(
+                &StatusLamp,
+                &MaterialNode<ControlMaterial>,
+                &BoxShadow,
+            ), With<discovery_panel::DiscoverHeaderJobLamp>>();
+            let (lamp, mat_node, shadow) = q
+                .iter(world)
+                .next()
+                .expect("DiscoverHeaderJobLamp with ControlMaterial and BoxShadow exists");
+            assert!(lamp.lit, "expected DiscoverHeaderJobLamp to be lit");
+            let mat = world
+                .resource::<Assets<ControlMaterial>>()
+                .get(mat_node.id())
+                .expect("ControlMaterial asset exists");
+            (mat.uniform.params.y, shadow.clone())
+        };
+        let (lamp_opacity_while_open, _) = read_discover_lamp(app.world_mut());
+        assert!(
+            lamp_opacity_while_open < 1.0,
+            "expected open Discover job lamp to pulse (< 1.0), got {lamp_opacity_while_open}"
+        );
+
+        // Close Discover back into 3D flight and settle for 3 frames.
+        app.world_mut().resource_mut::<PauseMenuState>().paused = false;
+        for _ in 0..3 {
+            app.world_mut()
+                .resource_mut::<PerformanceMetrics>()
+                .sample(0.016);
+            step_ms(&mut app, 16);
+        }
+
+        // Helper: true when `entity` or any ancestor is hidden via Display::None
+        // or Visibility::Hidden.
+        let is_hidden = |world: &World, mut entity: Entity| -> bool {
+            loop {
+                if world
+                    .get::<Node>(entity)
+                    .is_some_and(|node| node.display == Display::None)
+                {
+                    return true;
+                }
+                if world
+                    .get::<Visibility>(entity)
+                    .is_some_and(|vis| *vis == Visibility::Hidden)
+                {
+                    return true;
+                }
+                let Some(parent) = world.get::<ChildOf>(entity) else {
+                    return false;
+                };
+                entity = parent.parent();
+            }
+        };
+
+        let mut control_ev_reader = app
+            .world()
+            .resource::<Messages<AssetEvent<ControlMaterial>>>()
+            .get_cursor();
+        let mut dot_ev_reader = app
+            .world()
+            .resource::<Messages<AssetEvent<DotMatrixMaterial>>>()
+            .get_cursor();
+        // Drain warmup events.
+        let _ = control_ev_reader
+            .read(
+                app.world()
+                    .resource::<Messages<AssetEvent<ControlMaterial>>>(),
+            )
+            .count();
+        let _ = dot_ev_reader
+            .read(
+                app.world()
+                    .resource::<Messages<AssetEvent<DotMatrixMaterial>>>(),
+            )
+            .count();
+
+        let baseline_tick = app.world().read_change_tick();
+        let (lamp_opacity_settled, lamp_shadow_settled) = read_discover_lamp(app.world_mut());
+
+        // Steady-state 3D flight frame:
+        // - Real time advances 50ms (< 200ms FPS throttle) while PerformanceMetrics samples,
+        // - BillboardStats updates while Billboards drawer is collapsed,
+        // - RenderResolutionSettings changes while Settings screen is closed,
+        // - Discover job is STILL running (lit + LivePulse) while Discover is closed.
+        let fps_before_throttle = app
+            .world_mut()
+            .query::<(&Readout, &Text)>()
+            .iter(app.world())
+            .find_map(|(kind, text)| matches!(kind, Readout::Fps).then(|| text.0.clone()))
+            .expect("Readout::Fps exists");
+        {
+            let mut perf = app.world_mut().resource_mut::<PerformanceMetrics>();
+            perf.sample(0.012);
+            perf.fps = 199.0;
+        }
+        {
+            let mut stats = app.world_mut().resource_mut::<BillboardStats>();
+            stats.entity_count = 8011;
+            stats.loaded = 64;
+            stats.mid_tiled = 240;
+            stats.base_tiled = 1200;
+            stats.unique_covered = 1504;
+        }
+        app.world_mut()
+            .resource_mut::<RenderResolutionSettings>()
+            .set_scale(0.75);
+        step_ms(&mut app, 50);
+
+        let (lamp_opacity_closed, lamp_shadow_closed) = read_discover_lamp(app.world_mut());
+        assert_eq!(
+            lamp_opacity_closed, lamp_opacity_settled,
+            "closed Discover job lamp ControlMaterial pulse uniform must stay frozen"
+        );
+        assert_eq!(
+            lamp_shadow_closed, lamp_shadow_settled,
+            "closed Discover job lamp BoxShadow must stay frozen"
+        );
+
+        let fps_during_throttle = app
+            .world_mut()
+            .query::<(&Readout, &Text)>()
+            .iter(app.world())
+            .find_map(|(kind, text)| matches!(kind, Readout::Fps).then(|| text.0.clone()))
+            .expect("Readout::Fps exists");
+        assert_eq!(
+            fps_during_throttle, fps_before_throttle,
+            "Readout::Fps must throttle text reshaping within the 200ms window"
+        );
+
+        let this_run = app.world().read_change_tick();
+        let mut dirty_hidden_texts = Vec::new();
+        {
+            let mut q = app.world_mut().query::<(Entity, Ref<Text>)>();
+            for (entity, text) in q.iter(app.world()) {
+                if text.last_changed().is_newer_than(baseline_tick, this_run)
+                    && is_hidden(app.world(), entity)
+                {
+                    dirty_hidden_texts.push((entity, text.0.clone()));
+                }
+            }
+        }
+        let mut dirty_hidden_nodes = Vec::new();
+        {
+            let mut q = app.world_mut().query::<(Entity, Ref<Node>)>();
+            for (entity, node) in q.iter(app.world()) {
+                if node.last_changed().is_newer_than(baseline_tick, this_run)
+                    && is_hidden(app.world(), entity)
+                {
+                    dirty_hidden_nodes.push(entity);
+                }
+            }
+        }
+        let mut dirty_hidden_matrices = Vec::new();
+        {
+            let mut q = app.world_mut().query::<(Entity, Ref<DotMatrix>)>();
+            for (entity, matrix) in q.iter(app.world()) {
+                if matrix.last_changed().is_newer_than(baseline_tick, this_run)
+                    && is_hidden(app.world(), entity)
+                {
+                    dirty_hidden_matrices.push(entity);
+                }
+            }
+        }
+        let modified_control_mats = control_ev_reader
+            .read(
+                app.world()
+                    .resource::<Messages<AssetEvent<ControlMaterial>>>(),
+            )
+            .filter(|ev| matches!(ev, AssetEvent::Modified { .. }))
+            .count();
+        let modified_dot_mats = dot_ev_reader
+            .read(
+                app.world()
+                    .resource::<Messages<AssetEvent<DotMatrixMaterial>>>(),
+            )
+            .filter(|ev| matches!(ev, AssetEvent::Modified { .. }))
+            .count();
+
+        assert!(
+            dirty_hidden_texts.is_empty(),
+            "steady-state flight must dirty 0 hidden Texts, got: {dirty_hidden_texts:?}"
+        );
+        assert!(
+            dirty_hidden_nodes.is_empty(),
+            "steady-state flight must dirty 0 hidden Nodes, got: {dirty_hidden_nodes:?}"
+        );
+        assert!(
+            dirty_hidden_matrices.is_empty(),
+            "steady-state flight must dirty 0 hidden DotMatrix widgets, got: {dirty_hidden_matrices:?}"
+        );
+        assert_eq!(
+            modified_control_mats, 0,
+            "closed Discover pulsing lamp must emit 0 ControlMaterial::Modified events"
+        );
+        assert_eq!(
+            modified_dot_mats, 0,
+            "collapsed perf graphs must emit 0 DotMatrixMaterial::Modified events"
+        );
+
+        // Visible flight HUD must still update speed, cruise meter, and FPS (once >= 200ms).
+        {
+            let mut nav = app.world_mut().resource_mut::<NavigationSettings>();
+            nav.status.effective_speed = 42.5;
+            nav.status.cruise_pressure = 0.75;
+        }
+        app.world_mut().resource_mut::<PerformanceMetrics>().fps = 240.0;
+        step_ms(&mut app, 250);
+
+        let speed_text = app
+            .world_mut()
+            .query::<(&Readout, &Text)>()
+            .iter(app.world())
+            .find_map(|(kind, text)| matches!(kind, Readout::Speed).then(|| text.0.clone()))
+            .expect("Readout::Speed exists");
+        let fps_text = app
+            .world_mut()
+            .query::<(&Readout, &Text)>()
+            .iter(app.world())
+            .find_map(|(kind, text)| matches!(kind, Readout::Fps).then(|| text.0.clone()))
+            .expect("Readout::Fps exists");
+        let meter_fraction = app
+            .world_mut()
+            .query_filtered::<&DotMatrix, With<CruiseMeter>>()
+            .single(app.world())
+            .map(|matrix| match matrix.fill {
+                MatrixFill::Fraction { fraction, .. } => fraction,
+                MatrixFill::Levels(_) => panic!("CruiseMeter uses fraction fill"),
+            })
+            .expect("CruiseMeter exists");
+        assert_eq!(speed_text, "42.5");
+        assert_eq!(fps_text, "240");
+        assert!((meter_fraction - 0.75).abs() < 1e-4);
+
+        // Transition edge (closed -> open): opening Billboards drawer populates updated
+        // stats on frame 1 (zero 1-frame stale text), and closing hides it cleanly.
+        app.world_mut()
+            .resource_mut::<BillboardControls>()
+            .billboards_pill_expanded = true;
+        app.update();
+        let loaded_text = app
+            .world_mut()
+            .query::<(&BillboardStat, &Text)>()
+            .iter(app.world())
+            .find_map(|(stat, text)| matches!(stat, BillboardStat::Loaded).then(|| text.0.clone()))
+            .expect("BillboardStat::Loaded exists");
+        assert_eq!(loaded_text, "64");
+        app.world_mut()
+            .resource_mut::<BillboardControls>()
+            .billboards_pill_expanded = false;
+        app.update();
+        let billboards_hidden = app
+            .world_mut()
+            .query::<(&ViewerUiPanel, &Node)>()
+            .iter(app.world())
+            .any(|(panel, node)| {
+                matches!(panel, ViewerUiPanel::BillboardsExpanded) && node.display == Display::None
+            });
+        assert!(billboards_hidden);
+
+        // Transition edge (closed -> open -> closed): opening Performance drawer populates
+        // PerformanceDetails and PerfGraph bars on frame 1, and closing hides it cleanly.
+        app.world_mut()
+            .resource_mut::<PerformanceMetrics>()
+            .metrics_pill_expanded = true;
+        app.update();
+        let perf_details = app
+            .world_mut()
+            .query::<(&ViewerUiText, &Text)>()
+            .iter(app.world())
+            .find_map(|(kind, text)| {
+                matches!(kind, ViewerUiText::PerformanceDetails).then(|| text.0.clone())
+            })
+            .expect("PerformanceDetails exists");
+        assert!(
+            perf_details.contains("240.0 fps"),
+            "PerformanceDetails must populate fresh text on frame 1 of opening, got: {perf_details:?}"
+        );
+        let perf_graph_populated = app
+            .world_mut()
+            .query::<(&PerfGraph, &DotMatrix)>()
+            .iter(app.world())
+            .any(|(graph, matrix)| {
+                matches!(graph, PerfGraph::Time)
+                    && matches!(&matrix.fill, MatrixFill::Levels(levels) if levels.iter().any(|c| c.level > 0.0))
+            });
+        assert!(
+            perf_graph_populated,
+            "PerfGraph::Time must populate fresh levels on frame 1 of opening"
+        );
+        app.world_mut()
+            .resource_mut::<PerformanceMetrics>()
+            .metrics_pill_expanded = false;
+        app.update();
+        let perf_hidden = app
+            .world_mut()
+            .query::<(&ViewerUiPanel, &Node)>()
+            .iter(app.world())
+            .any(|(panel, node)| {
+                matches!(panel, ViewerUiPanel::PerformanceExpanded) && node.display == Display::None
+            });
+        assert!(perf_hidden);
+
+        // Transition edge (closed -> open): opening Settings immediately displays the
+        // 75% render scale that changed while Settings was closed.
+        {
+            let mut pause = app.world_mut().resource_mut::<PauseMenuState>();
+            pause.paused = true;
+            pause.screen = PauseScreen::Settings;
+        }
+        app.update();
+        let res_text = app
+            .world_mut()
+            .query::<(&ViewerUiText, &Text)>()
+            .iter(app.world())
+            .find_map(|(kind, text)| {
+                matches!(kind, ViewerUiText::ResolutionSummary).then(|| text.0.clone())
+            })
+            .expect("ResolutionSummary exists");
+        assert_eq!(res_text, "Render scale  75%");
+        app.world_mut().resource_mut::<PauseMenuState>().paused = false;
+        app.update();
+
+        // Transition edge (closed -> open): reopening Discover resumes live lamp pulse
+        // on the Discover job lamp's own ControlMaterial uniform (`params.y`) AND BoxShadow.
+        let _ = control_ev_reader
+            .read(
+                app.world()
+                    .resource::<Messages<AssetEvent<ControlMaterial>>>(),
+            )
+            .count();
+        app.world_mut()
+            .resource_mut::<PauseMenuState>()
+            .open_discovery();
+        step_ms(&mut app, 120);
+        let (lamp_opacity_reopen_1, lamp_shadow_reopen_1) = read_discover_lamp(app.world_mut());
+        step_ms(&mut app, 250);
+        let (lamp_opacity_reopen_2, lamp_shadow_reopen_2) = read_discover_lamp(app.world_mut());
+        let reopened_control_mats = control_ev_reader
+            .read(
+                app.world()
+                    .resource::<Messages<AssetEvent<ControlMaterial>>>(),
+            )
+            .filter(|ev| matches!(ev, AssetEvent::Modified { .. }))
+            .count();
+        assert!(
+            reopened_control_mats > 0,
+            "reopening Discover must resume live status lamp animation immediately"
+        );
+        assert!(
+            (lamp_opacity_reopen_2 - lamp_opacity_reopen_1).abs() > 1e-3,
+            "Discover job lamp ControlMaterial params.y must pulse across manual time steps ({lamp_opacity_reopen_1} -> {lamp_opacity_reopen_2})"
+        );
+        assert_ne!(
+            lamp_shadow_reopen_2, lamp_shadow_reopen_1,
+            "Discover job lamp BoxShadow glow must pulse across manual time steps"
+        );
+        app.world_mut().resource_mut::<PauseMenuState>().paused = false;
+        step_ms(&mut app, 16);
+
+        // Live HudTheme change must propagate through style_ink immediately.
+        let original_primary = app.world().resource::<HudTheme>().ink.primary;
+        let next_primary = spatial_theme::Rgba::new(0.25, 0.85, 0.45, 1.0);
+        assert_ne!(original_primary, next_primary);
+        let mut alt_theme = spatial_theme::Theme::default();
+        alt_theme.ink.primary = next_primary;
+        *app.world_mut().resource_mut::<HudTheme>() = HudTheme(alt_theme);
+        step_ms(&mut app, 16);
+        let expected_color = crate::hud_style::ui_color(next_primary);
+        let updated_primary_ink = app
+            .world_mut()
+            .query_filtered::<&TextColor, With<HudInk>>()
+            .iter(app.world())
+            .any(|color| color.0 == expected_color);
+        assert!(
+            updated_primary_ink,
+            "live HudTheme change must propagate to HudInk TextColor immediately"
         );
     }
 }

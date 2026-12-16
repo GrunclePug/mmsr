@@ -20,13 +20,13 @@ use super::{
 };
 use crate::{
     base_atlas::{BaseAtlasChunkEntity, BaseBillboardAtlas},
-    base_tile_loader::BaseTileLoader,
     folders::{face_camera, FolderKey, FolderScene, RetiringBillboard},
     image_loading::{content_half_extents, BillboardPoint, ImageLoadingState, MediaBillboard},
     image_morph::ImageMorph,
     manual_spacing::{ImagePointIndex, SelectionState},
     point_cloud::PointCloud,
     splat::SplatActive,
+    tier_classifier::BillboardTierStore,
     ExplorerScene, FlyCamera,
 };
 
@@ -686,7 +686,7 @@ pub(super) struct Display<'w, 's> {
     cloud: ResMut<'w, PointCloud>,
     navigation: ResMut<'w, NavigationTargets>,
     atlas: Option<ResMut<'w, BaseBillboardAtlas>>,
-    loader: Option<ResMut<'w, BaseTileLoader>>,
+    tiers: Option<ResMut<'w, BillboardTierStore>>,
     aabbs: Query<'w, 's, &'static mut Aabb, With<BaseAtlasChunkEntity>>,
     billboards: Query<'w, 's, (&'static MediaBillboard, &'static mut Transform), ActiveBillboard>,
     camera: Query<'w, 's, (&'static Transform, &'static Projection), With<FlyCamera>>,
@@ -699,8 +699,8 @@ impl Display<'_, '_> {
         if let Some(atlas) = self.atlas.as_deref_mut() {
             atlas.set_position(id, position, Some(&mut self.aabbs));
         }
-        if let Some(loader) = self.loader.as_deref_mut() {
-            loader.update_pending_position(id, position);
+        if let Some(tiers) = self.tiers.as_deref_mut() {
+            tiers.set_position(id, position);
         }
         self.cloud.set_point_position(id, position);
         if move_hero {

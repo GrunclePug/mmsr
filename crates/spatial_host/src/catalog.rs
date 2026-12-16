@@ -188,6 +188,7 @@ pub struct Enricher {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fence {
     pub request_id: u64,
+    pub worker_gen: u64,
     pub gen: String,
     pub repr_index: usize,
     pub stamp: Option<ContentStamp>,
@@ -3262,6 +3263,13 @@ impl Item {
             .is_some_and(|state| state.fence.as_ref().is_some_and(|fence| fence.gen == gen))
     }
 
+    /// A restored frame needs to know which items the current worker has
+    /// processed without hashing every input again on each tick.
+    pub fn worker_state(&self, enricher: &Enricher, worker_gen: u64) -> Option<&EnricherItemState> {
+        let output = self.enrichment.get(enricher)?;
+        (output.fence.as_ref()?.worker_gen == worker_gen).then_some(&output.state)
+    }
+
     pub fn facet_revision(&self, key: &str) -> u64 {
         self.facet_revisions.get(key).copied().unwrap_or_default()
     }
@@ -4160,6 +4168,7 @@ mod reactive_tests {
         };
         let fence = Fence {
             request_id: 1,
+            worker_gen: 1,
             gen: "g1".into(),
             repr_index: 0,
             stamp: None,

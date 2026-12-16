@@ -77,6 +77,8 @@ mod catalog_session;
 mod cli;
 mod kind_tile;
 mod label_font;
+mod mid_tile_loader;
+mod tier_classifier;
 mod tile_cache;
 use label_font::load_label_font;
 mod controls_store;
@@ -139,12 +141,10 @@ use axis_gizmo::{
 };
 use background_work::spawn_background;
 use base_atlas::{
-    sync_base_atlas_frame, BaseAtlasPlugin, BaseAtlasRenderBridge, BaseBillboardAtlas,
-    BaseBillboardMaterial,
+    spawn_atlas_pipeline_warmup, sync_base_atlas_frame, BaseAtlasPlugin, BaseAtlasRenderBridge,
+    BaseBillboardAtlas, BaseBillboardMaterial,
 };
-use base_tile_loader::{
-    flush_tile_cache_on_exit, receive_base_tiles, schedule_base_tile_loads, BaseTileLoader,
-};
+use base_tile_loader::{flush_tile_cache_on_exit, receive_base_tiles, BaseTileLoader};
 use bevy::render::storage::ShaderStorageBuffer;
 use billboard_menu::{
     billboard_menu_systems, BillboardMenuCommand, BillboardMenuTarget, ClipboardHandle,
@@ -169,12 +169,13 @@ use folders::{
     FolderWallMaterial, FolderWallPlugin, WithheldPlaceholders,
 };
 use image_loading::{
-    billboard_rotation, create_billboard_mesh, face_billboards_to_camera,
-    publish_image_loading_stats, receive_image_loads, schedule_image_loads,
+    billboard_rotation, commit_ready_hero_billboards, create_billboard_mesh,
+    enforce_billboard_atlas_budget, face_billboards_to_camera, publish_image_loading_stats,
+    receive_image_loads, schedule_tiered_billboard_loads, spawn_hero_pipeline_warmup,
     spawn_visible_coordinate_labels, update_billboard_coordinate_label_visibility,
     update_decode_budget, BillboardAxisLabels, BillboardLabelFont, BillboardPoint,
-    BillboardWorldSize, ImageLoadingState, MediaBillboard, PreparedPendingIndex,
-    BILLBOARD_GPU_UPLOAD_BYTES_PER_FRAME,
+    BillboardWorldSize, FrameUploadBudget, HeroReadinessPlugin, HeroSurfaceReadinessBridge,
+    ImageLoadingState, MediaBillboard, PreparedPendingIndex, BILLBOARD_GPU_UPLOAD_BYTES_PER_FRAME,
 };
 use image_morph::{ImageMorph, ImageMorphPlugin};
 use manual_spacing::{
@@ -184,9 +185,10 @@ use manual_spacing::{
 };
 use media_probe::{receive_media_probes, MediaProbes};
 use media_settings::{save_media_settings, save_media_settings_on_exit, MediaSettings};
+use mid_tile_loader::{receive_mid_tiles, sync_atlas_point_cloud_hiding, MidTileLoader};
 use point_cloud::{
     apply_point_cloud_edits, spawn_boundary_walls, update_view_bounds, PointCloud,
-    PointCloudMaterial, PointCloudPlugin, ViewBounds,
+    PointCloudMaterial, PointCloudPlugin, PointCloudRenderBridge, ViewBounds,
 };
 use scores::{
     navigate_scores, sync_score_rims, update_score_point_colors, ScoreMatches, ScoreRimAssets,
@@ -197,6 +199,7 @@ use session_stream::{
     SessionStreamTask,
 };
 use sources_store::load_last_sources;
+use tier_classifier::{BillboardTierStore, CameraMotionTracker};
 use tile_cache::TileCacheConfig;
 use trajectories::{handle_trajectory_actions, sync_trajectory_overlay, TrajectoryPaths};
 use video_controls::{
@@ -228,6 +231,9 @@ struct TileCacheOverrides {
 struct BaseAtlasSetup<'w> {
     atlas: ResMut<'w, BaseBillboardAtlas>,
     bridge: ResMut<'w, BaseAtlasRenderBridge>,
+    point_cloud_bridge: ResMut<'w, PointCloudRenderBridge>,
+    tiers: ResMut<'w, BillboardTierStore>,
+    hero_readiness: Option<ResMut<'w, HeroSurfaceReadinessBridge>>,
     materials: ResMut<'w, Assets<BaseBillboardMaterial>>,
     storage_buffers: Res<'w, Assets<ShaderStorageBuffer>>,
     overrides: Option<Res<'w, TileCacheOverrides>>,
@@ -240,6 +246,9 @@ struct BaseAtlasHandoff<'w> {
     atlas: Option<ResMut<'w, BaseBillboardAtlas>>,
     bridge: Option<ResMut<'w, BaseAtlasRenderBridge>>,
     loader: Option<ResMut<'w, BaseTileLoader>>,
+    mid_loader: Option<ResMut<'w, MidTileLoader>>,
+    hero_readiness: Option<Res<'w, HeroSurfaceReadinessBridge>>,
+    tiers: ResMut<'w, BillboardTierStore>,
     materials: Option<ResMut<'w, Assets<BaseBillboardMaterial>>>,
     meshes: Option<ResMut<'w, Assets<Mesh>>>,
     storage_buffers: Option<Res<'w, Assets<ShaderStorageBuffer>>>,
@@ -334,8 +343,29 @@ const MIN_WINDOW_HEIGHT: f32 = 540.0;
 /// concurrency buys throughput only until it starts costing frames.
 const NON_DECODE_THREAD_RESERVE: usize = 8;
 
+#[cfg(target_os = "linux")]
+fn lower_background_worker_priority() {
+    // On Linux NPTL, `setpriority(PRIO_PROCESS, 0, nice)` adjusts only the
+    // calling thread's scheduling niceness without requiring privileges.
+    // Running background decode/BC7 threads at nice +10 keeps them from
+    // preempting the main, PostUpdate, or Vulkan render threads under load
+    // while still saturating idle cores. Bevy's async `PipelineCache` also
+    // shares `AsyncComputeTaskPool`, which is acceptable since shader
+    // compilation is already off the main thread.
+    const PRIO_PROCESS: i32 = 0;
+    const BACKGROUND_WORKER_NICE: i32 = 10;
+    extern "C" {
+        fn setpriority(which: i32, who: u32, prio: i32) -> i32;
+    }
+    // SAFETY: Linux NPTL `setpriority(PRIO_PROCESS, 0, prio)` adjusts only the
+    // calling thread's scheduling niceness and returns an error code on failure.
+    unsafe {
+        let _ = setpriority(PRIO_PROCESS, 0, BACKGROUND_WORKER_NICE);
+    }
+}
+
 /// Sizes Bevy's task pools so the async-compute pool can actually run
-/// `decode_budget` concurrent decodes.
+/// `decode_budget` concurrent decodes without preempting render/ECS threads.
 ///
 /// Every poster and video first-frame decode is dispatched onto
 /// `AsyncComputeTaskPool` by [`background_work::spawn_background`], and
@@ -349,16 +379,33 @@ const NON_DECODE_THREAD_RESERVE: usize = 8;
 /// shrinks below Bevy's own default.
 fn media_decode_task_pool_options(decode_budget: usize) -> TaskPoolOptions {
     const BEVY_DEFAULT_ASYNC_COMPUTE_THREADS: usize = 4;
+    const MAX_ECS_COMPUTE_THREADS: usize = 8;
     let total_threads = bevy::tasks::available_parallelism();
     let spare = total_threads.saturating_sub(NON_DECODE_THREAD_RESERVE);
     let decode_threads = decode_budget
         .min(spare)
         .max(BEVY_DEFAULT_ASYNC_COMPUTE_THREADS);
+    let compute_threads = total_threads
+        .saturating_sub(decode_threads + 2)
+        .clamp(1, MAX_ECS_COMPUTE_THREADS)
+        .min(total_threads.max(1));
+    #[cfg(target_os = "linux")]
+    let on_decode_spawn: Option<std::sync::Arc<dyn Fn() + Send + Sync + 'static>> =
+        Some(std::sync::Arc::new(lower_background_worker_priority));
+    #[cfg(not(target_os = "linux"))]
+    let on_decode_spawn = None;
     TaskPoolOptions {
         async_compute: TaskPoolThreadAssignmentPolicy {
             min_threads: decode_threads,
             max_threads: decode_threads,
             // Ignored once min and max agree, but must stay in range.
+            percent: 1.0,
+            on_thread_spawn: on_decode_spawn,
+            on_thread_destroy: None,
+        },
+        compute: TaskPoolThreadAssignmentPolicy {
+            min_threads: compute_threads,
+            max_threads: compute_threads,
             percent: 1.0,
             on_thread_spawn: None,
             on_thread_destroy: None,
@@ -625,11 +672,7 @@ fn main() -> Result<()> {
     // on linear HDR `Rgba16Float`; auto-enable HDR (ungraded by default) when
     // requested via CLI.
     let hdr = args.hdr || (args.dlss.is_enabled() && !gaussian_splats) || args.dlss5;
-    let tonemapping = match args.tonemapping {
-        Some(curve) => curve,
-        None if args.hdr => ExperimentalTonemapping::TonyMcMapface,
-        None => ExperimentalTonemapping::None,
-    };
+    let tonemapping = args.tonemapping.unwrap_or(ExperimentalTonemapping::None);
     let experimental_settings = ExperimentalSettings {
         gaussian_splats,
         splat_quality,
@@ -875,6 +918,10 @@ fn main() -> Result<()> {
         .add_plugins(spatial_viewer_ui::SceneryPanelPlugin)
         .add_plugins(PointCloudPlugin)
         .add_plugins(BaseAtlasPlugin)
+        .add_plugins(HeroReadinessPlugin)
+        .init_resource::<BillboardTierStore>()
+        .init_resource::<CameraMotionTracker>()
+        .init_resource::<FrameUploadBudget>()
         .add_plugins(video_texture::VideoTexturePlugin)
         .add_plugins(live_windows::LiveWindowsPlugin)
         .add_plugins(performance::PerformanceHarnessPlugin)
@@ -973,7 +1020,6 @@ fn main() -> Result<()> {
                         handle_animation_buttons,
                         handle_experimental_buttons,
                         scroll_experimental_screen,
-                        fit_hud_right_column,
                     )
                         .chain(),
                     // Typing reaches the URL draft before the buttons read it.
@@ -1033,6 +1079,8 @@ fn main() -> Result<()> {
             (
                 (
                     toggle_pause_menu,
+                    // A wheel event can arrive with the pause shortcut.
+                    fit_hud_right_column,
                     toggle_hud,
                     manage_right_drag_cursor,
                     show_look_crosshair,
@@ -1094,11 +1142,12 @@ fn main() -> Result<()> {
                                 !loading.uploads_paused()
                             }),
                             performance::stamp_stage("video_frames"),
-                            // What is in flight is about to be elsewhere.
-                            schedule_image_loads
-                                .run_if(billboards_active)
-                                .run_if(not(morph_in_flight)),
-                            schedule_base_tile_loads
+                            // Enforce Base + Mid VRAM budgets BEFORE Hero budget
+                            // partitioning and BEFORE PointCloud edits bake reveals.
+                            enforce_billboard_atlas_budget.run_if(billboards_active),
+                            // Unified per-frame differentiable tier classification
+                            // across Base tiles, Mid tiles, and full-res Heroes.
+                            schedule_tiered_billboard_loads
                                 .run_if(billboards_active)
                                 .run_if(not(morph_in_flight)),
                         )
@@ -1108,7 +1157,12 @@ fn main() -> Result<()> {
                         // image never draws a frame at its final place.
                         (
                             receive_image_loads.run_if(billboards_active),
+                            commit_ready_hero_billboards.run_if(billboards_active),
                             receive_base_tiles.run_if(billboards_active),
+                            receive_mid_tiles.run_if(billboards_active),
+                            sync_atlas_point_cloud_hiding.run_if(billboards_active),
+                            #[cfg(debug_assertions)]
+                            tier_classifier::debug_audit_tier_store.run_if(billboards_active),
                             launch_revealed_images,
                         )
                             .chain(),
@@ -1272,7 +1326,13 @@ fn main() -> Result<()> {
         )
         .add_systems(
             PostUpdate,
-            performance::stamp_stage("update_end").before(TransformSystems::Propagate),
+            (
+                performance::stamp_stage("update_end").before(TransformSystems::Propagate),
+                performance::stamp_stage("post_update")
+                    .in_set(performance::PostUpdateProbeSet)
+                    .after(TransformSystems::Propagate)
+                    .after(bevy::ui::UiSystems::Layout),
+            ),
         );
 
     app.world_mut()
@@ -1373,6 +1433,28 @@ fn setup_scene(
         image: render_target_image.clone(),
     };
     commands.insert_resource(billboard_mesh);
+    if let Some(hero_readiness) = base_setup.hero_readiness.as_deref_mut() {
+        let warmup = spawn_hero_pipeline_warmup(
+            &mut commands,
+            &billboard_mesh_handle,
+            texture_encoding.format,
+            &mut images,
+            &mut materials,
+        );
+        hero_readiness.set_warmup_entity(warmup);
+        let (atlas_opaque, atlas_masked) = spawn_atlas_pipeline_warmup(
+            &mut commands,
+            &mut meshes,
+            &images,
+            &base_setup.storage_buffers,
+            &mut base_setup.materials,
+            &mut base_setup.bridge,
+        );
+        hero_readiness.set_atlas_warmup_entities(atlas_opaque, atlas_masked);
+        base_setup
+            .atlas
+            .set_pipeline_ready_flag(hero_readiness.atlas_pipeline_ready());
+    }
     commands.insert_resource(BillboardWorldSize(scene.billboard_world_size));
     commands.insert_resource(FolderShellAssets::new(
         &mut meshes,
@@ -1393,12 +1475,22 @@ fn setup_scene(
         scene.image_concurrency,
         scene.max_texture_side,
     );
+    loading.configure_encoding(texture_encoding, scene.max_texture_side);
     if let Some(session) = &session {
         let (budget, yielding) = session.gpu_policy(slider_budget);
-        loading.set_session_gpu_policy(budget, yielding);
+        let constrained = session.gpu_policy_is_constrained(slider_budget);
+        loading.set_session_gpu_policy_constrained(budget, yielding, constrained);
     }
+    let hero_side_cap = loading.effective_hero_side_cap();
     let effective_budget = loading.total_texture_budget_bytes();
     let loading_uploads_paused = loading.uploads_paused();
+    let any_scored = loading.any_scored();
+    let mut initial_classifier_bytes: Vec<(usize, usize)> = Vec::new();
+    for point in &scene.image_points {
+        if point.is_decodable() {
+            initial_classifier_bytes.push((point.image_id, loading.point_texture_bytes(point)));
+        }
+    }
     commands.insert_resource(loading);
     commands.insert_resource(NavigationSettings::new(
         scene.camera_speed,
@@ -1451,16 +1543,31 @@ fn setup_scene(
             scene.image_concurrency,
         )
     };
+    let mut mid_loader = MidTileLoader::new();
     let splat_starting = base_setup
         .splat_active
         .as_deref()
         .is_some_and(|active| active.0);
     if splat_starting {
-        base_setup
-            .atlas
-            .set_active(false, &mut base_setup.bridge, &mut base_setup.materials);
+        base_setup.tiers.rebuild_for_points(&[], false, |_| 0);
+        base_setup.atlas.set_active(
+            false,
+            &mut base_setup.bridge,
+            &mut base_setup.materials,
+            &mut base_setup.tiers,
+        );
     } else {
-        base_setup.atlas.rebuild_for_points(
+        let mut bytes_by_id = initial_classifier_bytes
+            .into_iter()
+            .collect::<std::collections::HashMap<_, _>>();
+        base_setup
+            .tiers
+            .rebuild_for_points(&scene.image_points, any_scored, |point| {
+                bytes_by_id
+                    .remove(&point.image_id)
+                    .unwrap_or(4 * 1024 * 1024)
+            });
+        base_setup.atlas.rebuild_for_points_with_cap(
             &mut commands,
             &mut meshes,
             &images,
@@ -1470,18 +1577,28 @@ fn setup_scene(
             &scene.image_points,
             scene.billboard_world_size,
             effective_budget,
+            hero_side_cap,
             false,
+            &mut base_setup.tiers,
         );
-        base_loader.reset_for_points(
+        let _ = base_loader.reset_for_points(
             &scene.image_points,
             Some(&base_setup.video_times),
             &base_setup.atlas,
             scene.image_concurrency,
             true,
             loading_uploads_paused,
+            &mut base_setup.tiers,
+        );
+        mid_loader.reset_for_points(
+            &scene.image_points,
+            Some(&base_setup.video_times),
+            &base_setup.atlas,
+            &mut base_setup.tiers,
         );
     }
     commands.insert_resource(base_loader);
+    commands.insert_resource(mid_loader);
     let decodable = scene
         .image_points
         .iter()
@@ -1523,7 +1640,9 @@ fn setup_scene(
     cloud.rebuild(
         &mut commands,
         &mut meshes,
+        &base_setup.storage_buffers,
         &mut point_cloud_materials,
+        &mut base_setup.point_cloud_bridge,
         point_cloud_points(&scene.image_points),
         point_size,
     );
@@ -1698,7 +1817,7 @@ fn create_probe_texture() -> Image {
     let mut data = Vec::with_capacity((SIZE * SIZE * 4) as usize);
     for y in 0..SIZE {
         for x in 0..SIZE {
-            let checker = ((x / CELL) + (y / CELL)) % 2 == 0;
+            let checker = ((x / CELL) + (y / CELL)).is_multiple_of(2);
             if checker {
                 data.extend_from_slice(&[255, 0, 255, 255]);
             } else {
@@ -1807,6 +1926,12 @@ fn apply_experimental_camera_pipeline_on_spawn(
     }
     if want_hdr {
         entity.insert((Hdr, bevy_tonemapping(experimental.tonemapping)));
+    } else {
+        // Non-HDR billboards display sRGB artwork directly; leaving Bevy's
+        // default TonyMcMapface curve active compresses peak white (1.0 -> ~0.8)
+        // on StandardMaterial Hero surfaces and makes them look dimmed/washed
+        // out next to source images and Tier-0 tiles.
+        entity.insert(Tonemapping::None);
     }
     if effective.view_upscaling {
         entity.insert(splat::composite::ViewUpscalingCamera);
@@ -2184,14 +2309,18 @@ fn sync_renderer_handoff(
             params.billboard_controls.max_texture_side,
         );
         if let Some(loader) = params.base.loader.as_deref_mut() {
-            loader.cancel_all();
+            loader.cancel_all(&mut params.base.tiers);
         }
+        if let Some(loader) = params.base.mid_loader.as_deref_mut() {
+            loader.cancel_all(&mut params.base.tiers);
+        }
+        params.base.tiers.rebuild_for_points(&[], false, |_| 0);
         if let (Some(atlas), Some(bridge), Some(base_mats)) = (
             params.base.atlas.as_deref_mut(),
             params.base.bridge.as_deref_mut(),
             params.base.materials.as_deref_mut(),
         ) {
-            atlas.set_active(false, bridge, base_mats);
+            atlas.set_active(false, bridge, base_mats, &mut params.base.tiers);
             for point in &params.scene.image_points {
                 if point.is_decodable() {
                     params.cloud.set_point_visible(point.image_id, true);
@@ -2212,37 +2341,41 @@ fn sync_renderer_handoff(
             params.scene.image_concurrency,
             params.billboard_controls.max_texture_side,
         );
-        if let (Some(atlas), Some(bridge), Some(base_mats), Some(meshes), Some(storage_buffers)) = (
+        if let (Some(atlas), Some(bridge), Some(base_mats), Some(_), Some(_)) = (
             params.base.atlas.as_deref_mut(),
             params.base.bridge.as_deref_mut(),
             params.base.materials.as_deref_mut(),
-            params.base.meshes.as_deref_mut(),
+            params.base.meshes.as_deref(),
             params.base.storage_buffers.as_deref(),
         ) {
-            atlas.set_active(true, bridge, base_mats);
-            atlas.rebuild_for_points(
-                &mut params.commands,
-                meshes,
-                &params.images,
-                storage_buffers,
-                base_mats,
-                bridge,
-                &params.scene.image_points,
-                params.scene.billboard_world_size,
-                params.loading_state.total_texture_budget_bytes(),
-                false,
-            );
-            if let Some(loader) = params.base.loader.as_deref_mut() {
-                loader.reset_for_points(
-                    &params.scene.image_points,
-                    Some(&params.base.video_times),
-                    atlas,
-                    params.scene.image_concurrency,
-                    true,
-                    params.loading_state.uploads_paused(),
-                );
-            }
+            atlas.set_active(true, bridge, base_mats, &mut params.base.tiers);
         }
+        let atlas_pipeline_ready = params
+            .base
+            .hero_readiness
+            .as_deref()
+            .is_none_or(HeroSurfaceReadinessBridge::atlas_pipeline_ready);
+        crate::catalog_load::sync_billboard_tier_stores_for_points(
+            &mut params.commands,
+            &params.scene.image_points,
+            params.scene.billboard_world_size,
+            params.scene.image_concurrency,
+            false,
+            true,
+            atlas_pipeline_ready,
+            &params.loading_state,
+            None,
+            params.base.meshes.as_deref_mut(),
+            &params.images,
+            params.base.atlas.as_deref_mut(),
+            params.base.bridge.as_deref_mut(),
+            params.base.materials.as_deref_mut(),
+            params.base.storage_buffers.as_deref(),
+            params.base.loader.as_deref_mut(),
+            params.base.mid_loader.as_deref_mut(),
+            Some(&params.base.video_times),
+            &mut params.base.tiers,
+        );
     }
 }
 
@@ -2270,6 +2403,7 @@ fn sync_scene_camera_experimental_pipeline(
     experimental: Res<ExperimentalSettings>,
     rays: Option<Res<scenery::RayLighting>>,
     cameras: ExperimentalCameraQuery,
+    mut hero_readiness: Option<ResMut<HeroSurfaceReadinessBridge>>,
 ) {
     let want_splat_composite = experimental.splats_active();
     let effective = experimental.effective_dlss();
@@ -2282,9 +2416,10 @@ fn sync_scene_camera_experimental_pipeline(
     let want_tonemapping = if want_hdr {
         bevy_tonemapping(experimental.tonemapping)
     } else {
-        Tonemapping::TonyMcMapface
+        Tonemapping::None
     };
 
+    let mut pipeline_changed = false;
     for (
         entity,
         has_splat_composite,
@@ -2305,6 +2440,7 @@ fn sync_scene_camera_experimental_pipeline(
             }
         }
         if want_view_upscaling != has_view_upscaling {
+            pipeline_changed = true;
             if want_view_upscaling {
                 camera.insert(splat::composite::ViewUpscalingCamera);
             } else {
@@ -2319,6 +2455,7 @@ fn sync_scene_camera_experimental_pipeline(
             }
         }
         if want_hdr != has_hdr {
+            pipeline_changed = true;
             if want_hdr {
                 camera.insert(Hdr);
             } else {
@@ -2326,9 +2463,11 @@ fn sync_scene_camera_experimental_pipeline(
             }
         }
         if current_tonemapping != Some(&want_tonemapping) {
+            pipeline_changed = true;
             camera.insert(want_tonemapping);
         }
         if want_prepass != has_depth_prepass {
+            pipeline_changed = true;
             if want_prepass {
                 camera.insert(DepthPrepass);
             } else {
@@ -2336,6 +2475,7 @@ fn sync_scene_camera_experimental_pipeline(
             }
         }
         if want_prepass != has_motion_prepass {
+            pipeline_changed = true;
             if want_prepass {
                 camera.insert(MotionVectorPrepass);
             } else {
@@ -2343,13 +2483,28 @@ fn sync_scene_camera_experimental_pipeline(
             }
         }
     }
+    if pipeline_changed {
+        if let Some(bridge) = hero_readiness.as_deref_mut() {
+            bridge.bump_view_pipeline_gen();
+        }
+    }
 }
 
 fn disable_camera_msaa(
     mut cameras: Query<&mut Msaa, (With<Camera>, Without<target_viewport::TargetViewportCamera>)>,
+    mut hero_readiness: Option<ResMut<HeroSurfaceReadinessBridge>>,
 ) {
+    let mut changed = false;
     for mut msaa in &mut cameras {
-        *msaa = Msaa::Off;
+        if *msaa != Msaa::Off {
+            *msaa = Msaa::Off;
+            changed = true;
+        }
+    }
+    if changed {
+        if let Some(bridge) = hero_readiness.as_deref_mut() {
+            bridge.bump_view_pipeline_gen();
+        }
     }
 }
 
@@ -2438,9 +2593,11 @@ fn sync_render_target_presentation(
     let Ok(window) = windows.single() else {
         return;
     };
-    let size = window.resolution.size();
+    let target_scale = window.resolution.size().extend(1.0);
     for mut transform in &mut canvases {
-        transform.scale = size.extend(1.0);
+        if transform.scale != target_scale {
+            transform.scale = target_scale;
+        }
     }
 }
 
@@ -2654,7 +2811,9 @@ fn apply_render_resolution_requests(
     mut camera_query: RenderTargetCameraQuery,
     canvas_query: Query<&MeshMaterial2d<ColorMaterial>, With<RenderedSceneCanvas>>,
 ) {
-    let _resolution_changed = settings.take_resolution_changed();
+    if settings.has_pending_resolution() {
+        let _resolution_changed = settings.take_resolution_changed();
+    }
     let Ok(window) = windows.single() else {
         return;
     };
@@ -2700,6 +2859,9 @@ fn apply_navigation_ui_requests(
     simulation: Option<Res<scenery::Simulation>>,
     mut query: Query<(&mut Transform, &mut FlyCamera)>,
 ) {
+    if !navigation.has_navigation_request() {
+        return;
+    }
     let Some(request) = navigation.take_navigation_request() else {
         return;
     };
@@ -2824,10 +2986,19 @@ fn fly_camera_controls(
     } else {
         movement_from_actions(forward, right, up, |action| input.controls.pressed(action))
     };
-    navigation_settings.update_cruise_pressure(movement, camera.velocity, input.time.delta_secs());
+    let next_pressure = navigation_settings.next_cruise_pressure(
+        movement,
+        camera.velocity,
+        input.time.delta_secs(),
+    );
+    if next_pressure != navigation_settings.cruise_pressure {
+        navigation_settings.cruise_pressure = next_pressure;
+    }
     let status = navigation_status(&navigation_settings).with_velocity_multiplier(shift_multiplier);
     let target_speed = status.effective_speed;
-    navigation_settings.status = status;
+    if navigation_settings.status != status {
+        navigation_settings.status = status;
+    }
 
     let target_velocity = if movement.length_squared() > 0.0 {
         movement.normalize() * target_speed
@@ -2914,9 +3085,11 @@ fn manage_right_drag_cursor(
         // Released before the drag threshold: a click, not a look.
         right_clicks.write(WorldRightClick);
     }
-    state.anchor = None;
-    state.accumulated_motion = 0.0;
-    state.dragging = false;
+    if state.anchor.is_some() || state.accumulated_motion != 0.0 || state.dragging {
+        state.anchor = None;
+        state.accumulated_motion = 0.0;
+        state.dragging = false;
+    }
 }
 
 /// The center of the window, in logical pixels.
@@ -3098,6 +3271,9 @@ fn apply_axis_gizmo_requests(
     mut axis_gizmo: ResMut<AxisGizmoState>,
     mut query: Query<(&mut Transform, &mut FlyCamera)>,
 ) {
+    if !axis_gizmo.has_pending_request() {
+        return;
+    }
     let orientation = if let Some(face) = axis_gizmo.take_requested_face() {
         Some((axis_gizmo_view_direction(face), axis_gizmo_up_vector(face)))
     } else {
@@ -3850,11 +4026,16 @@ mod tests {
         initialize(&mut world, sync_experimental_settings);
         initialize(&mut world, sync_renderer_handoff);
         initialize(&mut world, sync_scene_camera_experimental_pipeline);
-        initialize(&mut world, schedule_image_loads);
+        initialize(&mut world, enforce_billboard_atlas_budget);
+        initialize(&mut world, schedule_tiered_billboard_loads);
         initialize(&mut world, receive_image_loads);
+        initialize(&mut world, commit_ready_hero_billboards);
         initialize(&mut world, publish_image_loading_stats);
-        initialize(&mut world, schedule_base_tile_loads);
         initialize(&mut world, receive_base_tiles);
+        initialize(&mut world, receive_mid_tiles);
+        initialize(&mut world, sync_atlas_point_cloud_hiding);
+        #[cfg(debug_assertions)]
+        initialize(&mut world, tier_classifier::debug_audit_tier_store);
         initialize(&mut world, sync_base_atlas_frame);
         initialize(&mut world, flush_tile_cache_on_exit);
         initialize(&mut world, benchmark::drive_headless_screenshot);
@@ -3902,6 +4083,11 @@ mod tests {
             .get::<splat::composite::ViewUpscalingCamera>(camera)
             .is_none());
         assert!(app.world().get::<Hdr>(camera).is_none());
+        assert_eq!(
+            app.world().get::<Tonemapping>(camera),
+            Some(&Tonemapping::None),
+            "default non-HDR camera must disable filmic tonemapping so unlit Hero billboards keep true sRGB brightness"
+        );
         assert!(app.world().get::<DepthPrepass>(camera).is_none());
         assert!(app.world().get::<MotionVectorPrepass>(camera).is_none());
 
@@ -3911,7 +4097,7 @@ mod tests {
             experimental.gaussian_splats = true;
             experimental.hdr = true;
             experimental.dlss_quality = spatial_viewer_ui::DlssQuality::Quality;
-            experimental.tonemapping = ExperimentalTonemapping::None;
+            experimental.tonemapping = ExperimentalTonemapping::TonyMcMapface;
         }
         app.update();
         assert!(app
@@ -3925,7 +4111,7 @@ mod tests {
         assert!(app.world().get::<Hdr>(camera).is_some());
         assert_eq!(
             app.world().get::<Tonemapping>(camera),
-            Some(&Tonemapping::None)
+            Some(&Tonemapping::TonyMcMapface)
         );
         assert!(app.world().get::<DepthPrepass>(camera).is_some());
         assert!(app.world().get::<MotionVectorPrepass>(camera).is_some());
@@ -3947,6 +4133,10 @@ mod tests {
             .get::<splat::composite::ViewUpscalingCamera>(camera)
             .is_none());
         assert!(app.world().get::<Hdr>(camera).is_none());
+        assert_eq!(
+            app.world().get::<Tonemapping>(camera),
+            Some(&Tonemapping::None)
+        );
         assert!(app.world().get::<DepthPrepass>(camera).is_none());
         assert!(app.world().get::<MotionVectorPrepass>(camera).is_none());
     }

@@ -616,36 +616,73 @@ pub fn sync_key_pips(
     }
 }
 
+fn is_effectively_visible(
+    entity: Entity,
+    inherited: Option<&InheritedVisibility>,
+    nodes: &Query<&Node>,
+    parents: &Query<&ChildOf>,
+) -> bool {
+    if inherited.is_some_and(|vis| !vis.get()) {
+        return false;
+    }
+    if nodes
+        .get(entity)
+        .is_ok_and(|node| node.display == Display::None)
+    {
+        return false;
+    }
+    for ancestor in parents.iter_ancestors(entity) {
+        if nodes
+            .get(ancestor)
+            .is_ok_and(|node| node.display == Display::None)
+        {
+            return false;
+        }
+    }
+    true
+}
+
 /// Modulates lit [`StatusLamp`] materials and glows that carry a
 /// [`LampAnimation`] component, using `theme.motion.live_pulse` and
 /// `theme.motion.pending_blink`. Zero-duration motion tokens stay static.
-#[allow(clippy::type_complexity)]
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub fn animate_status_lamps(
     time: Option<Res<Time<Real>>>,
     theme: Res<HudTheme>,
     mut materials: Option<ResMut<Assets<ControlMaterial>>>,
+    nodes: Query<&Node>,
+    parents: Query<&ChildOf>,
     mut lamps: Query<(
+        Entity,
         &StatusLamp,
         &LampAnimation,
+        Option<&InheritedVisibility>,
         Option<&MaterialNode<ControlMaterial>>,
         Option<&mut HudMaterialOwner<StatusLamp>>,
         Option<&mut BoxShadow>,
     )>,
 ) {
     let elapsed = time.as_deref().map_or(0.0, Time::elapsed_secs);
-    for (lamp, animation, material_node, mut owner, mut shadow) in &mut lamps {
+    for (entity, lamp, animation, inherited, material_node, mut owner, mut shadow) in &mut lamps {
+        if !is_effectively_visible(entity, inherited, &nodes, &parents) {
+            continue;
+        }
         let factor = if lamp.lit {
             lamp_animation_factor(*animation, &theme, elapsed)
         } else {
             1.0
         };
-        if let (Some(materials), Some(handle)) = (materials.as_deref_mut(), material_node) {
+        if let Some(handle) = material_node {
             let current = materials
-                .get(handle.id())
+                .as_deref()
+                .and_then(|assets| assets.get(handle.id()))
                 .map(|mat| mat.uniform.params.y)
                 .unwrap_or(1.0);
             if (current - factor).abs() > 1e-4 {
-                if let Some(mat) = materials.get_mut(handle.id()) {
+                if let Some(mat) = materials
+                    .as_deref_mut()
+                    .and_then(|assets| assets.get_mut(handle.id()))
+                {
                     mat.uniform.params.y = factor;
                 }
             }
@@ -663,14 +700,33 @@ pub fn animate_status_lamps(
 }
 
 /// Give key labels their enclosing key's ink and the theme's control font.
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub fn style_key_labels(
     theme: Res<HudTheme>,
     fonts: Res<HudFonts>,
     parents: Query<&ChildOf>,
+    changed_parents: Query<(), Changed<ChildOf>>,
+    mut removed_parents: RemovedComponents<ChildOf>,
     keys: Query<(Ref<HudKey>, Ref<HudInteraction>)>,
+    changed_keys: Query<(), Or<(Changed<HudKey>, Changed<HudInteraction>)>>,
+    added_labels: Query<(), Added<HudKeyLabel>>,
+    mut initialized: Local<bool>,
     mut labels: Query<(Entity, Ref<HudKeyLabel>, &mut TextFont, &mut TextColor)>,
     mut icons: Query<(Entity, Ref<HudKeyLabel>, &mut ImageNode)>,
 ) {
+    let parents_changed = !changed_parents.is_empty() || removed_parents.read().count() > 0;
+    if *initialized
+        && !theme.is_changed()
+        && !fonts.is_changed()
+        && changed_keys.is_empty()
+        && added_labels.is_empty()
+        && !parents_changed
+    {
+        return;
+    }
+    let first_run = !*initialized;
+    *initialized = true;
+
     for (entity, label, mut font, mut color) in &mut labels {
         let Some((key, state)) = parents
             .iter_ancestors(entity)
@@ -678,9 +734,11 @@ pub fn style_key_labels(
         else {
             continue;
         };
-        let stale = theme.is_changed()
+        let stale = first_run
+            || theme.is_changed()
             || fonts.is_changed()
             || label.is_added()
+            || parents_changed
             || key.is_changed()
             || state.is_changed();
         if !stale {
@@ -696,8 +754,17 @@ pub fn style_key_labels(
         else {
             continue;
         };
-        if theme.is_changed() || label.is_added() || key.is_changed() || state.is_changed() {
-            image.color = ui_color(key.ink(&theme, *state));
+        if first_run
+            || theme.is_changed()
+            || label.is_added()
+            || parents_changed
+            || key.is_changed()
+            || state.is_changed()
+        {
+            let next = ui_color(key.ink(&theme, *state));
+            if image.color != next {
+                image.color = next;
+            }
         }
     }
 }
@@ -915,6 +982,7 @@ mod tests {
                     lit: true,
                 },
                 LampAnimation::PendingBlink,
+                InheritedVisibility::VISIBLE,
                 MaterialNode(handle.clone()),
                 BoxShadow(Vec::new()),
             ))

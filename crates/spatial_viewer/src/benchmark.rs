@@ -37,8 +37,10 @@ use std::{
 
 use bevy::{
     diagnostic::{DiagnosticPath, DiagnosticsStore, SystemInformationDiagnosticsPlugin},
+    ecs::system::SystemParam,
     prelude::*,
     render::renderer::RenderAdapterInfo,
+    window::PrimaryWindow,
 };
 use serde_json::{json, Value};
 use spatial_viewer_ui::{
@@ -47,7 +49,9 @@ use spatial_viewer_ui::{
 };
 
 use crate::{
-    catalog_session::user_state_directory, performance::FrameStageProbe, ExplorerScene, FlyCamera,
+    base_atlas::BaseBillboardAtlas, catalog_session::user_state_directory,
+    image_loading::ImageLoadingState, performance::FrameStageProbe, point_cloud::ViewBounds,
+    ExplorerScene, FlyCamera,
 };
 
 /// Frames dropped from the front of a run. Starting a benchmark toggles UI,
@@ -86,6 +90,37 @@ pub struct HeadlessBenchmark {
     /// Which way along the sweep axis the camera is currently travelling;
     /// flipped each time it reaches the far side.
     sweep_direction: f32,
+    /// When set via `VIEWER_BENCH_IMMEDIATE=1`, starts measuring immediately
+    /// without waiting for initial catalog fill to settle.
+    immediate_start: bool,
+    /// Headless flight path (`VIEWER_BENCH_TRAJECTORY=cube_center` flies straight
+    /// into the catalog center and orbits inside the dense core).
+    trajectory: HeadlessTrajectory,
+    /// Elapsed trajectory seconds for `cube_center` flight.
+    trajectory_elapsed_s: f32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum HeadlessTrajectory {
+    #[default]
+    AxisSweep,
+    CubeCenter,
+}
+
+impl HeadlessTrajectory {
+    fn from_env() -> Self {
+        match std::env::var("VIEWER_BENCH_TRAJECTORY").ok().as_deref() {
+            Some("cube_center") => Self::CubeCenter,
+            _ => Self::AxisSweep,
+        }
+    }
+}
+
+fn benchmark_immediate_from_env() -> bool {
+    matches!(
+        std::env::var("VIEWER_BENCH_IMMEDIATE").ok().as_deref(),
+        Some("1" | "true" | "TRUE" | "yes")
+    )
 }
 
 impl HeadlessBenchmark {
@@ -98,6 +133,9 @@ impl HeadlessBenchmark {
             waiting_since: None,
             settled_before_start: true,
             sweep_direction: 1.0,
+            immediate_start: benchmark_immediate_from_env(),
+            trajectory: HeadlessTrajectory::from_env(),
+            trajectory_elapsed_s: 0.0,
         }
     }
 }
@@ -155,6 +193,63 @@ pub fn sweep_camera_for_headless_benchmark(
 
     let centre = scene.bounds.center;
     let extent = scene.bounds.max_extent.max(1.0);
+    let dt = time.delta_secs().clamp(0.0, 0.1);
+    headless.trajectory_elapsed_s += dt;
+
+    if headless.trajectory == HeadlessTrajectory::CubeCenter {
+        // Phase 1: fly straight from the outer start position into the exact
+        // middle of the catalog cube; Phase 2: smoothly orbit/pan inside the
+        // dense center so surrounding billboards enter and leave close view.
+        let to_center = centre - transform.translation;
+        let dist_to_center = to_center.length();
+        let core_radius = extent * 0.12;
+        if dist_to_center > core_radius && headless.trajectory_elapsed_s < 4.5 {
+            let heading = normalized_or_forward(to_center);
+            transform.look_to(heading, Vec3::Y);
+            let (yaw, pitch) = crate::yaw_pitch_from_rotation(transform.rotation);
+            fly_camera.yaw = yaw;
+            fly_camera.pitch = pitch;
+            let speed = extent * 0.35;
+            fly_camera.velocity = heading * speed;
+            transform.translation += heading * (speed * dt).min(dist_to_center);
+        } else {
+            let angle = (headless.trajectory_elapsed_s * 0.65) % std::f32::consts::TAU;
+            let orbit_offset = Vec3::new(
+                angle.cos() * core_radius,
+                (angle * 1.5).sin() * (core_radius * 0.35),
+                angle.sin() * core_radius,
+            );
+            let target_pos = centre + orbit_offset;
+            let step = target_pos - transform.translation;
+            let step_len = step.length();
+            let max_step = extent * 0.20 * dt;
+            let next_pos = if step_len > max_step && max_step > 0.0 {
+                transform.translation + step * (max_step / step_len)
+            } else {
+                target_pos
+            };
+            fly_camera.velocity = if dt > 1e-4 {
+                (next_pos - transform.translation) / dt
+            } else {
+                Vec3::ZERO
+            };
+            transform.translation = next_pos;
+            // Look outward/tangentially across the dense cube core so new
+            // close billboards continuously sweep through the view frustum.
+            let look_dir = Vec3::new(
+                (angle + 0.9).cos(),
+                (angle * 0.7).sin() * 0.25,
+                (angle + 0.9).sin(),
+            )
+            .normalize_or(Vec3::NEG_Z);
+            transform.look_to(look_dir, Vec3::Y);
+            let (yaw, pitch) = crate::yaw_pitch_from_rotation(transform.rotation);
+            fly_camera.yaw = yaw;
+            fly_camera.pitch = pitch;
+        }
+        return;
+    }
+
     // Traverse along the catalog's longest axis, from one side to the other
     // through the middle, so the camera spends the run inside the point
     // cloud rather than approaching it from outside.
@@ -436,11 +531,20 @@ pub fn drive_headless_benchmark(
     mut headless: ResMut<HeadlessBenchmark>,
     mut controls: ResMut<BenchmarkControls>,
     stats: Res<BillboardStats>,
+    scene: Res<ExplorerScene>,
     splat_active: Option<Res<crate::splat::SplatActive>>,
     splat_stats: Option<Res<crate::splat::SplatStats>>,
     mut exit: MessageWriter<AppExit>,
 ) {
     if !headless.started {
+        if headless.immediate_start {
+            if !scene.image_points.is_empty() {
+                headless.settled_before_start = false;
+                controls.request_start_for(headless.duration);
+                headless.started = true;
+            }
+            return;
+        }
         // `pending` never reaches zero on a real catalog: points behind the
         // camera stay deferred in the pending index by design. A quiet
         // loader — nothing decoding, nothing waiting to upload — is the
@@ -517,6 +621,7 @@ pub fn drive_headless_benchmark(
 struct ActiveRun {
     started: Instant,
     duration: Duration,
+    warmup_frames: usize,
     frames_seen: usize,
     /// Per-stage totals and worst observed frame, keyed by stage name.
     stages: HashMap<&'static str, StageAccumulator>,
@@ -524,6 +629,226 @@ struct ActiveRun {
     worst_frames: Vec<WorstFrame>,
     pipeline: PipelineAccumulator,
     hardware: HardwareAccumulator,
+    latency: LatencyTracker,
+}
+
+/// Tracks wall-clock time from a billboard entering the camera view until it
+/// becomes textured at Base quality (`>= 8 px` in view) and at Hero quality
+/// (`>= 120 px` close view). Only active while a benchmark runs.
+///
+/// Uses flat dense slot arrays (zero per-point hash lookups) sampled at ~30 Hz
+/// so tracking overhead stays negligible even on 50k+ catalogs, and clears
+/// pending `first_seen` timestamps if a point leaves view before filling so
+/// off-screen intervals are never counted as load latency.
+#[derive(Default)]
+struct LatencyTracker {
+    last_sample_ms: f64,
+    base_first_seen_ms: Vec<f64>,
+    base_ever_seen: Vec<u8>,
+    base_filled: Vec<u8>,
+    base_latencies_ms: Vec<f64>,
+    mid_first_seen_ms: Vec<f64>,
+    mid_ever_seen: Vec<u8>,
+    mid_filled: Vec<u8>,
+    mid_latencies_ms: Vec<f64>,
+    hero_first_seen_ms: Vec<f64>,
+    hero_ever_seen: Vec<u8>,
+    hero_filled: Vec<u8>,
+    hero_latencies_ms: Vec<f64>,
+}
+
+impl LatencyTracker {
+    fn sync_len(&mut self, len: usize) {
+        let cur = self.base_first_seen_ms.len();
+        if cur == len {
+            return;
+        }
+        if len > cur {
+            // Preserve existing slot tracking when points stream in.
+            self.base_first_seen_ms.resize(len, f64::NAN);
+            self.base_ever_seen.resize(len, 0);
+            self.base_filled.resize(len, 0);
+            self.mid_first_seen_ms.resize(len, f64::NAN);
+            self.mid_ever_seen.resize(len, 0);
+            self.mid_filled.resize(len, 0);
+            self.hero_first_seen_ms.resize(len, f64::NAN);
+            self.hero_ever_seen.resize(len, 0);
+            self.hero_filled.resize(len, 0);
+        } else {
+            self.base_first_seen_ms.clear();
+            self.base_first_seen_ms.resize(len, f64::NAN);
+            self.base_ever_seen.clear();
+            self.base_ever_seen.resize(len, 0);
+            self.base_filled.clear();
+            self.base_filled.resize(len, 0);
+            self.base_latencies_ms.clear();
+            self.mid_first_seen_ms.clear();
+            self.mid_first_seen_ms.resize(len, f64::NAN);
+            self.mid_ever_seen.clear();
+            self.mid_ever_seen.resize(len, 0);
+            self.mid_filled.clear();
+            self.mid_filled.resize(len, 0);
+            self.mid_latencies_ms.clear();
+            self.hero_first_seen_ms.clear();
+            self.hero_first_seen_ms.resize(len, f64::NAN);
+            self.hero_ever_seen.clear();
+            self.hero_ever_seen.resize(len, 0);
+            self.hero_filled.clear();
+            self.hero_filled.resize(len, 0);
+            self.hero_latencies_ms.clear();
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sample(
+        &mut self,
+        elapsed_ms: f64,
+        force: bool,
+        scene: &ExplorerScene,
+        loading: Option<&ImageLoadingState>,
+        base_atlas: Option<&BaseBillboardAtlas>,
+        camera: Option<&Transform>,
+        focal_length_px: f32,
+        bounds: Option<&ViewBounds>,
+    ) {
+        if !force && elapsed_ms - self.last_sample_ms < 32.0 {
+            return;
+        }
+        let Some(cam) = camera else {
+            return;
+        };
+        let Some(loading) = loading else {
+            return;
+        };
+        self.last_sample_ms = elapsed_ms;
+        self.sync_len(scene.image_points.len());
+        let cam_pos = cam.translation;
+        let cam_fwd = cam.rotation.mul_vec3(Vec3::NEG_Z);
+        let world_size = scene.billboard_world_size.max(0.1);
+        let focal = if focal_length_px > 0.0 {
+            focal_length_px
+        } else {
+            1000.0
+        };
+        for (idx, point) in scene.image_points.iter().enumerate() {
+            if !point.is_decodable() {
+                continue;
+            }
+            let in_bounds =
+                !bounds.is_some_and(|b| b.is_beyond(cam_pos, point.position, point.scale));
+            let spx = if in_bounds {
+                let to_pt = point.position - cam_pos;
+                let dist = to_pt.length().max(1e-3);
+                let cam_cos = to_pt.dot(cam_fwd) / dist;
+                if cam_cos >= 0.45 {
+                    (world_size * point.scale.max(0.0) * focal) / dist
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+
+            if spx < 8.0 {
+                // Point left view before filling: clear active timer so off-screen
+                // time is never charged to load latency if it re-enters view later.
+                if self.base_filled[idx] == 0 {
+                    self.base_first_seen_ms[idx] = f64::NAN;
+                }
+                if self.mid_filled[idx] == 0 {
+                    self.mid_first_seen_ms[idx] = f64::NAN;
+                }
+                if self.hero_filled[idx] == 0 {
+                    self.hero_first_seen_ms[idx] = f64::NAN;
+                }
+                continue;
+            }
+
+            let id = point.image_id;
+            let has_hero = loading.is_loaded(id);
+            let has_mid = has_hero || base_atlas.is_some_and(|a| a.has_mid_tile(id));
+            let has_base = has_hero || base_atlas.is_some_and(|a| a.has_any_tile(id));
+            if self.base_filled[idx] == 0 {
+                self.base_ever_seen[idx] = 1;
+                if !self.base_first_seen_ms[idx].is_finite() {
+                    self.base_first_seen_ms[idx] = elapsed_ms;
+                }
+                if has_base {
+                    self.base_filled[idx] = 1;
+                    self.base_latencies_ms
+                        .push((elapsed_ms - self.base_first_seen_ms[idx]).max(0.0));
+                }
+            }
+            if spx >= 96.0 {
+                if self.mid_filled[idx] == 0 {
+                    self.mid_ever_seen[idx] = 1;
+                    if !self.mid_first_seen_ms[idx].is_finite() {
+                        self.mid_first_seen_ms[idx] = elapsed_ms;
+                    }
+                    if has_mid {
+                        self.mid_filled[idx] = 1;
+                        self.mid_latencies_ms
+                            .push((elapsed_ms - self.mid_first_seen_ms[idx]).max(0.0));
+                    }
+                }
+            } else if self.mid_filled[idx] == 0 {
+                self.mid_first_seen_ms[idx] = f64::NAN;
+            }
+            if spx >= 120.0 {
+                if self.hero_filled[idx] == 0 {
+                    self.hero_ever_seen[idx] = 1;
+                    if !self.hero_first_seen_ms[idx].is_finite() {
+                        self.hero_first_seen_ms[idx] = elapsed_ms;
+                    }
+                    if has_hero {
+                        self.hero_filled[idx] = 1;
+                        self.hero_latencies_ms
+                            .push((elapsed_ms - self.hero_first_seen_ms[idx]).max(0.0));
+                    }
+                }
+            } else if self.hero_filled[idx] == 0 {
+                self.hero_first_seen_ms[idx] = f64::NAN;
+            }
+        }
+    }
+
+    fn base_seen_count(&self) -> usize {
+        self.base_ever_seen.iter().filter(|&&v| v != 0).count()
+    }
+
+    fn base_filled_count(&self) -> usize {
+        self.base_filled.iter().filter(|&&v| v != 0).count()
+    }
+
+    fn mid_seen_count(&self) -> usize {
+        self.mid_ever_seen.iter().filter(|&&v| v != 0).count()
+    }
+
+    fn mid_filled_count(&self) -> usize {
+        self.mid_filled.iter().filter(|&&v| v != 0).count()
+    }
+
+    fn hero_seen_count(&self) -> usize {
+        self.hero_ever_seen.iter().filter(|&&v| v != 0).count()
+    }
+
+    fn hero_filled_count(&self) -> usize {
+        self.hero_filled.iter().filter(|&&v| v != 0).count()
+    }
+
+    fn summary_json(seen: usize, filled: usize, latencies: &[f64]) -> Value {
+        let mut sorted = latencies.to_vec();
+        sorted.sort_by(f64::total_cmp);
+        json!({
+            "seen": seen,
+            "filled": filled,
+            "filled_fraction": fraction(filled, seen),
+            "median_ms": percentile(&sorted, 0.50),
+            "p95_ms": percentile(&sorted, 0.95),
+            "p99_ms": percentile(&sorted, 0.99),
+            "max_ms": sorted.last().copied().unwrap_or(0.0),
+        })
+    }
 }
 
 #[derive(Default, Clone, Copy)]
@@ -553,6 +878,8 @@ struct PipelineAccumulator {
     peak_loaded: usize,
     peak_base_tiled: usize,
     peak_base_vram_bytes: usize,
+    peak_mid_tiled: usize,
+    peak_mid_vram_bytes: usize,
     peak_pending: usize,
     /// Peak VRAM the resident textures reached over the run.
     peak_texture_bytes: usize,
@@ -567,6 +894,12 @@ struct PipelineAccumulator {
     /// every texture in memory, most of it behind the camera.
     visible_billboard_samples: u64,
     visible_textured_samples: u64,
+    visible_mid_samples: u64,
+    visible_hero_samples: u64,
+    perceptual_quality_sum: f64,
+    perceptual_quality_frames: usize,
+    outside_update_ms_sum: f64,
+    outside_update_ms_worst: f64,
     /// Splat-renderer counters. Recorded only while Gaussian splats are active.
     splat_frames: u64,
     splat_visible_samples: u64,
@@ -635,9 +968,12 @@ impl HardwareAccumulator {
 
 struct WorstFrame {
     frame_ms: f64,
+    outside_update_ms: f64,
     elapsed_seconds: f64,
     loaded: usize,
+    base_tiled: usize,
     in_flight: usize,
+    base_in_flight: usize,
     pending: usize,
     upload_queue: usize,
     uploaded_bytes: usize,
@@ -645,17 +981,51 @@ struct WorstFrame {
 }
 
 impl BenchmarkRun {
-    fn start(&mut self, duration: Duration) {
+    fn start(&mut self, duration: Duration, immediate: bool) {
         self.active = Some(ActiveRun {
             started: Instant::now(),
             duration,
+            warmup_frames: if immediate {
+                2
+            } else {
+                BENCHMARK_WARMUP_FRAMES
+            },
             frames_seen: 0,
             stages: HashMap::new(),
             frame_times_ms: Vec::with_capacity(4096),
             worst_frames: Vec::with_capacity(BENCHMARK_WORST_FRAMES + 1),
             pipeline: PipelineAccumulator::default(),
             hardware: HardwareAccumulator::default(),
+            latency: LatencyTracker::default(),
         });
+    }
+}
+
+#[derive(SystemParam)]
+pub struct BenchmarkSceneContext<'w, 's> {
+    loading: Option<Res<'w, ImageLoadingState>>,
+    base_atlas: Option<Res<'w, BaseBillboardAtlas>>,
+    view_bounds: Option<Res<'w, ViewBounds>>,
+    headless: Option<Res<'w, HeadlessBenchmark>>,
+    windows: Query<'w, 's, &'static Window, With<PrimaryWindow>>,
+    camera_proj: Query<'w, 's, &'static Projection, With<FlyCamera>>,
+}
+
+impl BenchmarkSceneContext<'_, '_> {
+    fn focal_length_px(&self) -> f32 {
+        let viewport_h = self
+            .windows
+            .single()
+            .map_or(0.0, |w| w.resolution.physical_height() as f32);
+        match self.camera_proj.single().ok() {
+            Some(Projection::Perspective(p)) if viewport_h > 0.0 && p.fov > 0.0 => {
+                (viewport_h * 0.5) / (p.fov * 0.5).tan().max(1e-4)
+            }
+            Some(Projection::Orthographic(o)) if viewport_h > 0.0 && o.area.height() > 0.0 => {
+                viewport_h / o.area.height()
+            }
+            _ => 0.0,
+        }
     }
 }
 
@@ -676,9 +1046,11 @@ pub fn run_benchmark(
     scene: Res<ExplorerScene>,
     adapter: Option<Res<RenderAdapterInfo>>,
     camera: Query<&Transform, With<FlyCamera>>,
+    ctx: BenchmarkSceneContext,
 ) {
     if let Some(requested) = controls.take_start_request() {
-        run.start(requested);
+        let immediate = ctx.headless.as_deref().is_some_and(|h| h.immediate_start);
+        run.start(requested, immediate);
         controls.phase = BenchmarkPhase::Recording;
     }
     let Some(active) = run.active.as_mut() else {
@@ -686,15 +1058,28 @@ pub fn run_benchmark(
     };
 
     sample_frame(active, &probe, &time, &diagnostics, &stats);
-    if active.frames_seen > BENCHMARK_WARMUP_FRAMES && splat_active.is_some_and(|active| active.0) {
+    let elapsed = active.started.elapsed();
+    let finishing = elapsed >= active.duration;
+    if active.frames_seen > active.warmup_frames {
+        active.latency.sample(
+            elapsed.as_secs_f64() * 1_000.0,
+            finishing || active.frames_seen == active.warmup_frames + 1,
+            &scene,
+            ctx.loading.as_deref(),
+            ctx.base_atlas.as_deref(),
+            camera.single().ok(),
+            ctx.focal_length_px(),
+            ctx.view_bounds.as_deref(),
+        );
+    }
+    if active.frames_seen > active.warmup_frames && splat_active.is_some_and(|active| active.0) {
         if let Some(splat_stats) = splat_stats.as_deref() {
             sample_splats(&mut active.pipeline, splat_stats);
         }
     }
 
-    let elapsed = active.started.elapsed();
     controls.progress = (elapsed.as_secs_f32() / active.duration.as_secs_f32()).clamp(0.0, 1.0);
-    if elapsed < active.duration {
+    if !finishing {
         return;
     }
 
@@ -723,7 +1108,7 @@ fn sample_frame(
     // Hardware diagnostics refresh on their own cadence and are cheap to
     // read, so they are sampled even during warmup.
     sample_hardware(&mut active.hardware, diagnostics);
-    if active.frames_seen <= BENCHMARK_WARMUP_FRAMES {
+    if active.frames_seen <= active.warmup_frames {
         return;
     }
 
@@ -731,16 +1116,19 @@ fn sample_frame(
     active.frame_times_ms.push(frame_ms);
 
     let stages = probe.frame_stage_durations_ms();
+    let mut stage_sum_ms = 0.0;
     for (stage, stage_ms) in &stages {
+        stage_sum_ms += *stage_ms;
         let entry = active.stages.entry(stage).or_default();
         entry.total_ms += stage_ms;
         entry.worst_ms = entry.worst_ms.max(*stage_ms);
         entry.samples += 1;
     }
+    let outside_update_ms = (frame_ms - stage_sum_ms).max(0.0);
 
     let pipeline = &mut active.pipeline;
     pipeline.decode_worker_frames += 1;
-    if stats.in_flight > 0 || stats.base_in_flight > 0 {
+    if stats.in_flight > 0 || stats.base_in_flight > 0 || stats.mid_in_flight > 0 {
         pipeline.decode_worker_busy_frames += 1;
     } else if stats.schedulable_pending > 0 {
         // Only *schedulable* pending counts as a stall. Deferred points
@@ -754,12 +1142,17 @@ fn sample_frame(
     pipeline.uploaded_bytes += stats.uploaded_bytes;
     pipeline.upload_queue_total += stats.upload_queue;
     pipeline.peak_upload_queue = pipeline.peak_upload_queue.max(stats.upload_queue);
-    pipeline.peak_in_flight = pipeline
-        .peak_in_flight
-        .max(stats.in_flight.saturating_add(stats.base_in_flight));
+    pipeline.peak_in_flight = pipeline.peak_in_flight.max(
+        stats
+            .in_flight
+            .saturating_add(stats.base_in_flight)
+            .saturating_add(stats.mid_in_flight),
+    );
     pipeline.peak_loaded = pipeline.peak_loaded.max(stats.loaded);
     pipeline.peak_base_tiled = pipeline.peak_base_tiled.max(stats.base_tiled);
     pipeline.peak_base_vram_bytes = pipeline.peak_base_vram_bytes.max(stats.base_vram_bytes);
+    pipeline.peak_mid_tiled = pipeline.peak_mid_tiled.max(stats.mid_tiled);
+    pipeline.peak_mid_vram_bytes = pipeline.peak_mid_vram_bytes.max(stats.mid_vram_bytes);
     pipeline.peak_pending = pipeline.peak_pending.max(stats.pending);
     pipeline.peak_texture_bytes = pipeline.peak_texture_bytes.max(stats.texture_bytes_used);
     // Counters are cumulative since the catalog loaded, so the run's totals
@@ -770,6 +1163,14 @@ fn sample_frame(
     }
     pipeline.visible_billboard_samples += stats.visible_billboards as u64;
     pipeline.visible_textured_samples += stats.visible_textured as u64;
+    pipeline.visible_mid_samples += stats.visible_mid as u64;
+    pipeline.visible_hero_samples += stats.visible_hero as u64;
+    if stats.visible_billboards > 0 {
+        pipeline.perceptual_quality_sum += f64::from(stats.perceptual_quality);
+        pipeline.perceptual_quality_frames += 1;
+    }
+    pipeline.outside_update_ms_sum += outside_update_ms;
+    pipeline.outside_update_ms_worst = pipeline.outside_update_ms_worst.max(outside_update_ms);
     pipeline.encode_opaque_surfaces = stats.encode_opaque_surfaces;
     pipeline.encode_mixed_surfaces = stats.encode_mixed_surfaces;
     pipeline.encode_opaque_texels = stats.encode_opaque_texels;
@@ -785,9 +1186,12 @@ fn sample_frame(
         &mut active.worst_frames,
         WorstFrame {
             frame_ms,
+            outside_update_ms,
             elapsed_seconds: active.started.elapsed().as_secs_f64(),
             loaded: stats.loaded,
+            base_tiled: stats.base_tiled,
             in_flight: stats.in_flight,
+            base_in_flight: stats.base_in_flight,
             pending: stats.pending,
             upload_queue: stats.upload_queue,
             uploaded_bytes: stats.uploaded_bytes,
@@ -857,6 +1261,11 @@ fn finish_run(
     let median = percentile(&frame_times, 0.50);
     let p95 = percentile(&frame_times, 0.95);
     let p99 = percentile(&frame_times, 0.99);
+    let p99_9 = percentile(&frame_times, 0.999);
+    let max_ms = frame_times.last().copied().unwrap_or(0.0);
+    let frames_over_16_7ms = frame_times.iter().filter(|&&ms| ms > 16.7).count();
+    let frames_over_33_3ms = frame_times.iter().filter(|&&ms| ms > 33.3).count();
+    let frames_over_50ms = frame_times.iter().filter(|&&ms| ms > 50.0).count();
     let mean = if frames == 0 {
         0.0
     } else {
@@ -927,7 +1336,7 @@ fn finish_run(
         )
     };
     let summary = format!(
-        "{fps:.0} fps  p95 {p95:.1} ms  p99 {p99:.1} ms\n\n{coverage_line}\n\n         {bottleneck}"
+        "{fps:.0} fps  p95 {p95:.1} ms  p99 {p99:.1} ms  p99.9 {p99_9:.1} ms  max {max_ms:.1} ms\n\n{coverage_line}\n\n         {bottleneck}"
     );
 
     let json = json!({
@@ -959,12 +1368,19 @@ fn finish_run(
         },
         "frames": {
             "sampled": frames,
-            "warmup_skipped": BENCHMARK_WARMUP_FRAMES.min(active.frames_seen),
+            "warmup_skipped": active.warmup_frames.min(active.frames_seen),
             "fps": fps,
             "mean_ms": mean,
             "median_ms": median,
             "p95_ms": p95,
             "p99_ms": p99,
+            "p99_9_ms": p99_9,
+            "max_ms": max_ms,
+            "frames_over_16_7ms": frames_over_16_7ms,
+            "frames_over_33_3ms": frames_over_33_3ms,
+            "frames_over_50ms": frames_over_50ms,
+            "mean_outside_update_ms": pipeline.outside_update_ms_sum / sampled_frames as f64,
+            "worst_outside_update_ms": pipeline.outside_update_ms_worst,
         },
         "stages_ms": stages.iter().map(|row| json!({
             "stage": row.stage,
@@ -987,9 +1403,41 @@ fn finish_run(
             "peak_loaded": pipeline.peak_loaded,
             "peak_base_tiled": pipeline.peak_base_tiled,
             "peak_base_vram_mib": pipeline.peak_base_vram_bytes as f64 / (1024.0 * 1024.0),
+            "peak_mid_tiled": pipeline.peak_mid_tiled,
+            "peak_mid_vram_mib": pipeline.peak_mid_vram_bytes as f64 / (1024.0 * 1024.0),
             "peak_pending": pipeline.peak_pending,
             "peak_texture_mib": pipeline.peak_texture_bytes as f64 / (1024.0 * 1024.0),
             "visible_textured_fraction": visible_coverage_fraction(pipeline),
+            "visible_mid_fraction": if pipeline.visible_billboard_samples > 0 {
+                pipeline.visible_mid_samples as f64 / pipeline.visible_billboard_samples as f64
+            } else {
+                0.0
+            },
+            "visible_hero_fraction": if pipeline.visible_billboard_samples > 0 {
+                pipeline.visible_hero_samples as f64 / pipeline.visible_billboard_samples as f64
+            } else {
+                0.0
+            },
+            "mean_perceptual_quality": if pipeline.perceptual_quality_frames > 0 {
+                pipeline.perceptual_quality_sum / pipeline.perceptual_quality_frames as f64
+            } else {
+                0.0
+            },
+            "time_to_base_ms": LatencyTracker::summary_json(
+                active.latency.base_seen_count(),
+                active.latency.base_filled_count(),
+                &active.latency.base_latencies_ms,
+            ),
+            "time_to_mid_ms": LatencyTracker::summary_json(
+                active.latency.mid_seen_count(),
+                active.latency.mid_filled_count(),
+                &active.latency.mid_latencies_ms,
+            ),
+            "time_to_hero_ms": LatencyTracker::summary_json(
+                active.latency.hero_seen_count(),
+                active.latency.hero_filled_count(),
+                &active.latency.hero_latencies_ms,
+            ),
             "mean_visible_billboards": pipeline.visible_billboard_samples as f64
                 / pipeline.decode_worker_frames.max(1) as f64,
             "orientation_updates": pipeline.orientation_updated,
@@ -1005,9 +1453,12 @@ fn finish_run(
         "splat": splat_json(pipeline),
         "worst_frames": active.worst_frames.iter().map(|frame| json!({
             "frame_ms": frame.frame_ms,
+            "outside_update_ms": frame.outside_update_ms,
             "elapsed_seconds": frame.elapsed_seconds,
             "loaded": frame.loaded,
+            "base_tiled": frame.base_tiled,
             "in_flight": frame.in_flight,
+            "base_in_flight": frame.base_in_flight,
             "pending": frame.pending,
             "upload_queue": frame.upload_queue,
             "uploaded_bytes": frame.uploaded_bytes,
@@ -1413,9 +1864,12 @@ mod tests {
                 &mut worst,
                 WorstFrame {
                     frame_ms: index as f64,
+                    outside_update_ms: 0.0,
                     elapsed_seconds: 0.0,
                     loaded: 0,
+                    base_tiled: 0,
                     in_flight: 0,
+                    base_in_flight: 0,
                     pending: 0,
                     upload_queue: 0,
                     uploaded_bytes: 0,

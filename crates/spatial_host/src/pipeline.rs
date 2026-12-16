@@ -135,6 +135,7 @@ pub struct Pipeline {
     initial_scan_complete: bool,
     root_stamps: Vec<Option<SystemTime>>,
     discovery_dirs: BTreeMap<PathBuf, fs_watch::DirIdentity>,
+    discovery_saves: BTreeMap<u64, DiscoverySave>,
     fingerprints: crate::discovery::Fingerprints,
     root_check_due: Instant,
     roots_changed: bool,
@@ -380,6 +381,25 @@ struct MediaProbe {
     cancellation: Arc<AtomicBool>,
 }
 
+enum SaveUntil {
+    Enriched,
+    Projected,
+}
+
+struct DiscoverySave {
+    /// A thumbnail backlog can block ordinary GPU work for the whole session.
+    pending: BTreeMap<Enricher, SaveUntil>,
+    /// Allow one retry interval to start placement. Fall back to the dock
+    /// when work is stalled or paused, never between in-flight stages.
+    dock_due: Option<Instant>,
+}
+
+enum BatchSource {
+    Column,
+    Split(usize, Vec<u64>),
+    FilteredFresh(Vec<u64>),
+}
+
 #[derive(PartialEq)]
 struct EnrichColumnKey {
     catalog_rev: u64,
@@ -455,6 +475,8 @@ struct LayoutWork {
     id: String,
     catalog_id: String,
     projection_seq: u64,
+    /// Only acknowledge the save outputs available when the first slice started.
+    projected_saves: BTreeMap<u64, Vec<Enricher>>,
     signature: String,
     request_key: String,
     call: PendingCall,
@@ -602,6 +624,7 @@ impl LayoutSlices {
 
 struct CachedLayout {
     catalog_id: String,
+    cache_key: String,
     projection_seq: u64,
     result: LayoutProjectResult,
 }
@@ -614,6 +637,7 @@ struct LayoutChanges {
 
 struct EnrichWork {
     permit: Permit,
+    cache_only: bool,
     call: PendingCall,
     fences: BTreeMap<u64, (Fence, String)>,
     generation: u64,
@@ -648,6 +672,7 @@ enum EnrichStep {
 
 struct PendingRetry {
     due: Instant,
+    cache_miss: bool,
 }
 
 struct Fetch {
@@ -785,6 +810,7 @@ impl Pipeline {
             initial_scan_complete: false,
             root_stamps: Vec::new(),
             discovery_dirs: BTreeMap::new(),
+            discovery_saves: BTreeMap::new(),
             fingerprints: Default::default(),
             root_check_due: Instant::now(),
             roots_changed: false,
@@ -1172,6 +1198,7 @@ impl Pipeline {
                 id,
                 CachedLayout {
                     catalog_id: self.base_catalog_id(),
+                    cache_key: key,
                     projection_seq: 0,
                     result: cached.result.clone(),
                 },
@@ -1388,6 +1415,9 @@ impl Pipeline {
         } else {
             self.request = request;
             self.request.control_patch.clear();
+        }
+        if !unchanged_sources || self.active_layout() != layout {
+            self.discovery_saves.clear();
         }
         if !unchanged_sources {
             self.save_cache_sync(Instant::now());
@@ -1674,6 +1704,21 @@ impl Pipeline {
                         && new.worker_gen == old.worker_gen
                 })
         });
+        // A replacement worker knows neither the vectors nor the projection
+        // sequence of the frame we can still display.
+        for (id, plugin) in &updated {
+            if self
+                .plugins
+                .get(id)
+                .is_some_and(|old| old.worker_gen != plugin.worker_gen)
+            {
+                for decl in &plugin.manifest.layouts {
+                    if let Some(layout) = self.layouts.get_mut(&plugin.layout_id(&decl.id)) {
+                        layout.projection_seq = 0;
+                    }
+                }
+            }
+        }
         self.lookup_rev += 1;
         self.plugins_rev = rev;
         self.plugins = updated;
@@ -2447,12 +2492,41 @@ impl Pipeline {
         check()?;
         publish()?;
         check()?;
-        anyhow::ensure!(self.live_file(path), "Cannot index approved image");
+        let count = self.catalog.len();
+        let id = self
+            .live_file(path)
+            .ok_or_else(|| anyhow::anyhow!("Cannot index approved image"))?;
+        let Some((plugin, _)) = self.layout_plugin(&self.active_layout()) else {
+            return Ok(());
+        };
+        let pending: BTreeMap<_, _> = plugin
+            .manifest
+            .enrichers
+            .iter()
+            .filter(|decl| decl.resources == EnricherResource::Gpu)
+            .map(|decl| {
+                let until = if decl.supports_cache_only {
+                    SaveUntil::Projected
+                } else {
+                    SaveUntil::Enriched
+                };
+                (enricher(plugin, decl), until)
+            })
+            .collect();
+        if !pending.is_empty() && self.catalog.len() > count {
+            self.discovery_saves.insert(
+                id,
+                DiscoverySave {
+                    pending,
+                    dock_due: Some(Instant::now() + PENDING_RETRY_DELAY),
+                },
+            );
+        }
         Ok(())
     }
-    fn live_file(&mut self, path: &Path) -> bool {
+    fn live_file(&mut self, path: &Path) -> Option<u64> {
         self.fingerprints.invalidate(path);
-        let mut changed = false;
+        let mut id = None;
         for (origin, entry) in self
             .source_specs
             .values()
@@ -2474,12 +2548,11 @@ impl Pipeline {
                     self.scan_epoch
                         .key(item.item_key.clone(), Some(item.clone()));
                 }
-                self.catalog.upsert(origin, item);
-                changed = true;
+                id = Some(self.catalog.upsert(origin, item));
             }
         }
-        self.reactive_scene_dirty |= changed;
-        changed
+        self.reactive_scene_dirty |= id.is_some();
+        id
     }
 
     fn poll_fs_watch(&mut self) {
@@ -3132,8 +3205,44 @@ impl Pipeline {
         self.sync_lend_epoch(now);
         self.poll_enrichers();
         self.poll_layout();
+        self.poll_discovery_saves(now);
         self.poll_reactive();
         self.save_cache(now, false);
+    }
+
+    fn poll_discovery_saves(&mut self, now: Instant) {
+        if self.discovery_saves.is_empty() {
+            return;
+        }
+        self.discovery_saves.retain(|id, save| {
+            let Some(item) = self.catalog.item(*id) else {
+                return false;
+            };
+            let projecting = self
+                .pending_layout
+                .as_ref()
+                .is_some_and(|work| work.projected_saves.contains_key(id));
+            // A crash can cancel the projection before the replacement
+            // worker starts. Only a successful frame acknowledges the save.
+            save.pending
+                .retain(|target, until| match item.output_state(target) {
+                    None | Some(EnricherItemState::Pending) => true,
+                    Some(EnricherItemState::Done) => matches!(until, SaveUntil::Projected),
+                    Some(_) => false,
+                });
+            if save.dock_due.is_some_and(|due| due <= now) {
+                let enriching = self.enrichment.iter().any(|((_, target), work)| {
+                    save.pending.contains_key(target) && work.fences.contains_key(id)
+                });
+                if enriching || projecting {
+                    return true;
+                }
+                save.dock_due = None;
+                self.layouts_rev += 1;
+                self.reactive_scene_dirty = true;
+            }
+            save.dock_due.is_some() || !save.pending.is_empty()
+        });
     }
 
     fn discovery_active(&self) -> bool {
@@ -3267,6 +3376,13 @@ impl Pipeline {
         }
         for retry in self.pending_retry.values() {
             consider(retry.due);
+        }
+        for due in self
+            .discovery_saves
+            .values()
+            .filter_map(|save| save.dock_due)
+        {
+            consider(due);
         }
         let active_layout = self.active_layout();
         if let Some((plugin, _)) = self.layout_plugin(&active_layout) {
@@ -3490,6 +3606,47 @@ impl Pipeline {
         (!defaults.is_empty()).then_some(defaults)
     }
 
+    /// A warm frame contains positions, but a new worker can only project
+    /// items it has processed. Removed items and terminal outcomes are final.
+    fn restored_items<'a>(&'a self, cached: &'a CachedLayout) -> impl Iterator<Item = &'a Item> {
+        cached
+            .result
+            .points
+            .iter()
+            .filter_map(|point| self.catalog.item(point.item_id))
+            .filter(|item| item.is_ready())
+    }
+
+    fn awaiting_layout_inputs(
+        &self,
+        plugin: &Plugin,
+        layout: &str,
+        catalog_id: &str,
+        cache_key: &str,
+    ) -> bool {
+        let Some(cached) = self.layouts.get(layout).filter(|cached| {
+            cached.projection_seq == 0
+                && cached.catalog_id == catalog_id
+                && cached.cache_key == cache_key
+        }) else {
+            return false;
+        };
+        plugin
+            .manifest
+            .enrichers
+            .iter()
+            .filter(|decl| decl.supports_cache_only)
+            .any(|decl| {
+                let target = enricher(plugin, decl);
+                self.restored_items(cached).any(|item| {
+                    matches!(
+                        item.worker_state(&target, plugin.worker_gen),
+                        None | Some(EnricherItemState::Pending)
+                    )
+                })
+            })
+    }
+
     fn poll_layout(&mut self) {
         let id = self.active_layout();
         let task_id = layout_task(&id);
@@ -3598,6 +3755,14 @@ impl Pipeline {
         }
         let plugin_id = plugin.id.to_string();
         if self.scheduler.stopped(self.session, &task_id) && submit.is_none() {
+            return;
+        }
+        // Projecting just the new save would dock every old item and
+        // overwrite the last complete frame on disk.
+        if submit.is_none()
+            && !run_now
+            && self.awaiting_layout_inputs(plugin, &id, &catalog_id, &cache_key)
+        {
             return;
         }
         let now = Instant::now();
@@ -3742,6 +3907,7 @@ impl Pipeline {
             limit,
             place_score_channel,
         };
+        let worker_gen = plugin.worker_gen;
         self.projection_seq = projection_seq;
         let slices = first_page.then(|| LayoutSlices {
             plugin_id: plugin_id.clone(),
@@ -3784,6 +3950,26 @@ impl Pipeline {
                 changes.delay = (changes.delay * 2).min(Duration::from_secs(10));
             }
         }
+        // A cancelled projection may already have drained its change list.
+        let projected_saves = self
+            .discovery_saves
+            .iter()
+            .filter_map(|(&id, save)| {
+                let item = self.catalog.item(id)?;
+                let ready: Vec<_> = save
+                    .pending
+                    .keys()
+                    .filter(|target| {
+                        matches!(
+                            item.worker_state(target, worker_gen),
+                            Some(EnricherItemState::Done)
+                        )
+                    })
+                    .cloned()
+                    .collect();
+                (!ready.is_empty()).then_some((id, ready))
+            })
+            .collect();
         if let Some(changes) = &mut self.facet_layout_changes {
             if !changes.ids.is_empty() {
                 changes.ids.clear();
@@ -3813,6 +3999,7 @@ impl Pipeline {
                     id,
                     catalog_id: params.catalog_id,
                     projection_seq,
+                    projected_saves,
                     signature,
                     request_key,
                     call,
@@ -3942,6 +4129,7 @@ impl Pipeline {
             id.into(),
             CachedLayout {
                 catalog_id: catalog_id.into(),
+                cache_key: String::new(),
                 projection_seq: 0,
                 result: LayoutProjectResult {
                     stats: std::mem::take(&mut result.stats),
@@ -3969,8 +4157,16 @@ impl Pipeline {
             return;
         }
         self.scheduler.finished(self.session, &task_id);
+        for (id, targets) in pending.projected_saves {
+            if let Some(save) = self.discovery_saves.get_mut(&id) {
+                for target in targets {
+                    save.pending.remove(&target);
+                }
+            }
+        }
         for point in &result.points {
             self.catalog.clear_provisional_after_layout(point.item_id);
+            self.discovery_saves.remove(&point.item_id);
         }
         if let Some(submit) = &pending.submit {
             self.accept(submit);
@@ -4024,7 +4220,7 @@ impl Pipeline {
                 .retain(|entry| entry.id != pending.id || entry.request_key != pending.cache_key);
             self.persisted_layouts.push_front(CachedProjection {
                 id: pending.id.clone(),
-                request_key: pending.cache_key,
+                request_key: pending.cache_key.clone(),
                 result: result.clone(),
             });
             self.persisted_layouts.truncate(MAX_LAYOUTS);
@@ -4034,6 +4230,7 @@ impl Pipeline {
             pending.id,
             CachedLayout {
                 catalog_id: pending.catalog_id,
+                cache_key: pending.cache_key,
                 projection_seq: pending.projection_seq,
                 result,
             },
@@ -4211,6 +4408,36 @@ impl Pipeline {
         }
     }
 
+    fn discovery_batch(
+        &self,
+        target: &Enricher,
+        splits: Option<&VecDeque<Vec<u64>>>,
+        ready: impl Fn(&u64) -> bool,
+    ) -> Option<BatchSource> {
+        let pending = |id: &u64| {
+            self.discovery_saves
+                .get(id)
+                .is_some_and(|save| save.pending.contains_key(target))
+        };
+        // Preserve crash isolation. Only a split made entirely of saves may
+        // bypass idle, and a fresh batch must never draw from a split.
+        let mut retry_ids = BTreeSet::new();
+        for (index, batch) in splits.into_iter().flatten().enumerate() {
+            if batch.iter().all(pending) && batch.iter().any(&ready) {
+                return Some(BatchSource::Split(index, batch.clone()));
+            }
+            retry_ids.extend(batch.iter().copied());
+        }
+        let ids: Vec<_> = self
+            .discovery_saves
+            .keys()
+            .copied()
+            .filter(|id| pending(id) && !retry_ids.contains(id) && ready(id))
+            .take(GPU_ENRICH_BATCH_SIZE)
+            .collect();
+        (!ids.is_empty()).then_some(BatchSource::FilteredFresh(ids))
+    }
+
     fn start_enrichment(&mut self, plugin: &Plugin, decl: &EnricherDecl) {
         let enricher = enricher(plugin, decl);
         let key = (plugin.id.to_string(), enricher.clone());
@@ -4277,9 +4504,85 @@ impl Pipeline {
                 plugin.settings.get("auto_index"),
                 Some(ControlValue::Text(mode)) if mode == "always"
             );
+        let probing = !self.scheduler.stopped(self.session, "core:probe");
+        let plan = EnrichPlan {
+            plugin,
+            decl,
+            enricher: &enricher,
+            controls: &controls,
+            request_id,
+            probing,
+        };
+        let dispatchable = |this: &Self, id: &u64| {
+            let retry = this
+                .pending_retry
+                .get(&(key.0.clone(), enricher.clone(), *id));
+            if retry.is_some_and(|retry| now < retry.due && !has_submit && !run_now) {
+                return false;
+            }
+            matches!(
+                this.enrich_step(&plan, *id, retry.is_some()),
+                EnrichStep::Dispatch(..)
+            )
+        };
+        let splits = self
+            .retry_batches
+            .get(&key)
+            .filter(|splits| !splits.is_empty());
+        let owns_layout = lane == Lane::Gpu
+            && self
+                .layout_plugin(&self.active_layout())
+                .is_some_and(|(owner, _)| owner.id == plugin.id);
+        let automatic = owns_layout && !has_submit && !run_now;
+        let save_batch = if automatic && !self.discovery_saves.is_empty() {
+            self.discovery_batch(&enricher, splits, |id| dispatchable(self, id))
+        } else {
+            None
+        };
+        let restore_batch =
+            if automatic && decl.supports_cache_only && save_batch.is_none() && splits.is_none() {
+                self.layouts
+                    .get(&self.active_layout())
+                    .filter(|cached| cached.projection_seq == 0)
+                    .and_then(|cached| {
+                        // A different root can finish indexing while this save
+                        // waits. Let ordinary work take over as soon as the
+                        // viewer permits background indexing.
+                        let retry_misses = !self.discovery_saves.is_empty()
+                            && !always_gpu
+                            && self.scheduler.viewers_block_background_gpu(now);
+                        let ids: Vec<_> = self
+                            .restored_items(cached)
+                            .filter(
+                                |item| match item.worker_state(&enricher, plugin.worker_gen) {
+                                    None => true,
+                                    Some(EnricherItemState::Pending) if retry_misses => self
+                                        .pending_retry
+                                        .get(&(key.0.clone(), enricher.clone(), item.id))
+                                        .is_some_and(|retry| retry.cache_miss && now >= retry.due),
+                                    Some(_) => false,
+                                },
+                            )
+                            .map(|item| item.id)
+                            .filter(|id| dispatchable(self, id))
+                            .take(batch_size)
+                            .collect();
+                        (!ids.is_empty()).then_some(BatchSource::FilteredFresh(ids))
+                    })
+            } else {
+                None
+            };
+        let cache_only = restore_batch.is_some();
+        let priority_batch = save_batch.or(restore_batch);
+        let priority = priority_batch.is_some();
         if lane == Lane::Gpu {
-            self.scheduler
-                .set_bypass_idle(self.session, &task_id, label, lane, always_gpu);
+            self.scheduler.set_bypass_idle(
+                self.session,
+                &task_id,
+                label,
+                lane,
+                always_gpu || priority,
+            );
         }
         let mut resolved_profile = plugin
             .manifest
@@ -4303,7 +4606,6 @@ impl Pipeline {
         let catalog_rev = self.enricher_column_catalog_rev(decl);
         let probe_rev = self.enrich_probe_rev(&key, decl);
         let planning_rev = (catalog_rev, probe_rev);
-        let probing = !self.scheduler.stopped(self.session, "core:probe");
         let controls_sig = signature(&controls);
         let announcement = (
             key.0.clone(),
@@ -4317,10 +4619,7 @@ impl Pipeline {
             .and_then(|camera| camera.request)
             .filter(|request| self.camera_planned.get(&key) != Some(request));
         let around_camera = camera_request.is_some();
-        let has_splits = self
-            .retry_batches
-            .get(&key)
-            .is_some_and(|splits| !splits.is_empty());
+        let has_splits = splits.is_some();
         let has_any_retry = self
             .pending_retry
             .keys()
@@ -4356,10 +4655,7 @@ impl Pipeline {
                 || matches!(auto_index, Some(ControlValue::Text(mode)) if mode == "idle")
                 || (key.0 == "builtin:embeddings" && auto_index.is_none());
             let prefix = format!("score:{}:", plugin.alias);
-            let consumed = self
-                .layout_plugin(&self.active_layout())
-                .is_some_and(|(owner, _)| owner.id == plugin.id)
-                || self.bindings().uses_prefix(&prefix);
+            let consumed = owns_layout || self.bindings().uses_prefix(&prefix);
             if !(background || consumed) {
                 self.scheduler
                     .waiting(self.session, &task_id, label, lane, "Idle");
@@ -4369,6 +4665,7 @@ impl Pipeline {
         if !has_submit
             && !run_now
             && !around_camera
+            && !priority
             && !has_splits
             && self.enrich_idle.get(&key).is_some_and(|(rev, due)| {
                 now < *due && (*rev == planning_rev || self.retry_delay.contains_key(&key))
@@ -4442,18 +4739,6 @@ impl Pipeline {
             );
         }
 
-        let plan = EnrichPlan {
-            plugin,
-            decl,
-            enricher: &enricher,
-            controls: &controls,
-            request_id,
-            probing,
-        };
-        let splits = self
-            .retry_batches
-            .get(&key)
-            .filter(|splits| !splits.is_empty());
         let ranked = |mut ids: Vec<u64>| {
             if self.current_camera().is_some() {
                 ids.sort_by_cached_key(|id| self.distance_to_view(*id));
@@ -4463,13 +4748,9 @@ impl Pipeline {
         // Split retry batches keep their boundaries so a crashing item is
         // still isolated. A camera request ranks each intact split batch by
         // its nearest item against the nearest fresh item that needs work.
-        enum BatchSource {
-            Column,
-            Split(usize, Vec<u64>),
-            FilteredFresh(Vec<u64>),
-        }
-        let source = match splits {
-            Some(splits) if around_camera => {
+        let source = match (priority_batch, splits) {
+            (Some(batch), _) => batch,
+            (None, Some(splits)) if around_camera => {
                 let split: BTreeSet<_> = splits.iter().flatten().copied().collect();
                 let fresh: Vec<u64> = self.enrich_columns[&key]
                     .ids
@@ -4478,19 +4759,9 @@ impl Pipeline {
                     .filter(|id| !split.contains(id))
                     .collect();
                 // Rank by exactly what the batch below would send.
-                let dispatchable = |id: &u64| {
-                    let retry = self
-                        .pending_retry
-                        .get(&(key.0.clone(), enricher.clone(), *id));
-                    if retry.is_some_and(|retry| now < retry.due && !has_submit && !run_now) {
-                        return false;
-                    }
-                    let step = self.enrich_step(&plan, *id, retry.is_some());
-                    matches!(step, EnrichStep::Dispatch(..))
-                };
                 let nearest_fresh = fresh
                     .iter()
-                    .find(|id| dispatchable(id))
+                    .find(|id| dispatchable(self, id))
                     .map(|id| self.distance_to_view(*id));
                 let nearest_split = splits
                     .iter()
@@ -4498,7 +4769,7 @@ impl Pipeline {
                     .filter_map(|(index, batch)| {
                         let nearest = batch
                             .iter()
-                            .filter(|id| dispatchable(id))
+                            .filter(|id| dispatchable(self, id))
                             .map(|id| self.distance_to_view(*id))
                             .min()?;
                         Some((nearest, index))
@@ -4510,8 +4781,8 @@ impl Pipeline {
                     None => BatchSource::FilteredFresh(fresh),
                 }
             }
-            Some(splits) => BatchSource::Split(0, ranked(splits[0].clone())),
-            None => BatchSource::Column,
+            (None, Some(splits)) => BatchSource::Split(0, ranked(splits[0].clone())),
+            (None, None) => BatchSource::Column,
         };
         let mut grants = Vec::new();
         let mut fences = BTreeMap::new();
@@ -4743,6 +5014,7 @@ impl Pipeline {
             session: self.session,
             items: batch,
             control_values: controls,
+            cache_only,
             lend_gpu,
             lend_gpu_epoch,
         };
@@ -4759,7 +5031,7 @@ impl Pipeline {
         ) {
             Ok(call) => {
                 self.announced.insert(announcement);
-                if let Some(request) = camera_request {
+                if let Some(request) = camera_request.filter(|_| !priority) {
                     self.camera_planned.insert(key.clone(), request);
                 }
                 let submit = submit_index.and_then(|index| self.submits.remove(index));
@@ -4767,6 +5039,7 @@ impl Pipeline {
                     key,
                     EnrichWork {
                         permit,
+                        cache_only,
                         call,
                         fences,
                         generation: plugin.worker_gen,
@@ -4863,6 +5136,7 @@ impl Pipeline {
         }
         let pending = |index, stamp| Fence {
             request_id,
+            worker_gen: plugin.worker_gen,
             gen: gen.clone(),
             repr_index: index,
             stamp,
@@ -4994,10 +5268,10 @@ impl Pipeline {
                         updated,
                     );
                 }
-                let deferred = result
-                    .results
-                    .iter()
-                    .any(|output| output.background_pending);
+                let deferred = result.results.iter().any(|output| {
+                    output.background_pending
+                        || (work.cache_only && output.state == Some(EnricherItemState::Pending))
+                });
                 let now = Instant::now();
                 let newly_lent = lane == Lane::Gpu
                     && matches!(self.scheduler.gpu_lending(), (true, epoch) if epoch != work.lend_gpu_epoch);
@@ -5086,7 +5360,13 @@ impl Pipeline {
                                     due: now,
                                     delay: PENDING_RETRY_DELAY,
                                 });
-                            if changes.ids.is_empty() {
+                            if self
+                                .discovery_saves
+                                .get(&id)
+                                .is_some_and(|save| save.pending.contains_key(enricher))
+                            {
+                                changes.due = now;
+                            } else if changes.ids.is_empty() {
                                 changes.due = now + changes.delay;
                             }
                             changes.ids.insert(id);
@@ -5117,7 +5397,7 @@ impl Pipeline {
                 }
                 let had_pending_outputs = !pending_outputs.is_empty();
                 for (id, background_pending) in pending_outputs {
-                    let retry_after = if background_pending {
+                    let retry_after = if background_pending || work.cache_only {
                         delay
                     } else if settled_in_batch > 0 {
                         // Batch made forward progress; retry remaining items without a 2s stall
@@ -5130,6 +5410,7 @@ impl Pipeline {
                         (plugin_id.clone(), enricher.clone(), id),
                         PendingRetry {
                             due: now + retry_after,
+                            cache_miss: work.cache_only,
                         },
                     );
                 }
@@ -5145,6 +5426,10 @@ impl Pipeline {
                         .settled
                         .saturating_add(settled_in_batch)
                         .min(column.total);
+                    // A filtered batch can settle the last items out of order.
+                    if column.settled == column.total {
+                        column.cursor = column.ids.len();
+                    }
                     (column.settled, column.total)
                 } else {
                     enricher_progress(&self.catalog, plugin, decl, enricher, &controls)
@@ -5364,19 +5649,19 @@ impl Pipeline {
             GRID.into()
         };
         let bindings = self.bindings();
-        let items = self.catalog.ordered_ready_items();
+        let mut items = self.catalog.ordered_ready_items();
         let reasons = bindings.filter(&items);
-        let eligible: Vec<_> = items
-            .iter()
-            .filter(|item| !reasons.contains_key(&item.id))
-            .map(|item| item.id)
-            .collect();
         let offset = self.request.offset;
         let limit = self.page_limit();
         let grid;
         let frame = if let Some(cached) = self.layouts.get(&active) {
             &cached.result
         } else {
+            let eligible: Vec<_> = items
+                .iter()
+                .filter(|item| !reasons.contains_key(&item.id))
+                .map(|item| item.id)
+                .collect();
             grid = core_builtin::grid(&eligible, &self.values, 0);
             &grid
         };
@@ -5434,7 +5719,19 @@ impl Pipeline {
                 mutable_position: !state.pin_position,
             });
         }
-        let visible_eligible = eligible.iter().filter(|id| !layout_excludes(id)).count();
+        if !self.discovery_saves.is_empty() && !using_grid {
+            items.retain(|item| {
+                self.discovery_saves
+                    .get(&item.id)
+                    .is_none_or(|save| save.dock_due.is_none())
+                    || placed.contains(&item.id)
+                    || reasons.contains_key(&item.id)
+            });
+        }
+        let visible_eligible = items
+            .iter()
+            .filter(|item| !layout_excludes(&item.id) && !reasons.contains_key(&item.id))
+            .count();
         let visible_total = items
             .iter()
             .filter(|item| !layout_excludes(&item.id))
@@ -7101,6 +7398,7 @@ role = "primary"
             FIXTURE_LAYOUT.into(),
             CachedLayout {
                 catalog_id: signature(&pipeline.entries),
+                cache_key: String::new(),
                 projection_seq: 0,
                 result: LayoutProjectResult {
                     frame_id: "line".into(),
@@ -7994,6 +8292,7 @@ label = "Example"
             id.into(),
             CachedLayout {
                 catalog_id: "original".into(),
+                cache_key: String::new(),
                 projection_seq: 0,
                 result: frame.clone(),
             },
@@ -8669,6 +8968,7 @@ label = "Example"
             let (gen, _) = input_gens(&gpu_plugin, &decl, &gpu_enricher, item, &controls);
             let fence = Fence {
                 request_id: 1,
+                worker_gen: gpu_plugin.worker_gen,
                 gen: gen.clone(),
                 repr_index: 0,
                 stamp: None,
@@ -8738,12 +9038,20 @@ label = "Example"
         pipeline.enrich_idle.insert(cpu_key.clone(), ((0, 0), soon));
         let gpu_retry_key = ("builtin:gpu_mock".to_owned(), gpu_enricher, 1);
         let cpu_retry_key = ("builtin:cpu_mock".to_owned(), cpu_enricher, 1);
-        pipeline
-            .pending_retry
-            .insert(gpu_retry_key.clone(), PendingRetry { due: soon });
-        pipeline
-            .pending_retry
-            .insert(cpu_retry_key.clone(), PendingRetry { due: soon });
+        pipeline.pending_retry.insert(
+            gpu_retry_key.clone(),
+            PendingRetry {
+                due: soon,
+                cache_miss: false,
+            },
+        );
+        pipeline.pending_retry.insert(
+            cpu_retry_key.clone(),
+            PendingRetry {
+                due: soon,
+                cache_miss: false,
+            },
+        );
         pipeline.scheduler.viewer_load(2, 0, false, true, now);
         pipeline.sync_lend_epoch(now);
         assert!(!pipeline.retry_delay.contains_key(&gpu_key));
@@ -8820,7 +9128,10 @@ label = "Example"
         pipeline.enrich_idle.insert(key, ((0, 0), past));
         pipeline.pending_retry.insert(
             ("builtin:fixture".to_owned(), enricher, 1),
-            PendingRetry { due: past },
+            PendingRetry {
+                due: past,
+                cache_miss: false,
+            },
         );
         pipeline.facet_layout_changes = Some(LayoutChanges {
             ids: BTreeSet::from([1]),
@@ -8884,6 +9195,7 @@ label = "Example"
             let (gen, poison_gen) = input_gens(&gpu_plugin, &decl, &target, item, &controls);
             let fence = Fence {
                 request_id: 1,
+                worker_gen: gpu_plugin.worker_gen,
                 gen: gen.clone(),
                 repr_index: 0,
                 stamp: None,
@@ -8942,6 +9254,7 @@ label = "Example"
             .collect();
         let work = EnrichWork {
             permit,
+            cache_only: false,
             call: PendingCall::mock_settled(),
             fences,
             generation: gpu_plugin.worker_gen,
@@ -8997,6 +9310,470 @@ label = "Example"
             status: spatial_api::PluginStatus::Running,
             message: None,
         }
+    }
+
+    fn save_in_busy_layout(
+        pipeline: &mut Pipeline,
+        scratch: &Path,
+    ) -> (Plugin, (String, Enricher), u64) {
+        let (mut plugin, _, key) = enricher_key(pipeline);
+        plugin.manifest.enrichers[0].resources = EnricherResource::Gpu;
+        pipeline.plugins.insert(key.0.clone(), plugin.clone());
+        pipeline
+            .scheduler
+            .viewer_load(pipeline.session, 8000, false, false, Instant::now());
+
+        let root = scratch.join("media");
+        let file = root.join("approved.png");
+        pipeline
+            .index_discovery(&root, &file, fs_watch::dir_identity(&root).unwrap(), || {
+                Ok(std::fs::write(&file, b"image")?)
+            })
+            .unwrap();
+        // The watcher can report the same file while its probe is running.
+        let id = pipeline.live_file(&file).unwrap();
+        (plugin, key, id)
+    }
+
+    fn finish_save(pipeline: &mut Pipeline, key: &(String, Enricher), id: u64) {
+        assert_eq!(dispatched(pipeline, key), BTreeSet::from([id]));
+        let work = pipeline.enrichment.remove(key).unwrap();
+        let output = failure_output(id, &work.fences[&id].0, EnricherItemState::Done);
+        pipeline.finish_enrichment(
+            key,
+            work,
+            Ok(EnrichBatchResult {
+                results: vec![output],
+                ..Default::default()
+            }),
+        );
+    }
+
+    #[test]
+    fn discovery_save_keeps_restored_positions_until_the_embedding_worker_is_ready() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (mut pipeline, placed) = restored_embeddings(scratch.path());
+        let before = pipeline.cached_scene().unwrap().page.points.clone();
+        let mut combined = pipeline.persisted_layouts[0].result.clone();
+        let (plugin, key, saved) = save_in_busy_layout(&mut pipeline, scratch.path());
+        let decl = &plugin.manifest.enrichers[0];
+        mark_probed(&mut pipeline, &[saved]);
+        pipeline.start_enrichment(&plugin, decl);
+        assert!(!pipeline.enrichment[&key].cache_only);
+        finish_save(&mut pipeline, &key, saved);
+        pipeline.poll_layout();
+        assert!(
+            pipeline.pending_layout.is_none(),
+            "a worker with just the new vector would replace the whole layout"
+        );
+        assert_eq!(pipeline.cached_scene().unwrap().page.points, before);
+        assert_eq!(pipeline.persisted_layouts[0].result, combined);
+
+        pipeline.start_enrichment(&plugin, decl);
+        assert_eq!(
+            dispatched(&pipeline, &key),
+            placed.iter().copied().collect()
+        );
+        finish_restore(&mut pipeline, &key, |_| EnricherItemState::Done);
+        pipeline.poll_layout();
+        let pending = pipeline
+            .pending_layout
+            .take()
+            .expect("ready for the combined layout");
+        combined.points.push(LayoutPointOutput {
+            item_id: saved,
+            position: [3.0, 0.0, 0.0],
+            ..combined.points[0].clone()
+        });
+        pipeline.handle_layout_result(pending, combined.clone());
+        assert_eq!(pipeline.persisted_layouts[0].result, combined);
+        assert_eq!(
+            pipeline
+                .cached_scene()
+                .unwrap()
+                .page
+                .points
+                .iter()
+                .filter(|p| p.group.is_none())
+                .count(),
+            placed.len() + 1
+        );
+    }
+
+    fn restored_embeddings(scratch: &Path) -> (Pipeline, Vec<u64>) {
+        let (mut pipeline, ids) = camera_fixture(scratch, 4, 10, ControlValues::new(), 2);
+        let plugin = test_layout_plugin(scratch, "embeddings", spatial_plugin_embeddings::MANIFEST);
+        let layout = plugin.layout_id("embeddings");
+        pipeline.plugins.clear();
+        pipeline
+            .plugins
+            .insert(plugin.id.to_string(), plugin.clone());
+        pipeline
+            .values
+            .insert(LAYOUT.into(), ControlValue::Text(layout.clone()));
+        mark_probed(&mut pipeline, &ids);
+        // The fourth file never had an embedding. It must not hold up the other three.
+        let placed = &ids[..3];
+        line_layout(&mut pipeline, on_line(placed, |i| i as f32));
+        let result = pipeline.layouts.remove(FIXTURE_LAYOUT).unwrap().result;
+        let request_key = pipeline.layout_cache_key(
+            &plugin,
+            &layout,
+            None,
+            &pipeline.bindings(),
+            plugin.manifest.layouts[0].score_axis,
+        );
+        pipeline.persisted_layouts.push_front(CachedProjection {
+            id: layout,
+            request_key,
+            result,
+        });
+        pipeline.restore_layout();
+        pipeline
+            .scheduler
+            .viewer_load(pipeline.session, 8000, false, false, Instant::now());
+        (pipeline, placed.to_vec())
+    }
+
+    fn finish_restore(
+        pipeline: &mut Pipeline,
+        key: &(String, Enricher),
+        state: impl Fn(u64) -> EnricherItemState,
+    ) {
+        let work = pipeline.enrichment.remove(key).unwrap();
+        assert!(work.cache_only);
+        let results = work
+            .fences
+            .iter()
+            .map(|(&id, (fence, _))| failure_output(id, fence, state(id)))
+            .collect();
+        pipeline.finish_enrichment(
+            key,
+            work,
+            Ok(EnrichBatchResult {
+                results,
+                ..Default::default()
+            }),
+        );
+    }
+
+    #[test]
+    fn discovery_save_rechecks_due_cache_misses_and_leaves_ordinary_retries_alone() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (mut pipeline, placed) = restored_embeddings(scratch.path());
+        let (plugin, decl, key) = enricher_key(&pipeline);
+        let missing = placed[0];
+        pipeline.start_enrichment(&plugin, &decl);
+        finish_restore(&mut pipeline, &key, |id| {
+            if id == missing {
+                EnricherItemState::Pending
+            } else {
+                EnricherItemState::Done
+            }
+        });
+        pipeline.start_enrichment(&plugin, &decl);
+        assert!(
+            !pipeline.enrichment.contains_key(&key),
+            "no repeated reads of the same cache"
+        );
+        pipeline.poll_layout();
+        assert!(pipeline.pending_layout.is_none());
+
+        let ordinary = (key.0.clone(), key.1.clone(), u64::MAX);
+        let later = Instant::now() + Duration::from_secs(20);
+        pipeline.pending_retry.insert(
+            ordinary.clone(),
+            PendingRetry {
+                due: later,
+                cache_miss: false,
+            },
+        );
+        let (_, _, saved) = save_in_busy_layout(&mut pipeline, scratch.path());
+        mark_probed(&mut pipeline, &[saved]);
+        pipeline.start_enrichment(&plugin, &decl);
+        finish_save(&mut pipeline, &key, saved);
+        assert_eq!(pipeline.pending_retry[&ordinary].due, later);
+        // The missing vector may be in another root, still being indexed.
+        let retry = (key.0.clone(), key.1.clone(), missing);
+        assert!(pipeline.pending_retry[&retry].due > Instant::now());
+        pipeline.poll_discovery_saves(Instant::now() + PENDING_RETRY_DELAY);
+        pipeline.pending_retry.get_mut(&retry).unwrap().due = Instant::now();
+        pipeline.start_enrichment(&plugin, &decl);
+        assert_eq!(dispatched(&pipeline, &key), BTreeSet::from([missing]));
+        finish_restore(&mut pipeline, &key, |_| EnricherItemState::Pending);
+        pipeline.start_enrichment(&plugin, &decl);
+        assert!(!pipeline.enrichment.contains_key(&key));
+        pipeline.pending_retry.get_mut(&retry).unwrap().due = Instant::now();
+        pipeline.start_enrichment(&plugin, &decl);
+        assert_eq!(dispatched(&pipeline, &key), BTreeSet::from([missing]));
+        finish_restore(&mut pipeline, &key, |_| EnricherItemState::Done);
+        pipeline.poll_layout();
+        assert!(pipeline.pending_layout.is_some());
+    }
+
+    #[test]
+    fn discovery_save_reaches_a_replacement_worker_before_the_first_combined_frame() {
+        for live in [false, true] {
+            let scratch = tempfile::tempdir().unwrap();
+            let (mut pipeline, _) = restored_embeddings(scratch.path());
+            let (mut plugin, key, saved) = save_in_busy_layout(&mut pipeline, scratch.path());
+            let layout = pipeline.active_layout();
+            if live {
+                pipeline.layouts.get_mut(&layout).unwrap().projection_seq = 42;
+            }
+            mark_probed(&mut pipeline, &[saved]);
+            pipeline.start_enrichment(&plugin, &plugin.manifest.enrichers[0]);
+            finish_save(&mut pipeline, &key, saved);
+            pipeline.poll_layout();
+            if live {
+                assert!(pipeline.pending_layout.is_some());
+                // A crash is reported before the replacement worker starts.
+                pipeline.plugins.get_mut(&key.0).unwrap().status =
+                    spatial_api::PluginStatus::Crashed;
+                pipeline.poll_layout();
+            }
+            assert!(pipeline.pending_layout.is_none());
+            pipeline.poll_discovery_saves(Instant::now() + PENDING_RETRY_DELAY);
+            assert!(pipeline.discovery_saves.contains_key(&saved));
+
+            pipeline.restart(&key.0, plugin.worker_gen);
+            plugin.worker_gen += 1;
+            pipeline.plugins.insert(key.0.clone(), plugin.clone());
+            pipeline.layouts.get_mut(&layout).unwrap().projection_seq = 0;
+            pipeline.start_enrichment(&plugin, &plugin.manifest.enrichers[0]);
+            assert_eq!(dispatched(&pipeline, &key), BTreeSet::from([saved]));
+            finish_save(&mut pipeline, &key, saved);
+            pipeline.start_enrichment(&plugin, &plugin.manifest.enrichers[0]);
+            finish_restore(&mut pipeline, &key, |_| EnricherItemState::Done);
+            pipeline.poll_layout();
+            let pending = pipeline.pending_layout.take().unwrap();
+            assert!(pending.projected_saves.contains_key(&saved));
+            // Even if a successful projection leaves the image unmapped, the
+            // worker has consumed the save and no longer needs priority.
+            let mut result = pipeline.layouts[&layout].result.clone();
+            result.unmapped_reasons.insert(saved, "No vector".into());
+            pipeline.handle_layout_result(pending, result);
+            pipeline.poll_discovery_saves(Instant::now() + PENDING_RETRY_DELAY);
+            assert!(pipeline.discovery_saves.is_empty());
+        }
+    }
+
+    #[test]
+    fn restored_layout_does_not_wait_on_removed_items_or_terminal_errors() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (mut pipeline, placed) = restored_embeddings(scratch.path());
+        let (plugin, decl, key) = enricher_key(&pipeline);
+        pipeline
+            .catalog
+            .remove_local_file(&scratch.path().join("media/000.png"));
+        pipeline.start_enrichment(&plugin, &decl);
+        assert_eq!(
+            dispatched(&pipeline, &key),
+            BTreeSet::from([placed[1], placed[2]])
+        );
+        finish_restore(&mut pipeline, &key, |id| {
+            if id == placed[1] {
+                EnricherItemState::Failed {
+                    reason: "decode error".into(),
+                }
+            } else {
+                EnricherItemState::Done
+            }
+        });
+        pipeline.poll_layout();
+        assert!(pipeline.pending_layout.is_some());
+    }
+
+    #[test]
+    fn discovery_save_joins_the_active_layout_while_thumbnails_are_loading() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (mut pipeline, ids) = camera_fixture(scratch.path(), 3, 10, fixture_layout(), 2);
+        line_layout(&mut pipeline, on_line(&ids, |index| index as f32));
+        let before = pipeline.cached_scene().unwrap();
+        let (plugin, key, saved) = save_in_busy_layout(&mut pipeline, scratch.path());
+        let decl = &plugin.manifest.enrichers[0];
+        mark_probed(&mut pipeline, &ids);
+        pipeline.start_enrichment(&plugin, decl);
+        assert!(!pipeline.enrichment.contains_key(&key));
+        assert_eq!(
+            pipeline.cached_scene().unwrap().page.points,
+            before.page.points,
+            "a pending save must not flash a separate waiting group"
+        );
+
+        mark_probed(&mut pipeline, &[saved]);
+        report(&mut pipeline, [0.0; 3], true);
+        pipeline.start_enrichment(&plugin, decl);
+        assert!(
+            pipeline.enrichment.contains_key(&key),
+            "save blocked by thumbnail backlog"
+        );
+        let overdue = Instant::now() + PENDING_RETRY_DELAY;
+        pipeline.poll_discovery_saves(overdue);
+        assert_eq!(
+            page_ids(&pipeline).len(),
+            ids.len(),
+            "docked during enrichment"
+        );
+        finish_save(&mut pipeline, &key, saved);
+        assert!(!pipeline.camera_planned.contains_key(&key));
+        let changes = &pipeline.plugin_layout_changes[&key.0];
+        assert_eq!(changes.ids, BTreeSet::from([saved]));
+        assert!(changes.due <= Instant::now());
+        pipeline.plugins.get_mut(&key.0).unwrap().status = spatial_api::PluginStatus::Running;
+        pipeline.poll_layout();
+        assert!(pipeline.pending_layout.is_some());
+        pipeline.poll_discovery_saves(overdue);
+        assert_eq!(
+            pipeline.cached_scene().unwrap().page.points,
+            before.page.points
+        );
+
+        let pending = pipeline.pending_layout.take().unwrap();
+        let mut result = pipeline.layouts[FIXTURE_LAYOUT].result.clone();
+        result.points.push(LayoutPointOutput {
+            item_id: saved,
+            position: [3.0, 0.0, 0.0],
+            ..result.points[0].clone()
+        });
+        pipeline.handle_layout_result(pending, result);
+        assert!(pipeline.discovery_saves.is_empty());
+        let after = pipeline.cached_scene().unwrap();
+        assert_eq!(after.coordinate_frame, before.coordinate_frame);
+        assert_eq!(after.page.total, ids.len() + 1);
+        assert_eq!(after.page.points.len(), ids.len() + 1);
+        assert_eq!(&after.page.points[..ids.len()], &before.page.points);
+        let image = after.page.points.last().unwrap();
+        assert_eq!(image.image_id as u64, saved);
+        assert!(image.group.is_none());
+
+        // Ordinary files must still respect the thumbnail backlog.
+        pipeline.start_enrichment(&plugin, decl);
+        assert!(!pipeline.enrichment.contains_key(&key));
+    }
+
+    #[test]
+    fn discovery_save_is_not_hidden_by_an_unrelated_projection() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (mut pipeline, _) = camera_fixture(scratch.path(), 0, 10, fixture_layout(), 2);
+        line_layout(&mut pipeline, []);
+        let (plugin, key, saved) = save_in_busy_layout(&mut pipeline, scratch.path());
+        mark_probed(&mut pipeline, &[saved]);
+        pipeline.start_enrichment(&plugin, &plugin.manifest.enrichers[0]);
+        finish_save(&mut pipeline, &key, saved);
+        pipeline.plugins.get_mut(&key.0).unwrap().status = spatial_api::PluginStatus::Running;
+        pipeline.poll_layout();
+        let pending = pipeline.pending_layout.take().unwrap();
+        let mut result = pipeline.layouts[FIXTURE_LAYOUT].result.clone();
+        result.unmapped_reasons.insert(saved, "No vector".into());
+        pipeline.handle_layout_result(pending, result);
+
+        let file = scratch.path().join("media/other.png");
+        std::fs::write(&file, b"image").unwrap();
+        pipeline.live_file(&file);
+        pipeline.poll_layout();
+        assert!(pipeline.pending_layout.is_some());
+        pipeline.poll_discovery_saves(Instant::now() + PENDING_RETRY_DELAY);
+        assert!(page_ids(&pipeline).contains(&saved));
+    }
+
+    #[test]
+    fn discovery_save_preserves_a_full_page_with_an_unmapped_file() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (mut pipeline, ids) = camera_fixture(scratch.path(), 3, 3, fixture_layout(), 2);
+        line_layout(&mut pipeline, on_line(&ids[..2], |index| index as f32));
+        let before = page_ids(&pipeline);
+        assert_eq!(before.len(), 3);
+        save_in_busy_layout(&mut pipeline, scratch.path());
+        assert_eq!(page_ids(&pipeline), before);
+    }
+
+    #[test]
+    fn discovery_save_keeps_crash_retries_isolated() {
+        for in_split in [false, true] {
+            let scratch = tempfile::tempdir().unwrap();
+            let (mut pipeline, ids) = camera_fixture(scratch.path(), 2, 10, fixture_layout(), 2);
+            let (plugin, key, saved) = save_in_busy_layout(&mut pipeline, scratch.path());
+            mark_probed(&mut pipeline, &ids);
+            mark_probed(&mut pipeline, &[saved]);
+            let mut retries = VecDeque::from([ids.clone()]);
+            if in_split {
+                retries.push_back(vec![saved]);
+            }
+            pipeline.retry_batches.insert(key.clone(), retries);
+            pipeline.start_enrichment(&plugin, &plugin.manifest.enrichers[0]);
+            assert!(
+                pipeline.enrichment.contains_key(&key),
+                "blocked by an unrelated retry"
+            );
+            finish_save(&mut pipeline, &key, saved);
+            assert_eq!(pipeline.retry_batches[&key], VecDeque::from([ids]));
+        }
+    }
+
+    #[test]
+    fn discovery_save_can_reach_each_gpu_enricher_of_the_layout() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (mut pipeline, _) = camera_fixture(scratch.path(), 0, 10, fixture_layout(), 2);
+        let (plugin, mut second, key) = enricher_key(&pipeline);
+        second.id = "second".into();
+        second.resources = EnricherResource::Gpu;
+        pipeline
+            .plugins
+            .get_mut(&key.0)
+            .unwrap()
+            .manifest
+            .enrichers
+            .push(second.clone());
+        let second_key = (key.0.clone(), enricher(&plugin, &second));
+        let (plugin, key, id) = save_in_busy_layout(&mut pipeline, scratch.path());
+        mark_probed(&mut pipeline, &[id]);
+        pipeline.start_enrichment(&plugin, &plugin.manifest.enrichers[0]);
+        finish_save(&mut pipeline, &key, id);
+        pipeline.poll_discovery_saves(Instant::now() + PENDING_RETRY_DELAY);
+        pipeline.start_enrichment(&plugin, &second);
+        assert!(
+            pipeline.enrichment.contains_key(&second_key),
+            "first enricher consumed the save"
+        );
+        finish_save(&mut pipeline, &second_key, id);
+        pipeline.poll_discovery_saves(Instant::now() + PENDING_RETRY_DELAY);
+        assert!(pipeline.discovery_saves.is_empty());
+    }
+
+    #[test]
+    fn discovery_save_respects_pause_and_finishes_the_last_queued_item() {
+        use spatial_api::TaskControlAction;
+        let scratch = tempfile::tempdir().unwrap();
+        let (mut pipeline, _) = camera_fixture(scratch.path(), 0, 10, fixture_layout(), 2);
+        line_layout(&mut pipeline, []);
+        let (plugin, key, id) = save_in_busy_layout(&mut pipeline, scratch.path());
+        let decl = &plugin.manifest.enrichers[0];
+        let task = enrich_task(&plugin, decl);
+        pipeline.start_enrichment(&plugin, decl);
+        assert!(pipeline
+            .scheduler
+            .control(pipeline.session, &task, TaskControlAction::Pause));
+        mark_probed(&mut pipeline, &[id]);
+        pipeline.start_enrichment(&plugin, decl);
+        assert!(!pipeline.enrichment.contains_key(&key));
+        assert!(pipeline.cached_scene().unwrap().page.points.is_empty());
+        pipeline.poll_discovery_saves(Instant::now() + PENDING_RETRY_DELAY);
+        let pending = pipeline.cached_scene().unwrap();
+        assert_eq!(pending.page.points.len(), 1);
+        assert_eq!(pending.page.points[0].image_id as u64, id);
+        assert!(pending.page.points[0].group.is_some());
+        assert!(pipeline
+            .scheduler
+            .control(pipeline.session, &task, TaskControlAction::Resume));
+        pipeline.start_enrichment(&plugin, decl);
+        finish_save(&mut pipeline, &key, id);
+        pipeline.start_enrichment(&plugin, decl);
+        let summary = pipeline.scheduler.summary(pipeline.session);
+        assert!(
+            summary.tasks.iter().all(|entry| entry.id != task),
+            "{summary:?}"
+        );
     }
 
     #[test]
@@ -9267,6 +10044,7 @@ label = "Example"
         let (gen, poison_gen) = input_gens(&embeddings, &emb_decl, &emb_target, item, &controls);
         let fence = Fence {
             request_id: 1,
+            worker_gen: embeddings.worker_gen,
             gen: gen.clone(),
             repr_index: 0,
             stamp: None,
@@ -9286,6 +10064,7 @@ label = "Example"
         attributes.insert("exif.lens".into(), FacetValue::Text("50mm".into()));
         let work = EnrichWork {
             permit,
+            cache_only: false,
             call: PendingCall::mock_settled(),
             fences: BTreeMap::from([(item_id, (fence.clone(), poison_gen))]),
             generation: embeddings.worker_gen,
@@ -9463,6 +10242,7 @@ supports_unproject = true
             layout_key.into(),
             CachedLayout {
                 catalog_id: "fixture".into(),
+                cache_key: String::new(),
                 projection_seq: 0,
                 result: LayoutProjectResult {
                     frame_id: "f0".into(),
@@ -9998,6 +10778,7 @@ supports_unproject = true
             layout_id.clone(),
             CachedLayout {
                 catalog_id: String::new(),
+                cache_key: String::new(),
                 projection_seq: 1,
                 result: LayoutProjectResult::default(),
             },

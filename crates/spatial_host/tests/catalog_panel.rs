@@ -359,6 +359,7 @@ fn enricher(alias: &str, priority: i32) -> Enricher {
 fn fence(request_id: u64, version: u64, stamp: Option<ContentStamp>) -> Fence {
     Fence {
         request_id,
+        worker_gen: version,
         gen: generation(version, 1, &ControlValues::new(), &0, 1),
         repr_index: 0,
         stamp,

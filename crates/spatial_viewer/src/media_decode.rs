@@ -4,20 +4,21 @@ use std::{
     io::{Cursor, Read},
     path::{Path, PathBuf},
     process::Command,
-    sync::Arc,
+    sync::{Arc, LazyLock},
     time::Instant,
 };
 
 use anyhow::{bail, Context, Result};
 use bevy::{
     asset::RenderAssetUsages,
+    image::{ImageAddressMode, ImageFilterMode, ImageSampler, ImageSamplerDescriptor},
     math::URect,
     prelude::*,
     render::render_resource::{Extent3d, TextureDimension, TextureFormat},
 };
 #[cfg(test)]
 use image::Rgba;
-use image::{imageops::FilterType, ImageFormat, ImageReader, RgbaImage};
+use image::{DynamicImage, ImageFormat, ImageReader, RgbImage, RgbaImage};
 use intel_tex_2::{bc1, bc7, RgbaSurface};
 use spatial_api::MediaInput;
 
@@ -38,6 +39,15 @@ pub struct DecodedImage {
     ///
     /// Block-aligned on all four edges, so it is directly encodable.
     pub content: URect,
+    /// Optional unpadded content bounds inside a full-square letterboxed video
+    /// still (`decode_video_still`), used as a fallback when `source_size` is
+    /// unknown. When `video_letterboxed` is true and `source_size` is known,
+    /// Base/Mid derive the exact crop mathematically from the FFmpeg scale/pad
+    /// geometry so source alpha transparency is never mistaken for padding.
+    pub atlas_content: Option<URect>,
+    /// True when this full-square RGBA image came from FFmpeg's
+    /// [`letterbox_filter`].
+    pub video_letterboxed: bool,
 }
 
 impl DecodedImage {
@@ -47,8 +57,128 @@ impl DecodedImage {
             side,
             rgba,
             content: URect::new(0, 0, side, side),
+            atlas_content: None,
+            video_letterboxed: false,
         }
     }
+
+    /// A full-square video still whose FFmpeg `letterbox_filter` padded
+    /// non-square content with transparent black (`alpha == 0`). Keeps
+    /// `content` full-square so Hero playback frames share the exact surface
+    /// quad, while recording `video_letterboxed = true` (and fallback opaque
+    /// bounds in `atlas_content` for unprobed videos) so Base and Mid tiles
+    /// never double-letterbox and never crop source alpha transparency.
+    pub fn video_letterboxed(side: u32, rgba: Vec<u8>) -> Self {
+        let atlas_content = detect_opaque_letterbox_rect(&rgba, side);
+        Self {
+            side,
+            rgba,
+            content: URect::new(0, 0, side, side),
+            atlas_content,
+            video_letterboxed: true,
+        }
+    }
+}
+
+/// Computes the exact unpadded content rectangle produced by FFmpeg's
+/// `scale=side:side:force_original_aspect_ratio=decrease,pad=side:side:(ow-iw)/2:(oh-ih)/2`
+/// from `source_size`. Returns `None` for square sources (`sw == sh`) so square
+/// videos with real alpha transparency are NEVER cropped!
+fn letterbox_content_rect(source_size: UVec2, side: u32) -> Option<URect> {
+    let sw = source_size.x;
+    let sh = source_size.y;
+    if sw == 0 || sh == 0 || side == 0 || sw == sh {
+        return None;
+    }
+    let (iw, ih) = if sw > sh {
+        let h = ((u64::from(sh) * u64::from(side) + u64::from(sw) / 2) / u64::from(sw))
+            .clamp(1, u64::from(side)) as u32;
+        (side, h)
+    } else {
+        let w = ((u64::from(sw) * u64::from(side) + u64::from(sh) / 2) / u64::from(sh))
+            .clamp(1, u64::from(side)) as u32;
+        (w, side)
+    };
+    if iw >= side && ih >= side {
+        return None;
+    }
+    let x = (side - iw) / 2;
+    let y = (side - ih) / 2;
+    Some(URect::new(x, y, x + iw, y + ih))
+}
+
+#[inline]
+fn rect_contains(outer: URect, inner: URect) -> bool {
+    outer.min.x <= inner.min.x
+        && outer.min.y <= inner.min.y
+        && outer.max.x >= inner.max.x
+        && outer.max.y >= inner.max.y
+}
+
+/// Resolves the Base/Mid atlas content rectangle for a [`DecodedImage`]:
+/// for FFmpeg-letterboxed video stills with known `source_size`, uses the exact
+/// scale-and-pad geometry (immune to source transparency), automatically
+/// checking swapped dimensions when FFmpeg applied 90/270-degree display
+/// rotation metadata before padding, and never clipping any opaque pixel.
+fn atlas_content_rect(decoded: &DecodedImage, source_size: Option<UVec2>) -> URect {
+    if decoded.video_letterboxed {
+        if let Some(src) = source_size.filter(|s| s.x > 0 && s.y > 0) {
+            let geom = letterbox_content_rect(src, decoded.side).unwrap_or(decoded.content);
+            if let Some(opaque) = decoded.atlas_content {
+                if rect_contains(geom, opaque) {
+                    return geom;
+                }
+                let rotated = letterbox_content_rect(UVec2::new(src.y, src.x), decoded.side)
+                    .unwrap_or(decoded.content);
+                if rect_contains(rotated, opaque) {
+                    return rotated;
+                }
+                return decoded.content;
+            }
+            return geom;
+        }
+    }
+    decoded.atlas_content.unwrap_or(decoded.content)
+}
+
+/// Fallback full-frame scan of an FFmpeg `letterbox_filter` RGBA square for the
+/// exact bounding box of non-transparent pixels (`alpha > 0`), used only when
+/// `source_size` is unavailable. Scans all rows within `[min_y, max_y)` so an
+/// irregular alpha silhouette never clips visible pixels.
+fn detect_opaque_letterbox_rect(rgba: &[u8], side: u32) -> Option<URect> {
+    let s = side as usize;
+    if s == 0 || rgba.len() < s * s * 4 {
+        return None;
+    }
+    let stride = s * 4;
+    let mut min_y = s;
+    let mut max_y = 0usize;
+    let mut min_x = s;
+    let mut max_x = 0usize;
+    for y in 0..s {
+        let row = &rgba[y * stride..(y + 1) * stride];
+        let pixels = row.as_chunks::<4>().0;
+        if let Some(lx) = pixels.iter().position(|px| px[3] > 0) {
+            min_y = min_y.min(y);
+            max_y = y + 1;
+            min_x = min_x.min(lx);
+            if let Some(rx) = pixels.iter().rposition(|px| px[3] > 0) {
+                max_x = max_x.max(rx + 1);
+            }
+        }
+    }
+    if min_x >= max_x || min_y >= max_y {
+        return None;
+    }
+    if min_x == 0 && min_y == 0 && max_x == s && max_y == s {
+        return None;
+    }
+    Some(URect::new(
+        min_x as u32,
+        min_y as u32,
+        max_x as u32,
+        max_y as u32,
+    ))
 }
 
 /// Texel side of a block-compressed format's block. BC7 encodes 4x4 texels
@@ -71,8 +201,99 @@ pub const BASE_TILE_BC1_BYTES: usize = 10_920;
 /// Contiguous byte size of all 6 RGBA8 fallback mip levels for one 128x128 tile.
 pub const BASE_TILE_RGBA8_BYTES: usize = 87_360;
 
+/// Edge length of one Tier-1 mid atlas tile, in texels.
+pub const MID_TILE_SIDE: u32 = 512;
+
+/// Number of mip levels per Tier-1 mid tile: 512 -> 256 -> 128 -> 64 -> 32 ->
+/// 16 -> 8 -> 4. Stopping at 4x4 lands on an exact 1x1 BC7 block boundary,
+/// preventing cross-tile bleed inside a packed Texture2DArray layer.
+pub const MID_TILE_MIP_LEVELS: u32 = 8;
+
+/// Contiguous byte size of all 8 BC7 mip levels for one 512x512 tile
+/// (`262144 + 65536 + 16384 + 4096 + 1024 + 256 + 64 + 16`).
+pub const MID_TILE_BC7_BYTES: usize = 349_520;
+
+/// Contiguous byte size of all 8 RGBA8 fallback mip levels for one 512x512 tile.
+pub const MID_TILE_RGBA8_BYTES: usize = 1_398_080;
+
 /// Alpha threshold matching `AlphaMode::Mask(0.05)` (`0.05 * 255 = 12.75`).
 pub const BASE_TILE_ALPHA_CUTOFF: u8 = 13;
+
+/// Effective Hero max texture side combining the user cap (`controls_max_side`,
+/// where `0` = uncapped source resolution) with the negotiated device ceiling
+/// (`device_max_side`, where `0` = unspecified).
+#[inline]
+pub const fn effective_hero_side_cap(controls_max_side: u32, device_max_side: u32) -> u32 {
+    match (controls_max_side, device_max_side) {
+        (0, device) => device,
+        (controls, 0) => controls,
+        (controls, device) => {
+            if controls < device {
+                controls
+            } else {
+                device
+            }
+        }
+    }
+}
+
+/// One encoded Tier-1 mid atlas tile with all 8 linear-light mip levels
+/// (`512 -> 4`) packed contiguously for direct `RenderQueue::write_texture` /
+/// staging-ring subrect upload. Strictly VRAM-resident (never written to disk).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EncodedMidTile {
+    /// Source content dimensions before stretching into the 512x512 tile, used
+    /// to size the instanced billboard quad with its true aspect ratio.
+    pub source_size: UVec2,
+    /// Mean color of the coarsest 4x4 mip.
+    pub avg_rgba: [u8; 4],
+    /// Whether the tile carries transparent cutout pixels (`alpha < 13`).
+    pub has_alpha: bool,
+    /// `true` for BC7 (`Bc7RgbaUnormSrgb`, 349_520 B); `false` for uncompressed
+    /// RGBA8 fallback (`1_398_080 B`) on devices without `TEXTURE_COMPRESSION_BC`.
+    pub bc7: bool,
+    /// Contiguous mip payloads ordered mip 0 (`512x512`) .. mip 7 (`4x4`).
+    pub mips: Vec<u8>,
+}
+
+impl EncodedMidTile {
+    pub const fn expected_byte_len(bc7: bool) -> usize {
+        if bc7 {
+            MID_TILE_BC7_BYTES
+        } else {
+            MID_TILE_RGBA8_BYTES
+        }
+    }
+}
+
+/// Texel width/height of `mip` (`0..MID_TILE_MIP_LEVELS`) for one mid tile.
+#[inline]
+pub const fn mid_tile_mip_side(mip: u32) -> u32 {
+    MID_TILE_SIDE >> mip
+}
+
+/// `(byte_offset, byte_len)` of `mip` (`0..MID_TILE_MIP_LEVELS`) inside an
+/// [`EncodedMidTile::mips`] buffer.
+pub const fn mid_tile_mip_byte_range(mip: u32, bc7: bool) -> (usize, usize) {
+    let mut offset = 0usize;
+    let mut level = 0u32;
+    while level < mip {
+        let side = mid_tile_mip_side(level) as usize;
+        offset += if bc7 {
+            (side / 4) * (side / 4) * 16
+        } else {
+            side * side * 4
+        };
+        level += 1;
+    }
+    let side = mid_tile_mip_side(mip) as usize;
+    let len = if bc7 {
+        (side / 4) * (side / 4) * 16
+    } else {
+        side * side * 4
+    };
+    (offset, len)
+}
 
 /// One encoded Tier-0 base atlas tile with all 6 mip levels (`128 -> 4`)
 /// packed contiguously for direct `RenderQueue::write_texture` subrect upload
@@ -190,6 +411,18 @@ impl Default for BillboardTextureEncoding {
     }
 }
 
+/// Number of mip levels in a full mip chain for a `width` x `height` texture
+/// (from mip 0 down to 1x1, matching `wgpu::Extent3d::max_mips`).
+#[inline]
+pub const fn hero_mip_level_count(width: u32, height: u32) -> u32 {
+    let max_side = if width > height { width } else { height };
+    if max_side <= 1 {
+        1
+    } else {
+        u32::BITS - max_side.leading_zeros()
+    }
+}
+
 impl BillboardTextureFormat {
     pub fn wgpu_format(self) -> TextureFormat {
         match self {
@@ -200,14 +433,41 @@ impl BillboardTextureFormat {
         }
     }
 
-    /// Bytes a `width` x `height` surface occupies in this format.
-    pub fn surface_bytes(self, width: u32, height: u32) -> usize {
-        let texels = width as usize * height as usize;
+    /// Bytes a single `width` x `height` mip level occupies in this format
+    /// (block-padded to 4x4 texels for BC7, matching wgpu subresource upload
+    /// layout).
+    #[inline]
+    pub const fn mip_level_bytes(self, width: u32, height: u32) -> usize {
         match self {
-            Self::Rgba8 => texels * 4,
-            // 16 bytes per 4x4 block: exactly one byte per texel.
-            Self::Bc7 => texels,
+            Self::Rgba8 => width as usize * height as usize * 4,
+            // 16 bytes per 4x4 block (sub-block tail mips like 2x2 and 1x1
+            // occupy one full 16-byte block).
+            Self::Bc7 => {
+                let blocks_x = width.div_ceil(TEXTURE_BLOCK_SIDE) as usize;
+                let blocks_y = height.div_ceil(TEXTURE_BLOCK_SIDE) as usize;
+                blocks_x * blocks_y * 16
+            }
         }
+    }
+
+    /// Total bytes a `width` x `height` full mip-chained surface occupies in
+    /// this format (mip 0 down to 1x1).
+    pub const fn surface_bytes(self, width: u32, height: u32) -> usize {
+        if width == 0 || height == 0 {
+            return 0;
+        }
+        let levels = hero_mip_level_count(width, height);
+        let mut total = 0usize;
+        let mut mip = 0u32;
+        while mip < levels {
+            let shifted_w = width >> mip;
+            let shifted_h = height >> mip;
+            let mw = if shifted_w == 0 { 1 } else { shifted_w };
+            let mh = if shifted_h == 0 { 1 } else { shifted_h };
+            total += self.mip_level_bytes(mw, mh);
+            mip += 1;
+        }
+        total
     }
 }
 
@@ -232,6 +492,8 @@ pub struct BillboardSurface {
     pub y: u32,
     pub width: u32,
     pub height: u32,
+    /// Number of mip levels packed contiguously in `pixels` (mip 0..N).
+    pub mip_level_count: u32,
     /// Encoded texels in `format` — not necessarily RGBA bytes.
     pub pixels: Vec<u8>,
     pub format: BillboardTextureFormat,
@@ -550,14 +812,14 @@ fn open_regular_image_file(path: &Path) -> Result<(File, std::fs::Metadata)> {
     Ok((file, metadata))
 }
 
-/// Splits a decode into its two expensive halves so a caller can check for
-/// cancellation between them. Reading and parsing the file dominates for
-/// large sources; the resize dominates for large targets.
+/// Decodes an image file preserving its native pixel layout (`Rgb8` for JPEGs
+/// and opaque PNGs, `Rgba8` for images with alpha) so callers can avoid an
+/// unnecessary 48-168 MiB `to_rgba8()` allocation and `munmap` TLB shootdown.
 ///
 /// Opens the path without following symlinks or blocking on special files
 /// (`O_NOFOLLOW | O_NONBLOCK` on Unix, reparse-point/device guards on Windows)
 /// and enforces [`MAX_IMAGE_FILE_BYTES`] before and during the read.
-pub fn open_image_file(path: &Path) -> Result<RgbaImage> {
+pub fn open_image_dynamic(path: &Path) -> Result<DynamicImage> {
     let (file, metadata) = open_regular_image_file(path)?;
     let declared_len = metadata.len();
     if declared_len == 0 {
@@ -592,10 +854,16 @@ pub fn open_image_file(path: &Path) -> Result<RgbaImage> {
             reader.set_format(format);
         }
     }
-    let dynamic = reader
+    reader
         .decode()
-        .with_context(|| format!("failed to decode image {}", path.display()))?;
-    Ok(dynamic.to_rgba8())
+        .with_context(|| format!("failed to decode image {}", path.display()))
+}
+
+/// Splits a decode into its two expensive halves so a caller can check for
+/// cancellation between them. Reading and parsing the file dominates for
+/// large sources; the resize dominates for large targets.
+pub fn open_image_file(path: &Path) -> Result<RgbaImage> {
+    Ok(open_image_dynamic(path)?.into_rgba8())
 }
 
 #[cfg(test)]
@@ -625,7 +893,9 @@ pub fn decode_video_still(
     };
     if time_seconds > 0.0 {
         match decode_at(Some(time_seconds)) {
-            Ok(mut frames) => return Ok(DecodedImage::full(side, frames.swap_remove(0))),
+            Ok(mut frames) => {
+                return Ok(DecodedImage::video_letterboxed(side, frames.swap_remove(0)))
+            }
             Err(error) => eprintln!(
                 "No still at {time_seconds:.3}s in {}, showing the first frame: {error:#}",
                 path.display()
@@ -633,7 +903,7 @@ pub fn decode_video_still(
         }
     }
     let mut frames = decode_at(None).context("failed to decode the first video frame")?;
-    Ok(DecodedImage::full(side, frames.swap_remove(0)))
+    Ok(DecodedImage::video_letterboxed(side, frames.swap_remove(0)))
 }
 
 /// ffmpeg arguments that stream a video's frames from `start_frame_index` on
@@ -884,6 +1154,7 @@ pub fn billboard_surface_to_bevy_image(surface: BillboardSurface) -> Image {
     billboard_surface_image(
         surface.width,
         surface.height,
+        surface.mip_level_count,
         surface.pixels,
         surface.format,
     )
@@ -900,9 +1171,11 @@ pub fn billboard_surface_to_bevy_image(surface: BillboardSurface) -> Image {
 fn billboard_surface_image(
     width: u32,
     height: u32,
+    mip_level_count: u32,
     data: Vec<u8>,
     format: BillboardTextureFormat,
 ) -> Image {
+    let mip_level_count = mip_level_count.clamp(1, hero_mip_level_count(width, height));
     let mut image = Image {
         data: Some(data),
         ..Default::default()
@@ -913,7 +1186,18 @@ fn billboard_surface_image(
         height,
         depth_or_array_layers: 1,
     };
+    image.texture_descriptor.mip_level_count = mip_level_count;
     image.texture_descriptor.format = format.wgpu_format();
+    image.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+        address_mode_u: ImageAddressMode::ClampToEdge,
+        address_mode_v: ImageAddressMode::ClampToEdge,
+        address_mode_w: ImageAddressMode::ClampToEdge,
+        mag_filter: ImageFilterMode::Linear,
+        min_filter: ImageFilterMode::Linear,
+        mipmap_filter: ImageFilterMode::Linear,
+        anisotropy_clamp: 4,
+        ..Default::default()
+    });
     image.asset_usage = RenderAssetUsages::RENDER_WORLD;
     image
 }
@@ -956,7 +1240,7 @@ pub fn encode_billboard_surface(
     decoded: &DecodedImage,
     format: BillboardTextureFormat,
 ) -> DecodedBillboardImage {
-    let side = decoded.side;
+    let mut side = decoded.side;
     let content = decoded.content;
     let mut encode_tally = SurfaceEncodeTally::default();
     if content.is_empty() {
@@ -967,23 +1251,10 @@ pub fn encode_billboard_surface(
         };
     }
 
-    // `fit_rgba_to_square` already snapped the content rectangle to block
-    // boundaries on both axes, so the crop is directly encodable and no
-    // outward growth — which could only pull in padding — is needed here.
-    let x = content.min.x;
-    let y = content.min.y;
-    let width = content.width();
-    let height = content.height();
-    debug_assert_eq!(
-        (x % TEXTURE_BLOCK_SIDE, y % TEXTURE_BLOCK_SIDE),
-        (0, 0),
-        "content origin must be block-aligned"
-    );
-    debug_assert_eq!(
-        (width % TEXTURE_BLOCK_SIDE, height % TEXTURE_BLOCK_SIDE),
-        (0, 0),
-        "content extent must be block-aligned"
-    );
+    let mut x = content.min.x;
+    let mut y = content.min.y;
+    let mut width = content.width();
+    let mut height = content.height();
 
     let source_stride = side as usize * 4;
     let mut rgba = Vec::with_capacity((width * height * 4) as usize);
@@ -992,13 +1263,45 @@ pub fn encode_billboard_surface(
         rgba.extend_from_slice(&decoded.rgba[start..(start + width as usize * 4)]);
     }
 
+    // BC7 textures must have 4x4-aligned mip-0 dimensions for wgpu/Vulkan. Still
+    // image decodes already block-snap in `fit_rgba_to_square`, but callers
+    // such as video posters with arbitrary caps can pass non-multiple-of-4
+    // squares; normalize them in linear light before BC7 encoding.
+    if format == BillboardTextureFormat::Bc7
+        && (!width.is_multiple_of(TEXTURE_BLOCK_SIDE) || !height.is_multiple_of(TEXTURE_BLOCK_SIDE))
+    {
+        let aligned_w = block_aligned_side(width);
+        let aligned_h = block_aligned_side(height);
+        rgba = resize_rgba_linear(&rgba, width, height, aligned_w, aligned_h);
+        if x == 0 && y == 0 && width == side && height == side {
+            side = aligned_w.max(aligned_h);
+        } else {
+            x = block_aligned_down(x);
+            y = block_aligned_down(y);
+            side = block_aligned_side(side)
+                .max(x + aligned_w)
+                .max(y + aligned_h);
+        }
+        width = aligned_w;
+        height = aligned_h;
+    }
+    if format == BillboardTextureFormat::Bc7 {
+        debug_assert_eq!(
+            (x % TEXTURE_BLOCK_SIDE, y % TEXTURE_BLOCK_SIDE),
+            (0, 0),
+            "BC7 content origin must be block-aligned"
+        );
+        debug_assert_eq!(
+            (width % TEXTURE_BLOCK_SIDE, height % TEXTURE_BLOCK_SIDE),
+            (0, 0),
+            "BC7 content extent must be block-aligned"
+        );
+    }
+
     let alpha = classify_surface_alpha(&rgba);
     let texels = u64::from(width) * u64::from(height);
     let encode_start = Instant::now();
-    let pixels = match format {
-        BillboardTextureFormat::Rgba8 => rgba,
-        BillboardTextureFormat::Bc7 => compress_surface_to_bc7(&rgba, width, height, alpha),
-    };
+    let (pixels, mip_level_count) = encode_rgba_mip_chain(rgba, width, height, format, alpha);
     let encode_nanos = encode_start.elapsed().as_nanos() as u64;
     match alpha {
         SurfaceAlpha::Opaque => {
@@ -1020,6 +1323,7 @@ pub fn encode_billboard_surface(
             y,
             width,
             height,
+            mip_level_count,
             pixels,
             format,
         }),
@@ -1027,7 +1331,11 @@ pub fn encode_billboard_surface(
     }
 }
 
-/// Compresses a surface's RGBA texels to BC7.
+/// Compresses one RGBA mip level to BC7 and appends it into `out`.
+///
+/// When `width` or `height` is not a multiple of 4 (lower mip levels such as
+/// 66x98, 33x49, 2x2, 1x1), right and bottom edges are replicated into
+/// `pad_scratch` up to the next 4x4 block boundary as required by wgpu/Vulkan.
 ///
 /// The `ultra_fast` presets measured ~48 dB PSNR (mean error under 1/255) on
 /// a sample of this catalog — below what the eye resolves — while the slower
@@ -1036,31 +1344,665 @@ pub fn encode_billboard_surface(
 /// An opaque surface encodes **5.15x faster** at very slightly *better*
 /// quality, since the opaque modes spend their whole bit budget on colour
 /// instead of reserving some for a channel that never varies.
-fn compress_surface_to_bc7(rgba: &[u8], width: u32, height: u32, alpha: SurfaceAlpha) -> Vec<u8> {
-    let surface = RgbaSurface {
-        width,
-        height,
-        stride: width * 4,
-        data: rgba,
-    };
+fn compress_rgba_mip_to_bc7_into(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    alpha: SurfaceAlpha,
+    pad_scratch: &mut Vec<u8>,
+    out: &mut Vec<u8>,
+) {
     let settings = match alpha {
         SurfaceAlpha::Opaque => bc7::opaque_ultra_fast_settings(),
         SurfaceAlpha::Mixed => bc7::alpha_ultra_fast_settings(),
     };
-    bc7::compress_blocks(&settings, &surface)
+    let mip_bytes = BillboardTextureFormat::Bc7.mip_level_bytes(width, height);
+    let out_start = out.len();
+    out.resize(out_start + mip_bytes, 0);
+
+    if width.is_multiple_of(TEXTURE_BLOCK_SIDE) && height.is_multiple_of(TEXTURE_BLOCK_SIDE) {
+        let surface = RgbaSurface {
+            width,
+            height,
+            stride: width * 4,
+            data: rgba,
+        };
+        bc7::compress_blocks_into(
+            &settings,
+            &surface,
+            &mut out[out_start..out_start + mip_bytes],
+        );
+        return;
+    }
+
+    let aligned_w = block_aligned_side(width);
+    let aligned_h = block_aligned_side(height);
+    let src_row_bytes = width as usize * 4;
+    let dst_row_bytes = aligned_w as usize * 4;
+    let padded_len = dst_row_bytes * aligned_h as usize;
+    pad_scratch.resize(padded_len, 0);
+    for y in 0..height as usize {
+        let src_start = y * src_row_bytes;
+        let dst_start = y * dst_row_bytes;
+        pad_scratch[dst_start..dst_start + src_row_bytes]
+            .copy_from_slice(&rgba[src_start..src_start + src_row_bytes]);
+        if aligned_w > width {
+            let last_px = [
+                rgba[src_start + src_row_bytes - 4],
+                rgba[src_start + src_row_bytes - 3],
+                rgba[src_start + src_row_bytes - 2],
+                rgba[src_start + src_row_bytes - 1],
+            ];
+            for x in width as usize..aligned_w as usize {
+                let p = dst_start + x * 4;
+                pad_scratch[p..p + 4].copy_from_slice(&last_px);
+            }
+        }
+    }
+    if aligned_h > height {
+        let last_row_start = (height as usize - 1) * dst_row_bytes;
+        for y in height as usize..aligned_h as usize {
+            let dst_start = y * dst_row_bytes;
+            pad_scratch.copy_within(last_row_start..last_row_start + dst_row_bytes, dst_start);
+        }
+    }
+
+    let surface = RgbaSurface {
+        width: aligned_w,
+        height: aligned_h,
+        stride: aligned_w * 4,
+        data: &pad_scratch[..padded_len],
+    };
+    bc7::compress_blocks_into(
+        &settings,
+        &surface,
+        &mut out[out_start..out_start + mip_bytes],
+    );
+}
+
+/// Encodes a full linear-light mip chain (mip 0 down to 1x1) from an RGBA8
+/// mip-0 buffer into contiguous `LayerMajor` bytes for `format`.
+/// Unpadded opaque intermediate mip captured during Hero mip-chain generation
+/// for fast post-Hero Tier-1 Mid encoding without retaining the full-resolution
+/// `DynamicImage` in RAM across Hero/Mid encoding.
+pub enum CapturedHeroMip {
+    Rgb8 {
+        pixels: Vec<u8>,
+        width: u32,
+        height: u32,
+        source_size: UVec2,
+    },
+    Rgba8 {
+        pixels: Vec<u8>,
+        width: u32,
+        height: u32,
+        source_size: UVec2,
+    },
+}
+
+/// Optional coarsest-unpadded mip capture requests evaluated during Hero
+/// mip-chain generation (always decided against unpadded content dimensions).
+struct HeroMipCaptureSpec {
+    mid_min_w: u32,
+    mid_min_h: u32,
+    want_mid: bool,
+    base_min_w: u32,
+    base_min_h: u32,
+    want_base: bool,
+}
+
+#[derive(Default)]
+struct HeroMipCaptures {
+    mid: Option<(Vec<u8>, u32, u32)>,
+    base: Option<(Vec<u8>, u32, u32)>,
+}
+
+fn encode_rgba_mip_chain(
+    current: Vec<u8>,
+    width: u32,
+    height: u32,
+    format: BillboardTextureFormat,
+    alpha: SurfaceAlpha,
+) -> (Vec<u8>, u32) {
+    let (out, levels, _) =
+        encode_rgba_mip_chain_capturing(current, width, height, format, alpha, None);
+    (out, levels)
+}
+
+fn encode_rgba_mip_chain_capturing(
+    mut current: Vec<u8>,
+    width: u32,
+    height: u32,
+    format: BillboardTextureFormat,
+    alpha: SurfaceAlpha,
+    capture_spec: Option<&HeroMipCaptureSpec>,
+) -> (Vec<u8>, u32, HeroMipCaptures) {
+    let levels = hero_mip_level_count(width, height);
+    let total_bytes = format.surface_bytes(width, height);
+    let mut out = Vec::with_capacity(total_bytes);
+    let mut pad_scratch = Vec::new();
+    let mut mw = width;
+    let mut mh = height;
+    let mut captures = HeroMipCaptures::default();
+
+    for mip in 0..levels {
+        if let Some(spec) = capture_spec {
+            if mip >= 1 {
+                let next_w = (mw >> 1).max(1);
+                let next_h = (mh >> 1).max(1);
+                let has_next = mip + 1 < levels;
+                if spec.want_mid
+                    && captures.mid.is_none()
+                    && mw >= spec.mid_min_w
+                    && mh >= spec.mid_min_h
+                    && (!has_next || next_w < spec.mid_min_w || next_h < spec.mid_min_h)
+                {
+                    captures.mid = Some((current.clone(), mw, mh));
+                }
+                if spec.want_base
+                    && captures.base.is_none()
+                    && mw >= spec.base_min_w
+                    && mh >= spec.base_min_h
+                    && (!has_next || next_w < spec.base_min_w || next_h < spec.base_min_h)
+                {
+                    captures.base = Some((current.clone(), mw, mh));
+                }
+            }
+        }
+        match format {
+            BillboardTextureFormat::Rgba8 => out.extend_from_slice(&current),
+            BillboardTextureFormat::Bc7 => {
+                compress_rgba_mip_to_bc7_into(&current, mw, mh, alpha, &mut pad_scratch, &mut out);
+            }
+        }
+        if mip + 1 < levels {
+            let next_w = (mw >> 1).max(1);
+            let next_h = (mh >> 1).max(1);
+            current = downsample_mip_rgba(&current, mw, mh, next_w, next_h);
+            mw = next_w;
+            mh = next_h;
+        }
+    }
+    debug_assert_eq!(out.len(), total_bytes);
+    (out, levels, captures)
+}
+
+/// Compresses a block-aligned opaque RGB8 buffer straight into BC7 in
+/// L2-cache-friendly 64-row horizontal strips without allocating a full-frame
+/// RGBA8 copy (eliminating 48-168 MiB `mmap`/`munmap` churn on high-res JPEGs).
+fn compress_rgb_surface_to_bc7_striped_into(
+    src_rgb: &[u8],
+    src_width: u32,
+    src_height: u32,
+    aligned_width: u32,
+    aligned_height: u32,
+    strip_rgba: &mut Vec<u8>,
+    out: &mut [u8],
+) {
+    const STRIP_ROWS: u32 = 64;
+    let total_blocks = ((aligned_width / 4) as usize) * ((aligned_height / 4) as usize);
+    debug_assert_eq!(out.len(), total_blocks * 16);
+    let settings = bc7::opaque_ultra_fast_settings();
+    let row_rgba_bytes = aligned_width as usize * 4;
+    let needed_strip = row_rgba_bytes * (STRIP_ROWS.min(aligned_height) as usize);
+    if strip_rgba.len() < needed_strip {
+        strip_rgba.resize(needed_strip, 0);
+    }
+    let src_w = src_width as usize;
+    let src_h = src_height as usize;
+    let aligned_w = aligned_width as usize;
+    let src_stride = src_w * 3;
+    let blocks_per_row = (aligned_width / 4) as usize;
+
+    let mut y = 0u32;
+    while y < aligned_height {
+        let rows = STRIP_ROWS.min(aligned_height - y);
+        let strip_len = rows as usize * row_rgba_bytes;
+        let strip_slice = &mut strip_rgba[..strip_len];
+        for r in 0..rows as usize {
+            let sy = ((y as usize) + r).min(src_h.saturating_sub(1));
+            let src_row = &src_rgb[sy * src_stride..(sy + 1) * src_stride];
+            let dst_row = &mut strip_slice[r * row_rgba_bytes..(r + 1) * row_rgba_bytes];
+            for x in 0..src_w {
+                let s = x * 3;
+                let d = x * 4;
+                dst_row[d] = src_row[s];
+                dst_row[d + 1] = src_row[s + 1];
+                dst_row[d + 2] = src_row[s + 2];
+                dst_row[d + 3] = 255;
+            }
+            if aligned_w > src_w {
+                let last_s = (src_w - 1) * 3;
+                let last_px = [
+                    src_row[last_s],
+                    src_row[last_s + 1],
+                    src_row[last_s + 2],
+                    255,
+                ];
+                for x in src_w..aligned_w {
+                    let d = x * 4;
+                    dst_row[d..d + 4].copy_from_slice(&last_px);
+                }
+            }
+        }
+        let surface = RgbaSurface {
+            width: aligned_width,
+            height: rows,
+            stride: aligned_width * 4,
+            data: strip_slice,
+        };
+        let block_row_start = (y / 4) as usize * blocks_per_row * 16;
+        let block_bytes = (rows / 4) as usize * blocks_per_row * 16;
+        bc7::compress_blocks_into(
+            &settings,
+            &surface,
+            &mut out[block_row_start..block_row_start + block_bytes],
+        );
+        y += rows;
+    }
+}
+
+/// Encodes a full linear-light BC7 mip chain directly from an opaque RGB8
+/// source (`src_width` x `src_height` edge-replicated to block-aligned
+/// `aligned_width` x `aligned_height`), staying bit-identical to
+/// [`encode_rgba_mip_chain`] while avoiding a full-frame RGBA8 copy.
+fn encode_rgb_bc7_mip_chain_capturing(
+    src_rgb: &[u8],
+    src_width: u32,
+    src_height: u32,
+    aligned_width: u32,
+    aligned_height: u32,
+    capture_spec: Option<&HeroMipCaptureSpec>,
+) -> (Vec<u8>, u32, HeroMipCaptures) {
+    let levels = hero_mip_level_count(aligned_width, aligned_height);
+    let total_bytes = BillboardTextureFormat::Bc7.surface_bytes(aligned_width, aligned_height);
+    let mut out = vec![0u8; total_bytes];
+    let mut strip_rgba = Vec::new();
+    let mut captures = HeroMipCaptures::default();
+    let mip0_bytes = BillboardTextureFormat::Bc7.mip_level_bytes(aligned_width, aligned_height);
+    compress_rgb_surface_to_bc7_striped_into(
+        src_rgb,
+        src_width,
+        src_height,
+        aligned_width,
+        aligned_height,
+        &mut strip_rgba,
+        &mut out[..mip0_bytes],
+    );
+    let mut offset = mip0_bytes;
+    if levels > 1 {
+        let mut mw = (aligned_width >> 1).max(1);
+        let mut mh = (aligned_height >> 1).max(1);
+        let mut current_rgb = downsample_mip_rgb_from_clamped(
+            src_rgb,
+            src_width,
+            src_height,
+            aligned_width,
+            aligned_height,
+            mw,
+            mh,
+        );
+        for mip in 1..levels {
+            if let Some(spec) = capture_spec {
+                let next_w = (mw >> 1).max(1);
+                let next_h = (mh >> 1).max(1);
+                let has_next = mip + 1 < levels;
+                if spec.want_mid
+                    && captures.mid.is_none()
+                    && mw >= spec.mid_min_w
+                    && mh >= spec.mid_min_h
+                    && (!has_next || next_w < spec.mid_min_w || next_h < spec.mid_min_h)
+                {
+                    captures.mid = Some((current_rgb.clone(), mw, mh));
+                }
+                if spec.want_base
+                    && captures.base.is_none()
+                    && mw >= spec.base_min_w
+                    && mh >= spec.base_min_h
+                    && (!has_next || next_w < spec.base_min_w || next_h < spec.base_min_h)
+                {
+                    captures.base = Some((current_rgb.clone(), mw, mh));
+                }
+            }
+            let mip_bytes = BillboardTextureFormat::Bc7.mip_level_bytes(mw, mh);
+            let pad_w = block_aligned_side(mw);
+            let pad_h = block_aligned_side(mh);
+            compress_rgb_surface_to_bc7_striped_into(
+                &current_rgb,
+                mw,
+                mh,
+                pad_w,
+                pad_h,
+                &mut strip_rgba,
+                &mut out[offset..offset + mip_bytes],
+            );
+            offset += mip_bytes;
+            if mip + 1 < levels {
+                let next_w = (mw >> 1).max(1);
+                let next_h = (mh >> 1).max(1);
+                current_rgb = downsample_mip_rgb(&current_rgb, mw, mh, next_w, next_h);
+                mw = next_w;
+                mh = next_h;
+            }
+        }
+    }
+    debug_assert_eq!(offset, total_bytes);
+    (out, levels, captures)
+}
+
+/// Owned entry point that encodes a still Hero surface plus optional Base
+/// piggyback and optional unpadded Hero-mip capture for post-Hero Mid encoding.
+///
+/// Eligibility for Hero-mip shortcuts is decided strictly against unpadded
+/// content dimensions (`width == target_width && height == target_height`) and
+/// opaque alpha BEFORE dropping the full-resolution `DynamicImage`, so padded
+/// BC7 borders or mixed-alpha cutouts always fall back cleanly to the original
+/// source. When a clean unpadded Hero mip is captured (or Mid is not wanted),
+/// the 36–64 MiB `DynamicImage` is dropped immediately (`returned_source = None`).
+pub type EncodedStillHeroWithPiggybacks = (
+    DecodedBillboardImage,
+    Option<EncodedBaseTile>,
+    Option<CapturedHeroMip>,
+    Option<DynamicImage>,
+);
+
+pub fn encode_still_billboard_surface_with_piggybacks(
+    source: DynamicImage,
+    max_texture_side: u32,
+    format: BillboardTextureFormat,
+    base_tile_bc1: Option<bool>,
+    want_mid: bool,
+) -> Result<EncodedStillHeroWithPiggybacks> {
+    match source {
+        DynamicImage::ImageRgb8(rgb) if format == BillboardTextureFormat::Bc7 => {
+            let (decoded, base, captured_mid) = encode_still_rgb_to_bc7_with_piggybacks(
+                &rgb,
+                max_texture_side,
+                base_tile_bc1,
+                want_mid,
+            )?;
+            let fallback_source = if want_mid && captured_mid.is_none() {
+                Some(DynamicImage::ImageRgb8(rgb))
+            } else {
+                None
+            };
+            Ok((decoded, base, captured_mid, fallback_source))
+        }
+        DynamicImage::ImageRgba8(rgba) => {
+            if want_mid {
+                let (decoded, base, captured_mid) = encode_still_rgba_with_piggybacks(
+                    RgbaSource::Borrowed(&rgba),
+                    max_texture_side,
+                    format,
+                    base_tile_bc1,
+                    true,
+                )?;
+                let fallback_source = if captured_mid.is_none() {
+                    Some(DynamicImage::ImageRgba8(rgba))
+                } else {
+                    None
+                };
+                Ok((decoded, base, captured_mid, fallback_source))
+            } else {
+                let (decoded, base, _) = encode_still_rgba_with_piggybacks(
+                    RgbaSource::Owned(rgba),
+                    max_texture_side,
+                    format,
+                    base_tile_bc1,
+                    false,
+                )?;
+                Ok((decoded, base, None, None))
+            }
+        }
+        other => {
+            let rgba = other.to_rgba8();
+            if want_mid {
+                let (decoded, base, captured_mid) = encode_still_rgba_with_piggybacks(
+                    RgbaSource::Borrowed(&rgba),
+                    max_texture_side,
+                    format,
+                    base_tile_bc1,
+                    true,
+                )?;
+                let fallback_source = if captured_mid.is_none() {
+                    Some(DynamicImage::ImageRgba8(rgba))
+                } else {
+                    None
+                };
+                Ok((decoded, base, captured_mid, fallback_source))
+            } else {
+                let (decoded, base, _) = encode_still_rgba_with_piggybacks(
+                    RgbaSource::Owned(rgba),
+                    max_texture_side,
+                    format,
+                    base_tile_bc1,
+                    false,
+                )?;
+                Ok((decoded, base, None, None))
+            }
+        }
+    }
+}
+
+/// Fast path for [`encode_still_billboard_surface`] accepting an owned
+/// [`DynamicImage`] directly so opaque `Rgb8` JPEGs/PNGs bypass RGBA8
+/// expansion and owned `Rgba8` images move without cloning when unresized.
+#[cfg(test)]
+pub fn encode_still_billboard_surface_dynamic(
+    source: DynamicImage,
+    max_texture_side: u32,
+    format: BillboardTextureFormat,
+    base_tile_bc1: Option<bool>,
+) -> Result<(DecodedBillboardImage, Option<EncodedBaseTile>)> {
+    let (decoded, base, _, _) = encode_still_billboard_surface_with_piggybacks(
+        source,
+        max_texture_side,
+        format,
+        base_tile_bc1,
+        false,
+    )?;
+    Ok((decoded, base))
+}
+
+enum RgbaSource<'a> {
+    Owned(RgbaImage),
+    Borrowed(&'a RgbaImage),
+}
+
+impl RgbaSource<'_> {
+    fn as_ref(&self) -> &RgbaImage {
+        match self {
+            Self::Owned(img) => img,
+            Self::Borrowed(img) => img,
+        }
+    }
+
+    fn into_vec(self) -> Vec<u8> {
+        match self {
+            Self::Owned(img) => img.into_raw(),
+            Self::Borrowed(img) => img.as_raw().to_vec(),
+        }
+    }
+}
+
+fn encode_still_rgb_to_bc7_with_piggybacks(
+    source: &RgbImage,
+    max_texture_side: u32,
+    base_tile_bc1: Option<bool>,
+    want_mid: bool,
+) -> Result<(
+    DecodedBillboardImage,
+    Option<EncodedBaseTile>,
+    Option<CapturedHeroMip>,
+)> {
+    let (source_width, source_height) = source.dimensions();
+    if source_width == 0 || source_height == 0 {
+        bail!("image has zero width or height");
+    }
+    let source_side = source_width.max(source_height);
+    let target_side_limit = if max_texture_side == 0 {
+        source_side
+    } else {
+        max_texture_side.max(1)
+    };
+    let side = block_aligned_side(source_side.min(target_side_limit));
+    let unaligned_side = source_side.min(target_side_limit);
+    let scale = unaligned_side as f32 / source_side as f32;
+    let target_width = ((source_width as f32 * scale).round() as u32).clamp(1, side);
+    let target_height = ((source_height as f32 * scale).round() as u32).clamp(1, side);
+
+    let offset_x = block_aligned_down((side - target_width) / 2);
+    let offset_y = block_aligned_down((side - target_height) / 2);
+    let content_end_x = block_aligned_side(offset_x + target_width).min(side);
+    let content_end_y = block_aligned_side(offset_y + target_height).min(side);
+    let width = content_end_x - offset_x;
+    let height = content_end_y - offset_y;
+
+    // Hero mips are strictly unpadded ONLY when block alignment added zero border
+    // replication (`width == target_width && height == target_height`). Require
+    // `mip >= 1` to meet the unpadded axis floor so we never upsample a smaller mip.
+    let unpadded = width == target_width && height == target_height;
+    let mid_min_w = source_width.min(MID_TILE_SIDE);
+    let mid_min_h = source_height.min(MID_TILE_SIDE);
+    let can_capture_mid_mip = want_mid
+        && unpadded
+        && (target_width >> 1) >= mid_min_w
+        && (target_height >> 1) >= mid_min_h;
+    let can_capture_base_mip = base_tile_bc1.is_some()
+        && unpadded
+        && source_width >= BASE_TILE_SIDE
+        && source_height >= BASE_TILE_SIDE
+        && (target_width >> 1) >= BASE_TILE_SIDE
+        && (target_height >> 1) >= BASE_TILE_SIDE;
+
+    let capture_spec =
+        (can_capture_mid_mip || can_capture_base_mip).then_some(HeroMipCaptureSpec {
+            mid_min_w,
+            mid_min_h,
+            want_mid: can_capture_mid_mip,
+            base_min_w: BASE_TILE_SIDE,
+            base_min_h: BASE_TILE_SIDE,
+            want_base: can_capture_base_mip,
+        });
+
+    let owned_fitted;
+    let fitted_raw: &[u8] = if target_width == source_width && target_height == source_height {
+        source.as_raw()
+    } else if target_width * 2 <= source_width && target_height * 2 <= source_height {
+        owned_fitted = box_downsample_rgb(
+            source.as_raw(),
+            source_width,
+            source_height,
+            target_width,
+            target_height,
+        );
+        &owned_fitted
+    } else {
+        owned_fitted = resize_rgb_linear(
+            source.as_raw(),
+            source_width,
+            source_height,
+            target_width,
+            target_height,
+        );
+        &owned_fitted
+    };
+
+    let texels = u64::from(width) * u64::from(height);
+    let encode_start = Instant::now();
+    let (pixels, mip_level_count, captures) = encode_rgb_bc7_mip_chain_capturing(
+        fitted_raw,
+        target_width,
+        target_height,
+        width,
+        height,
+        capture_spec.as_ref(),
+    );
+    let encode_nanos = encode_start.elapsed().as_nanos() as u64;
+    let encode_tally = SurfaceEncodeTally {
+        opaque_surfaces: 1,
+        mixed_surfaces: 0,
+        opaque_texels: texels,
+        mixed_texels: 0,
+        opaque_encode_nanos: encode_nanos,
+        mixed_encode_nanos: 0,
+    };
+
+    let source_size = UVec2::new(source_width, source_height);
+    let base_tile = base_tile_bc1.map(|use_bc1| {
+        if let Some((mip_rgb, mw, mh)) = captures.base {
+            encode_base_tile_from_rgb(&mip_rgb, mw, mh, source_size, use_bc1)
+        } else {
+            encode_base_tile_from_rgb(
+                source.as_raw(),
+                source_width,
+                source_height,
+                source_size,
+                use_bc1,
+            )
+        }
+    });
+
+    let captured_mid = captures.mid.map(|(mip_rgb, mw, mh)| CapturedHeroMip::Rgb8 {
+        pixels: mip_rgb,
+        width: mw,
+        height: mh,
+        source_size,
+    });
+
+    Ok((
+        DecodedBillboardImage {
+            side,
+            surface: Some(BillboardSurface {
+                x: offset_x,
+                y: offset_y,
+                width,
+                height,
+                mip_level_count,
+                pixels,
+                format: BillboardTextureFormat::Bc7,
+            }),
+            encode_tally,
+        },
+        base_tile,
+        captured_mid,
+    ))
 }
 
 /// Encodes a decoded still image straight into its cropped block-aligned
 /// surface without allocating a full transparent square canvas and copying the
 /// content rectangle back out. Optionally piggybacks a Tier-0 base atlas tile
 /// from the already-decoded pixels in the same worker pass.
+#[cfg(test)]
 pub fn encode_still_billboard_surface(
     source: RgbaImage,
     max_texture_side: u32,
     format: BillboardTextureFormat,
     base_tile_bc1: Option<bool>,
 ) -> Result<(DecodedBillboardImage, Option<EncodedBaseTile>)> {
-    let (source_width, source_height) = source.dimensions();
+    let (decoded, base, _) = encode_still_rgba_with_piggybacks(
+        RgbaSource::Owned(source),
+        max_texture_side,
+        format,
+        base_tile_bc1,
+        false,
+    )?;
+    Ok((decoded, base))
+}
+
+fn encode_still_rgba_with_piggybacks(
+    source: RgbaSource<'_>,
+    max_texture_side: u32,
+    format: BillboardTextureFormat,
+    base_tile_bc1: Option<bool>,
+    want_mid: bool,
+) -> Result<(
+    DecodedBillboardImage,
+    Option<EncodedBaseTile>,
+    Option<CapturedHeroMip>,
+)> {
+    let source_ref = source.as_ref();
+    let (source_width, source_height) = source_ref.dimensions();
     if source_width == 0 || source_height == 0 {
         bail!("image has zero width or height");
     }
@@ -1084,73 +2026,107 @@ pub fn encode_still_billboard_surface(
     let width = content_end_x - offset_x;
     let height = content_end_y - offset_y;
 
-    let base_tile = base_tile_bc1.map(|use_bc1| {
-        encode_base_tile_from_rgba(
-            source.as_raw(),
-            source_width,
-            source_height,
-            UVec2::new(source_width, source_height),
-            use_bc1,
-        )
-    });
+    let unpadded = width == target_width && height == target_height;
+    let source_size = UVec2::new(source_width, source_height);
+    let mid_min_w = source_width.min(MID_TILE_SIDE);
+    let mid_min_h = source_height.min(MID_TILE_SIDE);
+    let mid_dims_eligible = want_mid
+        && unpadded
+        && (target_width >> 1) >= mid_min_w
+        && (target_height >> 1) >= mid_min_h;
+    let base_dims_eligible = base_tile_bc1.is_some()
+        && unpadded
+        && source_width >= BASE_TILE_SIDE
+        && source_height >= BASE_TILE_SIDE
+        && (target_width >> 1) >= BASE_TILE_SIDE
+        && (target_height >> 1) >= BASE_TILE_SIDE;
+    // Only scan the full-resolution source alpha buffer when at least one
+    // piggyback mip shortcut actually passed unpadded + dimension eligibility.
+    let source_alpha = (mid_dims_eligible || base_dims_eligible)
+        .then(|| classify_surface_alpha(source_ref.as_raw()));
+    let source_opaque = source_alpha == Some(SurfaceAlpha::Opaque);
+    let can_capture_mid_mip = mid_dims_eligible && source_opaque;
+    let can_capture_base_mip = base_dims_eligible && source_opaque;
 
-    let fitted = if target_width == source_width && target_height == source_height {
-        source
-    } else if target_width * 2 <= source_width && target_height * 2 <= source_height {
-        let down = box_downsample_rgba(
-            source.as_raw(),
-            source_width,
-            source_height,
-            target_width,
-            target_height,
-        );
-        RgbaImage::from_raw(target_width, target_height, down)
-            .expect("box_downsample_rgba matches target dimensions")
+    // When Base cannot use a clean opaque unpadded Hero mip >= 1, compute Base
+    // directly from the unpadded original source BEFORE consuming `source`.
+    let fallback_base_tile = if !can_capture_base_mip {
+        base_tile_bc1.map(|use_bc1| {
+            encode_base_tile_from_rgba(
+                source_ref.as_raw(),
+                source_width,
+                source_height,
+                source_size,
+                use_bc1,
+            )
+        })
     } else {
-        image::imageops::resize(&source, target_width, target_height, FilterType::Triangle)
+        None
     };
 
-    // Pack only the block-aligned content rectangle (with at-most-3px edge
-    // replication along the right and bottom slivers) instead of allocating a
-    // full `side * side` transparent square canvas and cropping it back out.
-    let rgba = if width == target_width && height == target_height {
-        fitted.into_raw()
+    let rgba = if target_width == source_width && target_height == source_height {
+        if width == target_width && height == target_height {
+            source.into_vec()
+        } else {
+            pack_edge_replicated_rgba(
+                source_ref.as_raw(),
+                target_width,
+                target_height,
+                width,
+                height,
+            )
+        }
     } else {
-        let src = fitted.as_raw();
-        let src_row_bytes = target_width as usize * 4;
-        let dst_row_bytes = width as usize * 4;
-        let mut rgba = vec![0u8; dst_row_bytes * height as usize];
-        for y in 0..target_height as usize {
-            let src_start = y * src_row_bytes;
-            let dst_start = y * dst_row_bytes;
-            rgba[dst_start..dst_start + src_row_bytes]
-                .copy_from_slice(&src[src_start..src_start + src_row_bytes]);
-            let last_pixel = [
-                src[src_start + src_row_bytes - 4],
-                src[src_start + src_row_bytes - 3],
-                src[src_start + src_row_bytes - 2],
-                src[src_start + src_row_bytes - 1],
-            ];
-            for x in target_width as usize..width as usize {
-                let p = dst_start + x * 4;
-                rgba[p..p + 4].copy_from_slice(&last_pixel);
-            }
+        let fitted = if target_width * 2 <= source_width && target_height * 2 <= source_height {
+            box_downsample_rgba(
+                source_ref.as_raw(),
+                source_width,
+                source_height,
+                target_width,
+                target_height,
+            )
+        } else {
+            resize_rgba_linear(
+                source_ref.as_raw(),
+                source_width,
+                source_height,
+                target_width,
+                target_height,
+            )
+        };
+        if width == target_width && height == target_height {
+            fitted
+        } else {
+            pack_edge_replicated_rgba(&fitted, target_width, target_height, width, height)
         }
-        let last_row_start = (target_height as usize - 1) * dst_row_bytes;
-        for y in target_height as usize..height as usize {
-            let dst_start = y * dst_row_bytes;
-            rgba.copy_within(last_row_start..last_row_start + dst_row_bytes, dst_start);
-        }
-        rgba
     };
 
-    let alpha = classify_surface_alpha(&rgba);
+    let alpha = match source_alpha {
+        Some(SurfaceAlpha::Opaque) => SurfaceAlpha::Opaque,
+        Some(SurfaceAlpha::Mixed)
+            if target_width == source_width
+                && target_height == source_height
+                && width == target_width
+                && height == target_height =>
+        {
+            SurfaceAlpha::Mixed
+        }
+        _ => classify_surface_alpha(&rgba),
+    };
+    let capture_spec =
+        (can_capture_mid_mip || can_capture_base_mip).then_some(HeroMipCaptureSpec {
+            mid_min_w,
+            mid_min_h,
+            want_mid: can_capture_mid_mip,
+            base_min_w: BASE_TILE_SIDE,
+            base_min_h: BASE_TILE_SIDE,
+            want_base: can_capture_base_mip,
+        });
+
     let texels = u64::from(width) * u64::from(height);
     let encode_start = Instant::now();
-    let pixels = match format {
-        BillboardTextureFormat::Rgba8 => rgba,
-        BillboardTextureFormat::Bc7 => compress_surface_to_bc7(&rgba, width, height, alpha),
-    };
+    let (pixels, mip_level_count, captures) =
+        encode_rgba_mip_chain_capturing(rgba, width, height, format, alpha, capture_spec.as_ref());
     let encode_nanos = encode_start.elapsed().as_nanos() as u64;
     let mut encode_tally = SurfaceEncodeTally::default();
     match alpha {
@@ -1166,6 +2142,29 @@ pub fn encode_still_billboard_surface(
         }
     }
 
+    let base_tile = match (fallback_base_tile, base_tile_bc1) {
+        (Some(tile), _) => Some(tile),
+        (None, Some(use_bc1)) => {
+            debug_assert!(
+                captures.base.is_some(),
+                "expected guaranteed Hero base mip capture"
+            );
+            captures.base.map(|(mip_rgba, mw, mh)| {
+                encode_base_tile_from_rgba(&mip_rgba, mw, mh, source_size, use_bc1)
+            })
+        }
+        (None, None) => None,
+    };
+
+    let captured_mid = captures
+        .mid
+        .map(|(mip_rgba, mw, mh)| CapturedHeroMip::Rgba8 {
+            pixels: mip_rgba,
+            width: mw,
+            height: mh,
+            source_size,
+        });
+
     Ok((
         DecodedBillboardImage {
             side,
@@ -1174,13 +2173,67 @@ pub fn encode_still_billboard_surface(
                 y: offset_y,
                 width,
                 height,
+                mip_level_count,
                 pixels,
                 format,
             }),
             encode_tally,
         },
         base_tile,
+        captured_mid,
     ))
+}
+
+/// Builds an [`EncodedBaseTile`] directly from an already-decoded [`DynamicImage`],
+/// avoiding full-image RGBA8 expansion on `Rgb8` JPEGs/PNGs.
+pub fn encode_base_tile_from_dynamic(
+    source: &DynamicImage,
+    use_bc1: bool,
+) -> Option<EncodedBaseTile> {
+    let (w, h) = (source.width(), source.height());
+    if w == 0 || h == 0 {
+        return None;
+    }
+    match source {
+        DynamicImage::ImageRgb8(rgb) => Some(encode_base_tile_from_rgb(
+            rgb.as_raw(),
+            w,
+            h,
+            UVec2::new(w, h),
+            use_bc1,
+        )),
+        DynamicImage::ImageRgba8(rgba) => Some(encode_base_tile_from_rgba(
+            rgba.as_raw(),
+            w,
+            h,
+            UVec2::new(w, h),
+            use_bc1,
+        )),
+        other => {
+            let rgba = other.to_rgba8();
+            Some(encode_base_tile_from_rgba(
+                rgba.as_raw(),
+                w,
+                h,
+                UVec2::new(w, h),
+                use_bc1,
+            ))
+        }
+    }
+}
+
+/// Builds an opaque [`EncodedBaseTile`] straight from a 3-channel RGB8 buffer
+/// without allocating a full-resolution RGBA8 copy.
+pub fn encode_base_tile_from_rgb(
+    rgb: &[u8],
+    width: u32,
+    height: u32,
+    source_size: UVec2,
+    use_bc1: bool,
+) -> EncodedBaseTile {
+    debug_assert_eq!(rgb.len(), width as usize * height as usize * 3);
+    let mip0 = resample_rgb_to_base_tile_rgba(rgb, width, height);
+    encode_base_tile_mip_chain(mip0, false, source_size, use_bc1)
 }
 
 /// Builds an [`EncodedBaseTile`] directly from an already-decoded RGBA buffer
@@ -1194,13 +2247,21 @@ pub fn encode_base_tile_from_rgba(
     use_bc1: bool,
 ) -> EncodedBaseTile {
     debug_assert_eq!(rgba.len(), width as usize * height as usize * 4);
-    let mut mip0 = resample_to_base_tile_rgba(rgba, width, height);
+    let mip0 = resample_to_base_tile_rgba(rgba, width, height);
     let has_alpha = mip0
         .as_chunks::<4>()
         .0
         .iter()
         .any(|pixel| pixel[3] < BASE_TILE_ALPHA_CUTOFF);
+    encode_base_tile_mip_chain(mip0, has_alpha, source_size, use_bc1)
+}
 
+fn encode_base_tile_mip_chain(
+    mut mip0: Vec<u8>,
+    has_alpha: bool,
+    source_size: UVec2,
+    use_bc1: bool,
+) -> EncodedBaseTile {
     let mut mips = vec![0u8; EncodedBaseTile::expected_byte_len(use_bc1)];
     let mut mip_scratch = Vec::with_capacity((BASE_TILE_SIDE as usize / 2).pow(2) * 4);
     let mut current_side = BASE_TILE_SIDE;
@@ -1256,7 +2317,7 @@ pub fn encode_base_tile_from_decoded(
     source_size: Option<UVec2>,
     use_bc1: bool,
 ) -> Option<EncodedBaseTile> {
-    let content = decoded.content;
+    let content = atlas_content_rect(decoded, source_size);
     if content.is_empty() {
         return None;
     }
@@ -1286,103 +2347,715 @@ pub fn encode_base_tile_from_decoded(
     ))
 }
 
-/// Streaming L1-cache-friendly area-box downsampler for `src_w >= dst_w` and
-/// `src_h >= dst_h`. Uses a multiplication-free `u32` fast path on opaque
-/// horizontal strips (over 90% of typical catalogs) and falls back per-strip
-/// to exact alpha-weighted `u64` averaging whenever any pixel has `alpha < 255`
-/// so cutout edges never pick up dark fringes.
+/// Encodes an [`EncodedMidTile`] directly from an unpadded opaque intermediate
+/// mip captured during Hero mip-chain generation.
+pub fn encode_mid_tile_from_captured_mip(mip: &CapturedHeroMip, use_bc7: bool) -> EncodedMidTile {
+    match mip {
+        CapturedHeroMip::Rgb8 {
+            pixels,
+            width,
+            height,
+            source_size,
+        } => encode_mid_tile_from_rgb(pixels, *width, *height, *source_size, use_bc7),
+        CapturedHeroMip::Rgba8 {
+            pixels,
+            width,
+            height,
+            source_size,
+        } => encode_mid_tile_from_rgba(pixels, *width, *height, *source_size, use_bc7),
+    }
+}
+
+/// Builds an [`EncodedMidTile`] and an optional piggybacked [`EncodedBaseTile`]
+/// from an already-decoded [`DynamicImage`].
+///
+/// Reuses Mid's linear-light `128x128` `mip 2` for Base ONLY when both source
+/// axes are `>= 512` AND the original source content is strictly opaque (zero
+/// mixed alpha, preserving exact `BASE_TILE_ALPHA_CUTOFF` cutouts); otherwise
+/// falls back to direct area resampling for Base.
+pub fn encode_mid_and_optional_base_tile_from_dynamic(
+    source: &DynamicImage,
+    use_bc7: bool,
+    piggyback_base_bc1: Option<bool>,
+) -> (Option<EncodedMidTile>, Option<EncodedBaseTile>) {
+    encode_mid_and_optional_base_tile_from_dynamic_cancellable(
+        source,
+        use_bc7,
+        piggyback_base_bc1,
+        || false,
+    )
+}
+
+/// Like [`encode_mid_and_optional_base_tile_from_dynamic`], checking
+/// `is_cancelled` before Mid BC7 compression and between Mid and Base encoding
+/// so cancelled tasks abort promptly without wasting Base encode work.
+pub fn encode_mid_and_optional_base_tile_from_dynamic_cancellable(
+    source: &DynamicImage,
+    use_bc7: bool,
+    piggyback_base_bc1: Option<bool>,
+    is_cancelled: impl Fn() -> bool,
+) -> (Option<EncodedMidTile>, Option<EncodedBaseTile>) {
+    let (w, h) = (source.width(), source.height());
+    if w == 0 || h == 0 || is_cancelled() {
+        return (None, None);
+    }
+    let source_size = UVec2::new(w, h);
+    let allow_mip2_shortcut = w >= MID_TILE_SIDE && h >= MID_TILE_SIDE;
+    match source {
+        DynamicImage::ImageRgb8(rgb) => {
+            let mip0 = resample_rgb_to_tile_rgba(rgb.as_raw(), w, h, MID_TILE_SIDE);
+            let (mid, shortcut_base) = encode_mid_tile_mip_chain_with_base(
+                mip0,
+                false,
+                SurfaceAlpha::Opaque,
+                source_size,
+                use_bc7,
+                if allow_mip2_shortcut {
+                    piggyback_base_bc1
+                } else {
+                    None
+                },
+                &is_cancelled,
+            );
+            let base = if is_cancelled() {
+                None
+            } else {
+                shortcut_base.or_else(|| {
+                    piggyback_base_bc1
+                        .map(|bc1| encode_base_tile_from_rgb(rgb.as_raw(), w, h, source_size, bc1))
+                })
+            };
+            (mid, base)
+        }
+        DynamicImage::ImageRgba8(rgba) => encode_mid_and_optional_base_from_rgba_slice(
+            rgba.as_raw(),
+            w,
+            h,
+            source_size,
+            use_bc7,
+            piggyback_base_bc1,
+            true,
+            &is_cancelled,
+        ),
+        other => {
+            let rgba = other.to_rgba8();
+            encode_mid_and_optional_base_from_rgba_slice(
+                rgba.as_raw(),
+                w,
+                h,
+                source_size,
+                use_bc7,
+                piggyback_base_bc1,
+                true,
+                &is_cancelled,
+            )
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_mid_and_optional_base_from_rgba_slice(
+    rgba: &[u8],
+    w: u32,
+    h: u32,
+    source_size: UVec2,
+    use_bc7: bool,
+    piggyback_base_bc1: Option<bool>,
+    original_unresized_source: bool,
+    is_cancelled: &dyn Fn() -> bool,
+) -> (Option<EncodedMidTile>, Option<EncodedBaseTile>) {
+    if is_cancelled() {
+        return (None, None);
+    }
+    // Check opacity on the ORIGINAL unresampled source content BEFORE
+    // resampling to 512^2 so a 1024x1024 source with an alpha=254 texel cannot
+    // round to 255 at 512^2 and falsely take the opaque-only Mid mip 2 shortcut.
+    // Pre-scaled inputs (such as FFmpeg 512px video stills) pass
+    // `original_unresized_source = false` so they always take the direct Base path.
+    let source_opaque = original_unresized_source
+        && piggyback_base_bc1.is_some()
+        && w >= MID_TILE_SIDE
+        && h >= MID_TILE_SIDE
+        && classify_surface_alpha(rgba) == SurfaceAlpha::Opaque;
+    let mip0 = resample_to_tile_rgba(rgba, w, h, MID_TILE_SIDE);
+    let surface_alpha = if source_opaque {
+        SurfaceAlpha::Opaque
+    } else {
+        classify_surface_alpha(&mip0)
+    };
+    let has_alpha = surface_alpha != SurfaceAlpha::Opaque
+        && mip0
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|pixel| pixel[3] < BASE_TILE_ALPHA_CUTOFF);
+    // Strict quality guard: only reuse Mid mip 2 for Base when BOTH content
+    // axes are `>= 512` AND the original source is strictly opaque (no mixed alpha).
+    let allow_mip2_shortcut = source_opaque && surface_alpha == SurfaceAlpha::Opaque;
+    let (mid, shortcut_base) = encode_mid_tile_mip_chain_with_base(
+        mip0,
+        has_alpha,
+        surface_alpha,
+        source_size,
+        use_bc7,
+        if allow_mip2_shortcut {
+            piggyback_base_bc1
+        } else {
+            None
+        },
+        is_cancelled,
+    );
+    let base = if is_cancelled() {
+        None
+    } else {
+        shortcut_base.or_else(|| {
+            piggyback_base_bc1.map(|bc1| encode_base_tile_from_rgba(rgba, w, h, source_size, bc1))
+        })
+    };
+    (mid, base)
+}
+
+/// Builds an [`EncodedMidTile`] (512x512 BC7 or RGBA8 with 8 linear-light mips)
+/// directly from an already-decoded [`DynamicImage`], avoiding full-image RGBA8
+/// expansion on `Rgb8` JPEGs/PNGs.
+pub fn encode_mid_tile_from_dynamic(
+    source: &DynamicImage,
+    use_bc7: bool,
+) -> Option<EncodedMidTile> {
+    encode_mid_and_optional_base_tile_from_dynamic(source, use_bc7, None).0
+}
+
+/// Builds an opaque [`EncodedMidTile`] straight from a 3-channel RGB8 buffer
+/// without allocating a full-resolution RGBA8 copy.
+pub fn encode_mid_tile_from_rgb(
+    rgb: &[u8],
+    width: u32,
+    height: u32,
+    source_size: UVec2,
+    use_bc7: bool,
+) -> EncodedMidTile {
+    debug_assert_eq!(rgb.len(), width as usize * height as usize * 3);
+    let mip0 = resample_rgb_to_tile_rgba(rgb, width, height, MID_TILE_SIDE);
+    encode_mid_tile_mip_chain_with_base(
+        mip0,
+        false,
+        SurfaceAlpha::Opaque,
+        source_size,
+        use_bc7,
+        None,
+        &|| false,
+    )
+    .0
+    .expect("uncancelled encode produces mid tile")
+}
+
+/// Builds an [`EncodedMidTile`] directly from an already-decoded RGBA buffer
+/// (stretching the image to fill the 512x512 tile so no letterbox padding is
+/// encoded, while retaining `source_size` for aspect-accurate GPU quads).
+pub fn encode_mid_tile_from_rgba(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    source_size: UVec2,
+    use_bc7: bool,
+) -> EncodedMidTile {
+    debug_assert_eq!(rgba.len(), width as usize * height as usize * 4);
+    let mip0 = resample_to_tile_rgba(rgba, width, height, MID_TILE_SIDE);
+    let surface_alpha = classify_surface_alpha(&mip0);
+    let has_alpha = surface_alpha != SurfaceAlpha::Opaque
+        && mip0
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|pixel| pixel[3] < BASE_TILE_ALPHA_CUTOFF);
+    encode_mid_tile_mip_chain_with_base(
+        mip0,
+        has_alpha,
+        surface_alpha,
+        source_size,
+        use_bc7,
+        None,
+        &|| false,
+    )
+    .0
+    .expect("uncancelled encode produces mid tile")
+}
+
+fn encode_mid_tile_mip_chain_with_base(
+    mip0: Vec<u8>,
+    has_alpha: bool,
+    surface_alpha: SurfaceAlpha,
+    source_size: UVec2,
+    use_bc7: bool,
+    shortcut_base_bc1: Option<bool>,
+    is_cancelled: &dyn Fn() -> bool,
+) -> (Option<EncodedMidTile>, Option<EncodedBaseTile>) {
+    // Build the 8-level linear-light RGBA mip pyramid first (512 -> 4, ~1.33 MiB
+    // total) so an eligible opaque Base piggyback encodes from `mip 2` (128x128)
+    // without re-scanning the full source.
+    let mut rgba_mips: Vec<Vec<u8>> = Vec::with_capacity(MID_TILE_MIP_LEVELS as usize);
+    rgba_mips.push(mip0);
+    let mut side = MID_TILE_SIDE;
+    for _ in 1..MID_TILE_MIP_LEVELS {
+        let mut next = Vec::with_capacity((side as usize / 2).pow(2) * 4);
+        downsample_halve_rgba(rgba_mips.last().unwrap(), side, &mut next);
+        rgba_mips.push(next);
+        side /= 2;
+    }
+
+    if is_cancelled() {
+        return (None, None);
+    }
+
+    let mut mips = vec![0u8; EncodedMidTile::expected_byte_len(use_bc7)];
+    let bc7_settings = match surface_alpha {
+        SurfaceAlpha::Opaque => bc7::opaque_ultra_fast_settings(),
+        SurfaceAlpha::Mixed => bc7::alpha_ultra_fast_settings(),
+    };
+    for mip in 0..MID_TILE_MIP_LEVELS {
+        if is_cancelled() {
+            return (None, None);
+        }
+        let current_side = mid_tile_mip_side(mip);
+        let (offset, len) = mid_tile_mip_byte_range(mip, use_bc7);
+        let current_rgba = &rgba_mips[mip as usize];
+        if use_bc7 {
+            let surface = RgbaSurface {
+                width: current_side,
+                height: current_side,
+                stride: current_side * 4,
+                data: current_rgba,
+            };
+            let dst = &mut mips[offset..offset + len];
+            bc7::compress_blocks_into(&bc7_settings, &surface, dst);
+        } else {
+            mips[offset..offset + len].copy_from_slice(current_rgba);
+        }
+    }
+
+    let avg_rgba = average_rgba_pixels(rgba_mips.last().unwrap());
+    let mid_tile = EncodedMidTile {
+        source_size: UVec2::new(source_size.x.max(1), source_size.y.max(1)),
+        avg_rgba,
+        has_alpha,
+        bc7: use_bc7,
+        mips,
+    };
+
+    if is_cancelled() {
+        return (Some(mid_tile), None);
+    }
+
+    let base_tile = shortcut_base_bc1.map(|use_bc1| {
+        debug_assert_eq!(surface_alpha, SurfaceAlpha::Opaque);
+        debug_assert_eq!(
+            rgba_mips[2].len(),
+            BASE_TILE_SIDE as usize * BASE_TILE_SIDE as usize * 4
+        );
+        // Recompute Base's own 6-mip chain and `avg_rgba` directly from Mid `mip 2`.
+        encode_base_tile_mip_chain(rgba_mips[2].clone(), false, source_size, use_bc1)
+    });
+
+    (Some(mid_tile), base_tile)
+}
+
+/// Encodes a [`DecodedImage`] (such as a video still) into an [`EncodedMidTile`]
+/// and an optional piggybacked [`EncodedBaseTile`], always cropping any
+/// transparent letterbox margin at mip 0 with the exact same aspect/crop
+/// contract as [`encode_base_tile_from_decoded`].
+pub fn encode_mid_and_optional_base_tile_from_decoded(
+    decoded: &DecodedImage,
+    source_size: Option<UVec2>,
+    use_bc7: bool,
+    piggyback_base_bc1: Option<bool>,
+) -> (Option<EncodedMidTile>, Option<EncodedBaseTile>) {
+    encode_mid_and_optional_base_tile_from_decoded_cancellable(
+        decoded,
+        source_size,
+        use_bc7,
+        piggyback_base_bc1,
+        || false,
+    )
+}
+
+/// Like [`encode_mid_and_optional_base_tile_from_decoded`], checking
+/// `is_cancelled` before Mid BC7 compression and between Mid and Base encoding.
+pub fn encode_mid_and_optional_base_tile_from_decoded_cancellable(
+    decoded: &DecodedImage,
+    source_size: Option<UVec2>,
+    use_bc7: bool,
+    piggyback_base_bc1: Option<bool>,
+    is_cancelled: impl Fn() -> bool,
+) -> (Option<EncodedMidTile>, Option<EncodedBaseTile>) {
+    if is_cancelled() {
+        return (None, None);
+    }
+    let content = atlas_content_rect(decoded, source_size);
+    if content.is_empty() {
+        return (None, None);
+    }
+    let width = content.width();
+    let height = content.height();
+    let true_size = source_size
+        .filter(|s| s.x > 0 && s.y > 0)
+        .unwrap_or(UVec2::new(width, height));
+    if content.min == UVec2::ZERO && width == decoded.side && height == decoded.side {
+        // Decoded video frames may already have been pre-scaled (up or down) by
+        // FFmpeg before reaching us, so original source opacity and pre-scale
+        // dimensions are unknown — always use the direct Base path.
+        return encode_mid_and_optional_base_from_rgba_slice(
+            &decoded.rgba,
+            width,
+            height,
+            true_size,
+            use_bc7,
+            piggyback_base_bc1,
+            false,
+            &is_cancelled,
+        );
+    }
+    let stride = decoded.side as usize * 4;
+    let row_bytes = width as usize * 4;
+    let mut cropped = Vec::with_capacity(row_bytes * height as usize);
+    for row in content.min.y..content.max.y {
+        let start = row as usize * stride + content.min.x as usize * 4;
+        cropped.extend_from_slice(&decoded.rgba[start..start + row_bytes]);
+    }
+    encode_mid_and_optional_base_from_rgba_slice(
+        &cropped,
+        width,
+        height,
+        true_size,
+        use_bc7,
+        piggyback_base_bc1,
+        false,
+        &is_cancelled,
+    )
+}
+
+/// Encodes a [`DecodedImage`] (such as a video still) into an
+/// [`EncodedMidTile`], cropping out any transparent letterbox margin with the
+/// exact same aspect/crop contract as [`encode_base_tile_from_decoded`].
+pub fn encode_mid_tile_from_decoded(
+    decoded: &DecodedImage,
+    source_size: Option<UVec2>,
+    use_bc7: bool,
+) -> Option<EncodedMidTile> {
+    encode_mid_and_optional_base_tile_from_decoded(decoded, source_size, use_bc7, None).0
+}
+
+/// Exact IEC 61966-2-1 sRGB `u8` -> linear `u16` (`0..=65535`) lookup table.
+///
+/// Using linear light for all image downsampling and mip generation preserves
+/// physical luminance across high-contrast detail (e.g., averaging black and
+/// white yields sRGB 188 instead of 128), preventing brightness jumps between
+/// Tier-0 base tiles and Hero billboards.
+static SRGB_TO_LINEAR_U16: LazyLock<[u16; 256]> = LazyLock::new(|| {
+    let mut lut = [0u16; 256];
+    for (i, slot) in lut.iter_mut().enumerate() {
+        let s = i as f64 / 255.0;
+        let lin = if s <= 0.04045 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        };
+        *slot = (lin * 65_535.0).round().clamp(0.0, 65_535.0) as u16;
+    }
+    lut
+});
+
+/// Exact IEC 61966-2-1 linear `u14` (`0..=16384`, 16 KiB L1-resident) -> sRGB
+/// `u8` lookup table. Round-trips every `0..=255` value from
+/// [`SRGB_TO_LINEAR_U16`] bit-exactly.
+static LINEAR_U14_TO_SRGB: LazyLock<[u8; 16_385]> = LazyLock::new(|| {
+    let mut lut = [0u8; 16_385];
+    for (i, slot) in lut.iter_mut().enumerate() {
+        let lin = i as f64 / 16_384.0;
+        let s = if lin <= 0.003_130_8 {
+            lin * 12.92
+        } else {
+            1.055 * lin.powf(1.0 / 2.4) - 0.055
+        };
+        *slot = (s * 255.0).round().clamp(0.0, 255.0) as u8;
+    }
+    lut
+});
+
+#[inline]
+fn linear_u16_to_srgb(lin_u16: u64, lin_to_srgb: &[u8; 16_385]) -> u8 {
+    let idx = ((lin_u16.min(65_535) + 2) >> 2) as usize;
+    lin_to_srgb[idx]
+}
+
+#[derive(Clone, Copy)]
+struct AreaAxisSpan {
+    s0: usize,
+    s1: usize,
+    w_first: u64,
+    w_mid: u64,
+    w_last: u64,
+}
+
+fn gcd_usize(mut a: usize, mut b: usize) -> usize {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a.max(1)
+}
+
+/// Builds exact integer area-coverage spans for `src_len >= dst_len > 0`.
+/// Each destination pixel `d` covers `[d * src_r, (d + 1) * src_r)` while
+/// source pixel `s` covers `[s * dst_r, (s + 1) * dst_r)` (reduced by `gcd`),
+/// so odd ratios such as `5 -> 2` receive exact fractional overlap weights
+/// (`[2, 2, 1]` and `[1, 2, 2]`) rather than biased integer bins.
+fn build_area_axis_spans(src_len: usize, dst_len: usize) -> Vec<AreaAxisSpan> {
+    let g = gcd_usize(src_len, dst_len);
+    let src_r = src_len / g;
+    let dst_r = dst_len / g;
+    let mut spans = Vec::with_capacity(dst_len);
+    for d in 0..dst_len {
+        let out_start = d * src_r;
+        let out_end = (d + 1) * src_r;
+        let s0 = out_start / dst_r;
+        let s1 = out_end.div_ceil(dst_r).min(src_len).max(s0 + 1);
+        let w_first = (out_end.min((s0 + 1) * dst_r) - out_start.max(s0 * dst_r)) as u64;
+        let last = s1 - 1;
+        let w_last = (out_end.min((last + 1) * dst_r) - out_start.max(last * dst_r)) as u64;
+        spans.push(AreaAxisSpan {
+            s0,
+            s1,
+            w_first,
+            w_mid: dst_r as u64,
+            w_last,
+        });
+    }
+    spans
+}
+
+#[inline]
+fn axis_span_weight(span: AreaAxisSpan, s: usize) -> u64 {
+    if s == span.s0 {
+        span.w_first
+    } else if s + 1 == span.s1 {
+        span.w_last
+    } else {
+        span.w_mid
+    }
+}
+
+/// Branchless `u64` interior X-span accumulation for 3-channel RGB8 inputs.
+/// Splits `[s0, s1)` into `first * w_first` + unweighted `u64` interior sum
+/// multiplied once by `w_mid` + `last * w_last`, staying bit-exact and
+/// overflow-free for all dimensions.
+#[inline(always)]
+fn accumulate_area_span_rgb(
+    row: &[u8],
+    xs: AreaAxisSpan,
+    srgb_to_lin: &[u16; 256],
+) -> (u64, u64, u64, u64) {
+    let b0 = xs.s0 * 3;
+    let mut r = u64::from(srgb_to_lin[row[b0] as usize]) * xs.w_first;
+    let mut g = u64::from(srgb_to_lin[row[b0 + 1] as usize]) * xs.w_first;
+    let mut b = u64::from(srgb_to_lin[row[b0 + 2] as usize]) * xs.w_first;
+    let mut wx_sum = xs.w_first;
+    if xs.s0 + 1 < xs.s1 {
+        let last = xs.s1 - 1;
+        let mid_start = xs.s0 + 1;
+        if mid_start < last {
+            let mut ir = 0u64;
+            let mut ig = 0u64;
+            let mut ib = 0u64;
+            for sx in mid_start..last {
+                let p = sx * 3;
+                ir += u64::from(srgb_to_lin[row[p] as usize]);
+                ig += u64::from(srgb_to_lin[row[p + 1] as usize]);
+                ib += u64::from(srgb_to_lin[row[p + 2] as usize]);
+            }
+            r += ir * xs.w_mid;
+            g += ig * xs.w_mid;
+            b += ib * xs.w_mid;
+            wx_sum += ((last - mid_start) as u64) * xs.w_mid;
+        }
+        let bl = last * 3;
+        r += u64::from(srgb_to_lin[row[bl] as usize]) * xs.w_last;
+        g += u64::from(srgb_to_lin[row[bl + 1] as usize]) * xs.w_last;
+        b += u64::from(srgb_to_lin[row[bl + 2] as usize]) * xs.w_last;
+        wx_sum += xs.w_last;
+    }
+    (r, g, b, wx_sum)
+}
+
+/// Branchless `u64` interior X-span accumulation for RGBA8 opaque fast path.
+#[inline(always)]
+fn accumulate_area_span_rgba_opaque(
+    row: &[u8],
+    xs: AreaAxisSpan,
+    srgb_to_lin: &[u16; 256],
+) -> (u64, u64, u64, u64, u8) {
+    let b0 = xs.s0 * 4;
+    let mut r = u64::from(srgb_to_lin[row[b0] as usize]) * xs.w_first;
+    let mut g = u64::from(srgb_to_lin[row[b0 + 1] as usize]) * xs.w_first;
+    let mut b = u64::from(srgb_to_lin[row[b0 + 2] as usize]) * xs.w_first;
+    let mut alpha_and = row[b0 + 3];
+    let mut wx_sum = xs.w_first;
+    if xs.s0 + 1 < xs.s1 {
+        let last = xs.s1 - 1;
+        let mid_start = xs.s0 + 1;
+        if mid_start < last {
+            let mut ir = 0u64;
+            let mut ig = 0u64;
+            let mut ib = 0u64;
+            for sx in mid_start..last {
+                let p = sx * 4;
+                ir += u64::from(srgb_to_lin[row[p] as usize]);
+                ig += u64::from(srgb_to_lin[row[p + 1] as usize]);
+                ib += u64::from(srgb_to_lin[row[p + 2] as usize]);
+                alpha_and &= row[p + 3];
+            }
+            r += ir * xs.w_mid;
+            g += ig * xs.w_mid;
+            b += ib * xs.w_mid;
+            wx_sum += ((last - mid_start) as u64) * xs.w_mid;
+        }
+        let bl = last * 4;
+        r += u64::from(srgb_to_lin[row[bl] as usize]) * xs.w_last;
+        g += u64::from(srgb_to_lin[row[bl + 1] as usize]) * xs.w_last;
+        b += u64::from(srgb_to_lin[row[bl + 2] as usize]) * xs.w_last;
+        alpha_and &= row[bl + 3];
+        wx_sum += xs.w_last;
+    }
+    (r, g, b, wx_sum, alpha_and)
+}
+
+/// Branchless `u64` interior X-span accumulation for alpha-weighted RGBA8 strips.
+#[inline(always)]
+fn accumulate_area_span_rgba_alpha(
+    row: &[u8],
+    xs: AreaAxisSpan,
+    srgb_to_lin: &[u16; 256],
+) -> (u64, u64, u64, u64, u64) {
+    let b0 = xs.s0 * 4;
+    let aw0 = u64::from(row[b0 + 3]) * xs.w_first;
+    let mut r = u64::from(srgb_to_lin[row[b0] as usize]) * aw0;
+    let mut g = u64::from(srgb_to_lin[row[b0 + 1] as usize]) * aw0;
+    let mut b = u64::from(srgb_to_lin[row[b0 + 2] as usize]) * aw0;
+    let mut a_sum = aw0;
+    let mut wx_sum = xs.w_first;
+    if xs.s0 + 1 < xs.s1 {
+        let last = xs.s1 - 1;
+        let mid_start = xs.s0 + 1;
+        if mid_start < last {
+            let mut ir = 0u64;
+            let mut ig = 0u64;
+            let mut ib = 0u64;
+            let mut ia = 0u64;
+            for sx in mid_start..last {
+                let p = sx * 4;
+                let a = u64::from(row[p + 3]);
+                ir += u64::from(srgb_to_lin[row[p] as usize]) * a;
+                ig += u64::from(srgb_to_lin[row[p + 1] as usize]) * a;
+                ib += u64::from(srgb_to_lin[row[p + 2] as usize]) * a;
+                ia += a;
+            }
+            r += ir * xs.w_mid;
+            g += ig * xs.w_mid;
+            b += ib * xs.w_mid;
+            a_sum += ia * xs.w_mid;
+            wx_sum += ((last - mid_start) as u64) * xs.w_mid;
+        }
+        let bl = last * 4;
+        let awl = u64::from(row[bl + 3]) * xs.w_last;
+        r += u64::from(srgb_to_lin[row[bl] as usize]) * awl;
+        g += u64::from(srgb_to_lin[row[bl + 1] as usize]) * awl;
+        b += u64::from(srgb_to_lin[row[bl + 2] as usize]) * awl;
+        a_sum += awl;
+        wx_sum += xs.w_last;
+    }
+    (r, g, b, a_sum, wx_sum)
+}
+
+/// Streaming L1-cache-friendly linear-light area-box downsampler for
+/// `src_w >= dst_w` and `src_h >= dst_h`. Uses exact rational fractional-area
+/// coverage weights and overflow-free `u64` linear accumulators on opaque
+/// strips, falling back per-strip to alpha-weighted linear RGB averaging
+/// whenever any pixel has `alpha < 255` so cutout edges never pick up dark
+/// fringes.
 fn box_downsample_rgba(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
+    let srgb_to_lin = &*SRGB_TO_LINEAR_U16;
+    let lin_to_srgb = &*LINEAR_U14_TO_SRGB;
     let src_w = src_w as usize;
     let src_h = src_h as usize;
     let dst_w = dst_w as usize;
     let dst_h = dst_h as usize;
-    let mut x_ranges = Vec::with_capacity(dst_w);
-    for dx in 0..dst_w {
-        let x0 = (dx * src_w) / dst_w;
-        let x1 = (((dx + 1) * src_w) / dst_w).max(x0 + 1).min(src_w);
-        x_ranges.push((x0, x1));
-    }
-    let mut fast_accum = vec![[0u32; 4]; dst_w];
+    let x_spans = build_area_axis_spans(src_w, dst_w);
+    let y_spans = build_area_axis_spans(src_h, dst_h);
+    let mut fast_accum = vec![[0u64; 4]; dst_w];
     let mut alpha_accum = Vec::new();
     let mut dst = vec![0u8; dst_w * dst_h * 4];
     let src_stride = src_w * 4;
-    // Fast u32 accumulation is overflow-free as long as max pixels per bin <= 16M
-    // (16M * 255 < u32::MAX), which holds for any image up to 524,288 px per side.
-    let can_use_u32 = src_w.div_ceil(dst_w) * src_h.div_ceil(dst_h) <= (u32::MAX as usize / 255);
 
-    for dy in 0..dst_h {
-        let y0 = (dy * src_h) / dst_h;
-        let y1 = (((dy + 1) * src_h) / dst_h).max(y0 + 1).min(src_h);
+    for (dy, &ys) in y_spans.iter().enumerate() {
         let dst_row = &mut dst[dy * dst_w * 4..(dy + 1) * dst_w * 4];
 
-        if can_use_u32 {
-            fast_accum.fill([0; 4]);
-            let mut alpha_and = 255u8;
-            for sy in y0..y1 {
-                let row = &src[sy * src_stride..(sy + 1) * src_stride];
-                for (dx, &(x0, x1)) in x_ranges.iter().enumerate() {
-                    let acc = &mut fast_accum[dx];
-                    let slice = &row[x0 * 4..x1 * 4];
-                    let mut r = acc[0];
-                    let mut g = acc[1];
-                    let mut b = acc[2];
-                    let mut count = acc[3];
-                    for pixel in slice.as_chunks::<4>().0 {
-                        r += u32::from(pixel[0]);
-                        g += u32::from(pixel[1]);
-                        b += u32::from(pixel[2]);
-                        alpha_and &= pixel[3];
-                        count += 1;
-                    }
-                    acc[0] = r;
-                    acc[1] = g;
-                    acc[2] = b;
-                    acc[3] = count;
-                }
+        fast_accum.fill([0; 4]);
+        let mut alpha_and = 255u8;
+        for sy in ys.s0..ys.s1 {
+            let wy = axis_span_weight(ys, sy);
+            let row = &src[sy * src_stride..(sy + 1) * src_stride];
+            for (dx, &xs) in x_spans.iter().enumerate() {
+                let (r, g, b, wx_sum, span_alpha_and) =
+                    accumulate_area_span_rgba_opaque(row, xs, srgb_to_lin);
+                alpha_and &= span_alpha_and;
+                let acc = &mut fast_accum[dx];
+                acc[0] += r * wy;
+                acc[1] += g * wy;
+                acc[2] += b * wy;
+                acc[3] += wx_sum * wy;
             }
-            if alpha_and == 255 {
-                for (dx, acc) in fast_accum.iter().enumerate() {
-                    let count = acc[3].max(1);
-                    let half = count / 2;
-                    let base = dx * 4;
-                    dst_row[base] = ((acc[0] + half) / count) as u8;
-                    dst_row[base + 1] = ((acc[1] + half) / count) as u8;
-                    dst_row[base + 2] = ((acc[2] + half) / count) as u8;
-                    dst_row[base + 3] = 255;
-                }
-                continue;
+        }
+        if alpha_and == 255 {
+            for (dx, acc) in fast_accum.iter().enumerate() {
+                let total_w = acc[3].max(1);
+                let half = total_w / 2;
+                let base = dx * 4;
+                dst_row[base] = linear_u16_to_srgb((acc[0] + half) / total_w, lin_to_srgb);
+                dst_row[base + 1] = linear_u16_to_srgb((acc[1] + half) / total_w, lin_to_srgb);
+                dst_row[base + 2] = linear_u16_to_srgb((acc[2] + half) / total_w, lin_to_srgb);
+                dst_row[base + 3] = 255;
             }
+            continue;
         }
 
         if alpha_accum.len() != dst_w {
             alpha_accum.resize(dst_w, [0u64; 5]);
         }
         alpha_accum.fill([0; 5]);
-        for sy in y0..y1 {
+        for sy in ys.s0..ys.s1 {
+            let wy = axis_span_weight(ys, sy);
             let row = &src[sy * src_stride..(sy + 1) * src_stride];
-            for (dx, &(x0, x1)) in x_ranges.iter().enumerate() {
+            for (dx, &xs) in x_spans.iter().enumerate() {
+                let (r, g, b, a_sum, wx_sum) =
+                    accumulate_area_span_rgba_alpha(row, xs, srgb_to_lin);
                 let acc = &mut alpha_accum[dx];
-                let slice = &row[x0 * 4..x1 * 4];
-                for pixel in slice.as_chunks::<4>().0 {
-                    let a = u64::from(pixel[3]);
-                    acc[0] += u64::from(pixel[0]) * a;
-                    acc[1] += u64::from(pixel[1]) * a;
-                    acc[2] += u64::from(pixel[2]) * a;
-                    acc[3] += a;
-                    acc[4] += 1;
-                }
+                acc[0] += r * wy;
+                acc[1] += g * wy;
+                acc[2] += b * wy;
+                acc[3] += a_sum * wy;
+                acc[4] += wx_sum * wy;
             }
         }
         for (dx, acc) in alpha_accum.iter().enumerate() {
-            let count = acc[4].max(1);
+            let total_w = acc[4].max(1);
             let alpha_sum = acc[3];
-            let alpha = ((alpha_sum + count / 2) / count).min(255) as u8;
+            let alpha = ((alpha_sum + total_w / 2) / total_w).min(255) as u8;
             let (r, g, b) = if alpha_sum > 0 {
                 let half = alpha_sum / 2;
                 (
-                    ((acc[0] + half) / alpha_sum).min(255) as u8,
-                    ((acc[1] + half) / alpha_sum).min(255) as u8,
-                    ((acc[2] + half) / alpha_sum).min(255) as u8,
+                    linear_u16_to_srgb((acc[0] + half) / alpha_sum, lin_to_srgb),
+                    linear_u16_to_srgb((acc[1] + half) / alpha_sum, lin_to_srgb),
+                    linear_u16_to_srgb((acc[2] + half) / alpha_sum, lin_to_srgb),
                 )
             } else {
                 (0, 0, 0)
@@ -1397,55 +3070,747 @@ fn box_downsample_rgba(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u3
     dst
 }
 
-fn resample_to_base_tile_rgba(src: &[u8], src_w: u32, src_h: u32) -> Vec<u8> {
-    if src_w == BASE_TILE_SIDE && src_h == BASE_TILE_SIDE {
-        return src.to_vec();
+/// Linear-light area-box downsampler for opaque 3-channel RGB8 inputs -> RGB8
+/// output using exact rational fractional-area weights (bit-identical to
+/// [`box_downsample_rgba`] on opaque inputs).
+fn box_downsample_rgb(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
+    let srgb_to_lin = &*SRGB_TO_LINEAR_U16;
+    let lin_to_srgb = &*LINEAR_U14_TO_SRGB;
+    let src_w = src_w as usize;
+    let src_h = src_h as usize;
+    let dst_w = dst_w as usize;
+    let dst_h = dst_h as usize;
+    let x_spans = build_area_axis_spans(src_w, dst_w);
+    let y_spans = build_area_axis_spans(src_h, dst_h);
+    let mut accum = vec![[0u64; 4]; dst_w];
+    let mut dst = vec![0u8; dst_w * dst_h * 3];
+    let src_stride = src_w * 3;
+    for (dy, &ys) in y_spans.iter().enumerate() {
+        accum.fill([0; 4]);
+        for sy in ys.s0..ys.s1 {
+            let wy = axis_span_weight(ys, sy);
+            let row = &src[sy * src_stride..(sy + 1) * src_stride];
+            for (dx, &xs) in x_spans.iter().enumerate() {
+                let (r, g, b, wx_sum) = accumulate_area_span_rgb(row, xs, srgb_to_lin);
+                let acc = &mut accum[dx];
+                acc[0] += r * wy;
+                acc[1] += g * wy;
+                acc[2] += b * wy;
+                acc[3] += wx_sum * wy;
+            }
+        }
+        let dst_row = &mut dst[dy * dst_w * 3..(dy + 1) * dst_w * 3];
+        for (dx, acc) in accum.iter().enumerate() {
+            let total_w = acc[3].max(1);
+            let half = total_w / 2;
+            let base = dx * 3;
+            dst_row[base] = linear_u16_to_srgb((acc[0] + half) / total_w, lin_to_srgb);
+            dst_row[base + 1] = linear_u16_to_srgb((acc[1] + half) / total_w, lin_to_srgb);
+            dst_row[base + 2] = linear_u16_to_srgb((acc[2] + half) / total_w, lin_to_srgb);
+        }
     }
-    if src_w >= BASE_TILE_SIDE && src_h >= BASE_TILE_SIDE {
-        return box_downsample_rgba(src, src_w, src_h, BASE_TILE_SIDE, BASE_TILE_SIDE);
+    dst
+}
+
+/// Linear-light mip step for arbitrary RGBA8 dimensions (uses the fast 2x2
+/// halving loop when exact 2x, else linear area-box downsampling so odd mip
+/// dimensions never drop their trailing row or column).
+fn downsample_mip_rgba(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
+    if src_w == dst_w * 2 && src_h == dst_h * 2 {
+        let srgb_to_lin = &*SRGB_TO_LINEAR_U16;
+        let lin_to_srgb = &*LINEAR_U14_TO_SRGB;
+        let sw = src_w as usize;
+        let dw = dst_w as usize;
+        let dh = dst_h as usize;
+        let src_stride = sw * 4;
+        let mut dst = vec![0u8; dw * dh * 4];
+        for y in 0..dh {
+            let row0 = &src[(y * 2) * src_stride..(y * 2 + 1) * src_stride];
+            let row1 = &src[(y * 2 + 1) * src_stride..(y * 2 + 2) * src_stride];
+            let dst_row = &mut dst[y * dw * 4..(y + 1) * dw * 4];
+            for x in 0..dw {
+                let i0 = x * 8;
+                let i1 = i0 + 4;
+                let a00 = row0[i0 + 3];
+                let a10 = row0[i1 + 3];
+                let a01 = row1[i0 + 3];
+                let a11 = row1[i1 + 3];
+                let out = x * 4;
+                if (a00 & a10 & a01 & a11) == 255 {
+                    for c in 0..3 {
+                        let sum = u64::from(srgb_to_lin[row0[i0 + c] as usize])
+                            + u64::from(srgb_to_lin[row0[i1 + c] as usize])
+                            + u64::from(srgb_to_lin[row1[i0 + c] as usize])
+                            + u64::from(srgb_to_lin[row1[i1 + c] as usize]);
+                        dst_row[out + c] = linear_u16_to_srgb((sum + 2) / 4, lin_to_srgb);
+                    }
+                    dst_row[out + 3] = 255;
+                } else {
+                    let a00 = u64::from(a00);
+                    let a10 = u64::from(a10);
+                    let a01 = u64::from(a01);
+                    let a11 = u64::from(a11);
+                    let a_sum = a00 + a10 + a01 + a11;
+                    let alpha = ((a_sum + 2) / 4) as u8;
+                    if a_sum > 0 {
+                        let half = a_sum / 2;
+                        for c in 0..3 {
+                            let sum = u64::from(srgb_to_lin[row0[i0 + c] as usize]) * a00
+                                + u64::from(srgb_to_lin[row0[i1 + c] as usize]) * a10
+                                + u64::from(srgb_to_lin[row1[i0 + c] as usize]) * a01
+                                + u64::from(srgb_to_lin[row1[i1 + c] as usize]) * a11;
+                            dst_row[out + c] =
+                                linear_u16_to_srgb((sum + half) / a_sum, lin_to_srgb);
+                        }
+                    } else {
+                        dst_row[out..out + 3].fill(0);
+                    }
+                    dst_row[out + 3] = alpha;
+                }
+            }
+        }
+        return dst;
     }
-    // Bilinear resample for small or skinny sources where at least one axis is
-    // shorter than BASE_TILE_SIDE.
-    let dst_side = BASE_TILE_SIDE as usize;
-    let mut dst = vec![0u8; dst_side * dst_side * 4];
-    let sw = src_w as usize;
-    let sh = src_h as usize;
-    let max_x = sw.saturating_sub(1);
-    let max_y = sh.saturating_sub(1);
-    for dy in 0..dst_side {
-        let fy = (dy as f32 + 0.5) * (sh as f32 / dst_side as f32) - 0.5;
-        let y0 = (fy.floor().max(0.0) as usize).min(max_y);
-        let y1 = (y0 + 1).min(max_y);
-        let wy = (fy - y0 as f32).clamp(0.0, 1.0);
-        for dx in 0..dst_side {
-            let fx = (dx as f32 + 0.5) * (sw as f32 / dst_side as f32) - 0.5;
-            let x0 = (fx.floor().max(0.0) as usize).min(max_x);
-            let x1 = (x0 + 1).min(max_x);
-            let wx = (fx - x0 as f32).clamp(0.0, 1.0);
-            let p00 = (y0 * sw + x0) * 4;
-            let p10 = (y0 * sw + x1) * 4;
-            let p01 = (y1 * sw + x0) * 4;
-            let p11 = (y1 * sw + x1) * 4;
-            let w00 = (1.0 - wx) * (1.0 - wy);
-            let w10 = wx * (1.0 - wy);
-            let w01 = (1.0 - wx) * wy;
-            let w11 = wx * wy;
-            let out = (dy * dst_side + dx) * 4;
-            for c in 0..4 {
-                let v = f32::from(src[p00 + c]) * w00
-                    + f32::from(src[p10 + c]) * w10
-                    + f32::from(src[p01 + c]) * w01
-                    + f32::from(src[p11 + c]) * w11;
-                dst[out + c] = v.round().clamp(0.0, 255.0) as u8;
+    box_downsample_rgba(src, src_w, src_h, dst_w, dst_h)
+}
+
+/// Linear-light mip step for arbitrary opaque RGB8 dimensions (bit-identical to
+/// [`downsample_mip_rgba`] on opaque inputs).
+fn downsample_mip_rgb(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
+    if src_w == dst_w * 2 && src_h == dst_h * 2 {
+        let srgb_to_lin = &*SRGB_TO_LINEAR_U16;
+        let lin_to_srgb = &*LINEAR_U14_TO_SRGB;
+        let sw = src_w as usize;
+        let dw = dst_w as usize;
+        let dh = dst_h as usize;
+        let src_stride = sw * 3;
+        let mut dst = vec![0u8; dw * dh * 3];
+        for y in 0..dh {
+            let row0 = &src[(y * 2) * src_stride..(y * 2 + 1) * src_stride];
+            let row1 = &src[(y * 2 + 1) * src_stride..(y * 2 + 2) * src_stride];
+            let dst_row = &mut dst[y * dw * 3..(y + 1) * dw * 3];
+            for x in 0..dw {
+                let i0 = x * 6;
+                let i1 = i0 + 3;
+                let out = x * 3;
+                for c in 0..3 {
+                    let sum = u64::from(srgb_to_lin[row0[i0 + c] as usize])
+                        + u64::from(srgb_to_lin[row0[i1 + c] as usize])
+                        + u64::from(srgb_to_lin[row1[i0 + c] as usize])
+                        + u64::from(srgb_to_lin[row1[i1 + c] as usize]);
+                    dst_row[out + c] = linear_u16_to_srgb((sum + 2) / 4, lin_to_srgb);
+                }
+            }
+        }
+        return dst;
+    }
+    box_downsample_rgb(src, src_w, src_h, dst_w, dst_h)
+}
+
+/// Linear-light mip-0 -> mip-1 step reading an RGB8 buffer whose logical extent
+/// (`aligned_w` x `aligned_h`, both multiples of 4) edge-replicates past
+/// `src_w` x `src_h`. Bit-identical to edge-replicating to RGBA8 then calling
+/// [`downsample_mip_rgba`].
+fn downsample_mip_rgb_from_clamped(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    aligned_w: u32,
+    aligned_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> Vec<u8> {
+    if aligned_w == src_w && aligned_h == src_h {
+        return downsample_mip_rgb(src, src_w, src_h, dst_w, dst_h);
+    }
+    debug_assert_eq!(aligned_w, dst_w * 2);
+    debug_assert_eq!(aligned_h, dst_h * 2);
+    let srgb_to_lin = &*SRGB_TO_LINEAR_U16;
+    let lin_to_srgb = &*LINEAR_U14_TO_SRGB;
+    let max_x = (src_w as usize).saturating_sub(1);
+    let max_y = (src_h as usize).saturating_sub(1);
+    let src_stride = src_w as usize * 3;
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+    let mut dst = vec![0u8; dw * dh * 3];
+    for y in 0..dh {
+        let sy0 = (y * 2).min(max_y);
+        let sy1 = (y * 2 + 1).min(max_y);
+        let row0 = &src[sy0 * src_stride..(sy0 + 1) * src_stride];
+        let row1 = &src[sy1 * src_stride..(sy1 + 1) * src_stride];
+        let dst_row = &mut dst[y * dw * 3..(y + 1) * dw * 3];
+        for x in 0..dw {
+            let sx0 = (x * 2).min(max_x) * 3;
+            let sx1 = (x * 2 + 1).min(max_x) * 3;
+            let out = x * 3;
+            for c in 0..3 {
+                let sum = u64::from(srgb_to_lin[row0[sx0 + c] as usize])
+                    + u64::from(srgb_to_lin[row0[sx1 + c] as usize])
+                    + u64::from(srgb_to_lin[row1[sx0 + c] as usize])
+                    + u64::from(srgb_to_lin[row1[sx1 + c] as usize]);
+                dst_row[out + c] = linear_u16_to_srgb((sum + 2) / 4, lin_to_srgb);
             }
         }
     }
     dst
 }
 
-/// 2x2 box-filter mip halving (power-of-two square RGBA buffer) with
-/// alpha-weighted color averaging.
+struct TriangleAxisWeights {
+    starts: Vec<usize>,
+    lens: Vec<usize>,
+    weights: Vec<f32>,
+}
+
+fn build_triangle_axis_weights(src_len: usize, dst_len: usize) -> TriangleAxisWeights {
+    let ratio = src_len as f32 / dst_len as f32;
+    let filter_scale = ratio.max(1.0);
+    let support = filter_scale;
+    let max_idx = src_len.saturating_sub(1);
+    let mut starts = Vec::with_capacity(dst_len);
+    let mut lens = Vec::with_capacity(dst_len);
+    let mut weights = Vec::with_capacity(dst_len * (support.ceil() as usize * 2 + 2));
+
+    for d in 0..dst_len {
+        let center = (d as f32 + 0.5) * ratio - 0.5;
+        let left = (center - support).ceil().max(0.0) as usize;
+        let right = (center + support).floor().min(max_idx as f32) as usize;
+        let w_start = weights.len();
+        if left > right {
+            let nearest = center.round().clamp(0.0, max_idx as f32) as usize;
+            starts.push(nearest);
+            lens.push(1);
+            weights.push(1.0);
+            continue;
+        }
+        let mut sum = 0.0f32;
+        for s in left..=right {
+            let t = ((s as f32 - center) / filter_scale).abs();
+            let w = (1.0 - t).max(0.0);
+            weights.push(w);
+            sum += w;
+        }
+        if sum > 0.0 {
+            let inv = 1.0 / sum;
+            for w in &mut weights[w_start..] {
+                *w *= inv;
+            }
+        } else {
+            weights.truncate(w_start);
+            let nearest = center.round().clamp(0.0, max_idx as f32) as usize;
+            starts.push(nearest);
+            lens.push(1);
+            weights.push(1.0);
+            continue;
+        }
+        starts.push(left);
+        lens.push(right - left + 1);
+    }
+
+    TriangleAxisWeights {
+        starts,
+        lens,
+        weights,
+    }
+}
+
+/// Separable linear-light triangle resizer for opaque RGB8 images (used for
+/// capped Hero downscaling when the shrink factor is below 2x).
+fn resize_rgb_linear(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
+    let srgb_to_lin = &*SRGB_TO_LINEAR_U16;
+    let lin_to_srgb = &*LINEAR_U14_TO_SRGB;
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+    let xw = build_triangle_axis_weights(sw, dw);
+    let yw = build_triangle_axis_weights(sh, dh);
+
+    let mut horiz = vec![[0.0f32; 3]; dw * sh];
+    let src_stride = sw * 3;
+    for y in 0..sh {
+        let src_row = &src[y * src_stride..(y + 1) * src_stride];
+        let dst_row = &mut horiz[y * dw..(y + 1) * dw];
+        let mut w_off = 0usize;
+        for (dx, dst_px) in dst_row.iter_mut().enumerate() {
+            let start = xw.starts[dx];
+            let len = xw.lens[dx];
+            let ws = &xw.weights[w_off..w_off + len];
+            w_off += len;
+            let mut r = 0.0f32;
+            let mut g = 0.0f32;
+            let mut b = 0.0f32;
+            for (k, &w) in ws.iter().enumerate() {
+                let p = (start + k) * 3;
+                r += f32::from(srgb_to_lin[src_row[p] as usize]) * w;
+                g += f32::from(srgb_to_lin[src_row[p + 1] as usize]) * w;
+                b += f32::from(srgb_to_lin[src_row[p + 2] as usize]) * w;
+            }
+            *dst_px = [r, g, b];
+        }
+    }
+
+    let mut dst = vec![0u8; dw * dh * 3];
+    let mut w_off = 0usize;
+    for dy in 0..dh {
+        let start = yw.starts[dy];
+        let len = yw.lens[dy];
+        let ws = &yw.weights[w_off..w_off + len];
+        w_off += len;
+        let dst_row = &mut dst[dy * dw * 3..(dy + 1) * dw * 3];
+        for dx in 0..dw {
+            let mut r = 0.0f32;
+            let mut g = 0.0f32;
+            let mut b = 0.0f32;
+            for (k, &w) in ws.iter().enumerate() {
+                let px = horiz[(start + k) * dw + dx];
+                r += px[0] * w;
+                g += px[1] * w;
+                b += px[2] * w;
+            }
+            let out = dx * 3;
+            dst_row[out] = linear_u16_to_srgb(r.round().clamp(0.0, 65_535.0) as u64, lin_to_srgb);
+            dst_row[out + 1] =
+                linear_u16_to_srgb(g.round().clamp(0.0, 65_535.0) as u64, lin_to_srgb);
+            dst_row[out + 2] =
+                linear_u16_to_srgb(b.round().clamp(0.0, 65_535.0) as u64, lin_to_srgb);
+        }
+    }
+    dst
+}
+
+/// Separable linear-light triangle resizer for RGBA8 images (alpha-weighted in
+/// linear light; bit-identical to [`resize_rgb_linear`] on opaque images).
+fn resize_rgba_linear(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
+    let srgb_to_lin = &*SRGB_TO_LINEAR_U16;
+    let lin_to_srgb = &*LINEAR_U14_TO_SRGB;
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+    let xw = build_triangle_axis_weights(sw, dw);
+    let yw = build_triangle_axis_weights(sh, dh);
+    let is_opaque = classify_surface_alpha(src) == SurfaceAlpha::Opaque;
+
+    if is_opaque {
+        let mut horiz = vec![[0.0f32; 3]; dw * sh];
+        let src_stride = sw * 4;
+        for y in 0..sh {
+            let src_row = &src[y * src_stride..(y + 1) * src_stride];
+            let dst_row = &mut horiz[y * dw..(y + 1) * dw];
+            let mut w_off = 0usize;
+            for (dx, dst_px) in dst_row.iter_mut().enumerate() {
+                let start = xw.starts[dx];
+                let len = xw.lens[dx];
+                let ws = &xw.weights[w_off..w_off + len];
+                w_off += len;
+                let mut r = 0.0f32;
+                let mut g = 0.0f32;
+                let mut b = 0.0f32;
+                for (k, &w) in ws.iter().enumerate() {
+                    let p = (start + k) * 4;
+                    r += f32::from(srgb_to_lin[src_row[p] as usize]) * w;
+                    g += f32::from(srgb_to_lin[src_row[p + 1] as usize]) * w;
+                    b += f32::from(srgb_to_lin[src_row[p + 2] as usize]) * w;
+                }
+                *dst_px = [r, g, b];
+            }
+        }
+        let mut dst = vec![0u8; dw * dh * 4];
+        let mut w_off = 0usize;
+        for dy in 0..dh {
+            let start = yw.starts[dy];
+            let len = yw.lens[dy];
+            let ws = &yw.weights[w_off..w_off + len];
+            w_off += len;
+            let dst_row = &mut dst[dy * dw * 4..(dy + 1) * dw * 4];
+            for dx in 0..dw {
+                let mut r = 0.0f32;
+                let mut g = 0.0f32;
+                let mut b = 0.0f32;
+                for (k, &w) in ws.iter().enumerate() {
+                    let px = horiz[(start + k) * dw + dx];
+                    r += px[0] * w;
+                    g += px[1] * w;
+                    b += px[2] * w;
+                }
+                let out = dx * 4;
+                dst_row[out] =
+                    linear_u16_to_srgb(r.round().clamp(0.0, 65_535.0) as u64, lin_to_srgb);
+                dst_row[out + 1] =
+                    linear_u16_to_srgb(g.round().clamp(0.0, 65_535.0) as u64, lin_to_srgb);
+                dst_row[out + 2] =
+                    linear_u16_to_srgb(b.round().clamp(0.0, 65_535.0) as u64, lin_to_srgb);
+                dst_row[out + 3] = 255;
+            }
+        }
+        return dst;
+    }
+
+    let mut horiz = vec![[0.0f32; 4]; dw * sh];
+    let src_stride = sw * 4;
+    for y in 0..sh {
+        let src_row = &src[y * src_stride..(y + 1) * src_stride];
+        let dst_row = &mut horiz[y * dw..(y + 1) * dw];
+        let mut w_off = 0usize;
+        for (dx, dst_px) in dst_row.iter_mut().enumerate() {
+            let start = xw.starts[dx];
+            let len = xw.lens[dx];
+            let ws = &xw.weights[w_off..w_off + len];
+            w_off += len;
+            let mut r = 0.0f32;
+            let mut g = 0.0f32;
+            let mut b = 0.0f32;
+            let mut a = 0.0f32;
+            for (k, &w) in ws.iter().enumerate() {
+                let p = (start + k) * 4;
+                let aw = f32::from(src_row[p + 3]) * w;
+                r += f32::from(srgb_to_lin[src_row[p] as usize]) * aw;
+                g += f32::from(srgb_to_lin[src_row[p + 1] as usize]) * aw;
+                b += f32::from(srgb_to_lin[src_row[p + 2] as usize]) * aw;
+                a += aw;
+            }
+            *dst_px = [r, g, b, a];
+        }
+    }
+
+    let mut dst = vec![0u8; dw * dh * 4];
+    let mut w_off = 0usize;
+    for dy in 0..dh {
+        let start = yw.starts[dy];
+        let len = yw.lens[dy];
+        let ws = &yw.weights[w_off..w_off + len];
+        w_off += len;
+        let dst_row = &mut dst[dy * dw * 4..(dy + 1) * dw * 4];
+        for dx in 0..dw {
+            let mut r = 0.0f32;
+            let mut g = 0.0f32;
+            let mut b = 0.0f32;
+            let mut a = 0.0f32;
+            for (k, &w) in ws.iter().enumerate() {
+                let px = horiz[(start + k) * dw + dx];
+                r += px[0] * w;
+                g += px[1] * w;
+                b += px[2] * w;
+                a += px[3] * w;
+            }
+            let out = dx * 4;
+            let alpha = a.round().clamp(0.0, 255.0) as u8;
+            if a > 0.0 {
+                let inv_a = 1.0 / a;
+                dst_row[out] = linear_u16_to_srgb(
+                    (r * inv_a).round().clamp(0.0, 65_535.0) as u64,
+                    lin_to_srgb,
+                );
+                dst_row[out + 1] = linear_u16_to_srgb(
+                    (g * inv_a).round().clamp(0.0, 65_535.0) as u64,
+                    lin_to_srgb,
+                );
+                dst_row[out + 2] = linear_u16_to_srgb(
+                    (b * inv_a).round().clamp(0.0, 65_535.0) as u64,
+                    lin_to_srgb,
+                );
+            } else {
+                dst_row[out..out + 3].fill(0);
+            }
+            dst_row[out + 3] = alpha;
+        }
+    }
+    dst
+}
+
+/// Builds per-axis linear-light resample weights: exact rational area-box
+/// integration whenever `src_len >= dst_len` (eliminating aliasing/luminance
+/// shift on skinny stills such as 1536x256 -> 512x512), and 2-tap linear
+/// interpolation whenever `src_len < dst_len`.
+fn build_axis_area_or_linear_weights(src_len: usize, dst_len: usize) -> TriangleAxisWeights {
+    let mut starts = Vec::with_capacity(dst_len);
+    let mut lens = Vec::with_capacity(dst_len);
+    if src_len >= dst_len {
+        let spans = build_area_axis_spans(src_len, dst_len);
+        let mut weights = Vec::with_capacity(src_len + dst_len * 2);
+        for span in spans {
+            starts.push(span.s0);
+            lens.push(span.s1 - span.s0);
+            let mut sum = 0u64;
+            for s in span.s0..span.s1 {
+                sum += axis_span_weight(span, s);
+            }
+            let inv = 1.0 / sum.max(1) as f32;
+            for s in span.s0..span.s1 {
+                weights.push(axis_span_weight(span, s) as f32 * inv);
+            }
+        }
+        return TriangleAxisWeights {
+            starts,
+            lens,
+            weights,
+        };
+    }
+    let max_idx = src_len.saturating_sub(1);
+    let scale = src_len as f32 / dst_len as f32;
+    let mut weights = Vec::with_capacity(dst_len * 2);
+    for d in 0..dst_len {
+        let f = (d as f32 + 0.5) * scale - 0.5;
+        let i0 = (f.floor().max(0.0) as usize).min(max_idx);
+        let i1 = (i0 + 1).min(max_idx);
+        let t = (f - i0 as f32).clamp(0.0, 1.0);
+        if i0 == i1 {
+            starts.push(i0);
+            lens.push(1);
+            weights.push(1.0);
+        } else {
+            starts.push(i0);
+            lens.push(2);
+            weights.push(1.0 - t);
+            weights.push(t);
+        }
+    }
+    TriangleAxisWeights {
+        starts,
+        lens,
+        weights,
+    }
+}
+
+fn pack_edge_replicated_rgba(
+    src: &[u8],
+    target_width: u32,
+    target_height: u32,
+    width: u32,
+    height: u32,
+) -> Vec<u8> {
+    let src_row_bytes = target_width as usize * 4;
+    let dst_row_bytes = width as usize * 4;
+    let mut rgba = vec![0u8; dst_row_bytes * height as usize];
+    for y in 0..target_height as usize {
+        let src_start = y * src_row_bytes;
+        let dst_start = y * dst_row_bytes;
+        rgba[dst_start..dst_start + src_row_bytes]
+            .copy_from_slice(&src[src_start..src_start + src_row_bytes]);
+        let last_pixel = [
+            src[src_start + src_row_bytes - 4],
+            src[src_start + src_row_bytes - 3],
+            src[src_start + src_row_bytes - 2],
+            src[src_start + src_row_bytes - 1],
+        ];
+        for x in target_width as usize..width as usize {
+            let p = dst_start + x * 4;
+            rgba[p..p + 4].copy_from_slice(&last_pixel);
+        }
+    }
+    let last_row_start = (target_height as usize - 1) * dst_row_bytes;
+    for y in target_height as usize..height as usize {
+        let dst_start = y * dst_row_bytes;
+        rgba.copy_within(last_row_start..last_row_start + dst_row_bytes, dst_start);
+    }
+    rgba
+}
+
+/// Linear-light area-box downsampler for opaque 3-channel RGB8 inputs ->
+/// `dst_side x dst_side` RGBA8 atlas tile.
+fn resample_rgb_to_base_tile_rgba(src: &[u8], src_w: u32, src_h: u32) -> Vec<u8> {
+    resample_rgb_to_tile_rgba(src, src_w, src_h, BASE_TILE_SIDE)
+}
+
+fn resample_rgb_to_tile_rgba(src: &[u8], src_w: u32, src_h: u32, target_side: u32) -> Vec<u8> {
+    let srgb_to_lin = &*SRGB_TO_LINEAR_U16;
+    let lin_to_srgb = &*LINEAR_U14_TO_SRGB;
+    let dst_side = target_side as usize;
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+    if src_w == target_side && src_h == target_side {
+        let mut dst = Vec::with_capacity(dst_side * dst_side * 4);
+        for px in src.as_chunks::<3>().0 {
+            dst.extend_from_slice(&[px[0], px[1], px[2], 255]);
+        }
+        return dst;
+    }
+    if src_w >= target_side && src_h >= target_side {
+        let x_spans = build_area_axis_spans(sw, dst_side);
+        let y_spans = build_area_axis_spans(sh, dst_side);
+        let mut accum = vec![[0u64; 4]; dst_side];
+        let mut dst = vec![0u8; dst_side * dst_side * 4];
+        let src_stride = sw * 3;
+        for (dy, &ys) in y_spans.iter().enumerate() {
+            accum.fill([0; 4]);
+            for sy in ys.s0..ys.s1 {
+                let wy = axis_span_weight(ys, sy);
+                let row = &src[sy * src_stride..(sy + 1) * src_stride];
+                for (dx, &xs) in x_spans.iter().enumerate() {
+                    let (r, g, b, wx_sum) = accumulate_area_span_rgb(row, xs, srgb_to_lin);
+                    let acc = &mut accum[dx];
+                    acc[0] += r * wy;
+                    acc[1] += g * wy;
+                    acc[2] += b * wy;
+                    acc[3] += wx_sum * wy;
+                }
+            }
+            let dst_row = &mut dst[dy * dst_side * 4..(dy + 1) * dst_side * 4];
+            for (dx, acc) in accum.iter().enumerate() {
+                let total_w = acc[3].max(1);
+                let half = total_w / 2;
+                let base = dx * 4;
+                dst_row[base] = linear_u16_to_srgb((acc[0] + half) / total_w, lin_to_srgb);
+                dst_row[base + 1] = linear_u16_to_srgb((acc[1] + half) / total_w, lin_to_srgb);
+                dst_row[base + 2] = linear_u16_to_srgb((acc[2] + half) / total_w, lin_to_srgb);
+                dst_row[base + 3] = 255;
+            }
+        }
+        return dst;
+    }
+    // Separable per-axis linear-light resample: area-box integrates any axis
+    // with `src >= dst` and bilinearly upsamples only axes with `src < dst`.
+    let xw = build_axis_area_or_linear_weights(sw, dst_side);
+    let yw = build_axis_area_or_linear_weights(sh, dst_side);
+    let mut horiz = vec![[0.0f32; 3]; dst_side * sh];
+    let src_stride = sw * 3;
+    for y in 0..sh {
+        let src_row = &src[y * src_stride..(y + 1) * src_stride];
+        let dst_row = &mut horiz[y * dst_side..(y + 1) * dst_side];
+        let mut w_off = 0usize;
+        for (dx, dst_px) in dst_row.iter_mut().enumerate() {
+            let start = xw.starts[dx];
+            let len = xw.lens[dx];
+            let ws = &xw.weights[w_off..w_off + len];
+            w_off += len;
+            let mut r = 0.0f32;
+            let mut g = 0.0f32;
+            let mut b = 0.0f32;
+            for (k, &w) in ws.iter().enumerate() {
+                let p = (start + k) * 3;
+                r += f32::from(srgb_to_lin[src_row[p] as usize]) * w;
+                g += f32::from(srgb_to_lin[src_row[p + 1] as usize]) * w;
+                b += f32::from(srgb_to_lin[src_row[p + 2] as usize]) * w;
+            }
+            *dst_px = [r, g, b];
+        }
+    }
+    let mut dst = vec![0u8; dst_side * dst_side * 4];
+    let mut w_off = 0usize;
+    for dy in 0..dst_side {
+        let start = yw.starts[dy];
+        let len = yw.lens[dy];
+        let ws = &yw.weights[w_off..w_off + len];
+        w_off += len;
+        let dst_row = &mut dst[dy * dst_side * 4..(dy + 1) * dst_side * 4];
+        for dx in 0..dst_side {
+            let mut r = 0.0f32;
+            let mut g = 0.0f32;
+            let mut b = 0.0f32;
+            for (k, &w) in ws.iter().enumerate() {
+                let px = horiz[(start + k) * dst_side + dx];
+                r += px[0] * w;
+                g += px[1] * w;
+                b += px[2] * w;
+            }
+            let out = dx * 4;
+            dst_row[out] = linear_u16_to_srgb(r.round().clamp(0.0, 65_535.0) as u64, lin_to_srgb);
+            dst_row[out + 1] =
+                linear_u16_to_srgb(g.round().clamp(0.0, 65_535.0) as u64, lin_to_srgb);
+            dst_row[out + 2] =
+                linear_u16_to_srgb(b.round().clamp(0.0, 65_535.0) as u64, lin_to_srgb);
+            dst_row[out + 3] = 255;
+        }
+    }
+    dst
+}
+
+fn resample_to_base_tile_rgba(src: &[u8], src_w: u32, src_h: u32) -> Vec<u8> {
+    resample_to_tile_rgba(src, src_w, src_h, BASE_TILE_SIDE)
+}
+
+fn resample_to_tile_rgba(src: &[u8], src_w: u32, src_h: u32, target_side: u32) -> Vec<u8> {
+    if src_w == target_side && src_h == target_side {
+        return src.to_vec();
+    }
+    if src_w >= target_side && src_h >= target_side {
+        return box_downsample_rgba(src, src_w, src_h, target_side, target_side);
+    }
+    // Separable per-axis linear-light alpha-weighted resample: area-box on any
+    // downsampled axis (`src >= dst`) and bilinear on any upsampled axis (`src < dst`).
+    let srgb_to_lin = &*SRGB_TO_LINEAR_U16;
+    let lin_to_srgb = &*LINEAR_U14_TO_SRGB;
+    let dst_side = target_side as usize;
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+    let xw = build_axis_area_or_linear_weights(sw, dst_side);
+    let yw = build_axis_area_or_linear_weights(sh, dst_side);
+    let mut horiz = vec![[0.0f32; 4]; dst_side * sh];
+    let src_stride = sw * 4;
+    for y in 0..sh {
+        let src_row = &src[y * src_stride..(y + 1) * src_stride];
+        let dst_row = &mut horiz[y * dst_side..(y + 1) * dst_side];
+        let mut w_off = 0usize;
+        for (dx, dst_px) in dst_row.iter_mut().enumerate() {
+            let start = xw.starts[dx];
+            let len = xw.lens[dx];
+            let ws = &xw.weights[w_off..w_off + len];
+            w_off += len;
+            let mut r = 0.0f32;
+            let mut g = 0.0f32;
+            let mut b = 0.0f32;
+            let mut a = 0.0f32;
+            for (k, &w) in ws.iter().enumerate() {
+                let p = (start + k) * 4;
+                let aw = f32::from(src_row[p + 3]) * w;
+                r += f32::from(srgb_to_lin[src_row[p] as usize]) * aw;
+                g += f32::from(srgb_to_lin[src_row[p + 1] as usize]) * aw;
+                b += f32::from(srgb_to_lin[src_row[p + 2] as usize]) * aw;
+                a += aw;
+            }
+            *dst_px = [r, g, b, a];
+        }
+    }
+    let mut dst = vec![0u8; dst_side * dst_side * 4];
+    let mut w_off = 0usize;
+    for dy in 0..dst_side {
+        let start = yw.starts[dy];
+        let len = yw.lens[dy];
+        let ws = &yw.weights[w_off..w_off + len];
+        w_off += len;
+        let dst_row = &mut dst[dy * dst_side * 4..(dy + 1) * dst_side * 4];
+        for dx in 0..dst_side {
+            let mut r = 0.0f32;
+            let mut g = 0.0f32;
+            let mut b = 0.0f32;
+            let mut a = 0.0f32;
+            for (k, &w) in ws.iter().enumerate() {
+                let px = horiz[(start + k) * dst_side + dx];
+                r += px[0] * w;
+                g += px[1] * w;
+                b += px[2] * w;
+                a += px[3] * w;
+            }
+            let out = dx * 4;
+            let alpha = a.round().clamp(0.0, 255.0) as u8;
+            if a > 0.0 {
+                let inv_a = 1.0 / a;
+                dst_row[out] = linear_u16_to_srgb(
+                    (r * inv_a).round().clamp(0.0, 65_535.0) as u64,
+                    lin_to_srgb,
+                );
+                dst_row[out + 1] = linear_u16_to_srgb(
+                    (g * inv_a).round().clamp(0.0, 65_535.0) as u64,
+                    lin_to_srgb,
+                );
+                dst_row[out + 2] = linear_u16_to_srgb(
+                    (b * inv_a).round().clamp(0.0, 65_535.0) as u64,
+                    lin_to_srgb,
+                );
+            } else {
+                dst_row[out..out + 3].fill(0);
+            }
+            dst_row[out + 3] = alpha;
+        }
+    }
+    dst
+}
+
+/// 2x2 linear-light box-filter mip halving (power-of-two square RGBA buffer)
+/// with alpha-weighted color averaging.
 fn downsample_halve_rgba(src: &[u8], src_side: u32, dst: &mut Vec<u8>) {
+    let srgb_to_lin = &*SRGB_TO_LINEAR_U16;
+    let lin_to_srgb = &*LINEAR_U14_TO_SRGB;
     let s = src_side as usize;
     let d = s / 2;
     dst.resize(d * d * 4, 0);
@@ -1457,28 +3822,41 @@ fn downsample_halve_rgba(src: &[u8], src_side: u32, dst: &mut Vec<u8>) {
         for x in 0..d {
             let i0 = x * 8;
             let i1 = i0 + 4;
-            let a00 = u32::from(row0[i0 + 3]);
-            let a10 = u32::from(row0[i1 + 3]);
-            let a01 = u32::from(row1[i0 + 3]);
-            let a11 = u32::from(row1[i1 + 3]);
-            let a_sum = a00 + a10 + a01 + a11;
-            let alpha = ((a_sum + 2) / 4) as u8;
+            let a00 = row0[i0 + 3];
+            let a10 = row0[i1 + 3];
+            let a01 = row1[i0 + 3];
+            let a11 = row1[i1 + 3];
             let out = x * 4;
-            if a_sum > 0 {
-                let half = a_sum / 2;
+            if (a00 & a10 & a01 & a11) == 255 {
                 for c in 0..3 {
-                    let sum = u32::from(row0[i0 + c]) * a00
-                        + u32::from(row0[i1 + c]) * a10
-                        + u32::from(row1[i0 + c]) * a01
-                        + u32::from(row1[i1 + c]) * a11;
-                    dst_row[out + c] = ((sum + half) / a_sum).min(255) as u8;
+                    let sum = u64::from(srgb_to_lin[row0[i0 + c] as usize])
+                        + u64::from(srgb_to_lin[row0[i1 + c] as usize])
+                        + u64::from(srgb_to_lin[row1[i0 + c] as usize])
+                        + u64::from(srgb_to_lin[row1[i1 + c] as usize]);
+                    dst_row[out + c] = linear_u16_to_srgb((sum + 2) / 4, lin_to_srgb);
                 }
+                dst_row[out + 3] = 255;
             } else {
-                dst_row[out] = 0;
-                dst_row[out + 1] = 0;
-                dst_row[out + 2] = 0;
+                let a00 = u64::from(a00);
+                let a10 = u64::from(a10);
+                let a01 = u64::from(a01);
+                let a11 = u64::from(a11);
+                let a_sum = a00 + a10 + a01 + a11;
+                let alpha = ((a_sum + 2) / 4) as u8;
+                if a_sum > 0 {
+                    let half = a_sum / 2;
+                    for c in 0..3 {
+                        let sum = u64::from(srgb_to_lin[row0[i0 + c] as usize]) * a00
+                            + u64::from(srgb_to_lin[row0[i1 + c] as usize]) * a10
+                            + u64::from(srgb_to_lin[row1[i0 + c] as usize]) * a01
+                            + u64::from(srgb_to_lin[row1[i1 + c] as usize]) * a11;
+                        dst_row[out + c] = linear_u16_to_srgb((sum + half) / a_sum, lin_to_srgb);
+                    }
+                } else {
+                    dst_row[out..out + 3].fill(0);
+                }
+                dst_row[out + 3] = alpha;
             }
-            dst_row[out + 3] = alpha;
         }
     }
 }
@@ -1488,6 +3866,8 @@ fn average_rgba_pixels(rgba: &[u8]) -> [u8; 4] {
     if pixels.is_empty() {
         return [0, 0, 0, 255];
     }
+    let srgb_to_lin = &*SRGB_TO_LINEAR_U16;
+    let lin_to_srgb = &*LINEAR_U14_TO_SRGB;
     let mut r = 0u64;
     let mut g = 0u64;
     let mut b = 0u64;
@@ -1495,9 +3875,9 @@ fn average_rgba_pixels(rgba: &[u8]) -> [u8; 4] {
     let count = pixels.len() as u64;
     for p in pixels {
         let a = u64::from(p[3]);
-        r += u64::from(p[0]) * a;
-        g += u64::from(p[1]) * a;
-        b += u64::from(p[2]) * a;
+        r += u64::from(srgb_to_lin[p[0] as usize]) * a;
+        g += u64::from(srgb_to_lin[p[1] as usize]) * a;
+        b += u64::from(srgb_to_lin[p[2] as usize]) * a;
         a_sum += a;
     }
     let avg_a = ((a_sum + count / 2) / count).min(255) as u8;
@@ -1506,9 +3886,9 @@ fn average_rgba_pixels(rgba: &[u8]) -> [u8; 4] {
     }
     let half = a_sum / 2;
     [
-        ((r + half) / a_sum).min(255) as u8,
-        ((g + half) / a_sum).min(255) as u8,
-        ((b + half) / a_sum).min(255) as u8,
+        linear_u16_to_srgb((r + half) / a_sum, lin_to_srgb),
+        linear_u16_to_srgb((g + half) / a_sum, lin_to_srgb),
+        linear_u16_to_srgb((b + half) / a_sum, lin_to_srgb),
         avg_a,
     ]
 }
@@ -1650,7 +4030,15 @@ fn fit_rgba_to_square(source: RgbaImage, max_texture_side: u32) -> Result<Decode
     let fitted = if target_width == source_width && target_height == source_height {
         source
     } else {
-        image::imageops::resize(&source, target_width, target_height, FilterType::Triangle)
+        let down = resize_rgba_linear(
+            source.as_raw(),
+            source_width,
+            source_height,
+            target_width,
+            target_height,
+        );
+        RgbaImage::from_raw(target_width, target_height, down)
+            .expect("resize_rgba_linear matches target dimensions")
     };
     let mut canvas = RgbaImage::from_pixel(side, side, Rgba([0, 0, 0, 0]));
     // Snap the centring offset to a block boundary. The surface is cropped
@@ -1692,6 +4080,8 @@ fn fit_rgba_to_square(source: RgbaImage, max_texture_side: u32) -> Result<Decode
         side,
         rgba: canvas.into_raw(),
         content: URect::new(offset_x, offset_y, content_end_x, content_end_y),
+        atlas_content: None,
+        video_letterboxed: false,
     })
 }
 
@@ -1721,7 +4111,7 @@ pub fn video_decode_side(max_texture_side: u32) -> u32 {
     if max_texture_side == 0 {
         1024
     } else {
-        max_texture_side.max(1)
+        block_aligned_side(max_texture_side.max(1))
     }
 }
 
@@ -1829,9 +4219,23 @@ mod tests {
 
         let rgba = encode_billboard_surface(&decoded, BillboardTextureFormat::Rgba8);
         let bc7 = encode_billboard_surface(&decoded, BillboardTextureFormat::Bc7);
-        let rgba_bytes = rgba.surface.expect("a surface").pixels.len();
-        let bc7_bytes = bc7.surface.as_ref().expect("a surface").pixels.len();
-        assert_eq!(bc7_bytes * 4, rgba_bytes, "BC7 is one byte per texel");
+        let rgba_surface = rgba.surface.expect("a surface");
+        let bc7_surface = bc7.surface.as_ref().expect("a surface");
+        assert_eq!(rgba_surface.mip_level_count, hero_mip_level_count(64, 64));
+        assert_eq!(bc7_surface.mip_level_count, hero_mip_level_count(64, 64));
+        assert_eq!(
+            rgba_surface.pixels.len(),
+            BillboardTextureFormat::Rgba8.surface_bytes(64, 64)
+        );
+        assert_eq!(
+            bc7_surface.pixels.len(),
+            BillboardTextureFormat::Bc7.surface_bytes(64, 64)
+        );
+        assert_eq!(
+            BillboardTextureFormat::Bc7.mip_level_bytes(64, 64) * 4,
+            BillboardTextureFormat::Rgba8.mip_level_bytes(64, 64),
+            "BC7 mip 0 is one byte per texel"
+        );
 
         // Decode the blocks back and measure real error, so a change that
         // silently produced garbage blocks of the right length still fails.
@@ -2366,5 +4770,806 @@ mod tests {
             assert_eq!(tile.mips.len(), BASE_TILE_BC1_BYTES);
             assert!(!tile.has_alpha);
         }
+    }
+
+    #[test]
+    fn striped_rgb8_bc7_matches_rgba8_encode_bit_for_bit() {
+        // Non-block-aligned dimensions spanning multiple 64-row strips verify
+        // edge-pixel clamping and strip-boundary alignment match the RGBA path.
+        for (width, height) in [(131u32, 195u32), (256, 130), (77, 133)] {
+            let mut rgb = image::RgbImage::new(width, height);
+            let mut rgba = RgbaImage::new(width, height);
+            for y in 0..height {
+                for x in 0..width {
+                    let r = ((x * 7 + y * 3) % 256) as u8;
+                    let g = ((x * 5 + y * 11) % 256) as u8;
+                    let b = ((x * 13 + y * 2) % 256) as u8;
+                    rgb.put_pixel(x, y, image::Rgb([r, g, b]));
+                    rgba.put_pixel(x, y, Rgba([r, g, b, 255]));
+                }
+            }
+            let (dyn_encoded, dyn_tile) = encode_still_billboard_surface_dynamic(
+                image::DynamicImage::ImageRgb8(rgb),
+                0,
+                BillboardTextureFormat::Bc7,
+                Some(true),
+            )
+            .expect("dynamic RGB8 encode succeeds");
+            let (rgba_encoded, rgba_tile) =
+                encode_still_billboard_surface(rgba, 0, BillboardTextureFormat::Bc7, Some(true))
+                    .expect("RGBA8 encode succeeds");
+            let dyn_surf = dyn_encoded.surface.expect("dynamic surface");
+            let rgba_surf = rgba_encoded.surface.expect("rgba surface");
+            assert_eq!(
+                (dyn_surf.x, dyn_surf.y, dyn_surf.width, dyn_surf.height),
+                (rgba_surf.x, rgba_surf.y, rgba_surf.width, rgba_surf.height),
+                "{width}x{height} surface geometry must match"
+            );
+            assert_eq!(
+                dyn_surf.pixels, rgba_surf.pixels,
+                "{width}x{height} striped RGB8->BC7 blocks must be bit-identical to RGBA8->BC7"
+            );
+            let dt = dyn_tile.expect("dynamic base tile");
+            let rt = rgba_tile.expect("rgba base tile");
+            assert_eq!(dt.source_size, rt.source_size);
+            assert_eq!(dt.has_alpha, rt.has_alpha);
+            assert_eq!(dt.mips.len(), rt.mips.len());
+            assert_eq!(dt.mips, rt.mips);
+        }
+    }
+
+    #[test]
+    fn srgb_linear_lut_round_trips_every_u8_bit_exactly() {
+        let srgb_to_lin = &*SRGB_TO_LINEAR_U16;
+        let lin_to_srgb = &*LINEAR_U14_TO_SRGB;
+        for v in 0u8..=255 {
+            let lin = u64::from(srgb_to_lin[v as usize]);
+            assert_eq!(
+                linear_u16_to_srgb(lin, lin_to_srgb),
+                v,
+                "sRGB {v} did not round-trip bit-exactly via linear LUT"
+            );
+        }
+        // Physical linear midpoint of 0 and 255 is sRGB 188 (0.5^(1/2.4)), not 128.
+        let mid_lin = (u64::from(srgb_to_lin[0]) + u64::from(srgb_to_lin[255])).div_ceil(2);
+        assert_eq!(linear_u16_to_srgb(mid_lin, lin_to_srgb), 188);
+    }
+
+    #[test]
+    fn base_tile_and_capped_hero_preserve_linear_checkerboard_luminance() {
+        // 1px black/white checkerboard (256x256): physical linear mean is 0.5 -> sRGB 188.
+        let mut rgb = RgbImage::new(256, 256);
+        let mut rgba = RgbaImage::new(256, 256);
+        for y in 0..256 {
+            for x in 0..256 {
+                let v = if (x ^ y) & 1 == 0 { 255u8 } else { 0u8 };
+                rgb.put_pixel(x, y, image::Rgb([v, v, v]));
+                rgba.put_pixel(x, y, Rgba([v, v, v, 255]));
+            }
+        }
+        // Base tile (box downsample 256 -> 128 + mip chain down to 4x4)
+        let tile_rgb =
+            encode_base_tile_from_rgb(rgb.as_raw(), 256, 256, UVec2::new(256, 256), false);
+        let tile_rgba =
+            encode_base_tile_from_rgba(rgba.as_raw(), 256, 256, UVec2::new(256, 256), false);
+        assert_eq!(tile_rgb.mips, tile_rgba.mips);
+        for (ch, &val) in tile_rgb.avg_rgba.iter().enumerate().take(3) {
+            assert!(
+                val.abs_diff(188) <= 1,
+                "base tile linear average channel {ch} was {val}, expected ~188"
+            );
+        }
+
+        // Capped Hero (<2x shrink via separable linear triangle filter: 256 -> 192)
+        let (capped_rgb, _) = encode_still_billboard_surface_dynamic(
+            DynamicImage::ImageRgb8(rgb.clone()),
+            192,
+            BillboardTextureFormat::Bc7,
+            None,
+        )
+        .expect("capped rgb encode");
+        let (capped_rgba, _) =
+            encode_still_billboard_surface(rgba.clone(), 192, BillboardTextureFormat::Bc7, None)
+                .expect("capped rgba encode");
+        let sr = capped_rgb.surface.expect("rgb surface");
+        let sa = capped_rgba.surface.expect("rgba surface");
+        assert_eq!(
+            sr.pixels, sa.pixels,
+            "capped linear resize RGB8 vs RGBA8 must be bit-identical"
+        );
+        // Decode mip 2 (48x48) from BC7 and check linear-light average (~188, not 128).
+        let mip0_len = BillboardTextureFormat::Bc7.mip_level_bytes(sr.width, sr.height);
+        let mip1_len = BillboardTextureFormat::Bc7.mip_level_bytes(sr.width >> 1, sr.height >> 1);
+        let mip2_block = &sr.pixels[mip0_len + mip1_len..mip0_len + mip1_len + 16];
+        let mut texels = [0u8; 64];
+        bcdec_rs::bc7(mip2_block, &mut texels, 16);
+        let mean_r: u32 = texels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|p| u32::from(p[0]))
+            .sum::<u32>()
+            / 16;
+        assert!(
+            mean_r.abs_diff(188) <= 4,
+            "capped hero mip2 linear average was {mean_r}, expected ~188"
+        );
+    }
+
+    #[test]
+    fn hero_mip_chain_matches_wgpu_layout_and_preserves_linear_luminance() {
+        for (width, height) in [(131u32, 195u32), (403, 287), (64, 64), (16, 4)] {
+            let mut src = RgbaImage::new(width, height);
+            for (x, y, pixel) in src.enumerate_pixels_mut() {
+                let v = if (x ^ y) & 1 == 0 { 255u8 } else { 0u8 };
+                *pixel = Rgba([v, v, v, 255]);
+            }
+            for format in [BillboardTextureFormat::Rgba8, BillboardTextureFormat::Bc7] {
+                let (encoded, _) = encode_still_billboard_surface(src.clone(), 0, format, None)
+                    .expect("hero encode");
+                let surface = encoded.surface.expect("surface");
+                let expected_mips = hero_mip_level_count(surface.width, surface.height);
+                assert_eq!(surface.mip_level_count, expected_mips);
+                assert_eq!(
+                    surface.pixels.len(),
+                    format.surface_bytes(surface.width, surface.height)
+                );
+
+                // Verify wgpu Image descriptor & trilinear anisotropic sampler.
+                let mip_count = surface.mip_level_count;
+                let w = surface.width;
+                let h = surface.height;
+                let pixels = surface.pixels.clone();
+                let bevy_img = billboard_surface_to_bevy_image(surface);
+                assert_eq!(bevy_img.texture_descriptor.mip_level_count, mip_count);
+                match bevy_img.sampler {
+                    ImageSampler::Descriptor(desc) => {
+                        assert_eq!(desc.mag_filter, ImageFilterMode::Linear);
+                        assert_eq!(desc.min_filter, ImageFilterMode::Linear);
+                        assert_eq!(desc.mipmap_filter, ImageFilterMode::Linear);
+                        assert_eq!(desc.anisotropy_clamp, 4);
+                    }
+                    other => panic!("expected explicit trilinear sampler, got {other:?}"),
+                }
+
+                // Walk to the final 1x1 mip and confirm linear luminance (~188).
+                let mut offset = 0usize;
+                for mip in 0..mip_count - 1 {
+                    let mw = (w >> mip).max(1);
+                    let mh = (h >> mip).max(1);
+                    offset += format.mip_level_bytes(mw, mh);
+                }
+                let last_slice = &pixels[offset..];
+                let last_r = match format {
+                    BillboardTextureFormat::Rgba8 => {
+                        assert_eq!(last_slice.len(), 4);
+                        last_slice[0]
+                    }
+                    BillboardTextureFormat::Bc7 => {
+                        assert_eq!(last_slice.len(), 16);
+                        let mut texels = [0u8; 64];
+                        bcdec_rs::bc7(last_slice, &mut texels, 16);
+                        texels[0]
+                    }
+                };
+                assert!(
+                    last_r.abs_diff(188) <= 3,
+                    "{width}x{height} {format:?} 1x1 mip was {last_r}, expected ~188"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bc1_ramp_cpu_decode_matches_rgb565_quantization() {
+        // Confirms CPU intel_tex_2::bc1 + bcdec_rs::bc1 reproduces the exact
+        // RGB565 bit-replication bias observed on GPU for flat gray blocks
+        // (inherent to BC1's 5-6-5 endpoint format, not a GPU decode mismatch).
+        let ramp = [0u8, 32, 64, 96, 128, 160, 192, 224, 255];
+        let mut decoded_rgb = Vec::new();
+        for v in ramp {
+            let rgba = [v, v, v, 255].repeat(16);
+            let surface = RgbaSurface {
+                width: 4,
+                height: 4,
+                stride: 16,
+                data: &rgba,
+            };
+            let block = bc1::compress_blocks(&surface);
+            let mut out = [0u8; 64];
+            bcdec_rs::bc1(&block, &mut out, 16);
+            decoded_rgb.push((v, [out[0], out[1], out[2]]));
+        }
+        // Exact RGB565 quantization emitted by intel_tex_2::bc1 and decoded
+        // identically by bcdec_rs::bc1 on CPU and Vulkan GPU hardware.
+        assert_eq!(
+            decoded_rgb,
+            vec![
+                (0, [0, 0, 0]),
+                (32, [33, 32, 33]),
+                (64, [66, 65, 66]),
+                (96, [99, 97, 99]),
+                (128, [132, 130, 132]),
+                (160, [156, 162, 156]),
+                (192, [189, 190, 189]),
+                (224, [222, 223, 222]),
+                (255, [255, 255, 255]),
+            ]
+        );
+    }
+
+    #[test]
+    fn video_poster_non_multiple_of_4_normalizes_for_bc7_full_mip_layout() {
+        assert_eq!(video_decode_side(66), 68);
+        let raw_rgba = vec![180u8; 66 * 66 * 4];
+        let decoded = DecodedImage::full(66, raw_rgba);
+
+        let encoded = encode_billboard_surface(&decoded, BillboardTextureFormat::Bc7);
+        let surface = encoded.surface.expect("aligned BC7 video poster surface");
+
+        assert_eq!(encoded.side, 68);
+        assert_eq!(surface.x, 0);
+        assert_eq!(surface.y, 0);
+        assert_eq!(surface.width, 68);
+        assert_eq!(surface.height, 68);
+        assert_eq!(surface.width % TEXTURE_BLOCK_SIDE, 0);
+        assert_eq!(surface.height % TEXTURE_BLOCK_SIDE, 0);
+        assert_eq!(
+            surface.mip_level_count,
+            hero_mip_level_count(surface.width, surface.height)
+        );
+        assert_eq!(
+            surface.pixels.len(),
+            BillboardTextureFormat::Bc7.surface_bytes(surface.width, surface.height)
+        );
+    }
+
+    #[test]
+    fn odd_size_mip_halving_uses_exact_fractional_area_weights() {
+        // 5x1 strip [W, W, B, B, B]: true area-weighted linear mean is 2/5 = 0.4,
+        // which encodes to sRGB 170 (NOT 188 from biased 2+3 integer binning).
+        let rgb_5: Vec<u8> = [255u8, 255, 0, 0, 0]
+            .into_iter()
+            .flat_map(|v| [v, v, v])
+            .collect();
+        let rgba_5: Vec<u8> = [255u8, 255, 0, 0, 0]
+            .into_iter()
+            .flat_map(|v| [v, v, v, 255])
+            .collect();
+
+        let rgb_2 = downsample_mip_rgb(&rgb_5, 5, 1, 2, 1);
+        let rgba_2 = downsample_mip_rgba(&rgba_5, 5, 1, 2, 1);
+        assert_eq!(rgb_2[0], rgba_2[0]);
+        assert_eq!(rgb_2[3], rgba_2[4]);
+        // Pixel 0 covers 4/5 white -> sRGB(0.8) = 231; Pixel 1 covers 5/5 black -> 0.
+        assert!(
+            rgb_2[0].abs_diff(231) <= 1,
+            "expected ~231, got {}",
+            rgb_2[0]
+        );
+        assert_eq!(rgb_2[3], 0);
+
+        let rgb_1 = downsample_mip_rgb(&rgb_2, 2, 1, 1, 1);
+        let rgba_1 = downsample_mip_rgba(&rgba_2, 2, 1, 1, 1);
+        assert_eq!(rgb_1[0], rgba_1[0]);
+        assert!(
+            rgb_1[0].abs_diff(170) <= 1,
+            "5->2->1 area-weighted mean should be sRGB ~170, got {}",
+            rgb_1[0]
+        );
+
+        // Alpha-weighted transparent cutout on 5x1 -> 2x1 -> 1x1:
+        // 2 opaque red pixels + 3 fully transparent black pixels -> alpha = 0.4*255 = 102,
+        // color stays pure red (255, 0, 0) with zero dark fringe.
+        let cutout_5: Vec<u8> = [
+            [255, 0, 0, 255],
+            [255, 0, 0, 255],
+            [0, 0, 0, 0],
+            [0, 0, 0, 0],
+            [0, 0, 0, 0],
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let cutout_2 = downsample_mip_rgba(&cutout_5, 5, 1, 2, 1);
+        assert_eq!(&cutout_2[0..4], &[255, 0, 0, 204]);
+        assert_eq!(&cutout_2[4..8], &[0, 0, 0, 0]);
+        let cutout_1 = downsample_mip_rgba(&cutout_2, 2, 1, 1, 1);
+        assert_eq!(&cutout_1[0..4], &[255, 0, 0, 102]);
+    }
+
+    #[test]
+    fn letterboxed_16_9_video_poster_crops_bars_for_base_and_mid_without_altering_hero() {
+        let side = 512u32;
+        let bar_h = 112u32; // 512x288 (16:9) centered inside 512x512
+        let mut rgba = vec![0u8; (side * side * 4) as usize];
+        for y in bar_h..(side - bar_h) {
+            for x in 0..side {
+                let p = ((y * side + x) * 4) as usize;
+                rgba[p] = 200;
+                rgba[p + 1] = 120;
+                rgba[p + 2] = 60;
+                rgba[p + 3] = 255;
+            }
+        }
+        let decoded = DecodedImage::video_letterboxed(side, rgba);
+        // Hero layout keeps the full square surface so live video playback
+        // swaps textures on the exact same quad without stretching.
+        assert_eq!(decoded.content, URect::new(0, 0, side, side));
+        assert_eq!(
+            decoded.atlas_content,
+            Some(URect::new(0, bar_h, side, side - bar_h))
+        );
+        let hero = encode_billboard_surface(&decoded, BillboardTextureFormat::Rgba8);
+        let hero_surf = hero.surface.expect("hero surface");
+        assert_eq!(
+            (hero_surf.x, hero_surf.y, hero_surf.width, hero_surf.height),
+            (0, 0, side, side)
+        );
+
+        // Base and Mid crop out the transparent letterbox bars so they stay
+        // opaque (`has_alpha == false`) and never double-letterbox when the
+        // atlas quad applies the 16:9 source aspect ratio!
+        let base = encode_base_tile_from_decoded(&decoded, Some(UVec2::new(1920, 1080)), false)
+            .expect("base tile");
+        let mid = encode_mid_tile_from_decoded(&decoded, Some(UVec2::new(1920, 1080)), false)
+            .expect("mid tile");
+        assert!(
+            !base.has_alpha,
+            "cropped 16:9 video Base tile must be opaque"
+        );
+        assert!(!mid.has_alpha, "cropped 16:9 video Mid tile must be opaque");
+        assert_eq!(base.source_size, UVec2::new(1920, 1080));
+        assert_eq!(mid.source_size, UVec2::new(1920, 1080));
+        // Top-most row of Base and Mid mip-0 must be actual video orange, NOT black transparent bar!
+        assert_eq!(&base.mips[0..4], &[200, 120, 60, 255]);
+        assert_eq!(&mid.mips[0..4], &[200, 120, 60, 255]);
+        assert_eq!(base.avg_rgba, [200, 120, 60, 255]);
+        assert_eq!(mid.avg_rgba, [200, 120, 60, 255]);
+
+        // Square alpha video with transparent border + non-uniform silhouette:
+        // scale-and-pad geometry MUST NOT crop source alpha transparency!
+        let sq = 64u32;
+        let mut sq_rgba = vec![0u8; (sq * sq * 4) as usize];
+        // Narrow center at top/mid/bottom rows [22..42), wide arms on row 10 [4..60).
+        for y in 0..sq {
+            let (x0, x1) = if y == 10 { (4, 60) } else { (22, 42) };
+            for x in x0..x1 {
+                let p = ((y * sq + x) * 4) as usize;
+                sq_rgba[p] = 255;
+                sq_rgba[p + 3] = 255;
+            }
+        }
+        let sq_decoded = DecodedImage::video_letterboxed(sq, sq_rgba);
+        // With known square `source_size`, `atlas_content_rect` returns full 64x64.
+        assert_eq!(
+            atlas_content_rect(&sq_decoded, Some(UVec2::new(64, 64))),
+            URect::new(0, 0, sq, sq)
+        );
+        // Even with unknown `source_size`, full-frame scan captures [4..60), NOT [22..42)!
+        assert_eq!(
+            atlas_content_rect(&sq_decoded, None),
+            URect::new(4, 0, 60, sq)
+        );
+        let sq_mid = encode_mid_tile_from_decoded(&sq_decoded, Some(UVec2::new(64, 64)), false)
+            .expect("square alpha mid");
+        assert!(
+            sq_mid.has_alpha,
+            "square alpha video Mid tile must preserve transparent border"
+        );
+        // Top-left corner (0, 0) stays transparent (alpha == 0), proving no crop occurred.
+        assert_eq!(sq_mid.mips[3], 0);
+
+        // Rotated 90-degree 640x360 MP4: FFmpeg applies rotation before padding,
+        // so bars are on left/right [112..400) rather than top/bottom!
+        // `atlas_content_rect` MUST detect that coded-dimension crop would clip
+        // opaque pixels and pick the rotated (360x640 -> [112, 0, 400, 512]) rect!
+        let mut rot_rgba = vec![0u8; (side * side * 4) as usize];
+        for y in 0..side {
+            for x in bar_h..(side - bar_h) {
+                let p = ((y * side + x) * 4) as usize;
+                rot_rgba[p] = 80;
+                rot_rgba[p + 1] = 180;
+                rot_rgba[p + 2] = 240;
+                rot_rgba[p + 3] = 255;
+            }
+        }
+        let rot_decoded = DecodedImage::video_letterboxed(side, rot_rgba);
+        assert_eq!(
+            atlas_content_rect(&rot_decoded, Some(UVec2::new(640, 360))),
+            URect::new(bar_h, 0, side - bar_h, side),
+            "90-degree rotated 640x360 video must crop left/right side bars, never top/bottom content"
+        );
+    }
+
+    #[test]
+    fn skinny_striped_still_matches_linear_luminance_between_base_and_mid() {
+        // 1536x256 repeating [0, 255, 0] vertical stripes -> exact 1/3 linear
+        // luminance (sRGB ~156). Mid upsamples Y (256 -> 512) while X downsamples
+        // 1536 -> 512 (3:1), so X MUST area-integrate instead of bilinear sampling!
+        let w = 1536u32;
+        let h = 256u32;
+        let mut rgb = vec![0u8; (w * h * 3) as usize];
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let v = if x % 3 == 1 { 255u8 } else { 0u8 };
+                let p3 = ((y * w + x) * 3) as usize;
+                rgb[p3] = v;
+                rgb[p3 + 1] = v;
+                rgb[p3 + 2] = v;
+                let p4 = ((y * w + x) * 4) as usize;
+                rgba[p4] = v;
+                rgba[p4 + 1] = v;
+                rgba[p4 + 2] = v;
+                rgba[p4 + 3] = 255;
+            }
+        }
+        let base_rgb = encode_base_tile_from_rgb(&rgb, w, h, UVec2::new(w, h), false);
+        let mid_rgb = encode_mid_tile_from_rgb(&rgb, w, h, UVec2::new(w, h), false);
+        let base_rgba = encode_base_tile_from_rgba(&rgba, w, h, UVec2::new(w, h), false);
+        let mid_rgba = encode_mid_tile_from_rgba(&rgba, w, h, UVec2::new(w, h), false);
+
+        assert!(
+            base_rgb.avg_rgba[0].abs_diff(mid_rgb.avg_rgba[0]) <= 1,
+            "skinny RGB Base ({}) vs Mid ({}) luminance diverged",
+            base_rgb.avg_rgba[0],
+            mid_rgb.avg_rgba[0]
+        );
+        assert!(
+            base_rgba.avg_rgba[0].abs_diff(mid_rgba.avg_rgba[0]) <= 1,
+            "skinny RGBA Base ({}) vs Mid ({}) luminance diverged",
+            base_rgba.avg_rgba[0],
+            mid_rgba.avg_rgba[0]
+        );
+        // Linear 1/3 -> sRGB ~156 (NOT 255 from aliased center-column sampling!).
+        assert!(
+            mid_rgb.avg_rgba[0].abs_diff(156) <= 2,
+            "expected ~156 sRGB for 1/3 linear luminance, got {}",
+            mid_rgb.avg_rgba[0]
+        );
+    }
+
+    #[test]
+    fn fast_u64_area_box_downsample_is_bit_exact_across_odd_prime_and_extreme_ratios() {
+        let srgb_to_lin = &*SRGB_TO_LINEAR_U16;
+        let lin_to_srgb = &*LINEAR_U14_TO_SRGB;
+
+        let reference_rgb = |src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize| -> Vec<u8> {
+            let x_spans = build_area_axis_spans(sw, dw);
+            let y_spans = build_area_axis_spans(sh, dh);
+            let mut accum = vec![[0u64; 4]; dw];
+            let mut out = vec![0u8; dw * dh * 3];
+            for (dy, &ys) in y_spans.iter().enumerate() {
+                accum.fill([0; 4]);
+                for sy in ys.s0..ys.s1 {
+                    let wy = axis_span_weight(ys, sy);
+                    let row = &src[sy * sw * 3..(sy + 1) * sw * 3];
+                    for (dx, &xs) in x_spans.iter().enumerate() {
+                        let (mut r, mut g, mut b, mut wxs) = (0u64, 0u64, 0u64, 0u64);
+                        for sx in xs.s0..xs.s1 {
+                            let wx = axis_span_weight(xs, sx);
+                            let p = sx * 3;
+                            r += u64::from(srgb_to_lin[row[p] as usize]) * wx;
+                            g += u64::from(srgb_to_lin[row[p + 1] as usize]) * wx;
+                            b += u64::from(srgb_to_lin[row[p + 2] as usize]) * wx;
+                            wxs += wx;
+                        }
+                        accum[dx][0] += r * wy;
+                        accum[dx][1] += g * wy;
+                        accum[dx][2] += b * wy;
+                        accum[dx][3] += wxs * wy;
+                    }
+                }
+                for (dx, acc) in accum.iter().enumerate() {
+                    let tw = acc[3].max(1);
+                    let half = tw / 2;
+                    let p = (dy * dw + dx) * 3;
+                    out[p] = linear_u16_to_srgb((acc[0] + half) / tw, lin_to_srgb);
+                    out[p + 1] = linear_u16_to_srgb((acc[1] + half) / tw, lin_to_srgb);
+                    out[p + 2] = linear_u16_to_srgb((acc[2] + half) / tw, lin_to_srgb);
+                }
+            }
+            out
+        };
+
+        let reference_rgba_alpha =
+            |src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize| -> Vec<u8> {
+                let x_spans = build_area_axis_spans(sw, dw);
+                let y_spans = build_area_axis_spans(sh, dh);
+                let mut accum = vec![[0u64; 5]; dw];
+                let mut out = vec![0u8; dw * dh * 4];
+                for (dy, &ys) in y_spans.iter().enumerate() {
+                    accum.fill([0; 5]);
+                    for sy in ys.s0..ys.s1 {
+                        let wy = axis_span_weight(ys, sy);
+                        let row = &src[sy * sw * 4..(sy + 1) * sw * 4];
+                        for (dx, &xs) in x_spans.iter().enumerate() {
+                            let (mut r, mut g, mut b, mut a, mut wxs) =
+                                (0u64, 0u64, 0u64, 0u64, 0u64);
+                            for sx in xs.s0..xs.s1 {
+                                let wx = axis_span_weight(xs, sx);
+                                let p = sx * 4;
+                                let aw = u64::from(row[p + 3]) * wx;
+                                r += u64::from(srgb_to_lin[row[p] as usize]) * aw;
+                                g += u64::from(srgb_to_lin[row[p + 1] as usize]) * aw;
+                                b += u64::from(srgb_to_lin[row[p + 2] as usize]) * aw;
+                                a += aw;
+                                wxs += wx;
+                            }
+                            accum[dx][0] += r * wy;
+                            accum[dx][1] += g * wy;
+                            accum[dx][2] += b * wy;
+                            accum[dx][3] += a * wy;
+                            accum[dx][4] += wxs * wy;
+                        }
+                    }
+                    for (dx, acc) in accum.iter().enumerate() {
+                        let tw = acc[4].max(1);
+                        let a_sum = acc[3];
+                        let alpha = ((a_sum + tw / 2) / tw).min(255) as u8;
+                        let (r, g, b) = if a_sum > 0 {
+                            let half = a_sum / 2;
+                            (
+                                linear_u16_to_srgb((acc[0] + half) / a_sum, lin_to_srgb),
+                                linear_u16_to_srgb((acc[1] + half) / a_sum, lin_to_srgb),
+                                linear_u16_to_srgb((acc[2] + half) / a_sum, lin_to_srgb),
+                            )
+                        } else {
+                            (0, 0, 0)
+                        };
+                        let p = (dy * dw + dx) * 4;
+                        out[p] = r;
+                        out[p + 1] = g;
+                        out[p + 2] = b;
+                        out[p + 3] = alpha;
+                    }
+                }
+                out
+            };
+
+        for &(sw, sh, dw, dh) in &[
+            (13u32, 17u32, 5u32, 7u32),
+            (199, 101, 64, 31),
+            (513, 257, 128, 128),
+            (32_768, 64, 128, 16),
+        ] {
+            let mut rgb = vec![0u8; (sw * sh * 3) as usize];
+            let mut rgba_mixed = vec![0u8; (sw * sh * 4) as usize];
+            let mut rgba_opaque = vec![0u8; (sw * sh * 4) as usize];
+            for i in 0..(sw * sh) as usize {
+                let r = ((i * 73 + 19) % 256) as u8;
+                let g = ((i * 137 + 53) % 256) as u8;
+                let b = ((i * 211 + 97) % 256) as u8;
+                let a = if i % 7 == 0 {
+                    0
+                } else if i % 5 == 0 {
+                    12
+                } else {
+                    255
+                };
+                rgb[i * 3] = r;
+                rgb[i * 3 + 1] = g;
+                rgb[i * 3 + 2] = b;
+                rgba_mixed[i * 4..i * 4 + 4].copy_from_slice(&[r, g, b, a]);
+                rgba_opaque[i * 4..i * 4 + 4].copy_from_slice(&[r, g, b, 255]);
+            }
+            assert_eq!(
+                box_downsample_rgb(&rgb, sw, sh, dw, dh),
+                reference_rgb(&rgb, sw as usize, sh as usize, dw as usize, dh as usize),
+                "RGB mismatch for {sw}x{sh} -> {dw}x{dh}"
+            );
+            assert_eq!(
+                box_downsample_rgba(&rgba_mixed, sw, sh, dw, dh),
+                reference_rgba_alpha(
+                    &rgba_mixed,
+                    sw as usize,
+                    sh as usize,
+                    dw as usize,
+                    dh as usize
+                ),
+                "mixed-alpha RGBA mismatch for {sw}x{sh} -> {dw}x{dh}"
+            );
+            let fast_opaque_rgba = box_downsample_rgba(&rgba_opaque, sw, sh, dw, dh);
+            let ref_rgb = reference_rgb(&rgb, sw as usize, sh as usize, dw as usize, dh as usize);
+            for px in 0..(dw * dh) as usize {
+                assert_eq!(
+                    &fast_opaque_rgba[px * 4..px * 4 + 3],
+                    &ref_rgb[px * 3..px * 3 + 3]
+                );
+                assert_eq!(fast_opaque_rgba[px * 4 + 3], 255);
+            }
+        }
+    }
+
+    #[test]
+    fn mid_mip2_base_piggyback_matches_direct_base_and_guards_mixed_alpha_and_small_axes() {
+        // 1. Opaque 1024x1024 -> uses Mid mip 2 shortcut, matches direct Base luminance within 1 LSB.
+        let mut opaque = RgbImage::new(1024, 1024);
+        for (x, y, px) in opaque.enumerate_pixels_mut() {
+            let checker = ((x / 4 + y / 4) % 2) as u8 * 255;
+            *px = image::Rgb([checker, (x % 256) as u8, (y % 256) as u8]);
+        }
+        let dyn_opaque = DynamicImage::ImageRgb8(opaque);
+        let (mid_opt, base_via_mid) =
+            encode_mid_and_optional_base_tile_from_dynamic(&dyn_opaque, false, Some(false));
+        let direct_base = encode_base_tile_from_dynamic(&dyn_opaque, false).unwrap();
+        let base_via_mid = base_via_mid.expect("opaque >=512 piggyback base");
+        assert!(mid_opt.is_some());
+        assert!(!base_via_mid.has_alpha);
+        for c in 0..3 {
+            assert!(
+                base_via_mid.avg_rgba[c].abs_diff(direct_base.avg_rgba[c]) <= 1,
+                "channel {c} luminance mismatch: {} vs {}",
+                base_via_mid.avg_rgba[c],
+                direct_base.avg_rgba[c]
+            );
+        }
+
+        // 2. Mixed-alpha 1024x1024 with thin alpha=12 cutout (< BASE_TILE_ALPHA_CUTOFF = 13):
+        // MUST fall back to direct area resampling so alpha cutout parity is exact!
+        let mut mixed = RgbaImage::from_pixel(1024, 1024, Rgba([220, 140, 80, 255]));
+        for y in 0..16 {
+            for x in 0..16 {
+                mixed.put_pixel(x, y, Rgba([220, 140, 80, 0]));
+            }
+        }
+        let dyn_mixed = DynamicImage::ImageRgba8(mixed);
+        let (_, base_mixed_via_mid) =
+            encode_mid_and_optional_base_tile_from_dynamic(&dyn_mixed, false, Some(false));
+        let direct_mixed_base = encode_base_tile_from_dynamic(&dyn_mixed, false).unwrap();
+        let base_mixed_via_mid = base_mixed_via_mid.expect("mixed piggyback base");
+        assert_eq!(base_mixed_via_mid.has_alpha, direct_mixed_base.has_alpha);
+        assert_eq!(base_mixed_via_mid.mips, direct_mixed_base.mips);
+
+        // 3. Skinny 1024x256 (one axis < 512): MUST NOT reuse Mid mip 2 (direct Base exact).
+        let skinny = DynamicImage::ImageRgb8(RgbImage::from_fn(1024, 256, |x, y| {
+            image::Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8])
+        }));
+        let (_, base_skinny_via_mid) =
+            encode_mid_and_optional_base_tile_from_dynamic(&skinny, false, Some(false));
+        let direct_skinny_base = encode_base_tile_from_dynamic(&skinny, false).unwrap();
+        assert_eq!(base_skinny_via_mid.unwrap().mips, direct_skinny_base.mips);
+
+        // 4. 1024x1024 RGBA with a SINGLE alpha=254 texel: averaging 2x2 to 512x512
+        // rounds (254 + 255 + 255 + 255 + 2) / 4 = 255 (opaque in mip0!), so checking
+        // opacity on mip0 would falsely take the Mid mip 2 shortcut! Because opacity
+        // is checked on the ORIGINAL source, Base must take the direct path (bit-exact
+        // against `encode_base_tile_from_dynamic`) rather than Mid's linear mip 2.
+        let mut subtle_alpha = RgbaImage::from_fn(1024, 1024, |x, y| {
+            // High-frequency checkerboard so linear-light mip 2 differs from
+            // direct sRGB area box resampling, proving which path ran.
+            let v = if ((x ^ y) & 1) == 0 { 255 } else { 0 };
+            Rgba([v, 0, 255 - v, 255])
+        });
+        subtle_alpha.put_pixel(0, 0, Rgba([255, 0, 0, 254]));
+        // Confirm mip0 truly rounds to opaque (proving the trap this test guards).
+        let mip0_check = resample_to_tile_rgba(subtle_alpha.as_raw(), 1024, 1024, MID_TILE_SIDE);
+        assert_eq!(classify_surface_alpha(&mip0_check), SurfaceAlpha::Opaque);
+
+        let dyn_subtle = DynamicImage::ImageRgba8(subtle_alpha);
+        let (_, base_subtle_via_mid) =
+            encode_mid_and_optional_base_tile_from_dynamic(&dyn_subtle, false, Some(false));
+        let direct_subtle_base = encode_base_tile_from_dynamic(&dyn_subtle, false).unwrap();
+        let base_subtle_via_mid = base_subtle_via_mid.expect("subtle alpha piggyback base");
+        assert_eq!(
+            base_subtle_via_mid.mips, direct_subtle_base.mips,
+            "1024x1024 with single alpha=254 texel must NOT take opaque-only Mid mip 2 shortcut"
+        );
+
+        // 5. Cancellation between Mid and Base skips Base encode cleanly.
+        let cancel_calls = std::cell::Cell::new(0u32);
+        let (mid_c, base_c) = encode_mid_and_optional_base_tile_from_dynamic_cancellable(
+            &dyn_subtle,
+            false,
+            Some(false),
+            || {
+                let n = cancel_calls.get();
+                cancel_calls.set(n + 1);
+                // Cancel once Mid mip loop finishes (right before Base encode).
+                n >= MID_TILE_MIP_LEVELS + 3
+            },
+        );
+        assert!(mid_c.is_some());
+        assert!(
+            base_c.is_none(),
+            "cancellation between Mid and Base must skip Base encoding"
+        );
+
+        // 6. Decoded video frames (potentially pre-scaled by FFmpeg) must NEVER
+        // take the opaque-only Mid mip 2 shortcut — Base must match direct encode bit-for-bit.
+        let mut vid_rgba = vec![0u8; 512 * 512 * 4];
+        for y in 0..512u32 {
+            for x in 0..512u32 {
+                let idx = ((y * 512 + x) * 4) as usize;
+                let v = if ((x / 2 + y / 2) & 1) == 0 { 250 } else { 15 };
+                vid_rgba[idx..idx + 4].copy_from_slice(&[v, (x % 256) as u8, (y % 256) as u8, 255]);
+            }
+        }
+        let decoded_vid = DecodedImage::full(512, vid_rgba);
+        let (mid_vid, base_vid) = encode_mid_and_optional_base_tile_from_decoded(
+            &decoded_vid,
+            Some(UVec2::new(512, 512)),
+            false,
+            Some(false),
+        );
+        let direct_vid_base =
+            encode_base_tile_from_decoded(&decoded_vid, Some(UVec2::new(512, 512)), false).unwrap();
+        assert!(mid_vid.is_some());
+        assert_eq!(
+            base_vid.expect("video piggyback base").mips,
+            direct_vid_base.mips,
+            "decoded video stills must always use direct Base resampling"
+        );
+    }
+
+    #[test]
+    fn hero_mip_piggyback_captures_unpadded_opaque_and_guards_padded_and_skinny_sources() {
+        // 1. Clean unpadded 2048x2048 opaque RGB -> captures unpadded Hero mip and drops DynamicImage!
+        let big = DynamicImage::ImageRgb8(RgbImage::from_fn(2048, 2048, |x, y| {
+            image::Rgb([(x % 256) as u8, (y % 256) as u8, 128])
+        }));
+        let (_, base_opt, captured_mid, fallback_src) =
+            encode_still_billboard_surface_with_piggybacks(
+                big,
+                2048,
+                BillboardTextureFormat::Bc7,
+                Some(false),
+                true,
+            )
+            .unwrap();
+        assert!(base_opt.is_some());
+        assert!(
+            captured_mid.is_some(),
+            "unpadded 2048x2048 opaque Hero must capture intermediate mip for Mid"
+        );
+        assert!(
+            fallback_src.is_none(),
+            "full-resolution DynamicImage must be dropped once Hero mip is captured"
+        );
+        let mid_tile = encode_mid_tile_from_captured_mip(captured_mid.as_ref().unwrap(), false);
+        assert_eq!(mid_tile.source_size, UVec2::new(2048, 2048));
+
+        // 2. Non-multiple-of-4 (1026x1026) has BC7 edge padding -> MUST NOT capture padded Hero mip!
+        let padded =
+            DynamicImage::ImageRgb8(RgbImage::from_pixel(1026, 1026, image::Rgb([10, 20, 30])));
+        let (_, base_opt, captured_mid, fallback_src) =
+            encode_still_billboard_surface_with_piggybacks(
+                padded,
+                2048,
+                BillboardTextureFormat::Bc7,
+                Some(false),
+                true,
+            )
+            .unwrap();
+        assert!(base_opt.is_some());
+        assert!(
+            captured_mid.is_none(),
+            "padded BC7 surface must never feed Hero mip to Mid"
+        );
+        assert!(
+            fallback_src.is_some(),
+            "padded BC7 surface must keep original DynamicImage for Mid"
+        );
+
+        // 3. Extreme aspect ratio 4096x256 (height < 512) -> mip 1 is 2048x128 (< min(256, 512) = 256!),
+        // so MUST NOT shrink height below 256 before Mid!
+        let skinny =
+            DynamicImage::ImageRgb8(RgbImage::from_pixel(4096, 256, image::Rgb([40, 80, 120])));
+        let (_, base_opt, captured_mid, fallback_src) =
+            encode_still_billboard_surface_with_piggybacks(
+                skinny,
+                4096,
+                BillboardTextureFormat::Bc7,
+                Some(false),
+                true,
+            )
+            .unwrap();
+        assert!(base_opt.is_some());
+        assert!(
+            captured_mid.is_none(),
+            "4096x256 must not undersample height below 256 for Mid"
+        );
+        assert!(fallback_src.is_some());
     }
 }

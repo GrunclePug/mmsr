@@ -2648,6 +2648,231 @@ fn malformed_binary_offsets_fail_without_consuming_the_next_connection() {
 }
 
 #[test]
+fn cache_only_restores_existing_vectors_without_starting_indexing() {
+    let folder = tempfile::tempdir().unwrap();
+    let socket = folder.path().join("media.sock");
+    let root = folder.path().join("indexed");
+    fs::create_dir(&root).unwrap();
+    let a = file(&root, "a.png", b"a");
+    let b = file(&root, "b.png", b"b");
+    let missing = file(&root, "later.png", b"c");
+    let thumbnail = file(folder.path(), "thumb.png", b"d");
+    let indexed_digest = Arc::new(Mutex::new(hex::encode(Sha256::digest(b"b"))));
+    let daemon = Mock::start(&socket, {
+        let a = a.to_string_lossy().into_owned();
+        let b = b.to_string_lossy().into_owned();
+        let digest = Arc::clone(&indexed_digest);
+        move |request| match request["cmd"].as_str().unwrap() {
+            "hello" => hello_v2(),
+            "vectors" => indexed(vec![
+                (
+                    a.clone(),
+                    "image",
+                    "visual",
+                    None,
+                    Some([1.0, 0.0, 0.0, 0.0]),
+                ),
+                (
+                    b.clone(),
+                    "image",
+                    "visual",
+                    Some(digest.lock().unwrap().clone()),
+                    Some([0.0, 1.0, 0.0, 0.0]),
+                ),
+            ]),
+            "status" => ndjson(json!({"indexing": {"state": "idle"}})),
+            "index_folders" => ndjson(json!({"state": "idle", "indexed": 0, "remaining": 0})),
+            "embed_paths" => ephemeral(&request),
+            "embed_text" => text(&request),
+            cmd => panic!("unexpected media-index command {cmd}"),
+        }
+    });
+    let mut session = Session::start();
+    session.configure(&socket, json!({"roots": root}));
+    let primary = |id, path: &Path| item(id, path, true, RepresentationRole::Primary, "image/png");
+    let restore =
+        |session: &mut Session, id: u64, items: Vec<EnrichBatchItem>| {
+            session.send_request(id, ENRICH_BATCH, json!({
+            "enricher_id": "embeddings", "request_id": id, "items": items, "cache_only": true
+        }));
+            session.result::<EnrichBatchResult>(id)
+        };
+    let first = restore(&mut session, 3, vec![primary(1, &a), primary(3, &missing)]);
+    let second = restore(
+        &mut session,
+        4,
+        vec![
+            primary(2, &b),
+            item(
+                4,
+                &thumbnail,
+                false,
+                RepresentationRole::Thumbnail,
+                "image/png",
+            ),
+        ],
+    );
+    assert_eq!(first.results[0].state, Some(EnricherItemState::Done));
+    assert_eq!(first.results[1].state, Some(EnricherItemState::Pending));
+    assert_eq!(second.results[0].state, Some(EnricherItemState::Done));
+    for output in &second.results[1..] {
+        assert_eq!(output.state, Some(EnricherItemState::Pending));
+    }
+    assert_eq!(daemon.calls("vectors").len(), 1);
+    assert!(daemon.calls("index_folders").is_empty());
+    assert!(daemon.calls("embed_paths").is_empty());
+    let frame = session.project(5, &[1, 2, 3], json!({}), false);
+    assert_eq!(frame.points.len(), 2);
+    assert!(frame.unmapped_reasons.contains_key(&3));
+    // A regular save can populate the score query between two restore batches.
+    let score = |session: &mut Session, id, cache_only| {
+        session.send_request(
+            id,
+            ENRICH_BATCH,
+            json!({
+                "enricher_id": "embeddings", "request_id": id, "items": [primary(1, &a)],
+                "control_values": {"query": "east"}, "cache_only": cache_only
+            }),
+        );
+        session.result::<EnrichBatchResult>(id).results.remove(0)
+    };
+    assert_eq!(
+        score(&mut session, 6, true).state,
+        Some(EnricherItemState::Pending)
+    );
+    assert!(daemon.calls("embed_text").is_empty());
+    assert_eq!(score(&mut session, 7, false).scores["similarity"], 1.0);
+    assert_eq!(score(&mut session, 8, true).scores["similarity"], 1.0);
+    assert_eq!(daemon.calls("embed_text").len(), 1);
+    // A retry for an item missed on an earlier read must see newly indexed rows.
+    restore(&mut session, 9, vec![primary(3, &missing)]);
+    let reads = daemon.calls("vectors").len();
+    restore(&mut session, 10, vec![primary(3, &missing)]);
+    assert_eq!(daemon.calls("vectors").len(), reads + 1);
+    // An edit during recovery invalidates a row even when its path is unchanged.
+    let bytes = b"edited during recovery";
+    fs::write(&b, bytes).unwrap();
+    let stale = restore(&mut session, 11, vec![primary(2, &b)]);
+    assert_eq!(stale.results[0].state, Some(EnricherItemState::Pending));
+    // The viewer can become idle while the index still serves that old row.
+    let idle = session.enrich(12, &[primary(2, &b)], json!({}));
+    assert_eq!(idle.results[0].state, Some(EnricherItemState::Pending));
+    *indexed_digest.lock().unwrap() = hex::encode(Sha256::digest(bytes));
+    let edited = restore(&mut session, 13, vec![primary(2, &b)]);
+    assert_eq!(edited.results[0].state, Some(EnricherItemState::Done));
+    assert_eq!(daemon.calls("vectors").len(), reads + 4);
+    assert!(daemon.calls("index_folders").is_empty());
+    session.finish();
+}
+
+#[test]
+fn cache_only_keeps_other_roots_when_a_vector_read_fails() {
+    for disconnected in [false, true] {
+        let folder = tempfile::tempdir().unwrap();
+        let socket = folder.path().join("media.sock");
+        let roots = ["a", "b", "c"].map(|s| folder.path().join(s));
+        let items = roots
+            .iter()
+            .enumerate()
+            .map(|(i, root)| {
+                fs::create_dir(root).unwrap();
+                let path = file(root, "pic.png", b"x");
+                item(
+                    i as u64,
+                    &path,
+                    true,
+                    RepresentationRole::Primary,
+                    "image/png",
+                )
+            })
+            .collect::<Vec<_>>();
+        let daemon = Mock::start(&socket, move |req| match req["cmd"].as_str().unwrap() {
+            "hello" => hello_v2(),
+            "vectors" => {
+                let root = Path::new(req["roots"][0].as_str().unwrap());
+                if root.ends_with("b") {
+                    if disconnected {
+                        return (Value::Null, Vec::new());
+                    }
+                    return remote_error("unreadable", "unreadable root");
+                }
+                indexed(vec![(
+                    root.join("pic.png").to_string_lossy().into_owned(),
+                    "image",
+                    "visual",
+                    None,
+                    Some([1., 0., 0., 0.]),
+                )])
+            }
+            cmd => panic!("unexpected media-index command {cmd}"),
+        });
+        let mut session = Session::start();
+        session.configure(
+            &socket,
+            json!({"roots": roots.map(|r| r.display().to_string()).join("\n")}),
+        );
+        session.send_request(
+            3,
+            ENRICH_BATCH,
+            json!({
+                "enricher_id":"embeddings", "request_id":3, "items":items, "cache_only":true
+            }),
+        );
+        let result = session.result::<EnrichBatchResult>(3);
+        assert_eq!(result.results[0].state, Some(EnricherItemState::Done));
+        assert_eq!(result.results[1].state, Some(EnricherItemState::Pending));
+        assert_eq!(result.results[2].state, Some(EnricherItemState::Done));
+        assert_eq!(daemon.calls("vectors").len(), 3);
+        session.finish();
+    }
+}
+
+#[test]
+fn cache_only_finds_a_late_row_after_a_regular_save_loaded_the_root() {
+    let folder = tempfile::tempdir().unwrap();
+    let socket = folder.path().join("media.sock");
+    let saved = file(folder.path(), "save.png", b"a");
+    let old = file(folder.path(), "old.png", b"b");
+    let available = Arc::new(AtomicBool::new(false));
+    let _daemon = Mock::start(&socket, {
+        let saved = saved.display().to_string();
+        let old = old.display().to_string();
+        let available = available.clone();
+        move |req| match req["cmd"].as_str().unwrap() {
+            "hello" => hello_v2(),
+            "vectors" => {
+                let row = |path| (path, "image", "visual", None, Some([1., 0., 0., 0.]));
+                let mut rows = vec![row(saved.clone())];
+                if available.load(Ordering::Relaxed) {
+                    rows.push(row(old.clone()));
+                }
+                indexed(rows)
+            }
+            cmd => panic!("unexpected media-index command {cmd}"),
+        }
+    });
+    let mut session = Session::start();
+    session.configure(&socket, json!({"roots":folder.path(), "auto_index":"off"}));
+    let primary = |id, path: &Path| item(id, path, true, RepresentationRole::Primary, "image/png");
+    let first = session.enrich(3, &[primary(1, &saved)], json!({}));
+    assert_eq!(first.results[0].state, Some(EnricherItemState::Done));
+    for (id, state) in [
+        (4, EnricherItemState::Pending),
+        (5, EnricherItemState::Done),
+    ] {
+        session.send_request(id,ENRICH_BATCH,json!({
+            "enricher_id":"embeddings", "request_id":id, "items":[primary(2,&old)], "cache_only":true
+        }));
+        assert_eq!(
+            session.result::<EnrichBatchResult>(id).results[0].state,
+            Some(state)
+        );
+        available.store(true, Ordering::Relaxed);
+    }
+    session.finish();
+}
+
+#[test]
 fn gpu_lease_blocker_keeps_root_and_ephemeral_items_pending() {
     let folder = tempfile::tempdir().unwrap();
     let socket = folder.path().join("media.sock");

@@ -69,6 +69,24 @@ struct State {
 }
 
 impl State {
+    fn viewers_block_background_gpu(&self, now: Instant) -> bool {
+        let mut busy = false;
+        for viewer in self
+            .viewers
+            .values()
+            .filter(|viewer| viewer.detached_at.is_none())
+        {
+            if viewer.lend {
+                return false;
+            }
+            busy |= viewer.backlog != 0
+                || viewer
+                    .quiet_since
+                    .is_none_or(|since| now.saturating_duration_since(since) < GPU_QUIET);
+        }
+        busy
+    }
+
     fn new(cpu_workers: usize, probe: ResourceProbe) -> Self {
         Self {
             tasks: BTreeMap::new(),
@@ -449,6 +467,10 @@ impl Scheduler {
         self.inner.lock().unwrap().lend_epoch
     }
 
+    pub(crate) fn viewers_block_background_gpu(&self, now: Instant) -> bool {
+        self.inner.lock().unwrap().viewers_block_background_gpu(now)
+    }
+
     pub(crate) fn gpu_lending(&self) -> (bool, u64) {
         let state = self.inner.lock().unwrap();
         let lent = state
@@ -739,21 +761,14 @@ impl Scheduler {
             {
                 return Some("Paused by scheduler");
             }
-            let connected: Vec<&Viewer> = state
-                .viewers
-                .values()
-                .filter(|viewer| viewer.detached_at.is_none())
-                .collect();
-            let lent = connected.iter().any(|viewer| viewer.lend);
-            let idle = connected.iter().all(|viewer| {
-                viewer.quiet_since.is_some_and(|since| {
-                    viewer.backlog == 0 && now.saturating_duration_since(since) >= GPU_QUIET
-                })
-            });
             let subsumed = state
                 .resources
                 .has_active_lease_for_task(&key.1, task.plugin_id.as_deref());
-            if !(idle || lent || task.run_now || task.bypass_idle || subsumed) {
+            if !task.run_now
+                && !task.bypass_idle
+                && !subsumed
+                && state.viewers_block_background_gpu(now)
+            {
                 return Some("Viewer busy");
             }
             if subsumed {

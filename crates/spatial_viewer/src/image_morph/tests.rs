@@ -499,6 +499,14 @@ fn app_with_plugin(folder: &Folder) -> (App, ModuleKey) {
         .insert_resource(BillboardFacingSettings {
             axis: BillboardFacingAxis::All,
         })
+        .insert_resource({
+            let loading = ImageLoadingState::new(points.clone(), 1 << 30, 1, 0);
+            let mut tiers = BillboardTierStore::default();
+            tiers.rebuild_for_points(&points, loading.any_scored(), |point| {
+                loading.point_texture_bytes(point)
+            });
+            tiers
+        })
         .insert_resource(ImageLoadingState::new(points, 1 << 30, 1, 0))
         .insert_resource(scene)
         .add_plugins(ViewerPluginsPlugin::headless_sync());
@@ -724,6 +732,14 @@ fn loader_places(app: &App) -> HashMap<usize, Vec3> {
     catalog_places(app)
         .into_keys()
         .map(|image_id| (image_id, loading.place_of(image_id).unwrap()))
+        .collect()
+}
+
+fn tier_places(app: &App) -> HashMap<usize, Vec3> {
+    let tiers = app.world().resource::<BillboardTierStore>();
+    catalog_places(app)
+        .into_keys()
+        .map(|image_id| (image_id, tiers.position_of(image_id).unwrap()))
         .collect()
 }
 
@@ -1034,4 +1050,82 @@ fn the_layout_comes_back_when_the_plugin_goes_away() {
     }
     let morph = app.world().resource::<ImageMorph>();
     assert!(!morph.is_offered() && !morph.is_displacing());
+}
+
+#[test]
+fn landed_morph_updates_tier_store_positions_and_metadata_patch_preserves_them() {
+    let folder = Folder(std::env::temp_dir().join(format!("morph_tiers_{}", std::process::id())));
+    let (mut app, key) = app_with_plugin(&folder);
+    let homes = catalog_places(&app);
+    assert_eq!(tier_places(&app), homes);
+
+    start_with_last_item(&mut app, &key);
+    update_until(&mut app, "a finished morph", |morph| {
+        morph.activity() == MorphActivity::Holding && !morph.is_moving()
+    });
+
+    let shown = shown_places(&app);
+    assert_ne!(shown, homes);
+    assert_eq!(loader_places(&app), shown);
+    assert_eq!(
+        tier_places(&app),
+        shown,
+        "landing a morph must sync BillboardTierStore positions to match displayed positions"
+    );
+
+    // A metadata patch during a settled morph receives the home layout point from
+    // `ExplorerScene::image_points` and must preserve the morphed displayed position
+    // in BOTH `ImageLoadingState` and `BillboardTierStore`.
+    let prev = app.world().resource::<ExplorerScene>().image_points[11].clone();
+    assert_eq!(prev.position, homes[&prev.image_id]);
+    let next = BillboardPoint {
+        score: Some(0.95),
+        coordinate_labels: [Some("patched".into()), None, None],
+        ..prev.clone()
+    };
+    {
+        let world = app.world_mut();
+        let mut queue = bevy::ecs::world::CommandQueue::default();
+        let mut loading = world.remove_resource::<ImageLoadingState>().unwrap();
+        let mut cloud = crate::point_cloud::PointCloud::default();
+        let mut images = world.remove_resource::<Assets<Image>>().unwrap();
+        let mut materials = world.remove_resource::<Assets<StandardMaterial>>().unwrap();
+        let mut tiers = world.remove_resource::<BillboardTierStore>().unwrap();
+        {
+            let mut commands = Commands::new(&mut queue, world);
+            let _ = crate::catalog_load::patch_billboard_point_stores(
+                &mut commands,
+                &prev,
+                &next,
+                &mut loading,
+                &mut cloud,
+                &mut images,
+                &mut materials,
+                None,
+                None,
+                None,
+                None,
+                None,
+                true,
+                &mut tiers,
+            );
+        }
+        queue.apply(world);
+        world.insert_resource(loading);
+        world.insert_resource(images);
+        world.insert_resource(materials);
+        world.insert_resource(tiers);
+    }
+    assert_eq!(loader_places(&app), shown);
+    assert_eq!(
+        tier_places(&app),
+        shown,
+        "metadata patch during a settled morph must preserve displayed positions in BillboardTierStore"
+    );
+
+    // Restoring layout must return `BillboardTierStore` positions back to home.
+    click(&mut app, &key, RESTORE_BUTTON);
+    update_until(&mut app, "the layout", |morph| !morph.is_displacing());
+    assert_eq!(loader_places(&app), homes);
+    assert_eq!(tier_places(&app), homes);
 }

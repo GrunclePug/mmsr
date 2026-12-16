@@ -128,8 +128,12 @@ pub fn handle_score_buttons(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn update_score_hud(
     hud: Res<ScoreHudState>,
+    changed_interactions: Query<(), (With<ViewerUiButton>, Changed<Interaction>)>,
+    added_buttons: Query<(), Added<ViewerUiButton>>,
+    mut buttons_initialized: Local<bool>,
     mut panels: Query<&mut Node, (With<ScoreHud>, Without<ScoreHudNavigation>)>,
     mut navigations: Query<&mut Node, (With<ScoreHudNavigation>, Without<ScoreHud>)>,
     mut texts: UiTextQuery,
@@ -137,27 +141,35 @@ pub fn update_score_hud(
 ) {
     if hud.is_changed() {
         for mut node in &mut panels {
-            node.display = hud.display();
+            crate::set_field(&mut node, |node| &mut node.display, hud.display());
         }
         for mut node in &mut navigations {
-            node.display = hud.navigation_display();
+            crate::set_field(
+                &mut node,
+                |node| &mut node.display,
+                hud.navigation_display(),
+            );
         }
         if hud.display() != Display::None {
             for (mut text, kind) in &mut texts {
                 match kind {
                     ViewerUiText::ScoreLabel => {
                         let label = hud.label.as_deref().unwrap_or("Scored matches");
-                        if **text != label {
-                            text.0 = label.to_owned();
-                        }
+                        crate::set_text_if_neq(&mut text, label);
                     }
-                    ViewerUiText::ScoreCounter => text.0 = hud.counter(),
+                    ViewerUiText::ScoreCounter => crate::set_text_if_neq(&mut text, hud.counter()),
                     _ => {}
                 }
             }
         }
     }
-    if hud.navigation_display() != Display::None {
+    if hud.navigation_display() != Display::None
+        && (!*buttons_initialized
+            || hud.is_changed()
+            || !changed_interactions.is_empty()
+            || !added_buttons.is_empty())
+    {
+        *buttons_initialized = true;
         for (button, interaction, color) in &mut buttons {
             if matches!(button, ViewerUiButton::NavigateScores(_)) {
                 if hud.match_count == 0 {

@@ -178,7 +178,8 @@ impl Plugin for DiscoverPanelPlugin {
                 )
                     .chain()
                     .after(handle_shell_input)
-                    .after(preview::handle_input),
+                    .after(preview::handle_input)
+                    .before(crate::hover_tip::update_hover_tip),
             );
     }
 }
@@ -449,10 +450,11 @@ pub fn display(
         return;
     }
     let available = panel.available();
-    for (mut node, mut key, button) in &mut keys {
+    for (mut node, key, button) in &mut keys {
         if matches!(button, ViewerUiButton::Discover(Action::Open)) {
-            key.disabled = !available;
-            node.display = display_if(available);
+            key.map_unchanged(|key| &mut key.disabled)
+                .set_if_neq(!available);
+            crate::set_field(&mut node, |node| &mut node.display, display_if(available));
         }
     }
     let count = panel.effective_pending_count();
@@ -462,9 +464,7 @@ pub fn display(
         "Discover images\u{2026}".into()
     };
     for mut label in &mut labels {
-        if **label != text {
-            **label = text.clone();
-        }
+        crate::set_text_if_neq(&mut label, &text);
     }
 }
 
@@ -692,28 +692,28 @@ fn sync_shell_header(
         DiscoveryWorkspace::Review => 2,
         DiscoveryWorkspace::Target => 1,
     };
-    for mut seg in &mut header_q.p0() {
-        seg.selected = sel_seg;
+    for seg in &mut header_q.p0() {
+        seg.map_unchanged(|seg| &mut seg.selected)
+            .set_if_neq(sel_seg);
     }
     for (seg, mut node) in &mut header_q.p1() {
-        if seg.0 == DiscoveryWorkspace::Target {
-            node.display = display_if(show_target);
+        let display = if seg.0 == DiscoveryWorkspace::Target {
+            display_if(show_target)
         } else {
-            node.display = Display::Flex;
-        }
+            Display::Flex
+        };
+        crate::set_field(&mut node, |node| &mut node.display, display);
     }
 
     let pending = panel.effective_pending_count();
     for (mut node, mut text) in &mut header_q.p2() {
-        node.display = display_if(pending > 0);
+        crate::set_field(&mut node, |node| &mut node.display, display_if(pending > 0));
         let s = if pending > 0 {
             pending.to_string()
         } else {
             String::new()
         };
-        if text.0 != s {
-            text.0 = s;
-        }
+        crate::set_text_if_neq(&mut text, s);
     }
 
     let job_info = panel.pools.job.as_ref().map(|j| {
@@ -737,18 +737,20 @@ fn sync_shell_header(
         )
     });
     for mut n in &mut header_q.p3() {
-        n.display = display_if(job_info.is_some());
+        crate::set_field(
+            &mut n,
+            |node| &mut node.display,
+            display_if(job_info.is_some()),
+        );
     }
     if let Some((tone, lit, anim, label)) = job_info {
         for (mut lamp, mut la) in &mut header_q.p4() {
-            lamp.tone = tone;
-            lamp.lit = lit;
-            *la = anim;
+            let next_lamp = StatusLamp { tone, lit };
+            lamp.set_if_neq(next_lamp);
+            la.set_if_neq(anim);
         }
         for mut t in &mut header_q.p5() {
-            if t.0 != label {
-                t.0 = label.clone();
-            }
+            crate::set_text_if_neq(&mut t, &label);
         }
     }
 }

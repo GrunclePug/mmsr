@@ -7,6 +7,8 @@ use bevy::prelude::*;
 use bevy::ui::RelativeCursorPosition;
 use bevy::window::PrimaryWindow;
 
+use crate::{PauseMenuState, UiInputCapture};
+
 pub(crate) const WHEEL_LINE_PIXELS: f32 = 28.0;
 
 /// The top-right pill column, kept above the axis gizmo.
@@ -82,6 +84,15 @@ pub(crate) fn hud_dock_rect(window_size: Vec2) -> Rect {
     Rect::new(left, bottom - height, left + width, bottom)
 }
 
+/// Check both the current menu state and the snapshot taken before menu
+/// buttons ran, so the HUD ignores input on opening and closing frames.
+pub(crate) fn pause_menu_captures_input(
+    menu: Option<&PauseMenuState>,
+    capture: Option<&UiInputCapture>,
+) -> bool {
+    menu.is_some_and(|menu| menu.paused) || capture.is_some_and(|capture| capture.menu_open)
+}
+
 /// Caps the top-right column's height above the gizmo for the current
 /// window, and scrolls it with the wheel while the pointer is over it, so an
 /// expanded pill neither covers the gizmo nor gets cut off.
@@ -92,6 +103,8 @@ pub(crate) fn hud_dock_rect(window_size: Vec2) -> Rect {
 pub fn fit_hud_right_column(
     windows: Query<&Window, With<PrimaryWindow>>,
     mut wheel: MessageReader<MouseWheel>,
+    menu: Option<Res<PauseMenuState>>,
+    capture: Option<Res<UiInputCapture>>,
     canvases: Query<(&Interaction, &crate::plugin_surfaces::PluginPixelCanvas)>,
     mut columns: Query<
         (
@@ -124,7 +137,8 @@ pub fn fit_hud_right_column(
     let over_interactive_canvas = canvases
         .iter()
         .any(|(interaction, canvas)| canvas.interactive && *interaction != Interaction::None);
-    let delta = if cursor.cursor_over() && !over_interactive_canvas {
+    let paused = pause_menu_captures_input(menu.as_deref(), capture.as_deref());
+    let delta = if !paused && cursor.cursor_over() && !over_interactive_canvas {
         pixels
     } else {
         0.0
@@ -218,6 +232,40 @@ mod tests {
         wheel_down(&mut app, 3.0);
         app.update();
         assert_eq!(app.world().get::<ScrollPosition>(column).unwrap().y, 0.0);
+    }
+
+    #[test]
+    fn pause_owns_the_wheel_through_the_frame_the_menu_closes() {
+        let (mut app, column) = column_app(true);
+        let offset = |app: &App| app.world().get::<ScrollPosition>(column).unwrap().y;
+        app.init_resource::<PauseMenuState>()
+            .init_resource::<UiInputCapture>();
+        app.world_mut().resource_mut::<PauseMenuState>().paused = true;
+        wheel_down(&mut app, 3.0);
+        app.update();
+        assert_eq!(offset(&app), 0.0);
+        assert_eq!(
+            app.world().get::<Node>(column).unwrap().max_height,
+            Val::Px(350.0)
+        );
+
+        app.world_mut().resource_mut::<PauseMenuState>().resume();
+        app.world_mut().resource_mut::<UiInputCapture>().menu_open = true;
+        wheel_down(&mut app, 3.0);
+        app.update();
+        assert_eq!(offset(&app), 0.0);
+
+        app.world_mut().resource_mut::<UiInputCapture>().menu_open = false;
+        app.update();
+        assert_eq!(offset(&app), 0.0);
+
+        wheel_down(&mut app, 1.0);
+        app.update();
+        assert_eq!(offset(&app), WHEEL_LINE_PIXELS);
+
+        app.world_mut().resource_mut::<PauseMenuState>().paused = true;
+        app.update();
+        assert_eq!(offset(&app), WHEEL_LINE_PIXELS);
     }
 
     #[test]

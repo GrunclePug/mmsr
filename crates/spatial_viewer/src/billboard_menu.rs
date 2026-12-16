@@ -1544,6 +1544,8 @@ mod tests {
         };
         let mut atlas = crate::base_atlas::BaseBillboardAtlas::default();
         let mut bridge = crate::base_atlas::BaseAtlasRenderBridge::default();
+        let mut tiers = crate::tier_classifier::BillboardTierStore::default();
+        tiers.rebuild_for_points(std::slice::from_ref(&point), false, |_| 4 * 1024 * 1024);
         let mut meshes = Assets::<Mesh>::default();
         let images = Assets::<Image>::default();
         let buffers = Assets::<bevy::render::storage::ShaderStorageBuffer>::default();
@@ -1561,6 +1563,7 @@ mod tests {
                 4.0,
                 64 * 1024 * 1024,
                 false,
+                &mut tiers,
             );
         }
         let img = image::RgbaImage::from_pixel(16, 16, image::Rgba([200, 100, 50, 255]));
@@ -1571,7 +1574,7 @@ mod tests {
             UVec2::splat(512),
             true,
         );
-        atlas.install_tile(7, tile, &mut bridge, None, Vec3::ZERO);
+        atlas.install_tile(7, tile, &mut bridge, None, Vec3::ZERO, &mut tiers);
 
         let mut menu = ContextMenu::<BillboardMenuCommand>::default();
         menu.open(

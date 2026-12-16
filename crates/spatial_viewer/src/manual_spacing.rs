@@ -74,7 +74,6 @@ use spatial_viewer_ui::{
 
 use crate::axis_gizmo::cursor_over_axis_gizmo;
 use crate::base_atlas::{combine_billboard_hit, BaseAtlasChunkEntity, BaseBillboardAtlas};
-use crate::base_tile_loader::BaseTileLoader;
 use crate::catalog_load::CatalogLoadTask;
 use crate::folder_labels::{FolderHandleHit, FolderHandleKind, FolderHandles};
 use crate::folders::{
@@ -86,6 +85,7 @@ use crate::image_loading::{
 };
 use crate::image_morph::ImageMorph;
 use crate::point_cloud::{PointCloud, ViewBounds};
+use crate::tier_classifier::BillboardTierStore;
 use crate::video_controls::{ray_plane_hit, ray_rect_hit};
 use crate::video_strip::{nearest_strip_hit, VideoStripHitQuery};
 use crate::{cursor_to_render_target_position, ExplorerScene, FlyCamera, SceneRenderTarget};
@@ -750,7 +750,7 @@ pub struct SelectionDragStores<'w> {
     morph: Res<'w, ImageMorph>,
     simulation: Option<Res<'w, crate::scenery::Simulation>>,
     base_atlas: Option<ResMut<'w, BaseBillboardAtlas>>,
-    base_loader: Option<ResMut<'w, BaseTileLoader>>,
+    tiers: ResMut<'w, BillboardTierStore>,
     control_panel: Option<Res<'w, ControlPanelState>>,
     view_bounds: Option<Res<'w, ViewBounds>>,
 }
@@ -892,22 +892,28 @@ pub fn handle_selection_and_drag(
         if selection.press.is_some() {
             selection.press = None;
         }
-        selection_box.rect = None;
+        if selection_box.rect.is_some() {
+            selection_box.rect = None;
+        }
         return;
     }
 
-    // Release first: a click settles the selection (see `ClickRelease`),
-    // a finished free drag optionally snaps the dropped items to the
-    // layout grid, and any move publishes the new positions to the
-    // teleport targets. An axis drag already stepped on the grid live.
+    // Fast path when idle: avoid mutably dereferencing `SelectionState` on
+    // every frame when Select is not held and no press is active.
     if !input.pressed(Action::Select) {
-        if selection.press.is_some() {
-            let press = selection.press.take().unwrap();
+        if selection.press.is_none() {
+            mouse_motion.clear();
+            return;
+        }
+        let selection = &mut *selection;
+        if let Some(press) = selection.press.take() {
             if let PressKind::Box {
                 extend, dragging, ..
             } = press.kind
             {
-                selection_box.rect = None;
+                if selection_box.rect.is_some() {
+                    selection_box.rect = None;
+                }
                 if !dragging {
                     selection.press_empty(extend);
                 }
@@ -987,6 +993,8 @@ pub fn handle_selection_and_drag(
         mouse_motion.clear();
         return;
     }
+
+    let selection = &mut *selection;
 
     if input.just_pressed(Action::Select) {
         mouse_motion.clear();
@@ -1193,13 +1201,7 @@ pub fn handle_selection_and_drag(
             .read()
             .map(|motion| motion.delta.length())
             .sum();
-        box_select(
-            &mut selection,
-            motion,
-            &stores,
-            &queries,
-            &mut selection_box,
-        );
+        box_select(selection, motion, &stores, &queries, &mut selection_box);
         return;
     }
     if selection.is_held_by(&stores.morph)
@@ -1676,9 +1678,7 @@ fn move_point(
     if let Some(atlas) = stores.base_atlas.as_deref_mut() {
         atlas.set_position(image_id, position, base_chunk_aabbs);
     }
-    if let Some(loader) = stores.base_loader.as_deref_mut() {
-        loader.update_pending_position(image_id, position);
-    }
+    stores.tiers.set_position(image_id, position);
     if let Some(point_index) = stores.index.get(image_id) {
         if let Some(point) = stores.scene.image_points.get_mut(point_index) {
             if point.image_id == image_id {
@@ -2589,6 +2589,7 @@ mod tests {
             .init_resource::<CatalogLoadTask>()
             .init_resource::<FolderViewState>()
             .init_resource::<ImageMorph>()
+            .init_resource::<BillboardTierStore>()
             .add_systems(Update, handle_selection_and_drag);
         app.world_mut().spawn((
             FlyCamera {

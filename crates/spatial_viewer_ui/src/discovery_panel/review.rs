@@ -38,6 +38,7 @@ use crate::{display_if, PauseMenuState, PauseScreen, ViewerUiButton};
 
 const TILE_GAP_PX: f32 = 8.0;
 const GRID_PAD_PX: f32 = 10.0;
+const TOOLBAR_GROUP_GAP_PX: f32 = 8.0;
 const CAPTION_H_UNTARGETED: f32 = 24.0;
 const CAPTION_H_TARGETED: f32 = 38.0;
 const DISCARD_ARM_SECS: f64 = 3.5;
@@ -318,11 +319,13 @@ pub(crate) fn spawn(body: &mut ChildSpawnerCommands) {
             });
 
             // Sort (targeted only).
+            // Each label sits closer to its own control than to the previous group.
             bar.spawn((
                 Text::new("Sort"),
                 MenuText::new(TextRole::Control, MenuInk::SECONDARY),
                 Node {
                     flex_shrink: 0.0,
+                    margin: UiRect::left(Val::Px(TOOLBAR_GROUP_GAP_PX)),
                     ..default()
                 },
                 ReviewSortLabel,
@@ -330,7 +333,7 @@ pub(crate) fn spawn(body: &mut ChildSpawnerCommands) {
             let sort_track = spawn_segmented(
                 bar,
                 &["Best match", "Newest"],
-                HudAccent::Search,
+                HudAccent::Hardware,
                 ReviewSortSegment,
             );
             bar.commands().entity(sort_track).insert(ReviewSortTrack);
@@ -340,6 +343,7 @@ pub(crate) fn spawn(body: &mut ChildSpawnerCommands) {
                 align_items: AlignItems::Center,
                 column_gap: Val::Px(8.0),
                 flex_shrink: 0.0,
+                margin: UiRect::left(Val::Px(TOOLBAR_GROUP_GAP_PX)),
                 ..default()
             })
             .with_children(|dup| {
@@ -371,6 +375,7 @@ pub(crate) fn spawn(body: &mut ChildSpawnerCommands) {
                 MenuText::new(TextRole::Control, MenuInk::SECONDARY),
                 Node {
                     flex_shrink: 0.0,
+                    margin: UiRect::left(Val::Px(TOOLBAR_GROUP_GAP_PX)),
                     ..default()
                 },
                 ReviewSizeLabel,
@@ -628,7 +633,7 @@ fn spawn_pooled_tile(parent: &mut ChildSpawnerCommands, row: usize, col: usize) 
                             },
                             Chassis::floating().with_radius(999.0),
                             floating_drop_shadow(),
-                            HoverTip::new("Preview (I)"),
+                            HoverTip::default(),
                             ReviewTilePreviewButton(row, col),
                         ))
                         .with_child((
@@ -650,7 +655,7 @@ fn spawn_pooled_tile(parent: &mut ChildSpawnerCommands, row: usize, col: usize) 
                             },
                             Chassis::floating().with_radius(999.0),
                             floating_drop_shadow(),
-                            HoverTip::new("Open in default app (O)"),
+                            HoverTip::default(),
                             ReviewTileOpenButton(row, col),
                         ))
                         .with_child((
@@ -955,7 +960,7 @@ pub(crate) fn spawn_footer(foot: &mut ChildSpawnerCommands) {
         row.spawn((
             Node {
                 align_items: AlignItems::Center,
-                column_gap: Val::Px(2.0),
+                column_gap: Val::Px(6.0),
                 flex_shrink: 0.0,
                 ..default()
             },
@@ -964,7 +969,7 @@ pub(crate) fn spawn_footer(foot: &mut ChildSpawnerCommands) {
         .with_children(|grp| {
             spawn_key(
                 grp,
-                HudKey::flat(),
+                HudKey::raised(),
                 Node {
                     height: Val::Px(SMALL_KEY_HEIGHT),
                     padding: UiRect::horizontal(Val::Px(8.0)),
@@ -978,7 +983,7 @@ pub(crate) fn spawn_footer(foot: &mut ChildSpawnerCommands) {
             );
             spawn_key(
                 grp,
-                HudKey::flat(),
+                HudKey::raised(),
                 Node {
                     height: Val::Px(SMALL_KEY_HEIGHT),
                     padding: UiRect::horizontal(Val::Px(8.0)),
@@ -992,10 +997,10 @@ pub(crate) fn spawn_footer(foot: &mut ChildSpawnerCommands) {
             );
         });
 
-        // Discard all (flat key; arms for 3.5 s in hardware accent).
+        // Discard all (raised key; arms for 3.5 s in hardware accent).
         spawn_key(
             row,
-            HudKey::flat(),
+            HudKey::raised(),
             Node {
                 height: Val::Px(SMALL_KEY_HEIGHT),
                 padding: UiRect::horizontal(Val::Px(10.0)),
@@ -1534,13 +1539,25 @@ pub(crate) fn sync_toolbar(
         Query<&mut Node, With<ReviewSizeLabel>>,
         Query<(&mut Node, &mut HudSegmented), With<ReviewSizeTrack>>,
     )>,
+    mut initialized: Local<bool>,
+    mut was_shown: Local<bool>,
 ) {
     let show_ws = pause.discovering() && panel.workspace == DiscoveryWorkspace::Review;
-    for mut node in &mut tb_q.p0() {
-        node.display = display_if(show_ws);
-    }
     if !show_ws {
+        let needs_hide = !*initialized || *was_shown;
+        *initialized = true;
+        *was_shown = false;
+        if needs_hide {
+            for mut node in &mut tb_q.p0() {
+                crate::set_field(&mut node, |node| &mut node.display, Display::None);
+            }
+        }
         return;
+    }
+    *initialized = true;
+    *was_shown = true;
+    for mut node in &mut tb_q.p0() {
+        crate::set_field(&mut node, |node| &mut node.display, Display::Flex);
     }
 
     let compact = panel.compact;
@@ -1584,7 +1601,8 @@ pub(crate) fn sync_grid_layout(
     pause: Res<PauseMenuState>,
     mut pool_meta: ResMut<ReviewGridPoolMeta>,
     grid_wrap_q: Query<(&ComputedNode, &TileGrid), With<ReviewGridViewport>>,
-    scroll_q: Query<(&MenuScrollBody, &ScrollPosition, &ComputedNode)>,
+    scroll_q: Query<(&ScrollPosition, &ComputedNode), With<MenuScrollBody>>,
+    parents: Query<&ChildOf>,
     rows_host_q: Query<(Entity, Option<&Children>), With<ReviewGridRowsHost>>,
     mut grid_q: ParamSet<(
         Query<&mut Node, With<ReviewGridTopSpacer>>,
@@ -1596,6 +1614,9 @@ pub(crate) fn sync_grid_layout(
     if !pause.discovering() || panel.workspace != DiscoveryWorkspace::Review {
         return;
     }
+    let Ok((host, children)) = rows_host_q.single() else {
+        return;
+    };
     let compact = panel.compact;
     let sem = panel.semantic_active();
 
@@ -1625,16 +1646,19 @@ pub(crate) fn sync_grid_layout(
         avail_w = (s.x - 2.0 * GRID_PAD_PX - 10.0).max(132.0);
         view_h = (s.y - 2.0 * GRID_PAD_PX).max(160.0);
     }
-    for (body, scroll, computed) in &scroll_q {
-        if body.0 == PauseScreen::Discover && computed.size().x > 250.0 {
-            scroll_y = scroll.y;
-            let s = computed.size() * computed.inverse_scale_factor();
-            if s.x > 132.0 {
-                avail_w = s.x;
-            }
-            if s.y > 100.0 {
-                view_h = s.y;
-            }
+    // The preview rail scrolls independently above the still-visible grid.
+    // Only the viewport containing these rows determines their virtual window.
+    if let Some((scroll, computed)) = parents
+        .iter_ancestors(host)
+        .find_map(|entity| scroll_q.get(entity).ok())
+    {
+        scroll_y = scroll.y;
+        let s = computed.size() * computed.inverse_scale_factor();
+        if s.x > 132.0 {
+            avail_w = s.x;
+        }
+        if s.y > 100.0 {
+            view_h = s.y;
         }
     }
     panel.review.grid_width = avail_w;
@@ -1693,21 +1717,19 @@ pub(crate) fn sync_grid_layout(
         .required_pool_rows(view_h, layout.row_height)
         .max(vwin.materialized_rows())
         .clamp(1, 32);
-    if let Ok((host, children)) = rows_host_q.single() {
-        if pool_meta.columns != layout.columns || pool_meta.pool_rows < req_rows {
-            if let Some(children) = children {
-                for child in children.iter() {
-                    commands.entity(child).despawn();
-                }
+    if pool_meta.columns != layout.columns || pool_meta.pool_rows < req_rows {
+        if let Some(children) = children {
+            for child in children.iter() {
+                commands.entity(child).despawn();
             }
-            pool_meta.columns = layout.columns;
-            pool_meta.pool_rows = req_rows;
-            commands.entity(host).with_children(|parent| {
-                for r in 0..req_rows {
-                    spawn_pooled_row(parent, r, layout.columns);
-                }
-            });
         }
+        pool_meta.columns = layout.columns;
+        pool_meta.pool_rows = req_rows;
+        commands.entity(host).with_children(|parent| {
+            for r in 0..req_rows {
+                spawn_pooled_row(parent, r, layout.columns);
+            }
+        });
     }
     pool_meta.cell_width = layout.cell_width;
     pool_meta.show_empty = show_empty;
@@ -1910,6 +1932,9 @@ pub(crate) fn sync_tiles_a(
 
     let mut needed_thumbs: Vec<(String, u32)> = Vec::new();
     let mut slot_hovered: Vec<(usize, usize, bool, bool)> = Vec::new();
+    // Keep the focused digest for return to the grid. Its tooltip is drawn
+    // above the whole window, so covered tiles must relinquish UI focus.
+    let grid_active = !panel.preview_open();
 
     for (mut slot, mut node, mut border, mut focus, mut tip, interaction) in &mut tile_a.p1() {
         if skeleton_for_slot(slot.row, slot.col) {
@@ -1924,8 +1949,10 @@ pub(crate) fn sync_tiles_a(
             slot.digest = item.digest.clone();
             slot.bucket = bucket;
             let selected = panel.review.selected.contains(&item.digest);
-            let focused = panel.review.focused_digest.as_deref() == Some(item.digest.as_str());
-            let hovered = *interaction != Interaction::None || sub_btn_hovered(slot.row, slot.col);
+            let focused =
+                grid_active && panel.review.focused_digest.as_deref() == Some(item.digest.as_str());
+            let hovered = grid_active
+                && (*interaction != Interaction::None || sub_btn_hovered(slot.row, slot.col));
             slot_hovered.push((slot.row, slot.col, hovered, focused));
             focus.active = focused;
             if selected {
@@ -1935,14 +1962,18 @@ pub(crate) fn sync_tiles_a(
                 node.border = UiRect::all(Val::Px(1.0));
                 *border = BorderColor::all(if hovered { hover_border } else { subtle_border });
             }
-            let (_, full_dims) = format_tile_dims(
-                item.width,
-                item.height,
-                &item.format,
-                item.bytes,
-                cell_width,
-            );
-            tip.0 = full_dims;
+            if grid_active {
+                tip.0 = format_tile_dims(
+                    item.width,
+                    item.height,
+                    &item.format,
+                    item.bytes,
+                    cell_width,
+                )
+                .1;
+            } else {
+                tip.0.clear();
+            }
         } else {
             node.display = Display::None;
             slot.digest.clear();
@@ -2081,6 +2112,10 @@ pub(crate) fn sync_tiles_b(
     pause: Res<PauseMenuState>,
     theme: Res<HudTheme>,
     pool_meta: Res<ReviewGridPoolMeta>,
+    mut action_tips: Query<
+        (&mut HoverTip, Has<ReviewTilePreviewButton>),
+        Or<(With<ReviewTilePreviewButton>, With<ReviewTileOpenButton>)>,
+    >,
     mut tile_b: ParamSet<(
         Query<(&ReviewTilePillLamp, &mut StatusLamp)>,
         Query<(&ReviewTilePillText, &mut Text)>,
@@ -2095,6 +2130,19 @@ pub(crate) fn sync_tiles_b(
         return;
     }
 
+    // The hidden row's children keep their old hit boxes until the next layout.
+    for (mut tip, preview) in &mut action_tips {
+        if panel.preview_open() {
+            tip.0.clear();
+        } else if tip.0.is_empty() {
+            tip.0.push_str(if preview {
+                "Preview (I)"
+            } else {
+                "Open in default app (O)"
+            });
+        }
+    }
+
     let sem = panel.semantic_active();
     let visible = panel.review.visible_indices(sem);
     let show_empty = pool_meta.show_empty;
@@ -2103,7 +2151,8 @@ pub(crate) fn sync_tiles_b(
     let cell_width = pool_meta.cell_width.max(120.0);
     let pool_rows = pool_meta.pool_rows.max(1);
     let cols = pool_meta.columns.max(1);
-    let sel_wash = ui_color(theme.search.domain.surface_tint);
+    // The check's gold, not the orange-brown tint of the Save action.
+    let sel_wash = ui_color(theme.search.highlight.with_alpha(0.07));
     let current_scope = panel.review.scope.clone();
     let failed_map = &panel.review.failed_digests;
 
@@ -2268,7 +2317,7 @@ fn footer_shedding(
     (picker_w, show_sel_keys, show_save_to, cta_w, discard_label)
 }
 
-#[allow(clippy::type_complexity)]
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub(crate) fn sync_footer_dest(
     panel: Res<Panel>,
     pause: Res<PauseMenuState>,
@@ -2286,13 +2335,25 @@ pub(crate) fn sync_footer_dest(
         Query<(&mut Node, &mut HoverTip), With<ReviewDestSingleRow>>,
         Query<&mut Text, With<ReviewDestSingleLabel>>,
     )>,
+    mut initialized: Local<bool>,
+    mut was_shown: Local<bool>,
 ) {
     let show_ws = pause.discovering() && panel.workspace == DiscoveryWorkspace::Review;
-    for mut node in &mut dest_q.p0() {
-        node.display = display_if(show_ws);
-    }
     if !show_ws {
+        let needs_hide = !*initialized || *was_shown;
+        *initialized = true;
+        *was_shown = false;
+        if needs_hide {
+            for mut node in &mut dest_q.p0() {
+                crate::set_field(&mut node, |node| &mut node.display, Display::None);
+            }
+        }
         return;
+    }
+    *initialized = true;
+    *was_shown = true;
+    for mut node in &mut dest_q.p0() {
+        crate::set_field(&mut node, |node| &mut node.display, Display::Flex);
     }
 
     let dests = &panel.pools.destinations;

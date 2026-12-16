@@ -137,16 +137,23 @@ pub fn update_distance_legend(
     let enabled = settings.show_distance_indicator;
     for (mut text, mut node) in &mut readout {
         if settings.is_changed() || legend.is_changed() || text.is_added() {
-            node.display = crate::display_if(enabled);
+            crate::set_field(
+                &mut node,
+                |node| &mut node.display,
+                crate::display_if(enabled),
+            );
             if enabled {
-                text.0 = legend.readout();
+                crate::set_text_if_neq(&mut text, legend.readout());
             }
         }
     }
     for mut node in &mut ramp {
         if settings.is_changed() || legend.is_changed() || node.is_added() {
-            node.display =
-                crate::display_if(enabled && matches!(legend.scale, DistanceScale::Range { .. }));
+            crate::set_field(
+                &mut node,
+                |node| &mut node.display,
+                crate::display_if(enabled && matches!(legend.scale, DistanceScale::Range { .. })),
+            );
         }
     }
 }

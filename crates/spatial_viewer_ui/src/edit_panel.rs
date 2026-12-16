@@ -92,8 +92,15 @@ pub fn handle_edit_buttons(
 
 pub fn update_edit_button_colors(
     controls: Res<EditControls>,
+    added: Query<(), Added<ViewerUiButton>>,
+    mut initialized: Local<bool>,
     mut caps: Query<(&ViewerUiButton, &mut CapButton), With<Button>>,
 ) {
+    if *initialized && !controls.is_changed() && added.is_empty() {
+        return;
+    }
+    *initialized = true;
+
     for (button, mut cap) in &mut caps {
         let disabled = match button {
             ViewerUiButton::UndoArrangement => !controls.can_undo,

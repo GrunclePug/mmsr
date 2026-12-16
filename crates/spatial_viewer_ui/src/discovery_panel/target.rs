@@ -2624,13 +2624,25 @@ pub(crate) fn sync_root_and_viewport(
         Query<&mut Node, With<TargetProviderLostChip>>,
         Query<&mut ImageNode, With<TargetViewportImage>>,
     )>,
+    mut initialized: Local<bool>,
+    mut was_shown: Local<bool>,
 ) {
     let show_ws = pause.discovering() && panel.workspace == DiscoveryWorkspace::Target;
-    for mut node in &mut root_vis.p0() {
-        node.display = display_if(show_ws);
-    }
     if !show_ws {
+        let needs_hide = !*initialized || *was_shown;
+        *initialized = true;
+        *was_shown = false;
+        if needs_hide {
+            for mut node in &mut root_vis.p0() {
+                crate::set_field(&mut node, |node| &mut node.display, Display::None);
+            }
+        }
         return;
+    }
+    *initialized = true;
+    *was_shown = true;
+    for mut node in &mut root_vis.p0() {
+        crate::set_field(&mut node, |node| &mut node.display, Display::Flex);
     }
 
     let compact = panel.compact;
@@ -3526,13 +3538,25 @@ pub(crate) fn sync_footer(
         Query<(&mut Node, &mut HudKey), With<TargetFooterPrimaryButton>>,
         Query<&mut Text, With<TargetFooterPrimaryLabel>>,
     )>,
+    mut initialized: Local<bool>,
+    mut was_shown: Local<bool>,
 ) {
     let show_ws = pause.discovering() && panel.workspace == DiscoveryWorkspace::Target;
-    for mut node in &mut footer_q.p0() {
-        node.display = display_if(show_ws);
-    }
     if !show_ws {
+        let needs_hide = !*initialized || *was_shown;
+        *initialized = true;
+        *was_shown = false;
+        if needs_hide {
+            for mut node in &mut footer_q.p0() {
+                crate::set_field(&mut node, |node| &mut node.display, Display::None);
+            }
+        }
         return;
+    }
+    *initialized = true;
+    *was_shown = true;
+    for mut node in &mut footer_q.p0() {
+        crate::set_field(&mut node, |node| &mut node.display, Display::Flex);
     }
 
     let compact = panel.compact;
@@ -3686,33 +3710,46 @@ pub(crate) fn sync_overlay_poles_and_badges(
         Query<(&TargetLockedBadge, &mut Node, &mut BackgroundColor)>,
         Query<(&TargetLockedBadgeText, &mut TextColor)>,
     )>,
+    mut initialized: Local<bool>,
+    mut was_active: Local<bool>,
 ) {
     let active = pause.discovering() && panel.is_target_viewport_live();
-    let (vp_w, vp_h) = viewport_q
-        .single()
-        .ok()
-        .map(|c| {
-            let s = c.size() * c.inverse_scale_factor();
-            (s.x as f64, s.y as f64)
-        })
-        .unwrap_or((0.0, 0.0));
+    let (vp_w, vp_h) = if active {
+        viewport_q
+            .single()
+            .ok()
+            .map(|c| {
+                let s = c.size() * c.inverse_scale_factor();
+                (s.x as f64, s.y as f64)
+            })
+            .unwrap_or((0.0, 0.0))
+    } else {
+        (0.0, 0.0)
+    };
 
     if !active || vp_w < 16.0 || vp_h < 16.0 {
-        layout.seed_rect = None;
-        layout.handle_center = None;
-        layout.handle_head_segment = None;
-        layout.pole_rects = [None; 6];
-        layout.target_tag_rect = None;
-        layout.reticle_center = None;
-        layout.neighbor_rects.clear();
-        for (_, mut n, ..) in &mut overlay_q.p0() {
-            n.display = Display::None;
-        }
-        for (_, mut n, _) in &mut overlay_q.p2() {
-            n.display = Display::None;
+        let needs_clear = !*initialized || *was_active;
+        *initialized = true;
+        *was_active = false;
+        if needs_clear {
+            layout.seed_rect = None;
+            layout.handle_center = None;
+            layout.handle_head_segment = None;
+            layout.pole_rects = [None; 6];
+            layout.target_tag_rect = None;
+            layout.reticle_center = None;
+            layout.neighbor_rects.clear();
+            for (_, mut n, ..) in &mut overlay_q.p0() {
+                crate::set_field(&mut n, |node| &mut node.display, Display::None);
+            }
+            for (_, mut n, _) in &mut overlay_q.p2() {
+                crate::set_field(&mut n, |node| &mut node.display, Display::None);
+            }
         }
         return;
     }
+    *initialized = true;
+    *was_active = true;
 
     let cam = CameraSnapshot::build(panel.target.cam, vp_w, vp_h);
     let safe = safe_rect(vp_w, vp_h);
@@ -3972,33 +4009,44 @@ pub(crate) fn sync_overlay_reticle(
         Query<(&TargetForceTick, &mut Node, &mut BorderColor)>,
         Query<(&TargetTetherDot, &mut Node, &mut BackgroundColor)>,
     )>,
+    mut initialized: Local<bool>,
+    mut was_active: Local<bool>,
 ) {
     let vp_w = layout.viewport_size.x as f64;
     let vp_h = layout.viewport_size.y as f64;
     let active =
         pause.discovering() && panel.is_target_viewport_live() && vp_w >= 16.0 && vp_h >= 16.0;
     if !active {
-        layout.target_tag_rect = None;
-        for (mut n, _) in &mut reticle_a.p0() {
-            n.display = Display::None;
-        }
-        for (_, mut n, _) in &mut reticle_a.p1() {
-            n.display = Display::None;
-        }
-        for (mut n, _) in &mut reticle_a.p2() {
-            n.display = Display::None;
-        }
-        for (_, mut n, _) in &mut reticle_a.p3() {
-            n.display = Display::None;
-        }
-        for (_, mut n, _) in &mut reticle_a.p4() {
-            n.display = Display::None;
-        }
-        for (_, mut n, _) in &mut reticle_a.p5() {
-            n.display = Display::None;
+        let needs_clear = !*initialized || *was_active;
+        *initialized = true;
+        *was_active = false;
+        if needs_clear {
+            if layout.target_tag_rect.is_some() {
+                layout.target_tag_rect = None;
+            }
+            for (mut n, _) in &mut reticle_a.p0() {
+                crate::set_field(&mut n, |node| &mut node.display, Display::None);
+            }
+            for (_, mut n, _) in &mut reticle_a.p1() {
+                crate::set_field(&mut n, |node| &mut node.display, Display::None);
+            }
+            for (mut n, _) in &mut reticle_a.p2() {
+                crate::set_field(&mut n, |node| &mut node.display, Display::None);
+            }
+            for (_, mut n, _) in &mut reticle_a.p3() {
+                crate::set_field(&mut n, |node| &mut node.display, Display::None);
+            }
+            for (_, mut n, _) in &mut reticle_a.p4() {
+                crate::set_field(&mut n, |node| &mut node.display, Display::None);
+            }
+            for (_, mut n, _) in &mut reticle_a.p5() {
+                crate::set_field(&mut n, |node| &mut node.display, Display::None);
+            }
         }
         return;
     }
+    *initialized = true;
+    *was_active = true;
 
     let cam = CameraSnapshot::build(panel.target.cam, vp_w, vp_h);
     let safe = safe_rect(vp_w, vp_h);
@@ -4171,20 +4219,29 @@ pub(crate) fn sync_overlay_xray(
         Query<(&mut Node, &mut BorderColor), With<TargetXrayRing>>,
         Query<(&TargetXrayDot, &mut Node, &mut BackgroundColor)>,
     )>,
+    mut initialized: Local<bool>,
+    mut was_active: Local<bool>,
 ) {
     let vp_w = layout.viewport_size.x as f64;
     let vp_h = layout.viewport_size.y as f64;
     let active =
         pause.discovering() && panel.is_target_viewport_live() && vp_w >= 16.0 && vp_h >= 16.0;
     if !active {
-        for (mut n, _) in &mut xray_q.p0() {
-            n.display = Display::None;
-        }
-        for (_, mut n, _) in &mut xray_q.p1() {
-            n.display = Display::None;
+        let needs_clear = !*initialized || *was_active;
+        *initialized = true;
+        *was_active = false;
+        if needs_clear {
+            for (mut n, _) in &mut xray_q.p0() {
+                crate::set_field(&mut n, |node| &mut node.display, Display::None);
+            }
+            for (_, mut n, _) in &mut xray_q.p1() {
+                crate::set_field(&mut n, |node| &mut node.display, Display::None);
+            }
         }
         return;
     }
+    *initialized = true;
+    *was_active = true;
 
     let cam = CameraSnapshot::build(panel.target.cam, vp_w, vp_h);
     let origin_p = cam.project([0.0, 0.0, 0.0]);

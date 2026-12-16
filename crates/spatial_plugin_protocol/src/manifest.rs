@@ -96,6 +96,9 @@ pub struct EnricherDecl {
     /// Primary resource lane used by the host scheduler (`cpu` by default).
     #[serde(default)]
     pub resources: EnricherResource,
+    /// Can restore a layout's inputs from cache without starting inference.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supports_cache_only: bool,
     /// Optional explicit resource profile overriding plugin-level `[resources]`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resource_profile: Option<ResourceProfile>,

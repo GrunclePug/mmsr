@@ -13,9 +13,9 @@ use crate::menu_style::{
 };
 use crate::text_field_view::{spawn_text_field_viewport, TextFieldBinding};
 use crate::{
-    set_button_color, Action, ButtonInteractionQuery, ControlBindings, PauseMenuState, PauseScreen,
-    TextEntry, TextEntryBox, TextEntryTarget, UiButtonColorQuery, UiPanelQuery, UiTextQuery,
-    ViewerUiButton, ViewerUiPanel, ViewerUiText, WindowKeyboardFocus,
+    set_button_color, set_field, set_text_if_neq, Action, ButtonInteractionQuery, ControlBindings,
+    PauseMenuState, PauseScreen, TextEntry, TextEntryBox, TextEntryTarget, UiButtonColorQuery,
+    UiPanelQuery, UiTextQuery, ViewerUiButton, ViewerUiPanel, ViewerUiText, WindowKeyboardFocus,
 };
 
 /// Rows the screen has room for; the rest are counted below them.
@@ -333,56 +333,81 @@ pub fn handle_window_picker_buttons(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn update_window_picker_text(
     picker: Res<WindowPicker>,
     text_entry: Res<TextEntry>,
     window_focus: Res<WindowKeyboardFocus>,
     bindings: Res<ControlBindings>,
+    pause_menu: Option<Res<PauseMenuState>>,
+    added: Query<(), Added<ViewerUiText>>,
+    mut initialized: Local<bool>,
+    mut was_open: Local<bool>,
     mut text_query: UiTextQuery,
 ) {
+    let open = pause_menu
+        .as_deref()
+        .is_none_or(|menu| menu.paused && menu.screen == PauseScreen::Windows);
+    let just_opened = open && !*was_open;
+    let hint_changed = window_focus.is_changed() || bindings.is_changed();
+    let page_changed = open && (just_opened || picker.is_changed() || text_entry.is_changed());
+    if *initialized && !page_changed && !hint_changed && added.is_empty() {
+        *was_open = open;
+        return;
+    }
+    *initialized = true;
+    *was_open = open;
+
     let editing_command = text_entry.before_text(TextEntryTarget::SessionCommand);
     for (mut text, text_kind) in &mut text_query {
         match *text_kind {
-            ViewerUiText::WindowListStatus => {
+            ViewerUiText::WindowListStatus if open => {
                 let hidden = picker.entries.len().saturating_sub(WINDOW_PICKER_ROWS);
-                **text = if hidden > 0 {
+                let value = if hidden > 0 {
                     format!("{} (+{hidden} more not shown)", picker.status)
                 } else {
                     picker.status.clone()
                 };
+                set_text_if_neq(&mut text, value);
             }
-            ViewerUiText::WindowSessionStatus => {
-                **text = picker.session_status.clone();
+            ViewerUiText::WindowSessionStatus if open => {
+                set_text_if_neq(&mut text, &picker.session_status);
             }
-            ViewerUiText::WindowSessionCommandValue => {
-                **text = if let Some(editing) = editing_command {
-                    editing.to_owned()
+            ViewerUiText::WindowSessionCommandValue if open => {
+                let value = if let Some(editing) = editing_command {
+                    editing
                 } else if picker.session_command.is_empty() {
-                    "Click to type a command (e.g. foot, firefox, krita)…".to_owned()
+                    "Click to type a command (e.g. foot, firefox, krita)…"
                 } else {
-                    picker.session_command.clone()
+                    picker.session_command.as_str()
                 };
+                set_text_if_neq(&mut text, value);
             }
-            ViewerUiText::WindowRowTitle(row_index) => {
-                **text = picker
+            ViewerUiText::WindowRowTitle(row_index) if open => {
+                let value = picker
                     .entries
                     .get(row_index)
                     .map(|entry| truncated(&entry.title, TITLE_MAX_CHARS))
                     .unwrap_or_default();
+                set_text_if_neq(&mut text, value);
             }
-            ViewerUiText::WindowRowExecutable(row_index) => {
-                **text = picker
+            ViewerUiText::WindowRowExecutable(row_index) if open => {
+                let value = picker
                     .entries
                     .get(row_index)
-                    .and_then(|entry| entry.executable.clone())
+                    .and_then(|entry| entry.executable.as_deref())
                     .unwrap_or_default();
+                set_text_if_neq(&mut text, value);
             }
             ViewerUiText::WindowKeyboardHint => {
                 if let Some(holder) = &window_focus.holder {
-                    **text = format!(
-                        "Keys go to {}  ·  {} or a click on empty space takes them back",
-                        truncated(holder, TITLE_MAX_CHARS),
-                        bindings.label(Action::ReleaseWindowKeyboard)
+                    set_text_if_neq(
+                        &mut text,
+                        format!(
+                            "Keys go to {}  ·  {} or a click on empty space takes them back",
+                            truncated(holder, TITLE_MAX_CHARS),
+                            bindings.label(Action::ReleaseWindowKeyboard)
+                        ),
                     );
                 }
             }
@@ -391,34 +416,68 @@ pub fn update_window_picker_text(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn update_window_picker_panels(
     pause_menu: Res<PauseMenuState>,
     picker: Res<WindowPicker>,
     window_focus: Res<WindowKeyboardFocus>,
+    added: Query<(), Added<ViewerUiPanel>>,
+    mut initialized: Local<bool>,
+    mut was_open: Local<bool>,
     mut panel_query: UiPanelQuery,
 ) {
+    let open = pause_menu.paused && pause_menu.screen == PauseScreen::Windows;
+    let open_edge = open != *was_open;
+    let changed =
+        pause_menu.is_changed() || window_focus.is_changed() || (open && picker.is_changed());
+    if *initialized && !open_edge && !changed && added.is_empty() {
+        return;
+    }
+    *initialized = true;
+    *was_open = open;
+
     for (mut node, panel) in &mut panel_query {
         match *panel {
             ViewerUiPanel::PauseWindows => {
-                node.display = crate::display_if(
-                    pause_menu.paused && pause_menu.screen == PauseScreen::Windows,
+                set_field(&mut node, |node| &mut node.display, crate::display_if(open));
+            }
+            ViewerUiPanel::WindowSessionBar if open => {
+                set_field(
+                    &mut node,
+                    |node| &mut node.display,
+                    crate::display_if(picker.session_supported),
                 );
             }
-            ViewerUiPanel::WindowSessionBar => {
-                node.display = crate::display_if(picker.session_supported);
-            }
-            ViewerUiPanel::WindowRow(row_index) => {
-                node.display = crate::display_if(row_index < picker.entries.len());
+            ViewerUiPanel::WindowRow(row_index) if open => {
+                set_field(
+                    &mut node,
+                    |node| &mut node.display,
+                    crate::display_if(row_index < picker.entries.len()),
+                );
             }
             ViewerUiPanel::WindowKeyboardHint => {
-                node.display = crate::display_if(window_focus.holder.is_some());
+                set_field(
+                    &mut node,
+                    |node| &mut node.display,
+                    crate::display_if(window_focus.holder.is_some()),
+                );
             }
             _ => {}
         }
     }
 }
 
-pub fn update_window_picker_button_colors(mut button_query: UiButtonColorQuery) {
+pub fn update_window_picker_button_colors(
+    changed_interactions: Query<(), (With<ViewerUiButton>, Changed<Interaction>)>,
+    added: Query<(), Added<ViewerUiButton>>,
+    mut initialized: Local<bool>,
+    mut button_query: UiButtonColorQuery,
+) {
+    if *initialized && changed_interactions.is_empty() && added.is_empty() {
+        return;
+    }
+    *initialized = true;
+
     for (button, interaction, color) in &mut button_query {
         if matches!(
             button,

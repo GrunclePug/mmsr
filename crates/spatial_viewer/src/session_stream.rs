@@ -37,7 +37,7 @@ use crate::{
     arrangement_store::{ArrangementStore, LegacyControlIds, LegacyViewSources},
     axis_gizmo::AxisGizmoLabels,
     background_work::CancelToken,
-    base_atlas::BaseBillboardAtlas,
+    base_atlas::{BaseAtlasRenderBridge, BaseBillboardAtlas},
     base_tile_loader::BaseTileLoader,
     catalog_load::{
         apply_projection_to_scene, delta_preserves_layout, place_player,
@@ -51,6 +51,7 @@ use crate::{
     indexed_projection::{DeltaReport, ProjectionIndex},
     item_actions::ItemActions,
     legacy_axes::{legacy_url_axis_suffix, AxesSettled, LegacyAxesLookup},
+    mid_tile_loader::MidTileLoader,
     plugins_client::PluginsClient,
     point_cloud::{PointCloud, ViewBounds},
     sources_store::{legacy_url_catalogs, local_roots, save_last_sources},
@@ -469,6 +470,17 @@ impl SessionStreamTask {
         (budget, self.yielding())
     }
 
+    /// True ONLY when the session actively constrains the GPU budget beyond
+    /// the user's UI slider (active GPU yield or a server ceiling below the
+    /// slider). False when echoing the slider unchanged so UI slider debounce
+    /// and Mid growth reservations are preserved during connected sessions.
+    pub(crate) fn gpu_policy_is_constrained(&self, slider_budget: usize) -> bool {
+        self.yielding()
+            || self
+                .safe_ceiling
+                .is_some_and(|ceiling| ceiling < slider_budget)
+    }
+
     fn server_yield(&self) -> bool {
         self.server_wants_yield && self.lend_gpu_to_plugins
     }
@@ -793,13 +805,26 @@ impl SessionStreamTask {
         &mut self,
         loading: &ImageLoadingState,
         base_atlas: Option<&BaseBillboardAtlas>,
+        base_bridge: Option<&BaseAtlasRenderBridge>,
         base_loader: Option<&BaseTileLoader>,
+        mid_loader: Option<&MidTileLoader>,
     ) {
         let yielding = self.yielding();
         let base_idle = base_loader.is_none_or(BaseTileLoader::workers_idle);
-        let base_vram_clear = loading.total_texture_budget_bytes() > 0
-            || base_atlas.is_none_or(|atlas| atlas.allocated_vram_bytes() == 0);
-        self.yielded = yielding && loading.yield_complete() && base_idle && base_vram_clear;
+        let mid_idle = mid_loader.is_none_or(MidTileLoader::workers_idle);
+        let budget_bytes = loading.total_texture_budget_bytes();
+        let atlas_vram = base_atlas.map_or(0, BaseBillboardAtlas::allocated_vram_bytes);
+        let retiring_vram = base_bridge.map_or(0, BaseAtlasRenderBridge::retiring_vram_bytes);
+        let staging_vram = base_bridge.map_or(0, BaseAtlasRenderBridge::staging_ring_bytes);
+        let committed_vram = loading
+            .committed_texture_bytes()
+            .saturating_add(atlas_vram)
+            .saturating_add(retiring_vram)
+            .saturating_add(staging_vram);
+        let gpu_released = base_bridge.is_none_or(|bridge| !bridge.has_pending_gpu_release());
+        let vram_within_target = committed_vram <= budget_bytes && gpu_released;
+        self.yielded =
+            yielding && loading.yield_complete() && base_idle && mid_idle && vram_within_target;
         if (!yielding || self.yielded) && self.capabilities.contains(CAPABILITY_GPU_YIELD_ACK) {
             self.yield_ack_seq = self.last_activity_seq;
         }
@@ -1751,6 +1776,9 @@ pub(crate) fn apply_session_gpu_policy(
     hud: Option<Res<SessionHudState>>,
     mut loading: ResMut<ImageLoadingState>,
     mut base_loader: Option<ResMut<BaseTileLoader>>,
+    mut mid_loader: Option<ResMut<MidTileLoader>>,
+    mut base_bridge: Option<ResMut<crate::base_atlas::BaseAtlasRenderBridge>>,
+    mut tiers: ResMut<crate::tier_classifier::BillboardTierStore>,
     base_atlas: Option<Res<crate::base_atlas::BaseBillboardAtlas>>,
     scene: Option<Res<ExplorerScene>>,
     video_times: crate::video_controls::OptionalVideoStillTimes,
@@ -1762,20 +1790,48 @@ pub(crate) fn apply_session_gpu_policy(
         session.manual_yield = !session.manual_yield;
     }
     session.lend_gpu_to_plugins = hud.as_deref().is_some_and(|hud| hud.lend_gpu_to_plugins);
-    let (budget, yielding) = session.gpu_policy(controls.texture_budget_bytes());
-    let was_yielding = loading.uploads_paused();
-    loading.set_session_gpu_policy(budget, yielding);
-    if yielding && !was_yielding {
-        if let Some(loader) = base_loader.as_deref_mut() {
-            loader.cancel_workers_keep_pending();
+    let slider_budget = controls.texture_budget_bytes();
+    let (budget, yielding) = session.gpu_policy(slider_budget);
+    let constrained = session.gpu_policy_is_constrained(slider_budget);
+    let was_paused = loading.uploads_paused();
+    loading.set_session_gpu_policy_constrained(budget, yielding, constrained);
+    let is_paused = loading.uploads_paused();
+    if is_paused {
+        if let Some(bridge) = base_bridge.as_deref_mut() {
+            // Release any retained atlas staging ring immediately on GPU yield
+            // (including same-budget manual or server yields where
+            // `enforce_total_budget` sees no budget decrease).
+            if (!was_paused || bridge.staging_ring_bytes() > 0)
+                && !bridge.has_pending_staging_release()
+            {
+                bridge.queue_staging_release();
+            }
         }
-    } else if !yielding && was_yielding {
-        if let (Some(loader), Some(atlas), Some(scene)) = (
-            base_loader.as_deref_mut(),
-            base_atlas.as_deref(),
-            scene.as_deref(),
-        ) {
-            loader.requeue_missing(&scene.image_points, Some(&video_times), atlas);
+    }
+    if is_paused && !was_paused {
+        if let Some(loader) = base_loader.as_deref_mut() {
+            loader.cancel_workers_keep_pending(&mut tiers);
+        } else {
+            tiers.clear_base_workers();
+        }
+        if let Some(loader) = mid_loader.as_deref_mut() {
+            loader.cancel_workers_keep_pending(&mut tiers);
+        } else {
+            tiers.clear_mid_workers();
+        }
+    } else if !is_paused && was_paused {
+        if let (Some(atlas), Some(scene)) = (base_atlas.as_deref(), scene.as_deref()) {
+            if let Some(loader) = base_loader.as_deref_mut() {
+                let _ = loader.requeue_missing(
+                    &scene.image_points,
+                    Some(&video_times),
+                    atlas,
+                    &mut tiers,
+                );
+            }
+            if let Some(loader) = mid_loader.as_deref_mut() {
+                loader.requeue_missing(&scene.image_points, Some(&video_times), atlas, &mut tiers);
+            }
         }
     }
 }
@@ -2150,14 +2206,22 @@ fn viewport_request(
     }
 }
 
+#[derive(bevy::ecs::system::SystemParam)]
+pub(crate) struct SessionAtlasTelemetry<'w> {
+    tiers: Option<Res<'w, crate::tier_classifier::BillboardTierStore>>,
+    base_atlas: Option<Res<'w, BaseBillboardAtlas>>,
+    base_bridge: Option<Res<'w, BaseAtlasRenderBridge>>,
+    base_loader: Option<Res<'w, BaseTileLoader>>,
+    mid_loader: Option<Res<'w, MidTileLoader>>,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn report_session_viewport(
     session: Option<ResMut<SessionStreamTask>>,
     time: Res<Time<Real>>,
     scene: Res<ExplorerScene>,
     loading: Res<ImageLoadingState>,
-    base_atlas: Option<Res<BaseBillboardAtlas>>,
-    base_loader: Option<Res<BaseTileLoader>>,
+    atlas_telemetry: SessionAtlasTelemetry,
     camera: Query<(&Transform, &FlyCamera)>,
     input: ControlInput,
     pause: Res<PauseMenuState>,
@@ -2179,20 +2243,50 @@ pub(crate) fn report_session_viewport(
         .cadence
         .update_motion(now, camera, active, manual_camera_input(&input));
     let budget = loading.total_texture_budget_bytes();
-    let committed_vram_bytes = loading.committed_vram_bytes().saturating_add(
-        base_atlas
-            .as_deref()
-            .map_or(0, |atlas| atlas.allocated_vram_bytes() as u64),
-    );
-    let base_backlog = match (base_loader.as_deref(), base_atlas.as_deref()) {
+    let committed_vram_bytes = loading
+        .committed_vram_bytes()
+        .saturating_add(
+            atlas_telemetry
+                .base_atlas
+                .as_deref()
+                .map_or(0, |atlas| atlas.allocated_vram_bytes() as u64),
+        )
+        .saturating_add(
+            atlas_telemetry
+                .base_bridge
+                .as_deref()
+                .map_or(0, |bridge| bridge.retiring_vram_bytes() as u64),
+        );
+    let base_backlog = match (
+        atlas_telemetry.base_loader.as_deref(),
+        atlas_telemetry.base_atlas.as_deref(),
+    ) {
         (Some(loader), Some(atlas)) => {
             loader.decode_backlog(atlas, loading.uploads_paused(), budget)
         }
         _ => 0,
     };
-    let decode_backlog = loading.decode_backlog().saturating_add(base_backlog);
+    let mid_backlog = match (
+        atlas_telemetry.mid_loader.as_deref(),
+        atlas_telemetry.base_atlas.as_deref(),
+    ) {
+        (Some(loader), Some(atlas)) => {
+            loader.decode_backlog(atlas, loading.uploads_paused(), budget)
+        }
+        _ => 0,
+    };
+    let decode_backlog = loading
+        .decode_backlog_with_tiers(atlas_telemetry.tiers.as_deref())
+        .saturating_add(base_backlog)
+        .saturating_add(mid_backlog);
     let yielding = session.yielding();
-    session.update_yield_ack(&loading, base_atlas.as_deref(), base_loader.as_deref());
+    session.update_yield_ack(
+        &loading,
+        atlas_telemetry.base_atlas.as_deref(),
+        atlas_telemetry.base_bridge.as_deref(),
+        atlas_telemetry.base_loader.as_deref(),
+        atlas_telemetry.mid_loader.as_deref(),
+    );
 
     if let Some(settings) = winit.as_mut() {
         let next = if yielding {
