@@ -8,13 +8,14 @@
 use bevy::prelude::*;
 use spatial_api::ReviewItem;
 
-use super::review::handle_save_pressed;
+use super::review::{handle_save_pressed, ReviewWorkspaceRoot};
 use super::state::{
     DiscoveryUiAction, DiscoveryWorkspace, OriginalLoadStatus, Panel, PreviewTextureBank,
 };
+use crate::ellipsize::{ellipsize_for_fonts, EllipsisMode};
 use crate::hover_tip::HoverTip;
 use crate::hud_style::{
-    ui_color, Chassis, EngravedLabel, HudAccent, HudIcon, HudKey, HudKeyLabel, HudTheme, LabelInk,
+    ui_color, Chassis, EngravedLabel, HudFonts, HudIcon, HudKey, HudKeyLabel, HudTheme, LabelInk,
     LampTone, StatusLamp, TextRole,
 };
 use crate::input_bindings::{Action, ControlInput};
@@ -25,6 +26,42 @@ use crate::menu_style::{
 use crate::{display_if, PauseMenuState, PauseScreen, Step};
 
 const MAX_PREVIEW_PILLS: usize = 3;
+const SOURCE_WELL_PAD_X: f32 = 10.0;
+
+const fn rail_width(compact: bool) -> f32 {
+    if compact {
+        228.0
+    } else {
+        300.0
+    }
+}
+
+const fn rail_padding(compact: bool) -> f32 {
+    if compact {
+        10.0
+    } else {
+        12.0
+    }
+}
+
+/// The source address as the well shows it: whole when it fits, otherwise
+/// cut at the end with a visible `…`. Hover and Copy URL keep the full one.
+pub(crate) fn source_url_display(
+    url: &str,
+    max_px: f32,
+    theme: &HudTheme,
+    fonts: Option<&HudFonts>,
+) -> String {
+    ellipsize_for_fonts(
+        url,
+        max_px.max(0.0),
+        TextRole::Mono,
+        theme,
+        fonts,
+        EllipsisMode::End,
+    )
+    .0
+}
 
 // ---------------------------------------------------------------------------
 // Markers
@@ -121,6 +158,12 @@ pub struct PreviewSelectButton;
 pub struct PreviewSelectLabel;
 
 #[derive(Component)]
+pub struct PreviewSelectRing;
+
+#[derive(Component)]
+pub struct PreviewSelectCheck;
+
+#[derive(Component)]
 pub struct PreviewOpenAppButton;
 
 // ---------------------------------------------------------------------------
@@ -138,11 +181,13 @@ pub(crate) fn spawn(body: &mut ChildSpawnerCommands) {
             bottom: Val::Px(0.0),
             padding: UiRect::all(Val::Px(12.0)),
             column_gap: Val::Px(12.0),
+            border: UiRect::all(Val::Px(1.0)),
             border_radius: BorderRadius::all(Val::Px(16.0)),
             overflow: Overflow::clip(),
             ..default()
         },
         BackgroundColor(Color::NONE),
+        BorderColor::all(Color::NONE),
         ZIndex(6),
         Interaction::default(),
         bevy::ui::FocusPolicy::Block,
@@ -333,7 +378,7 @@ pub(crate) fn spawn(body: &mut ChildSpawnerCommands) {
                             PreviewWideMatchBig,
                         ));
                         sc.spawn((
-                            Text::new("% match"),
+                            Text::new("match"),
                             TextLayout::new_with_no_wrap(),
                             MenuText::body(MenuInk::SECONDARY),
                         ));
@@ -403,13 +448,19 @@ pub(crate) fn spawn(body: &mut ChildSpawnerCommands) {
                     spawn_fact_row(mid, "File size", PreviewFactSize);
 
                     // Source read-only well + Open page / Copy URL.
-                    mid.spawn(EngravedLabel::new("Source").with_ink(LabelInk::Muted));
+                    mid.spawn((
+                        EngravedLabel::new("Source").with_ink(LabelInk::Muted),
+                        Node {
+                            margin: UiRect::top(Val::Px(6.0)),
+                            ..default()
+                        },
+                    ));
                     mid.spawn((
                         Button,
                         Node {
                             width: Val::Percent(100.0),
                             height: Val::Px(30.0),
-                            padding: UiRect::horizontal(Val::Px(10.0)),
+                            padding: UiRect::horizontal(Val::Px(SOURCE_WELL_PAD_X)),
                             align_items: AlignItems::Center,
                             overflow: Overflow::clip(),
                             ..default()
@@ -483,14 +534,31 @@ pub(crate) fn spawn(body: &mut ChildSpawnerCommands) {
                     PreviewSelectButton,
                 ))
                 .with_children(|btn| {
+                    // Same ring as the grid tiles: selection never borrows
+                    // the filled accent of the Save action.
                     btn.spawn((
-                        ImageNode::new(HudIcon::Check.handle()),
                         Node {
-                            width: Val::Px(14.0),
-                            height: Val::Px(14.0),
+                            width: Val::Px(16.0),
+                            height: Val::Px(16.0),
+                            border: UiRect::all(Val::Px(1.5)),
+                            border_radius: BorderRadius::all(Val::Px(99.0)),
+                            justify_content: JustifyContent::Center,
+                            align_items: AlignItems::Center,
+                            flex_shrink: 0.0,
                             ..default()
                         },
-                        HudKeyLabel,
+                        BackgroundColor(Color::NONE),
+                        BorderColor::all(Color::NONE),
+                        PreviewSelectRing,
+                    ))
+                    .with_child((
+                        ImageNode::new(HudIcon::Check.handle()),
+                        Node {
+                            width: Val::Px(10.0),
+                            height: Val::Px(10.0),
+                            ..default()
+                        },
+                        PreviewSelectCheck,
                     ));
                     btn.spawn((
                         Text::new("Select to save"),
@@ -676,8 +744,9 @@ pub(crate) fn sync_stage(
     tex_bank: Res<PreviewTextureBank>,
     images: Option<Res<Assets<Image>>>,
     stage_box_q: Query<&ComputedNode, With<PreviewStageBox>>,
+    mut covered_q: Query<&mut Visibility, With<ReviewWorkspaceRoot>>,
     mut stage_q: ParamSet<(
-        Query<(&mut Node, &mut BackgroundColor), With<PreviewOverlayRoot>>,
+        Query<(&mut Node, &mut BackgroundColor, &mut BorderColor), With<PreviewOverlayRoot>>,
         Query<&mut HudKey, With<PreviewPrevButton>>,
         Query<&mut HudKey, With<PreviewNextButton>>,
         Query<(&mut ImageNode, &mut Node), With<PreviewStageImage>>,
@@ -692,7 +761,10 @@ pub(crate) fn sync_stage(
         None
     };
 
-    let scrim_col = ui_color(theme.void.background.bottom.with_alpha(0.92));
+    // Opaque: the covered toolbar and grid stay laid out underneath but must
+    // not show through, so the only controls in view are live ones.
+    let scrim_col = ui_color(theme.void.background.bottom.with_alpha(1.0));
+    let edge_col = ui_color(theme.border.subtle);
     let sem = panel.semantic_active();
     let vis = panel.review.visible_indices(sem);
     let found = open_digest.and_then(|d| {
@@ -701,9 +773,20 @@ pub(crate) fn sync_stage(
             .map(|pos| (pos, &panel.review.items[vis[pos]]))
     });
 
-    for (mut node, mut bg) in &mut stage_q.p0() {
+    // The covered workspace keeps its layout (the grid must not move) but
+    // draws nothing, so no covered text or tile peeks past the overlay.
+    let covered = if found.is_some() {
+        Visibility::Hidden
+    } else {
+        Visibility::Inherited
+    };
+    for mut vis in &mut covered_q {
+        vis.set_if_neq(covered);
+    }
+    for (mut node, mut bg, mut edge) in &mut stage_q.p0() {
         node.display = display_if(found.is_some());
         bg.0 = scrim_col;
+        *edge = BorderColor::all(edge_col);
     }
     let Some((pos, item)) = found else {
         for (mut img, mut node) in &mut stage_q.p3() {
@@ -785,8 +868,8 @@ pub(crate) fn sync_stage(
     }
 
     for mut n in &mut stage_q.p5() {
-        n.width = Val::Px(if compact { 228.0 } else { 300.0 });
-        n.padding = UiRect::all(Val::Px(if compact { 10.0 } else { 12.0 }));
+        n.width = Val::Px(rail_width(compact));
+        n.padding = UiRect::all(Val::Px(rail_padding(compact)));
         n.row_gap = Val::Px(if compact { 6.0 } else { 8.0 });
     }
 
@@ -833,13 +916,9 @@ pub(crate) fn sync_score(
         n.display = display_if(!compact && score.is_some());
     }
     if let Some(sc) = score {
-        let pct = (sc.match_score * 100.0).round() as i64;
-        let dl_pp = sc.delta * 100.0;
-        let sign = if dl_pp < 0.0 { "\u{2212}" } else { "+" };
-        let compact_m = format!("{pct}%");
-        let compact_d = format!("{sign}{:.1}", dl_pp.abs());
-        let wide_m = format!("{pct}");
-        let wide_d = format!("{sign}{:.1} pp", dl_pp.abs());
+        let (compact_m, compact_d) = super::math::format_match_score(sc.match_score, sc.delta);
+        let wide_m = compact_m.clone();
+        let wide_d = compact_d.clone();
         let d_ink = if sc.delta >= 0.0 {
             MenuInk::Ok
         } else {
@@ -947,17 +1026,22 @@ pub(crate) fn sync_details_facts(
     }
 }
 
-#[allow(clippy::type_complexity)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn sync_details_actions(
     panel: Res<Panel>,
     pause: Res<PauseMenuState>,
     tex_bank: Res<PreviewTextureBank>,
+    theme: Res<HudTheme>,
+    fonts: Option<Res<HudFonts>>,
+    well_size_q: Query<&ComputedNode, With<PreviewSourceWell>>,
+    mut ring_q: Query<(&mut BackgroundColor, &mut BorderColor), With<PreviewSelectRing>>,
+    mut check_q: Query<&mut ImageNode, With<PreviewSelectCheck>>,
     mut actions_q: ParamSet<(
         Query<(&mut FocusRing, &mut HoverTip), With<PreviewSourceWell>>,
         Query<&mut Text, With<PreviewSourceUrlText>>,
         Query<&mut HudKey, With<PreviewOpenPageButton>>,
         Query<&mut HudKey, With<PreviewCopyUrlButton>>,
-        Query<(&mut Node, &mut HudKey), With<PreviewSelectButton>>,
+        Query<&mut Node, With<PreviewSelectButton>>,
         Query<&mut Text, With<PreviewSelectLabel>>,
         Query<(&mut Node, &mut HudKey, &mut HoverTip), With<PreviewOpenAppButton>>,
     )>,
@@ -978,11 +1062,21 @@ pub(crate) fn sync_details_actions(
 
     for (mut ring, mut tip) in &mut actions_q.p0() {
         ring.active = panel.preview_source_focused;
-        tip.0 = item.source_url.clone();
+        if tip.0 != item.source_url {
+            tip.0 = item.source_url.clone();
+        }
     }
+    let well_text_w = well_size_q
+        .single()
+        .ok()
+        .map(|c| c.size().x * c.inverse_scale_factor())
+        .filter(|w| *w > 1.0)
+        .unwrap_or_else(|| rail_width(panel.compact) - 2.0 * rail_padding(panel.compact))
+        - 2.0 * SOURCE_WELL_PAD_X;
+    let shown_url = source_url_display(&item.source_url, well_text_w, &theme, fonts.as_deref());
     for mut t in &mut actions_q.p1() {
-        if t.0 != item.source_url {
-            t.0 = item.source_url.clone();
+        if t.0 != shown_url {
+            t.0 = shown_url.clone();
         }
     }
     let has_url = !item.source_url.is_empty();
@@ -996,14 +1090,26 @@ pub(crate) fn sync_details_actions(
     let compact = panel.compact;
     let selected = panel.review.selected.contains(&item.digest);
     let pin_h = if compact { 26.0 } else { 30.0 };
-    for (mut n, mut k) in &mut actions_q.p4() {
+    for mut n in &mut actions_q.p4() {
         n.height = Val::Px(pin_h);
-        k.selected = selected;
-        k.accent = if selected {
-            HudAccent::Search
-        } else {
-            HudAccent::Hardware
-        };
+    }
+    let (ring_bg, ring_edge) = if selected {
+        let gold = ui_color(theme.search.highlight);
+        (gold, gold)
+    } else {
+        (Color::NONE, ui_color(theme.ink.primary.with_alpha(0.55)))
+    };
+    for (mut bg, mut edge) in &mut ring_q {
+        bg.0 = ring_bg;
+        *edge = BorderColor::all(ring_edge);
+    }
+    let check_ink = if selected {
+        ui_color(theme.ink.inverse)
+    } else {
+        Color::NONE
+    };
+    for mut img in &mut check_q {
+        img.color = check_ink;
     }
     let sel_lbl = if selected {
         "Selected to save"

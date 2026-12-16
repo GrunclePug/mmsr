@@ -38,6 +38,7 @@ use crate::{display_if, PauseMenuState, PauseScreen, ViewerUiButton};
 
 const TILE_GAP_PX: f32 = 8.0;
 const GRID_PAD_PX: f32 = 10.0;
+const TOOLBAR_GROUP_GAP_PX: f32 = 8.0;
 const CAPTION_H_UNTARGETED: f32 = 24.0;
 const CAPTION_H_TARGETED: f32 = 38.0;
 const DISCARD_ARM_SECS: f64 = 3.5;
@@ -318,11 +319,13 @@ pub(crate) fn spawn(body: &mut ChildSpawnerCommands) {
             });
 
             // Sort (targeted only).
+            // Each label sits closer to its own control than to the previous group.
             bar.spawn((
                 Text::new("Sort"),
                 MenuText::new(TextRole::Control, MenuInk::SECONDARY),
                 Node {
                     flex_shrink: 0.0,
+                    margin: UiRect::left(Val::Px(TOOLBAR_GROUP_GAP_PX)),
                     ..default()
                 },
                 ReviewSortLabel,
@@ -330,7 +333,7 @@ pub(crate) fn spawn(body: &mut ChildSpawnerCommands) {
             let sort_track = spawn_segmented(
                 bar,
                 &["Best match", "Newest"],
-                HudAccent::Search,
+                HudAccent::Hardware,
                 ReviewSortSegment,
             );
             bar.commands().entity(sort_track).insert(ReviewSortTrack);
@@ -340,6 +343,7 @@ pub(crate) fn spawn(body: &mut ChildSpawnerCommands) {
                 align_items: AlignItems::Center,
                 column_gap: Val::Px(8.0),
                 flex_shrink: 0.0,
+                margin: UiRect::left(Val::Px(TOOLBAR_GROUP_GAP_PX)),
                 ..default()
             })
             .with_children(|dup| {
@@ -371,6 +375,7 @@ pub(crate) fn spawn(body: &mut ChildSpawnerCommands) {
                 MenuText::new(TextRole::Control, MenuInk::SECONDARY),
                 Node {
                     flex_shrink: 0.0,
+                    margin: UiRect::left(Val::Px(TOOLBAR_GROUP_GAP_PX)),
                     ..default()
                 },
                 ReviewSizeLabel,
@@ -955,7 +960,7 @@ pub(crate) fn spawn_footer(foot: &mut ChildSpawnerCommands) {
         row.spawn((
             Node {
                 align_items: AlignItems::Center,
-                column_gap: Val::Px(2.0),
+                column_gap: Val::Px(6.0),
                 flex_shrink: 0.0,
                 ..default()
             },
@@ -964,7 +969,7 @@ pub(crate) fn spawn_footer(foot: &mut ChildSpawnerCommands) {
         .with_children(|grp| {
             spawn_key(
                 grp,
-                HudKey::flat(),
+                HudKey::raised(),
                 Node {
                     height: Val::Px(SMALL_KEY_HEIGHT),
                     padding: UiRect::horizontal(Val::Px(8.0)),
@@ -978,7 +983,7 @@ pub(crate) fn spawn_footer(foot: &mut ChildSpawnerCommands) {
             );
             spawn_key(
                 grp,
-                HudKey::flat(),
+                HudKey::raised(),
                 Node {
                     height: Val::Px(SMALL_KEY_HEIGHT),
                     padding: UiRect::horizontal(Val::Px(8.0)),
@@ -992,10 +997,10 @@ pub(crate) fn spawn_footer(foot: &mut ChildSpawnerCommands) {
             );
         });
 
-        // Discard all (flat key; arms for 3.5 s in hardware accent).
+        // Discard all (raised key; arms for 3.5 s in hardware accent).
         spawn_key(
             row,
-            HudKey::flat(),
+            HudKey::raised(),
             Node {
                 height: Val::Px(SMALL_KEY_HEIGHT),
                 padding: UiRect::horizontal(Val::Px(10.0)),
@@ -2134,7 +2139,8 @@ pub(crate) fn sync_tiles_b(
     let cell_width = pool_meta.cell_width.max(120.0);
     let pool_rows = pool_meta.pool_rows.max(1);
     let cols = pool_meta.columns.max(1);
-    let sel_wash = ui_color(theme.search.domain.surface_tint);
+    // The check's gold, not the orange-brown tint of the Save action.
+    let sel_wash = ui_color(theme.search.highlight.with_alpha(0.07));
     let current_scope = panel.review.scope.clone();
     let failed_map = &panel.review.failed_digests;
 

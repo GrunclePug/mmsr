@@ -880,7 +880,13 @@ fn seed_fixtures(
         }
         review_items.push(ReviewItem {
             digest,
-            source_url: format!("https://gallery.example/photos/harbor-{i:02}.png"),
+            // The previewed item carries a long address so the gallery shows
+            // the source well's ellipsis.
+            source_url: if i == 0 {
+                "https://gallery.example/photos/2026/harbor-at-dusk/long-exposure/harbor-00-original-4096x5120.png".into()
+            } else {
+                format!("https://gallery.example/photos/harbor-{i:02}.png")
+            },
             plugin_id: "builtin:url-catalog".into(),
             width: 1920 + (i % 3) * 320,
             height: 2400 + (i % 2) * 400,

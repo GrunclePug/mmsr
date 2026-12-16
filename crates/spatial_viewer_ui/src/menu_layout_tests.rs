@@ -2919,6 +2919,362 @@ mod discover_layout_tests {
         }
     }
 
+    const LONG_SOURCE_URL: &str = "https://gallery.example/photos/2026/harbor-at-dusk/long-exposure/bracketed-set-04/harbor-00-original-4096x5120-uncompressed-master.png";
+
+    fn rv_preview_long_url(size: UVec2) -> App {
+        let mut app = rv_review(size, 8);
+        {
+            let mut p = app.world_mut().resource_mut::<Panel>();
+            p.review.items[0].source_url = LONG_SOURCE_URL.into();
+            p.review.preview_digest = Some("dig-000".into());
+        }
+        settle(&mut app);
+        app.world_mut().resource_mut::<Panel>().actions.clear();
+        app
+    }
+
+    #[test]
+    fn preview_long_source_url_ends_in_ellipsis_and_keeps_full_address_for_hover_and_copy() {
+        use crate::discovery_panel::preview::{
+            PreviewCopyUrlButton, PreviewSourceUrlText, PreviewSourceWell,
+        };
+        use crate::discovery_panel::DiscoveryUiAction;
+        use crate::hover_tip::HoverTip;
+
+        for size in [UVec2::new(1600, 1000), UVec2::new(1120, 720)] {
+            let mut app = rv_preview_long_url(size);
+            let well = rv_one::<PreviewSourceWell>(&mut app);
+            let text = rv_one::<PreviewSourceUrlText>(&mut app);
+            {
+                let world = app.world();
+                let shown = &world.get::<Text>(text).unwrap().0;
+                assert!(
+                    shown.ends_with('\u{2026}') && shown.chars().count() > 12,
+                    "{size}: long source shown as {shown:?}"
+                );
+                assert!(
+                    LONG_SOURCE_URL.starts_with(shown.trim_end_matches('\u{2026}')),
+                    "{size}: {shown:?} is not the start of the address"
+                );
+                let well_r = logical_rect(world, well);
+                let text_r = logical_rect(world, text);
+                assert!(
+                    text_r.width() > 40.0
+                        && text_r.min.x >= well_r.min.x
+                        && text_r.max.x <= well_r.max.x - 9.0,
+                    "{size}: source text {text_r:?} ran past the well {well_r:?}"
+                );
+                let layout = world.get::<bevy::text::TextLayoutInfo>(text).unwrap();
+                let glyphs_w = layout.size.x / layout.scale_factor.max(f32::EPSILON);
+                assert!(
+                    text_r.min.x + glyphs_w <= well_r.max.x - 9.0,
+                    "{size}: source glyphs ({glyphs_w}px) ran past the well {well_r:?}"
+                );
+                assert_eq!(world.get::<HoverTip>(well).unwrap().0, LONG_SOURCE_URL);
+            }
+
+            let copy = rv_one::<PreviewCopyUrlButton>(&mut app);
+            rv_click(&mut app, copy, 2);
+            let copied: Vec<String> = app
+                .world()
+                .resource::<Panel>()
+                .actions
+                .iter()
+                .filter_map(|a| match a {
+                    DiscoveryUiAction::CopySourceUrl { url } => Some(url.clone()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(copied, [LONG_SOURCE_URL.to_owned()], "{size}");
+        }
+    }
+
+    #[test]
+    fn preview_source_tooltip_wraps_an_unbroken_address_inside_the_chip() {
+        use crate::discovery_panel::preview::PreviewSourceWell;
+        use crate::hover_tip::{spawn_hover_tip, HoverTipRoot, HoverTipText};
+
+        let unbroken = format!("https://gallery.example/{}.png", "harbor".repeat(24));
+        let signed = format!(
+            "https://cdn.example/a/harbor.png?sig={}&exp=1",
+            "Xk9fQ2".repeat(270)
+        );
+        // Hyphens wrap early, so lines end well short of the chip's width.
+        let hyphenated = format!(
+            "https://cdn.example/{}",
+            "AbcdEfghijkLmnpQRstUVWXyZ12-".repeat(60)
+        );
+        assert!(signed.len() > 1_600 && hyphenated.len() > 1_600);
+        for size in [UVec2::new(1600, 1000), UVec2::new(1120, 720)] {
+            for url in [&unbroken, &signed, &hyphenated] {
+                let mut app = rv_review(size, 8);
+                app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+                    std::time::Duration::from_millis(200),
+                ));
+                app.world_mut()
+                    .commands()
+                    .spawn(Node {
+                        // The app's window-sized UI root.
+                        width: Val::Percent(100.0),
+                        height: Val::Percent(100.0),
+                        position_type: PositionType::Absolute,
+                        ..default()
+                    })
+                    .with_children(spawn_hover_tip);
+                {
+                    let mut p = app.world_mut().resource_mut::<Panel>();
+                    p.review.items[0].source_url = url.clone();
+                    p.review.preview_digest = Some("dig-000".into());
+                }
+                settle(&mut app);
+                // A previous tip left the chip at the window's right edge.
+                let chip = rv_one::<HoverTipRoot>(&mut app);
+                app.world_mut().get_mut::<Node>(chip).unwrap().left = Val::Px(size.x as f32 - 24.0);
+                let well = rv_one::<PreviewSourceWell>(&mut app);
+                let center = logical_rect(app.world(), well).center();
+                let window = rv_one::<PrimaryWindow>(&mut app);
+                app.world_mut()
+                    .get_mut::<Window>(window)
+                    .unwrap()
+                    .set_cursor_position(Some(center));
+                settle(&mut app);
+                settle(&mut app);
+                let chip = rv_one::<HoverTipRoot>(&mut app);
+                let text = rv_one::<HoverTipText>(&mut app);
+                let w = app.world();
+                assert_eq!(w.get::<Visibility>(chip), Some(&Visibility::Inherited));
+                assert_eq!(&w.get::<Text>(text).unwrap().0, url);
+                let chip_r = logical_rect(w, chip);
+                let text_r = logical_rect(w, text);
+                let layout = w.get::<bevy::text::TextLayoutInfo>(text).unwrap();
+                let glyphs = layout.size / layout.scale_factor.max(f32::EPSILON);
+                assert!(
+                    glyphs.x <= text_r.width() + 0.5
+                        && glyphs.y > 30.0
+                        && text_r.min.y + glyphs.y <= chip_r.max.y + 0.5
+                        && chip_r.min.y >= 0.0
+                        && chip_r.max.y <= size.y as f32
+                        && chip_r.max.x <= size.x as f32,
+                    "{size} {}-byte address clipped: glyph run {glyphs:?} in text box \
+                     {text_r:?}, chip {chip_r:?}",
+                    url.len()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn preview_short_source_url_is_shown_whole() {
+        use crate::discovery_panel::preview::PreviewSourceUrlText;
+        for size in [UVec2::new(1600, 1000), UVec2::new(1120, 720)] {
+            let mut app = rv_review(size, 8);
+            {
+                let mut p = app.world_mut().resource_mut::<Panel>();
+                p.review.items[0].source_url = "https://ex.io/a.png".into();
+                p.review.preview_digest = Some("dig-000".into());
+            }
+            settle(&mut app);
+            let text = rv_one::<PreviewSourceUrlText>(&mut app);
+            assert_eq!(
+                app.world().get::<Text>(text).unwrap().0,
+                "https://ex.io/a.png",
+                "{size}"
+            );
+        }
+    }
+
+    #[test]
+    fn preview_covers_the_body_opaquely_and_leaves_header_and_footer_live() {
+        use bevy::color::Alpha;
+        for size in [UVec2::new(1600, 1000), UVec2::new(1120, 720)] {
+            let mut app = rv_review(size, 8);
+            app.world_mut()
+                .resource_mut::<Panel>()
+                .review
+                .preview_digest = Some("dig-000".into());
+            settle(&mut app);
+
+            let overlay = rv_one::<PreviewOverlayRoot>(&mut app);
+            let body = rv_one::<DiscoverBody>(&mut app);
+            let tabs = rv_one::<DiscoverHeaderTabs>(&mut app);
+            let save = rv_one::<ReviewFooterPrimaryButton>(&mut app);
+            let covered = rv_one::<crate::discovery_panel::review::ReviewWorkspaceRoot>(&mut app);
+            {
+                let world = app.world();
+                let bg = world.get::<BackgroundColor>(overlay).unwrap().0;
+                assert_eq!(bg.alpha(), 1.0, "{size}: covered grid shows through");
+                // The rounded overlay corners must not reveal covered text.
+                assert_eq!(
+                    world.get::<Visibility>(covered),
+                    Some(&Visibility::Hidden),
+                    "{size}"
+                );
+                let overlay_r = logical_rect(world, overlay);
+                assert!(approx_rect(overlay_r, logical_rect(world, body), 0.5));
+                for (name, e) in [("tabs", tabs), ("save", save)] {
+                    let r = logical_rect(world, e);
+                    assert!(
+                        r.max.y <= overlay_r.min.y || r.min.y >= overlay_r.max.y,
+                        "{size}: overlay {overlay_r:?} covers live {name} {r:?}"
+                    );
+                }
+            }
+
+            // Footer save works with the preview open.
+            app.world_mut()
+                .resource_mut::<Panel>()
+                .review
+                .selected
+                .insert("dig-000".into());
+            settle(&mut app);
+            rv_click(&mut app, save, 2);
+            {
+                let p = app.world().resource::<Panel>();
+                assert!(
+                    p.review.committing
+                        && p.actions
+                            .iter()
+                            .any(|a| format!("{a:?}").starts_with("Commit")),
+                    "{size}: footer save did nothing under preview: {:?}",
+                    p.actions
+                );
+            }
+
+            // Header navigation works with the preview open.
+            let mut app = rv_review(size, 8);
+            app.world_mut()
+                .resource_mut::<Panel>()
+                .review
+                .preview_digest = Some("dig-000".into());
+            settle(&mut app);
+            let pools_tab = {
+                let w = app.world_mut();
+                w.query::<(Entity, &DiscoverTabSegment)>()
+                    .iter(w)
+                    .find(|(_, t)| t.0 == DiscoveryWorkspace::Pools)
+                    .unwrap()
+                    .0
+            };
+            rv_click(&mut app, pools_tab, 2);
+            let p = app.world().resource::<Panel>();
+            assert_eq!(p.workspace, DiscoveryWorkspace::Pools, "{size}");
+            assert!(!p.preview_open(), "{size}");
+            let covered = rv_one::<crate::discovery_panel::review::ReviewWorkspaceRoot>(&mut app);
+            assert_eq!(
+                app.world().get::<Visibility>(covered),
+                Some(&Visibility::Inherited),
+                "{size}: closing the preview must reveal the Review workspace"
+            );
+        }
+    }
+
+    #[test]
+    fn preview_selection_is_not_styled_like_the_save_action() {
+        use crate::discovery_panel::preview::PreviewSelectRing;
+        let mut app = rv_review(UVec2::new(1600, 1000), 8);
+        {
+            let mut p = app.world_mut().resource_mut::<Panel>();
+            p.review.selected.insert("dig-000".into());
+            p.review.preview_digest = Some("dig-000".into());
+        }
+        settle(&mut app);
+        let sel = rv_one::<PreviewSelectButton>(&mut app);
+        let ring = rv_one::<PreviewSelectRing>(&mut app);
+        let save = rv_one::<ReviewFooterPrimaryButton>(&mut app);
+        let world = app.world();
+        let sel_key = world.get::<HudKey>(sel).unwrap();
+        let save_key = world.get::<HudKey>(save).unwrap();
+        assert!(save_key.selected);
+        assert!(
+            !sel_key.selected,
+            "a selected image must not light its key like the Save action"
+        );
+        let theme = world.resource::<crate::hud_style::HudTheme>();
+        assert_eq!(
+            world.get::<BackgroundColor>(ring).unwrap().0,
+            crate::hud_style::ui_color(theme.search.highlight),
+            "the preview ring must match the grid's selected ring"
+        );
+    }
+
+    #[test]
+    fn preview_and_grid_tiles_show_the_same_score_units() {
+        use crate::discovery_panel::preview::{
+            PreviewCompactDeltaText, PreviewCompactMatchText, PreviewWideDeltaText,
+            PreviewWideMatchBig,
+        };
+        use crate::discovery_panel::review::{ReviewTileDeltaText, ReviewTileMatchText};
+        for (size, wide) in [
+            (UVec2::new(1600, 1000), true),
+            (UVec2::new(1120, 720), false),
+        ] {
+            let mut app = rv_review(size, 8);
+            let tile_texts = |app: &mut App| {
+                let w = app.world_mut();
+                let m = w
+                    .query::<(&ReviewTileMatchText, &Text)>()
+                    .iter(w)
+                    .map(|(_, t)| t.0.clone())
+                    .find(|t| t.contains("92%"))
+                    .unwrap();
+                let d = w
+                    .query::<(&ReviewTileDeltaText, &Text)>()
+                    .iter(w)
+                    .map(|(_, t)| t.0.clone())
+                    .find(|t| t.starts_with("+17.5"))
+                    .unwrap();
+                (m, d)
+            };
+            let (tile_m, tile_d) = tile_texts(&mut app);
+            app.world_mut()
+                .resource_mut::<Panel>()
+                .review
+                .preview_digest = Some("dig-000".into());
+            settle(&mut app);
+            let text_of = |app: &mut App, e: Entity| app.world().get::<Text>(e).unwrap().0.clone();
+            let (m, d) = if wide {
+                let (me, de) = (
+                    rv_one::<PreviewWideMatchBig>(&mut app),
+                    rv_one::<PreviewWideDeltaText>(&mut app),
+                );
+                (text_of(&mut app, me), text_of(&mut app, de))
+            } else {
+                let (me, de) = (
+                    rv_one::<PreviewCompactMatchText>(&mut app),
+                    rv_one::<PreviewCompactDeltaText>(&mut app),
+                );
+                (text_of(&mut app, me), text_of(&mut app, de))
+            };
+            assert_eq!(m, "92%", "{size}");
+            assert_eq!(d, "+17.5", "{size}");
+            assert!(
+                tile_m.ends_with(&m),
+                "{size}: tile {tile_m:?} vs preview {m:?}"
+            );
+            assert!(
+                tile_d.starts_with(&d),
+                "{size}: tile {tile_d:?} vs preview {d:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn review_sort_uses_the_same_active_segment_as_other_discover_switches() {
+        use crate::hud_style::{HudAccent, HudSegmented};
+        let mut app = rv_review(UVec2::new(1600, 1000), 8);
+        let sort = rv_one::<ReviewSortTrack>(&mut app);
+        let tabs = rv_one::<DiscoverHeaderTabs>(&mut app);
+        let world = app.world();
+        assert_eq!(
+            world.get::<HudSegmented>(sort).unwrap().accent,
+            HudAccent::Hardware
+        );
+        assert_eq!(
+            world.get::<HudSegmented>(sort).unwrap().accent,
+            world.get::<HudSegmented>(tabs).unwrap().accent
+        );
+    }
+
     #[test]
     fn rv_preview_overlay_captures_wheel_from_review_grid() {
         use crate::menu_style::MenuScrollBody;
