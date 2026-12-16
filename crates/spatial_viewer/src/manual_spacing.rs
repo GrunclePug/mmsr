@@ -2567,15 +2567,9 @@ mod tests {
                 axis: BillboardFacingAxis::All,
             })
             .insert_resource(BillboardControls {
-                max_texture_side: 0,
-                texture_budget_mib: 1,
-                tile_cache_enabled: spatial_viewer_ui::DEFAULT_TILE_CACHE_ENABLED,
-                tile_cache_budget_mib: spatial_viewer_ui::DEFAULT_TILE_CACHE_MIB,
-                billboards_pill_expanded: false,
-                show_coordinates: false,
-                snap_to_grid: false,
                 grow_on_hover: false,
                 score_strength: 0.0,
+                ..BillboardControls::new(1, 0)
             })
             .init_resource::<TranslateGizmo>()
             .init_resource::<FolderHandles>()

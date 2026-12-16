@@ -34,6 +34,8 @@ pub(crate) const SMALL_KEY_HEIGHT: f32 = 24.0;
 pub(crate) const WELL_ROW_HEIGHT: f32 = 32.0;
 /// Height of a slider's display glass.
 const SLIDER_GLASS_HEIGHT: f32 = 20.0;
+/// Height of the display glass in the dock's compact drawers.
+const COMPACT_SLIDER_GLASS_HEIGHT: f32 = 8.0;
 /// A toggle switch's size.
 pub(crate) const TOGGLE_SIZE: Vec2 = Vec2::new(38.0, 20.0);
 /// Gap between the parts of a panel.
@@ -1100,6 +1102,25 @@ pub fn spawn_slider_with_head(
     slider: impl Bundle,
     fill: impl Bundle,
 ) {
+    spawn_slider_with_glass_height(parent, head, slider, fill, SLIDER_GLASS_HEIGHT);
+}
+
+pub(crate) fn spawn_compact_slider_with_head(
+    parent: &mut ChildSpawnerCommands,
+    head: impl FnOnce(&mut ChildSpawnerCommands),
+    slider: impl Bundle,
+    fill: impl Bundle,
+) {
+    spawn_slider_with_glass_height(parent, head, slider, fill, COMPACT_SLIDER_GLASS_HEIGHT);
+}
+
+fn spawn_slider_with_glass_height(
+    parent: &mut ChildSpawnerCommands,
+    head: impl FnOnce(&mut ChildSpawnerCommands),
+    slider: impl Bundle,
+    fill: impl Bundle,
+    glass_height: f32,
+) {
     parent
         .spawn(Node {
             width: Val::Percent(100.0),
@@ -1113,7 +1134,7 @@ pub fn spawn_slider_with_head(
                 .spawn((
                     Button,
                     Node {
-                        height: Val::Px(SLIDER_GLASS_HEIGHT + 2.0 * NEEDLE_OVERHANG_PX),
+                        height: Val::Px(glass_height + 2.0 * NEEDLE_OVERHANG_PX),
                         margin: UiRect::horizontal(Val::Px(MATRIX_PAD.x)),
                         ..default()
                     },
@@ -1339,6 +1360,101 @@ mod tests {
         assert!((fraction(&slider.app, slider.display) - 0.75).abs() < 1e-6);
         assert!(slider.hovered());
         assert!(!slider.dimmed());
+    }
+
+    #[test]
+    fn billboard_texture_sharpness_tracks_a_held_drag_and_updates_its_display() {
+        use crate::{BillboardControls, BillboardFacingSettings, BillboardStats};
+
+        let mut controls = BillboardControls::new(512, 0);
+        controls.billboards_pill_expanded = true;
+        let mut app = App::new();
+        app.insert_resource(controls)
+            .init_resource::<BillboardFacingSettings>()
+            .init_resource::<BillboardStats>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<HudTheme>()
+            .add_systems(Startup, |mut commands: Commands| {
+                commands
+                    .spawn(Node::default())
+                    .with_children(crate::spawn_billboards_pill);
+            })
+            .add_systems(
+                Update,
+                (
+                    crate::handle_billboard_buttons,
+                    crate::update_billboard_text,
+                    crate::update_billboard_panels,
+                )
+                    .chain(),
+            )
+            .add_systems(PostUpdate, sync_menu_sliders);
+        app.update();
+
+        let world = app.world_mut();
+        let (button, children) = world
+            .query::<(Entity, &ViewerUiButton, &Children)>()
+            .iter(world)
+            .find_map(|(entity, kind, children)| {
+                matches!(kind, ViewerUiButton::SetTextureSharpnessFromSlider)
+                    .then_some((entity, children))
+            })
+            .expect("texture sharpness slider");
+        let display = children
+            .iter()
+            .find(|&child| world.get::<SliderDisplay>(child).is_some())
+            .expect("texture sharpness display");
+        let readout = world
+            .query::<(Entity, &ViewerUiText)>()
+            .iter(world)
+            .find_map(|(entity, kind)| {
+                matches!(kind, ViewerUiText::BillboardTextureSharpnessSummary).then_some(entity)
+            })
+            .expect("texture sharpness readout");
+        let assert_value = |app: &App, expected: f32, label: &str| {
+            let world = app.world();
+            assert_eq!(
+                world.resource::<BillboardControls>().texture_sharpness(),
+                expected
+            );
+            assert_eq!(world.get::<Text>(readout).unwrap().0, label);
+            assert!((fraction(app, display) - expected).abs() < 1e-6);
+            assert!(
+                (world.get::<DotMatrix>(display).unwrap().marker.unwrap() - expected).abs() < 1e-6
+            );
+        };
+        assert_value(&app, 0.5, "50%");
+
+        let world = app.world_mut();
+        world
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Left);
+        *world.get_mut::<Interaction>(button).unwrap() = Interaction::Pressed;
+        for (cursor_x, expected, label) in [
+            (-0.6, 0.0, "0%"),
+            (-0.18, 0.3, "30%"),
+            (0.12, 0.6, "60%"),
+            (0.17, 0.65, "65%"),
+            (0.6, 1.0, "100%"),
+        ] {
+            app.world_mut()
+                .get_mut::<RelativeCursorPosition>(button)
+                .unwrap()
+                .normalized = Some(Vec2::new(cursor_x, 0.0));
+            app.update();
+            assert_value(&app, expected, label);
+        }
+
+        let world = app.world_mut();
+        world
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .release(MouseButton::Left);
+        world
+            .get_mut::<RelativeCursorPosition>(button)
+            .unwrap()
+            .normalized = Some(Vec2::ZERO);
+        app.update();
+        assert_value(&app, 1.0, "100%");
     }
 
     #[test]

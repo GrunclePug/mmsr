@@ -1087,6 +1087,7 @@ mod tests {
 
     #[test]
     fn all_drawers_clear_the_right_column_status_and_gizmo() {
+        use crate::hud_style::{add_embedded_fonts, layout_engraved_labels, style_key_labels};
         use crate::session_hud::SessionPill;
         use crate::{HudRightColumn, SessionHudState};
 
@@ -1110,6 +1111,7 @@ mod tests {
                 bevy::picking::InteractionPlugin,
                 UiPlugin,
             ))
+            .init_resource::<HudTheme>()
             .init_resource::<EditControls>()
             .init_resource::<ExperimentalSettings>()
             .init_resource::<FolderControls>()
@@ -1161,10 +1163,19 @@ mod tests {
             )
             .add_systems(
                 PostUpdate,
-                (sync_caps, fit_drawers, fit_dock)
+                (
+                    sync_caps,
+                    fit_drawers,
+                    fit_dock,
+                    style_ink,
+                    style_key_labels,
+                    layout_engraved_labels,
+                )
                     .chain()
                     .before(UiSystems::Prepare),
             );
+            // Measure the same labels and readouts that the viewer lays out.
+            add_embedded_fonts(&mut app);
             app.world_mut().spawn((
                 Window {
                     resolution: (width, height).into(),

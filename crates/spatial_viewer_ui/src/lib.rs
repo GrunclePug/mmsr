@@ -321,6 +321,8 @@ pub struct BillboardFacingSettings {
 #[derive(Resource)]
 pub struct BillboardControls {
     pub max_texture_side: u32,
+    /// Normalized sharpness of billboard textures.
+    pub texture_sharpness: f32,
     /// VRAM ceiling, in MiB, for resident billboard textures.
     pub texture_budget_mib: u32,
     /// Disk-backed cache (`true`, default): persist Tier-0 BC1+zstd tiles in a
@@ -973,6 +975,7 @@ pub enum ViewerUiButton {
     NavigateScores(ScoreNavigationRequest),
     TextureLower,
     TextureHigher,
+    SetTextureSharpnessFromSlider,
     SetTextureBudgetFromSlider,
     ToggleTileDiskCache,
     SetTileCacheBudgetFromSlider,
@@ -1132,6 +1135,7 @@ pub enum ViewerUiText {
     BillboardCoordinatesMark,
     BillboardGridSnapMark,
     BillboardHoverGrowthMark,
+    BillboardTextureSharpnessSummary,
     BillboardTextureBudgetSummary,
     BillboardTileCacheMark,
     BillboardTileCacheSummary,
@@ -1242,6 +1246,7 @@ pub enum ViewerUiPanel {
     ControlDropdownOptionInfo(usize),
     BillboardsPill,
     BillboardsExpanded,
+    BillboardTextureSharpnessFill,
     BillboardTextureBudgetFill,
     BillboardTileCacheFill,
     FolderPill,
@@ -1718,10 +1723,12 @@ impl BillboardControls {
     /// Whether billboards grow on hover before the user has chosen.
     pub const DEFAULT_GROW_ON_HOVER: bool = true;
     pub const DEFAULT_SCORE_STRENGTH: f32 = 0.85;
+    pub const DEFAULT_TEXTURE_SHARPNESS: f32 = 0.5;
 
     pub fn new(texture_budget_mib: u32, max_texture_side: u32) -> Self {
         Self {
             max_texture_side,
+            texture_sharpness: Self::DEFAULT_TEXTURE_SHARPNESS,
             texture_budget_mib,
             tile_cache_enabled: DEFAULT_TILE_CACHE_ENABLED,
             tile_cache_budget_mib: DEFAULT_TILE_CACHE_MIB,
@@ -1736,6 +1743,14 @@ impl BillboardControls {
     /// The VRAM ceiling in bytes, as the loader accounts for it.
     pub fn texture_budget_bytes(&self) -> usize {
         self.texture_budget_mib as usize * 1024 * 1024
+    }
+
+    pub fn texture_sharpness(&self) -> f32 {
+        if self.texture_sharpness.is_finite() {
+            self.texture_sharpness.clamp(0.0, 1.0)
+        } else {
+            Self::DEFAULT_TEXTURE_SHARPNESS
+        }
     }
 
     pub fn score_strength(&self) -> f32 {
@@ -2395,6 +2410,13 @@ pub fn handle_billboard_buttons(
                 continue;
             };
             match button {
+                ViewerUiButton::SetTextureSharpnessFromSlider if position.x.is_finite() => {
+                    // Snap to 5% increments.
+                    let sharpness = (position.x.clamp(0.0, 1.0) * 20.0).round() / 20.0;
+                    if billboard_controls.texture_sharpness != sharpness {
+                        billboard_controls.texture_sharpness = sharpness;
+                    }
+                }
                 ViewerUiButton::SetTextureBudgetFromSlider => {
                     billboard_controls.set_texture_budget_from_slider(position.x);
                 }
@@ -2791,6 +2813,12 @@ pub fn update_billboard_text(
                     format!("{:.0}%", billboard_controls.score_strength() * 100.0),
                 );
             }
+            ViewerUiText::BillboardTextureSharpnessSummary => {
+                set_text_if_neq(
+                    &mut text,
+                    format!("{:.0}%", billboard_controls.texture_sharpness() * 100.0),
+                );
+            }
             ViewerUiText::BillboardTextureBudgetSummary => {
                 let used_gib =
                     billboard_stats.texture_bytes_used as f32 / (1024.0 * 1024.0 * 1024.0);
@@ -3130,6 +3158,13 @@ pub fn update_billboard_panels(
                     &mut node,
                     |node| &mut node.display,
                     display_if(billboard_controls.billboards_pill_expanded),
+                );
+            }
+            ViewerUiPanel::BillboardTextureSharpnessFill => {
+                set_field(
+                    &mut node,
+                    |node| &mut node.width,
+                    Val::Percent(billboard_controls.texture_sharpness() * 100.0),
                 );
             }
             _ => {}
@@ -4242,6 +4277,22 @@ fn spawn_billboards_pill(parent: &mut ChildSpawnerCommands) {
                                         group.commands().entity(key).insert(HudSegment(index));
                                     }
                                 });
+                            menu_style::spawn_compact_slider_with_head(
+                                appearance,
+                                |slider| {
+                                    slider.spawn(readout.clone()).with_children(|row| {
+                                        row.spawn(EngravedLabel::new("Texture sharpness"));
+                                        spawn_hud_text(
+                                            row,
+                                            ViewerUiText::BillboardTextureSharpnessSummary,
+                                            TextRole::Mono,
+                                            LabelInk::Primary,
+                                        );
+                                    });
+                                },
+                                ViewerUiButton::SetTextureSharpnessFromSlider,
+                                ViewerUiPanel::BillboardTextureSharpnessFill,
+                            );
                         });
                         row.spawn(column).with_children(|detail| {
                             detail.spawn(
@@ -4863,6 +4914,23 @@ mod tests {
         assert_eq!(volume_after_press_at(-0.5), 0.0);
         assert_eq!(volume_after_press_at(0.0), 0.5);
         assert_eq!(volume_after_press_at(0.5), 1.0);
+    }
+
+    #[test]
+    fn billboard_texture_sharpness_sanitizes_stored_values() {
+        let mut controls = BillboardControls::new(512, 0);
+        assert_eq!(controls.texture_sharpness(), 0.5);
+        for (stored, expected) in [
+            (-0.1, 0.0),
+            (0.42, 0.42),
+            (1.1, 1.0),
+            (f32::NAN, 0.5),
+            (f32::INFINITY, 0.5),
+            (f32::NEG_INFINITY, 0.5),
+        ] {
+            controls.texture_sharpness = stored;
+            assert_eq!(controls.texture_sharpness(), expected);
+        }
     }
 
     /// The dot-matrix texture budget slider draws its own rounded glass; a
