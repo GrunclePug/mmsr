@@ -54,6 +54,17 @@ struct HoverTipKey {
 pub struct HoverTipDwell {
     key: Option<HoverTipKey>,
     elapsed: f32,
+    /// Width cap the key's text needed beyond the standard one to fit.
+    widened: Option<f32>,
+}
+
+/// Horizontal and vertical chip padding.
+const TIP_PAD: Vec2 = Vec2::new(10.0, 7.0);
+
+/// The wider cap to try when text laid out at `width` ran `text_h` tall but
+/// only `room_h` fits: grows at least a pixel, never past `bounds_w`.
+pub fn widened_tip_width(width: f32, text_h: f32, room_h: f32, bounds_w: f32) -> f32 {
+    (width * text_h / room_h.max(1.0) * 1.1).clamp(width + 1.0, bounds_w.max(width))
 }
 
 /// Spawns the shared [`HoverTip`] floating chip at the window root.
@@ -64,7 +75,7 @@ pub fn spawn_hover_tip(parent: &mut ChildSpawnerCommands) {
                 display: Display::None,
                 position_type: PositionType::Absolute,
                 max_width: Val::Px(TIP_MAX_WIDTH),
-                padding: UiRect::axes(Val::Px(10.0), Val::Px(7.0)),
+                padding: UiRect::axes(Val::Px(TIP_PAD.x), Val::Px(TIP_PAD.y)),
                 flex_direction: FlexDirection::Column,
                 overflow: Overflow::clip(),
                 ..default()
@@ -78,6 +89,8 @@ pub fn spawn_hover_tip(parent: &mut ChildSpawnerCommands) {
         ))
         .with_child((
             Text::default(),
+            // Long addresses have no spaces to wrap at.
+            TextLayout::new_with_linebreak(LineBreak::WordOrCharacter),
             MenuText::new(TextRole::Body, MenuInk::PRIMARY),
             HoverTipText,
         ));
@@ -131,6 +144,9 @@ type HoverTipChipQuery<'w, 's> = Query<
 type HoverTipTextQuery<'w, 's> =
     Query<'w, 's, &'static mut Text, (With<HoverTipText>, Without<HoverTipRoot>)>;
 
+type HoverTipLayoutQuery<'w, 's> =
+    Query<'w, 's, &'static bevy::text::TextLayoutInfo, (With<HoverTipText>, Without<HoverTipRoot>)>;
+
 /// Shows the [`HoverTip`] for the topmost hovered (or keyboard-focused) node
 /// after [`TIP_DWELL_SECS`] and hides it when the pointer leaves or a menu
 /// combobox opens.
@@ -142,6 +158,7 @@ pub fn update_hover_tip(
     sources: HoverTipSourceQuery,
     mut chips: HoverTipChipQuery,
     mut texts: HoverTipTextQuery,
+    layouts: HoverTipLayoutQuery,
     mut dwell: Local<HoverTipDwell>,
 ) {
     let combo_open = combo.as_deref().is_some_and(MenuCombobox::is_open);
@@ -231,6 +248,7 @@ pub fn update_hover_tip(
     if dwell.key.as_ref() != Some(&key) {
         dwell.key = Some(key.clone());
         dwell.elapsed = 0.0;
+        dwell.widened = None;
     } else if let Some(time) = time.as_deref() {
         dwell.elapsed += time.delta_secs();
     }
@@ -252,7 +270,26 @@ pub fn update_hover_tip(
         if node.display != next_display {
             node.display = next_display;
         }
-        let placed = match (shown && laid_out, bounds) {
+        // Text that overran the height cap at this width: widen and lay it
+        // out again before showing it.
+        let overflow = match (shown && laid_out, bounds) {
+            (true, Some(bounds)) => {
+                let (standard_w, max_h) = tip_limits(bounds);
+                let width = dwell.widened.unwrap_or(standard_w);
+                let room_h = max_h - 2.0 * TIP_PAD.y;
+                let text_h = layouts
+                    .iter()
+                    .map(|l| l.size.y / l.scale_factor.max(f32::EPSILON))
+                    .fold(0.0, f32::max);
+                let grow = text_h > room_h + 0.5 && width < bounds.width() - 0.5;
+                if grow {
+                    dwell.widened = Some(widened_tip_width(width, text_h, room_h, bounds.width()));
+                }
+                grow
+            }
+            _ => false,
+        };
+        let placed = match (shown && laid_out && !overflow, bounds) {
             (true, Some(bounds)) => {
                 let size = computed.size() * computed.inverse_scale_factor();
                 let rect = hover_tip_rect(anchor, size, bounds);
@@ -267,7 +304,8 @@ pub fn update_hover_tip(
             _ => false,
         };
         if let Some(bounds) = bounds {
-            let (max_w, max_h) = tip_limits(bounds);
+            let (standard_w, max_h) = tip_limits(bounds);
+            let max_w = dwell.widened.unwrap_or(standard_w).min(bounds.width());
             if node.max_width != Val::Px(max_w) {
                 node.max_width = Val::Px(max_w);
             }
@@ -298,6 +336,15 @@ mod tests {
             inverse_scale_factor: 1.0,
             ..default()
         }
+    }
+
+    #[test]
+    fn widened_tip_width_grows_toward_the_text_and_stops_at_the_bounds() {
+        let w = widened_tip_width(320.0, 1_200.0, 600.0, 1_000.0);
+        assert!(w > 640.0 && w < 1_000.0, "{w}");
+        assert_eq!(widened_tip_width(320.0, 9_000.0, 600.0, 1_000.0), 1_000.0);
+        // Barely over the room still grows by at least a pixel.
+        assert!(widened_tip_width(320.0, 600.6, 600.0, 1_000.0) >= 321.0);
     }
 
     #[test]
