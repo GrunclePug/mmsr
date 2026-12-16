@@ -36,6 +36,7 @@ use bevy::{
     prelude::*,
     render::{
         erased_render_asset::prepare_erased_assets,
+        mesh::allocator::allocate_and_free_meshes,
         render_asset::{prepare_assets, RenderAssets},
         render_resource::{
             AddressMode, AsBindGroup, Buffer, BufferDescriptor, BufferUsages, Extent3d, FilterMode,
@@ -856,16 +857,23 @@ impl Plugin for BaseAtlasPlugin {
                 .init_resource::<ExtractedBaseAtlasCommands>()
                 .init_resource::<BaseAtlasGpuState>()
                 .add_systems(ExtractSchedule, extract_base_atlas_commands)
-                .add_systems(
-                    Render,
-                    prepare_base_atlas_gpu
-                        .in_set(RenderSystems::PrepareAssets)
-                        .after(prepare_assets::<GpuImage>)
-                        .after(prepare_assets::<GpuShaderStorageBuffer>)
-                        .before(prepare_erased_assets::<MeshMaterial3d<BaseBillboardMaterial>>),
-                );
+                .edit_schedule(Render, schedule_base_atlas_uploads);
         }
     }
+}
+
+fn schedule_base_atlas_uploads(schedule: &mut Schedule) {
+    schedule.add_systems(
+        prepare_base_atlas_gpu
+            .in_set(RenderSystems::PrepareAssets)
+            .after(prepare_assets::<GpuImage>)
+            .after(prepare_assets::<GpuShaderStorageBuffer>)
+            // Solari compacts BLAS after mesh allocation. Keep atlas submission
+            // ahead of compaction because wgpu 27 takes the pending writes and
+            // command index locks in opposite orders in those operations.
+            .before(allocate_and_free_meshes)
+            .before(prepare_erased_assets::<MeshMaterial3d<BaseBillboardMaterial>>),
+    );
 }
 
 fn extract_base_atlas_commands(
@@ -4597,6 +4605,29 @@ mod tests {
     use crate::media_decode::encode_base_tile_from_rgba;
     use image::{Rgba, RgbaImage};
     use spatial_api::PointStatus;
+
+    #[test]
+    fn atlas_submission_cannot_overlap_blas_compaction() {
+        use bevy::ecs::schedule::{LogLevel, ScheduleBuildSettings};
+
+        // Solari compacts BLAS after mesh allocation. Model its exclusive use of
+        // the queue so Bevy flags any missing ordering without running a GPU.
+        fn compact_blas(_: ResMut<RenderQueue>) {}
+
+        let mut schedule = Render::base_schedule();
+        schedule.set_build_settings(ScheduleBuildSettings {
+            ambiguity_detection: LogLevel::Error,
+            ..default()
+        });
+        schedule_base_atlas_uploads(&mut schedule);
+        schedule.add_systems((
+            allocate_and_free_meshes.in_set(RenderSystems::PrepareAssets),
+            compact_blas
+                .in_set(RenderSystems::PrepareAssets)
+                .after(allocate_and_free_meshes),
+        ));
+        schedule.initialize(&mut World::new()).unwrap();
+    }
 
     fn test_point(id: usize, pos: Vec3, size: UVec2) -> BillboardPoint {
         BillboardPoint {
