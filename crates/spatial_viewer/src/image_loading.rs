@@ -333,13 +333,8 @@ impl MediaBillboard {
     /// square with transparent padding, so a landscape picture leaves empty
     /// bands above and below it; an unknown size fills the square.
     ///
-    /// TODO: verify, and fix if true, that a video with rotation metadata
-    /// (phone footage stored landscape, tagged to play portrait) gets a
-    /// sideways rect here: the catalog server's `video_metadata` is suspected
-    /// to report the stored size, while ffmpeg auto-rotates the decoded
-    /// frames. Picking and strip placement would then not match the picture.
-    /// Fix by having the catalog report the displayed size, or by deriving
-    /// the rect from the decode.
+    /// For rotated videos, the catalog dimensions can differ from the
+    /// displayed picture. See [issue #28](https://github.com/poipoi300/Mixed-Media-Spatial-Renderer/issues/28).
     pub fn content_half_extents(&self, world_size: f32) -> Vec2 {
         content_half_extents(self.source_size, world_size)
     }
