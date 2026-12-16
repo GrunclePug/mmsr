@@ -38,7 +38,8 @@ use spatial_viewer_ui::discovery_panel::{
 use spatial_viewer_ui::gallery_stamp::{GalleryPageEntry, GalleryStamp};
 use spatial_viewer_ui::scenery::{Preset, ScenerySettings};
 use spatial_viewer_ui::{
-    BillboardControls, ControlPanelState, PauseMenuState, PauseScreen, PluginsPanel, ViewerNotices,
+    BillboardControls, ControlPanelState, PauseMenuState, PauseScreen, PluginsPanel, ScoreHudState,
+    ViewerNotices,
 };
 
 use crate::image_loading::{BillboardSurfaceAssets, MediaBillboard};
@@ -62,6 +63,7 @@ const SHEET_PAD: u32 = 16;
 pub enum GalleryPage {
     HudLive,
     Billboards,
+    BillboardMatches,
     Pause(PauseScreen),
     DiscoverWorkspace(DiscoveryWorkspace),
     DiscoverPreview,
@@ -76,7 +78,7 @@ impl GalleryPage {
     /// fails to compile in the exhaustive matches below and includes the new
     /// screen in the gallery once registered.
     pub fn all() -> Vec<Self> {
-        let mut pages = vec![Self::HudLive, Self::Billboards];
+        let mut pages = vec![Self::HudLive, Self::Billboards, Self::BillboardMatches];
         for &screen in PauseScreen::ALL {
             match screen {
                 PauseScreen::Discover => {
@@ -95,6 +97,7 @@ impl GalleryPage {
         match self {
             Self::HudLive => "hud-live",
             Self::Billboards => "billboards",
+            Self::BillboardMatches => "billboard-matches",
             Self::Pause(screen) => pause_screen_id(screen),
             Self::DiscoverWorkspace(ws) => discover_workspace_id(ws),
             Self::DiscoverPreview => "discover-preview",
@@ -105,6 +108,7 @@ impl GalleryPage {
         match self {
             Self::HudLive => "Live HUD & Controls",
             Self::Billboards => "Billboards",
+            Self::BillboardMatches => "Billboards · Match highlighting",
             Self::Pause(PauseScreen::Main) => "Pause · Main",
             Self::Pause(PauseScreen::Settings) => "Pause · Settings",
             Self::Pause(PauseScreen::CatalogOptions) => "Pause · Catalog Sources",
@@ -124,7 +128,7 @@ impl GalleryPage {
 
     pub const fn group(self) -> &'static str {
         match self {
-            Self::HudLive | Self::Billboards => "HUD",
+            Self::HudLive | Self::Billboards | Self::BillboardMatches => "HUD",
             Self::Pause(_) => "Pause",
             Self::DiscoverWorkspace(_) | Self::DiscoverPreview => "Discover",
         }
@@ -232,6 +236,7 @@ pub fn drive(
     mut plugins_panel: ResMut<PluginsPanel>,
     mut controls: ResMut<ControlPanelState>,
     mut billboards: ResMut<BillboardControls>,
+    mut scores: ResMut<ScoreHudState>,
     mut notices: ResMut<ViewerNotices>,
     mut images: ResMut<Assets<Image>>,
     mut scenery: Option<ResMut<ScenerySettings>>,
@@ -284,7 +289,16 @@ pub fn drive(
                 return;
             }
             let page = run.pages[run.page_index];
-            billboards.billboards_pill_expanded = page == GalleryPage::Billboards;
+            billboards.billboards_pill_expanded = matches!(
+                page,
+                GalleryPage::Billboards | GalleryPage::BillboardMatches
+            );
+            *scores = ScoreHudState::default();
+            if page == GalleryPage::BillboardMatches {
+                scores.has_scores = true;
+                scores.label = Some("Similarity".to_owned());
+                scores.match_count = 8;
+            }
             apply_page(page, &mut pause, &mut panel);
             if let Some(scenery) = scenery.as_mut() {
                 scenery.set_if_neq(page_scenery(page));
@@ -368,7 +382,7 @@ pub fn drive(
 
 fn apply_page(page: GalleryPage, pause: &mut PauseMenuState, panel: &mut Panel) {
     match page {
-        GalleryPage::HudLive | GalleryPage::Billboards => {
+        GalleryPage::HudLive | GalleryPage::Billboards | GalleryPage::BillboardMatches => {
             pause.resume();
         }
         GalleryPage::Pause(screen) => {
@@ -952,6 +966,7 @@ mod tests {
     fn gallery_covers_every_pause_screen_and_discover_workspace_uniquely() {
         let pages = GalleryPage::all();
         assert!(pages.contains(&GalleryPage::Billboards));
+        assert!(pages.contains(&GalleryPage::BillboardMatches));
         let mut ids = HashSet::new();
         for &page in &pages {
             assert!(!page.id().is_empty());

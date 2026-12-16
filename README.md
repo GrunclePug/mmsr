@@ -207,8 +207,10 @@ The panels along the edge of the window:
   adjust **Texture sharpness** while looking at distant images. The slider
   starts at 50% and remembers your choice. Move it right for finer detail or
   left if edges shimmer as you fly. At 0% the viewer uses unbiased mip
-  sampling. You can also toggle growth under the pointer and show coordinates
-  in each axis's color.
+  sampling. When the scene includes scores, **Match highlighting** controls
+  the color of match outlines and how much unscored images dim. Set it to
+  0% to hide the highlighting while keeping the same ranking. You can also
+  toggle growth under the pointer and show coordinates in each axis's color.
 - **Folders.** How many folders the scene has and how many are open, with
   **Open all** and **Close all**, and which parts of a folder show: its tag
   (a folder's right-click menu can override this for that folder), the

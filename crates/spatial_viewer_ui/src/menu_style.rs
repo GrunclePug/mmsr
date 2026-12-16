@@ -1362,8 +1362,7 @@ mod tests {
         assert!(!slider.dimmed());
     }
 
-    #[test]
-    fn billboard_texture_sharpness_tracks_a_held_drag_and_updates_its_display() {
+    fn billboard_popup() -> App {
         use crate::{BillboardControls, BillboardFacingSettings, BillboardStats};
 
         let mut controls = BillboardControls::new(512, 0);
@@ -1372,6 +1371,7 @@ mod tests {
         app.insert_resource(controls)
             .init_resource::<BillboardFacingSettings>()
             .init_resource::<BillboardStats>()
+            .init_resource::<crate::ScoreHudState>()
             .init_resource::<ButtonInput<MouseButton>>()
             .init_resource::<HudTheme>()
             .add_systems(Startup, |mut commands: Commands| {
@@ -1390,7 +1390,87 @@ mod tests {
             )
             .add_systems(PostUpdate, sync_menu_sliders);
         app.update();
+        app
+    }
 
+    #[test]
+    fn billboard_match_highlighting_collapses_without_scores() {
+        let mut app = billboard_popup();
+        let world = app.world_mut();
+        let readout = world
+            .query::<(Entity, &ViewerUiText)>()
+            .iter(world)
+            .find_map(|(entity, kind)| {
+                matches!(kind, ViewerUiText::BillboardScoreStrength).then_some(entity)
+            })
+            .expect("match highlighting readout");
+        let (button, children) = world
+            .query::<(Entity, &ViewerUiButton, &Children)>()
+            .iter(world)
+            .find_map(|(entity, kind, children)| {
+                matches!(kind, ViewerUiButton::SetScoreStrengthFromSlider)
+                    .then_some((entity, children))
+            })
+            .expect("match highlighting slider");
+        let display = children
+            .iter()
+            .find(|&child| world.get::<SliderDisplay>(child).is_some())
+            .expect("match highlighting display");
+        let visible = |world: &World, mut entity| {
+            while let Some(parent) = world.get::<ChildOf>(entity) {
+                entity = parent.parent();
+                if world.get::<Node>(entity).unwrap().display == Display::None {
+                    return false;
+                }
+            }
+            true
+        };
+
+        assert!(!visible(world, readout));
+        assert!(!visible(world, button));
+        *world.get_mut::<Interaction>(button).unwrap() = Interaction::Pressed;
+        world
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Left);
+        // No navigable matches are needed. A drag that outlives the scores must stop changing the value.
+        for (has_scores, cursor_x, expected) in [
+            (true, -0.5, 0.0),
+            (true, 0.5, 1.0),
+            (true, 0.17, 0.65),
+            (false, -0.5, 0.65),
+            (true, -0.5, 0.65),
+        ] {
+            let world = app.world_mut();
+            world.resource_mut::<crate::ScoreHudState>().has_scores = has_scores;
+            world
+                .get_mut::<RelativeCursorPosition>(button)
+                .unwrap()
+                .normalized = Some(Vec2::new(cursor_x, 0.0));
+            app.update();
+            let world = app.world_mut();
+            assert_eq!(visible(world, readout), has_scores);
+            assert_eq!(visible(world, button), has_scores);
+            let controls = world.resource::<crate::BillboardControls>();
+            assert_eq!(controls.score_strength(), expected);
+            assert_eq!(controls.texture_sharpness(), 0.5);
+            assert_eq!(
+                world.get::<Text>(readout).unwrap().0,
+                format!("{:.0}%", expected * 100.0)
+            );
+            assert!((fraction(&app, display) - expected).abs() < 1e-6);
+            if !has_scores {
+                app.world_mut()
+                    .resource_mut::<ButtonInput<MouseButton>>()
+                    .release(MouseButton::Left);
+            }
+        }
+    }
+
+    #[test]
+    fn billboard_texture_sharpness_tracks_a_held_drag_and_updates_its_display() {
+        use crate::BillboardControls;
+
+        let mut app = billboard_popup();
         let world = app.world_mut();
         let (button, children) = world
             .query::<(Entity, &ViewerUiButton, &Children)>()

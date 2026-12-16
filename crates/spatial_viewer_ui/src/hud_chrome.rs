@@ -894,6 +894,7 @@ mod tests {
         app.add_plugins(MinimalPlugins)
             .init_resource::<PauseMenuState>()
             .init_resource::<crate::BillboardStats>()
+            .init_resource::<crate::ScoreHudState>()
             .init_resource::<crate::BillboardFacingSettings>()
             .init_resource::<crate::BenchmarkControls>()
             .init_resource::<FolderControls>()
@@ -1119,6 +1120,7 @@ mod tests {
             .init_resource::<PauseMenuState>()
             .init_resource::<crate::TextEntry>()
             .init_resource::<crate::BillboardStats>()
+            .init_resource::<crate::ScoreHudState>()
             .init_resource::<crate::BillboardFacingSettings>()
             .init_resource::<crate::BenchmarkControls>()
             .insert_resource(crate::BillboardControls::new(512, 0))
@@ -1186,9 +1188,10 @@ mod tests {
             app.update();
 
             let world = app.world_mut();
-            world
-                .resource_mut::<crate::BillboardControls>()
-                .billboards_pill_expanded = true;
+            world.resource_mut::<crate::ScoreHudState>().has_scores = true;
+            let mut controls = world.resource_mut::<crate::BillboardControls>();
+            controls.billboards_pill_expanded = true;
+            controls.score_strength = 1.0;
             let mut caps = world.query::<(&DockCap, &mut Interaction)>();
             for (cap, mut interaction) in caps.iter_mut(world) {
                 if matches!(cap, DockCap::Folders | DockCap::Search) {
@@ -1200,6 +1203,37 @@ mod tests {
             app.update();
 
             let world = app.world_mut();
+            let label = world
+                .query::<(&EngravedLabel, &ComputedNode, &UiGlobalTransform)>()
+                .iter(world)
+                .find_map(|(label, node, transform)| {
+                    (label.text == "Match highlighting").then(|| rect(node, transform))
+                })
+                .expect("match highlighting label");
+            let mut readouts = world.query::<(&ViewerUiText, &ComputedNode, &UiGlobalTransform)>();
+            let strength = readouts
+                .iter(world)
+                .find_map(|(text, node, transform)| {
+                    matches!(text, ViewerUiText::BillboardScoreStrength)
+                        .then(|| rect(node, transform))
+                })
+                .unwrap();
+            let sharpness = readouts
+                .iter(world)
+                .find_map(|(text, node, transform)| {
+                    matches!(text, ViewerUiText::BillboardTextureSharpnessSummary)
+                        .then(|| rect(node, transform))
+                })
+                .unwrap();
+            assert!(
+                label.width() > 0.0 && strength.width() > 0.0 && label.max.x < strength.min.x,
+                "{width}x{height}: {label:?} overlaps {strength:?}"
+            );
+            assert!(
+                (sharpness.min.y - strength.min.y).abs() <= 1.0
+                    && (sharpness.max.y - strength.max.y).abs() <= 1.0,
+                "{width}x{height}: misaligned percentages {sharpness:?} and {strength:?}"
+            );
             let window = Rect::from_corners(Vec2::ZERO, Vec2::new(width as f32, height as f32));
             let gizmo = hud_gizmo_rect(window.size()).unwrap();
             let mut right =

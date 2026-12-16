@@ -970,8 +970,7 @@ pub enum ViewerUiButton {
     ToggleBillboardCoordinates,
     ToggleBillboardGridSnap,
     ToggleBillboardHoverGrowth,
-    LowerScoreStrength,
-    RaiseScoreStrength,
+    SetScoreStrengthFromSlider,
     NavigateScores(ScoreNavigationRequest),
     TextureLower,
     TextureHigher,
@@ -1246,6 +1245,8 @@ pub enum ViewerUiPanel {
     ControlDropdownOptionInfo(usize),
     BillboardsPill,
     BillboardsExpanded,
+    BillboardScoreStrength,
+    BillboardScoreStrengthFill,
     BillboardTextureSharpnessFill,
     BillboardTextureBudgetFill,
     BillboardTileCacheFill,
@@ -1759,11 +1760,6 @@ impl BillboardControls {
         } else {
             Self::DEFAULT_SCORE_STRENGTH
         }
-    }
-
-    fn adjust_score_strength(&mut self, step: f32) {
-        self.score_strength =
-            ((self.score_strength() * 20.0).round() + step).clamp(0.0, 20.0) / 20.0;
     }
 
     fn lower_texture_limit(&mut self) {
@@ -2388,6 +2384,7 @@ pub fn handle_navigation_buttons(
 pub fn handle_billboard_buttons(
     mut billboard_facing: ResMut<BillboardFacingSettings>,
     mut billboard_controls: ResMut<BillboardControls>,
+    scores: Res<ScoreHudState>,
     mouse_buttons: Res<ButtonInput<MouseButton>>,
     slider_query: Query<
         (
@@ -2409,10 +2406,21 @@ pub fn handle_billboard_buttons(
             let Some(position) = cursor_position.and_then(cursor_fraction) else {
                 continue;
             };
+            // Both percentage sliders snap to 5% increments.
+            let stepped = || (position.x.clamp(0.0, 1.0) * 20.0).round() / 20.0;
             match button {
+                ViewerUiButton::SetScoreStrengthFromSlider
+                    if scores.has_scores
+                        && billboard_controls.billboards_pill_expanded
+                        && position.x.is_finite() =>
+                {
+                    let strength = stepped();
+                    if billboard_controls.score_strength != strength {
+                        billboard_controls.score_strength = strength;
+                    }
+                }
                 ViewerUiButton::SetTextureSharpnessFromSlider if position.x.is_finite() => {
-                    // Snap to 5% increments.
-                    let sharpness = (position.x.clamp(0.0, 1.0) * 20.0).round() / 20.0;
+                    let sharpness = stepped();
                     if billboard_controls.texture_sharpness != sharpness {
                         billboard_controls.texture_sharpness = sharpness;
                     }
@@ -2443,8 +2451,6 @@ pub fn handle_billboard_buttons(
             ViewerUiButton::ToggleBillboardGridSnap => billboard_controls.toggle_snap_to_grid(),
             ViewerUiButton::ToggleBillboardHoverGrowth => billboard_controls.toggle_grow_on_hover(),
             ViewerUiButton::ToggleTileDiskCache => billboard_controls.toggle_tile_cache(),
-            ViewerUiButton::LowerScoreStrength => billboard_controls.adjust_score_strength(-1.0),
-            ViewerUiButton::RaiseScoreStrength => billboard_controls.adjust_score_strength(1.0),
             ViewerUiButton::TextureLower => billboard_controls.lower_texture_limit(),
             ViewerUiButton::TextureHigher => billboard_controls.raise_texture_limit(),
             _ => {}
@@ -3133,12 +3139,14 @@ pub fn update_navigation_panels(
 
 pub fn update_billboard_panels(
     billboard_controls: Res<BillboardControls>,
+    scores: Res<ScoreHudState>,
     added: Query<(), Added<ViewerUiPanel>>,
     mut initialized: Local<bool>,
     mut panel_query: UiPanelQuery,
     mut meters: Query<(&ViewerUiPanel, &mut hud_style::DotMatrix)>,
 ) {
-    if *initialized && !billboard_controls.is_changed() && added.is_empty() {
+    if *initialized && !billboard_controls.is_changed() && !scores.is_changed() && added.is_empty()
+    {
         return;
     }
     *initialized = true;
@@ -3158,6 +3166,20 @@ pub fn update_billboard_panels(
                     &mut node,
                     |node| &mut node.display,
                     display_if(billboard_controls.billboards_pill_expanded),
+                );
+            }
+            ViewerUiPanel::BillboardScoreStrength => {
+                set_field(
+                    &mut node,
+                    |node| &mut node.display,
+                    display_if(scores.has_scores),
+                );
+            }
+            ViewerUiPanel::BillboardScoreStrengthFill => {
+                set_field(
+                    &mut node,
+                    |node| &mut node.width,
+                    Val::Percent(billboard_controls.score_strength() * 100.0),
                 );
             }
             ViewerUiPanel::BillboardTextureSharpnessFill => {
@@ -3445,15 +3467,12 @@ pub fn update_billboard_button_colors(
     *initialized = true;
 
     for (button, key) in &mut keys {
-        match button {
-            ViewerUiButton::TextureLower
-            | ViewerUiButton::TextureHigher
-            | ViewerUiButton::LowerScoreStrength
-            | ViewerUiButton::RaiseScoreStrength => {
-                key.map_unchanged(|key| &mut key.disabled)
-                    .set_if_neq(button_disabled(button, &billboard_controls));
-            }
-            _ => {}
+        if matches!(
+            button,
+            ViewerUiButton::TextureLower | ViewerUiButton::TextureHigher
+        ) {
+            key.map_unchanged(|key| &mut key.disabled)
+                .set_if_neq(button_disabled(button, &billboard_controls));
         }
     }
     for (mark, toggle) in &mut toggles {
@@ -4199,6 +4218,34 @@ const BILLBOARD_AXES: [BillboardFacingAxis; 4] = [
 #[derive(Component)]
 pub struct BillboardAxisSegments;
 
+fn billboard_readout() -> Node {
+    Node {
+        justify_content: JustifyContent::SpaceBetween,
+        align_items: AlignItems::Center,
+        ..default()
+    }
+}
+
+fn spawn_billboard_percentage_slider(
+    parent: &mut ChildSpawnerCommands,
+    label: &str,
+    text: ViewerUiText,
+    button: ViewerUiButton,
+    fill: ViewerUiPanel,
+) {
+    menu_style::spawn_compact_slider_with_head(
+        parent,
+        |slider| {
+            slider.spawn(billboard_readout()).with_children(|row| {
+                row.spawn(EngravedLabel::new(label));
+                hud_chrome::spawn_hud_text(row, text, TextRole::Mono, LabelInk::Primary);
+            });
+        },
+        button,
+        fill,
+    );
+}
+
 fn spawn_billboards_pill(parent: &mut ChildSpawnerCommands) {
     use hud_chrome::{spawn_hud_key, spawn_hud_key_row, spawn_hud_text, spawn_hud_toggle};
     use hud_style::{DotMatrix, HudInteraction, HudSegment, HudSegmented};
@@ -4216,25 +4263,22 @@ fn spawn_billboards_pill(parent: &mut ChildSpawnerCommands) {
             body.row_gap = Val::Px(5.0);
             pill.spawn((body, marker)).with_children(|expanded| {
                 spawn_billboard_stats(expanded);
+                // Keep the percentage sliders together below the two columns of controls.
                 expanded
                     .spawn(Node {
+                        display: Display::Grid,
+                        grid_template_columns: RepeatedGridTrack::flex(2, 1.0),
                         column_gap: Val::Px(12.0),
+                        row_gap: Val::Px(3.0),
                         ..default()
                     })
-                    .with_children(|row| {
+                    .with_children(|grid| {
                         let column = Node {
                             flex_direction: FlexDirection::Column,
                             row_gap: Val::Px(3.0),
-                            flex_basis: Val::ZERO,
-                            flex_grow: 1.0,
                             ..default()
                         };
-                        let readout = Node {
-                            justify_content: JustifyContent::SpaceBetween,
-                            align_items: AlignItems::Center,
-                            ..default()
-                        };
-                        row.spawn(column.clone()).with_children(|appearance| {
+                        grid.spawn(column.clone()).with_children(|appearance| {
                             spawn_hud_toggle(
                                 appearance,
                                 ViewerUiButton::ToggleBillboardCoordinates,
@@ -4277,24 +4321,8 @@ fn spawn_billboards_pill(parent: &mut ChildSpawnerCommands) {
                                         group.commands().entity(key).insert(HudSegment(index));
                                     }
                                 });
-                            menu_style::spawn_compact_slider_with_head(
-                                appearance,
-                                |slider| {
-                                    slider.spawn(readout.clone()).with_children(|row| {
-                                        row.spawn(EngravedLabel::new("Texture sharpness"));
-                                        spawn_hud_text(
-                                            row,
-                                            ViewerUiText::BillboardTextureSharpnessSummary,
-                                            TextRole::Mono,
-                                            LabelInk::Primary,
-                                        );
-                                    });
-                                },
-                                ViewerUiButton::SetTextureSharpnessFromSlider,
-                                ViewerUiPanel::BillboardTextureSharpnessFill,
-                            );
                         });
-                        row.spawn(column).with_children(|detail| {
+                        grid.spawn(column).with_children(|detail| {
                             detail.spawn(
                                 EngravedLabel::new("Cache and detail").with_ink(LabelInk::Header),
                             );
@@ -4305,7 +4333,7 @@ fn spawn_billboards_pill(parent: &mut ChildSpawnerCommands) {
                                     (ViewerUiButton::TextureHigher, "Texture +"),
                                 ],
                             );
-                            detail.spawn(readout.clone()).with_children(|row| {
+                            detail.spawn(billboard_readout()).with_children(|row| {
                                 row.spawn(EngravedLabel::new("Texture VRAM"));
                                 spawn_hud_text(
                                     row,
@@ -4327,7 +4355,7 @@ fn spawn_billboards_pill(parent: &mut ChildSpawnerCommands) {
                                 HudInteraction::default(),
                                 ViewerUiPanel::BillboardTextureBudgetFill,
                             ));
-                            detail.spawn(readout).with_children(|row| {
+                            detail.spawn(billboard_readout()).with_children(|row| {
                                 row.spawn(Node {
                                     align_items: AlignItems::Center,
                                     column_gap: Val::Px(6.0),
@@ -4368,42 +4396,29 @@ fn spawn_billboards_pill(parent: &mut ChildSpawnerCommands) {
                                 HudInteraction::default(),
                                 ViewerUiPanel::BillboardTileCacheFill,
                             ));
-                            detail
-                                .spawn(Node {
-                                    justify_content: JustifyContent::SpaceBetween,
-                                    align_items: AlignItems::Center,
-                                    column_gap: Val::Px(6.0),
-                                    ..default()
-                                })
-                                .with_children(|row| {
-                                    row.spawn(EngravedLabel::new("Score"));
-                                    spawn_hud_text(
-                                        row,
-                                        ViewerUiText::BillboardScoreStrength,
-                                        TextRole::Mono,
-                                        LabelInk::Primary,
-                                    );
-                                    row.spawn(Node {
-                                        column_gap: Val::Px(4.0),
-                                        ..default()
-                                    })
-                                    .with_children(
-                                        |steppers| {
-                                            spawn_hud_key(
-                                                steppers,
-                                                ViewerUiButton::LowerScoreStrength,
-                                                "-",
-                                                HudKey::default(),
-                                            );
-                                            spawn_hud_key(
-                                                steppers,
-                                                ViewerUiButton::RaiseScoreStrength,
-                                                "+",
-                                                HudKey::default(),
-                                            );
-                                        },
-                                    );
-                                });
+                        });
+                        spawn_billboard_percentage_slider(
+                            grid,
+                            "Texture sharpness",
+                            ViewerUiText::BillboardTextureSharpnessSummary,
+                            ViewerUiButton::SetTextureSharpnessFromSlider,
+                            ViewerUiPanel::BillboardTextureSharpnessFill,
+                        );
+                        grid.spawn((
+                            Node {
+                                display: Display::None,
+                                ..default()
+                            },
+                            ViewerUiPanel::BillboardScoreStrength,
+                        ))
+                        .with_children(|parent| {
+                            spawn_billboard_percentage_slider(
+                                parent,
+                                "Match highlighting",
+                                ViewerUiText::BillboardScoreStrength,
+                                ViewerUiButton::SetScoreStrengthFromSlider,
+                                ViewerUiPanel::BillboardScoreStrengthFill,
+                            );
                         });
                     });
             });
@@ -4869,14 +4884,10 @@ pub(crate) fn disabled_button_color() -> Color {
 }
 
 fn button_disabled(button: &ViewerUiButton, controls: &BillboardControls) -> bool {
-    match button {
-        ViewerUiButton::LowerScoreStrength => controls.score_strength() <= 0.0,
-        ViewerUiButton::RaiseScoreStrength => controls.score_strength() >= 1.0,
-        ViewerUiButton::TextureLower | ViewerUiButton::TextureHigher => {
-            controls.max_texture_side == 0
-        }
-        _ => false,
-    }
+    matches!(
+        button,
+        ViewerUiButton::TextureLower | ViewerUiButton::TextureHigher
+    ) && controls.max_texture_side == 0
 }
 
 #[cfg(test)]
@@ -5150,6 +5161,7 @@ mod tests {
         app.insert_resource(BillboardFacingSettings::default());
         app.insert_resource(BillboardControls::new(512, 1024));
         app.insert_resource(BillboardStats::default());
+        app.init_resource::<ScoreHudState>();
         app.insert_resource(DebugSettings::default());
         app.insert_resource(BenchmarkControls::default());
         app.insert_resource(PerformanceMetrics::default());
