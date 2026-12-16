@@ -205,6 +205,7 @@ struct SettingsFile {
     animations: SavedAnimations,
     /// The billboards pill's "Grow on hover".
     billboard_grow_on_hover: bool,
+    billboard_texture_sharpness: f32,
     /// Whether the bounded single-file BC1+zstd Tier-0 tile disk cache is enabled.
     tile_cache_enabled: bool,
     /// Maximum size of the Tier-0 tile disk cache in MiB.
@@ -256,6 +257,7 @@ impl Default for SettingsFile {
             master_volume: AudioSettings::default().volume(),
             animations: SavedAnimations::of(&AnimationSettings::default()),
             billboard_grow_on_hover: BillboardControls::DEFAULT_GROW_ON_HOVER,
+            billboard_texture_sharpness: BillboardControls::DEFAULT_TEXTURE_SHARPNESS,
             tile_cache_enabled: DEFAULT_TILE_CACHE_ENABLED,
             tile_cache_budget_mib: DEFAULT_TILE_CACHE_MIB,
             splat_quality: SplatQualityMode::default().label().to_owned(),
@@ -359,6 +361,7 @@ pub struct MediaSettings {
     /// which also holds state that is not saved, so this copy is how a change
     /// to it is noticed (see [`save_media_settings`]).
     grow_on_hover: bool,
+    texture_sharpness: f32,
     /// Remembered Tier-0 single-file BC1+zstd tile disk cache toggle.
     tile_cache_enabled: bool,
     /// Remembered Tier-0 single-file tile disk cache cap in MiB.
@@ -420,6 +423,7 @@ impl MediaSettings {
         Self {
             scenery: saved.scenery,
             grow_on_hover: saved.billboard_grow_on_hover,
+            texture_sharpness: saved.billboard_texture_sharpness.clamp(0.0, 1.0),
             tile_cache_enabled: saved.tile_cache_enabled,
             tile_cache_budget_mib: saved
                 .tile_cache_budget_mib
@@ -452,6 +456,10 @@ impl MediaSettings {
     /// Whether billboards grew on hover when the viewer last closed.
     pub fn grow_on_hover(&self) -> bool {
         self.grow_on_hover
+    }
+
+    pub fn texture_sharpness(&self) -> f32 {
+        self.texture_sharpness
     }
 
     /// Whether the Tier-0 tile disk cache was enabled when the viewer last closed.
@@ -495,6 +503,11 @@ impl MediaSettings {
     fn follow_billboard_controls(&mut self, billboard_controls: &BillboardControls) {
         if billboard_controls.grow_on_hover != self.grow_on_hover {
             self.grow_on_hover = billboard_controls.grow_on_hover;
+            self.mark_changed();
+        }
+        let sharpness = billboard_controls.texture_sharpness();
+        if sharpness != self.texture_sharpness {
+            self.texture_sharpness = sharpness;
             self.mark_changed();
         }
         match self.tile_cache_enabled_override {
@@ -596,6 +609,7 @@ impl MediaSettings {
             master_volume: app.master_volume,
             animations: app.animations,
             billboard_grow_on_hover: self.grow_on_hover,
+            billboard_texture_sharpness: self.texture_sharpness,
             tile_cache_enabled: self.tile_cache_enabled,
             tile_cache_budget_mib: self.tile_cache_budget_mib,
             splat_quality: self.splat_quality.label().to_owned(),
@@ -907,6 +921,7 @@ mod tests {
         };
         let mut billboards = BillboardControls::new(1024, 0);
         billboards.grow_on_hover = false;
+        billboards.texture_sharpness = 0.75;
         billboards.tile_cache_enabled = false;
         billboards.tile_cache_budget_mib = 256;
         settings.follow_billboard_controls(&billboards);
@@ -914,12 +929,14 @@ mod tests {
         let encoded = serde_json::to_string(&settings.snapshot(app)).expect("encodes");
         let decoded: SettingsFile = serde_json::from_str(&encoded).expect("decodes");
         assert!(!decoded.billboard_grow_on_hover);
+        assert_eq!(decoded.billboard_texture_sharpness, 0.75);
         assert!(!decoded.tile_cache_enabled);
         assert_eq!(decoded.tile_cache_budget_mib, 256);
         assert_eq!(decoded.splat_quality, "ultra");
         let reloaded_check = MediaSettings::from_file(decoded.clone(), None);
         assert_eq!(reloaded_check.scenery(), settings.scenery());
         assert!(!reloaded_check.grow_on_hover());
+        assert_eq!(reloaded_check.texture_sharpness(), 0.75);
         assert!(!reloaded_check.tile_cache_enabled());
         assert_eq!(reloaded_check.tile_cache_budget_mib(), 256);
         assert_eq!(reloaded_check.splat_quality(), SplatQualityMode::Ultra);
@@ -941,9 +958,25 @@ mod tests {
         assert_eq!(old.splat_quality, "quality");
         assert_eq!(old.animations.settings(), AnimationSettings::default());
         let old = MediaSettings::from_file(old, None);
+        assert_eq!(
+            old.texture_sharpness(),
+            BillboardControls::DEFAULT_TEXTURE_SHARPNESS
+        );
         assert_eq!(old.splat_quality(), SplatQualityMode::Quality);
         assert_eq!(old.video("a.mp4").volume, 0.5);
         assert!(old.video("a.mp4").looping);
+    }
+
+    #[test]
+    fn changing_only_texture_sharpness_schedules_a_save_and_keeps_zero() {
+        let mut settings = MediaSettings::in_memory();
+        let mut controls = BillboardControls::new(512, 0);
+        settings.follow_billboard_controls(&controls);
+        assert!(settings.unsaved_since.is_none());
+        controls.texture_sharpness = 0.0;
+        settings.follow_billboard_controls(&controls);
+        assert!(settings.unsaved_since.is_some());
+        assert_eq!(settings.texture_sharpness(), 0.0);
     }
 
     #[test]

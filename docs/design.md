@@ -143,7 +143,7 @@ default 6144). Eviction is unchanged: the worst-placed billboard goes first, and
 last resident is never evicted. GPU transfers are byte-budgeted per frame, and
 coordinate labels are rasterized lazily only while their display option is enabled.
 
-### Two-tier instanced base field (Tier-0) and Hero promotion
+### Billboard texture tiers and sharpness
 
 Displaying tens of thousands of images simultaneously (50k+) cannot rely on one ECS
 entity and one full-resolution BC7 texture per image: at median catalog sizes (~8.9 MB
@@ -152,43 +152,52 @@ screen-pixel conservation guarantees that on a 1440p viewport only a couple hund
 images can project larger than 128 px on screen at once — every other visible image
 projects to tens of pixels or fewer.
 
-The billboard renderer splits display into two decoupled tiers under the single
-`Texture VRAM` budget:
+Three tiers share the `Texture VRAM` budget. The classifier estimates each
+tile's quality as `tau² / (tau² + s²)` for projected size `s` in pixels.
+Base reaches half quality at 160 px and Mid at 600 px. These are midpoints
+of smooth curves. The choice of which texture to load next also depends on
+what's resident, decode time, camera motion, and available memory.
 
 - **Tier-0 Base Field (`BaseBillboardAtlas`)**: A paged `4096×4096` `Texture2DArray`
   of `128×128` BC1 tiles with 6 zero-bleed mip levels (`128 → 4 px`, 1,024 tiles per
   layer, ~10.67 MiB per layer — ~96 MiB for 9k images, ~523 MiB for 50k images; capped
   at 20% of the VRAM slider and falling back to RGBA8 on GPUs without BC support).
-  All billboards are stored in a flat 32-byte-per-instance SoA/POD GPU storage buffer
+  All billboards are stored in a flat GPU instance buffer
   patched incrementally over dirty ranges via `RenderQueue::write_buffer`, and drawn
   by static spatial chunk meshes (~1,024 quads per chunk, ~50 draw calls for 50k
   images) with GPU-side billboarding, view-bounds/slice culling, and split opaque
   (Early-Z, no `discard`) vs. alpha-masked passes (with matching alpha-discard prepass
   for temporal upscaling). Tile payloads stream directly into atlas subrects through a
   single reusable staging buffer and batched `copy_buffer_to_texture` encoder.
-- **Tier-2 Hero Full-Res BC7 (`ImageLoadingState`)**: Keeps the source-resolution
-  BC7 pipeline for near quality, using the remaining VRAM budget after the base atlas
-  slice, with direct RGB→BC7 compression that avoids intermediate RGBA8 expansion.
+- **Tier-1 Mid** uses `512×512` BC7 tiles with eight mip levels down to 4 px.
+  The Mid atlas grows on demand, leaving unused space available to Hero.
+- **Tier-2 Hero** uses source-resolution BC7 textures up to the active size limit.
+  Direct RGB→BC7 compression avoids intermediate RGBA8 expansion.
 - **Authoritative SoA Tier Store & Zero-`sqrt` SIMD Classifier (`BillboardTierStore`)**:
   Stores per-point geometry, VRAM/decode costs, and packed `u32` residency, in-flight,
   staged, failure, and revision flags in one authoritative flat SoA table (rebuilt by
   derivation from physical owners and mechanically verified by `audit_state_consistency`).
   Each frame runs a two-pass zero-`sqrt`, zero-`powf` classification pipeline: Pass 1
   evaluates active slots once via a runtime-dispatched AVX2+FMA 8-wide SIMD kernel (with a
-  portable 8-wide fallback) into reusable `frame_w`/`frame_qb` scratch buffers (fusing a
+  portable 8-wide fallback) into reusable `frame_w`, `frame_qb`, and `frame_qm` buffers (fusing a
   zero-`sqrt` visibility gate for live coverage telemetry), and Pass 2 reads those exact
   scores for Hero shadow pricing, Base victim selection, unified dispatch ranking, and
   same-frame eviction checks with bit-identical (`to_bits()`) admission/eviction parity.
-  Close or hovered images go straight to Hero (piggybacking their `128×128` BC1 tile only
-  when missing), mid-field and distant images stream into Tier-0, and large catalogs
-  (50k+) use a 64-slot block-strided temporal reservoir so per-frame CPU stays O(1)-bounded.
-  Hero promotions wait for render-world `PreparedMaterial`, bind-group, and specialized
-  render-pipeline readiness before hiding Tier-0 Base tiles, and Hero eviction clears
-  `HIDDEN_BY_HERO` so images demote smoothly back to Tier-0 instead of popping to cubes.
+  Close or hovered images can go straight to Hero. Large catalogs (50k+) use
+  a 64-slot block-strided temporal reservoir to bound the work per frame.
+  The renderer keeps the best available atlas tile visible until Hero's material,
+  bind group, and pipeline are ready. Evicting Hero reveals Mid or Base again.
   Default SDR rendering and `--hdr` (unless `--tonemapping <name>` is explicitly passed,
   matching the UI HDR toggle) use `Tonemapping::None`, and `base_billboard.wgsl` applies
-  the same score dimming and `tone_mapping` hook when active, so Tier-0 and Hero match
+  the same score dimming and `tone_mapping` hook when active, so all three tiers match
   luminance in both SDR and HDR modes.
+
+The **Texture sharpness** slider sets the scene camera's mip bias from 0 to
+−1 in 0.05 steps, with −0.5 at the default 50%. Hero reads the bias through
+`StandardMaterial`. The Base and Mid shaders multiply both UV derivatives by
+`exp2(bias)` before computing the atlas edge inset and sampling. This keeps
+the color and alpha-mask passes in sync. Adjusting the slider takes effect
+on resident textures without re-encoding them or changing the tier budgets.
 
 #### Bounded single-file tile cache (disk-backed vs. RAM-only mode)
 

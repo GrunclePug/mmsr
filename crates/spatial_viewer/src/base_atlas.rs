@@ -6484,6 +6484,7 @@ mod tests {
                     clip_from_world: mat4x4<f32>,
                     unjittered_clip_from_world: mat4x4<f32>,
                     color_grading: u32,
+                    mip_bias: f32,
                 };
                 @group(0) @binding(0) var<uniform> view: View;
                 "#,

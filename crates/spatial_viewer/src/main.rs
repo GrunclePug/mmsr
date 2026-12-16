@@ -10,6 +10,7 @@ use bevy::input::mouse::{MouseMotion, MouseWheel};
 use bevy::math::primitives::Rectangle;
 use bevy::prelude::*;
 use bevy::render::{
+    camera::MipBias,
     render_asset::RenderAssetBytesPerFrame,
     render_resource::{Extent3d, TextureDimension, TextureFormat, TextureUsages},
     renderer::RenderDevice,
@@ -306,6 +307,7 @@ impl ExplorerScene {
 }
 
 #[derive(Component)]
+#[require(MipBias)]
 struct FlyCamera {
     yaw: f32,
     pitch: f32,
@@ -933,7 +935,7 @@ fn main() -> Result<()> {
         ))
         .init_resource::<benchmark::BenchmarkRun>()
         .add_systems(Startup, (setup_scene, disable_camera_msaa).chain())
-        .add_systems(PostUpdate, disable_camera_msaa)
+        .add_systems(PostUpdate, (disable_camera_msaa, sync_billboard_mip_bias))
         // Between the menu reading this frame's presses and redrawing, so a
         // command's effect shows the frame it is picked.
         .add_systems(
@@ -1525,6 +1527,7 @@ fn setup_scene(
         );
     commands.insert_resource(BillboardControls {
         grow_on_hover: media_settings.grow_on_hover(),
+        texture_sharpness: media_settings.texture_sharpness(),
         tile_cache_enabled,
         tile_cache_budget_mib,
         ..BillboardControls::new(
@@ -2796,6 +2799,20 @@ fn toggle_pause_menu(
     stop_camera(&mut query);
 }
 
+/// Hero's standard material and both atlas passes read the scene view's mip
+/// bias. Updating it after UI input also sharpens already resident textures.
+fn sync_billboard_mip_bias(
+    controls: Res<BillboardControls>,
+    mut cameras: Query<&mut MipBias, With<FlyCamera>>,
+) {
+    let bias = -controls.texture_sharpness();
+    for mut current in &mut cameras {
+        if current.0 != bias {
+            current.0 = bias;
+        }
+    }
+}
+
 /// Every camera rendering into the shared scene render target: the fly
 /// camera and the translate gizmo's overlay camera.
 type RenderTargetCameraQuery<'w, 's> =
@@ -4040,6 +4057,35 @@ mod tests {
         initialize(&mut world, flush_tile_cache_on_exit);
         initialize(&mut world, benchmark::drive_headless_screenshot);
         live_windows::initialize_systems_for_test(&mut world);
+    }
+
+    #[test]
+    fn texture_sharpness_updates_only_the_scene_camera_live() {
+        let mut app = App::new();
+        app.insert_resource(BillboardControls::new(512, 0))
+            .add_systems(PostUpdate, sync_billboard_mip_bias);
+        let scene = app
+            .world_mut()
+            .spawn(FlyCamera {
+                yaw: 0.0,
+                pitch: 0.0,
+                sensitivity: 0.0025,
+                velocity: Vec3::ZERO,
+                velocity_response: CAMERA_VELOCITY_RESPONSE_PER_SECOND,
+            })
+            .id();
+        let other = app.world_mut().spawn(MipBias(0.25)).id();
+        app.update();
+        assert_eq!(app.world().get::<MipBias>(scene).unwrap().0, -0.5);
+
+        for sharpness in [0.0, 0.75, 1.0, 0.0] {
+            app.world_mut()
+                .resource_mut::<BillboardControls>()
+                .texture_sharpness = sharpness;
+            app.update();
+            assert_eq!(app.world().get::<MipBias>(scene).unwrap().0, -sharpness);
+            assert_eq!(app.world().get::<MipBias>(other).unwrap().0, 0.25);
+        }
     }
 
     #[test]

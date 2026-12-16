@@ -5,6 +5,8 @@
 
 #define_import_path spatial_viewer::base_billboard_common
 
+#import bevy_pbr::mesh_view_bindings::view
+
 const BASE_FLAG_HAS_TILE: u32 = 1u;
 const BASE_FLAG_HIDDEN_BY_HERO: u32 = 2u;
 const BASE_FLAG_WITHHELD: u32 = 4u;
@@ -211,10 +213,11 @@ fn compute_base_atlas_sample(
     let tile_side = atlas_params.z;
     let max_mip = atlas_params.w;
 
-    // Clamp extreme sub-pixel derivatives proportionally while preserving
-    // anisotropy direction so 4x anisotropic taps never step across a tile edge.
+    // textureSampleGrad needs the view bias folded into both derivatives.
+    // Use the same footprint for the mip and edge inset calculations below
+    // so anisotropic samples stay inside the tile in both render passes.
     let max_axis_grad = max(max(abs(duv_dx.x), abs(duv_dy.x)), max(abs(duv_dx.y), abs(duv_dy.y)));
-    let grad_scale = min(1.0, 0.98 / max(max_axis_grad, 1e-6));
+    let grad_scale = min(exp2(view.mip_bias), 0.98 / max(max_axis_grad, 1e-6));
     let eff_dx = duv_dx * grad_scale;
     let eff_dy = duv_dy * grad_scale;
 
