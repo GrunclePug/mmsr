@@ -13,7 +13,7 @@ use bevy::render::{
     camera::MipBias,
     render_asset::RenderAssetBytesPerFrame,
     render_resource::{Extent3d, TextureDimension, TextureFormat, TextureUsages},
-    renderer::RenderDevice,
+    renderer::{RenderAdapterInfo, RenderDevice},
     settings::Backends,
     view::Hdr,
     RenderPlugin,
@@ -1390,6 +1390,7 @@ fn setup_scene(
     scene: Res<ExplorerScene>,
     experimental: Res<ExperimentalSettings>,
     render_device: Option<Res<RenderDevice>>,
+    adapter: Option<Res<RenderAdapterInfo>>,
     mut initial_player_placement: ResMut<InitialPlayerPlacement>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
@@ -1402,6 +1403,14 @@ fn setup_scene(
     session: Option<Res<SessionStreamTask>>,
     mut base_setup: BaseAtlasSetup,
 ) {
+    // DLSS can select the device before the file logger exists. Record the
+    // final adapter here so a switch to an integrated GPU is visible in logs.
+    if let Some(adapter) = adapter {
+        info!(
+            "Rendering on {} ({:?}, {:?}), driver {} {}",
+            adapter.name, adapter.device_type, adapter.backend, adapter.driver, adapter.driver_info
+        );
+    }
     let texture_encoding = detect_billboard_texture_encoding(render_device.as_deref());
     let max_array_layers = render_device
         .as_deref()
