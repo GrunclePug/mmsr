@@ -12099,6 +12099,10 @@ mod tests {
         };
 
         let mut points: Vec<BillboardPoint> = (0..12).map(|id| make_pt(id, 0, true, 0)).collect();
+        // Mirror the Mid candidate across the camera. Hover cancels one job,
+        // while the other finishes and opens a Mid layer for Hero piggybacks.
+        points[3].position.z = points[2].position.z;
+        points[3].source_size = points[2].source_size;
         let initial_budget = 1024 * 1024 * 1024usize;
 
         let mut app = App::new();
@@ -12277,14 +12281,13 @@ mod tests {
         for step in 0..180u32 {
             // Seed deterministic coverage before 173 random fuzz steps:
             // - step 0: disk-cache hydration (`ST_CACHED_BASE`)
-            // - step 1..=4: Base + Mid (incl. Mid->Base piggyback) + near Hero -> allocates Mid layer with free slots!
-            // - step 5: schedule without draining (saturates workers with in-flight Mid!)
-            // - step 6: hover in-flight Mid -> saturated Hero preemption + Hero->Mid piggyback into Mid's free slots!
+            // - step 1: fill the worker pool, leaving the first Mid in flight
+            // - step 2: hover that Mid so Hero preempts it before any completions drain
+            // - steps 3..=6: exercise additional loads and piggybacks across frames
             let op = match step {
                 0 => 11,
-                1..=4 => 0,
-                5 => 12,
-                6 => 0,
+                1 | 5 => 12,
+                2..=4 | 6 => 0,
                 _ => next_u32() % 15,
             };
             match op {
@@ -12312,7 +12315,7 @@ mod tests {
                     let hover_id = {
                         let ml = app.world().resource::<MidTileLoader>();
                         ml.in_flight_ids()
-                            .next()
+                            .min()
                             .or_else(|| Some(points[(step as usize) % points.len()].image_id))
                     };
                     let mid_had_in_flight_hover = hover_id.is_some_and(|id| {
@@ -12336,6 +12339,9 @@ mod tests {
                         let view_bounds = world.remove_resource::<ViewBounds>().unwrap();
                         let encoding = *world.resource::<BillboardTextureEncoding>();
                         let mut budget = DecodeBudget::new(4);
+                        if step == 1 {
+                            budget.update(st.max_in_flight, 0, 0.0);
+                        }
                         let mut imgs = world.remove_resource::<Assets<Image>>().unwrap();
                         let mut mats = world.remove_resource::<Assets<StandardMaterial>>().unwrap();
                         let mut cloud = world.remove_resource::<PointCloud>().unwrap();
@@ -12510,6 +12516,19 @@ mod tests {
                     }
                     // Audit while newly dispatched Base/Mid/Hero workers are actively in_flight!
                     audit(app.world());
+                    if step == 1 {
+                        let world = app.world();
+                        let state = world.resource::<ImageLoadingState>();
+                        let mid = world.resource::<MidTileLoader>().in_flight_count();
+                        assert!(mid >= 2, "one Mid job must survive hover preemption");
+                        assert_eq!(
+                            state.in_flight.len()
+                                + world.resource::<BaseTileLoader>().in_flight_count()
+                                + mid,
+                            state.max_in_flight,
+                            "hover must exercise a full worker pool"
+                        );
+                    }
                     if op == 0 {
                         app.update();
                     }

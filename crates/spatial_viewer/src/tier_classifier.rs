@@ -143,8 +143,8 @@ const ST_MID_BLOCKED: u32 =
 pub struct TierClassifierParams {
     /// Projected screen height (px) at which a 128px Base tile drops to half
     /// perceptual sharpness under the rational Lorentzian
-    /// `Q(Base, s^2) = tau^2 / (tau^2 + s^2)`. Calibrated to `225 px` so the
-    /// 4 MP untextured Base-vs-Hero break-even sits at `~285 px`.
+    /// `Q(Base, s^2) = tau^2 / (tau^2 + s^2)`. Admission also weighs
+    /// decode cost and residency.
     pub tau_base_px: f32,
     /// Projected screen height (px) at which a 512px Mid tile drops to half
     /// perceptual sharpness under `Q(Mid, s^2) = tau_mid^2 / (tau_mid^2 + s^2)`.
@@ -192,8 +192,8 @@ pub struct TierClassifierParams {
 impl Default for TierClassifierParams {
     fn default() -> Self {
         Self {
-            tau_base_px: 225.0,
-            tau_mid_px: 800.0,
+            tau_base_px: 160.0,
+            tau_mid_px: 600.0,
             dist_a: 0.35,
             dist_b: 0.001,
             behind_stretch: 5.70,
@@ -3987,10 +3987,10 @@ mod tests {
         let bounds = ViewBounds::default();
         let view = test_view(&bounds, None);
         let points = vec![
-            // Very close (~700 px tall): Base quality is low (~0.09), so direct
+            // Very close (~700 px tall): Base quality is low (~0.05), so direct
             // Hero wins on quality-per-ms and avoids a double disk read.
             test_point(1, Vec3::new(0.0, 0.0, -8.0), 2048),
-            // Mid-field (~56 px tall): Base quality is ~0.94 and ~2.6x cheaper,
+            // Mid-field (~56 px tall): Base quality is ~0.89 and ~2.6x cheaper,
             // so Base wins to eliminate rainbow cubes rapidly.
             test_point(2, Vec3::new(0.0, 0.0, -100.0), 2048),
         ];
@@ -4528,15 +4528,15 @@ mod tests {
     }
 
     #[test]
-    fn four_mp_untextured_base_vs_hero_breakeven_matches_calibrated_285px() {
+    fn four_mp_untextured_base_vs_hero_break_even_is_near_202px_without_mid() {
         let bounds = ViewBounds::default();
         let view = test_view(&bounds, None);
         let proj_k = view.billboard_world_size * view.focal_length_px;
-        // 4 MP untextured (`2000x2000`): break-even must sit at ~285 px
-        // (Base wins just below 285 px; Hero wins just above 285 px).
+        // With Mid disabled, a 4 MP image should go straight to Hero
+        // before a 128 px Base tile is stretched to twice its size.
         let points = vec![
-            test_point(1, Vec3::new(0.0, 0.0, -(proj_k / 275.0)), 2000),
-            test_point(2, Vec3::new(0.0, 0.0, -(proj_k / 295.0)), 2000),
+            test_point(1, Vec3::new(0.0, 0.0, -(proj_k / 195.0)), 2000),
+            test_point(2, Vec3::new(0.0, 0.0, -(proj_k / 210.0)), 2000),
         ];
         let mut store = BillboardTierStore::default();
         store.rebuild_for_points(&points, false, |_| 4 * 1024 * 1024);
@@ -4557,8 +4557,44 @@ mod tests {
                 .unwrap()
                 .tier
         };
-        assert_eq!(tier_of(1), BillboardTier::Base, "275 px should prefer Base");
-        assert_eq!(tier_of(2), BillboardTier::Hero, "295 px should prefer Hero");
+        assert_eq!(tier_of(1), BillboardTier::Base, "195 px should prefer Base");
+        assert_eq!(tier_of(2), BillboardTier::Hero, "210 px should prefer Hero");
+    }
+
+    #[test]
+    fn four_mp_base_upgrades_to_hero_before_mid_would_be_magnified() {
+        let bounds = ViewBounds::default();
+        let view = test_view(&bounds, None);
+        let proj_k = view.billboard_world_size * view.focal_length_px;
+        let points =
+            [400.0, 500.0].map(|px| test_point(px as usize, Vec3::NEG_Z * (proj_k / px), 2000));
+        let mut store = BillboardTierStore::default();
+        store.rebuild_for_points(&points, false, |_| 4 * 1024 * 1024);
+        for point in &points {
+            store.set_resident_base(point.image_id, true);
+        }
+        let out = store.classify_frame_tiered(
+            &view,
+            512 * 1024 * 1024,
+            0,
+            &HashSet::new(),
+            true,
+            100,
+            2,
+            true,
+            100,
+            0,
+            2,
+        );
+        let tier_of = |id| {
+            out.dispatches
+                .iter()
+                .find(|d| d.image_id == id)
+                .unwrap()
+                .tier
+        };
+        assert_eq!(tier_of(400), BillboardTier::Mid);
+        assert_eq!(tier_of(500), BillboardTier::Hero);
     }
 
     #[test]
@@ -5193,7 +5229,7 @@ mod tests {
     #[test]
     fn three_tier_lorentzian_strict_monotonicity_and_calibrated_break_evens() {
         let p = TierClassifierParams::default();
-        for s in [1.0f32, 32.0, 128.0, 225.0, 400.0, 800.0, 1500.0, 4000.0] {
+        for s in [1.0f32, 32.0, 128.0, 160.0, 400.0, 600.0, 1500.0, 4000.0] {
             let qb = base_perceptual_quality(s, p.tau_base_px);
             let qm = mid_perceptual_quality(s, p.tau_mid_px);
             assert!(
@@ -5201,8 +5237,8 @@ mod tests {
                 "at s={s}px expected 0 < qb < qm < 1, got qb={qb}, qm={qm}"
             );
         }
-        assert!((base_perceptual_quality(p.tau_base_px, p.tau_base_px) - 0.5).abs() < 1e-6);
-        assert!((mid_perceptual_quality(p.tau_mid_px, p.tau_mid_px) - 0.5).abs() < 1e-6);
+        assert!((base_perceptual_quality(160.0, p.tau_base_px) - 0.5).abs() < 1e-6);
+        assert!((mid_perceptual_quality(600.0, p.tau_mid_px) - 0.5).abs() < 1e-6);
 
         let store = BillboardTierStore::default();
         let mut mid_to_hero_be = Vec::new();
