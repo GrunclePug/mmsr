@@ -191,7 +191,6 @@ use menu_style::{
     spawn_menu_key, spawn_menu_text, spawn_toggle_row, spawn_tray, KeyRow, MenuScrim,
     MENU_AREA_PADDING,
 };
-use notices::spawn_viewer_notices;
 pub use notices::{update_viewer_notices, ViewerNotices};
 use plugins_panel::spawn_plugins_screen;
 use search_panel::spawn_search_pill;
@@ -2251,7 +2250,6 @@ pub fn spawn_viewer_ui(commands: &mut Commands) {
                     HudPanels,
                 ))
                 .with_children(|bounds| {
-                    score_hud::spawn_score_hud(bounds);
                     session_hud::spawn_session_hud(bounds);
                     // The right column aligns its pills to the right edge
                     // of the 16:9 frame so collapsed pills hug the frame
@@ -2321,7 +2319,7 @@ pub fn spawn_viewer_ui(commands: &mut Commands) {
                 });
             spawn_rename_prompt(parent);
             spawn_window_keyboard_hint(parent);
-            spawn_viewer_notices(parent);
+            score_hud::spawn_hud_messages(parent);
             spawn_pause_overlay_at(parent, Some(PAUSE_OVERLAY_Z_INDEX));
             spawn_start_overlay_at(parent, Some(START_OVERLAY_Z_INDEX));
             // Last, above the menus: the menus' combobox and the tooltip
@@ -4719,47 +4717,6 @@ pub(crate) fn spawn_pill_button(
             TextColor(Color::srgb(0.94, 0.96, 0.98)),
             text_kind,
         ));
-}
-
-#[allow(clippy::disallowed_methods)]
-pub(crate) fn spawn_button(parent: &mut ChildSpawnerCommands, action: ViewerUiButton, label: &str) {
-    parent
-        .spawn((
-            Button,
-            Node {
-                min_width: Val::Px(if matches!(action, ViewerUiButton::SetBillboardAxis(_)) {
-                    36.0
-                } else {
-                    46.0
-                }),
-                height: Val::Px(30.0),
-                padding: UiRect::horizontal(Val::Px(10.0)),
-                justify_content: JustifyContent::Center,
-                align_items: AlignItems::Center,
-                border: UiRect::all(Val::Px(1.0)),
-                overflow: Overflow::clip(),
-                border_radius: BorderRadius::all(Val::Px(PILL_BUTTON_RADIUS)),
-                ..default()
-            },
-            BorderColor::all(Color::srgba(0.7, 0.76, 0.84, 0.75)),
-            BackgroundColor(button_color(false, false)),
-            action,
-        ))
-        .with_child((
-            Text::new(label),
-            MenuText::font_only(hud_style::TextRole::Control),
-            TextColor(Color::srgb(0.94, 0.96, 0.98)),
-        ));
-}
-
-#[allow(clippy::disallowed_methods)]
-pub(crate) fn spawn_text(parent: &mut ChildSpawnerCommands, text_kind: ViewerUiText) {
-    parent.spawn((
-        Text::new(""),
-        MenuText::font_only(hud_style::TextRole::Body),
-        TextColor(Color::srgb(0.78, 0.82, 0.88)),
-        text_kind,
-    ));
 }
 
 fn spawn_graph(parent: &mut ChildSpawnerCommands, caption: &str, count: usize, graph: PerfGraph) {

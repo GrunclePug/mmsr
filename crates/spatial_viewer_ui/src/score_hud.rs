@@ -1,9 +1,10 @@
 use bevy::{prelude::*, ui::FocusPolicy};
 
-use crate::{
-    set_button_color, set_disabled_button_color, spawn_button, spawn_text, ButtonInteractionQuery,
-    UiButtonColorQuery, UiTextQuery, ViewerUiButton, ViewerUiText,
-};
+use crate::hud_chrome::HudInk;
+use crate::hud_frame::{HUD_GAP, HUD_INSET, HUD_MAX_ASPECT};
+use crate::hud_style::{floating_drop_shadow, Chassis, LabelInk, TextRole};
+use crate::menu_style::spawn_small_key;
+use crate::{ButtonInteractionQuery, UiTextQuery, ViewerUiButton, ViewerUiText};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScoreNavigationRequest {
@@ -51,64 +52,82 @@ impl ScoreHudState {
 }
 
 #[derive(Component)]
+pub(crate) struct HudMessage;
+
+#[derive(Component)]
 pub struct ScoreHud;
 
 #[derive(Component)]
 pub struct ScoreHudNavigation;
 
-#[allow(clippy::disallowed_methods)]
-pub(crate) fn spawn_score_hud(parent: &mut ChildSpawnerCommands) {
+/// Stack notices below the scores outside HudPanels so hiding the HUD keeps feedback visible.
+pub(crate) fn spawn_hud_messages(parent: &mut ChildSpawnerCommands) {
     parent
         .spawn(Node {
             position_type: PositionType::Absolute,
-            top: Val::Px(18.0),
+            top: Val::Px(HUD_INSET),
             width: Val::Percent(100.0),
-            justify_content: JustifyContent::Center,
+            max_width: Val::Vh(100.0 * HUD_MAX_ASPECT),
+            flex_direction: FlexDirection::Column,
+            align_items: AlignItems::Center,
+            row_gap: Val::Px(HUD_GAP),
             ..default()
         })
         .with_children(|center| {
             center
                 .spawn((
                     ScoreHud,
+                    HudMessage,
                     Node {
                         display: Display::None,
-                        max_width: Val::Px(340.0),
+                        flex_wrap: FlexWrap::Wrap,
+                        justify_content: JustifyContent::Center,
                         padding: UiRect::axes(Val::Px(12.0), Val::Px(5.0)),
                         column_gap: Val::Px(8.0),
                         align_items: AlignItems::Center,
-                        border_radius: BorderRadius::all(Val::Px(14.0)),
                         ..default()
                     },
                     FocusPolicy::Pass,
                     Interaction::None,
-                    BackgroundColor(Color::srgba(0.08, 0.10, 0.13, 0.94)),
+                    Chassis::floating(),
+                    floating_drop_shadow(),
                 ))
                 .with_children(|pill| {
-                    spawn_text(pill, ViewerUiText::ScoreLabel);
+                    pill.spawn((
+                        Text::default(),
+                        HudInk::new(TextRole::Body, LabelInk::Primary),
+                        ViewerUiText::ScoreLabel,
+                    ));
                     pill.spawn((
                         ScoreHudNavigation,
                         Node {
                             display: Display::None,
-                            flex_shrink: 0.0,
+                            flex_wrap: FlexWrap::Wrap,
+                            justify_content: JustifyContent::Center,
                             align_items: AlignItems::Center,
                             column_gap: Val::Px(6.0),
                             ..default()
                         },
                     ))
                     .with_children(|navigation| {
-                        spawn_text(navigation, ViewerUiText::ScoreCounter);
-                        spawn_button(
+                        navigation.spawn((
+                            Text::default(),
+                            HudInk::new(TextRole::Body, LabelInk::Secondary),
+                            ViewerUiText::ScoreCounter,
+                        ));
+                        spawn_small_key(
                             navigation,
                             ViewerUiButton::NavigateScores(ScoreNavigationRequest::Prev),
                             "Prev",
                         );
-                        spawn_button(
+                        spawn_small_key(
                             navigation,
                             ViewerUiButton::NavigateScores(ScoreNavigationRequest::Next),
                             "Next",
                         );
                     });
                 });
+            crate::notices::spawn_viewer_notices(center);
         });
 }
 
@@ -128,21 +147,23 @@ pub fn handle_score_buttons(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn update_score_hud(
     hud: Res<ScoreHudState>,
-    changed_interactions: Query<(), (With<ViewerUiButton>, Changed<Interaction>)>,
-    added_buttons: Query<(), Added<ViewerUiButton>>,
-    mut buttons_initialized: Local<bool>,
+    visibility: Res<crate::HudVisibility>,
     mut panels: Query<&mut Node, (With<ScoreHud>, Without<ScoreHudNavigation>)>,
     mut navigations: Query<&mut Node, (With<ScoreHudNavigation>, Without<ScoreHud>)>,
     mut texts: UiTextQuery,
-    mut buttons: UiButtonColorQuery,
 ) {
-    if hud.is_changed() {
+    if hud.is_changed() || visibility.is_changed() {
         for mut node in &mut panels {
-            crate::set_field(&mut node, |node| &mut node.display, hud.display());
+            crate::set_field(
+                &mut node,
+                |node| &mut node.display,
+                crate::display_if(hud.has_scores && !visibility.hidden),
+            );
         }
+    }
+    if hud.is_changed() {
         for mut node in &mut navigations {
             crate::set_field(
                 &mut node,
@@ -159,23 +180,6 @@ pub fn update_score_hud(
                     }
                     ViewerUiText::ScoreCounter => crate::set_text_if_neq(&mut text, hud.counter()),
                     _ => {}
-                }
-            }
-        }
-    }
-    if hud.navigation_display() != Display::None
-        && (!*buttons_initialized
-            || hud.is_changed()
-            || !changed_interactions.is_empty()
-            || !added_buttons.is_empty())
-    {
-        *buttons_initialized = true;
-        for (button, interaction, color) in &mut buttons {
-            if matches!(button, ViewerUiButton::NavigateScores(_)) {
-                if hud.match_count == 0 {
-                    set_disabled_button_color(color);
-                } else {
-                    set_button_color(color, false, interaction);
                 }
             }
         }

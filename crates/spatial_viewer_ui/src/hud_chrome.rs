@@ -1,7 +1,7 @@
 use std::f32::consts::FRAC_PI_2;
 
 use bevy::prelude::*;
-use bevy::ui::{FocusPolicy, UiSystems, UiTransform, Val2};
+use bevy::ui::{FocusPolicy, UiGlobalTransform, UiSystems, UiTransform, Val2};
 use bevy::window::PrimaryWindow;
 use spatial_theme::Rgba;
 
@@ -31,10 +31,12 @@ const EXPAND_ARROW_DURATION_SECS: f32 = 0.15;
 impl Plugin for HudFramePlugin {
     fn build(&self, app: &mut App) {
         app.init_non_send_resource::<crate::text_edit::TextClipboard>()
+            .init_resource::<crate::HudVisibility>()
             .add_systems(
                 PostUpdate,
                 (
                     fit_dock,
+                    fit_hud_messages,
                     (sync_caps, fit_drawers).chain(),
                     sync_readout,
                     (sync_expand_arrows, animate_expand_arrows).chain(),
@@ -760,10 +762,71 @@ fn fit_dock(
     }
 }
 
+/// Fit scores and notices separately so posting a notice never moves the navigation.
+fn fit_hud_messages(
+    windows: Query<&Window, With<PrimaryWindow>>,
+    hud: Res<crate::HudVisibility>,
+    panels: Query<(&ViewerUiPanel, &ComputedNode, &UiGlobalTransform), With<Interaction>>,
+    mut messages: Query<(&mut Node, Has<crate::ScoreHud>), With<crate::score_hud::HudMessage>>,
+) {
+    if messages
+        .iter()
+        .all(|(node, _)| node.display == Display::None)
+    {
+        return;
+    }
+    let Ok(window) = windows.single() else { return };
+    let size = window.resolution.size();
+    let frame = hud_safe_frame(size);
+    let mut left = frame.min.x + HUD_INSET;
+    let mut right = frame.max.x - HUD_INSET;
+    let mut edit = Rect::default();
+    if !hud.hidden {
+        right -= READOUT_WIDTH + HUD_GAP;
+        for (panel, node, transform) in &panels {
+            if node.size().x == 0.0 {
+                continue;
+            }
+            match panel {
+                ViewerUiPanel::ControlPanelPill => {
+                    left = crate::choice_control::logical_rect(node, transform).max.x + HUD_GAP
+                }
+                ViewerUiPanel::EditPill => {
+                    edit = crate::choice_control::logical_rect(node, transform)
+                }
+                _ => {}
+            }
+        }
+    }
+    // Leave space for a short match count alongside both navigation keys.
+    const SCORE_NAV_WIDTH: f32 = 194.0;
+    let below_edit = !edit.is_empty() && right - edit.max.x - HUD_GAP < SCORE_NAV_WIDTH;
+    if !below_edit {
+        left = left.max(edit.max.x + HUD_GAP);
+    }
+    let room = (right - left).max(0.0);
+    let drop = if below_edit {
+        edit.max.y + HUD_GAP - HUD_INSET
+    } else {
+        0.0
+    };
+    for (mut node, score) in &mut messages {
+        let max_width = if score { 340.0 } else { size.x * 0.4 };
+        let width = room.min(max_width);
+        let x = (frame.center().x - width * 0.5)
+            .min(right - width)
+            .max(left);
+        let offset = x + width * 0.5 - frame.center().x;
+        crate::set_field(&mut node, |node| &mut node.left, Val::Px(offset));
+        crate::set_field(&mut node, |node| &mut node.max_width, Val::Px(width));
+        crate::set_field(&mut node, |node| &mut node.top, Val::Px(drop));
+    }
+}
+
 fn fit_drawers(
     windows: Query<&Window, With<PrimaryWindow>>,
-    drawers: Query<(&DockDrawer, &Node)>,
-    mut groups: Query<&mut UiTransform, With<DockDrawers>>,
+    messages: Query<(&ComputedNode, &UiGlobalTransform), With<crate::score_hud::HudMessage>>,
+    mut groups: Query<(&mut UiTransform, &ComputedNode), With<DockDrawers>>,
 ) {
     let Ok(window) = windows.single() else { return };
     let size = window.resolution.size();
@@ -772,34 +835,30 @@ fn fit_drawers(
     let right = hud_gizmo_rect(size).map_or(column_left, |gizmo| column_left.min(gizmo.min.x));
     let available = (right - frame.min.x - HUD_INSET - HUD_GAP).max(0.0);
 
-    // Keep the Billboards drawer and the Folders/Search stack side by side.
-    // Shrink the group only when both columns won't fit at their natural size.
-    let mut billboards = 0.0;
-    let mut stack: f32 = 0.0;
-    for (drawer, node) in &drawers {
-        let (Display::Flex, Val::Px(width)) = (node.display, node.width) else {
+    // Fit the whole drawer group beside or below each message. Measure its
+    // unscaled size so the previous frame's fit cannot feed back into this one.
+    let origin = Vec2::new(frame.min.x + HUD_INSET, hud_dock_rect(size).min.y - HUD_GAP);
+    for (mut group, node) in &mut groups {
+        let natural = node.size() * node.inverse_scale_factor();
+        if natural.min_element() <= 0.0 {
             continue;
-        };
-        match drawer.0 {
-            DockCap::Billboards => billboards = width,
-            _ => stack = stack.max(width),
         }
-    }
-    let gap = if billboards > 0.0 && stack > 0.0 {
-        HUD_GAP
-    } else {
-        0.0
-    };
-    let scale = (available / (billboards + stack + gap).max(1.0)).min(1.0);
-    // Bevy scales about the node center. Keep the dock-side corner anchored.
-    let shift = (1.0 - scale) * 50.0;
-    let transform = UiTransform {
-        scale: Vec2::splat(scale),
-        translation: Val2::percent(-shift, shift),
-        ..default()
-    };
-    for mut group in &mut groups {
-        group.set_if_neq(transform);
+        let mut scale = (available / natural.x).min(1.0);
+        for (message, transform) in &messages {
+            let rect = crate::choice_control::logical_rect(message, transform);
+            if !rect.is_empty() {
+                let beside = (rect.min.x - HUD_GAP - origin.x) / natural.x;
+                let below = (origin.y - rect.max.y - HUD_GAP) / natural.y;
+                scale = scale.min(beside.max(below).max(0.0));
+            }
+        }
+        // Bevy scales about the node center. Keep the dock-side corner anchored.
+        let shift = (1.0 - scale) * 50.0;
+        group.set_if_neq(UiTransform {
+            scale: Vec2::splat(scale),
+            translation: Val2::percent(-shift, shift),
+            ..default()
+        });
     }
 }
 
@@ -886,7 +945,7 @@ mod tests {
     use bevy::camera::{ComputedCameraValues, RenderTargetInfo};
     use bevy::ecs::system::RunSystemOnce;
     use bevy::input::InputPlugin;
-    use bevy::ui::{UiGlobalTransform, UiPlugin};
+    use bevy::ui::UiPlugin;
 
     #[test]
     fn dock_caps_only_engage_red_when_opened_and_have_no_led_dots() {
@@ -1111,6 +1170,7 @@ mod tests {
                 bevy::picking::PickingPlugin,
                 bevy::picking::InteractionPlugin,
                 UiPlugin,
+                crate::MenuStylePlugin,
             ))
             .init_resource::<HudTheme>()
             .init_resource::<EditControls>()
@@ -1121,6 +1181,10 @@ mod tests {
             .init_resource::<crate::TextEntry>()
             .init_resource::<crate::BillboardStats>()
             .init_resource::<crate::ScoreHudState>()
+            .init_resource::<PerformanceMetrics>()
+            .init_resource::<ControlPanelState>()
+            .init_resource::<crate::ViewerNotices>()
+            .init_resource::<crate::HudVisibility>()
             .init_resource::<crate::BillboardFacingSettings>()
             .init_resource::<crate::BenchmarkControls>()
             .insert_resource(crate::BillboardControls::new(512, 0))
@@ -1151,6 +1215,8 @@ mod tests {
             .add_systems(
                 Update,
                 (
+                    crate::update_control_panels,
+                    crate::update_performance_panels,
                     crate::update_billboard_panels,
                     crate::update_folder_panels,
                     crate::update_search_panels,
@@ -1160,6 +1226,9 @@ mod tests {
                     crate::update_search_text,
                     crate::update_debug_text,
                     crate::update_session_hud,
+                    crate::update_hud_panels,
+                    crate::update_score_hud,
+                    crate::update_viewer_notices,
                     crate::fit_hud_right_column,
                 ),
             )
@@ -1169,6 +1238,8 @@ mod tests {
                     sync_caps,
                     fit_drawers,
                     fit_dock,
+                    fit_hud_messages,
+                    crate::session_hud::style_viewer_notices,
                     style_ink,
                     style_key_labels,
                     layout_engraved_labels,
@@ -1188,10 +1259,76 @@ mod tests {
             app.update();
 
             let world = app.world_mut();
-            world.resource_mut::<crate::ScoreHudState>().has_scores = true;
+            let mut scores = world.resource_mut::<crate::ScoreHudState>();
+            scores.has_scores = true;
+            scores.label = Some("Similarity".to_owned());
+            scores.match_count = 8;
+            world
+                .resource_mut::<crate::ViewerNotices>()
+                .post("A notice that should leave the score controls reachable.");
             let mut controls = world.resource_mut::<crate::BillboardControls>();
             controls.billboards_pill_expanded = true;
             controls.score_strength = 1.0;
+            let mut panels = world.query::<(&ViewerUiPanel, &ComputedNode, &UiGlobalTransform)>();
+            let mut panel_rect = |world: &World, matches: fn(&ViewerUiPanel) -> bool| {
+                panels
+                    .iter(world)
+                    .find_map(|(kind, node, transform)| {
+                        matches(kind).then(|| rect(node, transform))
+                    })
+                    .unwrap()
+            };
+            let notice_rect = |kind: &ViewerUiPanel| matches!(kind, ViewerUiPanel::Notices);
+            let mut scores = world
+                .query_filtered::<(&ComputedNode, &UiGlobalTransform), With<crate::ScoreHud>>();
+            // The Billboards drawer is tallest on its own, before the stack scales it down.
+            for expanded in [false, true] {
+                let world = app.world_mut();
+                world
+                    .resource_mut::<PerformanceMetrics>()
+                    .metrics_pill_expanded = expanded;
+                world.resource_mut::<ControlPanelState>().pill_expanded = expanded;
+                app.update();
+                app.update();
+                let world = app.world();
+                let notice = panel_rect(world, notice_rect);
+                let (node, transform) = scores.single(world).unwrap();
+                let score = rect(node, transform);
+                let performance =
+                    panel_rect(world, |kind| matches!(kind, ViewerUiPanel::PerformancePill));
+                let edit = panel_rect(world, |kind| matches!(kind, ViewerUiPanel::EditPill));
+                let drawer =
+                    panel_rect(world, |kind| matches!(kind, ViewerUiPanel::BillboardsPill));
+                for message in [score, notice] {
+                    assert!(!message.is_empty() && message.max.x < performance.min.x);
+                    for reserved in [edit, drawer] {
+                        assert!(
+                            message.intersect(reserved).is_empty(),
+                            "{width}x{height}: message {message:?} overlaps {reserved:?}"
+                        );
+                    }
+                }
+                assert!(score.max.y < notice.min.y);
+                for _ in 0..3 {
+                    app.update();
+                    assert_eq!(notice, panel_rect(app.world(), notice_rect));
+                    let (node, transform) = scores.single(app.world()).unwrap();
+                    assert_eq!(score, rect(node, transform));
+                }
+            }
+            let world = app.world_mut();
+            world.resource_mut::<ControlPanelState>().apply_panel(
+                spatial_api::ControlPanel {
+                    layout_hint: spatial_api::PanelLayoutHint::Wide,
+                    ..default()
+                },
+                8,
+                8,
+            );
+            world.resource_mut::<ControlPanelState>().pill_expanded = true;
+            world
+                .resource_mut::<crate::ViewerNotices>()
+                .post("Reloaded the catalog.");
             let mut caps = world.query::<(&DockCap, &mut Interaction)>();
             for (cap, mut interaction) in caps.iter_mut(world) {
                 if matches!(cap, DockCap::Folders | DockCap::Search) {
@@ -1200,7 +1337,9 @@ mod tests {
             }
             world.run_system_once(crate::handle_folder_buttons).unwrap();
             world.run_system_once(crate::handle_search_buttons).unwrap();
-            app.update();
+            for _ in 0..4 {
+                app.update();
+            }
 
             let world = app.world_mut();
             let label = world
@@ -1240,6 +1379,13 @@ mod tests {
                 world.query_filtered::<(&ComputedNode, &UiGlobalTransform), With<HudRightColumn>>();
             let (node, transform) = right.single(world).unwrap();
             let right = rect(node, transform);
+            let (node, transform) = scores.single(world).unwrap();
+            let score = rect(node, transform);
+            let notice = panel_rect(world, notice_rect);
+            assert!(
+                score.height() > 0.0 && notice.height() > 0.0 && score.max.y < notice.min.y,
+                "{width}x{height}: score navigation {score:?} and notice {notice:?} overlap"
+            );
             let mut status =
                 world.query_filtered::<(&ComputedNode, &UiGlobalTransform), With<SessionPill>>();
             let (node, transform) = status.single(world).unwrap();
@@ -1262,13 +1408,20 @@ mod tests {
                     drawer.min.cmpge(window.min).all() && drawer.max.cmple(window.max).all(),
                     "{width}x{height}: drawer {drawer:?} outside window"
                 );
-                for reserved in [right, status, gizmo] {
+                for reserved in [right, status, gizmo, notice, score] {
                     assert!(
                         !drawer.intersect(reserved).size().cmpgt(Vec2::ZERO).all(),
                         "{width}x{height}: drawer {drawer:?} overlaps {reserved:?}"
                     );
                 }
             }
+            world.resource_mut::<crate::HudVisibility>().hidden = true;
+            app.update();
+            let (node, _) = scores.single(app.world()).unwrap();
+            assert_eq!(node.size(), Vec2::ZERO);
+            let notice = panel_rect(app.world(), notice_rect);
+            assert!(notice.height() > 0.0 && notice.min.y == HUD_INSET);
+            assert!((notice.center().x - window.center().x).abs() <= 1.0);
         }
     }
 

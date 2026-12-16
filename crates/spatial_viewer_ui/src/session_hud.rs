@@ -1454,8 +1454,6 @@ pub(crate) fn style_viewer_notices(
         if !matches!(kind, ViewerUiPanel::Notices) {
             continue;
         }
-        node.top = Val::Px(HUD_INSET);
-        node.max_width = Val::Percent(40.0);
         node.border = UiRect::ZERO;
         commands
             .entity(entity)

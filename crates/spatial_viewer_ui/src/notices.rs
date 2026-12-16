@@ -45,8 +45,6 @@ pub(crate) fn spawn_viewer_notices(parent: &mut ChildSpawnerCommands) {
         .spawn((
             Node {
                 display: Display::None,
-                position_type: PositionType::Absolute,
-                top: Val::Px(52.0),
                 padding: UiRect::axes(Val::Px(12.0), Val::Px(6.0)),
                 border: UiRect::all(Val::Px(1.0)),
                 border_radius: BorderRadius::all(Val::Px(8.0)),
@@ -55,6 +53,7 @@ pub(crate) fn spawn_viewer_notices(parent: &mut ChildSpawnerCommands) {
             BorderColor::all(Color::srgba(0.95, 0.70, 0.30, 0.75)),
             BackgroundColor(Color::srgba(0.035, 0.040, 0.052, 0.92)),
             ViewerUiPanel::Notices,
+            crate::score_hud::HudMessage,
         ))
         .with_child((
             Text::new(""),
