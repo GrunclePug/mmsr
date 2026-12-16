@@ -1103,6 +1103,12 @@ fn place_patrol_camera(
     transform.rotation = Quat::IDENTITY;
 }
 
+/// `loaded` counts only per-image textures. Either atlas can render the
+/// entire view without the viewer ever allocating one of those textures.
+pub(crate) fn has_billboard_texture(stats: &BillboardStats) -> bool {
+    stats.loaded > 0 || stats.base_tiled > 0 || stats.mid_tiled > 0
+}
+
 #[allow(clippy::too_many_arguments)]
 fn evaluate_action(
     kind: ActionKind,
@@ -1138,10 +1144,13 @@ fn evaluate_action(
             }),
         ),
         ActionKind::FirstTextureLoaded => compare_wait(
-            stats.is_some_and(|value| value.loaded >= 1),
+            stats.is_some_and(has_billboard_texture),
             json!({
-                "expected_loaded_minimum": 1,
+                "expected_resident_minimum": 1,
                 "loaded": stats.map_or(0, |value| value.loaded),
+                "base_tiled": stats.map_or(0, |value| value.base_tiled),
+                "mid_tiled": stats.map_or(0, |value| value.mid_tiled),
+                "unique_covered": stats.map_or(0, |value| value.unique_covered),
                 "in_flight": stats.map_or(0, |value| value.in_flight),
                 "failed": stats.map_or(0, |value| value.failed),
             }),
@@ -1388,6 +1397,13 @@ fn collect_telemetry(
             "billboards": stats.as_ref().map(|value| json!({
                 "entities": value.entity_count,
                 "loaded": value.loaded,
+                "base_tiled": value.base_tiled,
+                "mid_tiled": value.mid_tiled,
+                "base_in_flight": value.base_in_flight,
+                "mid_in_flight": value.mid_in_flight,
+                "base_busy": value.base_busy,
+                "mid_busy": value.mid_busy,
+                "unique_covered": value.unique_covered,
                 "in_flight": value.in_flight,
                 "pending": value.pending,
                 "failed": value.failed,
@@ -1578,6 +1594,22 @@ fn percentile(sorted: &[f64], percentile: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_texture_accepts_each_resident_tier_but_not_pending_work() {
+        let mut stats = BillboardStats {
+            base_in_flight: 1,
+            mid_in_flight: 1,
+            ..Default::default()
+        };
+        assert!(!has_billboard_texture(&stats));
+        for (base, mid, hero) in [(1, 0, 0), (0, 1, 0), (0, 0, 1)] {
+            stats.base_tiled = base;
+            stats.mid_tiled = mid;
+            stats.loaded = hero;
+            assert!(has_billboard_texture(&stats));
+        }
+    }
 
     fn config(seed: u64) -> HarnessConfig {
         HarnessConfig {

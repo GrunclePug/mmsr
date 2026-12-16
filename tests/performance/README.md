@@ -44,6 +44,13 @@ thread and child-process measurements), plus stdout/stderr logs. A top-level
 `summary.json` gives the final result. The watchdog terminates and fails a
 viewer that stops producing heartbeats.
 
+The `first_texture_loaded` action accepts a resident texture in any tier.
+In each heartbeat, `billboards.loaded` counts individual Hero textures,
+`base_tiled` and `mid_tiled` count atlas tiles, and `unique_covered` counts
+images with at least one resident tier. Check the atlas `base_busy` and
+`mid_busy` flags as well as the in-flight and upload counts before treating
+a parked view as idle. Atlas uploads can continue after Hero uploads stop.
+
 Every scenario records frame-time uniformity alongside the percentiles:
 standard deviation, coefficient of variation, the fraction of frames slower
 than twice the median (`spike_fraction`), the longest run of such frames,

@@ -499,14 +499,16 @@ fn settle_progress(
             );
         }
     }
-    let has_rendered = stats.loaded > 0 || stats.base_tiled > 0;
+    let has_rendered = crate::performance::has_billboard_texture(stats);
     (
         has_rendered,
         has_rendered
             && stats.in_flight == 0
             && stats.upload_queue == 0
             && stats.base_in_flight == 0
-            && !stats.base_busy,
+            && !stats.base_busy
+            && stats.mid_in_flight == 0
+            && !stats.mid_busy,
     )
 }
 
@@ -1979,6 +1981,21 @@ mod tests {
             Some(&crate::splat::SplatActive(false)),
             Some(&all_missing),
         ));
+    }
+
+    #[test]
+    fn settle_progress_counts_mid_textures_and_waits_for_mid_work() {
+        let mut stats = BillboardStats {
+            mid_tiled: 1,
+            ..Default::default()
+        };
+        assert_eq!(settle_progress(&stats, None, None), (true, true));
+        stats.mid_in_flight = 1;
+        assert_eq!(settle_progress(&stats, None, None), (true, false));
+        stats.mid_in_flight = 0;
+        stats.mid_busy = true;
+        stats.loaded = 1;
+        assert_eq!(settle_progress(&stats, None, None), (true, false));
     }
 
     #[test]
