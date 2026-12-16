@@ -224,6 +224,16 @@ fn ensure_sdk_path_is_set() {
     unsafe { std::env::set_var("DLSS_SDK", path) };
 }
 
+// dlss_wgpu checks Vulkan extensions that other vendors also expose. Passing
+// such a device to NVSDK_NGX_VULKAN_Init can crash before it returns an error.
+#[cfg(feature = "dlss")]
+fn check_dlss_vendor(vendor: u32) -> Result<(), &'static str> {
+    if vendor != wgpu::hal::auxil::db::nvidia::VENDOR {
+        return Err("DLSS requires an NVIDIA RTX GPU. Check the selected GPU and driver.");
+    }
+    Ok(())
+}
+
 #[cfg(feature = "dlss")]
 fn try_create_dlss_device() -> Result<(RenderCreation, DlssCapability), String> {
     use bevy::render::renderer::{
@@ -254,6 +264,8 @@ fn try_create_dlss_device() -> Result<(RenderCreation, DlssCapability), String> 
             ..default()
         }))
         .map_err(|error| format!("no Vulkan adapter: {error:?}"))?;
+    let adapter_info = adapter.get_info();
+    check_dlss_vendor(adapter_info.vendor)?;
 
     // Bevy's own device request enables every feature the adapter reports, and
     // the splat renderer depends on that: int64 atomics arrive this way rather
@@ -276,7 +288,6 @@ fn try_create_dlss_device() -> Result<(RenderCreation, DlssCapability), String> 
         return Err("this device reports no Super Resolution support".to_owned());
     }
 
-    let adapter_info = adapter.get_info();
     let capability = DlssCapability {
         compiled: true,
         super_resolution: support.super_resolution_supported,
@@ -1573,6 +1584,17 @@ mod frame_test;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "dlss")]
+    #[test]
+    fn only_nvidia_adapters_reach_dlss_device_creation() {
+        use wgpu::hal::auxil::db;
+
+        for vendor in [db::amd::VENDOR, db::intel::VENDOR, db::mesa::VENDOR, 0] {
+            assert!(check_dlss_vendor(vendor).is_err());
+        }
+        assert!(check_dlss_vendor(db::nvidia::VENDOR).is_ok());
+    }
 
     /// The subrect handed to DLSS must be the size actually RENDERED.
     ///
