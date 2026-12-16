@@ -3872,6 +3872,7 @@ fn spawn_pause_overlay_at(parent: &mut ChildSpawnerCommands, global_z: Option<i3
         overlay_cmd.insert(GlobalZIndex(z));
     }
     overlay_cmd.with_children(|overlay| {
+        overlay.spawn((hud_chrome::ClosedMenu, Visibility::Hidden));
         overlay
             .spawn(menu_chassis(ViewerUiPanel::PauseMain, 300.0))
             .with_children(|menu| {
@@ -4076,6 +4077,7 @@ fn spawn_start_overlay_at(parent: &mut ChildSpawnerCommands, global_z: Option<i3
         overlay_cmd.insert(GlobalZIndex(z));
     }
     overlay_cmd.with_children(|overlay| {
+        overlay.spawn((hud_chrome::ClosedMenu, Visibility::Hidden));
         overlay
             .spawn(menu_chassis(ViewerUiPanel::StartOverlay, 900.0))
             .with_children(|menu| {
@@ -6140,6 +6142,60 @@ mod tests {
             });
         assert!(perf_hidden);
 
+        // Display::None alone still walks the entire menu hierarchy for
+        // layout, clipping and hit testing on every flight frame.
+        let settings = app
+            .world_mut()
+            .query::<(Entity, &ViewerUiPanel)>()
+            .iter(app.world())
+            .find_map(|(entity, kind)| {
+                matches!(kind, ViewerUiPanel::PauseSettings).then_some(entity)
+            })
+            .unwrap();
+        let in_stack = |app: &App, entity| {
+            app.world()
+                .resource::<bevy::ui::UiStack>()
+                .uinodes
+                .contains(&entity)
+        };
+        assert!(
+            !in_stack(&app, settings),
+            "closed Settings still in the UI stack"
+        );
+        let sources = app
+            .world_mut()
+            .query_filtered::<(Entity, &ViewerUiPanel), Without<GlobalZIndex>>()
+            .iter(app.world())
+            .find_map(|(entity, kind)| {
+                matches!(kind, ViewerUiPanel::StartOverlay).then_some(entity)
+            })
+            .unwrap();
+        assert!(!in_stack(&app, sources));
+        // Dynamic content can arrive while the panel is closed. It must
+        // participate in layout on the very first frame after reopening.
+        let new_child = app
+            .world_mut()
+            .spawn((
+                Node {
+                    position_type: PositionType::Absolute,
+                    width: Val::Px(17.0),
+                    height: Val::Px(13.0),
+                    ..default()
+                },
+                ChildOf(settings),
+            ))
+            .id();
+        app.update();
+        app.update();
+        assert!(!in_stack(&app, new_child));
+        let inherited = |app: &App| {
+            app.world()
+                .get::<InheritedVisibility>(new_child)
+                .unwrap()
+                .get()
+        };
+        assert!(!inherited(&app));
+
         // Transition edge (closed -> open): opening Settings immediately displays the
         // 75% render scale that changed while Settings was closed.
         {
@@ -6157,8 +6213,38 @@ mod tests {
             })
             .expect("ResolutionSummary exists");
         assert_eq!(res_text, "Render scale  75%");
+        assert!(in_stack(&app, settings) && in_stack(&app, new_child));
+        assert!(inherited(&app));
+        assert_eq!(
+            app.world().get::<ComputedNode>(new_child).unwrap().size(),
+            Vec2::new(17.0, 13.0)
+        );
         app.world_mut().resource_mut::<PauseMenuState>().paused = false;
         app.update();
+        assert_eq!(
+            app.world().get::<ComputedNode>(new_child).unwrap().size(),
+            Vec2::ZERO
+        );
+        app.update();
+        assert!(!in_stack(&app, new_child));
+        assert!(!inherited(&app));
+        app.world_mut()
+            .resource_mut::<PauseMenuState>()
+            .open_catalog_options_screen();
+        app.update();
+        assert!(in_stack(&app, sources));
+        assert!(
+            app.world()
+                .get::<ComputedNode>(sources)
+                .unwrap()
+                .size()
+                .min_element()
+                > 0.0
+        );
+        app.world_mut().resource_mut::<PauseMenuState>().paused = false;
+        app.update();
+        app.update();
+        assert!(!in_stack(&app, sources));
 
         // Transition edge (closed -> open): reopening Discover resumes live lamp pulse
         // on the Discover job lamp's own ControlMaterial uniform (`params.y`) AND BoxShadow.

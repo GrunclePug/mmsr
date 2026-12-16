@@ -35,6 +35,9 @@ impl Plugin for HudFramePlugin {
             .add_systems(
                 PostUpdate,
                 (
+                    sync_menu_layout
+                        .before(UiSystems::Stack)
+                        .before(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate),
                     fit_dock,
                     fit_hud_messages,
                     (sync_caps, fit_drawers).chain(),
@@ -758,6 +761,47 @@ fn fit_dock(
     for mut node in &mut status {
         if (node.left, node.width) != (left, width) {
             (node.left, node.width) = (left, width);
+        }
+    }
+}
+
+/// A non-Node child of a menu scrim. Its descendants stay alive, but Bevy's
+/// layout, clipping and UI stack traversals stop here while the menu is closed.
+#[derive(Component)]
+pub(crate) struct ClosedMenu;
+
+fn sync_menu_layout(
+    mut commands: Commands,
+    menus: Query<(Entity, &ChildOf), With<ClosedMenu>>,
+    overlays: Query<(&Node, &ComputedNode)>,
+    mut children: Query<&mut Children>,
+) {
+    for (closed, parent) in &menus {
+        let overlay = parent.parent();
+        let Ok((node, computed)) = overlays.get(overlay) else {
+            continue;
+        };
+        if node.display == Display::None {
+            // Give the last visible frame's hit boxes a layout pass to clear.
+            if computed.size() != Vec2::ZERO {
+                continue;
+            }
+            let Ok(siblings) = children.get(overlay) else {
+                continue;
+            };
+            if siblings.len() > 1 {
+                let screens: Vec<_> = siblings.iter().filter(|&child| child != closed).collect();
+                commands.entity(closed).add_children(&screens);
+            }
+        } else if let Ok(screens) = children.get(closed) {
+            commands.entity(overlay).add_children(screens);
+            // A screen can rebuild while closed. Layout missed those hierarchy
+            // changes, so synchronize its child lists once on reopening.
+            let descendants: Vec<_> = children.iter_descendants(closed).collect();
+            let mut parents = children.iter_many_mut(descendants);
+            while let Some(mut list) = parents.fetch_next() {
+                list.set_changed();
+            }
         }
     }
 }
