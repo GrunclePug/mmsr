@@ -467,6 +467,7 @@ interface scenery {
         sunset,
         alpine,
         midnight,
+        blood-moon,
     }
     record status {
         enabled: bool,
@@ -491,6 +492,7 @@ interface scenery {
         horizon,
         overlook,
         return-view,
+        blood-moon,
     }
     get-status: func() -> result<status, string>;
     request: func(action: command) -> result<_, string>;

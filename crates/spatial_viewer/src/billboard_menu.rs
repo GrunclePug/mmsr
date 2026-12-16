@@ -219,6 +219,7 @@ pub(crate) struct BillboardMenuMedia<'w> {
     proxy: Option<Res<'w, bevy::winit::EventLoopProxyWrapper>>,
     morph: Res<'w, ImageMorph>,
     scenery: Option<Res<'w, ScenerySettings>>,
+    simulation: Option<Res<'w, Simulation>>,
 }
 
 /// Finds the point for a menu target, including finite catalogs without keys.
@@ -308,17 +309,29 @@ pub(crate) fn open_billboard_menu(
     let pressed_folder = match &handle {
         Some(handle) => Some(&handle.key),
         None if media.morph.is_displacing() => None,
-        None => scene.folders.pressed_folder(
+        None => scene.folders.pressed_folder_at(
             ray_origin,
             ray_direction,
             billboard_hit.map(|hit| (hit.image_id, hit.distance)),
             None,
+            |folder| {
+                media
+                    .simulation
+                    .as_deref()
+                    .and_then(|sim| sim.folder_position(&scene, &folder.key))
+                    .unwrap_or(folder.center)
+            },
         ),
     };
     if let Some(folder) = pressed_folder.and_then(|key| scene.folders.get(key)) {
         target.0 = Some(MenuTarget::Folder(folder.key.clone()));
         media.actions.remember_anchor(cursor);
-        let mut model = folder_menu_model(folder, folder_controls.display.tags);
+        let mut model = folder_menu_model(
+            folder,
+            folder_controls.display.tags,
+            media.scenery.as_deref(),
+            media.simulation.as_deref(),
+        );
         model.sections.extend(media.actions.sections_for(
             ActionTargetScope::Folder,
             None,
@@ -387,6 +400,7 @@ pub(crate) fn open_billboard_menu(
             .scenery
             .as_deref()
             .filter(|_| !media.morph.is_displacing()),
+        media.simulation.as_deref(),
     );
     target.0 = Some(MenuTarget::Billboard(item));
     menu.open(cursor, model);
@@ -405,6 +419,7 @@ pub(crate) fn refresh_billboard_menu(
     actions: Res<ItemActions>,
     morph: Res<ImageMorph>,
     scenery: Option<Res<ScenerySettings>>,
+    simulation: Option<Res<Simulation>>,
     billboards: Query<&MediaBillboard>,
     base_atlas: Option<Res<crate::base_atlas::BaseBillboardAtlas>>,
     target: Res<BillboardMenuTarget>,
@@ -457,6 +472,7 @@ pub(crate) fn refresh_billboard_menu(
         discovery.as_deref(),
         morph.is_offered(),
         scenery.as_deref().filter(|_| !morph.is_displacing()),
+        simulation.as_deref(),
     ));
 }
 
@@ -472,6 +488,7 @@ fn billboard_menu_model(
     discovery: Option<&spatial_viewer_ui::discovery_panel::Panel>,
     offers_morph: bool,
     scenery: Option<&ScenerySettings>,
+    simulation: Option<&Simulation>,
 ) -> ContextMenuModel<BillboardMenuCommand> {
     let mut model = if item.is_video {
         video_menu_model(
@@ -504,9 +521,11 @@ fn billboard_menu_model(
         model.title = format!("{} · {detail}", model.title);
     }
     if let Some(scene) = scenery.filter(|s| s.enabled()) {
+        let can_douse =
+            simulation.is_none_or(|sim| sim.is_burning_image(item.image_id) || sim.has_any_fire());
         let actions = [
             ("Ignite", SceneryTool::Ignite, true),
-            ("Douse", SceneryTool::Douse, true),
+            ("Douse", SceneryTool::Douse, can_douse),
             ("Toss", SceneryTool::Toss, scene.physics),
             ("Ripple", SceneryTool::Ripple, scene.water),
         ];
@@ -594,6 +613,16 @@ pub(crate) fn apply_billboard_menu_commands(
         // Folder commands name what they act on themselves.
         if let BillboardMenuCommand::Folder(folder_command) = command {
             folder_commands.write(folder_command);
+            continue;
+        }
+        if let (BillboardMenuCommand::Scenery(tool), Some(MenuTarget::Folder(folder_key))) =
+            (command.clone(), target.0.as_ref())
+        {
+            if let Some(simulation) = simulation.as_deref_mut() {
+                if scene.folders.get(folder_key).is_some() {
+                    simulation.request_folder(folder_key.clone(), tool);
+                }
+            }
             continue;
         }
         if let BillboardMenuCommand::Action(action) = command {
@@ -779,7 +808,12 @@ fn space_menu_model(
 
 /// The menu of a folder, where folders show their tags unless they say
 /// otherwise while `show_tags`.
-fn folder_menu_model(folder: &Folder, show_tags: bool) -> ContextMenuModel<BillboardMenuCommand> {
+fn folder_menu_model(
+    folder: &Folder,
+    show_tags: bool,
+    scenery: Option<&ScenerySettings>,
+    simulation: Option<&Simulation>,
+) -> ContextMenuModel<BillboardMenuCommand> {
     let command = |label: &str, command: FolderCommand| ContextMenuItem::Action {
         label: label.to_owned(),
         command: BillboardMenuCommand::Folder(command),
@@ -805,32 +839,54 @@ fn folder_menu_model(folder: &Folder, show_tags: bool) -> ContextMenuModel<Billb
             })
             .collect(),
     };
+    let mut sections = vec![ContextMenuSection {
+        heading: None,
+        items: vec![
+            command(
+                "Rename folder",
+                FolderCommand::Rename {
+                    folder: folder.key.clone(),
+                },
+            ),
+            command(
+                "Move folder",
+                FolderCommand::Move {
+                    folder: folder.key.clone(),
+                },
+            ),
+            command(
+                "Delete folder",
+                FolderCommand::Delete {
+                    folder: folder.key.clone(),
+                },
+            ),
+            tag,
+        ],
+    }];
+    if let Some(scene) = scenery.filter(|s| s.enabled()) {
+        let can_douse =
+            simulation.is_none_or(|sim| sim.is_burning_folder(&folder.key) || sim.has_any_fire());
+        let actions = [
+            ("Ignite", SceneryTool::Ignite, true),
+            ("Douse", SceneryTool::Douse, can_douse),
+            ("Toss", SceneryTool::Toss, scene.physics),
+            ("Ripple", SceneryTool::Ripple, scene.water),
+        ];
+        sections.push(ContextMenuSection {
+            heading: Some("Scenery".to_owned()),
+            items: actions
+                .into_iter()
+                .filter(|(_, _, on)| *on)
+                .map(|(label, tool, _)| ContextMenuItem::Action {
+                    label: label.to_owned(),
+                    command: BillboardMenuCommand::Scenery(tool),
+                })
+                .collect(),
+        });
+    }
     ContextMenuModel {
         title: folder.name(),
-        sections: vec![ContextMenuSection {
-            heading: None,
-            items: vec![
-                command(
-                    "Rename folder",
-                    FolderCommand::Rename {
-                        folder: folder.key.clone(),
-                    },
-                ),
-                command(
-                    "Move folder",
-                    FolderCommand::Move {
-                        folder: folder.key.clone(),
-                    },
-                ),
-                command(
-                    "Delete folder",
-                    FolderCommand::Delete {
-                        folder: folder.key.clone(),
-                    },
-                ),
-                tag,
-            ],
-        }],
+        sections,
     }
 }
 
@@ -1271,6 +1327,7 @@ mod tests {
                 None,
                 supported,
                 None,
+                None,
             );
             let offers_morph = model.sections.iter().any(|section| {
                 section.items.iter().any(|item| {
@@ -1533,6 +1590,7 @@ mod tests {
                 projection_limit: 100,
                 folders: crate::folders::FolderScene::default(),
                 folder_generation: 0,
+                catalog_generation: 0,
                 texture_budget_mib: 512,
                 image_concurrency: 2,
                 max_texture_side: 0,
@@ -1632,6 +1690,7 @@ fn discovery_target_menu_requires_all_three_gates() {
             &projection,
             Some(&panel),
             false,
+            None,
             None,
         );
         assert_eq!(model.sections.iter().flat_map(|s|&s.items).any(|i|matches!(i,ContextMenuItem::Action{label,command:BillboardMenuCommand::FindSimilar} if label=="Find similar images…")),mask==7);

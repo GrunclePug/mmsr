@@ -20,11 +20,12 @@ const HINT: NodeId = 2;
 const PRESETS: NodeId = 24;
 const TOOLS: NodeId = 26;
 const CAMERA: NodeId = 28;
-const BUTTONS: [(NodeId, &str, Command); 14] = [
+const BUTTONS: [(NodeId, &str, Command); 15] = [
     (10, "Lagoon", Command::Lagoon),
     (11, "Sunset", Command::Sunset),
     (12, "Alpine", Command::Alpine),
     (13, "Midnight", Command::Midnight),
+    (30, "Blood Moon", Command::BloodMoon),
     (14, "Ignite", Command::Ignite),
     (15, "Douse", Command::Douse),
     (16, "Toss", Command::Toss),
@@ -48,7 +49,8 @@ fn enabled(command: Command, status: &Status) -> bool {
         | Command::Lagoon
         | Command::Sunset
         | Command::Alpine
-        | Command::Midnight => true,
+        | Command::Midnight
+        | Command::BloodMoon => true,
     }
 }
 
@@ -59,6 +61,7 @@ fn active(command: Command, status: &Status) -> bool {
             | (Command::Sunset, Some(Preset::Sunset))
             | (Command::Alpine, Some(Preset::Alpine))
             | (Command::Midnight, Some(Preset::Midnight))
+            | (Command::BloodMoon, Some(Preset::BloodMoon))
     )
 }
 
@@ -88,7 +91,7 @@ fn panel(status: &Status) -> UiBuilder {
     } else if !status.tools {
         "Tools pause during a morph or in splat mode."
     } else {
-        "Tools use the selection or nearest picture in view. Douse clears all if none are selected."
+        "Tools use the selection or nearest picture in view. Douse clears burning selection, or all fires."
     };
     ui.text(
         HINT,
@@ -99,12 +102,11 @@ fn panel(status: &Status) -> UiBuilder {
     );
     section(&mut ui, CAMERA, "Camera");
     for (parent, row, buttons) in [
-        (PRESETS, 3, &BUTTONS[0..2]),
-        (PRESETS, 4, &BUTTONS[2..4]),
-        (TOOLS, 5, &BUTTONS[4..6]),
-        (TOOLS, 6, &BUTTONS[6..9]),
-        (CAMERA, 8, &BUTTONS[11..]),
-        (ROOT, 7, &BUTTONS[9..11]),
+        (PRESETS, 3, &BUTTONS[0..5]),
+        (TOOLS, 5, &BUTTONS[5..7]),
+        (TOOLS, 6, &BUTTONS[7..10]),
+        (CAMERA, 8, &BUTTONS[12..]),
+        (ROOT, 7, &BUTTONS[10..12]),
     ] {
         ui.row(row, Some(parent), layout_box(6., 0., true));
         for &(id, label, command) in buttons {
@@ -193,6 +195,7 @@ mod tests {
         assert_eq!(original.len(), panel(&status).nodes().len());
         assert!(original.len() <= 28);
         assert!(enabled(Command::Lagoon, &status));
+        assert!(enabled(Command::BloodMoon, &status));
         assert!(!enabled(Command::Ignite, &status));
         status.enabled = true;
         status.active_preset = Some(Preset::Sunset);

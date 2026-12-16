@@ -480,6 +480,7 @@ pub(crate) struct SceneReloadQueries<'w, 's> {
     pub(crate) metadata_slots: Option<ResMut<'w, ProjectionMetadataSlots>>,
     pub(crate) base_chunk_vis: Query<'w, 's, &'static mut Visibility, With<BaseAtlasChunkEntity>>,
     pub(crate) video_still_times: crate::video_controls::OptionalVideoStillTimes<'w>,
+    pub(crate) simulation: Option<Res<'w, crate::scenery::Simulation>>,
 }
 
 pub(crate) type CoordinateValues = [Option<String>; 3];
@@ -1434,7 +1435,11 @@ pub(crate) fn apply_projection_to_scene(
                 commands.entity(billboard.entity).despawn();
                 continue;
             };
-            let target = folder.center;
+            let target = scene_queries
+                .simulation
+                .as_deref()
+                .and_then(|sim| sim.folder_position(scene, &folder.key))
+                .unwrap_or(folder.center);
             let drawn_scale = scene_queries
                 .billboard_motion
                 .get(billboard.entity)
@@ -1533,6 +1538,9 @@ pub(crate) fn apply_projection_to_scene(
 
     scene.folders = folders;
     scene.folder_generation += 1;
+    if reset_billboards {
+        scene.catalog_generation += 1;
+    }
     scene.bounds = bounds;
     drop_in_background(std::mem::replace(&mut scene.image_points, image_points));
     scene.camera_speed = camera_speed;

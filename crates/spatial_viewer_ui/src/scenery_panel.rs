@@ -12,7 +12,6 @@ use bevy::ui::RelativeCursorPosition;
 use spatial_theme::Rgba;
 
 use crate::ellipsize::{ellipsize_for_fonts, EllipsisMode};
-use crate::experimental_panel::spawn_dlss_tray;
 use crate::hover_tip::HoverTip;
 use crate::hud_style::{ui_color, HudFonts, HudKey, HudKeyLabel, HudSegmented, HudTheme, TextRole};
 use crate::menu_style::{
@@ -277,18 +276,22 @@ impl Dial {
 pub enum Switch {
     Shadows,
     Solari,
+    BloodMoon,
     Water,
     Terrain,
+    Sakura,
     Physics,
     Collisions,
 }
 
 impl Switch {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 8] = [
         Self::Shadows,
         Self::Solari,
+        Self::BloodMoon,
         Self::Water,
         Self::Terrain,
+        Self::Sakura,
         Self::Physics,
         Self::Collisions,
     ];
@@ -297,8 +300,10 @@ impl Switch {
         match self {
             Self::Shadows => "Cast shadows",
             Self::Solari => "Solari ray-traced lighting",
+            Self::BloodMoon => "Blood moon",
             Self::Water => "Water",
             Self::Terrain => "Terrain",
+            Self::Sakura => "Cherry blossoms & shrine",
             Self::Physics => "Physics",
             Self::Collisions => "Billboards collide",
         }
@@ -308,8 +313,10 @@ impl Switch {
         match self {
             Self::Shadows => &mut scene.shadows,
             Self::Solari => &mut scene.solari,
+            Self::BloodMoon => &mut scene.blood_moon,
             Self::Water => &mut scene.water,
             Self::Terrain => &mut scene.terrain,
+            Self::Sakura => &mut scene.sakura,
             Self::Physics => &mut scene.physics,
             Self::Collisions => &mut scene.collisions,
         }
@@ -319,8 +326,10 @@ impl Switch {
         match self {
             Self::Shadows => scene.shadows,
             Self::Solari => scene.solari,
+            Self::BloodMoon => scene.blood_moon,
             Self::Water => scene.water,
             Self::Terrain => scene.terrain,
+            Self::Sakura => scene.sakura,
             Self::Physics => scene.physics,
             Self::Collisions => scene.collisions,
         }
@@ -349,7 +358,7 @@ const TOOLS: [(SceneryTool, &str, &str); 5] = [
     (
         SceneryTool::Douse,
         "Douse",
-        "Put out the selected images, or every fire when nothing is selected.",
+        "Put out burning selected images, or every fire when none selected are burning.",
     ),
     (
         SceneryTool::Toss,
@@ -476,6 +485,7 @@ fn choose_background(scene: &mut ScenerySettings, next: Background) -> bool {
     scene.water = false;
     scene.terrain = false;
     scene.physics = false;
+    scene.sakura = false;
     scene.image.is_none()
 }
 
@@ -519,7 +529,6 @@ pub(crate) fn spawn_scenery_screen(overlay: &mut ChildSpawnerCommands) {
             spawn_menu_body(screen, PauseScreen::Scenery, |body| {
                 spawn_scene_tray(body);
                 spawn_light_tray(body);
-                spawn_dlss_tray(body);
                 spawn_world_tray(body);
                 spawn_simulation_tray(body);
             });
@@ -600,6 +609,7 @@ fn spawn_light_tray(body: &mut ChildSpawnerCommands) {
             &[Dial::Azimuth, Dial::Elevation, Dial::Sunlight, Dial::Clouds],
             HALF_CELL,
         );
+        spawn_switch(tray, Switch::BloodMoon);
         spawn_switch(tray, Switch::Shadows);
         spawn_switch(tray, Switch::Solari);
     });
@@ -610,6 +620,7 @@ fn spawn_world_tray(body: &mut ChildSpawnerCommands) {
         spawn_switch(tray, Switch::Water);
         spawn_dials(tray, &[Dial::Tide, Dial::Waves], HALF_CELL);
         spawn_switch(tray, Switch::Terrain);
+        spawn_switch(tray, Switch::Sakura);
     });
 }
 
@@ -624,7 +635,7 @@ fn spawn_simulation_tray(body: &mut ChildSpawnerCommands) {
         spawn_dial(tray, Dial::Gravity);
         spawn_switch(tray, Switch::Collisions);
         tray.spawn((
-            Text::new("Tools use the selection or nearest picture in view. Douse clears all if none are selected."),
+            Text::new("Tools use the selection or nearest picture in view. Douse clears burning selection, or all fires."),
             MenuText::body(MenuInk::MUTED),
         ));
         tray.spawn(Node {

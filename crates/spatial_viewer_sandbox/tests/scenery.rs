@@ -53,6 +53,7 @@ fn bundled_scenery_uses_clicks_and_needs_no_access_to_the_catalog() {
     assert!(frame(off, None).is_empty());
     assert!(frame(off, Some(14)).is_empty());
     assert_eq!(frame(off, Some(10)), [SceneryCommand::Lagoon]);
+    assert_eq!(frame(off, Some(30)), [SceneryCommand::BloodMoon]);
     let on = SceneryAvailability {
         enabled: true,
         tools: true,

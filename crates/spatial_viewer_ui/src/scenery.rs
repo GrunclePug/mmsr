@@ -29,13 +29,15 @@ pub enum Preset {
     Sunset,
     Alpine,
     Midnight,
+    BloodMoon,
 }
 
-pub(crate) const PRESETS: [(Preset, &str); 4] = [
+pub(crate) const PRESETS: [(Preset, &str); 5] = [
     (Preset::Lagoon, "Lagoon"),
     (Preset::Sunset, "Sunset"),
     (Preset::Alpine, "Alpine"),
     (Preset::Midnight, "Midnight"),
+    (Preset::BloodMoon, "Blood Moon"),
 ];
 
 #[derive(Resource, Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -65,6 +67,10 @@ pub struct ScenerySettings {
     pub gravity: f32,
     pub collisions: bool,
     pub solari: bool,
+    /// Enlarged cratered crimson blood moon with dark gothic night aura.
+    pub blood_moon: bool,
+    /// Japanese sakura trees, lake Torii gate, glowing lanterns and drifting petals.
+    pub sakura: bool,
 }
 
 impl Default for ScenerySettings {
@@ -90,6 +96,8 @@ impl Default for ScenerySettings {
             gravity: 9.81,
             collisions: true,
             solari: false,
+            blood_moon: false,
+            sakura: false,
         }
     }
 }
@@ -147,6 +155,20 @@ impl ScenerySettings {
                 self.clouds = 0.24;
                 self.waves = 0.24;
                 self.gravity = 1.62;
+            }
+            Preset::BloodMoon => {
+                self.sky = [14, 8, 30];
+                self.sun = [255, 42, 66];
+                self.shadow = [78, 36, 84];
+                self.sea = [14, 5, 22];
+                self.azimuth = 204.0;
+                self.elevation = 16.5;
+                self.sunlight = 0.30;
+                self.clouds = 0.24;
+                self.waves = 0.18;
+                self.gravity = 1.62;
+                self.blood_moon = true;
+                self.sakura = true;
             }
         }
     }
@@ -216,6 +238,7 @@ mod tests {
             Preset::Sunset,
             Preset::Alpine,
             Preset::Midnight,
+            Preset::BloodMoon,
             Preset::Lagoon,
         ] {
             scene.apply_preset(preset);

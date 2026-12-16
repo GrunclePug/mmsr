@@ -448,6 +448,32 @@ fn the_scenery_screen_keeps_every_control_inside_its_panel_from_small_to_large_w
         assert_eq!(row(Dial::Sunlight), row(Dial::Clouds), "at {size}");
         assert_eq!(row(Dial::Tide), row(Dial::Waves), "at {size}");
         assert_ne!(row(Dial::Azimuth), row(Dial::Sunlight), "at {size}");
+
+        // DLSS controls are viewer-owned and live exclusively in Experimental,
+        // never inside the Scenery screen.
+        let dlss_in_scenery_count = world
+            .query::<(Entity, &ViewerUiButton)>()
+            .iter(world)
+            .filter(|(entity, button)| {
+                let is_dlss = matches!(
+                    button,
+                    ViewerUiButton::SetDlssQuality(_)
+                        | ViewerUiButton::SetDlssFeature(_)
+                        | ViewerUiButton::ToggleDlss5
+                        | ViewerUiButton::SetDlss5Style(_)
+                        | ViewerUiButton::LowerDlss5Passes
+                        | ViewerUiButton::RaiseDlss5Passes
+                        | ViewerUiButton::LowerDlss5Intensity
+                        | ViewerUiButton::RaiseDlss5Intensity
+                        | ViewerUiButton::ToggleDlss5Temporal
+                );
+                is_dlss && inside(world, *entity, panel)
+            })
+            .count();
+        assert_eq!(
+            dlss_in_scenery_count, 0,
+            "DLSS controls must stay in Experimental, not Scenery"
+        );
     }
 }
 

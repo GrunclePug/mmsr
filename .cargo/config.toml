@@ -1,0 +1,6 @@
+# Default SDK locations installed by `scripts/setup_sdks.sh` / `scripts/setup_sdks.ps1`.
+# Non-forced (`force = false`, the Cargo default) so explicit `DLSS_SDK` / `VULKAN_SDK`
+# environment variables always take precedence.
+[env]
+DLSS_SDK = { value = ".sdks/dlss", relative = true }
+VULKAN_SDK = { value = ".sdks/vulkan", relative = true }

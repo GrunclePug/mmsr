@@ -7,10 +7,13 @@ buffers or DLSS passes allocated.
 
 You can toggle either feature at runtime from **Pause → Experimental** or pass
 the matching CLI flags (`--renderer splats`, `--dlss <mode>`,
-`--dlss-feature sr|rr`, `--hdr`, `--tonemapping <name>`). Builds without
-`--features dlss` (the default on Linux and machines without the NVIDIA DLSS
-SDK) compile and run normally and display the exact availability status inside
-the Experimental menu and on stderr if `--dlss` is requested.
+`--dlss-feature sr|rr`, `--dlss5`, `--dlss5-passes <1..=8>`,
+`--dlss5-style off|natural|cinematic`, `--dlss5-intensity <0..=1>`,
+`--dlss5-temporal on|off`, `--hdr`, `--tonemapping <name>`). Default builds
+enable `solari` and `dlss` using the SDKs installed by `./scripts/setup_sdks.sh`
+(or `.\scripts\setup_sdks.ps1`). Builds with `--no-default-features` compile
+and run normally without the NVIDIA SDK and display exact availability status
+inside the Experimental menu.
 
 ## Why DLSS needs anything from us
 
@@ -115,21 +118,52 @@ Notes for anyone repeating this:
 
 ## Building
 
-On Windows (with auto-detection of DLSS SDK, Vulkan SDK, clang, and MSVC):
+Run the idempotent SDK setup script once (works on Linux and Windows;
+re-runs skip everything already installed):
 
-```powershell
-.\build.ps1                 # with DLSS if this machine can compile it
-.\build.ps1 -NoDlss         # without, for A/B
-.\build.ps1 -Run -- --renderer splats --dlss quality
+```bash
+./scripts/setup_sdks.sh         # Linux / macOS
+# or on Windows PowerShell:
+.\scripts\setup_sdks.ps1
 ```
 
-On Linux (or any platform building without the DLSS SDK):
+This installs NVIDIA DLSS SDK v310.4.0, Khronos Vulkan Headers + `volk`,
+and the RTX 40+/50+ DLSS 5 Neural Rendering runtime & weights into `.sdks/`
+(referenced automatically by `.cargo/config.toml`). Pass `--ci` to install
+only build headers (`DLSS_SDK` + `VULKAN_SDK`) without downloading DLSS 5
+model weights.
+
+Then build normally (Solari + DLSS are enabled by default):
 
 ```bash
 cargo build --release -p spatial_viewer
-# With the NVIDIA DLSS SDK (DLSS_SDK), Vulkan SDK headers, and clang installed:
-cargo build --release -p spatial_viewer --features dlss
+# Without the NVIDIA SDK:
+cargo build --release -p spatial_viewer --no-default-features
 ```
+
+On Windows (auto-detects `.sdks/`, clang, and MSVC developer environment):
+
+```powershell
+.\build.ps1                 # with Solari + DLSS by default
+.\build.ps1 -NoDlss         # without DLSS/Solari, for A/B
+.\build.ps1 -Run -- --renderer splats --dlss quality
+```
+
+### Multi-application DLSS 5 Neural Rendering
+
+DLSS 5 Neural Rendering runs as an optional post-pass controlled from
+**Pause → Experimental** or the CLI (`--dlss5 --dlss5-passes 1..=8
+--dlss5-style natural|cinematic --dlss5-intensity 0..=1`). Multiple passes
+chain sequentially in linear HDR space with per-pass double-buffered
+temporal history surfaces and distinct noise seeds, and stack cleanly with
+DLSS Super Resolution or Ray Reconstruction. The runtime library is loaded
+dynamically only when enabled, using zero idle VRAM while off. Because the
+external OpenDLSS-NR engine runs on its own Vulkan device, enabling DLSS 5
+performs a synchronous GPU-to-host-to-GPU frame transfer each frame (expect
+significantly lower frame rates while active; use it as an opt-in quality /
+stylization pass). If you install SDKs to a non-default directory with
+`--sdk-dir`, export `DLSS_SDK`, `VULKAN_SDK`, and `SPATIAL_DLSS5_DIR` to
+point Cargo and the viewer at that path.
 
 The script finds the DLSS SDK, the Vulkan SDK, clang and vcvars itself, and
 builds without DLSS (saying which piece was missing) when any is absent. No

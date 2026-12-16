@@ -1,0 +1,162 @@
+#version 460
+// Linear-HDR DLSS 5 neural rendering composite pass for spatial_viewer.
+// Matches OpenDLSS-NR's nr_composite.comp bit-for-bit on the neural residual,
+// temporal history blend, style transform, and luminance-preserving tone
+// upgrade, then writes linear HDR RGBA16F directly so multi-application passes
+// chain cleanly before the viewer's own tonemapping and sRGB output.
+#extension GL_GOOGLE_include_directive : require
+#include "nr_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D sceneColor;
+layout(set = 0, binding = 1) uniform sampler2D historyPrev;
+layout(set = 0, binding = 2) uniform sampler2D motionTex;
+layout(std430, set = 0, binding = 3) readonly buffer Head { float head[]; };
+layout(std140, set = 0, binding = 4) uniform Params { NrParams params; };
+layout(set = 0, binding = 5, rgba16f) uniform writeonly image2D outputImage;
+layout(set = 0, binding = 6, rgba16f) uniform writeonly image2D historyNext;
+
+vec3 row3(vec3 a, vec3 b, vec3 c, vec3 value) { return vec3(dot(a, value), dot(b, value), dot(c, value)); }
+float luminance(vec3 color) { return dot(color, vec3(0.212639, 0.715169, 0.072192)); }
+
+vec3 toOklab(vec3 color) {
+  vec3 lms = row3(vec3(0.4122214708, 0.5363325363, 0.0514459929), vec3(0.2119034982, 0.6806995451, 0.1073969566),
+                  vec3(0.0883024619, 0.2817188376, 0.6299787005), color);
+  lms = sign(lms) * pow(abs(lms), vec3(1.0 / 3.0));
+  return row3(vec3(0.2104542553, 0.7936177850, -0.0040720468), vec3(1.9779984951, -2.4285922050, 0.4505937099),
+              vec3(0.0259040371, 0.7827717662, -0.8086757660), lms);
+}
+
+vec3 fromOklab(vec3 lab) {
+  vec3 lms = row3(vec3(1.0, 0.3963377774, 0.2158037573), vec3(1.0, -0.1055613458, -0.0638541728),
+                  vec3(1.0, -0.0894841775, -1.2914855480), lab);
+  lms *= lms * lms;
+  return row3(vec3(4.0767416621, -3.3077115913, 0.2309699292), vec3(-1.2684380046, 2.6097574011, -0.3413193965),
+              vec3(-0.0041960863, -0.7034186147, 1.7076147010), lms);
+}
+
+vec3 clampAp1(vec3 color) {
+  vec3 ap1 = max(row3(vec3(0.613097, 0.339523, 0.047379), vec3(0.070194, 0.916354, 0.013452),
+                      vec3(0.020616, 0.109570, 0.869815), color), vec3(0.0));
+  return row3(vec3(1.705051, -0.621792, -0.083259), vec3(-0.130256, 1.140805, -0.010548),
+              vec3(-0.024003, -0.128969, 1.152972), ap1);
+}
+
+vec3 hueOklab(vec3 incorrect, vec3 correct) {
+  vec3 result = toOklab(incorrect);
+  vec3 correctLab = toOklab(correct);
+  float incorrectChroma = length(result.yz);
+  float correctChroma = length(correctLab.yz);
+  float scale = correctChroma == 0.0 ? 1.0 : incorrectChroma / correctChroma;
+  result = vec3(result.x, correctLab.y * scale, correctLab.z * scale);
+  return clampAp1(fromOklab(result));
+}
+
+vec3 upgradeToneMap(vec3 original, vec3 proxy, vec3 neural) {
+  float originalY = luminance(original);
+  float proxyY = luminance(proxy);
+  float neuralY = luminance(neural);
+  if (neuralY <= 0.00001) return original;
+  float ratio = originalY < proxyY ? originalY / max(proxyY, 0.000001) : (neuralY + max(0.0, originalY - proxyY)) / neuralY;
+  vec3 scaled = hueOklab(neural * ratio, neural);
+  return original + (scaled - original);
+}
+
+vec3 nrHsl(vec3 rgb) {
+  float high = max(max(rgb.r, rgb.g), rgb.b);
+  float low = min(min(rgb.r, rgb.g), rgb.b);
+  float sum = high + low;
+  float light = sum * 0.5;
+  float hue = 0.0, saturation = 0.0;
+  if (high > low) {
+    float delta = high - low;
+    saturation = light > 0.5 ? delta / ((2.0 - high) - low) : delta / sum;
+    if (high == rgb.r) hue = fma(rgb.g - rgb.b, 1.0 / delta, rgb.g < rgb.b ? 6.0 : 0.0) / 6.0;
+    else if (high == rgb.g) hue = fma(rgb.b - rgb.r, 1.0 / delta, 2.0) / 6.0;
+    else hue = fma(rgb.r - rgb.g, 1.0 / delta, 4.0) / 6.0;
+  }
+  return vec3(hue, saturation, light);
+}
+
+float nrHue(float p, float q, float hue) {
+  float h = hue;
+  if (h < 0.0) h += 1.0;
+  if (h > 1.0) h -= 1.0;
+  if (h * 6.0 < 1.0) return fma(q - p, h * 6.0, p);
+  if (h * 2.0 < 1.0) return q;
+  if (h * 3.0 < 2.0) return fma((q - p) * (2.0 / 3.0 - h), 6.0, p);
+  return p;
+}
+
+vec3 nrRgb(vec3 hsl) {
+  if (hsl.y <= 0.0) return vec3(hsl.z);
+  float q = hsl.z < 0.5 ? hsl.z * (hsl.y + 1.0) : fma(-hsl.z, hsl.y, hsl.z + hsl.y);
+  float p = fma(hsl.z, 2.0, -q);
+  return vec3(nrHue(p, q, hsl.x + 1.0 / 3.0), nrHue(p, q, hsl.x), nrHue(p, q, hsl.x - 1.0 / 3.0));
+}
+
+vec3 nrStyle(vec3 neural, float styleId, float localTone) {
+  float amount = clamp(localTone, 0.0, 1.0);
+  float exposure = 0.0, contrast = 0.0, saturation = 0.0;
+  if (abs(styleId - 1.0) < 0.5) {
+    exposure = 0.08 * amount; contrast = 0.12 * amount; saturation = 0.05 * amount;
+  } else if (abs(styleId - 2.0) < 0.5) {
+    exposure = -0.05 * amount; contrast = 0.28 * amount; saturation = -0.08 * amount;
+  } else {
+    return neural;
+  }
+  vec3 color;
+  for (int c = 0; c < 3; c++) {
+    float value = clamp(neural[c], 0.0, 1.0);
+    float exposed = clamp(value * exp2(exposure), 0.0, 1.0);
+    float square = exposed * exposed;
+    float curveDelta = fma(square, 3.0 - (exposed + exposed), -exposed);
+    float curved = clamp(fma(contrast, curveDelta, exposed), 0.0, 1.0);
+    color[c] = curved <= 0.0 ? 0.0 : curved;
+  }
+  vec3 hsl = nrHsl(color);
+  vec3 adjusted = nrRgb(vec3(hsl.x, clamp(hsl.y * (saturation + 1.0), 0.0, 1.0), hsl.z));
+  return clamp(adjusted, vec3(0.0), vec3(1.0));
+}
+
+void main() {
+  uvec2 id = gl_GlobalInvocationID.xy;
+  if (id.x >= params.validWidth || id.y >= params.validHeight) return;
+  vec4 raw = texelFetch(sceneColor, ivec2(id), 0);
+  vec3 scene = vec3(finiteNonnegative(raw.r), finiteNonnegative(raw.g), finiteNonnegative(raw.b));
+  float paper = max(params.paperWhite, 0.05);
+  vec3 original = scene / paper;
+  vec3 proxyCode = vec3(proxyComponent(scene.r, paper), proxyComponent(scene.g, paper), proxyComponent(scene.b, paper));
+  if (params.nrEnabled == 0u) {
+    imageStore(historyNext, ivec2(id), vec4(proxyCode, 1.0));
+    imageStore(outputImage, ivec2(id), vec4(scene, raw.a));
+    return;
+  }
+  vec3 proxyLinear = vec3(srgbDecode(proxyCode.r), srgbDecode(proxyCode.g), srgbDecode(proxyCode.b));
+  uint feature = (id.y * params.fullWidth + id.x) * 4u;
+  vec3 h = vec3(head[feature], head[feature + 1u], head[feature + 2u]);
+  vec3 neural = clamp(fma(h, vec3(0.03125), fma(proxyCode, vec3(0.125), vec3(-0.0625))) * 8.0 + 0.5, vec3(0.0), vec3(1.0));
+  if (params.historyValid != 0u && hasHistory(motionTex, vec2(id), vec2(params.validWidth, params.validHeight))) {
+    float scale = clamp(params.blendScale, 0.0, 1.0);
+    float weight = clamp((1.0 / (1.0 + exp2(head[feature + 3u] * uintBitsToFloat(0xbfb8aa3bu)))) * scale, 0.0, 1.0);
+    vec3 hist = historySample(historyPrev, motionTex, vec2(id), vec2(params.validWidth, params.validHeight));
+    neural = fma(vec3(weight), hist - neural, neural);
+  }
+  vec3 history = vec3(truncateHalf(neural.r), truncateHalf(neural.g), truncateHalf(neural.b));
+  imageStore(historyNext, ivec2(id), vec4(history, 1.0));
+  vec3 styled = params.style != 0.0 ? nrStyle(history, params.style, params.localTone) : history;
+  vec3 published;
+  for (int c = 0; c < 3; c++) {
+    if (params.style == 0.0 && params.intensity == 1.0) published[c] = history[c];
+    else published[c] = truncateHalf(clamp(fma(params.intensity, styled[c] - proxyCode[c], proxyCode[c]), 0.0, 1.0));
+  }
+  vec3 neuralLinear = vec3(srgbDecode(published.r), srgbDecode(published.g), srgbDecode(published.b));
+  vec3 upgraded = upgradeToneMap(original, proxyLinear, neuralLinear);
+  float originalY = luminance(original);
+  float upgradedY = luminance(upgraded);
+  float ratio = originalY == 0.0 ? 1.0 : clamp(upgradedY / originalY, 0.0, 4.0);
+  vec3 luminanceOnly = original * ratio;
+  vec3 result = (luminanceOnly + (upgraded - luminanceOnly) * params.colorStrength) * paper;
+  imageStore(outputImage, ivec2(id), vec4(max(result, vec3(0.0)), raw.a));
+}

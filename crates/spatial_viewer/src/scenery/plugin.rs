@@ -29,6 +29,7 @@ fn available(scene: &ScenerySettings, blocked: bool) -> SceneryAvailability {
             Preset::Sunset => SceneryPreset::Sunset,
             Preset::Alpine => SceneryPreset::Alpine,
             Preset::Midnight => SceneryPreset::Midnight,
+            Preset::BloodMoon => SceneryPreset::BloodMoon,
         }),
     }
 }
@@ -58,6 +59,7 @@ fn apply(
         Action::Alpine => scene.apply_preset(Preset::Alpine),
         Action::Sunset => scene.apply_preset(Preset::Sunset),
         Action::Midnight => scene.apply_preset(Preset::Midnight),
+        Action::BloodMoon => scene.apply_preset(Preset::BloodMoon),
         Action::Restore if state.enabled => {
             scene.physics = false;
             return Some(SceneryRequest::Tool(SceneryTool::Restore));

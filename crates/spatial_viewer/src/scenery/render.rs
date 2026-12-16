@@ -267,6 +267,7 @@ struct Atmosphere {
     shadow: Vec4,
     direction: Vec4,
     params: Vec4,
+    style: Vec4,
 }
 
 #[derive(Asset, TypePath, AsBindGroup, Clone)]
@@ -309,10 +310,12 @@ impl Material for Sky {
 struct Water {
     sun: Vec4,
     direction: Vec4,
+    zenith: Vec4,
     deep: Vec4,
     shadow: Vec4,
     origin: Vec4,
     clock: Vec4,
+    style: Vec4,
     swell: [Vec4; 3],
     rings: [Vec4; MAX_RIPPLES],
     fire: [Vec4; super::fire::LIGHTS],
@@ -415,12 +418,25 @@ struct Landscape {
     basin: Basin,
     wet: bool,
     traced: bool,
+    sakura: bool,
 }
 
 struct DrawnLandscape {
     key: Landscape,
     entities: [Entity; 2],
     haze: Handle<Haze>,
+}
+
+#[derive(PartialEq)]
+struct ShrineKey {
+    basin: Basin,
+    traced: bool,
+    waterline_bits: u32,
+}
+
+struct DrawnShrine {
+    key: ShrineKey,
+    entities: Vec<Entity>,
 }
 
 struct Lake {
@@ -436,6 +452,7 @@ pub(super) struct Drawn {
     sky: Option<(Entity, Handle<Sky>)>,
     lake: Option<Lake>,
     landscape: Option<DrawnLandscape>,
+    shrine: Option<DrawnShrine>,
     // Dry meadow and sandy shore. Retain only while terrain is enabled.
     ground_textures: [Option<Handle<Image>>; 2],
     original_light: Option<(DirectionalLight, Transform)>,
@@ -469,7 +486,9 @@ fn mirror_projection(mirror: &Transform, level: f32, projection: &Projection) ->
 }
 
 fn mirror_size(size: UVec2) -> UVec2 {
-    let factor = (960.0 / size.x.max(1) as f32).min(0.5);
+    // Keep HDR reflections crisp up to 1280px wide so bright celestial discs
+    // and lantern reflections stay sharp without full-4K fillrate cost.
+    let factor = (1280.0 / size.x.max(1) as f32).min(1.0);
     (size.as_vec2() * factor).round().as_uvec2().max(UVec2::ONE)
 }
 
@@ -509,10 +528,12 @@ pub(super) fn draw(
         commands.entity(lake.camera).despawn();
         commands.entity(camera).remove::<RenderLayers>();
     }
+    let waterline = basin.waterline(&settings);
     let landscape = surface.ground.as_ref().map(|ground| Landscape {
         basin,
         wet: ground.wet,
         traced: rays.0,
+        sakura: settings.sakura,
     });
     if drawn.landscape.as_ref().map(|land| &land.key) != landscape.as_ref() {
         if let Some(land) = drawn.landscape.take() {
@@ -524,16 +545,24 @@ pub(super) fn draw(
             let ground_texture = drawn.ground_textures[usize::from(ground.wet)]
                 .get_or_insert_with(|| art.images.add(terrain::ground_texture(ground.wet)))
                 .clone();
-            let (trees, needles) = terrain::forest(ground, rays.0);
+            let (trees, foliage) = if settings.sakura {
+                terrain::sakura_forest(ground, rays.0)
+            } else {
+                terrain::forest(ground, rays.0)
+            };
             let haze = art.haze.add(Haze::new(basin, &settings));
             let entities = [
-                (terrain::landscape(ground, rays.0), ground_texture),
-                (trees, art.images.add(needles)),
+                (terrain::landscape(ground, rays.0), ground_texture, 0.87),
+                (
+                    trees,
+                    art.images.add(foliage),
+                    if settings.sakura { 0.72 } else { 0.87 },
+                ),
             ]
-            .map(|(mesh, texture)| {
+            .map(|(mesh, texture, roughness)| {
                 let material = art.materials.add(StandardMaterial {
                     base_color_texture: Some(texture),
-                    perceptual_roughness: 0.87,
+                    perceptual_roughness: roughness,
                     // The main deferred lighting pass uses id 1. Solari
                     // owns these pixels. Only the mirror lights id 2 with PBR.
                     deferred_lighting_pass_id: 2,
@@ -578,6 +607,77 @@ pub(super) fn draw(
             *haze = Haze::new(basin, &settings);
         }
     }
+
+    // Track the lightweight Japanese shrine (Torii gate + stone lanterns)
+    // independently so adjusting Tide never rebuilds terrain or sakura groves.
+    let shrine_key = surface
+        .ground
+        .as_ref()
+        .filter(|_| settings.sakura)
+        .map(|_| ShrineKey {
+            basin,
+            traced: rays.0,
+            waterline_bits: (waterline * 20.0).round().to_bits(),
+        });
+    if drawn.shrine.as_ref().map(|s| &s.key) != shrine_key.as_ref() {
+        if let Some(old) = drawn.shrine.take() {
+            for entity in old.entities {
+                commands.entity(entity).despawn();
+            }
+        }
+        if let (Some(key), Some(ground)) = (shrine_key, &surface.ground) {
+            let (shrine_mesh, mut shrine_tex, glow_mesh) =
+                terrain::shrine(ground, waterline, rays.0);
+            shrine_tex.sampler = bevy::image::ImageSampler::nearest();
+            let shrine_mat = art.materials.add(StandardMaterial {
+                base_color_texture: Some(art.images.add(shrine_tex)),
+                perceptual_roughness: 0.42,
+                deferred_lighting_pass_id: 2,
+                opaque_render_method: if rays.0 {
+                    OpaqueRendererMethod::Deferred
+                } else {
+                    OpaqueRendererMethod::Forward
+                },
+                ..default()
+            });
+            let mesh = art.meshes.add(shrine_mesh);
+            let shrine_entity = commands
+                .spawn((Mesh3d(mesh.clone()), MeshMaterial3d(shrine_mat)))
+                .id();
+            if let Some(haze) = drawn.landscape.as_ref().map(|land| land.haze.clone()) {
+                commands.entity(shrine_entity).with_child((
+                    Mesh3d(mesh.clone()),
+                    MeshMaterial3d(haze),
+                    NotShadowCaster,
+                ));
+            }
+            #[cfg(feature = "solari")]
+            if rays.0 {
+                commands
+                    .entity(shrine_entity)
+                    .insert(bevy::solari::prelude::RaytracingMesh3d(mesh));
+            }
+            let glow_base = tint([255, 198, 108]);
+            let glow_mat = art.materials.add(StandardMaterial {
+                base_color: glow_base,
+                emissive: tint([255, 142, 48]).to_linear() * 3.6,
+                perceptual_roughness: 0.6,
+                opaque_render_method: OpaqueRendererMethod::Forward,
+                ..default()
+            });
+            let glow_entity = commands
+                .spawn((
+                    Mesh3d(art.meshes.add(glow_mesh)),
+                    MeshMaterial3d(glow_mat),
+                    NotShadowCaster,
+                ))
+                .id();
+            drawn.shrine = Some(DrawnShrine {
+                key,
+                entities: vec![shrine_entity, glow_entity],
+            });
+        }
+    }
     if !enabled {
         if let Some((entity, _)) = drawn.sky.take() {
             commands.entity(entity).despawn();
@@ -613,6 +713,12 @@ pub(super) fn draw(
         (Background::Image, true) => 2.0,
         _ => 0.0,
     };
+    let style = Vec4::new(
+        f32::from(settings.blood_moon),
+        f32::from(settings.sakura),
+        0.0,
+        0.0,
+    );
     let sky = Atmosphere {
         zenith: linear(settings.sky),
         sunlight: linear(settings.sun),
@@ -624,6 +730,7 @@ pub(super) fn draw(
             picture.aspect,
             settings.clouds,
         ),
+        style,
     };
     let next = Sky {
         sky,
@@ -654,8 +761,9 @@ pub(super) fn draw(
     let data = Water {
         sun: sky.sunlight,
         direction: sky.direction,
-        shadow: sky.shadow,
+        zenith: sky.zenith,
         deep: linear(settings.sea),
+        shadow: sky.shadow,
         origin: Vec4::new(basin.center.x, level, basin.center.z, basin.unit),
         clock: Vec4::new(
             waves.time,
@@ -663,6 +771,7 @@ pub(super) fn draw(
             settings.waves,
             f32::from(settings.shadows),
         ),
+        style,
         swell: waves.swell,
         rings: waves.rings,
         fire: art.fire.0,
@@ -677,12 +786,10 @@ pub(super) fn draw(
             .entity(lake.camera)
             .insert((reflected, mirror_lens));
     } else {
-        let reflection = art.images.add(Image::new_target_texture(
-            resolution.x,
-            resolution.y,
-            TextureFormat::Bgra8UnormSrgb,
-            None,
-        ));
+        let mut reflection_img =
+            Image::new_target_texture(resolution.x, resolution.y, TextureFormat::Rgba16Float, None);
+        reflection_img.sampler = bevy::image::ImageSampler::linear();
+        let reflection = art.images.add(reflection_img);
         let mirror = commands
             .spawn((
                 Camera3d::default(),
@@ -690,6 +797,7 @@ pub(super) fn draw(
                     order: -3,
                     ..default()
                 },
+                bevy::render::view::Hdr,
                 RenderTarget::Image(reflection.clone().into()),
                 mirror_lens,
                 reflected,
@@ -795,6 +903,7 @@ mod tests {
         let restored = reflected_view(&mirror, 1.0);
         assert!(pose.rotation.dot(restored.rotation).abs() > 0.99999);
         assert_eq!(pose.translation, restored.translation);
-        assert_eq!(mirror_size(UVec2::new(3840, 2160)), UVec2::new(960, 540));
+        assert_eq!(mirror_size(UVec2::new(3840, 2160)), UVec2::new(1280, 720));
+        assert_eq!(mirror_size(UVec2::new(1280, 720)), UVec2::new(1280, 720));
     }
 }

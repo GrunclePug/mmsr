@@ -17,23 +17,49 @@ pub(super) struct Basin {
     pub layout_radius: f32,
     row_axis: Vec3,
     middle_row: f32,
+    min_y: f32,
+    tower_scale: f32,
 }
 
 impl Basin {
     pub fn new(bounds: Bounds3, unit: f32) -> Self {
         let span = bounds.maximum - bounds.minimum;
-        // On a vertical wall every row would share the same waterline.
-        // Give those rows moorings along the unused horizontal axis.
-        let row_axis = if span.y < 0.5 * unit {
-            Vec3::ZERO
-        } else if span.z < 0.5 * unit {
-            Vec3::Z
-        } else if span.x < 0.5 * unit {
-            Vec3::X
+        let narrow_x = span.x < 0.5 * unit;
+        let narrow_z = span.z < 0.5 * unit;
+        let footprint_max = span.x.max(span.z);
+        // On a 2D vertical wall every row would share the same waterline; give
+        // those rows moorings along the unused horizontal axis. On a genuinely
+        // narrow, tall 1D needle or 3D tower (`height > footprint`), fan layers
+        // radially outward in a Vogel spiral so every element gets an
+        // unobstructed landing spot without scattering ordinary wide 3D clouds.
+        let (row_axis, spreads_tower) = if span.y < 0.5 * unit {
+            (Vec3::ZERO, false)
+        } else if narrow_x && narrow_z {
+            (Vec3::ZERO, true)
+        } else if narrow_z {
+            (Vec3::Z, false)
+        } else if narrow_x {
+            (Vec3::X, false)
+        } else if span.y >= 2.0 * unit && footprint_max <= span.y * 0.65 {
+            (Vec3::ZERO, true)
         } else {
-            Vec3::ZERO
+            (Vec3::ZERO, false)
         };
-        let layout_radius = (span + row_axis * span.y).xz().length() * 0.5;
+        let footprint_cols = (((span.x / unit).max(0.0) + 1.0) * ((span.z / unit).max(0.0) + 1.0))
+            .min(64.0)
+            .sqrt();
+        let tower_scale = if spreads_tower {
+            unit * 1.15 * footprint_cols.max(1.0)
+        } else {
+            0.0
+        };
+        let tower_spread = if spreads_tower {
+            let max_layers = (span.y / unit.max(1e-3)).max(0.0);
+            (span.xz().length() * 0.5 + 1.1 * unit) + max_layers.sqrt() * tower_scale
+        } else {
+            0.0
+        };
+        let layout_radius = ((span + row_axis * span.y).xz().length() * 0.5).max(tower_spread);
         Self {
             center: Vec3::new(
                 bounds.center.x,
@@ -45,17 +71,40 @@ impl Basin {
             layout_radius,
             row_axis,
             middle_row: bounds.center.y,
+            min_y: bounds.minimum.y,
+            tower_scale,
         }
     }
 
-    pub fn mooring(self, anchor: Vec3) -> Vec3 {
-        anchor + self.row_axis * (anchor.y - self.middle_row)
+    pub fn mooring(self, anchor: Vec3, id: usize) -> Vec3 {
+        if self.row_axis != Vec3::ZERO {
+            return anchor + self.row_axis * (anchor.y - self.middle_row);
+        }
+        if self.tower_scale > 0.0 {
+            let height = (anchor.y - self.min_y).max(0.0);
+            if height > 0.25 * self.unit {
+                let layers = height / self.unit.max(1e-3);
+                // Vogel phyllotaxis spiral around the tower base guarantees
+                // every stacked level gets a unique, non-overlapping mooring.
+                let base_r = (anchor.xz() - self.center.xz()).length() + 0.9 * self.unit;
+                let r = base_r + layers.sqrt() * self.tower_scale;
+                let angle = (id as f32) * 2.399_963;
+                let dir = Vec2::from_angle(angle);
+                return Vec3::new(
+                    self.center.x + dir.x * r,
+                    anchor.y,
+                    self.center.z + dir.y * r,
+                );
+            }
+        }
+        anchor
     }
 
     pub fn spreads_rows(self, settings: &ScenerySettings) -> bool {
-        self.row_axis != Vec3::ZERO
+        let wall_on_water = self.row_axis != Vec3::ZERO && settings.water;
+        let narrow_tower = self.tower_scale > 0.0;
+        (wall_on_water || narrow_tower)
             && settings.physics
-            && settings.water
             && settings.collisions
             && settings.gravity > 0.
     }
@@ -196,5 +245,30 @@ mod tests {
         assert!(waves.height(Vec2::ZERO).abs() < 1e-6);
         waves.advance(3.0);
         assert_eq!(waves.height(Vec2::X * 9.6), 0.0);
+    }
+
+    #[test]
+    fn ordinary_3d_cloud_keeps_compact_basin_and_anchor_mooring() {
+        let unit = 4.68;
+        // 100x100x100 wide 3D cloud (e.g. UMAP/t-SNE embedding) must NOT trigger
+        // narrow-tower radial spiral scattering or balloon the basin radius.
+        let cloud = Basin::new(bounds_of([Vec3::splat(-50.0), Vec3::splat(50.0)]), unit);
+        assert!(
+            cloud.radius < 110.0,
+            "3D cloud basin ballooned to {}",
+            cloud.radius
+        );
+        let sample = Vec3::new(12.0, 28.0, -18.0);
+        assert_eq!(cloud.mooring(sample, 42), sample);
+
+        // By contrast, a genuinely narrow tall 3D tower still gets spiral spread.
+        let tower = Basin::new(
+            bounds_of([Vec3::ZERO, Vec3::new(unit, unit * 80.0, unit)]),
+            unit,
+        );
+        assert_ne!(
+            tower.mooring(Vec3::new(0.0, unit * 20.0, 0.0), 42),
+            Vec3::new(0.0, unit * 20.0, 0.0)
+        );
     }
 }

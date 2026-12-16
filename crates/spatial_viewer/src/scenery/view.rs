@@ -38,7 +38,7 @@ fn viewpoint(
     };
     // Keep low sun and moon reflections in frame. When the light climbs
     // out of view, turn across the range to pick out the sunlit ridges.
-    let daylight = if settings.terrain && view == SceneryView::Horizon {
+    let daylight = if settings.terrain && view == SceneryView::Horizon && !settings.blood_moon {
         super::relief::smooth(12., 32., settings.elevation)
     } else {
         0.
@@ -81,7 +81,7 @@ pub(super) fn frame(
     camera: Query<&Transform, With<FlyCamera>>,
     mut saved: Local<Option<(u64, Transform)>>,
 ) {
-    if saved.is_some_and(|(generation, _)| generation != scene.folder_generation) {
+    if saved.is_some_and(|(generation, _)| generation != scene.catalog_generation) {
         *saved = None;
     }
     for request in requests.read() {
@@ -97,7 +97,7 @@ pub(super) fn frame(
             };
             pose
         } else if settings.enabled() {
-            saved.get_or_insert((scene.folder_generation, *camera));
+            saved.get_or_insert((scene.catalog_generation, *camera));
             viewpoint(view, &scene, &settings, surface.ground.as_ref())
         } else {
             continue;
@@ -137,6 +137,7 @@ mod tests {
             for preset in [
                 Preset::Sunset,
                 Preset::Midnight,
+                Preset::BloodMoon,
                 Preset::Lagoon,
                 Preset::Alpine,
             ] {
@@ -152,7 +153,8 @@ mod tests {
                 assert!(facing > 0.9);
                 // The reflected lower limb is the lowest ray. The mirror
                 // clips everything below the water surface.
-                let slope = (settings.elevation.to_radians() - 0.0185).tan();
+                let limb = if settings.blood_moon { 0.068 } else { 0.0185 };
+                let slope = (settings.elevation.to_radians() - limb).tan();
                 let water = basin.waterline(&settings);
                 let mirror_height = 2. * water - pose.translation.y;
                 for i in 1..=512 {

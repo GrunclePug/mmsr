@@ -52,10 +52,15 @@ host and bundled official plugins (`shapes`, `dimensions`, `url-catalog`, and
 connect the viewer with `--api-token-file`:
 
 ```sh
+./scripts/setup_sdks.sh   # idempotent: installs DLSS + Vulkan SDKs & DLSS 5 runtime into .sdks/
 cargo build --release -p spatial_host -p spatial-plugin-shapes -p spatial-plugin-dimensions -p spatial-plugin-url-catalog -p spatial-plugin-embeddings
 cargo run --release -p spatial_host -- --port 8766 --plugins-dir plugins --write-token-file /tmp/spatial.token
 cargo run --release -p spatial_viewer -- --api http://127.0.0.1:8766 --api-token-file /tmp/spatial.token
 ```
+
+Default `spatial_viewer` builds enable Solari ray tracing and NVIDIA DLSS
+(see [DLSS.md](DLSS.md)); pass `--no-default-features` to build without
+the NVIDIA SDK.
 
 Open the **Catalog** dropdown and choose **Sources**. Choose
 **Add folder** for local media, or pick a plugin source type and choose

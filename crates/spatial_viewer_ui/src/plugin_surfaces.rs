@@ -1405,6 +1405,7 @@ fn end_active_plugin_text_for_non_text_press(
         .and_then(|active| active.0.take())
         .or_else(|| runtime.active_text_owner.take());
     runtime.active_text_owner = None;
+    let mut released_mod: Option<String> = None;
     if let Some((prev_mod, _)) = owner {
         runtime.last_text_draft = None;
         if let Some(entry) = text_entry {
@@ -1412,11 +1413,23 @@ fn end_active_plugin_text_for_non_text_press(
                 entry.cancel();
             }
         }
-        if let Some(focus) = keyboard_focus {
-            if focus.holder.as_deref() == Some(prev_mod.as_str()) {
-                focus.holder = None;
+        released_mod = Some(prev_mod);
+    }
+    if let Some(focus) = keyboard_focus {
+        if let Some(prev_holder) = focus.holder.take() {
+            if released_mod.is_none() {
+                released_mod = Some(prev_holder);
+            } else if released_mod.as_deref() != Some(prev_holder.as_str())
+                && blurred_this_frame.insert(prev_holder.clone())
+            {
+                events.push(PluginUiEvent::FocusChanged {
+                    module_key: prev_holder,
+                    node_id: None,
+                });
             }
         }
+    }
+    if let Some(prev_mod) = released_mod {
         if blurred_this_frame.insert(prev_mod.clone()) {
             events.push(PluginUiEvent::FocusChanged {
                 module_key: prev_mod,
@@ -2132,13 +2145,6 @@ pub fn handle_plugin_ui_interactions(
                 &mut blurred_this_frame,
                 &mut events,
             );
-            switch_keyboard_focus(
-                keyboard_focus.as_deref_mut(),
-                &mut blurred_this_frame,
-                &mut events,
-                &control.module_key,
-                &control.node_id,
-            );
             events.push(PluginUiEvent::ButtonClick {
                 module_key: control.module_key.clone(),
                 node_id: control.node_id.clone(),
@@ -2156,13 +2162,6 @@ pub fn handle_plugin_ui_interactions(
                 keyboard_focus.as_deref_mut(),
                 &mut blurred_this_frame,
                 &mut events,
-            );
-            switch_keyboard_focus(
-                keyboard_focus.as_deref_mut(),
-                &mut blurred_this_frame,
-                &mut events,
-                &control.module_key,
-                &control.node_id,
             );
             events.push(PluginUiEvent::ToggleChanged {
                 module_key: control.module_key.clone(),
@@ -2185,13 +2184,6 @@ pub fn handle_plugin_ui_interactions(
                 keyboard_focus.as_deref_mut(),
                 &mut blurred_this_frame,
                 &mut events,
-            );
-            switch_keyboard_focus(
-                keyboard_focus.as_deref_mut(),
-                &mut blurred_this_frame,
-                &mut events,
-                &slider.module_key,
-                &slider.node_id,
             );
             let Some(pos) = cursor.and_then(cursor_fraction) else {
                 continue;
@@ -2218,13 +2210,6 @@ pub fn handle_plugin_ui_interactions(
                 keyboard_focus.as_deref_mut(),
                 &mut blurred_this_frame,
                 &mut events,
-            );
-            switch_keyboard_focus(
-                keyboard_focus.as_deref_mut(),
-                &mut blurred_this_frame,
-                &mut events,
-                &select.module_key,
-                &select.node_id,
             );
             events.push(PluginUiEvent::SelectChanged {
                 module_key: select.module_key.clone(),
@@ -4837,39 +4822,45 @@ mod tests {
             (ba, ia, bb)
         };
 
-        // 1. Click btn_a, then btn_b -> FocusChanged switches cleanly A -> B.
+        // 1. Clicking plain plugin buttons never steals keyboard movement focus.
         *app.world_mut().get_mut::<Interaction>(btn_a).unwrap() = Interaction::Pressed;
         app.update();
         let _ = app.world_mut().resource_mut::<PluginUiEvents>().drain();
+        assert_eq!(
+            app.world().resource::<PluginKeyboardFocus>().holder,
+            None,
+            "Button click must not acquire PluginKeyboardFocus"
+        );
         *app.world_mut().get_mut::<Interaction>(btn_a).unwrap() = Interaction::None;
         *app.world_mut().get_mut::<Interaction>(btn_b).unwrap() = Interaction::Pressed;
         app.update();
-        let switch_events = app.world_mut().resource_mut::<PluginUiEvents>().drain();
-        assert!(switch_events.contains(&PluginUiEvent::FocusChanged {
-            module_key: "mod::a".to_owned(),
-            node_id: None,
-        }));
-        assert!(switch_events.contains(&PluginUiEvent::FocusChanged {
-            module_key: "mod::b".to_owned(),
-            node_id: Some("btn-1".to_owned()),
-        }));
+        let _ = app.world_mut().resource_mut::<PluginUiEvents>().drain();
+        assert_eq!(
+            app.world().resource::<PluginKeyboardFocus>().holder,
+            None,
+            "Clicking another Button must still leave PluginKeyboardFocus clear"
+        );
+
+        // 2. Focus TextInput on mod::a, then click outside -> releases PluginKeyboardFocus & emits FocusChanged(None).
+        *app.world_mut().get_mut::<Interaction>(btn_b).unwrap() = Interaction::None;
+        *app.world_mut().get_mut::<Interaction>(inp_a).unwrap() = Interaction::Pressed;
+        app.update();
+        let _ = app.world_mut().resource_mut::<PluginUiEvents>().drain();
         assert_eq!(
             app.world()
                 .resource::<PluginKeyboardFocus>()
                 .holder
                 .as_deref(),
-            Some("mod::b")
+            Some("mod::a")
         );
-
-        // 2. Click outside plugin surfaces -> releases PluginKeyboardFocus & emits FocusChanged(None).
-        *app.world_mut().get_mut::<Interaction>(btn_b).unwrap() = Interaction::None;
+        *app.world_mut().get_mut::<Interaction>(inp_a).unwrap() = Interaction::None;
         crate::input_bindings::test_ui_pointer_clear(app.world_mut());
         crate::input_bindings::test_ui_pointer_press_primary(app.world_mut());
         app.update();
         let outside_events = app.world_mut().resource_mut::<PluginUiEvents>().drain();
         assert_eq!(app.world().resource::<PluginKeyboardFocus>().holder, None);
         assert!(outside_events.contains(&PluginUiEvent::FocusChanged {
-            module_key: "mod::b".to_owned(),
+            module_key: "mod::a".to_owned(),
             node_id: None,
         }));
         crate::input_bindings::test_ui_pointer_clear(app.world_mut());
@@ -4961,19 +4952,10 @@ mod tests {
             1,
             "cross-module click from TextInput must not duplicate FocusChanged(None): {cross_events:?}"
         );
-        assert!(
-            cross_events.contains(&PluginUiEvent::FocusChanged {
-                module_key: "mod::b".to_owned(),
-                node_id: Some("btn-1".to_owned()),
-            }),
-            "cross-module click must focus mod::b: {cross_events:?}"
-        );
         assert_eq!(
-            app.world()
-                .resource::<PluginKeyboardFocus>()
-                .holder
-                .as_deref(),
-            Some("mod::b")
+            app.world().resource::<PluginKeyboardFocus>().holder,
+            None,
+            "clicking a Button in another module must release PluginKeyboardFocus without re-capturing it"
         );
 
         // 3d. In-place hiding (node or ancestor) or disabling an active TextInput blurs and cancels TextEntry.
@@ -5059,17 +5041,17 @@ mod tests {
                 "{patch_mode} must emit FocusChanged(None): {patch_evs:?}"
             );
         }
-        // Restore spec_a and verify Slider press switches PluginKeyboardFocus A -> B.
+        // Restore spec_a and verify Slider press clears existing focus without re-capturing it.
         app.world_mut()
             .resource_mut::<PluginUiSurfaces>()
             .upsert_panel(spec_a.clone());
         app.update();
         let _ = app.world_mut().resource_mut::<PluginUiEvents>().drain();
         {
-            let (btn_a_cur, sld_b) = {
+            let (inp_a_cur, sld_b) = {
                 let runtime = app.world().resource::<PluginUiRuntimeState>();
-                let NodePartEntities::Button { button: ba, .. } =
-                    runtime.panels["mod::a"].nodes["btn-1"].parts
+                let NodePartEntities::TextInput { button: ia, .. } =
+                    runtime.panels["mod::a"].nodes["inp-1"].parts
                 else {
                     unreachable!()
                 };
@@ -5078,12 +5060,12 @@ mod tests {
                 else {
                     unreachable!()
                 };
-                (ba, sb)
+                (ia, sb)
             };
-            *app.world_mut().get_mut::<Interaction>(btn_a_cur).unwrap() = Interaction::Pressed;
+            *app.world_mut().get_mut::<Interaction>(inp_a_cur).unwrap() = Interaction::Pressed;
             app.update();
             let _ = app.world_mut().resource_mut::<PluginUiEvents>().drain();
-            *app.world_mut().get_mut::<Interaction>(btn_a_cur).unwrap() = Interaction::None;
+            *app.world_mut().get_mut::<Interaction>(inp_a_cur).unwrap() = Interaction::None;
             *app.world_mut().get_mut::<Interaction>(sld_b).unwrap() = Interaction::Pressed;
             crate::input_bindings::test_ui_pointer_clear(app.world_mut());
             crate::input_bindings::test_ui_pointer_press_primary(app.world_mut());
@@ -5092,20 +5074,13 @@ mod tests {
             *app.world_mut().get_mut::<Interaction>(sld_b).unwrap() = Interaction::None;
             crate::input_bindings::test_ui_pointer_clear(app.world_mut());
             assert_eq!(
-                app.world()
-                    .resource::<PluginKeyboardFocus>()
-                    .holder
-                    .as_deref(),
-                Some("mod::b"),
-                "Slider press must transfer PluginKeyboardFocus to mod::b"
+                app.world().resource::<PluginKeyboardFocus>().holder,
+                None,
+                "Slider press must release PluginKeyboardFocus and not steal movement"
             );
             assert!(slider_focus_evs.contains(&PluginUiEvent::FocusChanged {
                 module_key: "mod::a".to_owned(),
                 node_id: None,
-            }));
-            assert!(slider_focus_evs.contains(&PluginUiEvent::FocusChanged {
-                module_key: "mod::b".to_owned(),
-                node_id: Some("sld-1".to_owned()),
             }));
         }
 

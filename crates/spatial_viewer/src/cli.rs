@@ -9,8 +9,9 @@ use anyhow::{bail, Context, Result};
 use spatial_api::ControlValues;
 use spatial_viewer_ui::scenery::{Background, Preset, ScenerySettings};
 use spatial_viewer_ui::{
-    control_values_from_assignments, DlssFeature, DlssQuality, ExperimentalTonemapping,
-    SplatQualityMode, DEFAULT_SPLAT_BUDGET_MIB, MAX_SPLAT_FILL_RADIUS, MAX_TILE_CACHE_MIB,
+    control_values_from_assignments, Dlss5Style, DlssFeature, DlssQuality, ExperimentalTonemapping,
+    SplatQualityMode, DEFAULT_DLSS5_INTENSITY, DEFAULT_DLSS5_PASSES, DEFAULT_SPLAT_BUDGET_MIB,
+    MAX_DLSS5_PASSES, MAX_SPLAT_FILL_RADIUS, MAX_TILE_CACHE_MIB, MIN_DLSS5_PASSES,
     MIN_TILE_CACHE_MIB, TONEMAPPING_NAMES,
 };
 
@@ -118,6 +119,16 @@ pub struct ViewerArgs {
     pub dlss: DlssQuality,
     /// Requested DLSS model (`SuperResolution` or `RayReconstruction`).
     pub dlss_feature: DlssFeature,
+    /// Enable DLSS 5 Neural Rendering post-pass.
+    pub dlss5: bool,
+    /// Number of sequential DLSS 5 Neural Rendering passes per frame (`1..=8`).
+    pub dlss5_passes: u32,
+    /// DLSS 5 Neural Rendering style preset.
+    pub dlss5_style: Dlss5Style,
+    /// DLSS 5 Neural Rendering blend strength in `[0.0, 1.0]`.
+    pub dlss5_intensity: f32,
+    /// Enable motion-reprojected temporal history for DLSS 5.
+    pub dlss5_temporal: bool,
     /// Render the scene camera through an HDR (`Rgba16Float`) intermediate
     /// target. Required for whole-view DLSS and Ray Reconstruction.
     pub hdr: bool,
@@ -199,6 +210,11 @@ impl ViewerArgs {
             splat_history_blend: None,
             dlss: DlssQuality::Off,
             dlss_feature: DlssFeature::SuperResolution,
+            dlss5: false,
+            dlss5_passes: DEFAULT_DLSS5_PASSES,
+            dlss5_style: Dlss5Style::Natural,
+            dlss5_intensity: DEFAULT_DLSS5_INTENSITY,
+            dlss5_temporal: true,
             hdr: false,
             tonemapping: None,
         };
@@ -270,7 +286,10 @@ impl ViewerArgs {
                         "sunset" => SceneChoice::Landscape(Preset::Sunset),
                         "alpine" => SceneChoice::Landscape(Preset::Alpine),
                         "midnight" => SceneChoice::Landscape(Preset::Midnight),
-                        value => bail!("Unknown scenery '{value}'. Choose off, sky, lagoon, sunset, alpine or midnight."),
+                        "blood-moon" | "blood_moon" | "bloodmoon" => {
+                            SceneChoice::Landscape(Preset::BloodMoon)
+                        }
+                        value => bail!("Unknown scenery '{value}'. Choose off, sky, lagoon, sunset, alpine, midnight or blood-moon."),
                     });
                 }
                 "--panorama" | "--background-image" => {
@@ -352,6 +371,45 @@ impl ViewerArgs {
                     parsed.dlss_feature = DlssFeature::parse(&raw).with_context(|| {
                         format!("Invalid value '{raw}' for --dlss-feature; expected sr or rr")
                     })?;
+                }
+                "--dlss5" => parsed.dlss5 = true,
+                "--dlss5-passes" => {
+                    let value: u32 = parse_value(&flag, args.next())?;
+                    if !(MIN_DLSS5_PASSES..=MAX_DLSS5_PASSES).contains(&value) {
+                        bail!(
+                            "--dlss5-passes must be in {MIN_DLSS5_PASSES}..={MAX_DLSS5_PASSES}, got {value}"
+                        );
+                    }
+                    parsed.dlss5 = true;
+                    parsed.dlss5_passes = value;
+                }
+                "--dlss5-style" => {
+                    let raw = required_value(&flag, args.next())?;
+                    parsed.dlss5_style = Dlss5Style::parse(&raw).with_context(|| {
+                        format!(
+                            "Invalid value '{raw}' for --dlss5-style; expected off, natural, or cinematic"
+                        )
+                    })?;
+                    if parsed.dlss5_style != Dlss5Style::Off {
+                        parsed.dlss5 = true;
+                    }
+                }
+                "--dlss5-intensity" => {
+                    let value: f32 = parse_value(&flag, args.next())?;
+                    if !(value.is_finite() && (0.0..=1.0).contains(&value)) {
+                        bail!("--dlss5-intensity must be in 0.0..=1.0");
+                    }
+                    parsed.dlss5_intensity = value;
+                }
+                "--dlss5-temporal" => {
+                    let raw = required_value(&flag, args.next())?;
+                    parsed.dlss5_temporal = match raw.trim().to_ascii_lowercase().as_str() {
+                        "on" | "true" | "1" => true,
+                        "off" | "false" | "0" => false,
+                        _ => {
+                            bail!("Invalid value '{raw}' for --dlss5-temporal; expected on or off")
+                        }
+                    };
                 }
                 "--hdr" => parsed.hdr = true,
                 "--tonemapping" => {
@@ -524,6 +582,12 @@ EXPERIMENTAL OPTIONS (also toggleable live from Pause -> Experimental):
     --dlss-feature <sr|rr>
                           DLSS model: sr (Super Resolution) or rr (Ray Reconstruction;
                           requires whole-view HDR) [default: sr]
+    --dlss5               Enable DLSS 5 Neural Rendering (requires scripts/setup_sdks.sh)
+    --dlss5-passes <N>    Sequential DLSS 5 passes per frame (1..=8; implies --dlss5) [default: 1]
+    --dlss5-style <NAME>  DLSS 5 style preset: off, natural, or cinematic [default: natural]
+    --dlss5-intensity <F> DLSS 5 neural strength in 0.0..=1.0 [default: 1.0]
+    --dlss5-temporal <on|off>
+                          DLSS 5 motion-reprojected temporal history [default: on]
     --hdr                 Render the scene through an HDR (Rgba16Float) target. Required
                           for whole-view DLSS and Ray Reconstruction
     --tonemapping <NAME>  Tonemapping curve under --hdr: none, reinhard,

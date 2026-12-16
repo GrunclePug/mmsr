@@ -72,7 +72,7 @@ impl Body {
             // Critical damping on both sides of the waterline. If the
             // first rows slow down on contact, higher rows overtake them
             // and can end up resting on top of their neighbors.
-            (basin.mooring(self.anchor), 2. * STIFFNESS.sqrt())
+            (basin.mooring(self.anchor, self.id), 2. * STIFFNESS.sqrt())
         } else {
             (self.anchor, if self.wet { 1.8 } else { 0.75 })
         };
@@ -80,7 +80,11 @@ impl Body {
         self.velocity += drift * (STEP * STIFFNESS);
         self.velocity.x *= 1.0 - STEP * damping;
         self.velocity.z *= 1.0 - STEP * damping;
-        self.velocity = self.velocity.clamp_length_max(5.0 * unit);
+        // Clamp horizontal drift tightly while letting tall towers fall briskly.
+        let horiz = self.velocity.xz().clamp_length_max(5.0 * unit);
+        self.velocity.x = horiz.x;
+        self.velocity.z = horiz.y;
+        self.velocity.y = self.velocity.y.clamp(-32.0 * unit, 32.0 * unit);
         self.position += self.velocity * STEP;
     }
 
@@ -115,7 +119,7 @@ impl Body {
 }
 
 /// Contact normal points from a to b. Both pictures have equal mass.
-fn collide(a: &mut Body, b: &mut Body) {
+fn collide(a: &mut Body, b: &mut Body, unit: f32) {
     let delta = b.position - a.position;
     let overlap_y = a.half.y + b.half.y - delta.y.abs();
     let horizontal = delta.xz();
@@ -139,7 +143,14 @@ fn collide(a: &mut Body, b: &mut Body) {
     b.position += correction;
     let speed = (b.velocity - a.velocity).dot(normal);
     if speed < 0. {
-        let impulse = normal * (0.5 * (1. + RESTITUTION) * speed);
+        // Resting and squished thin contacts damp cleanly without micro-bounce
+        // jitter while real impacts retain elastic bounce.
+        let restitution = if speed < -0.22 * unit {
+            RESTITUTION
+        } else {
+            0.0
+        };
+        let impulse = normal * (0.5 * (1. + restitution) * speed);
         a.velocity += impulse;
         b.velocity -= impulse;
     }
@@ -172,7 +183,7 @@ impl Solver {
                         let mut current = self.cells.get(&neighbor).copied();
                         for _ in 0..CELL_CONTACTS {
                             let Some(i) = current else { break };
-                            collide(&mut earlier[i], body);
+                            collide(&mut earlier[i], body, unit);
                             current = self.previous[i];
                         }
                     }
@@ -277,7 +288,7 @@ mod tests {
         let mut a = card(0, -Vec3::X * 0.95);
         let mut b = card(1, Vec3::X * 0.95);
         a.velocity = Vec3::X * 2.;
-        collide(&mut a, &mut b);
+        collide(&mut a, &mut b, 4.0);
         assert!((b.position.x - a.position.x - 2.).abs() < 1e-6);
         assert!(b.velocity.x > a.velocity.x);
         assert_eq!(a.velocity + b.velocity, Vec3::X * 2.);
@@ -319,8 +330,90 @@ mod tests {
                 "picture {} stacked at {:?}",
                 body.id, body.position
             );
-            assert!(body.position.xz().distance(basin.mooring(body.anchor).xz()) < 0.1);
+            assert!(
+                body.position
+                    .xz()
+                    .distance(basin.mooring(body.anchor, body.id).xz())
+                    < 0.1
+            );
         }
+    }
+
+    #[test]
+    fn very_high_3d_tower_collapses_completely_to_the_lake() {
+        let unit = 4.;
+        // 2x2 footprint x 120 levels = 480 stacked billboards (480 world units high)
+        let mut bodies: Vec<_> = (0..480)
+            .map(|id| {
+                let col = id % 4;
+                let level = id / 4;
+                card(
+                    id,
+                    Vec3::new((col % 2) as f32, level as f32, (col / 2) as f32) * unit,
+                )
+            })
+            .collect();
+        let basin = Basin::new(bounds_of(bodies.iter().map(|body| body.anchor)), unit);
+        let mut settings = ScenerySettings::default();
+        settings.apply_preset(spatial_viewer_ui::scenery::Preset::Lagoon);
+        let mut surface = Surface {
+            ground: Some(super::super::Ground::new(basin, true)),
+            ..default()
+        };
+        surface.waves.set_amplitude(settings.waves);
+        let mut solver = Solver::default();
+        for _ in 0..900 {
+            solver.tick(1. / 60., &mut bodies, &mut surface, basin, &settings);
+        }
+        for body in &bodies {
+            assert!(
+                body.wet,
+                "tower element {} failed to fall and settle on water (y={}, anchor_y={})",
+                body.id, body.position.y, body.anchor.y
+            );
+        }
+    }
+
+    #[test]
+    fn squished_billboards_settle_without_micro_jitter() {
+        // Five tightly squished billboards whose anchors overlap by 40% of their
+        // width, pressed inward by the mooring spring on calm water.
+        let unit = 4.;
+        let mut bodies: Vec<_> = (0..5)
+            .map(|id| {
+                Body::new(
+                    id,
+                    Vec3::new(id as f32 * 1.2, 0.0, 0.0),
+                    Vec2::new(1.0, 2.0),
+                )
+            })
+            .collect();
+        let basin = Basin::new(bounds_of(bodies.iter().map(|b| b.anchor)), unit);
+        let settings = ScenerySettings {
+            waves: 0.,
+            collisions: true,
+            ..default()
+        };
+        let mut surface = Surface::default();
+        let mut solver = Solver::default();
+        // Let the squished cluster settle for 5 seconds.
+        for _ in 0..300 {
+            solver.tick(1. / 60., &mut bodies, &mut surface, basin, &settings);
+        }
+        // Measure max frame-to-frame displacement over the next 2 seconds.
+        let mut max_step = 0.0f32;
+        let mut prev: Vec<Vec3> = bodies.iter().map(|b| b.position).collect();
+        for _ in 0..120 {
+            solver.tick(1. / 60., &mut bodies, &mut surface, basin, &settings);
+            for (body, old) in bodies.iter().zip(prev.iter_mut()) {
+                max_step = max_step.max(body.position.distance(*old));
+                *old = body.position;
+            }
+        }
+        assert!(
+            max_step < 0.002 * unit,
+            "squished cluster jittered by {max_step} world units per frame (unit={unit})"
+        );
     }
 
     #[test]

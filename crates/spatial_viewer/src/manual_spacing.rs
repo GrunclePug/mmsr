@@ -1094,11 +1094,18 @@ pub fn handle_selection_and_drag(
             None => stores
                 .scene
                 .folders
-                .pressed_folder(
+                .pressed_folder_at(
                     ray_origin,
                     ray_direction,
                     billboard_hit.map(|hit| (hit.image_id, hit.distance)),
                     placeable_hit.map(|hit| hit.distance),
+                    |folder| {
+                        stores
+                            .simulation
+                            .as_deref()
+                            .and_then(|sim| sim.folder_position(&stores.scene, &folder.key))
+                            .unwrap_or(folder.center)
+                    },
                 )
                 .cloned(),
         };
@@ -1612,6 +1619,11 @@ fn box_select(
         .iter()
         .filter(|folder| folder.visible)
     {
+        let center = stores
+            .simulation
+            .as_deref()
+            .and_then(|sim| sim.folder_position(&stores.scene, &folder.key))
+            .unwrap_or(folder.center);
         let covered = if folder.open {
             (0..8).all(|corner| {
                 let sign = Vec3::new(
@@ -1619,10 +1631,10 @@ fn box_select(
                     if corner & 2 == 0 { -1.0 } else { 1.0 },
                     if corner & 4 == 0 { -1.0 } else { 1.0 },
                 );
-                covers(folder.center + folder.size * 0.5 * sign)
+                covers(center + folder.size * 0.5 * sign)
             })
         } else {
-            covers(folder.center)
+            covers(center)
         };
         if covered {
             folders.insert(folder.key.clone());
@@ -1943,7 +1955,10 @@ pub fn sync_translate_gizmo(
     }
     for folder in &selection.folders {
         if let Some(folder) = scene.folders.get(folder).filter(|folder| folder.visible) {
-            centroid_sum += folder.center;
+            centroid_sum += simulation
+                .as_deref()
+                .and_then(|sim| sim.folder_position(&scene, &folder.key))
+                .unwrap_or(folder.center);
             selected_count += 1;
         }
     }

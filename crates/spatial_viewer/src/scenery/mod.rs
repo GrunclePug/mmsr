@@ -2,6 +2,7 @@
 //! owns only a temporary display pose and scene entities in the 3D view.
 
 mod fire;
+mod petals;
 mod physics;
 mod picture;
 mod plugin;
@@ -37,7 +38,11 @@ impl Plugin for SceneryPlugin {
             .init_resource::<Surface>()
             .init_resource::<Simulation>()
             .add_message::<SceneryRequest>()
-            .add_plugins((render::EnvironmentRenderer, fire::FirePlugin))
+            .add_plugins((
+                render::EnvironmentRenderer,
+                fire::FirePlugin,
+                petals::PetalsPlugin,
+            ))
             .add_systems(
                 Update,
                 (

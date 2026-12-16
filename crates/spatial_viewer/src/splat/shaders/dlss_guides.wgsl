@@ -73,24 +73,30 @@ fn world_position(pixel: vec2<i32>, device_depth: f32) -> vec3<f32> {
     return world.xyz / world.w;
 }
 
+/// Maximum relative reverse-Z depth jump between adjacent pixels considered to
+/// lie on the same surface. Rejecting larger jumps prevents thin/squished
+/// mid-distance billboards from borrowing distant terrain or water depth into
+/// their reconstructed normal under subpixel Halton jitter.
+const MAX_RELATIVE_DEPTH_JUMP: f32 = 0.05;
+
+fn is_same_surface(pixel: vec2<i32>, center_depth: f32) -> bool {
+    if !is_surface(pixel) {
+        return false;
+    }
+    let neighbor = depth_at(pixel);
+    let tolerance = max(center_depth * MAX_RELATIVE_DEPTH_JUMP, 1e-5);
+    return abs(neighbor - center_depth) <= tolerance;
+}
+
 /// The step, `axis` or `-axis`, whose neighbour lies on the centre's surface.
 ///
-/// Returns zero when neither neighbour is a surface. Across a silhouette one
-/// side belongs to a different object, and differencing into it would tilt
-/// the normal towards a surface this pixel is not on. The test is exact for
-/// planes: reverse-Z device depth is proportional to 1/z, which is affine in
-/// screen space across a plane, so a same-plane neighbour pair extrapolates
-/// to the centre's depth with zero error. Where the second neighbour is
-/// missing, the first-order difference is compared instead, for both sides
-/// alike so the two errors stay comparable.
-///
-/// When only ONE side is a surface it is taken untested, so a one-pixel
-/// sliver between the background and another object takes that object's
-/// slope. Such a pixel is almost all edge, which RR resolves from colour and
-/// depth anyway.
+/// Returns zero when neither neighbour belongs to the same surface (for
+/// example, a 1-pixel-thin or squished mid-distance billboard over terrain or
+/// water), letting `surface_normal` fall back to `toward_camera` cleanly
+/// without oscillating across Halton jitter samples.
 fn planar_step(center: vec2<i32>, axis: vec2<i32>, center_depth: f32) -> vec2<i32> {
-    let forward_ok = is_surface(center + axis);
-    let backward_ok = is_surface(center - axis);
+    let forward_ok = is_same_surface(center + axis, center_depth);
+    let backward_ok = is_same_surface(center - axis, center_depth);
     if !forward_ok && !backward_ok {
         return vec2<i32>(0);
     }
@@ -101,7 +107,7 @@ fn planar_step(center: vec2<i32>, axis: vec2<i32>, center_depth: f32) -> vec2<i3
     let backward = depth_at(center - axis);
     var forward_error = abs(forward - center_depth);
     var backward_error = abs(backward - center_depth);
-    if is_surface(center + 2 * axis) && is_surface(center - 2 * axis) {
+    if is_same_surface(center + 2 * axis, forward) && is_same_surface(center - 2 * axis, backward) {
         forward_error = abs(2.0 * forward - depth_at(center + 2 * axis) - center_depth);
         backward_error = abs(2.0 * backward - depth_at(center - 2 * axis) - center_depth);
     }

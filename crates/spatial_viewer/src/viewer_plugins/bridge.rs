@@ -2215,6 +2215,7 @@ mod tests {
             projection_limit: 100,
             folders: FolderScene::default(),
             folder_generation: 1,
+            catalog_generation: 1,
             texture_budget_mib: 256,
             image_concurrency: 2,
             max_texture_side: 1024,

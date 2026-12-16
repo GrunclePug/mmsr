@@ -34,6 +34,15 @@ jobs:
         with:
           components: rustfmt, clippy
           targets: wasm32-unknown-unknown
+      - name: Set up MSVC environment (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+      - name: Install build-time DLSS and Vulkan SDK headers
+        run: python3 scripts/setup_sdks.py --ci
+        if: runner.os == 'Linux'
+      - name: Install build-time DLSS and Vulkan SDK headers (Windows)
+        run: python scripts/setup_sdks.py --ci
+        if: runner.os == 'Windows'
       - name: cargo fmt (check only)
         if: runner.os == 'Linux'
         run: cargo fmt --all -- --check

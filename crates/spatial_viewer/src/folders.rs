@@ -811,12 +811,32 @@ impl FolderScene {
     /// folder takes no press: whatever lies inside or
     /// behind it does, and its own handles close it or stand in for it (see
     /// [`crate::folder_labels`]).
+    #[cfg(test)]
     pub(crate) fn pressed_folder(
         &self,
         ray_origin: Vec3,
         ray_direction: Vec3,
         picture_hit: Option<(usize, f32)>,
         other_hit_distance: Option<f32>,
+    ) -> Option<&FolderKey> {
+        self.pressed_folder_at(
+            ray_origin,
+            ray_direction,
+            picture_hit,
+            other_hit_distance,
+            |folder| folder.center,
+        )
+    }
+
+    /// Like [`Self::pressed_folder`], using `center_of` for each folder's live
+    /// world center (for example, while scenery physics is floating folders).
+    pub(crate) fn pressed_folder_at(
+        &self,
+        ray_origin: Vec3,
+        ray_direction: Vec3,
+        picture_hit: Option<(usize, f32)>,
+        other_hit_distance: Option<f32>,
+        center_of: impl Fn(&Folder) -> Vec3,
     ) -> Option<&FolderKey> {
         // A preview is inside its own cube, which would otherwise always be
         // entered first.
@@ -832,9 +852,12 @@ impl FolderScene {
             if !folder.visible || folder.open || preview_folder == Some(index) {
                 continue;
             }
-            let Some((enter, _)) =
-                ray_box_hit(ray_origin, ray_direction, folder.center, folder.size * 0.5)
-            else {
+            let Some((enter, _)) = ray_box_hit(
+                ray_origin,
+                ray_direction,
+                center_of(folder),
+                folder.size * 0.5,
+            ) else {
                 continue;
             };
             if nearest.is_none_or(|(distance, _)| enter < distance) {
@@ -2100,6 +2123,7 @@ pub(crate) fn animate_billboards(
     hover: Res<BillboardHover>,
     facing: Res<BillboardFacingSettings>,
     cube_size: Res<BillboardWorldSize>,
+    simulation: Option<Res<crate::scenery::Simulation>>,
     camera: Query<&Transform, (With<FlyCamera>, Without<MediaBillboard>)>,
     mut billboards: Query<(
         Entity,
@@ -2119,6 +2143,10 @@ pub(crate) fn animate_billboards(
             commands.entity(entity).remove::<BillboardMotion>();
             continue;
         };
+        let sim_pos = simulation
+            .as_deref()
+            .and_then(|sim| sim.position(billboard.image_id));
+        let target_position = sim_pos.unwrap_or(point.position);
         let target_growth = hover.growth(billboard.image_id);
         let (next_growth, growth_velocity) = if grows_gradually {
             SCALE_SPRING.advance_scalar(growth.0, motion.growth_velocity, target_growth, seconds)
@@ -2126,11 +2154,23 @@ pub(crate) fn animate_billboards(
             (target_growth, 0.0)
         };
         let base_scale = transform.scale.x / growth.0;
-        let waiting = rearranges && motion.delay > 0.0;
+        let waiting = rearranges && sim_pos.is_none() && motion.delay > 0.0;
         if waiting {
             motion.delay -= seconds;
         }
-        let (position, velocity, base_scale, base_scale_velocity) = if waiting {
+        let (position, velocity, base_scale, base_scale_velocity) = if let Some(pos) = sim_pos {
+            let (base_scale, base_scale_velocity) = if rearranges {
+                SCALE_SPRING.advance_scalar(
+                    base_scale,
+                    motion.base_scale_velocity,
+                    point.scale,
+                    seconds,
+                )
+            } else {
+                (point.scale, 0.0)
+            };
+            (pos, Vec3::ZERO, base_scale, base_scale_velocity)
+        } else if waiting {
             (
                 transform.translation,
                 motion.velocity,
@@ -2141,7 +2181,7 @@ pub(crate) fn animate_billboards(
             let (position, velocity) = POSITION_SPRING.advance(
                 transform.translation,
                 motion.velocity,
-                point.position,
+                target_position,
                 seconds,
             );
             let (base_scale, base_scale_velocity) = SCALE_SPRING.advance_scalar(
@@ -2152,10 +2192,10 @@ pub(crate) fn animate_billboards(
             );
             (position, velocity, base_scale, base_scale_velocity)
         } else {
-            (point.position, Vec3::ZERO, point.scale, 0.0)
+            (target_position, Vec3::ZERO, point.scale, 0.0)
         };
         let settled = !waiting
-            && position.distance(point.position) < settle_distance
+            && position.distance(target_position) < settle_distance
             && velocity.length() < settle_distance
             && (base_scale - point.scale).abs() < 1e-3
             && base_scale_velocity.abs() < 1e-3
@@ -2163,7 +2203,7 @@ pub(crate) fn animate_billboards(
             && growth_velocity.abs() < 1e-3;
         let (position, base_scale, next_growth) = if settled {
             commands.entity(entity).remove::<BillboardMotion>();
-            (point.position, point.scale, target_growth)
+            (target_position, point.scale, target_growth)
         } else {
             motion.velocity = velocity;
             motion.base_scale_velocity = base_scale_velocity;
@@ -2208,6 +2248,7 @@ pub(crate) fn launch_revealed_images(
     animations: Res<AnimationSettings>,
     scene: Res<ExplorerScene>,
     folder_view: Res<FolderViewState>,
+    simulation: Option<Res<crate::scenery::Simulation>>,
     mut spawned: Query<(Entity, &MediaBillboard, &mut Transform), Added<MediaBillboard>>,
 ) {
     if !animations.plays(Animation::FolderSlide) {
@@ -2226,7 +2267,10 @@ pub(crate) fn launch_revealed_images(
         if !folder.open || !folder.visible || !revealed {
             continue;
         }
-        transform.translation = folder.center;
+        transform.translation = simulation
+            .as_deref()
+            .and_then(|sim| sim.folder_position(&scene, &folder.key))
+            .unwrap_or(folder.center);
         transform.scale = Vec3::splat(LAUNCH_SCALE);
         commands.entity(entity).insert(BillboardMotion::default());
     }
@@ -2292,6 +2336,14 @@ pub(crate) fn animate_retiring_billboards(
     }
 }
 
+#[derive(bevy::ecs::system::SystemParam)]
+pub(crate) struct HoverScene<'w> {
+    scene: Res<'w, ExplorerScene>,
+    morph: Res<'w, ImageMorph>,
+    handles: Res<'w, FolderHandles>,
+    simulation: Option<Res<'w, crate::scenery::Simulation>>,
+}
+
 /// Finds what the pointer is on, the way a press resolves it, and starts
 /// the images whose growth changed toward their new size (cubes follow
 /// [`BillboardHover::folder_growth`] by themselves).
@@ -2299,9 +2351,7 @@ pub(crate) fn animate_retiring_billboards(
 pub(crate) fn update_billboard_hover(
     mut commands: Commands,
     mut hover: ResMut<BillboardHover>,
-    scene: Res<ExplorerScene>,
-    morph: Res<ImageMorph>,
-    handles: Res<FolderHandles>,
+    hover_scene: HoverScene,
     loading: Res<ImageLoadingState>,
     billboard_controls: Res<BillboardControls>,
     pause_menu: Res<PauseMenuState>,
@@ -2314,6 +2364,10 @@ pub(crate) fn update_billboard_hover(
     motions: Query<(), With<BillboardMotion>>,
     mut base_hover: BaseHoverContext,
 ) {
+    let scene = &hover_scene.scene;
+    let morph = &hover_scene.morph;
+    let handles = &hover_scene.handles;
+    let simulation = hover_scene.simulation.as_deref();
     let (hovered, hovered_folder) = (|| {
         if pause_menu.paused || ui_capture.blocks_world_clicks() || selection.drag_active() {
             return None;
@@ -2327,7 +2381,7 @@ pub(crate) fn update_billboard_hover(
             ray_direction,
             scene.billboard_world_size,
             &billboards,
-            &morph,
+            morph,
         );
         let picture_hit = if morph.is_displacing() {
             hero_hit
@@ -2346,11 +2400,16 @@ pub(crate) fn update_billboard_hover(
             None if morph.is_displacing() => None,
             None => scene
                 .folders
-                .pressed_folder(
+                .pressed_folder_at(
                     ray_origin,
                     ray_direction,
                     picture_hit.map(|hit| (hit.image_id, hit.distance)),
                     None,
+                    |folder| {
+                        simulation
+                            .and_then(|sim| sim.folder_position(scene, &folder.key))
+                            .unwrap_or(folder.center)
+                    },
                 )
                 .cloned(),
         };
@@ -2634,6 +2693,7 @@ pub(crate) fn sync_folder_shells(
     mut commands: Commands,
     scene: Res<ExplorerScene>,
     assets: Res<FolderShellAssets>,
+    simulation: Option<Res<crate::scenery::Simulation>>,
     shells: Query<(Entity, &FolderShell)>,
     mut synced_generation: Local<Option<u64>>,
 ) {
@@ -2655,10 +2715,14 @@ pub(crate) fn sync_folder_shells(
         }
         let opacity = folder_opacity(folder);
         let level = level_of_opacity(opacity);
+        let center = simulation
+            .as_deref()
+            .and_then(|sim| sim.folder_position(&scene, &folder.key))
+            .unwrap_or(folder.center);
         commands.spawn((
             Mesh3d(assets.mesh.clone()),
             MeshMaterial3d(assets.material(level, folder.open, ShellAccent::None)),
-            Transform::from_translation(folder.center).with_scale(folder.size),
+            Transform::from_translation(center).with_scale(folder.size),
             FolderShell {
                 key: folder.key.clone(),
                 size: folder.size,
@@ -2692,6 +2756,7 @@ pub(crate) fn animate_folder_shells(
     folder_controls: Res<FolderControls>,
     assets: Res<FolderShellAssets>,
     morph: Res<ImageMorph>,
+    simulation: Option<Res<crate::scenery::Simulation>>,
     mut shells: Query<(
         &mut Transform,
         &mut FolderShell,
@@ -2707,6 +2772,10 @@ pub(crate) fn animate_folder_shells(
         let Some(folder) = scene.folders.get(&shell.key) else {
             continue;
         };
+        let sim_center = simulation
+            .as_deref()
+            .and_then(|sim| sim.folder_position(&scene, &shell.key));
+        let target_center = sim_center.unwrap_or(folder.center);
         let target_growth = hover.folder_growth(&shell.key);
         let target_opacity = folder_opacity(folder);
         let accent = if selection.is_folder_selected(&shell.key) {
@@ -2726,7 +2795,7 @@ pub(crate) fn animate_folder_shells(
                 Visibility::Hidden
             },
         );
-        let at_rest = transform.translation == folder.center
+        let at_rest = transform.translation == target_center
             && shell.size == folder.size
             && shell.growth == target_growth
             && shell.opacity == target_opacity
@@ -2735,20 +2804,27 @@ pub(crate) fn animate_folder_shells(
         if at_rest {
             continue;
         }
-        let ((position, velocity), (size, size_velocity)) = if animates {
+        let ((position, velocity), (size, size_velocity)) = if let Some(pos) = sim_center {
+            let size_step = if animates {
+                SHELL_SPRING.advance(shell.size, shell.size_velocity, folder.size, seconds)
+            } else {
+                (folder.size, Vec3::ZERO)
+            };
+            ((pos, Vec3::ZERO), size_step)
+        } else if animates {
             (
                 SHELL_SPRING.advance(
                     transform.translation,
                     shell.velocity,
-                    folder.center,
+                    target_center,
                     seconds,
                 ),
                 SHELL_SPRING.advance(shell.size, shell.size_velocity, folder.size, seconds),
             )
         } else {
-            ((folder.center, Vec3::ZERO), (folder.size, Vec3::ZERO))
+            ((target_center, Vec3::ZERO), (folder.size, Vec3::ZERO))
         };
-        let settled = position.distance(folder.center) < settle_distance
+        let settled = position.distance(target_center) < settle_distance
             && velocity.length() < settle_distance
             && size.distance(folder.size) < settle_distance
             && size_velocity.length() < settle_distance;
@@ -2762,7 +2838,7 @@ pub(crate) fn animate_folder_shells(
         } else {
             size.max(Vec3::splat(settle_distance))
         };
-        transform.translation = if settled { folder.center } else { position };
+        transform.translation = if settled { target_center } else { position };
         let (growth, growth_velocity) = if grows_gradually {
             SCALE_SPRING.advance_scalar(shell.growth, shell.growth_velocity, target_growth, seconds)
         } else {

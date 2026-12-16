@@ -25,6 +25,10 @@ const WHEEL_LINE_PIXELS: f32 = 28.0;
 #[derive(Component, Clone, Copy)]
 pub struct DimmedWhileSplatsOff;
 
+/// Text on the Experimental screen that dims while DLSS 5 Neural Rendering is off.
+#[derive(Component, Clone, Copy)]
+pub struct DimmedWhileDlss5Off;
+
 /// Marker on the scrollable body container of the Experimental screen.
 #[derive(Component, Clone, Copy)]
 pub struct ExperimentalScrollList;
@@ -42,6 +46,58 @@ const SPLAT_LOD_STEP: f32 = 1.0;
 pub const DEFAULT_SPLAT_FILL_RADIUS: u32 = 8;
 pub const MAX_SPLAT_FILL_RADIUS: u32 = 32;
 const SPLAT_FILL_STEP: u32 = 2;
+
+pub const MIN_DLSS5_PASSES: u32 = 1;
+pub const MAX_DLSS5_PASSES: u32 = 8;
+pub const DEFAULT_DLSS5_PASSES: u32 = 1;
+pub const DEFAULT_DLSS5_INTENSITY: f32 = 1.0;
+const DLSS5_INTENSITY_STEP: f32 = 0.1;
+
+/// Style preset for DLSS 5 Neural Rendering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Dlss5Style {
+    Off,
+    #[default]
+    Natural,
+    Cinematic,
+}
+
+impl Dlss5Style {
+    pub const ALL: [Self; 3] = [Self::Off, Self::Natural, Self::Cinematic];
+
+    pub fn parse(value: &str) -> Option<Self> {
+        Some(match value.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" | "0" => Self::Off,
+            "natural" | "1" => Self::Natural,
+            "cinematic" | "2" => Self::Cinematic,
+            _ => return None,
+        })
+    }
+
+    pub fn cli_name(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Natural => "natural",
+            Self::Cinematic => "cinematic",
+        }
+    }
+
+    pub fn display_label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Natural => "Natural",
+            Self::Cinematic => "Cinematic",
+        }
+    }
+
+    pub fn raw_id(self) -> u32 {
+        match self {
+            Self::Off => 0,
+            Self::Natural => 1,
+            Self::Cinematic => 2,
+        }
+    }
+}
 
 /// Tonemapping curves accepted by `--tonemapping` and the Experimental screen.
 pub const TONEMAPPING_NAMES: [&str; 8] = [
@@ -310,6 +366,18 @@ pub struct ExperimentalStatus {
     pub dlss_active: Option<(UVec2, UVec2, DlssFeature)>,
     /// Runtime error latched by the DLSS node if feature creation failed.
     pub dlss_runtime_error: Option<String>,
+    /// True when the local DLSS 5 Neural Rendering runtime and model weights are present.
+    pub dlss5_available: bool,
+    /// Vulkan device name reported by the DLSS 5 engine once initialized.
+    pub dlss5_device_name: Option<String>,
+    /// Why DLSS 5 cannot run, when unavailable.
+    pub dlss5_unavailable_reason: Option<String>,
+    /// Number of DLSS 5 passes running per frame (0 when inactive).
+    pub dlss5_active_passes: u32,
+    /// Last measured DLSS 5 execution time in tenths of a millisecond.
+    pub dlss5_last_ms_tenths: u32,
+    /// Runtime error latched by the DLSS 5 node if execution failed.
+    pub dlss5_runtime_error: Option<String>,
 }
 
 /// Resolved DLSS routing derived from [`ExperimentalSettings`].
@@ -365,6 +433,16 @@ pub struct ExperimentalSettings {
     pub dlss_quality: DlssQuality,
     /// Requested DLSS model (Super Resolution or Ray Reconstruction).
     pub dlss_feature: DlssFeature,
+    /// Enable DLSS 5 Neural Rendering post-pass (viewer-owned).
+    pub dlss5_enabled: bool,
+    /// Number of sequential DLSS 5 passes applied per frame (`1..=8`).
+    pub dlss5_passes: u32,
+    /// Neural Rendering look/style preset.
+    pub dlss5_style: Dlss5Style,
+    /// Blend strength of the neural residual (`0.0..=1.0`).
+    pub dlss5_intensity: f32,
+    /// Use motion-reprojected neural temporal history across frames.
+    pub dlss5_temporal: bool,
     /// Render the scene camera through an HDR (`Rgba16Float`) intermediate
     /// target. Required for whole-view DLSS and Ray Reconstruction.
     pub hdr: bool,
@@ -386,6 +464,11 @@ impl Default for ExperimentalSettings {
             splat_budget_mib: DEFAULT_SPLAT_BUDGET_MIB,
             dlss_quality: DlssQuality::Off,
             dlss_feature: DlssFeature::SuperResolution,
+            dlss5_enabled: false,
+            dlss5_passes: DEFAULT_DLSS5_PASSES,
+            dlss5_style: Dlss5Style::Natural,
+            dlss5_intensity: DEFAULT_DLSS5_INTENSITY,
+            dlss5_temporal: true,
             hdr: false,
             tonemapping: ExperimentalTonemapping::None,
             status: ExperimentalStatus::default(),
@@ -407,6 +490,76 @@ impl ExperimentalSettings {
     /// Whether DLSS Super Resolution is compiled in and supported by this GPU.
     pub fn dlss_available(&self) -> bool {
         self.status.dlss_compiled && self.status.dlss_sr_supported
+    }
+
+    /// Whether DLSS 5 Neural Rendering runtime and model weights are ready.
+    pub fn dlss5_available(&self) -> bool {
+        self.status.dlss5_available
+    }
+
+    /// Whether DLSS 5 Neural Rendering is enabled and available.
+    pub fn dlss5_active(&self) -> bool {
+        self.dlss5_enabled && self.dlss5_available()
+    }
+
+    /// Human-readable reason DLSS 5 is unavailable.
+    pub fn dlss5_unavailable_message(&self) -> String {
+        if let Some(reason) = self.status.dlss5_unavailable_reason.as_deref() {
+            return reason.to_owned();
+        }
+        "DLSS 5 runtime/model not installed. Run scripts/setup_sdks.sh (or setup_sdks.ps1)."
+            .to_owned()
+    }
+
+    pub fn dlss5_status_summary(&self) -> String {
+        if !self.dlss5_available() {
+            let prefix = if self.dlss5_enabled {
+                "Requested, unavailable: "
+            } else {
+                "Unavailable: "
+            };
+            return format!("{prefix}{}", self.dlss5_unavailable_message());
+        }
+        if let Some(error) = self.status.dlss5_runtime_error.as_deref() {
+            return format!("Error (bypassed): {error}");
+        }
+        if self.dlss5_active() && self.status.dlss5_active_passes > 0 {
+            let ms = self.status.dlss5_last_ms_tenths as f32 / 10.0;
+            return format!(
+                "Active: {}x {} ({ms:.1} ms)",
+                self.status.dlss5_active_passes,
+                self.dlss5_style.display_label()
+            );
+        }
+        if self.dlss5_active() {
+            return format!(
+                "Starting {}x {}...",
+                self.dlss5_passes.clamp(MIN_DLSS5_PASSES, MAX_DLSS5_PASSES),
+                self.dlss5_style.display_label()
+            );
+        }
+        if let Some(device) = self.status.dlss5_device_name.as_deref() {
+            format!("Available ({device}) - Off")
+        } else {
+            "Available (RTX 40+ / Vulkan FP8) - Off".to_owned()
+        }
+    }
+
+    pub fn dlss5_tuning_summary(&self) -> String {
+        let passes = self.dlss5_passes.clamp(MIN_DLSS5_PASSES, MAX_DLSS5_PASSES);
+        let pct = (self.dlss5_intensity.clamp(0.0, 1.0) * 100.0).round() as u32;
+        format!("Passes: {passes}x (multi-app {MIN_DLSS5_PASSES}-{MAX_DLSS5_PASSES})  |  Intensity: {pct}%")
+    }
+
+    pub fn step_dlss5_passes(&mut self, delta: i32) {
+        let next = (self.dlss5_passes as i32 + delta)
+            .clamp(MIN_DLSS5_PASSES as i32, MAX_DLSS5_PASSES as i32);
+        self.dlss5_passes = next as u32;
+    }
+
+    pub fn step_dlss5_intensity(&mut self, delta: f32) {
+        let next = ((self.dlss5_intensity + delta) * 10.0).round() / 10.0;
+        self.dlss5_intensity = next.clamp(0.0, 1.0);
     }
 
     /// Resolves the requested DLSS mode/model against build support, hardware
@@ -564,8 +717,8 @@ impl ExperimentalSettings {
     }
 }
 
-/// Both pause pages use the same controls, status and renderer settings.
-pub(super) fn spawn_dlss_tray(body: &mut ChildSpawnerCommands) {
+/// Viewer-owned DLSS controls live exclusively on the Experimental pause screen.
+fn spawn_dlss_tray(body: &mut ChildSpawnerCommands) {
     spawn_tray(body, Some("DLSS")).with_children(|tray| {
         spawn_experimental_text(tray, ViewerUiText::ExperimentalDlssStatus, false);
         spawn_key_row(
@@ -612,6 +765,57 @@ pub(super) fn spawn_dlss_tray(body: &mut ChildSpawnerCommands) {
                 ),
             ],
             KeyRow::Segmented,
+        );
+    });
+}
+
+fn spawn_dlss5_tray(body: &mut ChildSpawnerCommands) {
+    spawn_tray(body, Some("DLSS 5 Neural Rendering")).with_children(|tray| {
+        spawn_toggle_row(
+            tray,
+            ViewerUiButton::ToggleDlss5,
+            ViewerUiText::ExperimentalDlss5Mark,
+            "Enable DLSS 5 Neural Rendering",
+            (),
+        );
+        spawn_experimental_text(tray, ViewerUiText::ExperimentalDlss5Status, false);
+        spawn_key_row(
+            tray,
+            &[
+                (ViewerUiButton::SetDlss5Style(Dlss5Style::Off), "Off"),
+                (
+                    ViewerUiButton::SetDlss5Style(Dlss5Style::Natural),
+                    "Natural",
+                ),
+                (
+                    ViewerUiButton::SetDlss5Style(Dlss5Style::Cinematic),
+                    "Cinematic",
+                ),
+            ],
+            KeyRow::Segmented,
+        );
+        tray.spawn((
+            Text::default(),
+            MenuText::body(MenuInk::SECONDARY),
+            ViewerUiText::ExperimentalDlss5Tuning,
+            DimmedWhileDlss5Off,
+        ));
+        spawn_key_row(
+            tray,
+            &[
+                (ViewerUiButton::LowerDlss5Passes, "Passes -"),
+                (ViewerUiButton::RaiseDlss5Passes, "Passes +"),
+                (ViewerUiButton::LowerDlss5Intensity, "Strength -"),
+                (ViewerUiButton::RaiseDlss5Intensity, "Strength +"),
+            ],
+            KeyRow::Raised,
+        );
+        spawn_toggle_row(
+            tray,
+            ViewerUiButton::ToggleDlss5Temporal,
+            ViewerUiText::ExperimentalDlss5TemporalMark,
+            "Temporal history (motion reprojection)",
+            DimmedWhileDlss5Off,
         );
     });
 }
@@ -743,6 +947,7 @@ pub(crate) fn spawn_experimental_screen(overlay: &mut ChildSpawnerCommands) {
                         });
 
                         spawn_dlss_tray(body);
+                        spawn_dlss5_tray(body);
 
                         spawn_tray(body, Some("HDR & tonemapping")).with_children(|tray| {
                             spawn_toggle_row(
@@ -819,13 +1024,8 @@ pub fn handle_experimental_buttons(
                     }
                 }
             }
-            ViewerUiButton::SetDlssFeature(feature) => {
-                if !settings.dlss_available() {
-                    let reason = settings.dlss_unavailable_message();
-                    notices.post(format!("DLSS unavailable: {reason}"));
-                } else if feature == DlssFeature::RayReconstruction
-                    && !settings.status.dlss_rr_supported
-                {
+            ViewerUiButton::SetDlssFeature(feature) if settings.effective_dlss().is_active() => {
+                if feature == DlssFeature::RayReconstruction && !settings.status.dlss_rr_supported {
                     notices.post(
                         "DLSS Ray Reconstruction is not supported on this device; using Super Resolution.",
                     );
@@ -835,6 +1035,36 @@ pub fn handle_experimental_buttons(
                         settings.hdr = true;
                     }
                 }
+            }
+            ViewerUiButton::ToggleDlss5 => {
+                if !settings.dlss5_available() {
+                    let reason = settings.dlss5_unavailable_message();
+                    notices.post(format!("DLSS 5 unavailable: {reason}"));
+                } else {
+                    settings.dlss5_enabled = !settings.dlss5_enabled;
+                    settings.status.dlss5_runtime_error = None;
+                    if settings.dlss5_enabled && !settings.hdr {
+                        settings.hdr = true;
+                    }
+                }
+            }
+            ViewerUiButton::SetDlss5Style(style) if settings.dlss5_active() => {
+                settings.dlss5_style = style;
+            }
+            ViewerUiButton::LowerDlss5Passes if settings.dlss5_active() => {
+                settings.step_dlss5_passes(-1);
+            }
+            ViewerUiButton::RaiseDlss5Passes if settings.dlss5_active() => {
+                settings.step_dlss5_passes(1);
+            }
+            ViewerUiButton::LowerDlss5Intensity if settings.dlss5_active() => {
+                settings.step_dlss5_intensity(-DLSS5_INTENSITY_STEP);
+            }
+            ViewerUiButton::RaiseDlss5Intensity if settings.dlss5_active() => {
+                settings.step_dlss5_intensity(DLSS5_INTENSITY_STEP);
+            }
+            ViewerUiButton::ToggleDlss5Temporal if settings.dlss5_active() => {
+                settings.dlss5_temporal = !settings.dlss5_temporal;
             }
             ViewerUiButton::ToggleExperimentalHdr => {
                 settings.hdr = !settings.hdr;
@@ -861,6 +1091,10 @@ pub fn update_experimental_text(settings: Res<ExperimentalSettings>, mut text_qu
             ViewerUiText::ExperimentalSplatTuning => **text = settings.splat_tuning_summary(),
             ViewerUiText::ExperimentalSplatJitterMark => **text = mark(settings.splat_jitter),
             ViewerUiText::ExperimentalDlssStatus => **text = settings.dlss_status_summary(),
+            ViewerUiText::ExperimentalDlss5Mark => **text = mark(settings.dlss5_active()),
+            ViewerUiText::ExperimentalDlss5Status => **text = settings.dlss5_status_summary(),
+            ViewerUiText::ExperimentalDlss5Tuning => **text = settings.dlss5_tuning_summary(),
+            ViewerUiText::ExperimentalDlss5TemporalMark => **text = mark(settings.dlss5_temporal),
             ViewerUiText::ExperimentalHdrMark => **text = mark(settings.hdr),
             ViewerUiText::ExperimentalTonemappingLabel => {
                 **text = settings.tonemapping_button_label();
@@ -910,17 +1144,32 @@ pub fn scroll_experimental_screen(
 pub fn update_experimental_button_colors(
     settings: Res<ExperimentalSettings>,
     mut button_query: UiButtonColorQuery,
-    mut dimmed_texts: Query<&mut TextColor, With<DimmedWhileSplatsOff>>,
+    mut dimmed_splats_texts: Query<
+        &mut TextColor,
+        (With<DimmedWhileSplatsOff>, Without<DimmedWhileDlss5Off>),
+    >,
+    mut dimmed_dlss5_texts: Query<
+        &mut TextColor,
+        (With<DimmedWhileDlss5Off>, Without<DimmedWhileSplatsOff>),
+    >,
 ) {
     let splats_available = settings.splats_available();
     let splats_on = settings.splats_active();
     let dlss_available = settings.dlss_available();
     let effective_dlss = settings.effective_dlss();
+    let dlss_on = effective_dlss.is_active();
+    let dlss5_on = settings.dlss5_active();
 
-    let alpha = if splats_on { 1.0 } else { DIMMED_ALPHA };
-    for mut text_color in &mut dimmed_texts {
-        if text_color.0.alpha() != alpha {
-            text_color.0.set_alpha(alpha);
+    let splats_alpha = if splats_on { 1.0 } else { DIMMED_ALPHA };
+    for mut text_color in &mut dimmed_splats_texts {
+        if text_color.0.alpha() != splats_alpha {
+            text_color.0.set_alpha(splats_alpha);
+        }
+    }
+    let dlss5_alpha = if dlss5_on { 1.0 } else { DIMMED_ALPHA };
+    for mut text_color in &mut dimmed_dlss5_texts {
+        if text_color.0.alpha() != dlss5_alpha {
+            text_color.0.set_alpha(dlss5_alpha);
         }
     }
 
@@ -947,15 +1196,30 @@ pub fn update_experimental_button_colors(
                 Some((enabled, active))
             }
             ViewerUiButton::SetDlssFeature(feature) => {
-                let supported = dlss_available
+                let supported = dlss_on
                     && (feature == DlssFeature::SuperResolution
                         || settings.status.dlss_rr_supported);
-                let active = if effective_dlss.is_active() {
-                    effective_dlss.feature == feature
-                } else {
-                    settings.dlss_feature == feature
-                };
-                Some((supported, supported && active))
+                let active = supported && effective_dlss.feature == feature;
+                Some((supported, active))
+            }
+            ViewerUiButton::ToggleDlss5 => Some((settings.dlss5_available(), dlss5_on)),
+            ViewerUiButton::SetDlss5Style(style) => {
+                Some((dlss5_on, dlss5_on && settings.dlss5_style == style))
+            }
+            ViewerUiButton::LowerDlss5Passes => {
+                Some((dlss5_on && settings.dlss5_passes > MIN_DLSS5_PASSES, false))
+            }
+            ViewerUiButton::RaiseDlss5Passes => {
+                Some((dlss5_on && settings.dlss5_passes < MAX_DLSS5_PASSES, false))
+            }
+            ViewerUiButton::LowerDlss5Intensity => {
+                Some((dlss5_on && settings.dlss5_intensity > 0.01, false))
+            }
+            ViewerUiButton::RaiseDlss5Intensity => {
+                Some((dlss5_on && settings.dlss5_intensity < 0.99, false))
+            }
+            ViewerUiButton::ToggleDlss5Temporal => {
+                Some((dlss5_on, dlss5_on && settings.dlss5_temporal))
             }
             ViewerUiButton::ToggleExperimentalHdr => Some((true, settings.hdr)),
             ViewerUiButton::CycleExperimentalTonemapping => Some((settings.hdr, false)),
@@ -968,6 +1232,8 @@ pub fn update_experimental_button_colors(
         let saved = match *button {
             ViewerUiButton::ToggleGaussianSplats => settings.gaussian_splats,
             ViewerUiButton::ToggleSplatJitter => settings.splat_jitter,
+            ViewerUiButton::ToggleDlss5 => settings.dlss5_enabled,
+            ViewerUiButton::ToggleDlss5Temporal => settings.dlss5_temporal,
             _ => false,
         };
         if enabled {
@@ -1015,6 +1281,16 @@ mod tests {
         unsupported.status.splat_probed = true;
         unsupported.status.splat_supported = false;
         let shown = shown_switch(unsupported, ViewerUiButton::ToggleGaussianSplats);
+        assert!(shown.disabled && shown.on);
+
+        // DLSS 5 temporal history is saved on but DLSS 5 is off, so it dims while keeping its knob position.
+        let mut dlss5_off = ExperimentalSettings {
+            dlss5_enabled: false,
+            dlss5_temporal: true,
+            ..default()
+        };
+        dlss5_off.status.dlss5_available = true;
+        let shown = shown_switch(dlss5_off, ViewerUiButton::ToggleDlss5Temporal);
         assert!(shown.disabled && shown.on);
     }
 

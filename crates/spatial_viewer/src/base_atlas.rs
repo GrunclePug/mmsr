@@ -1,7 +1,7 @@
 //! Data-oriented GPU-instanced Tier-0 base billboard renderer.
 //!
 //! Renders up to tens of thousands of simultaneous billboards (50k+) using:
-//! - One flat SoA/POD GPU instance buffer (`GpuBaseInstance`, 32 bytes/image),
+//! - One flat SoA/POD GPU instance buffer (`GpuBaseInstance`, 48 bytes/image),
 //!   patched incrementally over dirty ranges via `RenderQueue::write_buffer`.
 //! - One paged `Texture2DArray` (`4096x4096` BC1 + 6 zero-bleed mip levels
 //!   `128 -> 4 px`, 1,024 tiles/layer, ~10.67 MiB/layer), uploaded by subrect
@@ -118,11 +118,12 @@ impl Default for BaseBillboardUniforms {
     }
 }
 
-/// 32-byte per-billboard GPU record mirroring `GpuBaseInstance` in WGSL.
+/// 48-byte per-billboard GPU record mirroring `GpuBaseInstance` in WGSL.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct GpuBaseInstance {
     pub center_and_scale: [f32; 4],
+    pub prev_center_and_scale: [f32; 4],
     pub half_extents: [f32; 2],
     pub tile_slot: u32,
     pub flags_and_color: u32,
@@ -885,6 +886,13 @@ pub struct BaseBillboardAtlas {
     // --- Deduplicated dirty instance tracking ---
     dirty_slots: Vec<u32>,
     dirty_bits: Vec<u64>,
+    /// Slots whose `center_and_scale` changed this frame (need `prev_center_and_scale`
+    /// advanced after uploading this frame's motion patch).
+    moved_this_frame: Vec<u32>,
+    moved_bits: Vec<u64>,
+    /// Slots that moved on the previous frame (must upload one settle patch with
+    /// `prev == curr` so motion vectors drop to zero on the frame they stop).
+    moved_last_frame: Vec<u32>,
 
     // --- Static spatial chunks ---
     chunks: Vec<BaseChunk>,
@@ -916,6 +924,9 @@ impl Default for BaseBillboardAtlas {
             resident_tile_count: 0,
             dirty_slots: Vec::new(),
             dirty_bits: Vec::new(),
+            moved_this_frame: Vec::new(),
+            moved_bits: Vec::new(),
+            moved_last_frame: Vec::new(),
             chunks: Vec::new(),
             prev_camera: None,
         }
@@ -1134,6 +1145,19 @@ impl BaseBillboardAtlas {
         }
     }
 
+    fn mark_moved(&mut self, slot: u32) {
+        let idx = slot as usize;
+        let word = idx / 64;
+        let bit = 1u64 << (idx % 64);
+        if word >= self.moved_bits.len() {
+            self.moved_bits.resize(word + 1, 0);
+        }
+        if (self.moved_bits[word] & bit) == 0 {
+            self.moved_bits[word] |= bit;
+            self.moved_this_frame.push(slot);
+        }
+    }
+
     /// Rebuilds the flat SoA tables and static spatial chunks for a new point
     /// set. Preserves resident atlas tiles across non-reset updates when
     /// `preserve_tiles` is true and a point's visual hash is unchanged.
@@ -1192,6 +1216,9 @@ impl BaseBillboardAtlas {
         self.gpu_instances.clear();
         self.dirty_slots.clear();
         self.dirty_bits.clear();
+        self.moved_this_frame.clear();
+        self.moved_bits.clear();
+        self.moved_last_frame.clear();
         self.prev_camera = None;
 
         let decodable: Vec<&BillboardPoint> = points.iter().filter(|p| p.is_decodable()).collect();
@@ -1296,13 +1323,15 @@ impl BaseBillboardAtlas {
             self.layout_scales.push(point.scale);
             self.hover_growths.push(1.0);
             self.tile_slots.push(tile_slot);
+            let center_and_scale = [
+                point.position.x,
+                point.position.y,
+                point.position.z,
+                point.scale,
+            ];
             self.gpu_instances.push(GpuBaseInstance {
-                center_and_scale: [
-                    point.position.x,
-                    point.position.y,
-                    point.position.z,
-                    point.scale,
-                ],
+                center_and_scale,
+                prev_center_and_scale: center_and_scale,
                 half_extents,
                 tile_slot,
                 flags_and_color,
@@ -1612,6 +1641,7 @@ impl BaseBillboardAtlas {
         inst.center_and_scale[0] = position.x;
         inst.center_and_scale[1] = position.y;
         inst.center_and_scale[2] = position.z;
+        self.mark_moved(slot);
         self.mark_dirty(slot);
 
         let chunk_idx = self.chunk_of_slot[slot_idx] as usize;
@@ -1646,6 +1676,7 @@ impl BaseBillboardAtlas {
         }
         self.hover_growths[slot_idx] = clamped;
         self.gpu_instances[slot_idx].center_and_scale[3] = self.layout_scales[slot_idx] * clamped;
+        self.mark_moved(slot);
         self.mark_dirty(slot);
     }
 
@@ -1895,6 +1926,18 @@ impl BaseBillboardAtlas {
     /// Coalesces dirty instance slots into minimal contiguous `write_buffer`
     /// patches and appends them to `bridge`.
     pub fn flush_dirty_instances(&mut self, bridge: &mut BaseAtlasRenderBridge) {
+        // Any slot that moved last frame already had its CPU `prev_center_and_scale`
+        // advanced to match `center_and_scale` at the end of that flush; upload one
+        // settle patch if it did not move again this frame so its motion vector
+        // returns to zero immediately.
+        if !self.moved_last_frame.is_empty() {
+            let prev_moved = std::mem::take(&mut self.moved_last_frame);
+            for slot in prev_moved {
+                if (slot as usize) < self.gpu_instances.len() {
+                    self.mark_dirty(slot);
+                }
+            }
+        }
         if self.dirty_slots.is_empty() {
             return;
         }
@@ -1922,6 +1965,19 @@ impl BaseBillboardAtlas {
             self.dirty_bits[idx / 64] &= !(1u64 << (idx % 64));
         }
         self.dirty_slots.clear();
+
+        // Advance CPU `prev_center_and_scale` after snapshotting this frame's
+        // upload patches so next frame sees this frame's final pose as `prev`.
+        if !self.moved_this_frame.is_empty() {
+            for &slot in &self.moved_this_frame {
+                let idx = slot as usize;
+                self.moved_bits[idx / 64] &= !(1u64 << (idx % 64));
+                if let Some(inst) = self.gpu_instances.get_mut(idx) {
+                    inst.prev_center_and_scale = inst.center_and_scale;
+                }
+            }
+            std::mem::swap(&mut self.moved_last_frame, &mut self.moved_this_frame);
+        }
     }
 
     /// Fast chunk-culled ray pick over visible Tier-0 base billboards so hover,
@@ -2397,8 +2453,8 @@ mod tests {
     }
 
     #[test]
-    fn gpu_base_instance_is_32_bytes_and_packs_flags_and_rgb_cleanly() {
-        assert_eq!(std::mem::size_of::<GpuBaseInstance>(), 32);
+    fn gpu_base_instance_is_48_bytes_and_packs_flags_and_rgb_cleanly() {
+        assert_eq!(std::mem::size_of::<GpuBaseInstance>(), 48);
         let mut inst = GpuBaseInstance::default();
         inst.set_flags(BASE_FLAG_HAS_TILE | BASE_FLAG_HAS_ALPHA);
         inst.set_avg_rgb([12, 34, 56]);
@@ -2945,5 +3001,55 @@ mod tests {
             modified_count, 0,
             "camera movement must never emit AssetEvent::Modified on BaseBillboardMaterial"
         );
+    }
+
+    #[test]
+    fn moving_base_billboard_emits_previous_pose_then_settles_to_zero_motion() {
+        let mut world = World::new();
+        let mut atlas = BaseBillboardAtlas::default();
+        let mut bridge = BaseAtlasRenderBridge::default();
+        let mut meshes = Assets::<Mesh>::default();
+        let images = Assets::<Image>::default();
+        let buffers = Assets::<ShaderStorageBuffer>::default();
+        let mut materials = Assets::<BaseBillboardMaterial>::default();
+
+        let points = vec![test_point(7, Vec3::new(1.0, 2.0, -10.0), UVec2::splat(256))];
+        {
+            let mut commands = world.commands();
+            atlas.rebuild_for_points(
+                &mut commands,
+                &mut meshes,
+                &images,
+                &buffers,
+                &mut materials,
+                &mut bridge,
+                &points,
+                4.0,
+                256 * 1024 * 1024,
+                false,
+            );
+        }
+        bridge.pending_instance_patches.clear();
+
+        // Frame 1: move from (1,2,-10) to (4,5,-10); GPU patch must carry prev=(1,2,-10).
+        atlas.set_position(7, Vec3::new(4.0, 5.0, -10.0), None);
+        atlas.flush_dirty_instances(&mut bridge);
+        assert_eq!(bridge.pending_instance_patches.len(), 1);
+        let moved = bridge.pending_instance_patches[0].instances[0];
+        assert_eq!(moved.center_and_scale, [4.0, 5.0, -10.0, 1.0]);
+        assert_eq!(moved.prev_center_and_scale, [1.0, 2.0, -10.0, 1.0]);
+        bridge.pending_instance_patches.clear();
+
+        // Frame 2: stationary at (4,5,-10); must emit one settle patch with prev == curr.
+        atlas.flush_dirty_instances(&mut bridge);
+        assert_eq!(bridge.pending_instance_patches.len(), 1);
+        let settled = bridge.pending_instance_patches[0].instances[0];
+        assert_eq!(settled.center_and_scale, [4.0, 5.0, -10.0, 1.0]);
+        assert_eq!(settled.prev_center_and_scale, [4.0, 5.0, -10.0, 1.0]);
+        bridge.pending_instance_patches.clear();
+
+        // Frame 3: still stationary -> zero redundant patches uploaded.
+        atlas.flush_dirty_instances(&mut bridge);
+        assert!(bridge.pending_instance_patches.is_empty());
     }
 }

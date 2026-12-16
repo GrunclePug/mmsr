@@ -419,7 +419,8 @@ function Find-DlssSdk {
     }
 
     $firstIncompatible = $null
-    foreach ($candidate in "$env:USERPROFILE\SDKDLSS", 'C:\SDK\DLSS', "$env:USERPROFILE\DLSS") {
+    $localSdk = Join-Path $viewerRoot '.sdks\dlss'
+    foreach ($candidate in $localSdk, "$env:USERPROFILE\SDKDLSS", 'C:\SDK\DLSS', "$env:USERPROFILE\DLSS") {
         $checked = Test-DlssSdkCompatibility -Root $candidate -UsesStaticCrt $UsesStaticCrt -ClangDir $ClangDir -VulkanSdk $VulkanSdk -VcEnv $VcEnv
         if (-not $checked) { continue }
         if ($checked.Compatible) { return $checked }
@@ -436,6 +437,10 @@ function Find-DlssSdk {
 function Find-VulkanSdk {
     if ($env:VULKAN_SDK -and (Test-Path (Join-Path $env:VULKAN_SDK 'Include\vulkan\vulkan.h'))) {
         return $env:VULKAN_SDK
+    }
+    $localVk = Join-Path $viewerRoot '.sdks\vulkan'
+    if (Test-Path (Join-Path $localVk 'Include\vulkan\vulkan.h')) {
+        return $localVk
     }
     # Newest installed version, if the variable is unset.
     $installed = Get-ChildItem 'C:\VulkanSDK' -Directory -ErrorAction SilentlyContinue |
@@ -478,7 +483,7 @@ $useDlss = (-not $NoDlss) -and ($missing.Count -eq 0)
 $profileArgs = if ($DebugProfile) { @() } else { @('--release') }
 $verb = if ($Run) { 'run' } elseif ($Test) { 'test' } elseif ($Clippy) { 'clippy' } else { 'build' }
 $cargoArgs = @($verb) + $profileArgs + @('-p', 'spatial_viewer')
-if ($useDlss) { $cargoArgs += @('--features', 'dlss') }
+if (-not $useDlss) { $cargoArgs += @('--no-default-features') }
 if (($Run -or $Test -or $Clippy) -and $ViewerArgs) {
     # Everything after `--` belongs to the viewer, not to cargo.
     $cargoArgs += '--'

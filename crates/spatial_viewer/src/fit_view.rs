@@ -201,6 +201,10 @@ pub(crate) fn fit_selection_to_view(
         .into_iter()
         .filter(|folder| folder.visible)
         .flat_map(|folder| {
+            let center = simulation
+                .as_deref()
+                .and_then(|sim| sim.folder_position(&scene, &folder.key))
+                .unwrap_or(folder.center);
             let half = folder.size * 0.5;
             (0..8).map(move |corner| {
                 let sign = Vec3::new(
@@ -208,7 +212,7 @@ pub(crate) fn fit_selection_to_view(
                     if corner & 2 == 0 { -1.0 } else { 1.0 },
                     if corner & 4 == 0 { -1.0 } else { 1.0 },
                 );
-                folder.center + half * sign
+                center + half * sign
             })
         });
     let placeable_corners = placeables

@@ -30,11 +30,15 @@ background. A failed choice keeps the last good picture, or shows the sky if
 there isn't one. The texture is scaled to fit the GPU, at most 8192 pixels
 on a side and about 33.5 megapixels in total.
 
-The four presets also set lighting and physics. **Lagoon** has a turquoise
+The five presets also set lighting and physics. **Lagoon** has a turquoise
 lake and Earth gravity. **Sunset** lowers the sun and softens the waves.
 **Alpine** replaces the lake with a dry valley. **Midnight** uses cold
-moonlight and Moon gravity. Applying a preset keeps your last photo,
-panorama rotation and Solari preference.
+moonlight and Moon gravity. **Blood Moon** pairs a looming crimson moon
+and gothic night atmosphere with Japanese cherry-blossom groves, a lake
+Torii gate, glowing stone lanterns and drifting sakura petals. Applying a
+preset keeps your last photo, panorama rotation and Solari preference.
+**Blood moon** and **Cherry blossoms & shrine** can also be toggled
+independently on any scene.
 
 ## Light, water and motion
 
@@ -44,33 +48,41 @@ the horizon. Elevation changes the length of the shadows. The sky and sun
 controls light the landscape while photos and videos retain their own
 colors. A photographic background supplies its own sky pixels.
 
-The water reflects the scene in a second camera at up to half resolution
-and 960 pixels wide. The wave heights used to float pictures follow the
-same swells and impact rings as the visible surface. **Tide** raises or
+The water reflects the scene in an HDR mirror camera at up to 1280 pixels
+wide, and switches to smooth analytic Snell's-window sky refraction when
+the camera dives underwater. The wave heights used to float pictures follow
+the same swells and impact rings as the visible surface. **Tide** raises or
 lowers that surface in billboard widths. Lowering it far enough exposes
 the lake bed.
 
-**Physics** releases full-size pictures from their layout positions.
+**Physics** releases full-size pictures and top-level folders from their
+layout positions. Opening an active folder keeps its items contained inside
+the moving folder, and opening or closing folders preserves simulation time
+instead of resetting physics.
 Positive gravity pulls down, zero allows free vertical drift and negative
 gravity lifts pictures toward a ceiling. Try 1.62 for the Moon or 9.81 for
 Earth. Underwater drag and buoyancy settle the pictures with their lower
 edges submerged. A light horizontal spring keeps each picture near its
-original area. With water, downward gravity and collisions on, a vertical
-wall spreads its rows across the lake so they can all float. **Collisions**
-uses upright cylinders sized to each picture,
+original area. With water, downward gravity and collisions on, tall walls
+and towers spread cleanly across the lake so every item settles afloat.
+**Collisions** uses upright cylinders sized to each picture or folder,
 so turning the camera to face a new direction does not shove its neighbors.
 The ground follows the same triangles as the rendered terrain.
 
 The mountain range grows with the collection. Runoff cuts gullies into the
-slopes, snow collects on sheltered faces and conifers grow in stands below
-the tree line. The same landscape appears in the lake. Distance haze picks
-up the sky, sun and shadow colors without tinting the pictures.
+slopes, snow collects on sheltered faces and conifers (or cherry-blossom
+groves, a lake Torii gate, stone lanterns and drifting petals when **Cherry
+blossoms & shrine** is active) frame the lake. The same landscape appears
+in the water. Distance haze picks up the sky, sun and shadow colors without
+tinting the pictures.
 
 ## Tools
 
-Right-click a picture to act on it directly. Panel tools act on the
-selection. With nothing selected, they prefer the nearest picture in view,
-then the nearest in the scene. **Douse** clears all fires in that case.
+Right-click a picture or folder to act on it directly. Panel tools act on
+the selection. With nothing selected, they prefer the nearest picture in
+view, then the nearest in the scene. **Douse** puts out burning items in
+the selection, or extinguishes every active fire when none of the selected
+items are burning.
 
 | Tool | Effect |
 | --- | --- |
@@ -83,10 +95,9 @@ then the nearest in the scene. **Douse** clears all fires in that case.
 Movement and fire are temporary. They never change a saved arrangement.
 Restore before dragging pictures into new layout positions. Image Morph
 and Gaussian splats take over placement while active, suspending physics
-and clearing fires. The simulation tracks up to 2,048 nearby pictures and
-prioritizes selected and directly targeted items. Other items remain in
-the layout. Up to 32 pictures can burn at once, with four local lights
-and eight concurrent ripple rings.
+and clearing fires. Every full-size loose picture and top-level folder is
+simulated without eviction or snap-back. Up to 32 items can burn at once,
+with four local lights and eight concurrent ripple rings.
 
 ## Launch options
 
@@ -97,6 +108,7 @@ Add any of these examples to the viewer command in the
 --scenery sunset
 --scenery alpine --gravity 1.62
 --scenery midnight --gravity -3
+--scenery blood-moon
 --scenery sky
 --panorama "/pictures/coast-360.jpg"
 --background-image "/pictures/studio.png"
@@ -113,27 +125,27 @@ cannot read the path or the picture.
 
 ## Solari and DLSS
 
-The default build uses raster lighting and shadow maps. Build with
-`cargo build --release -p spatial_viewer --features solari` to enable
-Bevy Solari without the NVIDIA SDK. With a Vulkan device that supports
-the required ray queries, select **Solari ray-traced lighting** or pass
-`--solari`. Keep **Terrain** and **Cast shadows** on in billboard mode.
-The lighting status shows when the viewer falls back to raster lighting.
+Default builds enable both `solari` and `dlss` after running
+`./scripts/setup_sdks.sh` (or `.\scripts\setup_sdks.ps1`). To build without
+the NVIDIA SDK, pass `--no-default-features --features solari` (or
+`--no-default-features` for raster only). With a Vulkan device that
+supports the required ray queries, select **Solari ray-traced lighting** or
+pass `--solari`. Keep **Terrain** and **Cast shadows** on in billboard
+mode. The lighting status shows when the viewer falls back to raster
+lighting.
 
-Solari calculates direct and indirect illumination on the terrain and
-trees. A two-pass filter smooths the lighting on those surfaces when
-Ray Reconstruction is inactive. Up to 256 nearby loaded pictures contribute to ray-traced lighting
-and occlusion. Burning pictures are emissive. Water uses a planar
-reflection and shadow maps. The viewer falls back to raster lighting
-if the resident material textures approach Solari's binding limit.
+Solari calculates direct and indirect illumination on the terrain, trees
+and shrine structures. A two-pass filter smooths the lighting on those
+surfaces when Ray Reconstruction is inactive. Up to 256 nearby loaded
+pictures contribute to ray-traced lighting and occlusion. Burning pictures
+are emissive. Water uses an HDR planar reflection and shadow maps. The
+viewer falls back to raster lighting if the resident material textures
+approach Solari's binding limit.
 
-For NVIDIA reconstruction, follow the [DLSS build instructions](../DLSS.md#building).
-The `dlss` feature includes `solari`. On a supported GPU, choose a quality
-level and **Ray Reconstruction** in the **DLSS** tray, or launch with
-`--scenery sunset --solari --dlss quality --dlss-feature rr`. The status
-reports the working model and resolution. The tray shares its settings
-with **Experimental**. The [guide buffers](../DLSS.md#the-guide-buffers)
-use deferred material data where available.
-
-DLSS 5 Neural Rendering is not included. [NVIDIA reports that its SDK is
-limited to development partners](https://forums.developer.nvidia.com/t/official-dlss-5-neural-rendering-plugin-access-for-unreal-engine-5-8-2/382731).
+All DLSS options (Super Resolution, Ray Reconstruction, and multi-pass
+DLSS 5 Neural Rendering) are viewer-owned and live in **Pause →
+Experimental** (see [DLSS.md](../DLSS.md#building)). On a supported GPU,
+choose a quality level and **Ray Reconstruction** in **Experimental**, or
+launch with `--scenery blood-moon --solari --dlss quality --dlss-feature rr`.
+The [guide buffers](../DLSS.md#the-guide-buffers) use deferred material
+data where available.

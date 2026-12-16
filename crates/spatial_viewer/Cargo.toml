@@ -6,12 +6,14 @@ license.workspace = true
 rust-version.workspace = true
 
 [features]
-# Keep ray tracing and its additional GPU allocations opt-in.
+# Default build includes Solari ray-traced lighting and NVIDIA DLSS (SR, RR,
+# and dynamically loaded DLSS 5 Neural Rendering). Run `scripts/setup_sdks.sh`
+# or `scripts/setup_sdks.ps1` once to populate `.sdks/`. Build with
+# `--no-default-features` on machines without the DLSS/Vulkan SDKs.
+default = ["solari", "dlss"]
 solari = ["bevy/bevy_solari"]
-# NVIDIA DLSS Super Resolution & Ray Reconstruction. Off by default because
-# building it requires the NVIDIA DLSS SDK, the Vulkan SDK and clang on the
-# build machine (see ../../DLSS.md); a checkout without them still builds and
-# runs cleanly, and reports DLSS as unavailable when requested.
+# NVIDIA DLSS Super Resolution & Ray Reconstruction. Requires the NVIDIA DLSS
+# SDK, Vulkan headers, and clang at build time (see ../../DLSS.md).
 dlss = ["solari", "dep:dlss_wgpu", "dep:uuid", "dep:wgpu"]
 
 [dependencies]
@@ -53,6 +55,9 @@ intel_tex_2 = "0.5"
 # the bounded single-file BC1 base-tile disk cache.
 blake3 = "1"
 crc32fast = "1"
+# Dynamic loader for the optional OpenDLSS-NR (DLSS 5 Neural Rendering) Vulkan
+# compute library installed by `scripts/setup_sdks.py`.
+libloading = "0.8"
 zstd = { version = "0.13", default-features = false }
 # Matches the rodio version bevy_audio 0.15 already pulls in; used directly so
 # video sound can play from a custom streamed source that reports how far it

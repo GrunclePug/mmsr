@@ -25,6 +25,7 @@
 
 pub mod composite;
 pub mod dlss;
+pub mod dlss5;
 #[cfg(feature = "dlss")]
 mod dlss_guides;
 pub mod loading;
@@ -1290,11 +1291,18 @@ impl Plugin for SplatPlugin {
             .add_plugins(bevy::render::extract_component::ExtractComponentPlugin::<
                 composite::ViewUpscalingCamera,
             >::default())
+            .add_plugins(bevy::render::extract_component::ExtractComponentPlugin::<
+                dlss5::Dlss5Camera,
+            >::default())
             .add_plugins(ExtractResourcePlugin::<dlss::DlssCapability>::default())
             .add_plugins(ExtractResourcePlugin::<dlss::DlssConfig>::default())
+            .add_plugins(ExtractResourcePlugin::<dlss5::Dlss5Capability>::default())
+            .add_plugins(ExtractResourcePlugin::<dlss5::Dlss5Config>::default())
             .init_resource::<dlss::DlssConfig>()
             .init_resource::<dlss::DlssRuntimeError>()
             .init_resource::<dlss::DlssState>()
+            .init_resource::<dlss5::Dlss5Config>()
+            .init_resource::<dlss5::Dlss5RuntimeState>()
             .add_systems(
                 Update,
                 (
@@ -1387,7 +1395,18 @@ impl Plugin for SplatPlugin {
         render_app
             .init_resource::<dlss::DlssState>()
             .init_resource::<dlss::DlssRuntimeError>()
-            .add_systems(ExtractSchedule, extract_splat_textures);
+            .init_resource::<dlss5::Dlss5RenderState>()
+            .add_systems(
+                ExtractSchedule,
+                (extract_splat_textures, dlss5::write_back_dlss5_state),
+            )
+            .add_systems(
+                Render,
+                (dlss5::prepare_dlss5_state, dlss5::prepare_dlss5_view_usages)
+                    .chain()
+                    .in_set(RenderSystems::ManageViews)
+                    .before(bevy::render::view::prepare_view_targets),
+            );
         #[cfg(feature = "dlss")]
         render_app
             .init_resource::<dlss::DlssRenderState>()
@@ -1429,18 +1448,37 @@ impl Plugin for SplatPlugin {
                 .add_systems(ExtractSchedule, dlss::write_back_dlss_state)
                 // Whole-view DLSS runs in `Core3d` after `EndMainPass` (so both
                 // meshes and the splat composite are merged into `ViewTarget`,
-                // depth, and prepass motion) and before `Tonemapping`.
+                // depth, and prepass motion) and before DLSS 5 and `Tonemapping`.
                 .add_render_graph_node::<ViewNodeRunner<dlss::DlssViewUpscaleNode>>(
                     Core3d,
                     dlss::DlssUpscaleLabel,
+                )
+                .add_render_graph_node::<ViewNodeRunner<dlss5::Dlss5ViewNode>>(
+                    Core3d,
+                    dlss5::Dlss5Label,
                 )
                 .add_render_graph_edges(
                     Core3d,
                     (
                         Node3d::EndMainPass,
                         dlss::DlssUpscaleLabel,
+                        dlss5::Dlss5Label,
                         Node3d::Tonemapping,
                     ),
+                );
+        }
+        #[cfg(not(feature = "dlss"))]
+        {
+            use bevy::core_pipeline::core_3d::graph::{Core3d, Node3d};
+            use bevy::render::render_graph::{RenderGraphExt, ViewNodeRunner};
+            render_app
+                .add_render_graph_node::<ViewNodeRunner<dlss5::Dlss5ViewNode>>(
+                    Core3d,
+                    dlss5::Dlss5Label,
+                )
+                .add_render_graph_edges(
+                    Core3d,
+                    (Node3d::EndMainPass, dlss5::Dlss5Label, Node3d::Tonemapping),
                 );
         }
 

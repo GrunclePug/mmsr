@@ -30,8 +30,10 @@ struct BaseBillboardUniforms {
 };
 
 struct GpuBaseInstance {
-    // xyz = world center, w = scale (layout_scale * hover_growth)
+    // xyz = current world center, w = current scale (layout_scale * hover_growth)
     center_and_scale: vec4<f32>,
+    // xyz = previous-frame world center, w = previous-frame scale for exact motion vectors
+    prev_center_and_scale: vec4<f32>,
     // half extents as fraction of billboard_world_size (<= 0.5)
     half_extents: vec2<f32>,
     // linear tile index in Texture2DArray (0xFFFFFFFF when absent)
@@ -150,18 +152,20 @@ fn evaluate_base_quad(
     result.world_pos = center + basis[0] * local_x + basis[1] * local_y;
 
     if u.pass_params.z >= 0.5 {
+        let prev_center = inst.prev_center_and_scale.xyz;
+        let prev_scale = select(scale, inst.prev_center_and_scale.w, inst.prev_center_and_scale.w > 0.0);
         let prev_facing = u32(u.prev_camera_up_and_facing.w + 0.5);
         let prev_basis = billboard_basis(
-            center,
+            prev_center,
             u.prev_camera_pos_and_world_size.xyz,
             u.prev_camera_right.xyz,
             u.prev_camera_up_and_facing.xyz,
             prev_facing,
         );
         let prev_world_size = u.prev_camera_pos_and_world_size.w;
-        let prev_x = (uv.x - 0.5) * 2.0 * inst.half_extents.x * prev_world_size * scale;
-        let prev_y = (0.5 - uv.y) * 2.0 * inst.half_extents.y * prev_world_size * scale;
-        result.prev_world_pos = center + prev_basis[0] * prev_x + prev_basis[1] * prev_y;
+        let prev_x = (uv.x - 0.5) * 2.0 * inst.half_extents.x * prev_world_size * prev_scale;
+        let prev_y = (0.5 - uv.y) * 2.0 * inst.half_extents.y * prev_world_size * prev_scale;
+        result.prev_world_pos = prev_center + prev_basis[0] * prev_x + prev_basis[1] * prev_y;
     } else {
         result.prev_world_pos = result.world_pos;
     }

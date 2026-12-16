@@ -259,6 +259,11 @@ struct ExplorerScene {
     /// Bumped every time `folders` is replaced, so folder shells know to
     /// resync.
     folder_generation: u64,
+    /// Bumped only when a brand-new catalog/projection replaces the current
+    /// billboards (`reset_billboards == true`), NOT on folder open/close
+    /// relayouts. Scenery physics & fires key off this so toggling folders
+    /// never resets simulation time or extinguishes fires.
+    catalog_generation: u64,
     texture_budget_mib: u32,
     image_concurrency: usize,
     max_texture_side: u32,
@@ -602,6 +607,7 @@ fn main() -> Result<()> {
     // and device extensions are registered when compiled with `--features dlss`.
     let (render_creation, dlss_capability) =
         splat::dlss::create_render_device(preferred_render_backends());
+    let dlss5_capability = splat::dlss5::probe_dlss5_capability();
 
     let splat_quality = args
         .splat_quality
@@ -615,9 +621,10 @@ fn main() -> Result<()> {
             .apply_tile_cache_cli_overrides(args.tile_cache_enabled, args.tile_cache_budget_mib);
     }
     let gaussian_splats = args.renderer == RendererKind::Splats;
-    // Billboards only upscale via the whole-view HDR path; auto-enable HDR
-    // (ungraded by default) when `--dlss` is passed on the default renderer.
-    let hdr = args.hdr || (args.dlss.is_enabled() && !gaussian_splats);
+    // Billboards only upscale via the whole-view HDR path, and DLSS 5 operates
+    // on linear HDR `Rgba16Float`; auto-enable HDR (ungraded by default) when
+    // requested via CLI.
+    let hdr = args.hdr || (args.dlss.is_enabled() && !gaussian_splats) || args.dlss5;
     let tonemapping = match args.tonemapping {
         Some(curve) => curve,
         None if args.hdr => ExperimentalTonemapping::TonyMcMapface,
@@ -633,6 +640,11 @@ fn main() -> Result<()> {
         splat_budget_mib: args.splat_budget_mib,
         dlss_quality: args.dlss,
         dlss_feature: args.dlss_feature,
+        dlss5_enabled: args.dlss5,
+        dlss5_passes: args.dlss5_passes,
+        dlss5_style: args.dlss5_style,
+        dlss5_intensity: args.dlss5_intensity,
+        dlss5_temporal: args.dlss5_temporal,
         hdr,
         tonemapping,
         status: ExperimentalStatus {
@@ -640,6 +652,8 @@ fn main() -> Result<()> {
             dlss_sr_supported: dlss_capability.super_resolution,
             dlss_rr_supported: dlss_capability.ray_reconstruction,
             dlss_unavailable_reason: dlss_capability.unavailable_reason.clone(),
+            dlss5_available: dlss5_capability.available,
+            dlss5_unavailable_reason: dlss5_capability.unavailable_reason.clone(),
             ..default()
         },
     };
@@ -656,6 +670,12 @@ fn main() -> Result<()> {
     } else if let Some(note) = experimental_settings.effective_dlss().fallback_note {
         eprintln!("{note}");
         startup_notices.post(note);
+    }
+    if args.dlss5 && !dlss5_capability.available {
+        let reason = experimental_settings.dlss5_unavailable_message();
+        let message = format!("DLSS 5 requested, but unavailable: {reason}");
+        eprintln!("{message}");
+        startup_notices.post(message);
     }
     if gaussian_splats {
         println!(
@@ -682,6 +702,7 @@ fn main() -> Result<()> {
     let clear_color = ClearColor(Color::srgb(0.025, 0.027, 0.032));
     app.insert_resource(clear_color)
         .insert_resource(dlss_capability)
+        .insert_resource(dlss5_capability)
         .insert_resource(experimental_settings)
         .insert_resource(settings.audio)
         .insert_resource(settings.playback)
@@ -709,6 +730,7 @@ fn main() -> Result<()> {
             projection_limit: args.limit,
             folders: FolderScene::default(),
             folder_generation: 0,
+            catalog_generation: 0,
             texture_budget_mib: args.texture_budget_mib,
             image_concurrency: args.image_concurrency,
             max_texture_side: args.max_texture_side,
@@ -1776,7 +1798,9 @@ fn apply_experimental_camera_pipeline_on_spawn(
     experimental: &ExperimentalSettings,
 ) {
     let effective = experimental.effective_dlss();
-    let want_hdr = experimental.hdr || effective.view_upscaling;
+    let want_dlss5 = experimental.dlss5_active();
+    let want_hdr = experimental.hdr || effective.view_upscaling || want_dlss5;
+    let want_prepass = effective.view_upscaling || (want_dlss5 && experimental.dlss5_temporal);
     let mut entity = commands.entity(scene_camera);
     if experimental.splats_active() {
         entity.insert(splat::composite::SplatCompositeCamera);
@@ -1785,11 +1809,13 @@ fn apply_experimental_camera_pipeline_on_spawn(
         entity.insert((Hdr, bevy_tonemapping(experimental.tonemapping)));
     }
     if effective.view_upscaling {
-        entity.insert((
-            splat::composite::ViewUpscalingCamera,
-            DepthPrepass,
-            MotionVectorPrepass,
-        ));
+        entity.insert(splat::composite::ViewUpscalingCamera);
+    }
+    if want_dlss5 {
+        entity.insert(splat::dlss5::Dlss5Camera);
+    }
+    if want_prepass {
+        entity.insert((DepthPrepass, MotionVectorPrepass));
     }
 }
 
@@ -1799,8 +1825,11 @@ struct ExperimentalSyncInputs<'w, 's> {
     splat_stats: Res<'w, splat::SplatStats>,
     dlss_state: Res<'w, splat::dlss::DlssState>,
     dlss_runtime_error: Res<'w, splat::dlss::DlssRuntimeError>,
+    dlss5_state: Option<Res<'w, splat::dlss5::Dlss5RuntimeState>>,
     windows: Query<'w, 's, &'static Window, With<PrimaryWindow>>,
     render_resolution: Option<Res<'w, RenderResolutionSettings>>,
+    scene: Option<Res<'w, ExplorerScene>>,
+    cameras: Query<'w, 's, &'static Transform, With<FlyCamera>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1883,19 +1912,23 @@ fn is_dlss_negotiating(
 /// Bridges the UI's [`ExperimentalSettings`] with the live splat and DLSS
 /// render resources, and mirrors hardware support and runtime status back to
 /// the Experimental screen.
+#[allow(clippy::too_many_arguments)]
 fn sync_experimental_settings(
     inputs: ExperimentalSyncInputs,
     mut experimental: ResMut<ExperimentalSettings>,
     mut splat_active: ResMut<splat::SplatActive>,
     mut splat_settings: ResMut<splat::SplatSettings>,
     mut dlss_config: ResMut<splat::dlss::DlssConfig>,
+    mut dlss5_config: Option<ResMut<splat::dlss5::Dlss5Config>>,
     mut notices: ResMut<ViewerNotices>,
     mut last_pass_clamp_notice: Local<Option<(spatial_viewer_ui::SplatQualityMode, UVec2, u32)>>,
+    mut last_dlss5_scene: Local<Option<(u64, Vec3)>>,
 ) {
     let dlss_active = inputs
         .dlss_state
         .active
         .map(|res| (res.render, res.upscaled, res.feature));
+    let dlss5_state = inputs.dlss5_state.as_deref().cloned().unwrap_or_default();
 
     // Only write through `ResMut` when a status field actually changed so we do
     // not needlessly trigger change detection every frame.
@@ -1905,7 +1938,12 @@ fn sync_experimental_settings(
         || status.splat_resident_images != inputs.splat_stats.resident_images
         || status.splat_missing_sidecars != inputs.splat_stats.images_without_sidecars
         || status.dlss_active != dlss_active
-        || status.dlss_runtime_error != inputs.dlss_runtime_error.message;
+        || status.dlss_runtime_error != inputs.dlss_runtime_error.message
+        || status.dlss5_active_passes != dlss5_state.active_passes
+        || status.dlss5_last_ms_tenths != dlss5_state.last_ms_tenths
+        || (dlss5_state.device_name.is_some()
+            && status.dlss5_device_name != dlss5_state.device_name)
+        || status.dlss5_runtime_error != dlss5_state.runtime_error;
     if status_changed {
         let status = &mut experimental.status;
         status.splat_probed = inputs.splat_capability.probed;
@@ -1914,6 +1952,12 @@ fn sync_experimental_settings(
         status.splat_missing_sidecars = inputs.splat_stats.images_without_sidecars;
         status.dlss_active = dlss_active;
         status.dlss_runtime_error = inputs.dlss_runtime_error.message.clone();
+        status.dlss5_active_passes = dlss5_state.active_passes;
+        status.dlss5_last_ms_tenths = dlss5_state.last_ms_tenths;
+        if dlss5_state.device_name.is_some() {
+            status.dlss5_device_name = dlss5_state.device_name;
+        }
+        status.dlss5_runtime_error = dlss5_state.runtime_error;
     }
 
     if inputs.splat_capability.probed
@@ -2043,6 +2087,48 @@ fn sync_experimental_settings(
     {
         *dlss_config = next_config;
     }
+
+    if let Some(dlss5_config) = dlss5_config.as_deref_mut() {
+        let enabled = experimental.dlss5_active();
+        let passes = experimental.dlss5_passes.clamp(
+            splat::dlss5::MIN_DLSS5_PASSES,
+            splat::dlss5::MAX_DLSS5_PASSES,
+        );
+        let style = experimental.dlss5_style;
+        let catalog_gen = inputs.scene.as_deref().map_or(0, |s| s.catalog_generation);
+        let cam_pos = inputs
+            .cameras
+            .single()
+            .map_or(Vec3::ZERO, |t| t.translation);
+        let cut_threshold = inputs
+            .scene
+            .as_deref()
+            .map_or(20.0, |s| (s.billboard_world_size * 5.0).max(20.0));
+        let scene_cut = last_dlss5_scene.is_some_and(|(prev_gen, prev_pos)| {
+            prev_gen != catalog_gen
+                || prev_pos.distance_squared(cam_pos) > cut_threshold * cut_threshold
+        });
+        *last_dlss5_scene = Some((catalog_gen, cam_pos));
+        let mode_changed = (enabled && !dlss5_config.enabled)
+            || dlss5_config.passes != passes
+            || dlss5_config.style != style;
+        let reset_generation = if enabled && (scene_cut || mode_changed) {
+            dlss5_config.reset_generation.wrapping_add(1)
+        } else {
+            dlss5_config.reset_generation
+        };
+        let next_dlss5 = splat::dlss5::Dlss5Config {
+            enabled,
+            passes,
+            style,
+            intensity: experimental.dlss5_intensity.clamp(0.0, 1.0),
+            temporal: experimental.dlss5_temporal,
+            reset_generation,
+        };
+        if *dlss5_config != next_dlss5 {
+            *dlss5_config = next_dlss5;
+        }
+    }
 }
 
 #[derive(SystemParam)]
@@ -2167,6 +2253,7 @@ type ExperimentalCameraQuery<'w, 's> = Query<
         Entity,
         Has<splat::composite::SplatCompositeCamera>,
         Has<splat::composite::ViewUpscalingCamera>,
+        Has<splat::dlss5::Dlss5Camera>,
         Has<Hdr>,
         Option<&'static Tonemapping>,
         Has<DepthPrepass>,
@@ -2187,8 +2274,11 @@ fn sync_scene_camera_experimental_pipeline(
     let want_splat_composite = experimental.splats_active();
     let effective = experimental.effective_dlss();
     let want_view_upscaling = effective.view_upscaling;
-    let want_prepass = want_view_upscaling || rays.is_some_and(|r| r.0);
-    let want_hdr = experimental.hdr || want_prepass;
+    let want_dlss5 = experimental.dlss5_active();
+    let want_prepass = want_view_upscaling
+        || rays.is_some_and(|r| r.0)
+        || (want_dlss5 && experimental.dlss5_temporal);
+    let want_hdr = experimental.hdr || want_prepass || want_dlss5;
     let want_tonemapping = if want_hdr {
         bevy_tonemapping(experimental.tonemapping)
     } else {
@@ -2199,6 +2289,7 @@ fn sync_scene_camera_experimental_pipeline(
         entity,
         has_splat_composite,
         has_view_upscaling,
+        has_dlss5,
         has_hdr,
         current_tonemapping,
         has_depth_prepass,
@@ -2218,6 +2309,13 @@ fn sync_scene_camera_experimental_pipeline(
                 camera.insert(splat::composite::ViewUpscalingCamera);
             } else {
                 camera.remove::<splat::composite::ViewUpscalingCamera>();
+            }
+        }
+        if want_dlss5 != has_dlss5 {
+            if want_dlss5 {
+                camera.insert(splat::dlss5::Dlss5Camera);
+            } else {
+                camera.remove::<splat::dlss5::Dlss5Camera>();
             }
         }
         if want_hdr != has_hdr {
@@ -4028,6 +4126,7 @@ mod tests {
             projection_limit: 0,
             folders: FolderScene::default(),
             folder_generation: 0,
+            catalog_generation: 0,
             texture_budget_mib: 1024,
             image_concurrency: 1,
             max_texture_side: 0,

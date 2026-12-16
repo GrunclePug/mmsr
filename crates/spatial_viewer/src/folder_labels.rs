@@ -284,6 +284,7 @@ pub(crate) fn sync_folder_labels(
     mut materials: ResMut<Assets<StandardMaterial>>,
     camera: Query<&Transform, With<FlyCamera>>,
     morph: Res<ImageMorph>,
+    simulation: Option<Res<crate::scenery::Simulation>>,
     tags: TagQuery,
     icons: CloseIconQuery,
 ) {
@@ -293,8 +294,14 @@ pub(crate) fn sync_folder_labels(
     let cube_size = scene.billboard_world_size;
     let range = TAG_RANGE * cube_size;
     let folders = &scene.folders;
+    let live_center = |folder: &Folder| {
+        simulation
+            .as_deref()
+            .and_then(|sim| sim.folder_position(&scene, &folder.key))
+            .unwrap_or(folder.center)
+    };
     let distance =
-        |folder: &Folder| distance_to_box(camera.translation, folder.center, folder.size);
+        |folder: &Folder| distance_to_box(camera.translation, live_center(folder), folder.size);
     let in_range =
         |folder: &Folder| folder.visible && distance(folder) <= range && !morph.is_displacing();
     let wanted = |key: &FolderKey| folders.get(key).filter(|folder| in_range(folder));
@@ -334,6 +341,7 @@ pub(crate) fn sync_folder_labels(
         .collect();
     missing.sort_by(|left, right| distance(left).total_cmp(&distance(right)));
     for folder in missing.into_iter().take(TAG_SPAWNS_PER_FRAME) {
+        let center = live_center(folder);
         if tag_shown(folder) && !tagged.contains(&folder.key) {
             let content = TagContent::of(folder);
             let spans: Vec<(&str, [u8; 4])> = content
@@ -355,7 +363,7 @@ pub(crate) fn sync_folder_labels(
             commands.spawn((
                 Mesh3d(assets.quad.clone()),
                 MeshMaterial3d(material.clone()),
-                Transform::from_translation(folder.center),
+                Transform::from_translation(center),
                 Visibility::Hidden,
                 FolderTag {
                     key: folder.key.clone(),
@@ -371,7 +379,7 @@ pub(crate) fn sync_folder_labels(
             commands.spawn((
                 Mesh3d(assets.quad.clone()),
                 MeshMaterial3d(assets.close_icon.clone()),
-                Transform::from_translation(folder.center),
+                Transform::from_translation(center),
                 Visibility::Hidden,
                 FolderCloseIcon {
                     key: folder.key.clone(),

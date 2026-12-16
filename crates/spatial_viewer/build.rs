@@ -29,4 +29,8 @@ fn main() {
     .expect("compute compile-time UI gallery stamp");
 
     println!("cargo:rustc-env=SPATIAL_UI_GALLERY_STAMP={hash}");
+    println!(
+        "cargo:rustc-env=SPATIAL_DLSS5_DEFAULT_DIR={}",
+        viewer_root.join(".sdks").join("dlss5").display()
+    );
 }
