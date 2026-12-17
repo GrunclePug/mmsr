@@ -827,23 +827,30 @@ fn media_size(path: &Path, media_kind: MediaKind) -> Option<(u32, u32)> {
         let size = imagesize::size(path).ok()?;
         return Some((size.width.try_into().ok()?, size.height.try_into().ok()?));
     }
+    let entries = format!(
+        "stream=width,height:{}",
+        spatial_api::FFPROBE_DISPLAY_MATRIX_ENTRIES
+    );
     let output = std::process::Command::new("ffprobe")
         .args([
             "-v",
             "error",
             "-select_streams",
-            "v:0",
+            "V:0",
             "-show_entries",
-            "stream=width,height",
+            &entries,
             "-of",
-            "csv=p=0:s=x",
+            "json",
         ])
         .arg(path)
         .output()
         .ok()?;
-    let text = String::from_utf8(output.stdout).ok()?;
-    let (width, height) = text.trim().split_once('x')?;
-    Some((width.parse().ok()?, height.parse().ok()?))
+    if !output.status.success() {
+        return None;
+    }
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
+    let stream = report["streams"].get(0)?;
+    spatial_api::ffprobe_stream_displayed_dimensions(stream)
 }
 
 /// Whether `url` is a video file stored as it is, rather than a stream or a

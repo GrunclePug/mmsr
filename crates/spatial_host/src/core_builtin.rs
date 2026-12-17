@@ -428,6 +428,27 @@ pub(crate) fn probe_file_cancellable(
         }
         if repr.mime.starts_with("video/") && !cancelled() {
             if let Some(poster) = video_poster(path, cache, &cancelled) {
+                // The first decoded frame can carry a display matrix that
+                // ffprobe's stream metadata never sees. Keep the intrinsic
+                // resolution and take its orientation from the poster.
+                if let (
+                    Some(&FacetValue::Int(width)),
+                    Some(&FacetValue::Int(height)),
+                    Some(picture_width),
+                    Some(picture_height),
+                ) = (
+                    facets.get("std.width"),
+                    facets.get("std.height"),
+                    poster.width,
+                    poster.height,
+                ) {
+                    if picture_width != picture_height
+                        && (width > height) != (picture_width > picture_height)
+                    {
+                        facets.insert("std.width".into(), FacetValue::Int(height));
+                        facets.insert("std.height".into(), FacetValue::Int(width));
+                    }
+                }
                 representations.push(poster);
             }
         }
@@ -493,6 +514,10 @@ fn animation_duration(path: &Path, mime: &str, cancelled: &impl Fn() -> bool) ->
 }
 
 fn av_metadata(path: &Path, cancelled: &impl Fn() -> bool) -> Option<BTreeMap<String, FacetValue>> {
+    let entries = format!(
+        "stream=width,height:{}:format=duration",
+        spatial_api::FFPROBE_DISPLAY_MATRIX_ENTRIES
+    );
     let mut child = Command::new("ffprobe")
         .args([
             "-v",
@@ -500,7 +525,7 @@ fn av_metadata(path: &Path, cancelled: &impl Fn() -> bool) -> Option<BTreeMap<St
             "-protocol_whitelist",
             "file",
             "-show_entries",
-            "stream=width,height:format=duration",
+            &entries,
             "-select_streams",
             "V:0",
             "-of",
@@ -537,9 +562,14 @@ fn av_metadata(path: &Path, cancelled: &impl Fn() -> bool) -> Option<BTreeMap<St
         facets.insert("std.duration_s".into(), FacetValue::Float(duration));
     }
     if let Some(stream) = report["streams"].get(0) {
-        for (field, facet) in [("width", "std.width"), ("height", "std.height")] {
-            if let Some(size) = stream[field].as_i64().filter(|size| *size > 0) {
-                facets.insert(facet.into(), FacetValue::Int(size));
+        if let Some((width, height)) = spatial_api::ffprobe_stream_displayed_dimensions(stream) {
+            facets.insert("std.width".into(), FacetValue::Int(i64::from(width)));
+            facets.insert("std.height".into(), FacetValue::Int(i64::from(height)));
+        } else {
+            for (field, facet) in [("width", "std.width"), ("height", "std.height")] {
+                if let Some(size) = stream[field].as_i64().filter(|size| *size > 0) {
+                    facets.insert(facet.into(), FacetValue::Int(size));
+                }
             }
         }
     }
@@ -552,7 +582,7 @@ fn video_poster(
     cancelled: &impl Fn() -> bool,
 ) -> Option<Representation> {
     let stamp = file_stamp(path).ok()?;
-    let fingerprint = serde_json::to_vec(&(path, &stamp)).ok()?;
+    let fingerprint = serde_json::to_vec(&("first-video-stream", path, &stamp)).ok()?;
     let key = hex::encode(Sha256::digest(fingerprint));
     fs::create_dir_all(cache).ok()?;
     let poster = cache.join(format!("{key}.jpg"));
@@ -577,6 +607,8 @@ fn video_poster(
             ])
             .arg(path)
             .args([
+                "-map",
+                "0:V:0",
                 "-frames:v",
                 "1",
                 "-vf",

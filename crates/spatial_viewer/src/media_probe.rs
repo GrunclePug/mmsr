@@ -315,18 +315,16 @@ fn probe_stream(
 }
 
 fn probe_media(location: &MediaLocation) -> Result<MediaInfo> {
+    let entries = format!(
+        "stream=index,codec_type,codec_name,width,height,avg_frame_rate,r_frame_rate\
+         :stream_tags=language,title\
+         :stream_disposition=default,attached_pic\
+         :{}\
+         :format=duration,size,start_time",
+        spatial_api::FFPROBE_DISPLAY_MATRIX_ENTRIES
+    );
     let output = Command::new("ffprobe")
-        .args([
-            "-v",
-            "error",
-            "-show_entries",
-            "stream=index,codec_type,codec_name,width,height,avg_frame_rate,r_frame_rate\
-             :stream_tags=language,title\
-             :stream_disposition=default,attached_pic\
-             :format=duration,size,start_time",
-            "-of",
-            "json",
-        ])
+        .args(["-v", "error", "-show_entries", &entries, "-of", "json"])
         .args(location.input_arguments())
         .output()
         .context("failed to start ffprobe from PATH")?;
@@ -356,11 +354,17 @@ fn media_info_from_report(report: ProbeReport) -> MediaInfo {
                     .as_deref()
                     .and_then(parse_frame_rate)
                     .or_else(|| stream.r_frame_rate.as_deref().and_then(parse_frame_rate));
+                let rotation = spatial_api::display_matrix_rotation(&stream.side_data_list);
+                let (width, height) = spatial_api::displayed_video_dimensions(
+                    stream.width.unwrap_or(0),
+                    stream.height.unwrap_or(0),
+                    rotation,
+                );
                 video = Some(VideoStreamInfo {
                     stream_index: stream.index,
                     codec: stream.codec_name,
-                    width: stream.width.unwrap_or(0),
-                    height: stream.height.unwrap_or(0),
+                    width,
+                    height,
                     frame_rate,
                 });
                 continue;
@@ -453,6 +457,8 @@ struct ProbeStream {
     tags: ProbeTags,
     #[serde(default)]
     disposition: ProbeDisposition,
+    #[serde(default)]
+    side_data_list: Vec<serde_json::Value>,
 }
 
 #[derive(Deserialize, Default)]

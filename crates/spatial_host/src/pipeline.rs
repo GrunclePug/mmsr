@@ -8210,6 +8210,71 @@ label = "Example"
     }
 
     #[test]
+    fn warm_start_restores_display_matrix_video_dimensions() {
+        if !["ffmpeg", "ffprobe"].into_iter().all(|program| {
+            std::process::Command::new(program)
+                .arg("-version")
+                .output()
+                .is_ok_and(|output| output.status.success())
+        }) {
+            eprintln!("Skipping video probe test without ffmpeg and ffprobe");
+            return;
+        }
+        let scratch = tempfile::tempdir().unwrap();
+        let media = scratch.path().join("media");
+        let bundled = scratch.path().join("plugins");
+        let cache = scratch.path().join("cache");
+        let state = scratch.path().join("state");
+        std::fs::create_dir(&media).unwrap();
+        std::fs::create_dir(&bundled).unwrap();
+        let fixtures =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/video-rotation");
+        let request =
+            ProjectionRequest::new(10).with_roots(vec![media.to_string_lossy().into_owned()]);
+        let supervisor = Supervisor::start(&state, Some(&bundled), &[]).unwrap();
+        let mut catalog = Pipeline::new(
+            supervisor,
+            1,
+            cache.clone(),
+            request.clone(),
+            Identities::default(),
+        );
+        let origin = catalog.source_specs.values().next().unwrap().0.clone();
+        let mut expected = Vec::new();
+        for (name, size) in [
+            ("0", (320, 180)),
+            ("90", (180, 320)),
+            ("180", (320, 180)),
+            ("270", (180, 320)),
+            ("sei-90", (180, 320)),
+            ("sei-270", (180, 320)),
+            ("two-tracks", (180, 320)),
+        ] {
+            let filename = format!("video-{name}.mp4");
+            let path = media.join(&filename);
+            std::fs::copy(fixtures.join(&filename), &path).unwrap();
+            let source = core_builtin::source_item(&path, &BTreeSet::new()).unwrap();
+            expected.push((catalog.catalog.upsert(&origin, source), size));
+        }
+        drain_probe(&mut catalog);
+        let check_dimensions = |catalog: &Pipeline| {
+            for &(id, (width, height)) in &expected {
+                let item = catalog.catalog.item(id).unwrap();
+                let record = item.inspection_record();
+                assert_eq!((record.width, record.height), (Some(width), Some(height)));
+                assert_eq!(catalog.probed.get(&id), Some(&item.primary_rev));
+            }
+        };
+        check_dimensions(&catalog);
+        catalog.save_cache_sync(Instant::now());
+        drop(catalog);
+
+        let supervisor = Supervisor::start(&state, Some(&bundled), &[]).unwrap();
+        let warm = Pipeline::new(supervisor, 2, cache, request, Identities::default());
+        check_dimensions(&warm);
+    }
+
+    #[test]
     fn initial_scene_settles_while_a_file_probe_is_in_flight() {
         let scratch = tempfile::tempdir().unwrap();
         let video = scratch.path().join("clip.mp4");

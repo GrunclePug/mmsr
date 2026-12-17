@@ -1193,7 +1193,7 @@ pub(crate) fn apply_video_playback_frame(
     probes: Res<MediaProbes>,
     media_settings: Res<MediaSettings>,
     mut video_playback: ResMut<VideoPlaybackState>,
-    mut billboard_query: Query<(Entity, &mut MediaBillboard, Option<&VideoFrameTexture>)>,
+    mut billboard_query: Query<(Entity, &mut MediaBillboard, Option<&mut VideoFrameTexture>)>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut images: ResMut<Assets<Image>>,
     mut frame_uploads: ResMut<VideoFrameUploads>,
@@ -1227,12 +1227,20 @@ pub(crate) fn apply_video_playback_frame(
         ) else {
             continue;
         };
+        let at_target = video_playback.shows_frame_at(image_id, clock.time_seconds);
         let assets = &mut billboard.surface_assets;
-        let drawn_texture = assets.texture_handle.as_ref().filter(|surface_texture| {
-            frame_texture.is_some_and(|texture| texture.is(surface_texture, frame.side))
+        let drawn_texture = frame_texture.and_then(|frame_texture| {
+            let texture = assets.texture_handle.as_ref()?;
+            frame_texture
+                .is(texture, frame.side)
+                .then_some((texture, frame_texture))
         });
-        let texture = match drawn_texture {
-            Some(texture) => texture.clone(),
+        let (texture, refresh_geometry) = match drawn_texture {
+            Some((texture, mut frame_texture)) => {
+                let refresh =
+                    frame_texture.needs_geometry_refresh(clock.seek_generation, at_target);
+                (texture.clone(), refresh)
+            }
             None => {
                 let Some(material) = assets
                     .material_handle
@@ -1241,9 +1249,18 @@ pub(crate) fn apply_video_playback_frame(
                 else {
                     continue;
                 };
-                let (frame_texture, texture) = VideoFrameTexture::reserve(&images, frame.side);
+                let (frame_texture, texture) = VideoFrameTexture::reserve(
+                    &images,
+                    frame.side,
+                    at_target.then_some(clock.seek_generation),
+                );
                 material.base_color_texture = Some(texture.clone());
                 assets.texture_handle = Some(texture.clone());
+                // Playback frames already include their letterbox padding.
+                // A cropped poster's child transform would shrink them twice.
+                if let Some(surface) = assets.entity {
+                    commands.entity(surface).insert(Transform::IDENTITY);
+                }
                 commands.entity(entity).insert(frame_texture);
                 let frame_bytes = frame.side as usize * frame.side as usize * 4;
                 if let Some(loading) = loading.as_deref_mut() {
@@ -1255,9 +1272,18 @@ pub(crate) fn apply_video_playback_frame(
                     );
                 }
                 tiers.set_resident_hero_bytes(image_id, frame_bytes);
-                texture
+                (texture, true)
             }
         };
+        if refresh_geometry {
+            let probed_size = probe
+                .info()
+                .and_then(|info| info.video.as_ref())
+                .map(|video| UVec2::new(video.width, video.height));
+            billboard.source_size = frame
+                .video_picture_size(probed_size)
+                .or(billboard.source_size);
+        }
         frame_uploads.queue(&texture, frame);
     }
 }
@@ -1337,6 +1363,148 @@ mod tests {
         let mut state = VideoControlsState::default();
         state.start_clock(VIDEO, &path(), Some(10.0), 0.0).playing = true;
         state
+    }
+
+    #[test]
+    fn display_matrix_keeps_playback_picking_and_strip_on_the_picture() {
+        use crate::image_loading::BillboardSurfaceAssets;
+        use crate::media_decode::DecodedImage;
+        use crate::media_probe::receive_media_probes;
+        use crate::video_strip_layout::{place_strip_on_picture, STRIP_HEIGHT};
+        use std::time::{Duration, Instant};
+
+        if !["ffmpeg", "ffprobe"].into_iter().all(|program| {
+            std::process::Command::new(program)
+                .arg("-version")
+                .output()
+                .is_ok_and(|output| output.status.success())
+        }) {
+            eprintln!("Skipping video playback test without ffmpeg and ffprobe");
+            return;
+        }
+        bevy::tasks::AsyncComputeTaskPool::get_or_init(|| {
+            bevy::tasks::TaskPoolBuilder::new().num_threads(2).build()
+        });
+        let fixtures =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/video-rotation");
+        for (name, probed, first, after_seek) in [
+            ("0", true, (320, 180), None),
+            ("90", true, (180, 320), None),
+            ("180", true, (320, 180), None),
+            ("270", true, (180, 320), None),
+            ("sei-90", true, (180, 320), None),
+            ("sei-270", true, (180, 320), None),
+            ("two-tracks", true, (180, 320), None),
+            ("two-tracks", false, (72, 128), None),
+            ("seek", true, (640, 360), Some((96, 128))),
+        ] {
+            let path = fixtures.join(format!("video-{name}.mp4"));
+            let key: Arc<str> = path.to_str().unwrap().into();
+            let mut probes = MediaProbes::default();
+            let missing = fixtures.join("unreadable.mp4");
+            probes.request(&key, if probed { &path } else { &missing });
+            let duration = Some(if after_seek.is_some() { 4.0 } else { 1.0 });
+            let mut controls = VideoControlsState::default();
+            controls.start_clock(VIDEO, &key, duration, 0.0);
+            let mut playback = VideoPlaybackState::default();
+            playback.activate(VIDEO, path, 128);
+            let mut app = App::new();
+            app.insert_resource(probes)
+                .insert_resource(controls)
+                .insert_resource(playback)
+                .insert_resource(MediaSettings::in_memory())
+                .init_resource::<VideoFrameUploads>()
+                .init_resource::<BillboardTierStore>()
+                .init_resource::<Assets<Image>>()
+                .init_resource::<Assets<StandardMaterial>>()
+                .add_systems(
+                    Update,
+                    (receive_media_probes, apply_video_playback_frame).chain(),
+                );
+
+            let world = app.world_mut();
+            let material = world
+                .resource_mut::<Assets<StandardMaterial>>()
+                .add(StandardMaterial::default());
+            let poster_crop = Transform::from_scale(Vec3::new(1.0, 0.5625, 1.0));
+            let surface = world.spawn(poster_crop).id();
+            let billboard = world
+                .spawn(MediaBillboard {
+                    image_id: VIDEO,
+                    point_key: None,
+                    primary_rev: 0,
+                    settings_key: key.clone(),
+                    path: key,
+                    is_video: true,
+                    duration_seconds: duration,
+                    source_size: Some(UVec2::new(320, 180)),
+                    texture_side: 128,
+                    surface_assets: BillboardSurfaceAssets {
+                        entity: Some(surface),
+                        material_handle: Some(material),
+                        texture_handle: None,
+                    },
+                })
+                .id();
+
+            for (generation, (width, height)) in
+                std::iter::once(first).chain(after_seek).enumerate()
+            {
+                if generation == 1 {
+                    app.world_mut()
+                        .resource_mut::<VideoControlsState>()
+                        .seek_by(VIDEO, 2.2);
+                }
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while app
+                    .world()
+                    .get::<VideoFrameTexture>(billboard)
+                    .is_none_or(|texture| {
+                        texture.geometry_seek_generation != Some(generation as u64)
+                    })
+                {
+                    app.update();
+                    assert!(Instant::now() < deadline, "no playback frame for {name}");
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                let world = app.world();
+                assert_eq!(world.get::<Transform>(surface), Some(&Transform::IDENTITY));
+                let billboard = world.get::<MediaBillboard>(billboard).unwrap();
+                assert_eq!(
+                    billboard.source_size,
+                    Some(UVec2::new(width, height)),
+                    "{name}"
+                );
+
+                let texture = billboard.surface_assets.texture_handle.as_ref().unwrap();
+                let (pixels, side) = world
+                    .resource::<VideoFrameUploads>()
+                    .queued_pixels(texture)
+                    .unwrap();
+                let visible = DecodedImage::video_letterboxed(side, pixels.to_vec())
+                    .atlas_content
+                    .expect("a fixture frame has visible pixels");
+                let picture_extents = visible.size().as_vec2() / side as f32;
+                let half_extents = billboard.content_half_extents(2.0);
+                assert_eq!(half_extents, picture_extents, "playback frame for {name}");
+                let hit = |x, y| {
+                    ray_rect_hit(
+                        Vec3::new(x, y, 1.0),
+                        Vec3::NEG_Z,
+                        &GlobalTransform::IDENTITY,
+                        half_extents,
+                    )
+                    .is_some()
+                };
+                assert_eq!(hit(0.8, 0.0), width > height);
+                assert_eq!(hit(0.0, 0.8), height > width);
+                let strip = place_strip_on_picture(&Transform::IDENTITY, half_extents);
+                let strip_bottom =
+                    strip.transform.translation.y - STRIP_HEIGHT * 0.5 * strip.transform.scale.y;
+                assert!((strip_bottom + picture_extents.y).abs() < 1e-4);
+                assert!(strip.width * strip.transform.scale.x <= 2.0 * picture_extents.x + 1e-4);
+            }
+        }
     }
 
     #[test]

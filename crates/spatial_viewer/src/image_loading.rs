@@ -333,8 +333,7 @@ impl MediaBillboard {
     /// square with transparent padding, so a landscape picture leaves empty
     /// bands above and below it; an unknown size fills the square.
     ///
-    /// For rotated videos, the catalog dimensions can differ from the
-    /// displayed picture. See [issue #28](https://github.com/poipoi300/Mixed-Media-Spatial-Renderer/issues/28).
+    /// Videos use the dimensions of the displayed frame or poster.
     pub fn content_half_extents(&self, world_size: f32) -> Vec2 {
         content_half_extents(self.source_size, world_size)
     }
@@ -1018,9 +1017,9 @@ pub struct ImageLoadingState {
     next_stage_gen: u64,
     catalog_gen: u64,
     loaded: HashMap<usize, LoadedBillboardRecord>,
-    /// Resident billboards whose attached GPU texture came from a fallback or
-    /// preserved prior surface whose `source_size` intentionally differs from
-    /// `record.point.source_size` until a real replacement upload lands.
+    /// Residents whose bounds come from the displayed video, a fallback
+    /// card, or a preserved prior surface. Catalog patches leave those
+    /// bounds in place until the surface is replaced.
     preserved_surface_sizes: HashSet<usize>,
     failed: HashMap<usize, BillboardVisual>,
     completed: CompletedWork<ImageLoadResult>,
@@ -1118,6 +1117,7 @@ struct PendingReadyHero {
     texture_limit: u32,
     uploaded_surface: Option<UploadedBillboardSurface>,
     used_fallback: bool,
+    video_source_size: Option<UVec2>,
     into_free_room: bool,
     /// Residents reserved for displacement on commit so cancelling a staged
     /// Hero never evicts live billboards prematurely.
@@ -1770,8 +1770,7 @@ impl ImageLoadingState {
 
     /// Syncs a resident [`MediaBillboard`]'s metadata from `point`, preserving
     /// `billboard.source_size` while a visual reload is pending or when the
-    /// attached texture came from a fallback/preserved surface whose aspect
-    /// differs from `point.source_size`.
+    /// attached surface has its own dimensions.
     pub(crate) fn sync_resident_billboard_metadata(
         &self,
         billboard: &mut MediaBillboard,
@@ -1814,6 +1813,7 @@ impl ImageLoadingState {
             }
         }
         record.resident_bytes = bytes;
+        self.preserved_surface_sizes.insert(image_id);
         self.coverage_revision += 1;
     }
 
@@ -4448,6 +4448,7 @@ pub fn receive_image_loads(
                         texture_limit: completed.texture_limit,
                         uploaded_surface: completed.uploaded_surface,
                         used_fallback: completed.used_fallback,
+                        video_source_size: decoded.video_source_size,
                         into_free_room,
                         reserved_victims,
                         pending_frames: 0,
@@ -4709,6 +4710,16 @@ fn commit_pending_ready_hero(
         .pending_ready
         .remove(&image_id)
         .expect("verified pending_ready entry above");
+    let source_size = if pending.used_fallback {
+        Some(UVec2::splat(pending.texture_side))
+    } else {
+        pending.video_source_size.or(pending.point.source_size)
+    };
+    if pending.used_fallback || pending.video_source_size.is_some() {
+        state.preserved_surface_sizes.insert(image_id);
+    } else {
+        state.preserved_surface_sizes.remove(&image_id);
+    }
 
     // Recompute score dimming at commit time so toggling scores while the Hero
     // was awaiting GPU readiness never leaves the committed material stuck with
@@ -4776,7 +4787,8 @@ fn commit_pending_ready_hero(
         };
         old_assets.remove(images, materials);
         if let Ok(mut billboard) = billboard_query.get_mut(entity) {
-            billboard.update_media(&pending.point);
+            billboard.update_identity_metadata(&pending.point);
+            billboard.source_size = source_size;
             billboard.texture_side = pending.texture_side;
             billboard.surface_assets = surface_assets.clone();
         }
@@ -4793,7 +4805,6 @@ fn commit_pending_ready_hero(
         let record_differs = record.visual != record.point.visual();
         state.failed.remove(&image_id);
         let still_revised = record_differs && !state.failed.contains_key(&image_id);
-        state.preserved_surface_sizes.remove(&image_id);
         if let Some(tiers) = tiers {
             tiers.set_resident_hero(image_id, true, Some(pending.resident_bytes));
             tiers.set_revised_hero(image_id, still_revised);
@@ -4836,11 +4847,6 @@ fn commit_pending_ready_hero(
         billboard_world_size,
         pending.uploaded_surface,
     );
-    let source_size = if pending.used_fallback {
-        Some(UVec2::splat(pending.texture_side))
-    } else {
-        pending.point.source_size
-    };
     commands.entity(entity).insert(MediaBillboard {
         image_id: pending.point.image_id,
         point_key: pending.point.point_key.clone(),
@@ -4866,11 +4872,6 @@ fn commit_pending_ready_hero(
         if pending.into_free_room {
             state.cache_churn.reloads_into_free_room += 1;
         }
-    }
-    if pending.used_fallback {
-        state.preserved_surface_sizes.insert(image_id);
-    } else {
-        state.preserved_surface_sizes.remove(&image_id);
     }
     state.coverage_revision += 1;
     if let Some(tiers) = tiers {
@@ -5709,7 +5710,8 @@ fn decode_and_encode_billboard(
                 cache.put(key, stamp, tile);
             }
         }
-        let encoded = encode_billboard_surface(&frame, texture_format);
+        let mut encoded = encode_billboard_surface(&frame, texture_format);
+        encoded.video_source_size = frame.video_picture_size(point.source_size);
         let mid_source = want_mid_source.then_some(MidPiggybackSource::VideoFrame {
             frame,
             source_size: point.source_size,
@@ -5726,7 +5728,9 @@ fn decode_and_encode_billboard(
             if cancel.is_cancelled() {
                 return (Err("Decode cancelled".to_owned()), false, None, None);
             }
-            let (encoded, base_tile, mid_source) =
+            let video_source_size = (point.is_video && point.status == PointStatus::Ready)
+                .then(|| UVec2::new(source.width(), source.height()));
+            let (mut encoded, base_tile, mid_source) =
                 match encode_still_billboard_surface_with_piggybacks(
                     source,
                     texture_limit,
@@ -5745,6 +5749,7 @@ fn decode_and_encode_billboard(
                     Ok((encoded, base_tile, None, None)) => (encoded, base_tile, None),
                     Err(error) => return (Err(error.to_string()), false, None, None),
                 };
+            encoded.video_source_size = video_source_size;
             if cancel.is_cancelled() {
                 return (Err("Decode cancelled".to_owned()), false, None, None);
             }
@@ -6834,6 +6839,7 @@ impl ImageLoadingState {
             Err("Decode cancelled".to_owned())
         } else {
             Ok(DecodedBillboardImage {
+                video_source_size: None,
                 side: decoded_side,
                 surface: None,
                 encode_tally: SurfaceEncodeTally::default(),
@@ -8829,6 +8835,7 @@ mod tests {
             encode_tally: SurfaceEncodeTally::default(),
             encode_tally_counted: false,
             result: Ok(DecodedBillboardImage {
+                video_source_size: None,
                 side,
                 surface: Some(surface),
                 encode_tally: SurfaceEncodeTally::default(),
@@ -9714,6 +9721,7 @@ mod tests {
             encode_tally: SurfaceEncodeTally::default(),
             encode_tally_counted: false,
             result: Ok(DecodedBillboardImage {
+                video_source_size: None,
                 side,
                 surface: Some(fallback_surface),
                 encode_tally: SurfaceEncodeTally::default(),
@@ -9779,6 +9787,7 @@ mod tests {
                 encode_tally: SurfaceEncodeTally::default(),
                 encode_tally_counted: false,
                 result: Ok(DecodedBillboardImage {
+                    video_source_size: None,
                     side: 512,
                     surface: Some(crate::media_decode::BillboardSurface {
                         x: 0,
@@ -9842,6 +9851,7 @@ mod tests {
                 encode_tally: SurfaceEncodeTally::default(),
                 encode_tally_counted: false,
                 result: Ok(DecodedBillboardImage {
+                    video_source_size: None,
                     side,
                     surface: Some(crate::media_decode::BillboardSurface {
                         x: 0,
@@ -10600,6 +10610,7 @@ mod tests {
             encode_tally: SurfaceEncodeTally::default(),
             encode_tally_counted: false,
             result: Ok(DecodedBillboardImage {
+                video_source_size: None,
                 side,
                 surface: Some(surface),
                 encode_tally: SurfaceEncodeTally::default(),
@@ -10698,6 +10709,60 @@ mod tests {
             (receive_image_loads, commit_ready_hero_billboards).chain(),
         );
         app
+    }
+
+    #[test]
+    fn video_poster_commit_keeps_picture_dimensions_through_catalog_updates() {
+        let dir = crate::ffmpeg_pipe::test_support::TempDirGuard::new("spatial_video_poster");
+        let mut point = test_point(1, Vec3::NEG_Z * 5.0);
+        point.is_video = true;
+        point.path = "clip.mp4".into();
+        point.source_size = Some(UVec2::new(320, 180));
+        let mut app = deferred_readiness_test_app(vec![point.clone()], 64 * 1024 * 1024);
+        bevy::tasks::AsyncComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default);
+
+        let mut entity = None;
+        for (revision, size) in [(1, UVec2::new(180, 320)), (2, UVec2::new(240, 320))] {
+            let poster = dir.path().join(format!("poster-{revision}.png"));
+            image::RgbaImage::from_pixel(size.x, size.y, image::Rgba([20, 180, 90, 255]))
+                .save(&poster)
+                .unwrap();
+            let previous = point.clone();
+            point.media_rev = revision;
+            point.display_face_path = Some(poster.to_str().unwrap().into());
+            let world = app.world_mut();
+            let mut loading = world.resource_mut::<ImageLoadingState>();
+            assert!(loading.patch_point_metadata(&previous, &point).is_none());
+            loading.pending.remove(point.image_id);
+            start_image_load_with_base(&mut loading, point.clone(), 128, None, vec![], None, None);
+
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let stage = loop {
+                app.update();
+                let loading = app.world().resource::<ImageLoadingState>();
+                if let Some(stage) = loading.pending_ready_stage_gen(point.image_id) {
+                    break stage;
+                }
+                assert!(std::time::Instant::now() < deadline, "poster did not stage");
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            };
+            app.world_mut()
+                .resource_mut::<HeroSurfaceReadinessBridge>()
+                .push_ready_ack_for_test(point.image_id, stage);
+            app.update();
+
+            point.duration_seconds = Some(revision as f32);
+            app.world_mut()
+                .resource_scope(|world, loading: Mut<ImageLoadingState>| {
+                    let resident = loading.loaded[&point.image_id].entity;
+                    assert_eq!(*entity.get_or_insert(resident), resident);
+                    let mut billboard = world.get_mut::<MediaBillboard>(resident).unwrap();
+                    assert_eq!(billboard.source_size, Some(size));
+                    loading.sync_resident_billboard_metadata(&mut billboard, &point);
+                    assert_eq!(billboard.source_size, Some(size));
+                    assert_eq!(billboard.duration_seconds, point.duration_seconds);
+                });
+        }
     }
 
     #[test]
@@ -12420,6 +12485,7 @@ mod tests {
                                                 encode_tally: SurfaceEncodeTally::default(),
                                                 encode_tally_counted: false,
                                                 result: Ok(DecodedBillboardImage {
+                                                    video_source_size: None,
                                                     side: 64,
                                                     surface: None,
                                                     encode_tally: SurfaceEncodeTally::default(),

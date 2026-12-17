@@ -135,6 +135,19 @@ impl DecodedImage {
             video_letterboxed: true,
         }
     }
+
+    /// Picture size of a padded still or the first frame on a playback surface.
+    pub fn video_picture_size(&self, source_size: Option<UVec2>) -> Option<UVec2> {
+        let visible = if self.video_letterboxed {
+            self.atlas_content
+        } else {
+            detect_opaque_letterbox_rect(&self.rgba, self.side)
+        };
+        source_size
+            .filter(|s| s.x > 0 && s.y > 0)
+            .and_then(|size| video_letterbox_geometry(self, size, visible).map(|(_, size)| size))
+            .or_else(|| visible.map(|rect| rect.size()))
+    }
 }
 
 /// Computes the exact unpadded content rectangle produced by FFmpeg's
@@ -172,30 +185,34 @@ fn rect_contains(outer: URect, inner: URect) -> bool {
         && outer.max.y >= inner.max.y
 }
 
-/// Resolves the Base/Mid atlas content rectangle for a [`DecodedImage`]:
-/// for FFmpeg-letterboxed video stills with known `source_size`, uses the exact
-/// scale-and-pad geometry (immune to source transparency), automatically
-/// checking swapped dimensions when FFmpeg applied 90/270-degree display
-/// rotation metadata before padding, and never clipping any opaque pixel.
-fn atlas_content_rect(decoded: &DecodedImage, source_size: Option<UVec2>) -> URect {
-    if decoded.video_letterboxed {
-        if let Some(src) = source_size.filter(|s| s.x > 0 && s.y > 0) {
-            let geom = letterbox_content_rect(src, decoded.side).unwrap_or(decoded.content);
-            if let Some(opaque) = decoded.atlas_content {
-                if rect_contains(geom, opaque) {
-                    return geom;
-                }
-                let rotated = letterbox_content_rect(UVec2::new(src.y, src.x), decoded.side)
-                    .unwrap_or(decoded.content);
-                if rect_contains(rotated, opaque) {
-                    return rotated;
-                }
-                return decoded.content;
-            }
-            return geom;
+/// Pick the scale-and-pad rectangle that contains the picture. A stale
+/// catalog may still supply coded dimensions for a quarter-turn video.
+fn video_letterbox_geometry(
+    decoded: &DecodedImage,
+    size: UVec2,
+    visible: Option<URect>,
+) -> Option<(URect, UVec2)> {
+    [size, UVec2::new(size.y, size.x)]
+        .into_iter()
+        .find_map(|size| {
+            let crop = letterbox_content_rect(size, decoded.side).unwrap_or(decoded.content);
+            visible
+                .is_none_or(|visible| rect_contains(crop, visible))
+                .then_some((crop, size))
+        })
+}
+
+/// The crop and the dimensions used to draw that same crop in Base/Mid.
+fn atlas_content_geometry(decoded: &DecodedImage, source_size: Option<UVec2>) -> (URect, UVec2) {
+    let crop = decoded.atlas_content.unwrap_or(decoded.content);
+    match source_size.filter(|s| s.x > 0 && s.y > 0) {
+        Some(size) if decoded.video_letterboxed => {
+            video_letterbox_geometry(decoded, size, decoded.atlas_content)
+                .unwrap_or((decoded.content, decoded.content.size()))
         }
+        Some(size) => (crop, size),
+        None => (crop, crop.size()),
     }
-    decoded.atlas_content.unwrap_or(decoded.content)
 }
 
 /// Fallback full-frame scan of an FFmpeg `letterbox_filter` RGBA square for the
@@ -593,6 +610,8 @@ pub struct DecodedBillboardImage {
     /// `None` only for a degenerate decode with no image pixels at all.
     pub surface: Option<BillboardSurface>,
     pub encode_tally: SurfaceEncodeTally,
+    /// Displayed size of the video still or poster on this surface.
+    pub video_source_size: Option<UVec2>,
 }
 
 /// Per-image record of how alpha classification decided to encode a surface.
@@ -1031,9 +1050,10 @@ pub fn video_stream_arguments(
     .map(OsString::from)
     .into();
     arguments.extend(source.location.input_arguments());
-    if let Some(stream_index) = source.video_stream_index {
-        arguments.extend(["-map".into(), format!("0:{stream_index}").into()]);
-    }
+    let video_map = source
+        .video_stream_index
+        .map_or_else(|| "0:V:0".to_owned(), |index| format!("0:{index}"));
+    arguments.extend(["-map".into(), video_map.into()]);
     // Resampling to the playback rate before anything else means frames the
     // playback rate drops are never drawn on or scaled.
     let mut filters = vec![format!("fps={}", timing.fps())];
@@ -1222,7 +1242,7 @@ fn decode_rgba_video_frame(
     command
         .arg("-i")
         .arg(path)
-        .args(["-frames:v", "1", "-vf", filter])
+        .args(["-map", "0:V:0", "-frames:v", "1", "-vf", filter])
         .args(["-an", "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"]);
 
     let output = run_command_bounded(command, frame_size, deadline).map_err(|error| {
@@ -1343,6 +1363,7 @@ pub fn encode_billboard_surface(
             side,
             surface: None,
             encode_tally,
+            video_source_size: None,
         };
     }
 
@@ -1423,6 +1444,7 @@ pub fn encode_billboard_surface(
             format,
         }),
         encode_tally,
+        video_source_size: None,
     }
 }
 
@@ -2058,6 +2080,7 @@ fn encode_still_rgb_to_bc7_with_piggybacks(
                 format: BillboardTextureFormat::Bc7,
             }),
             encode_tally,
+            video_source_size: None,
         },
         base_tile,
         captured_mid,
@@ -2273,6 +2296,7 @@ fn encode_still_rgba_with_piggybacks(
                 format,
             }),
             encode_tally,
+            video_source_size: None,
         },
         base_tile,
         captured_mid,
@@ -2412,15 +2436,12 @@ pub fn encode_base_tile_from_decoded(
     source_size: Option<UVec2>,
     use_bc1: bool,
 ) -> Option<EncodedBaseTile> {
-    let content = atlas_content_rect(decoded, source_size);
+    let (content, true_size) = atlas_content_geometry(decoded, source_size);
     if content.is_empty() {
         return None;
     }
     let width = content.width();
     let height = content.height();
-    let true_size = source_size
-        .filter(|s| s.x > 0 && s.y > 0)
-        .unwrap_or(UVec2::new(width, height));
     if content.min == UVec2::ZERO && width == decoded.side && height == decoded.side {
         return Some(encode_base_tile_from_rgba(
             &decoded.rgba,
@@ -2785,15 +2806,12 @@ pub fn encode_mid_and_optional_base_tile_from_decoded_cancellable(
     if is_cancelled() {
         return (None, None);
     }
-    let content = atlas_content_rect(decoded, source_size);
+    let (content, true_size) = atlas_content_geometry(decoded, source_size);
     if content.is_empty() {
         return (None, None);
     }
     let width = content.width();
     let height = content.height();
-    let true_size = source_size
-        .filter(|s| s.x > 0 && s.y > 0)
-        .unwrap_or(UVec2::new(width, height));
     if content.min == UVec2::ZERO && width == decoded.side && height == decoded.side {
         // Decoded video frames may already have been pre-scaled (up or down) by
         // FFmpeg before reaching us, so original source opacity and pre-scale
@@ -5205,12 +5223,12 @@ mod tests {
         let sq_decoded = DecodedImage::video_letterboxed(sq, sq_rgba);
         // With known square `source_size`, `atlas_content_rect` returns full 64x64.
         assert_eq!(
-            atlas_content_rect(&sq_decoded, Some(UVec2::new(64, 64))),
+            atlas_content_geometry(&sq_decoded, Some(UVec2::new(64, 64))).0,
             URect::new(0, 0, sq, sq)
         );
         // Even with unknown `source_size`, full-frame scan captures [4..60), NOT [22..42)!
         assert_eq!(
-            atlas_content_rect(&sq_decoded, None),
+            atlas_content_geometry(&sq_decoded, None).0,
             URect::new(4, 0, 60, sq)
         );
         let sq_mid = encode_mid_tile_from_decoded(&sq_decoded, Some(UVec2::new(64, 64)), false)
@@ -5238,10 +5256,21 @@ mod tests {
         }
         let rot_decoded = DecodedImage::video_letterboxed(side, rot_rgba);
         assert_eq!(
-            atlas_content_rect(&rot_decoded, Some(UVec2::new(640, 360))),
-            URect::new(bar_h, 0, side - bar_h, side),
+            atlas_content_geometry(&rot_decoded, Some(UVec2::new(640, 360))),
+            (URect::new(bar_h, 0, side - bar_h, side), UVec2::new(360, 640)),
             "90-degree rotated 640x360 video must crop left/right side bars, never top/bottom content"
         );
+        let coded_size = Some(UVec2::new(640, 360));
+        let displayed_size = UVec2::new(360, 640);
+        assert_eq!(
+            rot_decoded.video_picture_size(coded_size),
+            Some(displayed_size)
+        );
+        let base = encode_base_tile_from_decoded(&rot_decoded, coded_size, false).unwrap();
+        let mid = encode_mid_tile_from_decoded(&rot_decoded, coded_size, false).unwrap();
+        assert_eq!(base.source_size, displayed_size);
+        assert_eq!(mid.source_size, displayed_size);
+        assert!(!base.has_alpha && !mid.has_alpha);
     }
 
     #[test]

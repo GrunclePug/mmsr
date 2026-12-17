@@ -2285,8 +2285,8 @@ fn axis_screen_mapping(
 /// and every selected placeable: spawns quads for newly selected or freshly
 /// (re)loaded billboards, drops them on deselection, and forgets entries
 /// whose quad died with an evicted billboard so a later reload gets its
-/// highlight back. A placeable's highlight follows its bounds as they
-/// change (a resized window).
+/// highlight back. A highlight follows changes to the picture or placeable
+/// bounds.
 #[allow(clippy::too_many_arguments)]
 pub fn sync_selection_highlights(
     mut commands: Commands,
@@ -2334,22 +2334,28 @@ pub fn sync_selection_highlights(
         return;
     }
     for (entity, billboard) in &billboards {
-        if !selection.selected.contains(&billboard.image_id)
-            || highlights.by_image_id.contains_key(&billboard.image_id)
-        {
+        if !selection.selected.contains(&billboard.image_id) {
             continue;
         }
-        let (mesh, material) = highlights.shared_assets(&mut meshes, &mut materials);
         // Rims the picture, not the letterboxed square: the see-through
         // padding is not part of what was selected.
         let size = billboard.content_half_extents(billboard_size.0) * 2.0
             + Vec2::splat(billboard_size.0 * HIGHLIGHT_RIM_FRACTION);
+        let pose =
+            Transform::from_xyz(0.0, 0.0, -billboard_size.0 * HIGHLIGHT_BEHIND_OFFSET_FACTOR)
+                .with_scale(size.extend(1.0));
+        if let Some(&highlight) = highlights.by_image_id.get(&billboard.image_id) {
+            if let Ok(mut transform) = highlight_transforms.get_mut(highlight) {
+                transform.set_if_neq(pose);
+            }
+            continue;
+        }
+        let (mesh, material) = highlights.shared_assets(&mut meshes, &mut materials);
         let highlight = commands
             .spawn((
                 Mesh3d(mesh),
                 MeshMaterial3d(material),
-                Transform::from_xyz(0.0, 0.0, -billboard_size.0 * HIGHLIGHT_BEHIND_OFFSET_FACTOR)
-                    .with_scale(size.extend(1.0)),
+                pose,
                 SelectionHighlight,
                 ChildOf(entity),
                 Name::new("selection highlight"),

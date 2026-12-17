@@ -17,7 +17,9 @@ use spatial_plugin_protocol::{
 use crate::catalog::Origin;
 use crate::pipeline::SourceKey;
 
-const VERSION: u32 = 1;
+/// Cache format version: v2 stores displayed (rotation-adjusted) video
+/// dimensions in probe facets so pre-fix v1 caches are cleanly re-probed.
+const VERSION: u32 = 2;
 const SAVE_INTERVAL: Duration = Duration::from_secs(30);
 const MAX_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_CACHE_FILES: usize = 16;
@@ -212,10 +214,12 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_or_newer_catalogs_are_ignored() {
+    fn corrupt_or_incompatible_catalogs_are_ignored() {
         let folder = tempfile::tempdir().unwrap();
         let cache = WarmCache::new(folder.path(), &[]);
         fs::write(&cache.path, b"invalid json").unwrap();
+        assert!(cache.load().is_none());
+        write_envelope(&cache.path, &empty_envelope(1), MAX_CACHE_FILES).unwrap();
         assert!(cache.load().is_none());
         write_envelope(&cache.path, &empty_envelope(VERSION + 1), MAX_CACHE_FILES).unwrap();
         assert!(cache.load().is_none());

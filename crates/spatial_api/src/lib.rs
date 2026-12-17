@@ -20,6 +20,12 @@ pub mod discovery;
 pub use discovery::*;
 mod plugins;
 mod theme;
+mod video_dimensions;
+
+pub use video_dimensions::{
+    display_matrix_rotation, displayed_video_dimensions, ffprobe_stream_displayed_dimensions,
+    FFPROBE_DISPLAY_MATRIX_ENTRIES,
+};
 
 pub use controls::{
     first_section_error, structural_revision, ButtonVariant, ControlOption, ControlPanel,
