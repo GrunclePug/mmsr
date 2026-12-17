@@ -4,16 +4,134 @@
 
 use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
 use bevy::prelude::*;
-use bevy::ui::RelativeCursorPosition;
+use bevy::ui::{RelativeCursorPosition, UiGlobalTransform};
 use bevy::window::PrimaryWindow;
 
-use crate::{PauseMenuState, UiInputCapture};
+use crate::choice_control::logical_rect;
+use crate::hud_style::Chassis;
+use crate::menu_style::MenuScrim;
+use crate::{PauseMenuState, UiInputCapture, ViewerUiPanel};
 
 pub(crate) const WHEEL_LINE_PIXELS: f32 = 28.0;
 
 /// The top-right pill column, kept above the axis gizmo.
 #[derive(Component)]
 pub struct HudRightColumn;
+
+#[derive(Component, Clone, Copy)]
+pub(crate) enum RightColumnScrollBar {
+    Track,
+    Thumb,
+}
+
+/// A top HUD pill that can be partially covered by the centered pause menu.
+#[derive(Component)]
+pub(crate) struct PauseOccludedPill;
+
+pub(crate) fn spawn_right_column_scroll_bar(parent: &mut ChildSpawnerCommands) {
+    const WIDTH: f32 = 4.0;
+    parent
+        .spawn((
+            Node {
+                display: Display::None,
+                position_type: PositionType::Absolute,
+                top: Val::Px(HUD_INSET),
+                right: Val::Px((HUD_INSET - WIDTH) * 0.5),
+                width: Val::Px(WIDTH),
+                ..default()
+            },
+            Chassis::well().with_radius(WIDTH * 0.5),
+            RightColumnScrollBar::Track,
+        ))
+        .with_child((
+            Node {
+                position_type: PositionType::Absolute,
+                width: Val::Percent(100.0),
+                ..default()
+            },
+            Chassis::raised().with_radius(WIDTH * 0.5),
+            RightColumnScrollBar::Thumb,
+        ));
+}
+
+/// Fit a passive indicator in the gutter using the last measured content and
+/// the scroll offset requested for the layout about to run.
+pub(crate) fn sync_right_column_scroll_bar(
+    column: Query<(&Node, &ComputedNode, &ScrollPosition), With<HudRightColumn>>,
+    mut bars: Query<(&RightColumnScrollBar, &mut Node), Without<HudRightColumn>>,
+) {
+    let Ok((column, computed, scroll)) = column.single() else {
+        return;
+    };
+    let scale = computed.inverse_scale_factor();
+    let view = computed.size().y * scale;
+    let full = computed.content_size().y * scale;
+    let overflow = full - view;
+    let shown = view > 0.0 && overflow > 0.5;
+    for (part, mut node) in &mut bars {
+        match part {
+            RightColumnScrollBar::Track => {
+                let display = crate::display_if(shown);
+                if node.display != display || node.height != column.max_height {
+                    node.display = display;
+                    node.height = column.max_height;
+                }
+            }
+            RightColumnScrollBar::Thumb if shown => {
+                let top = Val::Percent(100.0 * scroll.y.clamp(0.0, overflow) / full);
+                let height = Val::Percent(100.0 * view / full);
+                if node.top != top || node.height != height {
+                    node.top = top;
+                    node.height = height;
+                }
+            }
+            RightColumnScrollBar::Thumb => {}
+        }
+    }
+}
+
+/// Keep the whole pill out of sight when the menu would cut through it. Keep
+/// its layout slot so pausing never moves the other pills or plugin panels.
+pub(crate) fn hide_pause_occluded_pills(
+    panels: Query<(&ViewerUiPanel, &Node, &Children), With<MenuScrim>>,
+    chassis: Query<(&ComputedNode, &UiGlobalTransform), With<Chassis>>,
+    column: Query<(Entity, &ComputedNode, &UiGlobalTransform), With<HudRightColumn>>,
+    mut pills: Query<
+        (&ChildOf, &ComputedNode, &UiGlobalTransform, &mut Visibility),
+        With<PauseOccludedPill>,
+    >,
+) {
+    let menu = panels
+        .iter()
+        .find(|(kind, node, _)| {
+            matches!(kind, ViewerUiPanel::PauseOverlay) && node.display != Display::None
+        })
+        .and_then(|(_, _, children)| {
+            children.iter().find_map(|child| {
+                let (node, transform) = chassis.get(child).ok()?;
+                (!node.is_empty()).then(|| logical_rect(node, transform))
+            })
+        });
+    let column = column
+        .single()
+        .ok()
+        .map(|(entity, node, transform)| (entity, logical_rect(node, transform)));
+
+    for (parent, node, transform, mut visibility) in &mut pills {
+        let hidden = menu.is_some_and(|menu| {
+            let mut bounds = logical_rect(node, transform);
+            if let Some((_, viewport)) = column.filter(|(column, _)| parent.parent() == *column) {
+                bounds = bounds.intersect(viewport);
+            }
+            !bounds.intersect(menu).is_empty()
+        });
+        visibility.set_if_neq(if hidden {
+            Visibility::Hidden
+        } else {
+            Visibility::Inherited
+        });
+    }
+}
 
 /// The widest the HUD frame gets, as width over height. On a wider window the
 /// frame is centered with the extra width left empty; on a narrower one it
@@ -208,6 +326,60 @@ mod tests {
             y: -lines,
             window: Entity::PLACEHOLDER,
         });
+    }
+
+    #[test]
+    fn scroll_indicator_tracks_content_growth_scrolling_and_collapse() {
+        let (mut app, column) = column_app(true);
+        app.add_systems(PostUpdate, sync_right_column_scroll_bar);
+        app.world_mut()
+            .commands()
+            .spawn(Node::default())
+            .with_children(spawn_right_column_scroll_bar);
+        app.world_mut().flush();
+        let mut bar = app.world_mut().query::<(&RightColumnScrollBar, &Node)>();
+        let mut geometry = |app: &App| {
+            let mut parts = bar.iter(app.world());
+            let track = parts
+                .find_map(|(part, node)| {
+                    matches!(part, RightColumnScrollBar::Track).then_some(node)
+                })
+                .unwrap();
+            let thumb = bar
+                .iter(app.world())
+                .find_map(|(part, node)| {
+                    matches!(part, RightColumnScrollBar::Thumb).then_some(node)
+                })
+                .unwrap();
+            (track.display, track.height, thumb.top, thumb.height)
+        };
+        let set_height = |app: &mut App, height| {
+            app.world_mut()
+                .get_mut::<ComputedNode>(column)
+                .unwrap()
+                .content_size
+                .y = height;
+            app.update();
+        };
+
+        set_height(&mut app, 350.0);
+        assert_eq!(geometry(&app).0, Display::None);
+        set_height(&mut app, 700.0);
+        assert_eq!(
+            geometry(&app),
+            (
+                Display::Flex,
+                Val::Px(350.0),
+                Val::Percent(0.0),
+                Val::Percent(50.0)
+            )
+        );
+        wheel_down(&mut app, 100.0);
+        app.update();
+        assert_eq!(geometry(&app).2, Val::Percent(50.0));
+        set_height(&mut app, 350.0);
+        assert_eq!(geometry(&app).0, Display::None);
+        assert_eq!(app.world().get::<ScrollPosition>(column).unwrap().y, 0.0);
     }
 
     /// An expanded pill at the smallest window scrolls inside a column that

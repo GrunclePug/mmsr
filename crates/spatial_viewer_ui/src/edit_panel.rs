@@ -48,6 +48,7 @@ pub(crate) fn spawn_edit_pill(parent: &mut ChildSpawnerCommands) {
             Chassis::panel().with_chamfer(None).with_glow(false),
             chassis_drop_shadow(),
             ViewerUiPanel::EditPill,
+            crate::hud_frame::PauseOccludedPill,
             Interaction::default(),
             FocusPolicy::Block,
         ))

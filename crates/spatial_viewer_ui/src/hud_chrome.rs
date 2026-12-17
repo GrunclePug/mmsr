@@ -38,6 +38,7 @@ impl Plugin for HudFramePlugin {
                     sync_menu_layout
                         .before(UiSystems::Stack)
                         .before(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate),
+                    crate::hud_frame::sync_right_column_scroll_bar,
                     fit_dock,
                     fit_hud_messages,
                     (sync_caps, fit_drawers).chain(),
@@ -53,6 +54,9 @@ impl Plugin for HudFramePlugin {
             .add_systems(
                 PostUpdate,
                 (
+                    crate::hud_frame::hide_pause_occluded_pills
+                        .after(UiSystems::Layout)
+                        .before(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate),
                     crate::text_field_view::sync_text_field_views
                         .in_set(HudLayoutSystems)
                         .before(UiSystems::Prepare),

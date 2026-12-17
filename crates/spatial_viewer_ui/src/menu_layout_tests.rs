@@ -113,6 +113,24 @@ const SCREENS: &[Screen] = &[
 /// An app that lays out UI for a window of `size`, with the viewer's
 /// fonts and HUD styling but no renderer.
 pub(super) fn layout_app(size: UVec2) -> App {
+    let mut app = layout_fixture();
+    app.world_mut().spawn((Camera2d, layout_camera(size)));
+    app.world_mut()
+        .commands()
+        .spawn(Node {
+            width: Val::Percent(100.0),
+            height: Val::Percent(100.0),
+            ..default()
+        })
+        .with_children(|root| {
+            spawn_pause_overlay(root);
+            spawn_start_overlay(root);
+        });
+    app.world_mut().flush();
+    app
+}
+
+fn layout_fixture() -> App {
     let mut app = App::new();
     app.add_plugins((
         MinimalPlugins,
@@ -137,36 +155,82 @@ pub(super) fn layout_app(size: UVec2) -> App {
         MenuStylePlugin,
     ))
     .init_resource::<PauseMenuState>();
-    app.world_mut().spawn((
-        Camera2d,
-        Camera {
-            computed: ComputedCameraValues {
-                target_info: Some(RenderTargetInfo {
-                    physical_size: size,
-                    scale_factor: 1.0,
-                }),
-                ..default()
-            },
-            viewport: Some(Viewport {
+    app
+}
+
+fn layout_camera(size: UVec2) -> Camera {
+    Camera {
+        computed: ComputedCameraValues {
+            target_info: Some(RenderTargetInfo {
                 physical_size: size,
-                ..default()
+                scale_factor: 1.0,
             }),
             ..default()
         },
-    ));
-    let mut commands = app.world_mut().commands();
-    commands
-        .spawn(Node {
-            width: Val::Percent(100.0),
-            height: Val::Percent(100.0),
+        viewport: Some(Viewport {
+            physical_size: size,
             ..default()
-        })
-        .with_children(|root| {
-            spawn_pause_overlay(root);
-            spawn_start_overlay(root);
-        });
-    app.world_mut().flush();
-    app
+        }),
+        ..default()
+    }
+}
+
+#[test]
+fn pause_main_leaves_no_partial_speed_readout_or_edit_keys() {
+    for (size, overlaps) in [
+        (UVec2::new(960, 540), true),
+        (UVec2::new(1600, 1000), false),
+    ] {
+        let mut app = layout_fixture();
+        app.add_systems(
+            PostUpdate,
+            crate::hud_frame::hide_pause_occluded_pills.after(bevy::ui::UiSystems::Layout),
+        );
+        let world = app.world_mut();
+        crate::spawn_viewer_ui(&mut world.commands());
+        world.flush();
+        *world.query::<&mut Camera>().single_mut(world).unwrap() = layout_camera(size);
+        let panel = |world: &mut World, expected: ViewerUiPanel| {
+            world
+                .query::<(Entity, &ViewerUiPanel)>()
+                .iter(world)
+                .find_map(|(entity, panel)| same(panel, &expected).then_some(entity))
+                .unwrap()
+        };
+        let speed = panel(world, ViewerUiPanel::PerformancePill);
+        let edit = panel(world, ViewerUiPanel::EditPill);
+        let menu = panel(world, ViewerUiPanel::PauseMain);
+
+        show(&mut app, ViewerUiPanel::PauseMain);
+        let world = app.world();
+        let menu_rect = rect(world, menu);
+        assert_eq!(menu_rect.center().x, size.x as f32 * 0.5);
+        let before_resume = [speed, edit].map(|pill| rect(world, pill));
+        for (pill, bounds) in [speed, edit].into_iter().zip(before_resume) {
+            assert_eq!(!bounds.intersect(menu_rect).is_empty(), overlaps);
+            let visibility = if overlaps {
+                Visibility::Hidden
+            } else {
+                Visibility::Inherited
+            };
+            assert_eq!(
+                *world.get::<Visibility>(pill).unwrap(),
+                visibility,
+                "{size}: {bounds:?} and {menu_rect:?}"
+            );
+        }
+
+        app.world_mut().get_mut::<Node>(menu).unwrap().display = Display::None;
+        app.update();
+        let world = app.world();
+        for (pill, bounds) in [speed, edit].into_iter().zip(before_resume) {
+            assert_eq!(
+                *world.get::<Visibility>(pill).unwrap(),
+                Visibility::Inherited
+            );
+            assert_eq!(rect(world, pill), bounds);
+        }
+    }
 }
 
 /// Show `screen` the way the pause menu does, with every list row it can

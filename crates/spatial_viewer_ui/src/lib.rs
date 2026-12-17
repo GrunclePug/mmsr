@@ -2279,6 +2279,7 @@ pub fn spawn_viewer_ui(commands: &mut Commands) {
                             spawn_debug_pill(menus);
                             plugin_surfaces::spawn_plugin_right_column_host(menus);
                         });
+                    hud_frame::spawn_right_column_scroll_bar(bounds);
                     bounds
                         .spawn(Node {
                             position_type: PositionType::Absolute,
@@ -4535,7 +4536,10 @@ fn spawn_performance_pill(parent: &mut ChildSpawnerCommands) {
     use hud_chrome::spawn_hud_text;
 
     parent
-        .spawn(pill_node(READOUT_WIDTH, ViewerUiPanel::PerformancePill))
+        .spawn((
+            pill_node(READOUT_WIDTH, ViewerUiPanel::PerformancePill),
+            hud_frame::PauseOccludedPill,
+        ))
         .with_children(|pill| {
             style_cruise(pill);
             pill.spawn(Node {
