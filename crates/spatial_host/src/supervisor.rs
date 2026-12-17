@@ -1530,6 +1530,7 @@ impl Actor {
             }
             let mut pause_timeouts = Vec::new();
             let mut reclaim_timeouts = Vec::new();
+            let mut health_timeouts = Vec::new();
             let mut expired = Vec::new();
             for (&req_id, call) in &active.in_flight {
                 let due = now >= call.deadline
@@ -1547,6 +1548,7 @@ impl Actor {
                     } => {
                         reclaim_timeouts.push((req_id, *worker_gen, *gpu_index));
                     }
+                    Reply::Health => health_timeouts.push(req_id),
                     _ => expired.push((req_id, call.cancelled)),
                 }
             }
@@ -1565,24 +1567,14 @@ impl Actor {
                 self.drain_broker_actions();
             }
             for (req_id, worker_gen, gpu_index) in reclaim_timeouts {
-                if let Some(active) = self.active(&id) {
-                    active.in_flight.remove(&req_id);
-                }
-                let params = CancelParams {
-                    request_id: RpcId::Number(req_id),
-                };
-                let _ = self.enqueue_packet(
-                    &id,
-                    Packet {
-                        message: RpcMessage::Notification(RpcNotification::new(
-                            CANCEL_REQUEST,
-                            json!(params),
-                        )),
-                        msg_id: 0,
-                        attachments: Vec::new(),
-                    },
-                );
+                self.forget_in_flight(&id, req_id);
                 self.fail_reclaim(&id, worker_gen, gpu_index, "Plugin reclaim timed out");
+            }
+            // A missed health check means the worker is busy or slow, not that
+            // it crashed: it keeps running and the crash-loop guard ignores it.
+            for req_id in health_timeouts {
+                self.forget_in_flight(&id, req_id);
+                self.log(&id, "Plugin did not answer a health check in time".into());
             }
             if self.active(&id).is_none() {
                 continue;
@@ -1929,6 +1921,15 @@ impl Actor {
                 call.attachments = packet.attachments;
                 return Some(call);
             }
+            // A worker too busy to read its queue is not broken: skip this
+            // check and send the next one.
+            Err(mpsc::TrySendError::Full(_)) if matches!(call.reply, Reply::Health) => {
+                self.log(
+                    id,
+                    "Plugin IPC send queue is full; skipped a health check".into(),
+                );
+                return None;
+            }
             Err(_) => {
                 let internal = !matches!(call.reply, Reply::User(..));
                 report(
@@ -2034,6 +2035,28 @@ impl Actor {
                 attachments,
             })
             .map_err(|_| anyhow!("Plugin IPC is busy"))
+    }
+
+    /// Stops waiting for an in-flight request and asks the worker to cancel
+    /// it, without waiting for the worker to confirm.
+    fn forget_in_flight(&mut self, id: &str, request: u64) {
+        if let Some(active) = self.active(id) {
+            active.in_flight.remove(&request);
+        }
+        let params = CancelParams {
+            request_id: RpcId::Number(request),
+        };
+        let _ = self.enqueue_packet(
+            id,
+            Packet {
+                message: RpcMessage::Notification(RpcNotification::new(
+                    CANCEL_REQUEST,
+                    json!(params),
+                )),
+                msg_id: 0,
+                attachments: Vec::new(),
+            },
+        );
     }
 
     fn cancel(&mut self, id: &str, request: u64, now: Instant) {
@@ -3759,5 +3782,96 @@ mod tests {
         actor.tick(start + Duration::from_secs(2));
         assert!(actor.channel_publish_windows.is_empty());
         assert!(actor.channel_hop_windows.is_empty());
+    }
+
+    fn ready(actor: &mut Actor) {
+        actor.active(ID).unwrap().ready = true;
+        actor.registry.plugins.get_mut(ID).unwrap().status = PluginStatus::Running;
+    }
+
+    fn assert_still_running(actor: &Actor, generation: u64) {
+        let worker = &actor.workers[ID];
+        assert!(worker.active.is_some(), "the worker was stopped");
+        assert!(worker.crashes.is_empty(), "a crash was counted");
+        let plugin = &actor.registry.plugins[ID];
+        assert!(plugin.enabled);
+        assert_eq!(plugin.status, PluginStatus::Running);
+        assert_eq!(plugin.worker_gen, generation, "the worker was restarted");
+    }
+
+    #[test]
+    fn a_live_worker_that_misses_health_checks_keeps_running_without_counting_crashes() {
+        // The fixture worker stays alive and never answers.
+        let (_scratch, mut actor) = actor();
+        let packets = writer(&mut actor, 64);
+        ready(&mut actor);
+        let generation = actor.registry.plugins[ID].worker_gen;
+        // More misses than the five crashes that would disable the plugin.
+        for _ in 0..6 {
+            let check = actor.active(ID).unwrap().next_check;
+            actor.tick(check);
+            let health = request(packets.try_recv().expect("a health check"));
+            assert_eq!(health.method, PLUGIN_HEALTH);
+            let health = health.id.as_u64().unwrap();
+            let deadline = actor.active(ID).unwrap().in_flight[&health].deadline;
+            // The deadline is stamped from the real clock, behind `check`.
+            let missed = deadline.max(check);
+            actor.tick(missed);
+            let RpcMessage::Notification(cancel) = packets.try_recv().unwrap().message else {
+                panic!("expected a cancel notice")
+            };
+            assert_eq!(cancel.method, CANCEL_REQUEST);
+            assert_eq!(cancel.params, json!({"request_id": health}));
+            // Waiting out the cancellation does not turn the miss into a crash.
+            actor.tick(missed + GRACE);
+            assert_still_running(&actor, generation);
+            assert!(!actor.active(ID).unwrap().in_flight.contains_key(&health));
+            assert!(packets.try_recv().is_err());
+            // A late answer is ignored.
+            actor.rpc(
+                ID,
+                RpcMessage::Response(RpcResponse::ok(
+                    RpcId::Number(health),
+                    json!({"ok": false, "message": "late"}),
+                )),
+                None,
+            );
+            assert_still_running(&actor, generation);
+        }
+        let logs = &actor.workers[ID].logs;
+        assert_eq!(
+            logs.iter()
+                .filter(|line| line.contains("did not answer a health check"))
+                .count(),
+            6,
+            "{logs:?}"
+        );
+    }
+
+    #[test]
+    fn a_health_check_on_a_full_send_queue_is_skipped_without_counting_a_crash() {
+        let (_scratch, mut actor) = actor();
+        let packets = writer(&mut actor, 1);
+        ready(&mut actor);
+        let generation = actor.registry.plugins[ID].worker_gen;
+        actor
+            .packet(
+                ID,
+                RpcMessage::Notification(RpcNotification::new("test.busy", Value::Null)),
+                0,
+                Vec::new(),
+            )
+            .unwrap();
+        let check = actor.active(ID).unwrap().next_check;
+        actor.tick(check);
+        assert_still_running(&actor, generation);
+        assert!(actor.active(ID).unwrap().in_flight.is_empty());
+
+        // Once the worker drains its queue, the next check goes out.
+        packets.try_recv().unwrap();
+        let check = actor.active(ID).unwrap().next_check;
+        actor.tick(check);
+        assert_eq!(request(packets.try_recv().unwrap()).method, PLUGIN_HEALTH);
+        assert_still_running(&actor, generation);
     }
 }
