@@ -12,6 +12,7 @@ hex = "0.4"
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.11"
+spatial_plugin_protocol = { path = "../spatial_plugin_protocol" }
 spatial_api = { path = "../spatial_api" }
 spatial_theme = { path = "../spatial_theme" }
 thiserror = "2"

@@ -11,6 +11,11 @@ use wasmparser::{
     Validator, WasmFeatures,
 };
 
+pub use spatial_plugin_protocol::viewer_imports::{
+    VIEWER_INSTANCE_IMPORTS as ALLOWED_COMPONENT_IMPORTS,
+    VIEWER_TYPE_EQ_IMPORTS as ALLOWED_COMPONENT_TYPE_IMPORTS,
+};
+
 /// Authoritative WIT world targeted by bundled viewer plugin components.
 pub const SUPPORTED_WIT_WORLD: &str = "spatial:viewer/plugin@1.0.0";
 
@@ -42,21 +47,6 @@ pub const MAX_ELEMENT_SEGMENTS: usize = 256;
 pub const MAX_MEMORIES: usize = 2;
 pub const MAX_INITIAL_MEMORY_PAGES: u64 = 1_024;
 pub const MAX_TABLE_ELEMENTS: u64 = 16_384;
-
-/// Only these top-level WIT interface imports are permitted on `spatial:viewer/plugin@1.0.0`.
-pub const ALLOWED_COMPONENT_IMPORTS: &[&str] = &[
-    "spatial:viewer/types@1.0.0",
-    "spatial:viewer/ui@1.0.0",
-    "spatial:viewer/scene@1.0.0",
-    "spatial:viewer/surface@1.0.0",
-    "spatial:viewer/host@1.0.0",
-    "spatial:viewer/morph@1.0.0",
-    "spatial:viewer/scenery@1.0.0",
-];
-
-/// Type-equality imports emitted by `wit-component` for `use types.{init-info, viewer-event}`
-/// in `world plugin` (`spatial-viewer.wit`). These carry zero runtime authority.
-pub const ALLOWED_COMPONENT_TYPE_IMPORTS: &[&str] = &["init-info", "viewer-event"];
 
 /// Required top-level exports for `spatial:viewer/plugin@1.0.0`.
 pub const REQUIRED_COMPONENT_EXPORTS: &[&str] = &["init", "on-event"];

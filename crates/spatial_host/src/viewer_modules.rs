@@ -28,6 +28,11 @@ use crate::pkgmgr::fetch::contained_path;
 use crate::registry::Plugin;
 use crate::transport::open_approved;
 
+pub use spatial_plugin_protocol::viewer_imports::{
+    VIEWER_INSTANCE_IMPORTS as ALLOWED_COMPONENT_IMPORTS,
+    VIEWER_TYPE_EQ_IMPORTS as ALLOWED_COMPONENT_TYPE_IMPORTS,
+};
+
 /// Hard size ceiling for a viewer-side Wasm component artifact (16 MiB).
 pub const MAX_VIEWER_MODULE_BYTES: usize = spatial_api::MAX_VIEWER_ARTIFACT_BYTES;
 /// Maximum total core functions permitted across all nested modules in a component.
@@ -62,21 +67,6 @@ pub const ARTIFACT_SHA256_HEADER: &str = spatial_api::ARTIFACT_SHA256_HEADER;
 pub const ARTIFACT_CACHE_CONTROL: &str = "private, max-age=31536000, immutable";
 /// Cache-Control header for the dynamic `/viewer-plugins` list endpoint.
 pub const LIST_CACHE_CONTROL: &str = "no-store";
-
-/// Top-level component interfaces permitted by `spatial:viewer/plugin@1.0.0`.
-pub const ALLOWED_COMPONENT_IMPORTS: &[&str] = &[
-    "spatial:viewer/types@1.0.0",
-    "spatial:viewer/ui@1.0.0",
-    "spatial:viewer/scene@1.0.0",
-    "spatial:viewer/surface@1.0.0",
-    "spatial:viewer/host@1.0.0",
-    "spatial:viewer/morph@1.0.0",
-    "spatial:viewer/scenery@1.0.0",
-];
-
-/// Type-equality imports emitted by `wit-component` for `use types.{init-info, viewer-event}`
-/// in `world plugin` (`spatial-viewer.wit`). These carry zero runtime authority.
-pub const ALLOWED_COMPONENT_TYPE_IMPORTS: &[&str] = &["init-info", "viewer-event"];
 
 /// Shared WebAssembly feature allowlist enforced by host pre-validation,
 /// the component packer, and the viewer sandbox:

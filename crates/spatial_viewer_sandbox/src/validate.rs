@@ -23,6 +23,11 @@ use crate::types::{
 };
 use crate::wit::spatial::viewer::{scene as wit_scene, types as wit_types, ui as wit_ui};
 
+pub use spatial_plugin_protocol::viewer_imports::{
+    VIEWER_INSTANCE_IMPORTS as ALLOWED_WIT_IMPORTS,
+    VIEWER_TYPE_EQ_IMPORTS as ALLOWED_WIT_TYPE_IMPORTS,
+};
+
 /// Maximum accepted `.wasm` component size (`16 MiB`).
 pub const MAX_COMPONENT_BYTES: usize = 16 * 1024 * 1024;
 
@@ -106,21 +111,6 @@ pub const MAX_BACKEND_BODY_BYTES: usize = 256 * 1024;
 
 /// Maximum point keys allowed in a single `dispatch-action` call.
 pub const MAX_ACTION_POINT_KEYS: usize = 64;
-
-/// Exact set of WIT interfaces a viewer component is allowed to import.
-pub const ALLOWED_WIT_IMPORTS: &[&str] = &[
-    "spatial:viewer/types@1.0.0",
-    "spatial:viewer/ui@1.0.0",
-    "spatial:viewer/scene@1.0.0",
-    "spatial:viewer/surface@1.0.0",
-    "spatial:viewer/host@1.0.0",
-    "spatial:viewer/morph@1.0.0",
-    "spatial:viewer/scenery@1.0.0",
-];
-
-/// Zero-authority type-equality imports emitted by `wit-component` for
-/// `use types.{init-info, viewer-event};` at world scope in `spatial-viewer.wit`.
-pub const ALLOWED_WIT_TYPE_IMPORTS: &[&str] = &["init-info", "viewer-event"];
 
 /// Required top-level lifecycle exports defined by `spatial:viewer/plugin@1.0.0`.
 pub const REQUIRED_LIFECYCLE_EXPORTS: &[&str] = &["init", "on-event"];

@@ -17,6 +17,7 @@ pub mod manifest;
 pub mod panel_ast;
 pub mod reactive;
 pub mod resources;
+pub mod viewer_imports;
 
 pub use content::{
     ActionCancelParams, ActionExecuteParams, ActionExecuteResult, ActionListResult,
