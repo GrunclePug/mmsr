@@ -15,7 +15,7 @@ use bevy::winit::{EventLoopProxyWrapper, WinitUserEvent};
 use spatial_api::ProjectionPoint;
 use spatial_viewer_ui::{DownloadDestination, DownloadSettings};
 
-use crate::catalog_load::{pick_folder_dialog, FolderPickOutcome};
+use crate::file_dialog::{pick_folder_dialog, FolderPickOutcome};
 use crate::image_loading::settings_key;
 use crate::media_probe::{MediaProbes, ProbedMedia};
 use crate::session_stream::SessionStreamTask;

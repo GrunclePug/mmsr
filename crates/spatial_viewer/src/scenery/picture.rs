@@ -22,7 +22,7 @@ use spatial_viewer_ui::{
 };
 
 use crate::{
-    catalog_load::{pick_image_dialog, FolderPickOutcome},
+    file_dialog::{pick_image_dialog, FolderPickOutcome},
     media_decode::open_image_file,
 };
 

@@ -14,7 +14,7 @@ use spatial_viewer_sandbox::MorphTarget;
 
 use super::thumbnails::Face;
 use crate::{
-    catalog_load::{pick_image_dialog, FolderPickOutcome},
+    file_dialog::{pick_image_dialog, FolderPickOutcome},
     image_loading::BillboardPoint,
     media_decode::open_image_file,
     viewer_plugins::bridge::privacy_safe_label_fragment,

@@ -88,6 +88,7 @@ mod distance_indicator;
 mod download_folder;
 mod effects;
 mod ffmpeg_pipe;
+mod file_dialog;
 mod fit_view;
 mod folder_labels;
 mod folders;
