@@ -69,6 +69,10 @@ reqwest = { version = "0.11.27", default-features = false, features = ["blocking
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
+[target.'cfg(unix)'.dependencies]
+# Process-group termination for bounded subprocesses (e.g. hanging ffmpeg runs).
+libc = "0.2"
+
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
 # Freedesktop XDG Desktop Portal FileChooser: asks the desktop's configured
 # file chooser backend over D-Bus instead of hardcoding a dialog tool.

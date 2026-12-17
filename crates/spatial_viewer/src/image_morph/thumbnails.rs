@@ -641,4 +641,57 @@ mod tests {
         assert!(parse_cache(&garbage).is_empty());
         assert!(parse_cache(b"something else").is_empty());
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn hanging_video_still_completes_reading_and_marks_video_unreadable() {
+        use crate::ffmpeg_pipe::test_support::{
+            assert_single_pid_reaped, write_hanging_stand_in, TempDirGuard,
+        };
+        use crate::media_decode::VideoStillFfmpegGuard;
+
+        let dir = TempDirGuard::new("morph_hanging_video");
+        let directory = dir.path();
+
+        let pid_file = directory.join("pids.txt");
+        let (script, _cleanup) = write_hanging_stand_in(directory, &pid_file);
+        let _ffmpeg_guard = VideoStillFfmpegGuard::new(&script, Duration::from_millis(750));
+
+        let cache = directory.join("cache.bin");
+        let picture = directory.join("good.png");
+        let video = directory.join("hang.mp4");
+        image::RgbaImage::from_pixel(16, 16, image::Rgba([40, 180, 90, 255]))
+            .save(&picture)
+            .unwrap();
+        fs::write(&video, b"synthetic video").unwrap();
+
+        let video_face = Face {
+            key: video.to_string_lossy().into(),
+            media_rev: 0,
+            source: FaceSource::Video(video.to_string_lossy().into()),
+        };
+        let faces = [video_face.clone(), image_face(&picture)];
+
+        let started = Instant::now();
+        let mut thumbnails = Thumbnails::with_cache_file(cache);
+        read_all(&mut thumbnails, &faces);
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_secs(4),
+            "Image Morph thumbnail reading took too long on hanging video: {elapsed:?}"
+        );
+        assert!(!thumbnails.is_reading());
+        assert_eq!(thumbnails.progress(), (2, 2));
+        assert_eq!(
+            thumbnails.get(&video_face.key),
+            Some(None),
+            "hanging video must settle as unreadable (None)"
+        );
+        assert!(
+            thumbnails.get(&faces[1].key).flatten().is_some(),
+            "readable sibling image must still succeed"
+        );
+        assert_single_pid_reaped(&pid_file, "Image Morph");
+    }
 }

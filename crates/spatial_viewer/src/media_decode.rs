@@ -1,11 +1,11 @@
 use std::{
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fs::{File, OpenOptions},
     io::{Cursor, Read},
     path::{Path, PathBuf},
     process::Command,
     sync::{Arc, LazyLock},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use anyhow::{bail, Context, Result};
@@ -22,9 +22,66 @@ use image::{DynamicImage, ImageFormat, ImageReader, RgbImage, RgbaImage};
 use intel_tex_2::{bc1, bc7, RgbaSurface};
 use spatial_api::MediaInput;
 
+use crate::ffmpeg_pipe::{run_command_bounded, CommandTimedOut};
+
 /// Default ceiling on the rate a video plays at; a source slower than this
 /// plays at its native rate.
 pub const DEFAULT_MAX_VIDEO_FPS: f32 = 60.0;
+
+/// Total wall-clock budget for decoding one video still frame (covering both
+/// the sought decode and, when that fails without timing out, the fallback to
+/// the first frame).
+pub const VIDEO_STILL_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[cfg(all(test, unix))]
+struct VideoStillTestOverride {
+    program: OsString,
+    timeout: Duration,
+}
+
+#[cfg(all(test, unix))]
+static VIDEO_STILL_OVERRIDE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+#[cfg(all(test, unix))]
+static VIDEO_STILL_OVERRIDE: std::sync::RwLock<Option<VideoStillTestOverride>> =
+    std::sync::RwLock::new(None);
+
+/// Scoped test-only override for the ffmpeg program and timeout used by
+/// [`decode_video_still`]. Serializes caller tests that install an override so
+/// background worker threads (image loader, tile loaders, Image Morph) observe
+/// the stand-in without mutating process-global `PATH`. Direct unit tests in
+/// `media_decode` call `decode_video_still_with` instead so they run in
+/// parallel without consulting this override.
+#[cfg(all(test, unix))]
+pub(crate) struct VideoStillFfmpegGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(all(test, unix))]
+impl VideoStillFfmpegGuard {
+    pub(crate) fn new(program: impl Into<OsString>, timeout: Duration) -> Self {
+        let lock = VIDEO_STILL_OVERRIDE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut slot = VIDEO_STILL_OVERRIDE
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *slot = Some(VideoStillTestOverride {
+            program: program.into(),
+            timeout,
+        });
+        Self { _lock: lock }
+    }
+}
+
+#[cfg(all(test, unix))]
+impl Drop for VideoStillFfmpegGuard {
+    fn drop(&mut self) {
+        let mut slot = VIDEO_STILL_OVERRIDE
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *slot = None;
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct DecodedImage {
@@ -881,20 +938,47 @@ pub fn decode_video_still(
     time_seconds: f32,
     max_texture_side: u32,
 ) -> Result<DecodedImage> {
+    #[cfg(all(test, unix))]
+    if let Some((program, timeout)) = VIDEO_STILL_OVERRIDE
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .as_ref()
+        .map(|entry| (entry.program.clone(), entry.timeout))
+    {
+        return decode_video_still_with(&program, timeout, path, time_seconds, max_texture_side);
+    }
+    decode_video_still_with(
+        OsStr::new("ffmpeg"),
+        VIDEO_STILL_TIMEOUT,
+        path,
+        time_seconds,
+        max_texture_side,
+    )
+}
+
+fn decode_video_still_with(
+    program: &OsStr,
+    timeout: Duration,
+    path: &Path,
+    time_seconds: f32,
+    max_texture_side: u32,
+) -> Result<DecodedImage> {
     let side = video_decode_side(max_texture_side);
-    let decode_at = |input_seek_seconds| {
-        decode_rgba_video_frames(
-            path,
-            side,
-            input_seek_seconds,
-            &["-frames:v".to_owned(), "1".to_owned()],
-            &letterbox_filter(side),
+    let deadline = Instant::now() + timeout;
+    let filter = letterbox_filter(side);
+    let timeout_context = || {
+        format!(
+            "ffmpeg timed out after {:.1}s decoding {}",
+            timeout.as_secs_f64(),
+            path.display()
         )
     };
+
     if time_seconds > 0.0 {
-        match decode_at(Some(time_seconds)) {
-            Ok(mut frames) => {
-                return Ok(DecodedImage::video_letterboxed(side, frames.swap_remove(0)))
+        match decode_rgba_video_frame(program, path, side, Some(time_seconds), &filter, deadline) {
+            Ok(frame) => return Ok(DecodedImage::video_letterboxed(side, frame)),
+            Err(error) if error.downcast_ref::<CommandTimedOut>().is_some() => {
+                return Err(error.context(timeout_context()));
             }
             Err(error) => eprintln!(
                 "No still at {time_seconds:.3}s in {}, showing the first frame: {error:#}",
@@ -902,8 +986,15 @@ pub fn decode_video_still(
             ),
         }
     }
-    let mut frames = decode_at(None).context("failed to decode the first video frame")?;
-    Ok(DecodedImage::video_letterboxed(side, frames.swap_remove(0)))
+
+    let frame = match decode_rgba_video_frame(program, path, side, None, &filter, deadline) {
+        Ok(frame) => frame,
+        Err(error) if error.downcast_ref::<CommandTimedOut>().is_some() => {
+            return Err(error.context(timeout_context()));
+        }
+        Err(error) => return Err(error.context("failed to decode the first video frame")),
+    };
+    Ok(DecodedImage::video_letterboxed(side, frame))
 }
 
 /// ffmpeg arguments that stream a video's frames from `start_frame_index` on
@@ -1105,49 +1196,53 @@ fn letterbox_filter(side: u32) -> String {
     )
 }
 
-/// Runs ffmpeg over `path` and splits its raw RGBA output into square frames
-/// of `side`. The seek is placed before `-i`, making it an input seek that
-/// jumps to the preceding keyframe instead of decoding from the start of the
-/// file; `output_selection` limits which frames are emitted from there.
-fn decode_rgba_video_frames(
+/// Runs `program` (normally `ffmpeg`) over `path` and returns one square raw
+/// RGBA frame of `side` within `deadline`. The seek is placed before `-i`,
+/// making it an input seek that jumps to the preceding keyframe instead of
+/// decoding from the start of the file.
+fn decode_rgba_video_frame(
+    program: &OsStr,
     path: &Path,
     side: u32,
     input_seek_seconds: Option<f32>,
-    output_selection: &[String],
     filter: &str,
-) -> Result<Vec<Vec<u8>>> {
-    let frame_size = side as usize * side as usize * 4;
-    if frame_size == 0 {
-        bail!("invalid video decode side {side}");
+    deadline: Instant,
+) -> Result<Vec<u8>> {
+    let frame_size = (side as usize)
+        .checked_mul(side as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .filter(|&bytes| bytes > 0)
+        .ok_or_else(|| anyhow::anyhow!("invalid video decode side {side}"))?;
+
+    let mut command = Command::new(program);
+    command.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
+    if let Some(seconds) = input_seek_seconds {
+        command.args(["-ss".to_owned(), format!("{seconds:.6}")]);
     }
-    let input_seek = input_seek_seconds
-        .map(|seconds| ["-ss".to_owned(), format!("{seconds:.6}")])
-        .into_iter()
-        .flatten();
-    let output = Command::new("ffmpeg")
-        .args(["-hide_banner", "-loglevel", "error", "-nostdin"])
-        .args(input_seek)
+    command
         .arg("-i")
         .arg(path)
-        .args(output_selection)
-        .arg("-vf")
-        .arg(filter)
-        .args(["-an", "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"])
-        .output()
-        .with_context(|| "failed to start ffmpeg from PATH")?;
+        .args(["-frames:v", "1", "-vf", filter])
+        .args(["-an", "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"]);
+
+    let output = run_command_bounded(command, frame_size, deadline).map_err(|error| {
+        if error.downcast_ref::<CommandTimedOut>().is_some() {
+            error
+        } else {
+            error.context(format!(
+                "failed to run {} for {}",
+                program.to_string_lossy(),
+                path.display()
+            ))
+        }
+    })?;
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        bail!("ffmpeg failed for {}: {stderr}", path.display());
+        bail!("ffmpeg failed for {}: {}", path.display(), output.stderr);
     }
-    let frames: Vec<Vec<u8>> = output
-        .stdout
-        .chunks_exact(frame_size)
-        .map(<[u8]>::to_vec)
-        .collect();
-    if frames.is_empty() {
-        bail!("ffmpeg returned no frames for {}", path.display());
+    if output.stdout.len() < frame_size {
+        bail!("ffmpeg returned no frame for {}", path.display());
     }
-    Ok(frames)
+    Ok(output.stdout)
 }
 
 pub fn billboard_surface_to_bevy_image(surface: BillboardSurface) -> Image {
@@ -4483,40 +4578,7 @@ mod tests {
         ));
     }
 
-    struct TempDirGuard(PathBuf);
-
-    impl TempDirGuard {
-        fn new(prefix: &str) -> Self {
-            use std::sync::atomic::{AtomicU64, Ordering};
-            use std::time::{SystemTime, UNIX_EPOCH};
-
-            static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-            let pid = std::process::id();
-            let nanos = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos());
-            for _ in 0..64 {
-                let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-                let path = std::env::temp_dir().join(format!("{prefix}_{pid}_{nanos}_{seq}"));
-                match std::fs::create_dir(&path) {
-                    Ok(()) => return Self(path),
-                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                    Err(error) => panic!("failed to create temp test dir: {error}"),
-                }
-            }
-            panic!("failed to allocate temp test dir");
-        }
-
-        fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for TempDirGuard {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
+    use crate::ffmpeg_pipe::test_support::TempDirGuard;
 
     fn write_test_png(path: &Path, rgba: [u8; 4]) {
         let image = RgbaImage::from_pixel(4, 4, Rgba(rgba));
@@ -5571,5 +5633,419 @@ mod tests {
             "4096x256 must not undersample height below 256 for Mid"
         );
         assert!(fallback_src.is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn decode_video_still_hanging_stand_in_times_out_and_cleans_up() {
+        use crate::ffmpeg_pipe::test_support::{
+            describe_process_state, is_process_gone, read_recorded_pids, run_with_watchdog,
+            wait_until_process_gone, write_executable_script, PidFileCleanupGuard,
+        };
+
+        let dir = TempDirGuard::new("spatial_viewer_video_still_hang");
+        let pid_file = dir.path().join("pids.txt");
+        let _cleanup = PidFileCleanupGuard(pid_file.clone());
+        let script = dir.path().join("fake_ffmpeg.sh");
+        write_executable_script(
+            &script,
+            &format!(
+                "#!/bin/sh\nsleep 30 &\nchild=$!\nprintf '%s\\n%s\\n' \"$$\" \"$child\" > \"{tmp}\" && mv \"{tmp}\" \"{dst}\"\nwait\n",
+                tmp = dir.path().join("pids.tmp").display(),
+                dst = pid_file.display(),
+            ),
+        );
+        let fake_video = dir.path().join("hang.mp4");
+        std::fs::write(&fake_video, b"synthetic").expect("write dummy video");
+
+        let timeout = Duration::from_millis(750);
+        let started = Instant::now();
+        let script_clone = script.clone();
+        let video_clone = fake_video.clone();
+        let error = run_with_watchdog(
+            Duration::from_secs(10),
+            "decode_video_still hanging stand-in",
+            move || {
+                decode_video_still_with(script_clone.as_os_str(), timeout, &video_clone, 1.0, 64)
+            },
+        )
+        .expect_err("hanging stand-in must return an error");
+        let elapsed = started.elapsed();
+
+        assert!(
+            error.downcast_ref::<CommandTimedOut>().is_some(),
+            "expected CommandTimedOut, got: {error:#}"
+        );
+        let top_message = error.to_string();
+        assert!(
+            top_message.contains("hang.mp4") && top_message.contains("0.8s"),
+            "outermost error message must name file and timeout, got: {top_message}"
+        );
+        assert!(
+            elapsed >= timeout * 2 / 3,
+            "returned too early ({elapsed:?}) for timeout {timeout:?}"
+        );
+        assert!(
+            elapsed < timeout + Duration::from_secs(2),
+            "returned too late ({elapsed:?}) for timeout {timeout:?}"
+        );
+
+        let pids = read_recorded_pids(&pid_file);
+        assert_eq!(
+            pids.len(),
+            2,
+            "expected parent and background child PIDs in {}",
+            pid_file.display()
+        );
+        assert!(
+            is_process_gone(pids[0]),
+            "direct stand-in process was not reaped: {}",
+            describe_process_state(pids[0])
+        );
+        assert!(
+            wait_until_process_gone(pids[1], Duration::from_secs(2)),
+            "background child process was left behind: {}",
+            describe_process_state(pids[1])
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn decode_video_still_skips_fallback_after_seek_timeout() {
+        use crate::ffmpeg_pipe::test_support::{
+            assert_single_pid_reaped, run_with_watchdog, write_executable_script,
+            PidFileCleanupGuard,
+        };
+
+        let dir = TempDirGuard::new("spatial_viewer_video_still_one_attempt");
+        let seek_pid_file = dir.path().join("seek_pid.txt");
+        let fallback_pid_file = dir.path().join("fallback_pid.txt");
+        let _cleanup_seek = PidFileCleanupGuard(seek_pid_file.clone());
+        let _cleanup_fallback = PidFileCleanupGuard(fallback_pid_file.clone());
+        let script = dir.path().join("count_and_hang.sh");
+        write_executable_script(
+            &script,
+            &format!(
+                "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"-ss\" ]; then\n    printf '%s\\n' \"$$\" > \"{stmp}\" && mv \"{stmp}\" \"{sdst}\"\n    sleep 30\n  fi\ndone\nprintf '%s\\n' \"$$\" > \"{ftmp}\" && mv \"{ftmp}\" \"{fdst}\"\nsleep 30\n",
+                stmp = dir.path().join("seek.tmp").display(),
+                sdst = seek_pid_file.display(),
+                ftmp = dir.path().join("fallback.tmp").display(),
+                fdst = fallback_pid_file.display(),
+            ),
+        );
+        let fake_video = dir.path().join("seek_hang.mp4");
+        std::fs::write(&fake_video, b"synthetic").expect("write dummy video");
+
+        let timeout = Duration::from_millis(750);
+        let script_clone = script.clone();
+        let video_clone = fake_video.clone();
+        let error = run_with_watchdog(
+            Duration::from_secs(10),
+            "decode_video_still seek timeout skip",
+            move || {
+                decode_video_still_with(script_clone.as_os_str(), timeout, &video_clone, 5.0, 64)
+            },
+        )
+        .expect_err("hanging seek must return an error");
+        assert!(error.downcast_ref::<CommandTimedOut>().is_some());
+
+        assert!(
+            !fallback_pid_file.exists(),
+            "timeout on seek must not launch a fallback attempt"
+        );
+        assert_single_pid_reaped(&seek_pid_file, "seek-timeout skip");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn decode_video_still_shares_budget_across_seek_failure_and_fallback() {
+        use crate::ffmpeg_pipe::test_support::{
+            assert_single_pid_reaped, run_with_watchdog, write_executable_script,
+            PidFileCleanupGuard,
+        };
+
+        let dir = TempDirGuard::new("spatial_viewer_video_still_shared_budget");
+        let seek_pid_file = dir.path().join("seek_pid.txt");
+        let fallback_pid_file = dir.path().join("fallback_pid.txt");
+        let _cleanup_seek = PidFileCleanupGuard(seek_pid_file.clone());
+        let _cleanup_fallback = PidFileCleanupGuard(fallback_pid_file.clone());
+        let script = dir.path().join("slow_seek_then_hang.sh");
+        // Seek sleeps 0.7s then exits 1; fallback hangs. With a 1.2s total
+        // budget, a shared budget finishes near 1.2s while an unshared budget
+        // would take at least 1.9s.
+        write_executable_script(
+            &script,
+            &format!(
+                "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"-ss\" ]; then\n    printf '%s\\n' \"$$\" > \"{stmp}\" && mv \"{stmp}\" \"{sdst}\"\n    sleep 0.7\n    exit 1\n  fi\ndone\nprintf '%s\\n' \"$$\" > \"{ftmp}\" && mv \"{ftmp}\" \"{fdst}\"\nsleep 30\n",
+                stmp = dir.path().join("seek.tmp").display(),
+                sdst = seek_pid_file.display(),
+                ftmp = dir.path().join("fallback.tmp").display(),
+                fdst = fallback_pid_file.display(),
+            ),
+        );
+        let fake_video = dir.path().join("shared_budget.mp4");
+        std::fs::write(&fake_video, b"synthetic").expect("write dummy video");
+
+        let timeout = Duration::from_millis(1200);
+        let started = Instant::now();
+        let script_clone = script.clone();
+        let video_clone = fake_video.clone();
+        let error = run_with_watchdog(
+            Duration::from_secs(10),
+            "decode_video_still shared budget",
+            move || {
+                decode_video_still_with(script_clone.as_os_str(), timeout, &video_clone, 5.0, 64)
+            },
+        )
+        .expect_err("hanging fallback must time out within shared budget");
+        let elapsed = started.elapsed();
+
+        assert!(
+            error.downcast_ref::<CommandTimedOut>().is_some(),
+            "expected CommandTimedOut, got: {error:#}"
+        );
+        let top_message = error.to_string();
+        assert!(
+            top_message.contains("shared_budget.mp4") && top_message.contains("1.2s"),
+            "outermost timeout error must name file and full budget, got: {top_message}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(1650),
+            "shared budget exceeded (would indicate unshared per-attempt budget): {elapsed:?}"
+        );
+
+        assert_single_pid_reaped(&seek_pid_file, "shared-budget seek attempt");
+        assert_single_pid_reaped(&fallback_pid_file, "shared-budget fallback attempt");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn decode_video_still_succeeds_from_stand_in() {
+        use crate::ffmpeg_pipe::test_support::write_executable_script;
+
+        let dir = TempDirGuard::new("spatial_viewer_video_still_ok");
+        let side = video_decode_side(64);
+        let frame_bytes = side as usize * side as usize * 4;
+        let script = dir.path().join("emit_frame.sh");
+        write_executable_script(
+            &script,
+            &format!(
+                "#!/bin/sh\nprintf 'RGBA'\ndd if=/dev/zero bs={} count=1 2>/dev/null\n",
+                frame_bytes - 4
+            ),
+        );
+        let fake_video = dir.path().join("ok.mp4");
+        std::fs::write(&fake_video, b"synthetic").expect("write dummy video");
+
+        let decoded = decode_video_still_with(
+            script.as_os_str(),
+            Duration::from_secs(5),
+            &fake_video,
+            1.0,
+            64,
+        )
+        .expect("stand-in returning one frame must succeed");
+        assert_eq!(decoded.side, side);
+        assert_eq!(decoded.rgba.len(), frame_bytes);
+        assert_eq!(&decoded.rgba[..4], b"RGBA");
+        assert!(decoded.video_letterboxed);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn decode_video_still_falls_back_to_first_frame_on_seek_miss() {
+        use crate::ffmpeg_pipe::test_support::write_executable_script;
+
+        let dir = TempDirGuard::new("spatial_viewer_video_still_fallback");
+        let side = video_decode_side(64);
+        let frame_bytes = side as usize * side as usize * 4;
+        let script = dir.path().join("seek_miss.sh");
+        write_executable_script(
+            &script,
+            &format!(
+                "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"-ss\" ]; then\n    exit 1\n  fi\ndone\ndd if=/dev/zero bs={frame_bytes} count=1 2>/dev/null\n"
+            ),
+        );
+        let fake_video = dir.path().join("short.mp4");
+        std::fs::write(&fake_video, b"synthetic").expect("write dummy video");
+
+        let decoded = decode_video_still_with(
+            script.as_os_str(),
+            Duration::from_secs(5),
+            &fake_video,
+            10.0,
+            64,
+        )
+        .expect("seek miss must fall back to first frame");
+        assert_eq!(decoded.side, side);
+        assert_eq!(decoded.rgba.len(), frame_bytes);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn decode_video_still_rejects_empty_and_truncated_stdout_on_exit_zero() {
+        use crate::ffmpeg_pipe::test_support::write_executable_script;
+
+        let dir = TempDirGuard::new("spatial_viewer_video_still_short");
+        let side = video_decode_side(64);
+        let frame_bytes = side as usize * side as usize * 4;
+        let fake_video = dir.path().join("short_out.mp4");
+        std::fs::write(&fake_video, b"synthetic").expect("write dummy video");
+
+        for (name, bytes) in [("empty.sh", 0usize), ("partial.sh", frame_bytes - 1)] {
+            let script = dir.path().join(name);
+            let body = if bytes == 0 {
+                "#!/bin/sh\nexit 0\n".to_owned()
+            } else {
+                format!("#!/bin/sh\ndd if=/dev/zero bs={bytes} count=1 2>/dev/null\n")
+            };
+            write_executable_script(&script, &body);
+
+            let error = decode_video_still_with(
+                script.as_os_str(),
+                Duration::from_secs(5),
+                &fake_video,
+                0.0,
+                64,
+            )
+            .expect_err("short stdout must fail");
+            assert!(
+                error.downcast_ref::<CommandTimedOut>().is_none(),
+                "short stdout must not be classified as timeout: {error:#}"
+            );
+            assert!(
+                format!("{error:#}").contains("no frame"),
+                "unexpected error for {name}: {error:#}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn decode_video_still_bounds_stderr_and_stdout_on_failure() {
+        use crate::ffmpeg_pipe::test_support::write_executable_script;
+
+        let dir = TempDirGuard::new("spatial_viewer_video_still_bounded_err");
+        let script = dir.path().join("noisy_fail.sh");
+        // Write >2 MiB to stderr BEFORE stdout to prove concurrent draining
+        // prevents pipe deadlock while the caller waits on stdout.
+        write_executable_script(
+            &script,
+            "#!/bin/sh\nprintf 'STDERR_SENTINEL_PREFIX\\n' >&2\ndd if=/dev/zero bs=65536 count=32 2>/dev/null | tr '\\0' 'e' >&2\ndd if=/dev/zero bs=65536 count=32 2>/dev/null\nexit 1\n",
+        );
+        let fake_video = dir.path().join("noisy.mp4");
+        std::fs::write(&fake_video, b"synthetic").expect("write dummy video");
+
+        let error = decode_video_still_with(
+            script.as_os_str(),
+            Duration::from_secs(10),
+            &fake_video,
+            0.0,
+            64,
+        )
+        .expect_err("noisy failure must return Err");
+        assert!(
+            error.downcast_ref::<CommandTimedOut>().is_none(),
+            "noisy failure must not time out: {error:#}"
+        );
+        let full = format!("{error:#}");
+        assert!(
+            full.contains("STDERR_SENTINEL_PREFIX"),
+            "leading stderr must be preserved, got len={}",
+            full.len()
+        );
+        assert!(
+            full.len() <= 16 * 1024 + 1024,
+            "error message must stay bounded near 16 KiB, got {} bytes",
+            full.len()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn decode_video_still_times_out_on_endless_stdout_and_cleans_up() {
+        use crate::ffmpeg_pipe::test_support::{
+            assert_single_pid_reaped, run_with_watchdog, write_executable_script,
+            PidFileCleanupGuard,
+        };
+
+        let dir = TempDirGuard::new("spatial_viewer_video_still_endless");
+        let pid_file = dir.path().join("pids.txt");
+        let _cleanup = PidFileCleanupGuard(pid_file.clone());
+        let script = dir.path().join("endless_stdout.sh");
+        write_executable_script(
+            &script,
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$$\" > \"{tmp}\" && mv \"{tmp}\" \"{dst}\"\nexec cat /dev/zero\n",
+                tmp = dir.path().join("pids.tmp").display(),
+                dst = pid_file.display(),
+            ),
+        );
+        let fake_video = dir.path().join("endless.mp4");
+        std::fs::write(&fake_video, b"synthetic").expect("write dummy video");
+
+        let timeout = Duration::from_millis(750);
+        let started = Instant::now();
+        let script_clone = script.clone();
+        let video_clone = fake_video.clone();
+        let error = run_with_watchdog(
+            Duration::from_secs(10),
+            "decode_video_still endless stdout",
+            move || {
+                decode_video_still_with(script_clone.as_os_str(), timeout, &video_clone, 0.0, 64)
+            },
+        )
+        .expect_err("endless stdout must time out");
+        assert!(error.downcast_ref::<CommandTimedOut>().is_some());
+        assert!(started.elapsed() < timeout + Duration::from_secs(2));
+        assert_single_pid_reaped(&pid_file, "endless stdout");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn decode_video_still_close_stdout_then_hang_times_out_and_cleans_up() {
+        use crate::ffmpeg_pipe::test_support::{
+            assert_single_pid_reaped, run_with_watchdog, write_executable_script,
+            PidFileCleanupGuard,
+        };
+
+        let dir = TempDirGuard::new("spatial_viewer_video_still_close_stdout");
+        let pid_file = dir.path().join("pids.txt");
+        let closed_marker = dir.path().join("stdout_closed");
+        let _cleanup = PidFileCleanupGuard(pid_file.clone());
+        let side = video_decode_side(64);
+        let frame_bytes = side as usize * side as usize * 4;
+        let script = dir.path().join("frame_then_hang.sh");
+        write_executable_script(
+            &script,
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$$\" > \"{tmp}\" && mv \"{tmp}\" \"{dst}\"\ndd if=/dev/zero bs={frame_bytes} count=1 2>/dev/null\nexec 1>&-\n: > \"{closed}\"\nsleep 30\n",
+                tmp = dir.path().join("pids.tmp").display(),
+                dst = pid_file.display(),
+                closed = closed_marker.display(),
+            ),
+        );
+        let fake_video = dir.path().join("close_stdout.mp4");
+        std::fs::write(&fake_video, b"synthetic").expect("write dummy video");
+
+        let timeout = Duration::from_millis(750);
+        let started = Instant::now();
+        let script_clone = script.clone();
+        let video_clone = fake_video.clone();
+        let error = run_with_watchdog(
+            Duration::from_secs(10),
+            "decode_video_still close stdout then hang",
+            move || {
+                decode_video_still_with(script_clone.as_os_str(), timeout, &video_clone, 0.0, 64)
+            },
+        )
+        .expect_err("stand-in hanging after closing stdout must time out");
+        assert!(error.downcast_ref::<CommandTimedOut>().is_some());
+        assert!(
+            closed_marker.exists(),
+            "stand-in must have closed stdout before timing out so the post-EOF wait loop ran"
+        );
+        assert!(started.elapsed() < timeout + Duration::from_secs(2));
+        assert_single_pid_reaped(&pid_file, "close stdout then hang");
     }
 }

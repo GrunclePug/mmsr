@@ -7270,6 +7270,7 @@ dependencies = [
  "futures-lite",
  "image 0.25.10",
  "intel_tex_2",
+ "libc",
  "libloading",
  "reqwest",
  "rodio 0.19.0",

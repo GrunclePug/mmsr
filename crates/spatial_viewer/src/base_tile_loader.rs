@@ -1615,4 +1615,46 @@ mod tests {
         loader.set_frame_classification_hints(None, Some(0));
         assert_eq!(loader.decode_backlog(&atlas, false, 64 * 1024 * 1024), 0);
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn decode_single_base_tile_times_out_and_cleans_up_hanging_video() {
+        use crate::ffmpeg_pipe::test_support::{
+            assert_single_pid_reaped, run_with_watchdog, write_hanging_stand_in, TempDirGuard,
+        };
+        use crate::media_decode::VideoStillFfmpegGuard;
+
+        let dir_guard = TempDirGuard::new("spatial_viewer_base_tile_hang");
+        let dir = dir_guard.path();
+
+        let pid_file = dir.join("pids.txt");
+        let (script, _cleanup) = write_hanging_stand_in(dir, &pid_file);
+        let _ffmpeg_guard = VideoStillFfmpegGuard::new(&script, Duration::from_millis(750));
+
+        let video_path = dir.join("hang_base.mp4");
+        std::fs::write(&video_path, b"synthetic video").unwrap();
+        let meta = BasePendingMeta {
+            image_id: 1,
+            visual_hash: 1,
+            face_path: Some(video_path.to_string_lossy().into()),
+            media_rev: 0,
+            video_still_seconds: Some(1.0),
+            source_size: Some(UVec2::new(128, 128)),
+            tile_face: None,
+        };
+
+        let started = Instant::now();
+        let tile = run_with_watchdog(
+            Duration::from_secs(10),
+            "decode_single_base_tile hanging video",
+            move || {
+                let cache = TileDiskCache::in_memory_disabled();
+                let cancel = CancelToken::new();
+                decode_single_base_tile(&meta, false, &cache, &cancel)
+            },
+        );
+        assert!(tile.is_none());
+        assert!(started.elapsed() < Duration::from_secs(4));
+        assert_single_pid_reaped(&pid_file, "base tile loader");
+    }
 }

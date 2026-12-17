@@ -13839,4 +13839,106 @@ mod tests {
             .store(0, AtomicOrdering::Release);
         assert!(state.yield_complete());
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn hanging_video_still_worker_completes_and_marks_billboard_failed() {
+        use crate::ffmpeg_pipe::test_support::{
+            assert_single_pid_reaped, write_hanging_stand_in, TempDirGuard,
+        };
+        use crate::media_decode::VideoStillFfmpegGuard;
+
+        bevy::tasks::AsyncComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default);
+
+        let dir_guard = TempDirGuard::new("spatial_viewer_image_loading_hang");
+        let dir = dir_guard.path();
+
+        let pid_file = dir.join("pids.txt");
+        let (script, _cleanup) = write_hanging_stand_in(dir, &pid_file);
+        let _ffmpeg_guard = VideoStillFfmpegGuard::new(&script, Duration::from_millis(750));
+
+        let video_path = dir.join("hang_loader.mp4");
+        std::fs::write(&video_path, b"synthetic video").unwrap();
+        let video_arc: Arc<str> = video_path.to_string_lossy().into();
+
+        let mut point = test_point(42, Vec3::new(0.0, 0.0, -5.0));
+        point.path = video_arc.clone();
+        point.display_face_path = Some(video_arc);
+
+        let mut state = ImageLoadingState::new(vec![point.clone()], 64 * 1024 * 1024, 2, 0);
+        state.ignore_receive_time_budget = true;
+        let mut tiers = BillboardTierStore::default();
+        tiers.rebuild_for_points(std::slice::from_ref(&point), false, |_| 4 * 1024 * 1024);
+        tiers.set_hero_in_flight(point.image_id, true);
+
+        let started = Instant::now();
+        start_image_load_with_base_and_mid(
+            &mut state,
+            point.clone(),
+            64,
+            Some(1.0),
+            Vec::new(),
+            None,
+            None,
+            None,
+        );
+
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        while state.decode_workers.load(AtomicOrdering::Acquire) > 0 || state.completed.is_empty() {
+            assert!(
+                Instant::now() < wait_deadline,
+                "image loader worker hung on hanging video still"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "image loader worker took too long: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(state.decode_workers.load(AtomicOrdering::Acquire), 0);
+
+        // Inspect the queued completion message before feeding it through
+        // `receive_image_loads`, proving the outermost Display text seen by
+        // `image_loading` names both the file and the timeout.
+        let completion = state
+            .completed
+            .pop_front()
+            .expect("completed queue must hold failed video still");
+        let err_message = match &completion.result {
+            Err(message) => message.clone(),
+            Ok(_) => panic!("hanging video still must not succeed"),
+        };
+        assert!(
+            err_message.contains("hang_loader.mp4") && err_message.contains("0.8s"),
+            "image loader error message must name file and timeout, got: {err_message}"
+        );
+        state.completed.push_front(completion);
+
+        let mut app = App::new();
+        let mut pause_menu = PauseMenuState::default();
+        pause_menu.resume();
+        let mut meshes = Assets::<Mesh>::default();
+        let bb_mesh = BillboardMesh(meshes.add(Rectangle::new(1.0, 1.0)));
+        app.insert_resource(state)
+            .insert_resource(pause_menu)
+            .insert_resource(bb_mesh)
+            .insert_resource(BillboardWorldSize(4.68))
+            .insert_resource(NavigationSettings::new(4.68, 20.0))
+            .insert_resource(ViewBounds::default())
+            .insert_resource(Assets::<Image>::default())
+            .insert_resource(Assets::<StandardMaterial>::default())
+            .insert_resource(PointCloud::default())
+            .insert_resource(tiers)
+            .add_systems(Update, receive_image_loads);
+        app.update();
+
+        let state = app.world().resource::<ImageLoadingState>();
+        let tiers = app.world().resource::<BillboardTierStore>();
+        assert!(state.in_flight.is_empty());
+        assert!(state.failed.contains_key(&point.image_id));
+        assert!(!tiers.is_hero_in_flight(point.image_id));
+        assert!(state.yield_complete());
+        assert_single_pid_reaped(&pid_file, "image loader");
+    }
 }
