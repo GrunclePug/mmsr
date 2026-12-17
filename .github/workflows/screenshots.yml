@@ -1,0 +1,24 @@
+# Regenerates docs/screenshots and commits the images that changed (forge's screenshots
+# harness on the self-hosted GPU runner). On demand only for now: captures of the same
+# commit still differ (animated scenery, time-based camera moves), so a run after every
+# merge would commit new images each time. Add `push: branches: [main]` once #36 makes
+# them repeatable; a newer run then cancels the one in progress, so the latest merge wins.
+name: screenshots
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: screenshots-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  screenshots:
+    permissions:
+      contents: write
+    uses: poipoi300/forge/.github/workflows/screenshots.yml@9d2f74623e71274c4047b53cbe32b8d3a0621895
+    with:
+      forge-ref: 9d2f74623e71274c4047b53cbe32b8d3a0621895

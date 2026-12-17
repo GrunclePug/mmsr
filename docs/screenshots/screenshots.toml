@@ -1,0 +1,564 @@
+# README screenshots, regenerated after every merge to main by
+# .github/workflows/screenshots.yml (forge's screenshots harness).
+# Run locally: uvx --from "forge[screenshots] @ git+https://github.com/poipoi300/forge@<sha>" forge screenshots run
+#
+# Sample photographs are from Pexels (https://www.pexels.com/license/). The embedding
+# layout uses media-index, pinned below, with SigLIP 2. Coordinates are output pixels.
+
+output_dir = "docs/screenshots"
+# Lossy WebP keeps the photographic captures small.
+format = "webp"
+quality = 90
+
+[desk]
+width = 3200
+height = 1920
+scale = 2
+
+[[setup]]
+argv = ["cargo", "build", "--release", "--locked", "-p", "spatial_host", "-p", "spatial-plugin-embeddings", "-p", "spatial-plugin-shapes", "-p", "spatial-plugin-dimensions"]
+env = { CARGO_TARGET_DIR = "{cache}/target" }
+
+[[setup]]
+argv = ["cargo", "build", "--release", "--locked", "-p", "spatial_viewer", "--no-default-features"]
+env = { CARGO_TARGET_DIR = "{cache}/target" }
+
+# media-index at a pinned commit, with its locked GPU environment.
+[[setup]]
+argv = ["sh", "-c", "test -d \"$1/.git\" || git clone --quiet https://github.com/poipoi300/media-index \"$1\"; git -C \"$1\" fetch --quiet origin 4405da93e510455a4ec4af320df4353b52ea6dfd && git -C \"$1\" checkout --quiet --detach 4405da93e510455a4ec4af320df4353b52ea6dfd", "sh", "{cache}/media-index"]
+
+[[setup]]
+argv = ["uv", "sync", "--quiet", "--locked", "--extra", "gpu", "--project", "{cache}/media-index"]
+
+# Embed the 93 catalog photos (downloads the model into the cache on the first run).
+[[setup]]
+argv = ["{cache}/media-index/.venv/bin/media-index", "--db", "{fixtures}/index/media.sqlite", "index", "{fixtures}/Landscapes", "--model", "google/siglip2-so400m-patch14-384", "--device", "gpu"]
+env = { HF_HOME = "{cache}/huggingface" }
+
+# Three photographs over a mountain lake at sunset.
+[[shots]]
+name = "hero"
+files = [
+  { path = "{run}/state/plugins.toml", content = "[plugins.\"builtin:embeddings\"]\nenabled = false\n[plugins.\"builtin:url-catalog\"]\nenabled = false\n" },
+  { path = "{home}/.config/spatial_viewer/last_sources.json", content = '[{{"plugin_id": "core.local_fs", "entry_id": "source-1", "config": {{"path": "{fixtures}/Lake"}}}}]' },
+]
+services = [
+  { name = "host", argv = ["{cache}/target/release/spatial_host", "--port", "{port}", "--plugins-dir", "{repo}/plugins", "--state-dir", "{run}/state", "--write-token-file", "{run}/token"], ready = { path = "{run}/token" } },
+]
+app = { argv = ["{cache}/target/release/spatial_viewer", "--api", "http://127.0.0.1:{port}", "--api-token-file", "{run}/token", "--scenery", "sunset"], env = { WINIT_X11_SCALE_FACTOR = "{scale}" }, window = "Mixed Media Spatial Renderer" }
+steps = [
+  { wait = 20 },
+  { keys = ["f", "f"], gap = 0.08 }, { wait = 2 },
+  { hold = "s", seconds = 0.9 },
+  { look = [0, -25], at = [1600, 1100] }, { wait = 3 },
+]
+
+# The 93 photographs in an embedding cube: a 3D t-SNE of SigLIP 2 embeddings, snapped to an
+# even grid with tight neighbours. Catalog > Layout > Embeddings > Order: Tight neighbors.
+[[shots]]
+name = "embeddings"
+files = [
+  { path = "{run}/state/plugins.toml", content = "[plugins.\"builtin:embeddings\"]\nenabled = true\n[plugins.\"builtin:url-catalog\"]\nenabled = false\n" },
+  { path = "{home}/.config/spatial_viewer/last_sources.json", content = '[{{"plugin_id": "core.local_fs", "entry_id": "source-1", "config": {{"path": "{fixtures}/Landscapes"}}}}]' },
+]
+services = [
+  { name = "media-index", argv = ["{cache}/media-index/.venv/bin/media-index", "--db", "{fixtures}/index/media.sqlite", "daemon", "--model", "google/siglip2-so400m-patch14-384"], env = { HF_HOME = "{cache}/huggingface", HF_HUB_OFFLINE = "1" }, ready = { path = "{xdg}/media-index.sock", timeout = 180 } },
+  { name = "host", argv = ["{cache}/target/release/spatial_host", "--port", "{port}", "--plugins-dir", "{repo}/plugins", "--state-dir", "{run}/state", "--write-token-file", "{run}/token"], ready = { path = "{run}/token" } },
+]
+app = { argv = ["{cache}/target/release/spatial_viewer", "--api", "http://127.0.0.1:{port}", "--api-token-file", "{run}/token"], env = { WINIT_X11_SCALE_FACTOR = "{scale}" }, window = "Mixed Media Spatial Renderer" }
+steps = [
+  { wait = 30 },
+  { click = [160, 83] }, { wait = 2 },
+  { click = [515, 323] }, { wait = 1.5 },
+  { click = [404, 615] }, { wait = 15 },
+  { click = [1383, 1391] }, { wait = 10 },
+  { click = [160, 83] }, { wait = 2 },
+  { keys = ["f", "f"], gap = 0.08 }, { wait = 1.5 },
+  { look = [-300, 0], at = [1600, 1100] },
+  { look = [0, 90], at = [1600, 1100] },
+  { keys = ["f", "f"], gap = 0.08 }, { wait = 1.5 },
+  { hold = "s", seconds = 0.2 }, { wait = 1.5 },
+  { look = [120, 0], at = [1600, 1100] },
+  { keys = ["f", "f"], gap = 0.08 }, { wait = 1.5 },
+  { hold = "s", seconds = 0.2 }, { wait = 1.5 },
+]
+
+[[fixtures]]  # Pexels 2138922
+url = "https://images.pexels.com/photos/2138922/pexels-photo-2138922.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "2afd1ff7dfe6286de1936e39775d4b094c4a3e9c8033afece82cff8716335cdd"
+dest = "Lake/lake_01.jpg"
+
+[[fixtures]]  # Pexels 3408744
+url = "https://images.pexels.com/photos/3408744/pexels-photo-3408744.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "bedc2171fd5ae09e03ca2c1035889a88b87c78b1be14fbb0491b40bc543df9f4"
+dest = "Lake/lake_02.jpg"
+
+[[fixtures]]  # Pexels 210243
+url = "https://images.pexels.com/photos/210243/pexels-photo-210243.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "f7bf00bc1968b5d2202227ccd4bd2be84861a5c7c4c2c0a433a8179cbde25f4d"
+dest = "Lake/lake_03.jpg"
+
+[[fixtures]]  # Pexels 2662116
+url = "https://images.pexels.com/photos/2662116/pexels-photo-2662116.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "055c970abcd9d0ef357f77a0709247de2c13170b051dfc43f38201fa66a634e7"
+dest = "Landscapes/landscape_001.jpg"
+
+[[fixtures]]  # Pexels 2138922
+url = "https://images.pexels.com/photos/2138922/pexels-photo-2138922.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "2afd1ff7dfe6286de1936e39775d4b094c4a3e9c8033afece82cff8716335cdd"
+dest = "Landscapes/landscape_002.jpg"
+
+[[fixtures]]  # Pexels 3408744
+url = "https://images.pexels.com/photos/3408744/pexels-photo-3408744.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "bedc2171fd5ae09e03ca2c1035889a88b87c78b1be14fbb0491b40bc543df9f4"
+dest = "Landscapes/landscape_003.jpg"
+
+[[fixtures]]  # Pexels 219692
+url = "https://images.pexels.com/photos/219692/pexels-photo-219692.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "688d71c72350369db3b68fc851bed21fe246d05c5f9284d5b05b03bf25658d5c"
+dest = "Landscapes/landscape_004.jpg"
+
+[[fixtures]]  # Pexels 414102
+url = "https://images.pexels.com/photos/414102/pexels-photo-414102.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "48349f37e89431ce417a34f8d0ffabb4c21aacd790a1ad8f89532e559b6dbc77"
+dest = "Landscapes/landscape_005.jpg"
+
+[[fixtures]]  # Pexels 210243
+url = "https://images.pexels.com/photos/210243/pexels-photo-210243.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "f7bf00bc1968b5d2202227ccd4bd2be84861a5c7c4c2c0a433a8179cbde25f4d"
+dest = "Landscapes/landscape_006.jpg"
+
+[[fixtures]]  # Pexels 443446
+url = "https://images.pexels.com/photos/443446/pexels-photo-443446.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "a3847888b9eacc57f61d3f61ebfa6da34b02924121c454e99d17b4e526df71e9"
+dest = "Landscapes/landscape_007.jpg"
+
+[[fixtures]]  # Pexels 355465
+url = "https://images.pexels.com/photos/355465/pexels-photo-355465.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "8304a69e0e2a5a2918e23bc388dc395761fa0cf37eb68b3090cb5247b33587d2"
+dest = "Landscapes/landscape_008.jpg"
+
+[[fixtures]]  # Pexels 1287145
+url = "https://images.pexels.com/photos/1287145/pexels-photo-1287145.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "5ea808f8ef5398a3f7e7cf687812917390563b3b4a5fb8ecd011f3b801174883"
+dest = "Landscapes/landscape_009.jpg"
+
+[[fixtures]]  # Pexels 1485894
+url = "https://images.pexels.com/photos/1485894/pexels-photo-1485894.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "de9dff67684fb602e3c0334f6e728e4672320406baebbe129527975b596b33ca"
+dest = "Landscapes/landscape_010.jpg"
+
+[[fixtures]]  # Pexels 167699
+url = "https://images.pexels.com/photos/167699/pexels-photo-167699.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "9aa52e5f27d5963d678dafedb2e543c150e4a2ff93951fc9caebb5d06ff890e2"
+dest = "Landscapes/landscape_011.jpg"
+
+[[fixtures]]  # Pexels 210186
+url = "https://images.pexels.com/photos/210186/pexels-photo-210186.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "c73d0f31eacc086266fc5b077ccacdaf4e6d99068f9c2b0b5add5c305b39d08e"
+dest = "Landscapes/landscape_012.jpg"
+
+[[fixtures]]  # Pexels 2583852
+url = "https://images.pexels.com/photos/2583852/pexels-photo-2583852.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "8c57a6f631e205449b687177b41586c628d6e2779be4f0e286ab40322027b680"
+dest = "Landscapes/landscape_013.jpg"
+
+[[fixtures]]  # Pexels 346529
+url = "https://images.pexels.com/photos/346529/pexels-photo-346529.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "b7624dc8b556b25532b00786f4ddef63935e6b3d5dcf94d0a01a2fbe44eb5991"
+dest = "Landscapes/landscape_014.jpg"
+
+[[fixtures]]  # Pexels 416676
+url = "https://images.pexels.com/photos/416676/pexels-photo-416676.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "8906402cdfabda68144050372bb6d110798ba1c174f1c048c9b7ea4bece49ea6"
+dest = "Landscapes/landscape_015.jpg"
+
+[[fixtures]]  # Pexels 1239162
+url = "https://images.pexels.com/photos/1239162/pexels-photo-1239162.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "c4edf7b6927e90619936a7c2e193a892660d7944f247003185f360987d9a38a6"
+dest = "Landscapes/landscape_016.jpg"
+
+[[fixtures]]  # Pexels 2559941
+url = "https://images.pexels.com/photos/2559941/pexels-photo-2559941.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "1e10cfdf2e6c8493df4ed1885285caad2aeb4d8d8cc177c76a289641513d93cf"
+dest = "Landscapes/landscape_017.jpg"
+
+[[fixtures]]  # Pexels 1563356
+url = "https://images.pexels.com/photos/1563356/pexels-photo-1563356.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "809494048961ddf503ea87911ca21530ca0b39d186729506afb2f3f7919fa170"
+dest = "Landscapes/landscape_018.jpg"
+
+[[fixtures]]  # Pexels 2085998
+url = "https://images.pexels.com/photos/2085998/pexels-photo-2085998.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "947873cf4dd0d40f6c6b028601f2c130a185893ac628a4832618b87ba5d46b08"
+dest = "Landscapes/landscape_019.jpg"
+
+[[fixtures]]  # Pexels 747964
+url = "https://images.pexels.com/photos/747964/pexels-photo-747964.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "615cfc39a8ca9e2b0ff55f096c8b488794b546ce7a4a5577b7a2c2af0528e98a"
+dest = "Landscapes/landscape_020.jpg"
+
+[[fixtures]]  # Pexels 459225
+url = "https://images.pexels.com/photos/459225/pexels-photo-459225.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "c9e6c3259fc00f9abce5dd97e2310810f007a312460db4d0eb5dc0d80221c6eb"
+dest = "Landscapes/landscape_021.jpg"
+
+[[fixtures]]  # Pexels 1903702
+url = "https://images.pexels.com/photos/1903702/pexels-photo-1903702.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "d77443d7684e9f964e4a9a5a5db9f203d83a5039f1ac4163a0e81a0fd960bda7"
+dest = "Landscapes/landscape_022.jpg"
+
+[[fixtures]]  # Pexels 572897
+url = "https://images.pexels.com/photos/572897/pexels-photo-572897.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "5c681d6bbfbb38dd17bd7170514e9026aa300fd4fc681dfdbeada84739c8f9e1"
+dest = "Landscapes/landscape_023.jpg"
+
+[[fixtures]]  # Pexels 248771
+url = "https://images.pexels.com/photos/248771/pexels-photo-248771.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "7efc724dc6381346668e955ac7fd430dbac0d52fc1a2a69bbe6e01ecf07a7fcd"
+dest = "Landscapes/landscape_024.jpg"
+
+[[fixtures]]  # Pexels 2666598
+url = "https://images.pexels.com/photos/2666598/pexels-photo-2666598.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "b0b84efbbaf3eb24ad1b4a56cfe62b7f10a2625ab8e63b87c56632ac812fe359"
+dest = "Landscapes/landscape_025.jpg"
+
+[[fixtures]]  # Pexels 270756
+url = "https://images.pexels.com/photos/270756/pexels-photo-270756.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "425547c5e6a15b9b28b0ec058b11a4d2a854858e382bf25e8b2f5a5998c31005"
+dest = "Landscapes/landscape_026.jpg"
+
+[[fixtures]]  # Pexels 1619317
+url = "https://images.pexels.com/photos/1619317/pexels-photo-1619317.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "ec9a0e4ab61f9da6d8fd9f35f5b667b660d6483eb2904922448a2886a8ee6e84"
+dest = "Landscapes/landscape_027.jpg"
+
+[[fixtures]]  # Pexels 417173
+url = "https://images.pexels.com/photos/417173/pexels-photo-417173.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "cd903499829ba8cc633dd22c2ff3e408ee7c82a212449a7d2b158f5f3401c88c"
+dest = "Landscapes/landscape_028.jpg"
+
+[[fixtures]]  # Pexels 2325447
+url = "https://images.pexels.com/photos/2325447/pexels-photo-2325447.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "0ace5cf27726cf8dc46ab7a20da201ddf037ca468bd538036fe4b4ec97ce34ce"
+dest = "Landscapes/landscape_029.jpg"
+
+[[fixtures]]  # Pexels 2387873
+url = "https://images.pexels.com/photos/2387873/pexels-photo-2387873.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "67f75fa2c8d0c1805fa68e625d6933fa7424e50c1584c8d022186b7d3f42f026"
+dest = "Landscapes/landscape_030.jpg"
+
+[[fixtures]]  # Pexels 462162
+url = "https://images.pexels.com/photos/462162/pexels-photo-462162.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "a1b808e4c7b043e23d93316fdb5727ed3b38d69436c736893b655914e49355f3"
+dest = "Landscapes/landscape_031.jpg"
+
+[[fixtures]]  # Pexels 414612
+url = "https://images.pexels.com/photos/414612/pexels-photo-414612.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "63dd6872e81b1330e2eb218996499abac02e311cb87a963a12496da463773fef"
+dest = "Landscapes/landscape_032.jpg"
+
+[[fixtures]]  # Pexels 206359
+url = "https://images.pexels.com/photos/206359/pexels-photo-206359.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "92665b298482560f3845c9609c25a187921bd4327c71a315db6f3a7fa78fb2ff"
+dest = "Landscapes/landscape_033.jpg"
+
+[[fixtures]]  # Pexels 462146
+url = "https://images.pexels.com/photos/462146/pexels-photo-462146.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "62002e4094ecf5c23246bc6f7c3f9d01c50988c8ac458112c11fa5e386cc7b6e"
+dest = "Landscapes/landscape_034.jpg"
+
+[[fixtures]]  # Pexels 1450353
+url = "https://images.pexels.com/photos/1450353/pexels-photo-1450353.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "83a4b7a0612888bf49c5a7f97efed1c06656ac476e14ba6b3c2ff96d6eb83796"
+dest = "Landscapes/landscape_035.jpg"
+
+[[fixtures]]  # Pexels 461940
+url = "https://images.pexels.com/photos/461940/pexels-photo-461940.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "ffe17ef13593a809514d51df43e7b76ec5d226186a37d70bb48d4a2d45c233fc"
+dest = "Landscapes/landscape_036.jpg"
+
+[[fixtures]]  # Pexels 1612353
+url = "https://images.pexels.com/photos/1612353/pexels-photo-1612353.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "49f69b13e23a42f970ffd43de0c9ce045da09b56b8752124f7cf5644e3ac3dc5"
+dest = "Landscapes/landscape_037.jpg"
+
+[[fixtures]]  # Pexels 1287142
+url = "https://images.pexels.com/photos/1287142/pexels-photo-1287142.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "f3eed95a8fe08fe956b032df6c429ac1b7f1e4fdb4d2705dc282076a5927f7dc"
+dest = "Landscapes/landscape_038.jpg"
+
+[[fixtures]]  # Pexels 2832039
+url = "https://images.pexels.com/photos/2832039/pexels-photo-2832039.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "abdffb299da9959eefa3a5f92ec2bcd4754564cda58a1e3f23e77333efd4c476"
+dest = "Landscapes/landscape_039.jpg"
+
+[[fixtures]]  # Pexels 1126379
+url = "https://images.pexels.com/photos/1126379/pexels-photo-1126379.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "77cbfaad5141b627eb57a16c1517cf1c39f4e6fd2884f7432e9458a1b9a4bd99"
+dest = "Landscapes/landscape_040.jpg"
+
+[[fixtures]]  # Pexels 248159
+url = "https://images.pexels.com/photos/248159/pexels-photo-248159.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "cddf28bd90f779a7317f35be9e4e797491f849ea3e7e2711142afec2c1191fc7"
+dest = "Landscapes/landscape_041.jpg"
+
+[[fixtures]]  # Pexels 1001682
+url = "https://images.pexels.com/photos/1001682/pexels-photo-1001682.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "fa07dd23899edab31bafb3192c5804756253c3e906e543a2a21c96a618ef206b"
+dest = "Landscapes/landscape_042.jpg"
+
+[[fixtures]]  # Pexels 302769
+url = "https://images.pexels.com/photos/302769/pexels-photo-302769.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "b979343a17188369cb9a2bcf42804d2d737babf531284b0c546f0f178d05ba35"
+dest = "Landscapes/landscape_043.jpg"
+
+[[fixtures]]  # Pexels 3225517
+url = "https://images.pexels.com/photos/3225517/pexels-photo-3225517.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "9fddca5e21006b5ee61cfc12073109b822737eaa3b184965f0470659f8dd2b40"
+dest = "Landscapes/landscape_044.jpg"
+
+[[fixtures]]  # Pexels 1743165
+url = "https://images.pexels.com/photos/1743165/pexels-photo-1743165.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "4fce72411ef93cf6560a6a3c96a555d342b67095dcb91b193ea14d688c4a97b5"
+dest = "Landscapes/landscape_045.jpg"
+
+[[fixtures]]  # Pexels 2175952
+url = "https://images.pexels.com/photos/2175952/pexels-photo-2175952.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "36df890aa38da6e9ecfdd274bf847adf7dbfe8c73411f4520c77cf22f27fdeba"
+dest = "Landscapes/landscape_046.jpg"
+
+[[fixtures]]  # Pexels 2387877
+url = "https://images.pexels.com/photos/2387877/pexels-photo-2387877.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "3f16931048848cf6b86664d0b64c652f30d9de754d07b19a41c43ecfdc0909a3"
+dest = "Landscapes/landscape_047.jpg"
+
+[[fixtures]]  # Pexels 4254553
+url = "https://images.pexels.com/photos/4254553/pexels-photo-4254553.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "dcf3d195cc524a05184d55204e1f62d02f8f421ae83cb16957ca2cd6bebb3bfe"
+dest = "Landscapes/landscape_048.jpg"
+
+[[fixtures]]  # Pexels 2150347
+url = "https://images.pexels.com/photos/2150347/pexels-photo-2150347.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "f2c1dec9f71e8783c0f32bc2e2f745516d9ceffec686a23ce3a2dcec99b486eb"
+dest = "Landscapes/landscape_049.jpg"
+
+[[fixtures]]  # Pexels 238622
+url = "https://images.pexels.com/photos/238622/pexels-photo-238622.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "c2cd7cc4925afa43e825d732d23f1ef2814dede09312c6c6333b9195d7f3659f"
+dest = "Landscapes/landscape_050.jpg"
+
+[[fixtures]]  # Pexels 954929
+url = "https://images.pexels.com/photos/954929/pexels-photo-954929.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "7259362f775219db438d6bb154ad371ab29491f16412a7f391477dfb52bd5b6b"
+dest = "Landscapes/landscape_051.jpg"
+
+[[fixtures]]  # Pexels 1072179
+url = "https://images.pexels.com/photos/1072179/pexels-photo-1072179.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "7e167aefe666f8288e8cd2c7541d1eff5c72983fe80403d90ea4219016997563"
+dest = "Landscapes/landscape_052.jpg"
+
+[[fixtures]]  # Pexels 2832055
+url = "https://images.pexels.com/photos/2832055/pexels-photo-2832055.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "e6c05a1d5fc3731cdcaa20fbcac3f72aafa477cc792da1d2ad69d41363ad9b41"
+dest = "Landscapes/landscape_053.jpg"
+
+[[fixtures]]  # Pexels 1054289
+url = "https://images.pexels.com/photos/1054289/pexels-photo-1054289.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "a6c7d39760d32d18999358cc2e48ce5244f032862de25799b7b236dda32379c4"
+dest = "Landscapes/landscape_054.jpg"
+
+[[fixtures]]  # Pexels 1553961
+url = "https://images.pexels.com/photos/1553961/pexels-photo-1553961.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "0bfebc8d677f0d5aab384e557b5fcfca7cdbbc1867234b9201aa43fbc9277b4c"
+dest = "Landscapes/landscape_055.jpg"
+
+[[fixtures]]  # Pexels 67386
+url = "https://images.pexels.com/photos/67386/pexels-photo-67386.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "f6d7f3c80f0bc6518f6bec9b7420eae41975980f95062e2895b0033a1185978b"
+dest = "Landscapes/landscape_056.jpg"
+
+[[fixtures]]  # Pexels 248797
+url = "https://images.pexels.com/photos/248797/pexels-photo-248797.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "73ea4799f5a396b4b13eb9acf6f7b6f6b4b0f7f87217553c2c05f5ddc465123e"
+dest = "Landscapes/landscape_057.jpg"
+
+[[fixtures]]  # Pexels 1486974
+url = "https://images.pexels.com/photos/1486974/pexels-photo-1486974.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "e64cf245d6def556ddbe4a4be4909924361a23f5fb3e9778f3bc1835ae211e65"
+dest = "Landscapes/landscape_058.jpg"
+
+[[fixtures]]  # Pexels 1252890
+url = "https://images.pexels.com/photos/1252890/pexels-photo-1252890.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "5b334fc315327970e8baaf907275a413d30643589ecd5ea9aef8abdc4657087d"
+dest = "Landscapes/landscape_059.jpg"
+
+[[fixtures]]  # Pexels 1366909
+url = "https://images.pexels.com/photos/1366909/pexels-photo-1366909.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "d0c1cf1c8a0552937239d3ce4bd5b590ee389d821a8df743a643e69fed2d686d"
+dest = "Landscapes/landscape_060.jpg"
+
+[[fixtures]]  # Pexels 1006121
+url = "https://images.pexels.com/photos/1006121/pexels-photo-1006121.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "9bc6d57c551529196ed5290d9ca65750a730f12f26a0378b75bc343ae63b9cbd"
+dest = "Landscapes/landscape_061.jpg"
+
+[[fixtures]]  # Pexels 1237119
+url = "https://images.pexels.com/photos/1237119/pexels-photo-1237119.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "0e4f03bc0ee76d7932e408634e0c1318aab027ea08b9771f7cff7d03a5b21fdd"
+dest = "Landscapes/landscape_062.jpg"
+
+[[fixtures]]  # Pexels 416986
+url = "https://images.pexels.com/photos/416986/pexels-photo-416986.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "2342cebb6b83abc20bd960b7f6f63a7ce9042daaecb8d0bcfd22bcd6eb8112ab"
+dest = "Landscapes/landscape_063.jpg"
+
+[[fixtures]]  # Pexels 167684
+url = "https://images.pexels.com/photos/167684/pexels-photo-167684.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "964a489ac46b4a07ba91dc0ece9dcc022ebbd1f5e432f401a5be08c9e90b4498"
+dest = "Landscapes/landscape_064.jpg"
+
+[[fixtures]]  # Pexels 135018
+url = "https://images.pexels.com/photos/135018/pexels-photo-135018.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "84f11caf77c9ecefe79e02398ce6e7887eaf5229e81a24578f186d5d0c462a6b"
+dest = "Landscapes/landscape_065.jpg"
+
+[[fixtures]]  # Pexels 1285625
+url = "https://images.pexels.com/photos/1285625/pexels-photo-1285625.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "c709a813725ff7a7814c8099a314912c92b7e0e2c480f78c66bd34d51ffd5db2"
+dest = "Landscapes/landscape_066.jpg"
+
+[[fixtures]]  # Pexels 1578749
+url = "https://images.pexels.com/photos/1578749/pexels-photo-1578749.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "66887ca0a31b74f8138306ab30f99fd6315cb8a0f1ded18c4ec3c9e555c1c213"
+dest = "Landscapes/landscape_067.jpg"
+
+[[fixtures]]  # Pexels 2559484
+url = "https://images.pexels.com/photos/2559484/pexels-photo-2559484.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "e954a3ba893b499ccfd8c752bc2e1295e6a3b9f21503b6c7c7d6741cda6bb658"
+dest = "Landscapes/landscape_068.jpg"
+
+[[fixtures]]  # Pexels 572741
+url = "https://images.pexels.com/photos/572741/pexels-photo-572741.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "5415854b3d3b1b0ded35a30093940fb31b3e79761ed2cae0bdf44cd5779c0fea"
+dest = "Landscapes/landscape_069.jpg"
+
+[[fixtures]]  # Pexels 2086622
+url = "https://images.pexels.com/photos/2086622/pexels-photo-2086622.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "e557aff98bb8c3f7803696ea4c92d41b6fbb5bf85ec224daa2223f04d6b53938"
+dest = "Landscapes/landscape_070.jpg"
+
+[[fixtures]]  # Pexels 733174
+url = "https://images.pexels.com/photos/733174/pexels-photo-733174.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "4f8143dfa375a15a5e178037affc5ccb23ca3d1b9ed1cf32633e3a17b6207434"
+dest = "Landscapes/landscape_071.jpg"
+
+[[fixtures]]  # Pexels 1440476
+url = "https://images.pexels.com/photos/1440476/pexels-photo-1440476.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "45240559dacfa5d0ada8dd72814ddd3c2fbca2aa02773dd79c248c2fc7182807"
+dest = "Landscapes/landscape_072.jpg"
+
+[[fixtures]]  # Pexels 1647962
+url = "https://images.pexels.com/photos/1647962/pexels-photo-1647962.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "481308d5bf1da11b1ba1a693e380ded45a07a05eef759dc60a268f1bc5917632"
+dest = "Landscapes/landscape_073.jpg"
+
+[[fixtures]]  # Pexels 490411
+url = "https://images.pexels.com/photos/490411/pexels-photo-490411.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "6d6f89d50d044e4c8d7cb68e0cb14fb73d13cc4670023c434fc586218ca3984e"
+dest = "Landscapes/landscape_074.jpg"
+
+[[fixtures]]  # Pexels 2310713
+url = "https://images.pexels.com/photos/2310713/pexels-photo-2310713.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "ca9baa36c887faa4f591e41c6f7678d53cfa7054759d5e735c11310bae12dbad"
+dest = "Landscapes/landscape_075.jpg"
+
+[[fixtures]]  # Pexels 1271619
+url = "https://images.pexels.com/photos/1271619/pexels-photo-1271619.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "19a1425fdfd82f26ad489c8d17683d60501f2a85d8947fa36e53aba9df05130f"
+dest = "Landscapes/landscape_076.jpg"
+
+[[fixtures]]  # Pexels 1261728
+url = "https://images.pexels.com/photos/1261728/pexels-photo-1261728.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "711ad37fa5b1933c96b0c7548c532c22109d38ad5474b9c7931f74f63951860d"
+dest = "Landscapes/landscape_077.jpg"
+
+[[fixtures]]  # Pexels 247599
+url = "https://images.pexels.com/photos/247599/pexels-photo-247599.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "c75b7a8aa9655e1a22708673f6d29172663c71322d247c056286eca491e0dcc4"
+dest = "Landscapes/landscape_078.jpg"
+
+[[fixtures]]  # Pexels 315998
+url = "https://images.pexels.com/photos/315998/pexels-photo-315998.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "a1c9372b90aa53f8606ffa04d02df72e75ce847cc732e7c101d490756fc7d707"
+dest = "Landscapes/landscape_079.jpg"
+
+[[fixtures]]  # Pexels 355321
+url = "https://images.pexels.com/photos/355321/pexels-photo-355321.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "0bb9151547f51a4dcd1e30997092ceaf8f76fd2f15dd0a1878edb93cf66b8753"
+dest = "Landscapes/landscape_080.jpg"
+
+[[fixtures]]  # Pexels 1670187
+url = "https://images.pexels.com/photos/1670187/pexels-photo-1670187.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "824a672df9b50a81a7b6304674f58409d2b722e38ff12651e9b6877b178ee46e"
+dest = "Landscapes/landscape_081.jpg"
+
+[[fixtures]]  # Pexels 1366919
+url = "https://images.pexels.com/photos/1366919/pexels-photo-1366919.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "f364ee21544e3980317343af17ced494d548f60036b3d6611c7b5153ebf7adca"
+dest = "Landscapes/landscape_082.jpg"
+
+[[fixtures]]  # Pexels 3643104
+url = "https://images.pexels.com/photos/3643104/pexels-photo-3643104.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "91c018689d3b58d1b7c09ce935eb02112576d2c4d260f5857507fa0af7f20ff3"
+dest = "Landscapes/landscape_083.jpg"
+
+[[fixtures]]  # Pexels 753626
+url = "https://images.pexels.com/photos/753626/pexels-photo-753626.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "9fb3c427fdcbed73151740641cebed6a2b00d2a24f6cf42782de57075c063891"
+dest = "Landscapes/landscape_084.jpg"
+
+[[fixtures]]  # Pexels 1032650
+url = "https://images.pexels.com/photos/1032650/pexels-photo-1032650.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "73f26fab34bce075cecc2be9c606f197174304bbd0b8dd24bb9c8b7591f0c636"
+dest = "Landscapes/landscape_085.jpg"
+
+[[fixtures]]  # Pexels 2387871
+url = "https://images.pexels.com/photos/2387871/pexels-photo-2387871.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "4c632306e92398dfa94f1a9cc08cec98d1e4d43e513c94854fc6c7e161bae222"
+dest = "Landscapes/landscape_086.jpg"
+
+[[fixtures]]  # Pexels 169647
+url = "https://images.pexels.com/photos/169647/pexels-photo-169647.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "493ced41ace6c066fec9be39ff4b8cf794784f4d7575167b02806be38fd2f3ef"
+dest = "Landscapes/landscape_087.jpg"
+
+[[fixtures]]  # Pexels 3560044
+url = "https://images.pexels.com/photos/3560044/pexels-photo-3560044.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "40a7057a75dee59dffd1e540d94aff65d8093ba3083b3d665759ad958d4a2df7"
+dest = "Landscapes/landscape_088.jpg"
+
+[[fixtures]]  # Pexels 2387793
+url = "https://images.pexels.com/photos/2387793/pexels-photo-2387793.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "35b403910b8af3eef8a5ccb2eb563b0d0f1c472e38c16e2bbdd60265e945c27c"
+dest = "Landscapes/landscape_089.jpg"
+
+[[fixtures]]  # Pexels 1659438
+url = "https://images.pexels.com/photos/1659438/pexels-photo-1659438.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "cf8cdc0ee571a21b4799a13031d2258fcdddce7f6f8373bc6afbf52ed8b947a1"
+dest = "Landscapes/landscape_090.jpg"
+
+[[fixtures]]  # Pexels 3408743
+url = "https://images.pexels.com/photos/3408743/pexels-photo-3408743.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "a2ec9a18a606462829ff6fb26a78f0bb6f5e639d7f4b6ee591039f3999d88a0f"
+dest = "Landscapes/landscape_091.jpg"
+
+[[fixtures]]  # Pexels 2832034
+url = "https://images.pexels.com/photos/2832034/pexels-photo-2832034.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "9f156b7953e946308e8aab7c06155b2bf4058fcf87988e3f945603dedbdcb032"
+dest = "Landscapes/landscape_092.jpg"
+
+[[fixtures]]  # Pexels 691668
+url = "https://images.pexels.com/photos/691668/pexels-photo-691668.jpeg?auto=compress&cs=tinysrgb&w=1100"
+sha256 = "6357e37861d2607f4bf284ea13cf229aec1cbdd32a9df40248690013d932cd4b"
+dest = "Landscapes/landscape_093.jpg"

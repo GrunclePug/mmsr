@@ -9,6 +9,15 @@ where each file sits, what the axes are called, and which controls to show.
 Swap the server and you get a different layout of the same files. Everything
 the viewer needs from a server is described in [docs/api.md](docs/api.md).
 
+![Three photographs floating on a lake at sunset, with reflections, mountains and forest around them](docs/screenshots/hero.webp)
+
+![93 landscape photographs arranged by the embeddings plugin: a 3D t-SNE of SigLIP 2 image embeddings snapped to a grid, so night skies, coastlines, cities and mountain lakes each gather together](docs/screenshots/embeddings.webp)
+
+The screenshots come from
+[`docs/screenshots/screenshots.toml`](docs/screenshots/screenshots.toml), using
+photographs from [Pexels](https://www.pexels.com/license/); run the
+`screenshots` workflow to regenerate them.
+
 ## Features
 
 - **Scales to large catalogs.** Tens of thousands of points. Files are decoded
