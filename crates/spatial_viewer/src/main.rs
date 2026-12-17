@@ -3762,15 +3762,11 @@ mod tests {
         app.update();
     }
 
-    /// Picking a menu item closes the menu; the command must still reach
-    /// the video the menu was opened for.
-    #[test]
-    fn a_menu_command_that_closes_the_menu_still_acts_on_its_video() {
-        const PATH: &str = "clip.mp4";
+    fn billboard_menu_test_app(scene: ExplorerScene, actions: item_actions::ItemActions) -> App {
         let mut app = App::new();
         app.add_plugins(MinimalPlugins);
         app.add_plugins(ContextMenuPlugin::<BillboardMenuCommand>::default());
-        app.insert_resource(test_scene());
+        app.insert_resource(scene);
         app.init_resource::<RenderResolutionSettings>();
         app.init_resource::<PauseMenuState>();
         app.init_resource::<UiInputCapture>();
@@ -3782,14 +3778,14 @@ mod tests {
         app.init_resource::<FolderHandles>();
         app.init_resource::<ArrangementHistory>();
         app.init_resource::<FolderControls>();
-        app.init_resource::<item_actions::ItemActions>();
+        app.insert_resource(actions);
         app.init_resource::<DownloadSettings>();
         app.init_resource::<StartMenuState>();
         app.init_resource::<spatial_viewer_ui::PluginsPanel>();
         app.init_resource::<spatial_viewer_ui::ViewerNotices>();
         app.init_resource::<ImageMorph>();
         app.insert_resource(MediaSettings::in_memory());
-        app.insert_resource(BillboardMenuTarget::video(7, PATH));
+        app.init_resource::<BillboardMenuTarget>();
         app.init_non_send_resource::<ClipboardHandle>();
         app.add_message::<WorldRightClick>();
         app.add_message::<FolderCommand>();
@@ -3799,6 +3795,129 @@ mod tests {
                 .after(ContextMenuSystems::Input)
                 .before(ContextMenuSystems::Render),
         );
+        app
+    }
+
+    struct CountingCatalogServer {
+        base_url: String,
+        total_requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        catalog_requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl CountingCatalogServer {
+        fn start(action_id: &str) -> Self {
+            use std::io::{BufRead, BufReader, ErrorKind, Write};
+            use std::sync::{
+                atomic::{AtomicBool, AtomicUsize, Ordering},
+                Arc,
+            };
+
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind synthetic host");
+            listener
+                .set_nonblocking(true)
+                .expect("configure nonblocking listener");
+            let base_url = format!("http://{}", listener.local_addr().expect("listener addr"));
+            let body = serde_json::to_string(&spatial_api::ActionCatalogResponse {
+                actions: vec![spatial_api::ActionDescriptor {
+                    id: action_id.to_owned(),
+                    plugin_id: "synthetic.plugin".to_owned(),
+                    label: action_id.to_owned(),
+                    section: String::new(),
+                    kind: spatial_api::ActionEntryKind::Action,
+                    scope: spatial_api::ActionTargetScope::SingleBillboard,
+                    when: spatial_api::CapPredicate::Always,
+                    effects: vec![spatial_api::EffectKind::Toast],
+                    dynamic_state: false,
+                    value: None,
+                    disabled: false,
+                    hidden: false,
+                    state_authoritative: false,
+                    job_state: None,
+                }],
+                ..Default::default()
+            })
+            .expect("serialize synthetic action catalog");
+            let total_requests = Arc::new(AtomicUsize::new(0));
+            let catalog_requests = Arc::new(AtomicUsize::new(0));
+            let stop = Arc::new(AtomicBool::new(false));
+            let thread_total = Arc::clone(&total_requests);
+            let thread_catalog = Arc::clone(&catalog_requests);
+            let thread_stop = Arc::clone(&stop);
+
+            let handle = std::thread::spawn(move || {
+                while !thread_stop.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((mut socket, _)) => {
+                            let _ = socket.set_nonblocking(false);
+                            let _ =
+                                socket.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                            let mut reader = BufReader::new(socket.try_clone().expect("clone"));
+                            let mut request_line = String::new();
+                            if reader.read_line(&mut request_line).unwrap_or(0) > 0 {
+                                thread_total.fetch_add(1, Ordering::AcqRel);
+                                if request_line.starts_with("GET /actions/catalog") {
+                                    thread_catalog.fetch_add(1, Ordering::AcqRel);
+                                }
+                                let mut header = String::new();
+                                while header != "\r\n" {
+                                    header.clear();
+                                    if reader.read_line(&mut header).unwrap_or(0) == 0 {
+                                        break;
+                                    }
+                                }
+                                let _ = write!(
+                                    socket,
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                    body.len()
+                                );
+                            }
+                        }
+                        Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                            std::thread::sleep(std::time::Duration::from_millis(2));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+
+            Self {
+                base_url,
+                total_requests,
+                catalog_requests,
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        fn total_requests(&self) -> usize {
+            self.total_requests
+                .load(std::sync::atomic::Ordering::Acquire)
+        }
+
+        fn catalog_requests(&self) -> usize {
+            self.catalog_requests
+                .load(std::sync::atomic::Ordering::Acquire)
+        }
+    }
+
+    impl Drop for CountingCatalogServer {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::Release);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    /// Picking a menu item closes the menu; the command must still reach
+    /// the video the menu was opened for.
+    #[test]
+    fn a_menu_command_that_closes_the_menu_still_acts_on_its_video() {
+        const PATH: &str = "clip.mp4";
+        let mut app = billboard_menu_test_app(test_scene(), item_actions::ItemActions::default());
+        app.insert_resource(BillboardMenuTarget::video(7, PATH));
 
         let mut menu = app
             .world_mut()
@@ -3833,6 +3952,121 @@ mod tests {
         let mut points = image_morph::tests::scattered(7);
         points[6].point_key = None;
         assert_eq!(use_as_target(points), (true, None));
+    }
+
+    #[test]
+    fn offline_gallery_does_not_poll_action_catalog() {
+        const PATH: &str = "clip.mp4";
+        let health = ui_gallery::offline_health();
+        let supports_item_actions = health
+            .capabilities
+            .iter()
+            .any(|capability| capability == spatial_api::CAPABILITY_ITEM_ACTIONS_V1);
+        assert!(
+            supports_item_actions,
+            "offline gallery health should keep advertising item_actions_v1"
+        );
+
+        let server = CountingCatalogServer::start("synthetic::inspect");
+        let mut scene = test_scene();
+        scene.client = SpatialApiClient::new(&server.base_url);
+        let mut app =
+            billboard_menu_test_app(scene, item_actions::ItemActions::new(supports_item_actions));
+        app.insert_resource(ui_gallery::UiGalleryRun::new(std::path::PathBuf::from(
+            "unused-gallery-out",
+        )));
+        app.insert_resource(BillboardMenuTarget::video(7, PATH));
+
+        // Other systems in the billboard menu chain (both before and after the
+        // skipped action driver) still run during gallery mode.
+        {
+            let mut menu = app
+                .world_mut()
+                .resource_mut::<spatial_viewer_ui::ContextMenu<BillboardMenuCommand>>();
+            menu.open(
+                Vec2::ZERO,
+                spatial_viewer_ui::ContextMenuModel {
+                    title: PATH.to_owned(),
+                    sections: Vec::new(),
+                },
+            );
+            menu.activate(BillboardMenuCommand::SetSpeed(1.25), false);
+        }
+        app.world_mut().resource_mut::<PauseMenuState>().paused = true;
+
+        for _ in 0..5 {
+            app.update();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        app.update();
+
+        assert_eq!(
+            app.world().resource::<MediaSettings>().video(PATH).speed,
+            1.25,
+            "billboard menu commands should keep running when gallery mode skips action polling"
+        );
+        assert!(
+            !app.world()
+                .resource::<spatial_viewer_ui::ContextMenu<BillboardMenuCommand>>()
+                .is_open(),
+            "refresh_billboard_menu downstream of drive_item_actions should still run in gallery mode"
+        );
+        assert_eq!(
+            server.catalog_requests(),
+            0,
+            "offline gallery must not request /actions/catalog"
+        );
+        assert_eq!(
+            server.total_requests(),
+            0,
+            "offline gallery must not send any requests to the synthetic host"
+        );
+        assert!(app
+            .world()
+            .resource::<item_actions::ItemActions>()
+            .is_stale());
+    }
+
+    #[test]
+    fn regular_session_polls_action_catalog_when_supported() {
+        let server = CountingCatalogServer::start("synthetic::inspect");
+        let mut scene = test_scene();
+        scene.client = SpatialApiClient::new(&server.base_url);
+        let mut app = billboard_menu_test_app(scene, item_actions::ItemActions::new(true));
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            app.update();
+            let loaded = !app
+                .world()
+                .resource::<item_actions::ItemActions>()
+                .sections_for(spatial_api::ActionTargetScope::SingleBillboard, None, &[])
+                .is_empty();
+            if loaded {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "regular viewer session did not fetch the action catalog within timeout"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        let sections = app
+            .world()
+            .resource::<item_actions::ItemActions>()
+            .sections_for(spatial_api::ActionTargetScope::SingleBillboard, None, &[]);
+        let labels: Vec<&str> = sections
+            .iter()
+            .flat_map(|section| section.items.iter())
+            .filter_map(|item| match item {
+                spatial_viewer_ui::ContextMenuItem::Action { label, .. } => Some(label.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(labels, ["synthetic::inspect"]);
+        assert_eq!(server.catalog_requests(), 1);
+        assert_eq!(server.total_requests(), 1);
     }
 
     /// Cutting away what is near would leave a hole in the picture.

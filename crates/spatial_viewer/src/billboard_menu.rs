@@ -41,6 +41,7 @@ use crate::media_decode::{still_frame_arguments, MediaLocation, VideoSource};
 use crate::media_probe::{MediaInfo, MediaProbe, MediaProbes};
 use crate::media_settings::{MediaSettings, SubtitleChoice, VideoFileSettings};
 use crate::scenery::Simulation;
+use crate::ui_gallery::UiGalleryRun;
 use crate::video_controls::{format_seconds_mmss, VideoControlsState};
 use crate::video_stream::VideoPlaybackState;
 use crate::video_strip::{nearest_strip_hit, VideoStripHitQuery};
@@ -106,7 +107,7 @@ pub(crate) fn billboard_menu_systems(
 ) -> bevy::ecs::schedule::ScheduleConfigs<bevy::ecs::system::ScheduleSystem> {
     (
         apply_billboard_menu_commands,
-        drive_item_actions,
+        drive_item_actions.run_if(not(resource_exists::<UiGalleryRun>)),
         open_billboard_menu,
         refresh_billboard_menu,
     )
