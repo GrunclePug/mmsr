@@ -49,6 +49,9 @@ fn plugin_process() {
     let mut socket = unsafe { UnixStream::from_raw_fd(raw.parse().unwrap()) };
     let data = PathBuf::from(std::env::var_os("SPATIAL_DATA_DIR").unwrap());
     let version = std::env::var("PLUGIN_VERSION").unwrap_or_default();
+    if let Ok(delay) = std::env::var("PLUGIN_START_DELAY_MS") {
+        thread::sleep(Duration::from_millis(delay.parse().unwrap()));
+    }
     let mut runs = fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -195,6 +198,7 @@ struct Release {
     deps: Vec<(String, String)>,
     network: Vec<String>,
     healthy: bool,
+    start_delay_ms: u64,
     requires: Vec<String>,
     asset: Option<(String, String)>,
     entry: Option<String>,
@@ -210,6 +214,7 @@ impl Release {
             deps: Vec::new(),
             network: Vec::new(),
             healthy: true,
+            start_delay_ms: 0,
             requires: Vec::new(),
             asset: None,
             entry: None,
@@ -233,6 +238,12 @@ impl Release {
         self
     }
 
+    /// Starts this long after spawning, as on a machine with slow disks.
+    fn slow_start(mut self, millis: u64) -> Self {
+        self.start_delay_ms = millis;
+        self
+    }
+
     fn unhealthy(mut self) -> Self {
         self.healthy = false;
         self
@@ -248,9 +259,10 @@ fn worker_script(release: &Release) -> String {
     let exe = std::env::current_exe().unwrap();
     let escaped = exe.to_str().unwrap().replace('\'', "'\"'\"'");
     format!(
-        "#!/bin/sh\nPLUGIN_VERSION={} PLUGIN_HEALTH={} exec '{escaped}' --exact plugin_process --nocapture\n",
+        "#!/bin/sh\nPLUGIN_VERSION={} PLUGIN_HEALTH={} PLUGIN_START_DELAY_MS={} exec '{escaped}' --exact plugin_process --nocapture\n",
         release.version,
         if release.healthy { "ok" } else { "bad" },
+        release.start_delay_ms,
     )
 }
 
@@ -1513,7 +1525,12 @@ fn uninstall_is_blocked_by_dependents_and_disabling_cascades_on_request() {
 fn bundled_dependencies_gate_resolution_and_a_changed_bundle_disables_at_startup() {
     let (scratch, remotes) = setup();
     let repo = remotes.repo("o", "app", None);
-    repo.publish(&Release::new("1.0.0").dep("builtin:demo", "^1"));
+    // Slower than the time a crash-looping dependency takes to be disabled.
+    repo.publish(
+        &Release::new("1.0.0")
+            .dep("builtin:demo", "^1")
+            .slow_start(1500),
+    );
     repo.publish(&Release::new("2.0.0").dep("builtin:demo", "^2"));
     let bundled = scratch.path().join("bundled");
     let write_demo = |version: &str| {
@@ -1523,7 +1540,10 @@ fn bundled_dependencies_gate_resolution_and_a_changed_bundle_disables_at_startup
             format!("id = \"demo\"\nversion = \"{version}\"\nhost_api = \"^1\"\nruntime = \"rust\"\nentry = \"worker\"\n"),
         )
         .unwrap();
-        fs::write(bundled.join("demo/worker"), "").unwrap();
+        // A working dependency, so only the version gate decides the outcome.
+        let worker = bundled.join("demo/worker");
+        fs::write(&worker, worker_script(&Release::new(version))).unwrap();
+        fs::set_permissions(&worker, fs::Permissions::from_mode(0o755)).unwrap();
     };
     write_demo("1.0.0");
     {
