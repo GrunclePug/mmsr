@@ -14,13 +14,15 @@ default = ["solari", "dlss"]
 solari = ["bevy/bevy_solari"]
 # NVIDIA DLSS Super Resolution & Ray Reconstruction. Requires the NVIDIA DLSS
 # SDK, Vulkan headers, and clang at build time (see ../../DLSS.md).
-dlss = ["solari", "dep:dlss_wgpu", "dep:uuid", "dep:wgpu"]
+dlss = ["solari", "dep:ash", "dep:dlss_wgpu", "dep:uuid", "dep:wgpu"]
 
 [dependencies]
 ab_glyph = "0.2"
 anyhow = "1"
 # The system clipboard, for the context menu's "Copy path".
 arboard = { version = "3", default-features = false }
+# Matches the Vulkan types used by wgpu-hal for the NGX command handoff.
+ash = { version = "0.38", default-features = false, optional = true }
 # Platform folder lookups (the Pictures folder, wherever the OS redirects it)
 # for frames saved from the context menu.
 dirs = "6"

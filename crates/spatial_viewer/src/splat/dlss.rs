@@ -37,6 +37,8 @@
 //! modes render MORE pixels than SR's of the same name, so compare RR
 //! performance with SR quality; DLSS.md has the numbers.
 
+#[cfg(feature = "dlss")]
+use ash::vk;
 use bevy::prelude::*;
 use bevy::render::extract_resource::ExtractResource;
 use bevy::render::settings::{Backends, RenderCreation, WgpuSettings};
@@ -775,12 +777,40 @@ impl DlssContext {
                     }),
             );
         }
-        let mut encoder = render_context.render_device().create_command_encoder(
-            &wgpu::CommandEncoderDescriptor {
-                label: Some("DLSS"),
-            },
-        );
+        let device = render_context.render_device().wgpu_device();
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("DLSS"),
+        });
+        let storage_stages = vk::PipelineStageFlags::VERTEX_SHADER
+            | vk::PipelineStageFlags::FRAGMENT_SHADER
+            | vk::PipelineStageFlags::COMPUTE_SHADER;
+        let transfer = vk::PipelineStageFlags::TRANSFER;
+        let transfer_write = vk::AccessFlags::TRANSFER_WRITE;
+
+        // dlss_wgpu tracks the output as storage. wgpu transitions it to GENERAL
+        // before this buffer, with shader access only. Extend that dependency
+        // to the transfer write from NGX's vkCmdClearColorImage.
+        record_ngx_barrier(
+            device,
+            &mut encoder,
+            storage_stages,
+            transfer,
+            vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+                .dst_access_mask(transfer_write),
+        )?;
         self.evaluate(&mut encoder, adapter, inputs)?;
+        // The next wgpu transition also scopes its source to shader access.
+        // Make the clear's writes available before handing the image back.
+        record_ngx_barrier(
+            device,
+            &mut encoder,
+            transfer,
+            storage_stages,
+            vk::MemoryBarrier::default()
+                .src_access_mask(transfer_write)
+                .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE),
+        )?;
         render_context.add_command_buffer(encoder.finish());
         Ok(())
     }
@@ -868,6 +898,36 @@ impl DlssContext {
                     .map_err(|error| format!("{error:?}"))
             }
         }
+    }
+}
+
+#[cfg(feature = "dlss")]
+fn record_ngx_barrier(
+    device: &wgpu::Device,
+    encoder: &mut wgpu::CommandEncoder,
+    source: vk::PipelineStageFlags,
+    destination: vk::PipelineStageFlags,
+    barrier: vk::MemoryBarrier<'_>,
+) -> Result<(), &'static str> {
+    use wgpu::hal::api::Vulkan;
+
+    // SAFETY: The encoder belongs to this device. The barrier is recorded
+    // outside any pass and leaves all image layouts and ownership to wgpu.
+    unsafe {
+        let device = device.as_hal::<Vulkan>().ok_or("DLSS requires Vulkan")?;
+        encoder.as_hal_mut::<Vulkan, _, _>(|encoder| {
+            let encoder = encoder.ok_or("Could not access the DLSS Vulkan command encoder")?;
+            device.raw_device().cmd_pipeline_barrier(
+                encoder.raw_handle(),
+                source,
+                destination,
+                vk::DependencyFlags::empty(),
+                &[barrier],
+                &[],
+                &[],
+            );
+            Ok(())
+        })
     }
 }
 

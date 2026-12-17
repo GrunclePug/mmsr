@@ -340,14 +340,17 @@ post-processing in one queue submission. Whole-view DLSS reads the current
 colour, depth and motion attachments directly. A tracked clear initializes
 the destination before the raw Vulkan write so wgpu's first-use clear
 cannot erase the result. The layer-only target already starts initialized.
+Vulkan memory barriers around NGX evaluation order its transfer clear between
+wgpu's shader-scoped image transitions.
 
 The camera keeps its normal jitter. Flat backgrounds and planar reflections
 project the sampled ray or surface point into the unjittered source image.
 This keeps screen-space detail aligned with the 3D scene.
 
-On a supported Vulkan device with `DLSS_SDK` set, this test alternates solid
-red and blue inputs with history reset. It checks the output of the very
-first frame and the next frame for both Ray Reconstruction and Super Resolution.
+On an NVIDIA Vulkan device with `DLSS_SDK` and the Khronos validation layer,
+this debug test checks for synchronization hazards and reads back solid red
+and blue frames before and after resizing. It runs Super Resolution and also
+checks Ray Reconstruction when the device supports it.
 
 ```sh
 cargo test --locked -p spatial_viewer --features dlss --bin spatial_viewer dlss_reads_the_current_frame -- --ignored

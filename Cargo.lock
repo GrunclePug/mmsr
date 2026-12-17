@@ -7255,6 +7255,7 @@ dependencies = [
  "ab_glyph",
  "anyhow",
  "arboard",
+ "ash",
  "ashpd",
  "bcdec_rs",
  "bevy",
