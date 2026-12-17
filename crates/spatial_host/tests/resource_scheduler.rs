@@ -874,6 +874,9 @@ gpu = true
 
     #[test]
     fn embeddings_plugin_advertises_and_handles_resource_control_rpcs() {
+        // Keep the absent daemon socket private and short enough for Unix sockets.
+        let daemon_dir = tempfile::tempdir_in("/tmp").unwrap();
+        let daemon_socket = daemon_dir.path().join("media-index.sock");
         let (mut host, peer) = UnixStream::pair().unwrap();
         host.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let reader = peer.try_clone().unwrap();
@@ -929,38 +932,52 @@ gpu = true
             );
         }
 
-        // Exercise plugin.resource_pause -> plugin.resource_resume -> plugin.resource_reclaim.
         send_req(
             &mut host,
             2,
-            PLUGIN_RESOURCE_PAUSE,
-            json!({"seq": 1, "lease_ids": [], "reason": "preempt"}),
+            PLUGIN_CONFIGURE,
+            json!({"config_rev": 1, "settings": {"socket_path": daemon_socket}}),
         );
-        let paused: ResourcePauseResult = serde_json::from_value(recv_ok(&mut host, 2)).unwrap();
-        assert!(paused.paused);
+        recv_ok(&mut host, 2);
+
+        let pause = |sock: &mut UnixStream, id, seq| -> ResourcePauseResult {
+            send_req(
+                sock,
+                id,
+                PLUGIN_RESOURCE_PAUSE,
+                json!({"seq": seq, "lease_ids": [], "reason": "preempt"}),
+            );
+            serde_json::from_value(recv_ok(sock, id)).unwrap()
+        };
+        let paused = pause(&mut host, 3, 2);
+        assert!(paused.paused, "{paused:?}");
         assert_eq!(paused.retained_vram_mib, 0);
 
+        // An older pause request reports the current state without changing it.
+        assert!(pause(&mut host, 4, 1).paused);
         write_json_rpc(
             &mut host,
             &RpcMessage::Notification(spatial_plugin_protocol::RpcNotification::new(
                 PLUGIN_RESOURCE_RESUME,
-                json!({"seq": 1, "lease_ids": []}),
+                json!({"seq": 2, "lease_ids": []}),
             )),
         )
         .unwrap();
+        assert!(!pause(&mut host, 5, 1).paused);
 
         send_req(
             &mut host,
-            3,
+            6,
             PLUGIN_RESOURCE_RECLAIM,
-            json!({"seq": 2, "target_vram_mib": 1024, "gpu_index": 0}),
+            json!({"target_vram_mib": 1024, "gpu_index": 0}),
         );
         let reclaimed: ResourceReclaimResult =
-            serde_json::from_value(recv_ok(&mut host, 3)).unwrap();
+            serde_json::from_value(recv_ok(&mut host, 6)).unwrap();
+        assert_eq!(reclaimed.released_vram_mib, 0);
         assert_eq!(reclaimed.retained_vram_mib, 0);
 
-        send_req(&mut host, 4, PLUGIN_SHUTDOWN, Value::Null);
-        let _ = recv_ok(&mut host, 4);
+        send_req(&mut host, 7, PLUGIN_SHUTDOWN, Value::Null);
+        recv_ok(&mut host, 7);
         server_thread.join().unwrap().unwrap();
     }
 }
