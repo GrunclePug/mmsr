@@ -52,6 +52,9 @@ const GRACE: Duration = Duration::from_secs(5);
 const RESTART_DELAY: Duration = Duration::from_millis(250);
 const HEALTH_INTERVAL: Duration = Duration::from_secs(15);
 const CRASH_WINDOW: Duration = Duration::from_secs(60);
+/// A worker that keeps starting slowly gets up to this many times the
+/// configured startup timeout.
+const MAX_STARTUP_GROWTH: u32 = 16;
 const MAX_LOG_LINES: usize = 500;
 const MAX_FILE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_QUEUED_CALLS: usize = 128;
@@ -61,6 +64,22 @@ const MAX_CHANNEL_PAYLOAD_BYTES: usize = 64 * 1024;
 const CHANNEL_RATE_LIMIT_PER_SEC: usize = 64;
 const CHANNEL_BOUNCE_LIMIT: usize = 16;
 const CHANNEL_BOUNCE_WINDOW: Duration = Duration::from_millis(500);
+
+/// How the supervisor runs plugin workers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SupervisorOptions {
+    /// How long a new worker may take to connect, greet the host and apply
+    /// its settings.
+    pub startup_timeout: Duration,
+}
+
+impl Default for SupervisorOptions {
+    fn default() -> Self {
+        Self {
+            startup_timeout: GRACE,
+        }
+    }
+}
 
 pub type SourceReadRoots = Arc<RwLock<BTreeMap<String, Vec<PathBuf>>>>;
 
@@ -384,6 +403,9 @@ struct InFlight {
 struct Worker {
     next_start: Instant,
     crashes: VecDeque<Instant>,
+    /// The time the next start may take: the configured timeout, grown after
+    /// each start that ran out of it.
+    startup_timeout: Duration,
     active: Option<Active>,
     waiting: VecDeque<Call>,
     logs: VecDeque<String>,
@@ -429,6 +451,7 @@ impl YieldWait {
 
 struct Actor {
     registry: Registry,
+    startup_timeout: Duration,
     catalog: Option<CatalogReader>,
     scheduler: Option<Scheduler>,
     broker_wake: Option<Wake>,
@@ -451,9 +474,18 @@ struct Actor {
 
 impl Supervisor {
     pub fn start(state_dir: &Path, bundled: Option<&Path>, paths: &[PathBuf]) -> Result<Self> {
+        Self::start_with_options(state_dir, bundled, paths, SupervisorOptions::default())
+    }
+
+    pub fn start_with_options(
+        state_dir: &Path,
+        bundled: Option<&Path>,
+        paths: &[PathBuf],
+        options: SupervisorOptions,
+    ) -> Result<Self> {
         let registry = Registry::load(state_dir, bundled, paths)?;
         let (tx, rx) = mpsc::sync_channel(256);
-        let mut actor = Actor::new(registry, tx.clone());
+        let mut actor = Actor::new(registry, tx.clone(), options);
         let plugins_rev = actor.plugins_rev.clone();
         thread::Builder::new()
             .name("spatial-plugin-supervisor".into())
@@ -754,8 +786,9 @@ impl Default for CallOptions {
 }
 
 impl Actor {
-    fn new(registry: Registry, tx: SyncSender<Command>) -> Self {
+    fn new(registry: Registry, tx: SyncSender<Command>, options: SupervisorOptions) -> Self {
         let mut actor = Self {
+            startup_timeout: options.startup_timeout,
             workers: registry
                 .plugins
                 .keys()
@@ -765,6 +798,7 @@ impl Actor {
                         Worker {
                             next_start: Instant::now(),
                             crashes: VecDeque::new(),
+                            startup_timeout: options.startup_timeout,
                             active: None,
                             waiting: VecDeque::new(),
                             logs: VecDeque::new(),
@@ -1414,6 +1448,7 @@ impl Actor {
                 .or_insert_with(|| Worker {
                     next_start: Instant::now(),
                     crashes: VecDeque::new(),
+                    startup_timeout: self.startup_timeout,
                     active: None,
                     waiting: VecDeque::new(),
                     logs: VecDeque::new(),
@@ -1482,13 +1517,15 @@ impl Actor {
             let exit = match active.process.exited() {
                 Ok(Some(status)) => Some(format!("Plugin exited with {status}")),
                 Err(error) => Some(error.to_string()),
-                Ok(None) if !active.ready && now >= active.deadline => {
-                    Some("Plugin handshake timed out".into())
-                }
                 Ok(None) => None,
             };
+            let slow = !active.ready && now >= active.deadline;
             if let Some(reason) = exit {
                 self.reset(&id, &reason, true);
+                continue;
+            }
+            if slow {
+                self.restart_slow_start(&id);
                 continue;
             }
             let mut pause_timeouts = Vec::new();
@@ -1606,7 +1643,7 @@ impl Actor {
                     ready: false,
                     configured_rev: None,
                     in_flight_config_rev: None,
-                    deadline: now + GRACE,
+                    deadline: now + worker.startup_timeout,
                     next_check: now + HEALTH_INTERVAL,
                     in_flight: BTreeMap::new(),
                     reads: 0,
@@ -1615,6 +1652,33 @@ impl Actor {
             }
             Err(error) => self.reset(id, &error.to_string(), true),
         }
+    }
+
+    /// A worker still running when its startup time ran out is slow, not
+    /// broken. It restarts with twice the time, up to a limit, and never counts
+    /// towards the crash-loop guard, so a busy machine cannot disable it.
+    /// Queued calls wait for the restart, as after a crash, until even the
+    /// longest startup time has run out.
+    fn restart_slow_start(&mut self, id: &str) {
+        let configured = self.startup_timeout;
+        let worker = self.workers.get_mut(id).expect("known worker");
+        let spent = worker.startup_timeout;
+        worker.startup_timeout = next_startup_timeout(spent, configured);
+        let reason = format!(
+            "Plugin did not start within {spent:?}; retrying with {:?}",
+            worker.startup_timeout
+        );
+        if spent == worker.startup_timeout {
+            for call in worker.waiting.drain(..) {
+                report(
+                    call.reply,
+                    Err(Failure::Unavailable(format!(
+                        "Plugin did not start within {spent:?}"
+                    ))),
+                );
+            }
+        }
+        self.reset(id, &reason, false);
     }
 
     fn set_error(&mut self, id: &str, reason: &str) {
@@ -2027,7 +2091,8 @@ impl Actor {
                         CAPABILITY_REACTIVE_SESSIONS_V1.into(),
                     ],
                 };
-                self.internal(id, PLUGIN_HELLO, json!(params), Reply::Hello);
+                let timeout = self.workers[id].startup_timeout;
+                self.internal_with_timeout(id, PLUGIN_HELLO, json!(params), timeout, Reply::Hello);
             }
             TransportEvent::Frame(frame) if frame.kind == FrameKind::JsonRpc => {
                 match frame.decode_json_rpc() {
@@ -2047,17 +2112,24 @@ impl Actor {
             settings: plugin.settings.clone(),
             config_rev: plugin.config_rev,
         };
+        let timeout = self.workers[id].startup_timeout;
         let active = self.active(id).expect("configuring worker");
         debug_assert!(active.in_flight_config_rev.is_none());
         active.in_flight_config_rev = Some(params.config_rev);
         active.ready = false;
-        active.deadline = Instant::now() + GRACE;
+        active.deadline = Instant::now() + timeout;
         self.registry
             .plugins
             .get_mut(id)
             .expect("known plugin")
             .status = PluginStatus::Starting;
-        self.internal(id, PLUGIN_CONFIGURE, json!(params), Reply::Configure);
+        self.internal_with_timeout(
+            id,
+            PLUGIN_CONFIGURE,
+            json!(params),
+            timeout,
+            Reply::Configure,
+        );
     }
 
     fn rpc(&mut self, id: &str, message: RpcMessage, reservation: Option<Arc<MemoryReservation>>) {
@@ -2135,6 +2207,11 @@ impl Actor {
                                 plugin.message = None;
                                 plugin.settings.clone()
                             };
+                            let configured = self.startup_timeout;
+                            self.workers
+                                .get_mut(id)
+                                .expect("known worker")
+                                .startup_timeout = configured;
                             self.bump_plugins_rev();
                             if wants_config_panel {
                                 self.internal(
@@ -3394,6 +3471,10 @@ fn report(reply: Reply, result: CallResult) {
     }
 }
 
+fn next_startup_timeout(spent: Duration, configured: Duration) -> Duration {
+    (spent * 2).min(configured * MAX_STARTUP_GROWTH)
+}
+
 fn record_crash(crashes: &mut VecDeque<Instant>, now: Instant) -> bool {
     while crashes
         .front()
@@ -3410,6 +3491,18 @@ mod tests {
     use super::*;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn a_slow_start_doubles_the_startup_timeout_up_to_sixteen_times_the_configured_one() {
+        let configured = Duration::from_secs(5);
+        let mut timeout = configured;
+        let mut seen = vec![];
+        for _ in 0..6 {
+            timeout = next_startup_timeout(timeout, configured);
+            seen.push(timeout.as_secs());
+        }
+        assert_eq!(seen, [10, 20, 40, 80, 80, 80]);
+    }
 
     const ID: &str = "builtin:fixture";
 
@@ -3434,7 +3527,7 @@ mod tests {
         fs::set_permissions(&worker, fs::Permissions::from_mode(0o755)).unwrap();
         let registry = Registry::load(&state, Some(&plugin), &[]).unwrap();
         let (tx, _rx) = mpsc::sync_channel(8);
-        let mut actor = Actor::new(registry, tx);
+        let mut actor = Actor::new(registry, tx, SupervisorOptions::default());
         actor.start(ID);
         (scratch, actor)
     }
@@ -3475,6 +3568,60 @@ mod tests {
         next.acknowledge(2, 12);
         next.acknowledge(1, 12);
         assert!(next.remaining.is_empty());
+    }
+
+    #[test]
+    fn a_worker_that_keeps_starting_slowly_is_retried_without_counting_crashes() {
+        // The fixture worker stays alive and never greets the host.
+        let (_scratch, mut actor) = actor();
+        let (reply, replies) = mpsc::channel();
+        actor.workers.get_mut(ID).unwrap().waiting.push_back(Call {
+            id: 1,
+            method: "test.queued".into(),
+            params: Value::Null,
+            attachments: Vec::new(),
+            grants: Vec::new(),
+            timeout: Duration::from_secs(1),
+            reply: Reply::User(reply, None),
+            abandoned: Default::default(),
+        });
+        let mut timeouts = vec![];
+        for attempt in 1..=7 {
+            let deadline = actor.active(ID).expect("a started worker").deadline;
+            actor.tick(deadline);
+            let worker = &actor.workers[ID];
+            assert!(worker.active.is_none() && worker.crashes.is_empty());
+            let plugin = &actor.registry.plugins[ID];
+            assert!(plugin.enabled);
+            assert_eq!(plugin.status, PluginStatus::Starting);
+            timeouts.push(worker.startup_timeout.as_secs());
+            // The queued call waits until even the longest startup time ran out.
+            match replies.try_recv() {
+                Err(_) => assert_ne!(attempt, 5),
+                Ok(result) => {
+                    assert_eq!(attempt, 5);
+                    assert!(matches!(result, Err(Failure::Unavailable(_))));
+                }
+            }
+            let restart = worker.next_start;
+            actor.tick(restart);
+        }
+        assert_eq!(timeouts, [10, 20, 40, 80, 80, 80, 80]);
+
+        // The next start gets all of the grown time, and succeeding resets it.
+        let packets = writer(&mut actor, 4);
+        actor.configure(ID);
+        let configure = request(packets.try_recv().unwrap());
+        let call = &actor.active(ID).unwrap().in_flight[&configure.id.as_u64().unwrap()];
+        assert!(call.deadline >= Instant::now() + Duration::from_secs(79));
+        actor.rpc(
+            ID,
+            RpcMessage::Response(RpcResponse::ok(configure.id, Value::Null)),
+            None,
+        );
+        assert!(actor.active(ID).unwrap().ready);
+        assert_eq!(actor.workers[ID].startup_timeout, GRACE);
+        assert_eq!(actor.registry.plugins[ID].status, PluginStatus::Running);
     }
 
     #[test]

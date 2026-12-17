@@ -7,12 +7,14 @@ use std::sync::Arc;
 use anyhow::{bail, Context, Result};
 use spatial_host::resources::HostConfig;
 use spatial_host::server::Host;
+use spatial_host::supervisor::SupervisorOptions;
 
 const HELP: &str = "Usage: spatial_host [--host HOST] [--port PORT] [--state-dir DIR]
                     [--plugins-dir DIR] [--path-plugin DIR]...
                     [--token TOKEN | --token-file FILE] [--write-token-file FILE]
                     [--gpu-vram-mib MIB] [--gpu-headroom-mib MIB]
-                    [--ram-mib MIB] [--ram-headroom-mib MIB] [--cpu-limit N]";
+                    [--ram-mib MIB] [--ram-headroom-mib MIB] [--cpu-limit N]
+                    [--plugin-startup-timeout-ms MS]";
 
 struct Options {
     host: String,
@@ -24,6 +26,7 @@ struct Options {
     token_file: Option<PathBuf>,
     write_token_file: Option<PathBuf>,
     resources: HostConfig,
+    supervision: SupervisorOptions,
 }
 
 impl Default for Options {
@@ -41,6 +44,7 @@ impl Default for Options {
             token_file: None,
             write_token_file: None,
             resources: HostConfig::default(),
+            supervision: SupervisorOptions::default(),
         }
     }
 }
@@ -51,12 +55,16 @@ fn options(args: impl IntoIterator<Item = String>) -> Result<Option<Options>> {
 
 fn options_with_env(
     args: impl IntoIterator<Item = String>,
-    env_lookup: impl FnMut(&str) -> Option<String>,
+    mut env_lookup: impl FnMut(&str) -> Option<String>,
 ) -> Result<Option<Options>> {
     let mut options = Options {
-        resources: HostConfig::from_env_lookup(env_lookup),
+        resources: HostConfig::from_env_lookup(&mut env_lookup),
         ..Options::default()
     };
+    if let Some(millis) = env_lookup("SPATIAL_PLUGIN_STARTUP_TIMEOUT_MS") {
+        options.supervision.startup_timeout =
+            startup_timeout(&millis).context("Invalid SPATIAL_PLUGIN_STARTUP_TIMEOUT_MS")?;
+    }
     let mut args = args.into_iter();
     while let Some(flag) = args.next() {
         if matches!(flag.as_str(), "-h" | "--help") {
@@ -123,6 +131,11 @@ fn options_with_env(
                 }
                 options.resources.cpu_limit = Some(limit);
             }
+            "--plugin-startup-timeout-ms" => {
+                options.supervision.startup_timeout =
+                    startup_timeout(&args.next().with_context(value)?)
+                        .context("Invalid --plugin-startup-timeout-ms")?;
+            }
             _ => bail!("Unknown option {flag}"),
         }
     }
@@ -130,6 +143,14 @@ fn options_with_env(
         bail!("Use either --token or --token-file");
     }
     Ok(Some(options))
+}
+
+fn startup_timeout(millis: &str) -> Result<std::time::Duration> {
+    let millis: u64 = millis.trim().parse()?;
+    if millis == 0 {
+        bail!("must be at least 1");
+    }
+    Ok(std::time::Duration::from_millis(millis))
 }
 
 fn write_token_file(path: &Path, token: &str) -> Result<()> {
@@ -185,6 +206,7 @@ fn main() -> Result<()> {
         options.plugins_dir.as_deref(),
         &options.paths,
         options.resources,
+        options.supervision,
     )?);
     let listen: SocketAddr = (options.host.as_str(), options.port)
         .to_socket_addrs()?
@@ -450,6 +472,32 @@ mod resource_option_tests {
 
         let err = options_with_env(["--cpu-limit".to_owned(), "0".to_owned()], |_| None);
         assert!(err.is_err());
+    }
+
+    #[test]
+    fn plugin_startup_timeout_comes_from_env_or_flag_and_rejects_zero() {
+        let default = options_with_env([], |_| None).unwrap().unwrap();
+        assert_eq!(default.supervision, SupervisorOptions::default());
+        let env =
+            |key: &str| (key == "SPATIAL_PLUGIN_STARTUP_TIMEOUT_MS").then(|| "30000".to_owned());
+        let parsed = options_with_env([], env).unwrap().unwrap();
+        assert_eq!(
+            parsed.supervision.startup_timeout,
+            std::time::Duration::from_secs(30)
+        );
+        let parsed = options_with_env(
+            ["--plugin-startup-timeout-ms".to_owned(), "45000".to_owned()],
+            env,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            parsed.supervision.startup_timeout,
+            std::time::Duration::from_secs(45)
+        );
+        let zero = ["--plugin-startup-timeout-ms".to_owned(), "0".to_owned()];
+        assert!(options_with_env(zero, |_| None).is_err());
+        assert!(options_with_env([], |_| Some("0".to_owned())).is_err());
     }
 }
 

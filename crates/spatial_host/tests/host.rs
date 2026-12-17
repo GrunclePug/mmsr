@@ -637,7 +637,7 @@ mod live_plugin {
     };
     use spatial_host::catalog::approved_path;
     use spatial_host::session::{Sessions, Stream};
-    use spatial_host::supervisor::{CallOptions, ReadGrant, Supervisor};
+    use spatial_host::supervisor::{CallOptions, ReadGrant, Supervisor, SupervisorOptions};
     use spatial_plugin_protocol::content::methods::*;
     use spatial_plugin_protocol::{
         read_frame, write_json_rpc, EnrichBatchParams, FrameKind, LayoutProjectParams,
@@ -832,11 +832,17 @@ mod live_plugin {
                 continue;
             };
             match request.method.as_str() {
-                PLUGIN_HELLO => reply(
-                    &mut socket,
-                    &request,
-                    json!({"protocol_version":1,"plugin_version":"1.0.0"}),
-                ),
+                PLUGIN_HELLO => {
+                    if alias == "sluggish" {
+                        // Healthy, but slow to answer, as on a machine with a stalled disk.
+                        thread::sleep(SLUGGISH_HELLO);
+                    }
+                    reply(
+                        &mut socket,
+                        &request,
+                        json!({"protocol_version":1,"plugin_version":"1.0.0"}),
+                    )
+                }
                 PLUGIN_CONFIGURE => {
                     reply(&mut socket, &request, Value::Null);
                     if alias == "alpha" || alias == "beta" {
@@ -2526,6 +2532,44 @@ role = "primary"
             filtered && refilled,
             "filter submitted: {filtered}, page refilled: {refilled}"
         );
+    }
+
+    const SLUGGISH_HELLO: Duration = Duration::from_millis(400);
+
+    #[test]
+    fn a_slow_start_is_retried_with_more_time_and_never_disables_the_plugin() {
+        let scratch = tempfile::tempdir().unwrap();
+        let state = scratch.path().join("state");
+        let plugins = scratch.path().join("plugins");
+        manifest(&plugins, "sluggish", "");
+        executable(&plugins, "sluggish");
+        // Shorter than the plugin needs at first: 150, then 300, then 600 ms.
+        let options = SupervisorOptions {
+            startup_timeout: Duration::from_millis(150),
+        };
+        let supervisor =
+            Supervisor::start_with_options(&state, Some(&plugins), &[], options).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let plugin = loop {
+            let list = supervisor.list().unwrap();
+            let plugin = list
+                .plugins
+                .into_iter()
+                .find(|plugin| plugin.id == "builtin:sluggish")
+                .unwrap();
+            assert!(plugin.enabled, "{plugin:?}");
+            if plugin.status == PluginStatus::Running || Instant::now() >= deadline {
+                break plugin;
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(plugin.status, PluginStatus::Running, "{plugin:?}");
+        let logs = supervisor.logs("builtin:sluggish").unwrap().lines;
+        let slow = logs
+            .iter()
+            .filter(|line| line.contains("did not start within"))
+            .count();
+        assert!(slow >= 2, "{logs:?}");
     }
 
     fn yield_fixture(scratch: &Path) -> (Sessions, Supervisor, std::path::PathBuf) {

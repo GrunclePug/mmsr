@@ -42,7 +42,7 @@ use crate::pkgmgr::{self, PackageManager, PkgError, PkgOptions};
 use crate::resources::{ResourceConfig, ResourceProbe};
 use crate::scheduler::{Lane, Scheduler};
 use crate::session::{ItemTarget, MediaTarget, SessionBusy, SessionExpired, Sessions};
-use crate::supervisor::{Failure, PendingCall, Plugin, Supervisor};
+use crate::supervisor::{Failure, PendingCall, Plugin, Supervisor, SupervisorOptions};
 use crate::viewer_modules::{
     self, ViewerModuleCache, ARTIFACT_CACHE_CONTROL, ARTIFACT_SHA256_HEADER, LIST_CACHE_CONTROL,
     VIEWER_PLUGINS_PATH, VIEWER_PROXY_PREFIX, WASM_CONTENT_TYPE,
@@ -185,21 +185,24 @@ impl Host {
         Self::with_options(token, state, plugins, paths, PkgOptions::default())
     }
 
-    /// Creates a production host wired with OS hardware probing and CLI/env resource overrides.
+    /// Creates a production host wired with OS hardware probing and CLI/env
+    /// resource and plugin supervision overrides.
     pub fn with_resource_config(
         token: String,
         state: &Path,
         plugins: Option<&Path>,
         paths: &[PathBuf],
         resources: ResourceConfig,
+        supervision: SupervisorOptions,
     ) -> Result<Self> {
-        Self::with_probe(
+        Self::with_parts(
             token,
             state,
             plugins,
             paths,
             PkgOptions::default(),
             ResourceProbe::system(resources),
+            supervision,
         )
     }
 
@@ -231,6 +234,26 @@ impl Host {
         options: PkgOptions,
         probe: ResourceProbe,
     ) -> Result<Self> {
+        Self::with_parts(
+            token,
+            state,
+            plugins,
+            paths,
+            options,
+            probe,
+            SupervisorOptions::default(),
+        )
+    }
+
+    fn with_parts(
+        token: String,
+        state: &Path,
+        plugins: Option<&Path>,
+        paths: &[PathBuf],
+        options: PkgOptions,
+        probe: ResourceProbe,
+        supervision: SupervisorOptions,
+    ) -> Result<Self> {
         if token.is_empty() || token.bytes().any(|byte| !byte.is_ascii_graphic()) {
             bail!("Token must contain printable non-space ASCII characters");
         }
@@ -243,7 +266,7 @@ impl Host {
         let default_workers = cores.saturating_sub((cores / 8).max(2)).max(1);
         let scheduler = Scheduler::with_resources(default_workers, probe);
         let viewer_modules = Arc::new(ViewerModuleCache::new());
-        let supervisor = Supervisor::start(&state, plugins, paths)?;
+        let supervisor = Supervisor::start_with_options(&state, plugins, paths, supervision)?;
         supervisor.attach_scheduler(scheduler.clone())?;
         supervisor.attach_viewer_cache(Arc::clone(&viewer_modules))?;
         let packages = PackageManager::new(&state, supervisor.clone(), options);
