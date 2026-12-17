@@ -3357,6 +3357,16 @@ mod discovery {
     use spatial_api::*;
     use spatial_sdk::{CancelToken, CrawlerHandler, PluginContext};
     use std::os::unix::fs::PermissionsExt;
+
+    /// The longest a test waits for a plugin to start or for something a job
+    /// will do. A job stops within its time budget (120 s by default), so
+    /// waiting longer cannot change the outcome, and a plugin that starts
+    /// within 40 s is running by then even after timing out at 5, 10 and 20 s.
+    /// Slow disks need far more than an idle machine: with every fsync stalled
+    /// for a second, `discovery_runs_pools_and_fetches_together_within_bounds`
+    /// takes 57 s instead of 1 s.
+    const JOB_BOUND_MS: u64 = 125_000;
+    const JOB_BOUND: Duration = Duration::from_millis(JOB_BOUND_MS);
     const ID: &str = "builtin:gallery";
     struct Gallery;
     impl spatial_sdk::PluginLifecycle for Gallery {
@@ -3562,7 +3572,7 @@ mod discovery {
                 let tmp = ctx.data_dir().join(".opening.tmp");
                 fs::write(&tmp, p.target_id.as_bytes())?;
                 fs::rename(&tmp, ctx.data_dir().join("opening"))?;
-                let end = Instant::now() + Duration::from_secs(10);
+                let end = Instant::now() + JOB_BOUND;
                 while !ctx.data_dir().join("resume").exists() {
                     anyhow::ensure!(Instant::now() < end, "open timed out");
                     thread::sleep(Duration::from_millis(10));
@@ -3684,7 +3694,7 @@ mod discovery {
         ) -> anyhow::Result<Vec<CandidateScore>> {
             if p.target_revision == 21 {
                 fs::write(ctx.data_dir().join("score-occupied"), b"")?;
-                let deadline = Instant::now() + Duration::from_secs(5);
+                let deadline = Instant::now() + JOB_BOUND;
                 while !ctx.data_dir().join("release-score").exists() && Instant::now() < deadline {
                     cancel.check()?;
                     thread::sleep(Duration::from_millis(10));
@@ -3801,7 +3811,7 @@ label = "Map""#,
         });
         let mut ready = false;
         let mut seed = None;
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + JOB_BOUND;
         while seed.is_none() || !ready {
             match rx
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
@@ -3851,7 +3861,7 @@ label = "Map""#,
             })
         });
         let marker = |name: &str| {
-            let end = Instant::now() + Duration::from_secs(6);
+            let end = Instant::now() + JOB_BOUND;
             loop {
                 if let Some(p) = walkdir::WalkDir::new(scratch.path())
                     .into_iter()
@@ -3885,7 +3895,7 @@ label = "Map""#,
     fn target_crawl(bad: bool) {
         let (scratch, h, id, point_key, _rx) = target_fixture();
         let api = &h.api;
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + JOB_BOUND;
         let target_id = api
             .target_open(&TargetOpen {
                 session_id: id.clone(),
@@ -3955,7 +3965,7 @@ label = "Map""#,
         if bad {
             gallery.push_str("<img src='/bad.png'>");
         }
-        http.recv_timeout(Duration::from_secs(5))
+        http.recv_timeout(JOB_BOUND)
             .unwrap()
             .unwrap()
             .respond(tiny_http::Response::from_data(gallery))
@@ -3995,7 +4005,7 @@ label = "Map""#,
         }
         assert!(!marked("closed"));
         for data in (11..=if bad { 14 } else { 13 }).map(test_png) {
-            http.recv_timeout(Duration::from_secs(5))
+            http.recv_timeout(JOB_BOUND)
                 .unwrap()
                 .unwrap()
                 .respond(tiny_http::Response::from_data(data))
@@ -4104,7 +4114,7 @@ label = "Map""#,
         ready: bool,
         count: usize,
     ) -> String {
-        let deadline = Instant::now() + Duration::from_secs(12);
+        let deadline = Instant::now() + JOB_BOUND;
         loop {
             let (id, available, n) = rx
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
@@ -4137,7 +4147,7 @@ label = "Map""#,
         }
     }
     fn job(api: &SpatialApiClient, id: &str, task: &str) -> DiscoveryJob {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + JOB_BOUND;
         loop {
             let j = api
                 .discovery_state(id)
@@ -4183,7 +4193,7 @@ label = "Map""#,
         thread::spawn(move || {
             while !routes.is_empty() {
                 let request = http
-                    .recv_timeout(Duration::from_secs(10))
+                    .recv_timeout(JOB_BOUND)
                     .unwrap()
                     .unwrap_or_else(|| panic!("never asked for {:?}", routes.keys()));
                 assert!(request
@@ -4353,12 +4363,12 @@ label = "Map""#,
                 request_id: "fetch".into(),
             })
             .unwrap();
-        http.recv_timeout(Duration::from_secs(5))
+        http.recv_timeout(JOB_BOUND)
             .unwrap()
             .unwrap()
             .respond(tiny_http::Response::from_data(test_png(12)))
             .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + JOB_BOUND;
         let data = loop {
             if let Some(marker) = walkdir::WalkDir::new(scratch.path())
                 .into_iter()
@@ -4387,7 +4397,7 @@ label = "Map""#,
     fn discovery_merged_limits_and_schema_failure_are_isolated() {
         let (_scratch, h, id, _offers) = fixture_with(true);
         let api = &h.api;
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + JOB_BOUND;
         while api
             .discovery_schemas(&id)
             .unwrap()
@@ -4665,7 +4675,7 @@ label = "Map""#,
         let server = thread::spawn(move || {
             let mut held = vec![];
             for _ in 0..7 {
-                let request = http.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+                let request = http.recv_timeout(JOB_BOUND).unwrap().unwrap();
                 let size = match request.url() {
                     "/gallery" => {
                         let data = tiny_http::Response::from_data(gallery(30..36));
@@ -4681,12 +4691,12 @@ label = "Map""#,
                     held.push((size, request));
                 }
             }
-            release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            release_rx.recv_timeout(JOB_BOUND).unwrap();
             for (size, request) in held {
                 let _ = request.respond(tiny_http::Response::from_data(test_png(size)));
             }
         });
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + JOB_BOUND;
         while api.discovery_state(&id).unwrap().jobs[0].staged < 3 {
             assert!(
                 Instant::now() < deadline,
@@ -4804,7 +4814,7 @@ label = "Map""#,
                 ),
                 ("/a.png", test_png(41)),
             ] {
-                let req = http.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+                let req = http.recv_timeout(JOB_BOUND).unwrap().unwrap();
                 assert_eq!(req.url(), path);
                 if path != "/gallery" {
                     fetches += 1;
@@ -5001,7 +5011,7 @@ label = "Map""#,
         let server = thread::spawn(move || {
             let next = |wait| http.recv_timeout(Duration::from_millis(wait)).unwrap();
             // Four pools list at once, and no fifth.
-            let listings: Vec<_> = (0..4).map(|_| next(10_000).unwrap()).collect();
+            let listings: Vec<_> = (0..4).map(|_| next(JOB_BOUND_MS).unwrap()).collect();
             assert!(next(200).is_none());
             for request in listings {
                 // Every pool lists the same images.
@@ -5012,7 +5022,7 @@ label = "Map""#,
             let mut seen = std::collections::BTreeSet::new();
             let mut fetches = vec![];
             while fetches.len() < 6 || seen.len() < 7 {
-                let request = next(10_000).unwrap();
+                let request = next(JOB_BOUND_MS).unwrap();
                 assert!(seen.insert(request.url().to_owned()), "{}", request.url());
                 if request.url() == "/pool4" {
                     let page = tiny_http::Response::from_data(gallery(28..32));
@@ -5023,7 +5033,7 @@ label = "Map""#,
             }
             assert!(next(200).is_none());
             while seen.len() < 13 || !fetches.is_empty() {
-                let request = fetches.pop().unwrap_or_else(|| next(10_000).unwrap());
+                let request = fetches.pop().unwrap_or_else(|| next(JOB_BOUND_MS).unwrap());
                 seen.insert(request.url().to_owned());
                 let size = request.url()[1..3].parse().unwrap();
                 let image = tiny_http::Response::from_data(test_png(size));
@@ -5106,7 +5116,7 @@ label = "Map""#,
         let budget = CrawlBudget::default();
         for _ in 0..budget.pages {
             let request = http
-                .recv_timeout(Duration::from_secs(10))
+                .recv_timeout(JOB_BOUND)
                 .unwrap()
                 .expect("a queued image was dropped");
             let page: u32 = request.url()[1..]
@@ -5206,14 +5216,14 @@ label = "Map""#,
             request_id: "started".into(),
         };
         let task = api.discovery_jobs(&original).unwrap();
-        http.recv_timeout(Duration::from_secs(5))
+        http.recv_timeout(JOB_BOUND)
             .unwrap()
             .unwrap()
             .respond(tiny_http::Response::from_data(test_png(17)))
             .unwrap();
 
         let marker = |name: &str| {
-            let until = Instant::now() + Duration::from_secs(3);
+            let until = Instant::now() + JOB_BOUND;
             loop {
                 if let Some(entry) = walkdir::WalkDir::new(scratch.path())
                     .into_iter()
@@ -5301,12 +5311,12 @@ label = "Map""#,
                 request_id: "score-hold".into(),
             })
             .unwrap();
-        http.recv_timeout(Duration::from_secs(5))
+        http.recv_timeout(JOB_BOUND)
             .unwrap()
             .unwrap()
             .respond(tiny_http::Response::from_data(test_png(19)))
             .unwrap();
-        let until = Instant::now() + Duration::from_secs(3);
+        let until = Instant::now() + JOB_BOUND;
         let score = loop {
             if let Some(entry) = walkdir::WalkDir::new(scratch.path())
                 .into_iter()
@@ -5398,7 +5408,7 @@ label = "Map""#,
         })
         .unwrap();
         let task = start(api, &run(&id), "lost");
-        let next = || http.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+        let next = || http.recv_timeout(JOB_BOUND).unwrap().unwrap();
         next()
             .respond(tiny_http::Response::from_data(gallery(20..21)))
             .unwrap();
@@ -5434,7 +5444,7 @@ label = "Map""#,
                 _ => true,
             });
         });
-        sessions.recv_timeout(Duration::from_secs(12)).unwrap()
+        sessions.recv_timeout(JOB_BOUND).unwrap()
     }
     #[test]
     fn discovery_crawler_offline_since_startup_keeps_its_catalog_pool() {
