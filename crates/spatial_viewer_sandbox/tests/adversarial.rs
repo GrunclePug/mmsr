@@ -397,8 +397,10 @@ fn enforces_per_module_and_global_memory_bomb_limiter() {
     assert!(worker2.load_module_sync(spec_a).is_running());
     assert!(worker2.load_module_sync(spec_b).is_running());
 
-    // Step 1: mod_a succeeds (+4 MiB -> ~4.125 MiB), mod_b hits 5 MiB global cap and quarantines.
+    // Module A grows first (+4 MiB -> ~4.125 MiB), then B hits the 5 MiB
+    // global cap on its turn with the tick it carried over.
     let _ = worker2.step_sync(FrameInput::new(0.05));
+    let _ = worker2.step_sync(FrameInput::new(0.0));
     assert!(worker2.module_status(&key_a).unwrap().is_running());
     assert_eq!(
         worker2.module_status(&key_b).unwrap().fault().unwrap().kind,
@@ -1730,7 +1732,8 @@ fn enforces_surface_b_bounds_dirty_rect_resize_and_global_memory_cap() {
     );
     let key_b = spec_b.key.clone();
     assert!(worker.load_module_sync(spec_b).is_running());
-    let outs_b = worker.step_sync(FrameInput::new(0.05));
+    // B's first tick is due immediately. A stays below its next tick interval.
+    let outs_b = worker.step_sync(FrameInput::new(0.001));
     let out_b = outs_b.iter().find(|o| o.key == key_b).unwrap();
     assert!(
         !out_b

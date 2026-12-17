@@ -10,9 +10,8 @@ use std::time::Duration;
 use crossbeam_channel::{self, Receiver, Sender};
 use sha2::{Digest, Sha256};
 
-use crate::engine::{ModuleInstance, SandboxEngine, SandboxError};
+use crate::engine::{ModuleInstance, SandboxEngine, SandboxError, FRAME_EPOCH_MS};
 use crate::host_state::push_coalesced_surface_update;
-use crate::slice::Slice;
 use crate::types::{
     FaultKind, FrameInput, LogLine, ModuleFault, ModuleFrameOutput, ModuleKey, ModuleSpec,
     ModuleStatus, MorphStatus, PluginEvent, SceneSnapshot, SurfaceUpdate,
@@ -21,8 +20,8 @@ use crate::types::{
 /// Maximum simultaneously loaded viewer modules across the entire viewer.
 pub const MAX_ACTIVE_MODULES: usize = 16;
 
-/// Global frame execution budget shared across active modules in round-robin order (`4 ms`).
-pub const GLOBAL_FRAME_SLICE_BUDGET: Duration = Duration::from_millis(4);
+/// Global frame execution budget, reserved for one module per frame in round-robin order.
+pub const GLOBAL_FRAME_SLICE_BUDGET: Duration = Duration::from_millis(FRAME_EPOCH_MS);
 
 /// Maximum queued discrete events kept per module in the inbound FIFO.
 pub const MAX_INBOUND_EVENTS_PER_MODULE: usize = 64;
@@ -85,7 +84,6 @@ struct RuntimeCore {
     revisions: BTreeMap<ModuleKey, (u64, u64)>,
     next_generation: u64,
     round_robin_cursor: usize,
-    global_frame_slice: Duration,
     latest_scene: Option<SceneSnapshot>,
     morph: Arc<MorphStatus>,
     inbound_events: BTreeMap<ModuleKey, VecDeque<PluginEvent>>,
@@ -99,7 +97,6 @@ impl RuntimeCore {
             revisions: BTreeMap::new(),
             next_generation: 1,
             round_robin_cursor: 0,
-            global_frame_slice: GLOBAL_FRAME_SLICE_BUDGET,
             latest_scene: None,
             morph: Arc::default(),
             inbound_events: BTreeMap::new(),
@@ -300,9 +297,8 @@ impl RuntimeCore {
             return;
         }
 
-        // Accumulate clamped `dt` across ALL running modules BEFORE the `4 ms`
-        // round-robin loop so modules skipped when the global slice expires
-        // never drop elapsed time.
+        // Accumulate clamped `dt` for all running modules, including those
+        // waiting for a turn.
         if dt > 0.0 {
             for rec in self.modules.values_mut() {
                 if rec.status.is_running() && rec.instance.is_some() {
@@ -312,16 +308,10 @@ impl RuntimeCore {
             }
         }
 
-        let frame = Slice::start(self.global_frame_slice);
         let len = keys.len();
         let start_cursor = self.round_robin_cursor % len;
-        let mut stepped = 0usize;
 
         for offset in 0..len {
-            let remaining = frame.remaining();
-            if stepped > 0 && remaining.is_none() {
-                break;
-            }
             let idx = (start_cursor + offset) % len;
             let key = &keys[idx];
 
@@ -380,12 +370,7 @@ impl RuntimeCore {
                 inst.set_scenery(scenery);
                 (
                     active_gen,
-                    inst.step_events(
-                        &batch,
-                        scene_ref,
-                        &self.morph,
-                        remaining.unwrap_or_default(),
-                    ),
+                    inst.step_events(&batch, scene_ref, &self.morph, GLOBAL_FRAME_SLICE_BUDGET),
                 )
             };
 
@@ -414,7 +399,8 @@ impl RuntimeCore {
             }
 
             self.round_robin_cursor = (idx + 1) % len;
-            stepped += 1;
+            // One guest's full allowance reserves the entire shared slice.
+            break;
         }
     }
 
@@ -1655,9 +1641,6 @@ mod tests {
 
     #[test]
     fn step_frame_accumulates_clamped_dt_across_skipped_modules() {
-        let mut core = RuntimeCore::new();
-        core.global_frame_slice = Duration::ZERO;
-
         let make_spec = |id: &str| ModuleSpec {
             key: ModuleKey::new("p", id),
             plugin_id: "builtin:p".to_owned(),
@@ -1675,9 +1658,8 @@ mod tests {
             wasm_bytes: Arc::from([]),
         };
 
-        // Insert two Running records (first_tick_pending = false) — without instances,
-        // verify dt accumulation + clamping logic directly on `ModuleRecord`, and
-        // test end-to-end skipped-module dt preservation in `tests/lifecycle.rs`.
+        // The end-to-end deferral test in tests/lifecycle.rs verifies tick
+        // carry-over with live modules.
         let mut rec = ModuleRecord::new_loading(make_spec("a"), 1);
         rec.status = ModuleStatus::Running;
         rec.first_tick_pending = false;

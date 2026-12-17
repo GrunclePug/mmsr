@@ -962,142 +962,55 @@ fn pre_reload_queued_events_do_not_leak_into_reloaded_instance() {
 }
 
 #[test]
-fn skipped_module_preserves_accumulated_clamped_dt_across_global_frame_slice() {
-    // Two bulk-memory `memory.fill` spinners ("aa/spin1", "ab/spin2") deterministically
-    // hit EpochTimeout (`>= 3 ms` + `>= 1 ms` >= `4 ms` global frame slice), guaranteeing
-    // Module C ("zz/keep") is skipped on Frame 1 while still preserving its accumulated dt
-    // for later frames with `dt = 0.0`.
-    let mut spin_on_event = Function::new([]);
-    spin_on_event.instruction(&Instruction::LocalGet(0));
-    spin_on_event.instruction(&Instruction::I32Load8U(mem0(0)));
-    spin_on_event.instruction(&Instruction::I32Eqz); // FrameTick == 0
-    spin_on_event.instruction(&Instruction::If(BlockType::Empty));
-    spin_on_event.instruction(&Instruction::Loop(BlockType::Empty));
-    spin_on_event.instruction(&Instruction::I32Const(0));
-    spin_on_event.instruction(&Instruction::I32Const(0x55));
-    spin_on_event.instruction(&Instruction::I32Const(65_536));
-    spin_on_event.instruction(&Instruction::MemoryFill(0));
-    spin_on_event.instruction(&Instruction::Br(0));
-    spin_on_event.instruction(&Instruction::End);
-    spin_on_event.instruction(&Instruction::End);
-    spin_on_event.instruction(&Instruction::End);
-    let spin_core = build_core_plugin_module(&[], false, noop_init_fn(), spin_on_event, vec![]);
-    let spin_bytes = build_test_component(TestComponentSpec {
-        initial_pages: 1,
-        static_data: vec![],
-        host_imports: vec![],
-        core_module: spin_core,
-        extra_component_import: None,
-        omit_on_event: false,
-    });
-
-    // Module C ("zz/keep"): logs "TICK" on every FrameTick.
-    let mut keep_on_event = Function::new([]);
-    keep_on_event.instruction(&Instruction::LocalGet(0));
-    keep_on_event.instruction(&Instruction::I32Load8U(mem0(0)));
-    keep_on_event.instruction(&Instruction::I32Eqz); // FrameTick == 0
-    keep_on_event.instruction(&Instruction::If(BlockType::Empty));
-    keep_on_event.instruction(&Instruction::I32Const(1)); // Info
-    keep_on_event.instruction(&Instruction::I32Const(100));
-    keep_on_event.instruction(&Instruction::I32Const(4));
-    keep_on_event.instruction(&Instruction::Call(0)); // host_log("TICK")
-    keep_on_event.instruction(&Instruction::End);
-    keep_on_event.instruction(&Instruction::End);
-    let keep_core = build_core_plugin_module(
-        &[HostImportSpec::HostLog],
-        false,
-        noop_init_fn(),
-        keep_on_event,
-        vec![],
-    );
-    let keep_bytes = build_test_component(TestComponentSpec {
-        initial_pages: 1,
-        static_data: vec![(100, b"TICK".to_vec())],
-        host_imports: vec![HostImportSpec::HostLog],
-        core_module: keep_core,
-        extra_component_import: None,
-        omit_on_event: false,
-    });
-
+fn round_robin_defers_batches_that_cannot_get_a_full_slice() {
     let engine = Arc::new(SandboxEngine::new().expect("engine"));
-    let worker = SandboxWorker::new_sync(Arc::clone(&engine));
-
-    // Load "zz/keep" first and consume its initial `first_tick_pending` tick.
-    let keep_limits = ViewerModuleLimits {
-        max_tick_hz: 20, // interval = 0.05s
-        ..Default::default()
-    };
-    let keep_spec = make_test_spec(
-        "zz",
-        "keep",
-        keep_bytes,
-        all_viewer_permissions(),
-        keep_limits,
-    );
-    let keep_key = keep_spec.key.clone();
-    assert!(worker.load_module_sync(keep_spec).is_running());
-    let warmup = worker.step_sync(FrameInput::new(0.05));
-    assert_eq!(warmup.len(), 1);
-    assert_eq!(warmup[0].logs[0].message, "TICK");
-
-    // Load "aa/spin1" and "ab/spin2" (both sort before "zz/keep"; cursor is at 0).
-    let spin_limits = ViewerModuleLimits {
-        max_fuel_per_frame: ViewerModuleLimits::HARD_MAX_FUEL_PER_FRAME,
-        ..Default::default()
-    };
-    let spin1 = make_test_spec(
-        "aa",
-        "spin1",
-        spin_bytes.clone(),
-        all_viewer_permissions(),
-        spin_limits,
-    );
-    let spin2 = make_test_spec(
-        "ab",
-        "spin2",
-        spin_bytes,
-        all_viewer_permissions(),
-        spin_limits,
-    );
-    let spin1_key = spin1.key.clone();
-    assert!(worker.load_module_sync(spin1).is_running());
-    assert!(worker.load_module_sync(spin2).is_running());
+    let worker = SandboxWorker::spawn(Arc::clone(&engine)).expect("spawn worker");
+    let bytes = build_full_lifecycle_component();
+    let keys = ["a", "b"].map(|id| {
+        let spec = make_test_spec(
+            "round-robin",
+            id,
+            bytes.clone(),
+            all_viewer_permissions(),
+            ViewerModuleLimits::default(),
+        );
+        let key = spec.key.clone();
+        assert!(worker.load_module_sync(spec).is_running());
+        key
+    });
     let _ = worker.try_collect_frame();
 
-    // Frame 1 (dt = 0.06s >= 0.05s interval):
-    // Spinners exhaust the 4 ms global frame slice via EpochTimeout before reaching
-    // "zz/keep", so "zz/keep" MUST be skipped on Frame 1 while preserving its dt!
-    let outs1 = worker.step_sync(FrameInput::new(0.06));
-    let spin1_out = outs1
-        .iter()
-        .find(|o| o.key == spin1_key)
-        .expect("spin1 fault");
-    assert_eq!(
-        spin1_out.status.fault().expect("spin1 trapped").kind,
-        FaultKind::EpochTimeout
-    );
-    assert!(
-        !outs1.iter().any(|o| o.key == keep_key),
-        "zz/keep should have been skipped on Frame 1 after 4 ms slice expired"
-    );
-
-    // Subsequent frames with dt = 0.0 (zero new delta time!):
-    // "zz/keep" MUST still deliver FrameTick from the dt accumulated before Frame 1's loop.
-    let mut keep_ticked = false;
-    for _ in 0..2 {
-        let outs = worker.step_sync(FrameInput::new(0.0));
-        if outs
-            .iter()
-            .any(|o| o.key == keep_key && o.logs.iter().any(|l| l.message == "TICK"))
-        {
-            keep_ticked = true;
-            break;
+    for turn in 0..32 {
+        // B uses carried-over time on its first two turns. Then both guests
+        // become ready every frame, exercising the round-robin cursor.
+        let mut frame = FrameInput::new(if matches!(turn, 1 | 3) { 0.0 } else { 0.05 });
+        if turn == 0 {
+            frame.push_event(keys[1].clone(), PluginEvent::UiClick(1));
         }
+        let outputs = worker.step_sync(frame);
+        assert_eq!(outputs.len(), 1, "expected one full slice on turn {turn}");
+        let output = &outputs[0];
+        assert_eq!(output.key, keys[turn % keys.len()]);
+        assert!(output.status.is_running(), "{:?}", output.status);
+        assert!(output
+            .surfaces
+            .iter()
+            .any(|update| matches!(update, SurfaceUpdate::DirtyRect { .. })));
+        assert_eq!(
+            output
+                .logs
+                .iter()
+                .filter(|log| log.message == "clicked")
+                .count(),
+            usize::from(turn == 1),
+        );
     }
-    assert!(
-        keep_ticked,
-        "zz/keep must deliver its preserved dt from Frame 1 even when later frames pass dt = 0.0"
-    );
+
+    assert_eq!(worker.active_module_count(), 2);
+    worker.shutdown();
+    assert_eq!(engine.watchdog().active_count(), 0);
+    assert_eq!(engine.resources().wasm_bytes_used(), 0);
+    assert_eq!(engine.resources().surface_bytes_used(), 0);
 }
 
 // ---------------------------------------------------------------------------

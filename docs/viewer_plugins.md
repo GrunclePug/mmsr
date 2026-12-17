@@ -95,9 +95,10 @@ when paired with an OS-trusted backend plugin.
   counts, so a busy machine does not get a well-behaved module quarantined;
   elsewhere all time does.
 - **Fair global frame slicing**: Active modules share a `4 ms` round-robin
-  execution slice per frame (`MAX_ACTIVE_MODULES = 16`). Clamped `dt` is
-  accumulated across all running modules before the slice begins so skipped
-  modules do not lose time.
+  execution slice per worker frame (`MAX_ACTIVE_MODULES = 16`). Each batch
+  reserves the full slice, so one ready module runs per worker frame. Deferred
+  modules keep their queued events and accumulate elapsed time up to the
+  existing tick clamp.
 - **Cumulative memory limiters**: `AggregateResourceLimiter` bounds linear
   memory, tables, instances, and per-module memory (`max_memory_mib`, clamped
   to host ceilings) as well as global Wasm memory and global Surface B pixel
