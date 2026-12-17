@@ -55,6 +55,10 @@ const CRASH_WINDOW: Duration = Duration::from_secs(60);
 /// A worker that keeps starting slowly gets up to this many times the
 /// configured startup timeout.
 const MAX_STARTUP_GROWTH: u32 = 16;
+/// A worker whose start-up runs out of the longest start-up time this many
+/// times since it was last ready is not responding: it waits for the user to
+/// restart, re-enable or update it.
+const MAX_CAPPED_STARTS: u32 = 3;
 const MAX_LOG_LINES: usize = 500;
 const MAX_FILE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_QUEUED_CALLS: usize = 128;
@@ -406,9 +410,25 @@ struct Worker {
     /// The time the next start may take: the configured timeout, grown after
     /// each start that ran out of it.
     startup_timeout: Duration,
+    /// Starts that ran out of the longest start-up time since the worker was
+    /// last ready.
+    capped_starts: u32,
     active: Option<Active>,
     waiting: VecDeque<Call>,
     logs: VecDeque<String>,
+}
+
+impl Worker {
+    fn not_responding(&self) -> bool {
+        self.capped_starts >= MAX_CAPPED_STARTS
+    }
+
+    fn not_responding_reason(&self) -> String {
+        format!(
+            "Not responding: did not start within {:?}, {} times",
+            self.startup_timeout, self.capped_starts
+        )
+    }
 }
 
 struct Active {
@@ -799,6 +819,7 @@ impl Actor {
                             next_start: Instant::now(),
                             crashes: VecDeque::new(),
                             startup_timeout: options.startup_timeout,
+                            capped_starts: 0,
                             active: None,
                             waiting: VecDeque::new(),
                             logs: VecDeque::new(),
@@ -1318,11 +1339,9 @@ impl Actor {
             Admin::Enable(id, enabled, cascade) => {
                 for affected in self.registry.enabled(&id, enabled, cascade)? {
                     if enabled {
-                        self.workers
-                            .get_mut(&affected)
-                            .expect("known worker")
-                            .crashes
-                            .clear();
+                        let worker = self.workers.get_mut(&affected).expect("known worker");
+                        worker.crashes.clear();
+                        worker.capped_starts = 0;
                     } else if self
                         .registry
                         .plugins
@@ -1345,6 +1364,10 @@ impl Actor {
                     bail!("Enable the plugin before restarting it")
                 }
                 if has_worker {
+                    self.workers
+                        .get_mut(&id)
+                        .expect("known worker")
+                        .capped_starts = 0;
                     self.reset(&id, "Plugin restarted", false);
                 }
                 self.sync_viewer_modules_for(&id);
@@ -1431,6 +1454,7 @@ impl Actor {
             self.reset(id, reason, false);
             if let Some(worker) = self.workers.get_mut(id) {
                 worker.crashes.clear();
+                worker.capped_starts = 0;
             }
         }
         self.registry.apply(&mut change, current)?;
@@ -1449,6 +1473,7 @@ impl Actor {
                     next_start: Instant::now(),
                     crashes: VecDeque::new(),
                     startup_timeout: self.startup_timeout,
+                    capped_starts: 0,
                     active: None,
                     waiting: VecDeque::new(),
                     logs: VecDeque::new(),
@@ -1507,7 +1532,8 @@ impl Actor {
                 continue;
             }
             if self.active(&id).is_none() {
-                if self.workers[&id].next_start <= now {
+                let worker = &self.workers[&id];
+                if !worker.not_responding() && worker.next_start <= now {
                     self.start(&id);
                 }
                 continue;
@@ -1646,21 +1672,21 @@ impl Actor {
         }
     }
 
-    /// A worker still running when its startup time ran out is slow, not
-    /// broken. It restarts with twice the time, up to a limit, and never counts
-    /// towards the crash-loop guard, so a busy machine cannot disable it.
-    /// Queued calls wait for the restart, as after a crash, until even the
-    /// longest startup time has run out.
+    /// A worker still running when its startup time ran out may be slow rather
+    /// than broken. It restarts with twice the time, up to a limit, and never
+    /// counts towards the crash-loop guard, so a busy machine cannot disable
+    /// it. Queued calls wait for the restart, as after a crash, until even the
+    /// longest startup time has run out. Once that has happened
+    /// `MAX_CAPPED_STARTS` times, the worker is stopped instead and the plugin
+    /// shows as not responding until the user restarts, re-enables or updates
+    /// it.
     fn restart_slow_start(&mut self, id: &str) {
         let configured = self.startup_timeout;
         let worker = self.workers.get_mut(id).expect("known worker");
         let spent = worker.startup_timeout;
         worker.startup_timeout = next_startup_timeout(spent, configured);
-        let reason = format!(
-            "Plugin did not start within {spent:?}; retrying with {:?}",
-            worker.startup_timeout
-        );
         if spent == worker.startup_timeout {
+            worker.capped_starts += 1;
             for call in worker.waiting.drain(..) {
                 report(
                     call.reply,
@@ -1670,6 +1696,17 @@ impl Actor {
                 );
             }
         }
+        if worker.not_responding() {
+            let message = worker.not_responding_reason();
+            self.reset(id, &format!("Plugin did not start within {spent:?}"), false);
+            self.log(id, message.clone());
+            self.set_error(id, &message);
+            return;
+        }
+        let reason = format!(
+            "Plugin did not start within {spent:?}; retrying with {:?}",
+            worker.startup_timeout
+        );
         self.reset(id, &reason, false);
     }
 
@@ -1816,6 +1853,13 @@ impl Actor {
             return;
         }
         let worker = self.workers.get_mut(id).expect("known worker");
+        if worker.not_responding() {
+            report(
+                call.reply,
+                Err(Failure::Unavailable(worker.not_responding_reason())),
+            );
+            return;
+        }
         if worker.waiting.len() >= MAX_QUEUED_CALLS {
             report(
                 call.reply,
@@ -2231,10 +2275,9 @@ impl Actor {
                                 plugin.settings.clone()
                             };
                             let configured = self.startup_timeout;
-                            self.workers
-                                .get_mut(id)
-                                .expect("known worker")
-                                .startup_timeout = configured;
+                            let worker = self.workers.get_mut(id).expect("known worker");
+                            worker.startup_timeout = configured;
+                            worker.capped_starts = 0;
                             self.bump_plugins_rev();
                             if wants_config_panel {
                                 self.internal(
@@ -3593,12 +3636,8 @@ mod tests {
         assert!(next.remaining.is_empty());
     }
 
-    #[test]
-    fn a_worker_that_keeps_starting_slowly_is_retried_without_counting_crashes() {
-        // The fixture worker stays alive and never greets the host.
-        let (_scratch, mut actor) = actor();
-        let (reply, replies) = mpsc::channel();
-        actor.workers.get_mut(ID).unwrap().waiting.push_back(Call {
+    fn user_call(reply: mpsc::Sender<CallResult>) -> Call {
+        Call {
             id: 1,
             method: "test.queued".into(),
             params: Value::Null,
@@ -3607,9 +3646,34 @@ mod tests {
             timeout: Duration::from_secs(1),
             reply: Reply::User(reply, None),
             abandoned: Default::default(),
-        });
+        }
+    }
+
+    /// Starts the fixture worker if it is stopped, then lets its start-up
+    /// time run out, `attempts` times.
+    fn run_out_of_startup_time(actor: &mut Actor, attempts: usize) {
+        for _ in 0..attempts {
+            if actor.active(ID).is_none() {
+                actor.tick(actor.workers[ID].next_start);
+            }
+            let deadline = actor.active(ID).expect("a started worker").deadline;
+            actor.tick(deadline);
+        }
+    }
+
+    #[test]
+    fn a_worker_that_keeps_starting_slowly_is_retried_without_counting_crashes() {
+        // The fixture worker stays alive and never greets the host.
+        let (_scratch, mut actor) = actor();
+        let (reply, replies) = mpsc::channel();
+        actor
+            .workers
+            .get_mut(ID)
+            .unwrap()
+            .waiting
+            .push_back(user_call(reply));
         let mut timeouts = vec![];
-        for attempt in 1..=7 {
+        for attempt in 1..=6 {
             let deadline = actor.active(ID).expect("a started worker").deadline;
             actor.tick(deadline);
             let worker = &actor.workers[ID];
@@ -3629,7 +3693,7 @@ mod tests {
             let restart = worker.next_start;
             actor.tick(restart);
         }
-        assert_eq!(timeouts, [10, 20, 40, 80, 80, 80, 80]);
+        assert_eq!(timeouts, [10, 20, 40, 80, 80, 80]);
 
         // The next start gets all of the grown time, and succeeding resets it.
         let packets = writer(&mut actor, 4);
@@ -3644,7 +3708,59 @@ mod tests {
         );
         assert!(actor.active(ID).unwrap().ready);
         assert_eq!(actor.workers[ID].startup_timeout, GRACE);
+        assert_eq!(actor.workers[ID].capped_starts, 0);
         assert_eq!(actor.registry.plugins[ID].status, PluginStatus::Running);
+    }
+
+    #[test]
+    fn a_worker_that_never_finishes_starting_is_shown_as_not_responding_until_restarted() {
+        // The fixture worker stays alive and never greets the host. Its
+        // start-up time grows from 5 s to the 80 s cap in four attempts, and
+        // three attempts at the cap then mark it as not responding.
+        let (_scratch, mut actor) = actor();
+        run_out_of_startup_time(&mut actor, 7);
+        let plugin = &actor.registry.plugins[ID];
+        assert!(plugin.enabled);
+        assert_eq!(plugin.status, PluginStatus::Error);
+        assert_eq!(
+            plugin.message.as_deref(),
+            Some("Not responding: did not start within 80s, 3 times")
+        );
+        let worker = &actor.workers[ID];
+        assert!(worker.active.is_none() && worker.crashes.is_empty());
+        assert_eq!(worker.logs.back(), plugin.message.as_ref());
+
+        // It is not started again on its own, and calls fail straight away.
+        actor.tick(Instant::now() + Duration::from_secs(3600));
+        assert!(actor.workers[ID].active.is_none());
+        assert_eq!(actor.registry.plugins[ID].status, PluginStatus::Error);
+        let (reply, replies) = mpsc::channel();
+        actor.queue(ID, user_call(reply));
+        assert!(matches!(
+            replies.try_recv(),
+            Ok(Err(Failure::Unavailable(reason))) if reason.starts_with("Not responding")
+        ));
+        assert!(actor.workers[ID].waiting.is_empty());
+
+        // Restarting it starts it again, with the full grown start-up time.
+        actor.admin(Admin::Restart(ID.into())).unwrap();
+        actor.tick(actor.workers[ID].next_start);
+        assert!(actor.active(ID).is_some());
+        assert_eq!(actor.registry.plugins[ID].status, PluginStatus::Starting);
+        assert_eq!(actor.workers[ID].startup_timeout, Duration::from_secs(80));
+
+        // It gets three more attempts at the cap before it stops again, and
+        // disabling and enabling it is another way to retry.
+        run_out_of_startup_time(&mut actor, 2);
+        assert_eq!(actor.registry.plugins[ID].status, PluginStatus::Starting);
+        run_out_of_startup_time(&mut actor, 1);
+        assert_eq!(actor.registry.plugins[ID].status, PluginStatus::Error);
+        actor.admin(Admin::Enable(ID.into(), false, false)).unwrap();
+        assert_eq!(actor.registry.plugins[ID].status, PluginStatus::Disabled);
+        actor.admin(Admin::Enable(ID.into(), true, false)).unwrap();
+        actor.tick(Instant::now() + Duration::from_secs(3600));
+        assert!(actor.active(ID).is_some());
+        assert_eq!(actor.registry.plugins[ID].status, PluginStatus::Starting);
     }
 
     #[test]
