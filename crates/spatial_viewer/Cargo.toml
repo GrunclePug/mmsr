@@ -83,3 +83,5 @@ tokio = { version = "1", default-features = false, features = ["rt"] }
 # Decodes BC7 back to RGBA so the round-trip test can measure real error
 # rather than assert that the encoder returned some bytes.
 bcdec_rs = "0.2"
+naga = { version = "27", features = ["spv-out", "wgsl-in"] }
+spirv = "0.3"
