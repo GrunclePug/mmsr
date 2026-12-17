@@ -75,7 +75,7 @@ use spatial_viewer_ui::{
 use crate::axis_gizmo::cursor_over_axis_gizmo;
 use crate::base_atlas::{combine_billboard_hit, BaseAtlasChunkEntity, BaseBillboardAtlas};
 use crate::catalog_load::CatalogLoadTask;
-use crate::folder_labels::{FolderHandleHit, FolderHandleKind, FolderHandles};
+use crate::folder_labels::{FolderHandleKind, FolderHandles};
 use crate::folders::{
     settle_drops, DropTargets, FolderKey, FolderScene, FolderShell, FolderViewState,
     ManualPlacement,
@@ -858,6 +858,106 @@ pub(crate) fn forget_vanished_placeables(
     }
 }
 
+/// The scene target of a press after the UI and translate gizmo get first refusal.
+enum SelectionHit {
+    VideoStrip,
+    Folder {
+        key: FolderKey,
+        handle: Option<FolderHandleKind>,
+    },
+    Placeable(Entity),
+    Billboard(usize),
+    Empty,
+}
+
+fn selection_hit(
+    ray: Ray3d,
+    camera_pose: &GlobalTransform,
+    facing: &BillboardFacingSettings,
+    handles: &FolderHandles,
+    stores: &SelectionDragStores,
+    queries: &SelectionDragQueries,
+) -> SelectionHit {
+    let (ray_origin, ray_direction) = (ray.origin, *ray.direction);
+    let hero_hit = nearest_picture_hit(
+        ray_origin,
+        ray_direction,
+        stores.scene.billboard_world_size,
+        &queries.billboards,
+        &stores.morph,
+    );
+    let billboard_hit = if stores.morph.is_displacing() {
+        hero_hit
+    } else {
+        combine_billboard_hit(
+            stores.base_atlas.as_deref(),
+            Some(facing),
+            stores.control_panel.as_deref(),
+            stores.view_bounds.as_deref(),
+            hero_hit,
+            ray_origin,
+            ray_direction,
+            camera_pose,
+        )
+    };
+    // Presses on a visible video control strip belong to playback, which
+    // already acted on them this frame, and never touch the selection.
+    let occluder_distance = billboard_hit.map(|hit| hit.distance);
+    if nearest_strip_hit(
+        ray_origin,
+        ray_direction,
+        &queries.video_strips,
+        occluder_distance,
+    )
+    .is_some()
+    {
+        return SelectionHit::VideoStrip;
+    }
+    let placeable_hit = nearest_placeable_hit(ray_origin, ray_direction, &queries.placeable_poses)
+        .filter(|hit| billboard_hit.is_none_or(|picture| hit.distance < picture.distance));
+    // A folder's handle in front of every picture and placeable stands in
+    // for the folder, or closes it.
+    let handle = handles.hit(ray_origin, ray_direction).filter(|handle| {
+        billboard_hit.is_none_or(|hit| handle.distance < hit.distance)
+            && placeable_hit.is_none_or(|hit| handle.distance < hit.distance)
+    });
+    if let Some(handle) = handle {
+        return SelectionHit::Folder {
+            key: handle.key,
+            handle: Some(handle.kind),
+        };
+    }
+    // Folders cannot be seen while a morph has their images.
+    let pressed_folder = if stores.morph.is_displacing() {
+        None
+    } else {
+        stores
+            .scene
+            .folders
+            .pressed_folder_at(
+                ray_origin,
+                ray_direction,
+                billboard_hit.map(|hit| (hit.image_id, hit.distance)),
+                placeable_hit.map(|hit| hit.distance),
+                |folder| {
+                    stores
+                        .simulation
+                        .as_deref()
+                        .and_then(|sim| sim.folder_position(&stores.scene, &folder.key))
+                        .unwrap_or(folder.center)
+                },
+            )
+            .cloned()
+    };
+    match (pressed_folder, placeable_hit, billboard_hit) {
+        (Some(key), _, _) => SelectionHit::Folder { key, handle: None },
+        // Only nearer than any picture, as filtered above.
+        (None, Some(hit), _) => SelectionHit::Placeable(hit.entity),
+        (None, None, Some(hit)) => SelectionHit::Billboard(hit.image_id),
+        (None, None, None) => SelectionHit::Empty,
+    }
+}
+
 /// Left-click selection and drag-to-move. A press over a billboard selects
 /// it following the conventions in the module docs (Shift extends), a press
 /// over empty world clears the selection, and holding the press past
@@ -1012,8 +1112,11 @@ pub fn handle_selection_and_drag(
         let Ok((camera, camera_global, camera_transform)) = queries.camera.single() else {
             return;
         };
-        let Some((ray_origin, ray_direction)) =
-            cursor_world_ray(window, camera, camera_global, &render_resolution)
+        let Some(pointer) = GesturePointer::at(window) else {
+            return;
+        };
+        let Some((render_position, ray)) =
+            pointer.world_ray(camera, camera_global, &render_resolution)
         else {
             return;
         };
@@ -1022,139 +1125,59 @@ pub fn handle_selection_and_drag(
         // Hit-tested with the same (lagged) camera pose the gizmo was
         // rendered with.
         if !selection.is_empty() {
-            if let Some(axis_index) = gizmo.axis_under_ray(ray_origin, ray_direction) {
-                let Some(cursor_position) = cursor_render_position(window, &render_resolution)
-                else {
-                    return;
-                };
+            if let Some(axis_index) = gizmo.axis_under_ray(ray.origin, *ray.direction) {
                 selection.press = Some(PressState::new(PressKind::GizmoAxis {
                     axis_index,
                     origin: gizmo.origin,
-                    last_cursor: cursor_position,
+                    last_cursor: render_position,
                     raw_offset: 0.0,
                     applied_offset: 0.0,
                 }));
                 return;
             }
         }
-        let hero_hit = nearest_picture_hit(
-            ray_origin,
-            ray_direction,
-            stores.scene.billboard_world_size,
-            &queries.billboards,
-            &stores.morph,
-        );
-        let billboard_hit = if stores.morph.is_displacing() {
-            hero_hit
-        } else {
-            combine_billboard_hit(
-                stores.base_atlas.as_deref(),
-                Some(&facing),
-                stores.control_panel.as_deref(),
-                stores.view_bounds.as_deref(),
-                hero_hit,
-                ray_origin,
-                ray_direction,
-                camera_global,
-            )
-        };
-        // Presses on a visible video control strip belong to playback, which
-        // already acted on them this frame, and never touch the selection.
-        let occluder_distance = billboard_hit.map(|hit| hit.distance);
-        if nearest_strip_hit(
-            ray_origin,
-            ray_direction,
-            &queries.video_strips,
-            occluder_distance,
-        )
-        .is_some()
-        {
-            return;
-        }
         let extend = input.pressed(Action::AddToSelection);
-        let placeable_hit =
-            nearest_placeable_hit(ray_origin, ray_direction, &queries.placeable_poses)
-                .filter(|hit| billboard_hit.is_none_or(|picture| hit.distance < picture.distance));
-        // A folder's handle in front of every picture and placeable stands in
-        // for the folder, or closes it.
-        let handle = handles.hit(ray_origin, ray_direction).filter(|handle| {
-            billboard_hit.is_none_or(|hit| handle.distance < hit.distance)
-                && placeable_hit.is_none_or(|hit| handle.distance < hit.distance)
-        });
-        if let Some(FolderHandleHit {
-            key,
-            kind: FolderHandleKind::Close,
-            ..
-        }) = &handle
+        let grabbed = match selection_hit(ray, camera_global, &facing, &handles, &stores, &queries)
         {
-            if !extend {
-                stores.folder_view.toggle(key, real_time.elapsed_secs());
-                return;
-            }
-        }
-        let on_tag = handle
-            .as_ref()
-            .is_some_and(|handle| handle.kind == FolderHandleKind::Label);
-        let pressed_folder = match handle {
-            Some(handle) => Some(handle.key),
-            // Folders cannot be seen while a morph has their images.
-            None if stores.morph.is_displacing() => None,
-            None => stores
-                .scene
-                .folders
-                .pressed_folder_at(
-                    ray_origin,
-                    ray_direction,
-                    billboard_hit.map(|hit| (hit.image_id, hit.distance)),
-                    placeable_hit.map(|hit| hit.distance),
-                    |folder| {
-                        stores
-                            .simulation
-                            .as_deref()
-                            .and_then(|sim| sim.folder_position(&stores.scene, &folder.key))
-                            .unwrap_or(folder.center)
-                    },
-                )
-                .cloned(),
-        };
-        let grabbed = match (pressed_folder, placeable_hit, billboard_hit) {
-            (Some(folder), _, _) if extend => {
-                selection.toggle_folder(folder);
+            SelectionHit::VideoStrip => return,
+            SelectionHit::Folder { key, .. } if extend => {
+                selection.toggle_folder(key);
                 return;
             }
             // A tag selects its folder, ready to drag, and never opens it.
-            (Some(folder), _, _) if on_tag => {
-                if !selection.is_folder_selected(&folder) {
-                    selection.select_only_folder(folder.clone());
+            SelectionHit::Folder {
+                key,
+                handle: Some(FolderHandleKind::Label),
+            } => {
+                if !selection.is_folder_selected(&key) {
+                    selection.select_only_folder(key.clone());
                 }
                 Grabbed::Folder {
-                    key: folder,
+                    key,
                     click_toggles: false,
                 }
             }
-            (Some(folder), _, _) if selection.is_folder_selected(&folder) => Grabbed::Folder {
-                key: folder,
-                click_toggles: true,
-            },
-            (Some(folder), _, _) => {
-                stores.folder_view.toggle(&folder, real_time.elapsed_secs());
+            SelectionHit::Folder { key, handle: None } if selection.is_folder_selected(&key) => {
+                Grabbed::Folder {
+                    key,
+                    click_toggles: true,
+                }
+            }
+            SelectionHit::Folder { key, .. } => {
+                stores.folder_view.toggle(&key, real_time.elapsed_secs());
                 return;
             }
-            // Only nearer than any picture, as filtered above.
-            (None, Some(hit), _) => Grabbed::Placeable {
-                entity: hit.entity,
-                release: selection.press_placeable(hit.entity, extend),
+            SelectionHit::Placeable(entity) => Grabbed::Placeable {
+                entity,
+                release: selection.press_placeable(entity, extend),
             },
-            (None, None, Some(hit)) => Grabbed::Billboard {
-                image_id: hit.image_id,
-                release: selection.press_billboard(hit.image_id, extend),
+            SelectionHit::Billboard(image_id) => Grabbed::Billboard {
+                image_id,
+                release: selection.press_billboard(image_id, extend),
             },
-            (None, None, None) => {
-                let Some(start) = window.cursor_position() else {
-                    return;
-                };
+            SelectionHit::Empty => {
                 selection.press = Some(PressState::new(PressKind::Box {
-                    start,
+                    start: pointer.logical_position,
                     extend,
                     before_images: selection.selected.clone(),
                     before_folders: selection.folders.clone(),
@@ -1167,14 +1190,14 @@ pub fn handle_selection_and_drag(
         };
         // The drag anchor lives in the fresh camera pose so the
         // first drag frame starts without the propagation lag.
-        let Some((_, anchor_direction)) = cursor_world_ray(
-            window,
+        let Some((_, anchor_ray)) = pointer.world_ray(
             camera,
             &GlobalTransform::from(*camera_transform),
             &render_resolution,
         ) else {
             return;
         };
+        let anchor_direction = *anchor_ray.direction;
         selection.press = Some(PressState::new(PressKind::Item {
             grabbed,
             pressed_at_seconds: real_time.elapsed_secs(),
@@ -1221,6 +1244,7 @@ pub fn handle_selection_and_drag(
     let camera_position = camera_transform.translation;
     let fresh_camera_pose = GlobalTransform::from(*camera_transform);
     let pose = DragPose::of(camera_transform, facing.axis);
+    let pointer = queries.window.single().ok().and_then(GesturePointer::at);
 
     match &mut press.kind {
         PressKind::Item {
@@ -1266,10 +1290,13 @@ pub fn handle_selection_and_drag(
             // `Transform` — its `GlobalTransform` is only propagated in
             // PostUpdate, and anchoring to that lagged pose made the
             // selection stutter one frame behind view movement mid-drag.
-            let rotation = match queries.window.single().ok().and_then(|window| {
-                cursor_world_ray(window, camera, &fresh_camera_pose, &render_resolution)
-            }) {
-                Some((_, cursor_direction)) if cursor_direction != *last_cursor_direction => {
+            let cursor_direction = pointer
+                .and_then(|pointer| {
+                    pointer.world_ray(camera, &fresh_camera_pose, &render_resolution)
+                })
+                .map(|(_, ray)| *ray.direction);
+            let rotation = match cursor_direction {
+                Some(cursor_direction) if cursor_direction != *last_cursor_direction => {
                     // Re-anchor before the anchor arc nears 180°, where
                     // `from_rotation_arc` degenerates; path independence
                     // is only interrupted across this rare boundary.
@@ -1387,11 +1414,8 @@ pub fn handle_selection_and_drag(
             if moving.is_empty() {
                 return;
             }
-            let Some(cursor_position) = queries
-                .window
-                .single()
-                .ok()
-                .and_then(|window| cursor_render_position(window, &render_resolution))
+            let Some(cursor_position) =
+                pointer.and_then(|pointer| pointer.render_position(&render_resolution))
             else {
                 return;
             };
@@ -1564,10 +1588,10 @@ fn box_select(
     else {
         return;
     };
-    let Some(cursor) = window.cursor_position() else {
+    let Some(pointer) = GesturePointer::at(window) else {
         return;
     };
-    let rect = Rect::from_corners(*start, cursor);
+    let rect = Rect::from_corners(*start, pointer.logical_position);
     selection_box.rect = Some(rect);
     let Some(viewport_size) = camera.logical_viewport_size() else {
         return;
@@ -2237,24 +2261,44 @@ pub(crate) fn cursor_world_ray(
     camera_pose: &GlobalTransform,
     render_resolution: &RenderResolutionSettings,
 ) -> Option<(Vec3, Vec3)> {
-    let render_position = cursor_render_position(window, render_resolution)?;
-    let ray = camera
-        .viewport_to_world(camera_pose, render_position)
-        .ok()?;
+    let (_, ray) = GesturePointer::at(window)?.world_ray(camera, camera_pose, render_resolution)?;
     Some((ray.origin, *ray.direction))
 }
 
-/// Cursor position in render-target pixels, `None` while the cursor is
-/// outside the window.
-fn cursor_render_position(
-    window: &Window,
-    render_resolution: &RenderResolutionSettings,
-) -> Option<Vec2> {
-    cursor_to_render_target_position(
-        window,
-        window.cursor_position()?,
-        render_resolution.target_size(window.resolution.physical_size()),
-    )
+/// A gesture's cursor sample in logical window pixels. Box selection uses
+/// it directly, while ray and gizmo calculations use render-target pixels.
+struct GesturePointer<'a> {
+    window: &'a Window,
+    logical_position: Vec2,
+}
+
+impl<'a> GesturePointer<'a> {
+    fn at(window: &'a Window) -> Option<Self> {
+        Some(Self {
+            window,
+            logical_position: window.cursor_position()?,
+        })
+    }
+
+    fn render_position(&self, resolution: &RenderResolutionSettings) -> Option<Vec2> {
+        cursor_to_render_target_position(
+            self.window,
+            self.logical_position,
+            resolution.target_size(self.window.resolution.physical_size()),
+        )
+    }
+
+    /// The ray and the render-target position it came from.
+    fn world_ray(
+        &self,
+        camera: &Camera,
+        camera_pose: &GlobalTransform,
+        resolution: &RenderResolutionSettings,
+    ) -> Option<(Vec2, Ray3d)> {
+        let position = self.render_position(resolution)?;
+        let ray = camera.viewport_to_world(camera_pose, position).ok()?;
+        Some((position, ray))
+    }
 }
 
 /// On-screen direction (render-target pixels, unit length) of `axis` seen
