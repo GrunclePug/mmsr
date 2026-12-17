@@ -1,7 +1,7 @@
 schema_version = 1
 id = "image-morph"
 name = "Image Morph"
-description = "Rearranges the images of the catalog so that together they look like another image."
+description = "Arrange catalog images to resemble a picture you choose."
 version = "0.1.0"
 host_api = "^1"
 runtime = "wasm"
