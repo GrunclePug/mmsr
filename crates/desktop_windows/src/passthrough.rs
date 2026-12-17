@@ -168,6 +168,19 @@ impl Passthrough {
         })
     }
 
+    /// Whether this backend can route input to this type of window.
+    /// Existing backend-specific permission and focus requirements still apply.
+    pub fn check_target(window: WindowId) -> Result<(), Error> {
+        #[cfg(target_os = "linux")]
+        if matches!(window.0, platform::RawWindowId::ForeignToplevel(_)) {
+            return Err(Error::UnsupportedFeature(
+                "the RemoteDesktop portal cannot confine input to the selected Wayland window",
+            ));
+        }
+        let _ = window;
+        Ok(())
+    }
+
     /// The windows shown in the host. The release keys only stand for
     /// themselves while one of them has the keyboard. A window that is no
     /// longer one of them goes back where it was before passthrough first
@@ -199,8 +212,16 @@ impl Passthrough {
     /// Called every frame while it is aimed at: how it is drawn changes as
     /// the view moves. The window last aimed at stays right below the host
     /// while the host is in front ([`Passthrough::in_front`]).
-    pub fn aim(&self, aim: Option<PassthroughAim>) {
+    /// Aiming at an unsupported target clears the previous aim and returns its error.
+    pub fn aim(&self, aim: Option<PassthroughAim>) -> Result<(), Error> {
+        if let Some(target) = &aim {
+            if let Err(error) = Self::check_target(target.window) {
+                self.session.aim(None);
+                return Err(error);
+            }
+        }
         self.session.aim(aim);
+        Ok(())
     }
 
     /// The host is in front of every other window, with the guest last aimed

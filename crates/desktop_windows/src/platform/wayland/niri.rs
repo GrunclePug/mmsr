@@ -181,7 +181,7 @@ impl Niri {
         let RawWindowId::Niri { compositor, id } = window else {
             return Err(match window {
                 RawWindowId::ForeignToplevel(_) => {
-                    Error::UnsupportedFeature("per-window capture and focus require niri")
+                    Error::UnsupportedFeature("focusing outer Wayland windows requires niri")
                 }
                 _ => Error::WindowClosed,
             });

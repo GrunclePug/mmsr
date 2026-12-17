@@ -57,6 +57,7 @@ struct WindowHit {
     window: Entity,
     part: WindowPart,
     distance: f32,
+    accepts_input: bool,
 }
 
 #[derive(Resource, Default)]
@@ -79,9 +80,16 @@ impl LiveWindowPointer {
             .is_some_and(|hit| hit.window == window && hit.part == WindowPart::Bar)
     }
 
+    /// Any window's content is under the pointer. View-only content takes no
+    /// input but still hides the world behind it from clicks.
+    fn content_covers_pointer(&self) -> bool {
+        self.hovered
+            .is_some_and(|hit| hit.part == WindowPart::Content)
+    }
+
     fn content_hovered(&self) -> Option<Entity> {
         self.hovered
-            .filter(|hit| hit.part == WindowPart::Content)
+            .filter(|hit| hit.part == WindowPart::Content && hit.accepts_input)
             .map(|hit| hit.window)
     }
 }
@@ -252,6 +260,7 @@ pub(super) fn track_live_window_pointer(
     scene: Res<ExplorerScene>,
     ray: PointerRay,
     parts: PartQuery,
+    windows: Query<&LiveWindow>,
     billboards: Query<(&MediaBillboard, &GlobalTransform, &Visibility)>,
     interface: InterfaceNodes,
     mut pointer: ResMut<LiveWindowPointer>,
@@ -259,26 +268,6 @@ pub(super) fn track_live_window_pointer(
     mut capture: ResMut<UiInputCapture>,
 ) {
     view_pointer.0 = ray.cursor();
-    if let (Some(session), Ok((window, cursor_options))) =
-        (ray.passthrough.session(), ray.window.single())
-    {
-        let size = window.resolution.physical_size();
-        let physical_pos = if ray.right_drag.look_dragging() {
-            Some([f64::from(size.x) * 0.5, f64::from(size.y) * 0.5])
-        } else {
-            cursor_options
-                .hit_test
-                .then(|| window.physical_cursor_position())
-                .flatten()
-                .map(|p| [f64::from(p.x), f64::from(p.y)])
-        };
-        session.set_host_hit_test(cursor_options.hit_test);
-        session.notify_host_pointer(
-            physical_pos,
-            [size.x, size.y],
-            f64::from(window.scale_factor()),
-        );
-    }
     // The interface finds what is under the pointer from the window's
     // pointer events, which stop while the view lets the pointer through.
     if !capture.pointer_over_ui {
@@ -308,6 +297,9 @@ pub(super) fn track_live_window_pointer(
                         window,
                         part,
                         distance,
+                        accepts_input: windows
+                            .get(window)
+                            .is_ok_and(|live| Passthrough::check_target(live.id).is_ok()),
                     })
                 })
                 .min_by(|left, right| left.distance.total_cmp(&right.distance));
@@ -319,11 +311,38 @@ pub(super) fn track_live_window_pointer(
             });
         }
     }
-    let window_holds_pointer = ray
-        .passthrough
-        .session()
-        .is_some_and(Passthrough::window_holds_pointer);
-    capture.pointer_over_live_window = window_holds_pointer || pointer.content_hovered().is_some();
+    let mut window_holds_pointer = false;
+    if let (Some(session), Ok((window, cursor_options))) =
+        (ray.passthrough.session(), ray.window.single())
+    {
+        window_holds_pointer = session.window_holds_pointer();
+        if !window_holds_pointer
+            && pointer
+                .hovered
+                .is_some_and(|hit| hit.part == WindowPart::Content && !hit.accepts_input)
+        {
+            // An embedded aim from the last frame must not receive this
+            // frame's pointer events over a view-only window.
+            let _ = session.aim(None);
+        }
+        let size = window.resolution.physical_size();
+        let physical_pos = if ray.right_drag.look_dragging() {
+            Some([f64::from(size.x) * 0.5, f64::from(size.y) * 0.5])
+        } else {
+            cursor_options
+                .hit_test
+                .then(|| window.physical_cursor_position())
+                .flatten()
+                .map(|p| [f64::from(p.x), f64::from(p.y)])
+        };
+        session.set_host_hit_test(cursor_options.hit_test);
+        session.notify_host_pointer(
+            physical_pos,
+            [size.x, size.y],
+            f64::from(window.scale_factor()),
+        );
+    }
+    capture.pointer_over_live_window = window_holds_pointer || pointer.content_covers_pointer();
     capture.pointer_over_live_window_bar = pointer
         .hovered
         .is_some_and(|hit| hit.part == WindowPart::Bar);
@@ -353,11 +372,12 @@ pub(super) fn route_live_window_right_clicks(
             continue;
         };
         match hit.part {
-            WindowPart::Content => {
+            WindowPart::Content if hit.accepts_input => {
                 if let Some(session) = ray.passthrough.session() {
                     session.click(PointerButton::Secondary);
                 }
             }
+            WindowPart::Content => {}
             WindowPart::Bar => {
                 let (Ok(live), Some(cursor)) = (windows.get(hit.window), ray.cursor()) else {
                     continue;
@@ -526,7 +546,7 @@ pub(super) fn forward_host_input_to_session(
                     host.single(),
                 ) {
                     if live.id.is_embedded() {
-                        session.aim(Some(PassthroughAim {
+                        let _ = session.aim(Some(PassthroughAim {
                             window: live.id,
                             projection: frame_projection(
                                 camera.clip_from_view(),
@@ -652,7 +672,11 @@ pub(super) fn aim_live_window_pointer(
     let Some(session) = passthrough.session.as_ref() else {
         return;
     };
-    let guests: Vec<WindowId> = windows.iter().map(|(_, window)| window.id).collect();
+    let guests: Vec<WindowId> = windows
+        .iter()
+        .map(|(_, window)| window.id)
+        .filter(|id| Passthrough::check_target(*id).is_ok())
+        .collect();
     if guests != passthrough.guests {
         session.set_guest_windows(&guests);
         passthrough.guests = guests;
@@ -694,7 +718,7 @@ pub(super) fn aim_live_window_pointer(
     });
     passthrough.aimed = aim.as_ref().and(target);
     let has_aim = aim.is_some();
-    session.aim(aim);
+    let has_aim = session.aim(aim).is_ok() && has_aim;
     let hit_test = !(through && has_aim && session.wants_host_click_through());
     if cursor_options.hit_test != hit_test {
         cursor_options.hit_test = hit_test;
@@ -734,6 +758,24 @@ fn frame_projection(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn view_only_content_takes_no_input_but_hides_the_world() {
+        for (accepts_input, routed) in [(true, true), (false, false)] {
+            let window = Entity::from_raw_u32(7).unwrap();
+            let pointer = LiveWindowPointer {
+                hovered: Some(WindowHit {
+                    window,
+                    part: WindowPart::Content,
+                    distance: 1.0,
+                    accepts_input,
+                }),
+            };
+            assert!(pointer.content_covers_pointer());
+            assert_eq!(pointer.content_hovered().is_some(), routed);
+        }
+        assert!(!LiveWindowPointer::default().content_covers_pointer());
+    }
 
     fn project(projection: &FrameProjection, frame: [f64; 2]) -> [f64; 2] {
         let m = projection.host_from_frame;

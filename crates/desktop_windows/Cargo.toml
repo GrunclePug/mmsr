@@ -21,7 +21,7 @@ evdev = "0.13"
 futures-lite = "2"
 libc = "0.2"
 pipewire = "0.10"
-rustix = { version = "1", features = ["fs", "net", "process"] }
+rustix = { version = "1", features = ["event", "fs", "net", "process"] }
 serde.workspace = true
 serde_json.workspace = true
 smithay = { version = "0.7", default-features = false, features = [

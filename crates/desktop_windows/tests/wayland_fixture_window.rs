@@ -1,3 +1,19 @@
+//! Ignored fixture tests for outer Wayland windows. Each needs its own private
+//! headless compositor and must never run against a desktop session. Run each
+//! by exact name with `--ignored --exact`, with `DESKTOP_WINDOWS_ISOLATED_TEST=1`,
+//! a private `XDG_RUNTIME_DIR` holding the compositor socket in
+//! `WAYLAND_DISPLAY`, and no inherited `WAYLAND_SOCKET`:
+//!
+//! - `captures_and_focuses_niri_windows`: a nested niri with its `NIRI_SOCKET`
+//!   in the private runtime dir, plus a private D-Bus session, PipeWire and
+//!   xdg-desktop-portal for its ScreenCast.
+//! - `captures_portable_wayland_toplevels`: headless Sway 1.12 or newer
+//!   (`WLR_BACKENDS=headless`), without `NIRI_SOCKET`.
+//! - `declines_capture_without_portable_toplevel_source`: the same Sway with
+//!   the `ext_foreign_toplevel_image_capture_source_manager_v1` global removed,
+//!   for example by an `LD_PRELOAD` shim around `wl_global_create` that calls
+//!   `wl_global_remove` on that interface.
+
 #![cfg(target_os = "linux")]
 
 use std::fs::File;
@@ -8,7 +24,8 @@ use std::time::{Duration, Instant};
 
 use desktop_windows::{
     focus_window, focused_window, list_windows, CaptureEnd, CaptureIndicator, CaptureOptions,
-    CapturedFrame, Error, FramePacing, Passthrough, WindowCapture, WindowInfo,
+    CapturedFrame, Error, FramePacing, FrameProjection, Passthrough, PassthroughAim, PointerButton,
+    ScanCode, WindowCapture, WindowInfo,
 };
 use raw_window_handle::{RawWindowHandle, WaylandWindowHandle};
 use rustix::fs::{memfd_create, MemfdFlags};
@@ -127,29 +144,105 @@ fn captures_and_focuses_niri_windows() {
 }
 
 #[test]
-#[ignore = "requires a private Wayland compositor with ext-foreign-toplevel-list"]
-fn lists_portable_wayland_toplevels() {
+#[ignore = "requires a private Wayland compositor with per-toplevel image-copy capture"]
+fn captures_portable_wayland_toplevels() {
     private_wayland();
+    assert!(std::env::var_os("NIRI_SOCKET").is_none());
     let mut client = Client::connect();
-    let fixture = client.open("Desktop Windows portable fixture");
+    let title = "Desktop Windows portable fixture";
+    let fixture = client.open(title);
     client.draw(&fixture, 320, 240, RED);
-    let info = wait_for(|| listed("Desktop Windows portable fixture"));
-    assert_eq!(
-        info.id,
-        listed("Desktop Windows portable fixture").unwrap().id
-    );
+    let info = wait_for(|| listed(title));
+    let other = client.open(title);
+    client.draw(&other, 320, 240, BLUE);
+    let other_info = wait_for(|| {
+        list_windows()
+            .unwrap()
+            .into_iter()
+            .find(|window| window.title == title && window.id != info.id)
+    });
     assert_eq!((info.process_id, info.width, info.height), (0, 0, 0));
     assert_eq!(info.executable_name, None);
+    let raw = RawWindowHandle::Wayland(WaylandWindowHandle::new(std::ptr::NonNull::dangling()));
+    let passthrough = Passthrough::start(raw).unwrap();
     assert!(matches!(
-        WindowCapture::start(info.id, &CaptureOptions::default()),
+        passthrough.aim(Some(PassthroughAim {
+            window: info.id,
+            projection: FrameProjection {
+                host_from_frame: [[320.0, 0.0, 0.0], [0.0, 240.0, 0.0], [0.0, 0.0, 1.0]],
+            },
+        })),
         Err(Error::UnsupportedFeature(_))
     ));
+    assert!(!passthrough.wants_host_click_through());
+    assert!(!passthrough.forward_host_button(PointerButton::Primary, true));
+    assert!(!passthrough.forward_host_key(ScanCode(30), true));
+    let capture = WindowCapture::start(info.id, &CaptureOptions::default()).unwrap();
+    let other_capture = WindowCapture::start(other_info.id, &CaptureOptions::default()).unwrap();
+    let initial = wait_for(|| capture.take_frame());
+    assert_center(&initial, RED);
+    assert_center(&wait_for(|| other_capture.take_frame()), BLUE);
+
+    capture.set_pacing(FramePacing::Paused);
+    client.draw_split(&fixture, 480, 320, GREEN, RED);
+    // Leave the source quiet after this update, including after resume.
+    thread::sleep(Duration::from_millis(500));
+    assert!(capture.take_frame().is_none());
+    capture.set_pacing(FramePacing::Native);
+    let resized = wait_for(|| capture.take_frame());
+    assert_pixel(&resized, resized.width / 2, resized.height / 4, GREEN);
+    assert_pixel(&resized, resized.width / 2, resized.height * 3 / 4, RED);
+    assert_ne!(
+        (resized.width, resized.height),
+        (initial.width, initial.height)
+    );
+
+    capture.set_pacing(FramePacing::frames_per_second(2));
+    // Frames of earlier contents may still be queued or in flight.
+    client.draw(&fixture, 480, 320, BLUE);
+    wait_for_center(&capture, BLUE);
+    client.draw(&fixture, 480, 320, GREEN);
+    wait_for_center(&capture, GREEN);
+
+    capture.set_pacing(FramePacing::Paused);
     client.close(fixture);
+    assert_eq!(wait_for(|| capture.ended()), CaptureEnd::WindowClosed);
+    let replacement = client.open(title);
+    client.draw(&replacement, 320, 240, RED);
     wait_for(|| {
-        listed("Desktop Windows portable fixture")
-            .is_none()
-            .then_some(())
+        list_windows().unwrap().into_iter().find(|window| {
+            window.title == title && window.id != info.id && window.id != other_info.id
+        })
     });
+    assert!(matches!(
+        WindowCapture::start(info.id, &CaptureOptions::default()),
+        Err(Error::WindowClosed)
+    ));
+    assert!(other_capture.ended().is_none());
+    let idle_since = Instant::now();
+    drop(other_capture);
+    assert!(idle_since.elapsed() < Duration::from_secs(1));
+    client.close(replacement);
+    client.close(other);
+}
+
+#[test]
+#[ignore = "requires a private compositor with the list but without per-toplevel image capture"]
+fn declines_capture_without_portable_toplevel_source() {
+    private_wayland();
+    assert!(std::env::var_os("NIRI_SOCKET").is_none());
+    let mut client = Client::connect();
+    let title = "Desktop Windows listing-only fixture";
+    let fixture = client.open(title);
+    client.draw(&fixture, 320, 240, RED);
+    let info = wait_for(|| listed(title));
+    assert!(matches!(
+        WindowCapture::start(info.id, &CaptureOptions::default()),
+        Err(Error::UnsupportedFeature(
+            "Wayland per-toplevel image capture"
+        ))
+    ));
+    client.close(fixture);
 }
 
 fn private_wayland() -> PathBuf {
@@ -157,6 +250,7 @@ fn private_wayland() -> PathBuf {
         std::env::var("DESKTOP_WINDOWS_ISOLATED_TEST").as_deref(),
         Ok("1")
     );
+    assert!(std::env::var_os("WAYLAND_SOCKET").is_none());
     let runtime = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").expect("private runtime dir"));
     let display = runtime.join(std::env::var_os("WAYLAND_DISPLAY").expect("private display"));
     assert!(display.starts_with(&runtime) && display.exists());
@@ -182,14 +276,28 @@ fn wait_for<T>(mut sample: impl FnMut() -> Option<T>) -> T {
     }
 }
 
+fn wait_for_center(capture: &WindowCapture, color: [u8; 4]) {
+    let frame = wait_for(|| {
+        capture.take_frame().filter(|frame| {
+            let offset = (frame.width * (frame.height / 2) + frame.width / 2) as usize * 4;
+            frame.pixels.get(offset..offset + 4) == Some(&color[..])
+        })
+    });
+    assert_center(&frame, color);
+}
+
 fn assert_center(frame: &CapturedFrame, color: [u8; 4]) {
+    assert_pixel(frame, frame.width / 2, frame.height / 2, color);
+}
+
+fn assert_pixel(frame: &CapturedFrame, x: u32, y: u32, color: [u8; 4]) {
     assert!(frame.width > 0 && frame.height > 0);
     assert_eq!(
         frame.pixels.len(),
         (frame.width * frame.height * 4) as usize
     );
-    let center = (frame.width * (frame.height / 2) + frame.width / 2) as usize * 4;
-    assert_eq!(frame.pixels[center..center + 4], color);
+    let offset = (frame.width * y + x) as usize * 4;
+    assert_eq!(frame.pixels[offset..offset + 4], color);
 }
 
 struct Client {
@@ -246,12 +354,25 @@ impl Client {
     }
 
     fn draw(&mut self, fixture: &Fixture, width: i32, height: i32, rgba: [u8; 4]) {
+        self.draw_split(fixture, width, height, rgba, rgba);
+    }
+
+    fn draw_split(
+        &mut self,
+        fixture: &Fixture,
+        width: i32,
+        height: i32,
+        top: [u8; 4],
+        bottom: [u8; 4],
+    ) {
         let fd = memfd_create("desktop-windows-fixture", MemfdFlags::CLOEXEC).unwrap();
         let len = width * height * 4;
-        let argb = u32::from_be_bytes([rgba[3], rgba[0], rgba[1], rgba[2]]);
         let mut file = File::from(fd);
-        file.write_all(&argb.to_ne_bytes().repeat((width * height) as usize))
-            .unwrap();
+        for (rgba, rows) in [(top, height / 2), (bottom, height - height / 2)] {
+            let argb = u32::from_be_bytes([rgba[3], rgba[0], rgba[1], rgba[2]]);
+            file.write_all(&argb.to_ne_bytes().repeat((width * rows) as usize))
+                .unwrap();
+        }
 
         let handle = self.queue.handle();
         let pool = self

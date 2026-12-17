@@ -755,10 +755,12 @@ impl Aimed {
     }
 
     fn aim(&self) {
-        self.passthrough.aim(Some(PassthroughAim {
-            window: self.window,
-            projection: Host::projection(&self.fixture),
-        }));
+        self.passthrough
+            .aim(Some(PassthroughAim {
+                window: self.window,
+                projection: Host::projection(&self.fixture),
+            }))
+            .unwrap();
     }
 }
 
@@ -874,7 +876,7 @@ fn a_press_off_the_window_is_replayed_to_the_host() {
         "the press is held back"
     );
     // What the caller does on seeing input held back.
-    aimed.passthrough.aim(None);
+    aimed.passthrough.aim(None).unwrap();
     aimed.host.let_pointer_through(false);
     assert!(
         wait_until(|| HOST_RIGHT_PRESSES.load(Ordering::SeqCst) == 1),

@@ -4,6 +4,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use super::embedded::{self, EmbeddedCapture};
+use super::image_copy;
 use super::niri::Niri;
 use super::pipewire::VideoStream;
 use super::screen_cast::ScreenCast;
@@ -11,13 +12,13 @@ use super::{platform_error, RawWindowId};
 use crate::capture::{CaptureEnd, FrameMailbox};
 use crate::{CaptureIndicator, CaptureOptions, Error};
 
-const FRAME_TIMEOUT: Duration = Duration::from_secs(3);
+pub(super) const FRAME_TIMEOUT: Duration = Duration::from_secs(3);
 const WINDOW_CHECK_INTERVAL: Duration = Duration::from_millis(500);
 
 #[derive(Default)]
-struct CaptureState {
-    stop: AtomicBool,
-    refresh: AtomicBool,
+pub(super) struct CaptureState {
+    pub(super) stop: AtomicBool,
+    pub(super) refresh: AtomicBool,
     focused: AtomicBool,
 }
 
@@ -32,11 +33,16 @@ impl CaptureState {
 pub(crate) struct CaptureSession(CaptureBackend);
 
 enum CaptureBackend {
-    Niri {
+    Worker {
         state: Arc<CaptureState>,
         worker: Option<JoinHandle<()>>,
     },
     Embedded(EmbeddedCapture),
+}
+
+enum CaptureSource {
+    Niri(Niri, u64),
+    Foreign(super::ForeignWindow),
 }
 
 impl CaptureSession {
@@ -50,11 +56,18 @@ impl CaptureSession {
                 .map(CaptureBackend::Embedded)
                 .map(Self);
         }
-        let (niri, id) = Niri::for_window(window)?;
+        let source = match window {
+            RawWindowId::ForeignToplevel(target) => CaptureSource::Foreign(target),
+            _ => {
+                let (niri, id) = Niri::for_window(window)?;
+                CaptureSource::Niri(niri, id)
+            }
+        };
         if options.indicator == CaptureIndicator::Hidden {
-            return Err(Error::UnsupportedFeature(
-                "hiding niri's capture indication",
-            ));
+            return Err(Error::UnsupportedFeature(match source {
+                CaptureSource::Niri(..) => "hiding niri's capture indication",
+                CaptureSource::Foreign(_) => "hiding Wayland capture indication",
+            }));
         }
         let (ready, startup) = mpsc::sync_channel(1);
         let state = Arc::new(CaptureState::default());
@@ -64,18 +77,27 @@ impl CaptureSession {
             .name("live window capture".into())
             .spawn(move || {
                 let mut ready = Some(ready);
-                let result = capture(
-                    &niri,
-                    id,
-                    include_pointer,
-                    &mailbox,
-                    &worker_state,
-                    &mut ready,
-                );
+                let result = match source {
+                    CaptureSource::Foreign(target) => image_copy::run(
+                        target,
+                        include_pointer,
+                        &mailbox,
+                        &worker_state,
+                        &mut ready,
+                    ),
+                    CaptureSource::Niri(niri, id) => capture(
+                        &niri,
+                        id,
+                        include_pointer,
+                        &mailbox,
+                        &worker_state,
+                        &mut ready,
+                    ),
+                };
                 if let Some(ready) = ready {
                     let _ = ready.send(result);
                 } else if let Err(error) = result {
-                    log::debug!("niri capture for window {id} ended: {error}");
+                    log::debug!("Wayland window capture ended: {error}");
                     mailbox.end(match error {
                         Error::WindowClosed => CaptureEnd::WindowClosed,
                         error => CaptureEnd::Failed(error.to_string()),
@@ -83,7 +105,7 @@ impl CaptureSession {
                 }
             })
             .map_err(|error| platform_error("starting the Wayland capture thread", error))?;
-        let session = Self(CaptureBackend::Niri {
+        let session = Self(CaptureBackend::Worker {
             state,
             worker: Some(worker),
         });
@@ -95,14 +117,14 @@ impl CaptureSession {
 
     pub(crate) fn request_fresh_frame(&self) {
         match &self.0 {
-            CaptureBackend::Niri { state, .. } => state.refresh.store(true, Ordering::Release),
+            CaptureBackend::Worker { state, .. } => state.refresh.store(true, Ordering::Release),
             CaptureBackend::Embedded(capture) => capture.request_fresh_frame(),
         }
     }
 
     pub(crate) fn is_focused(&self) -> bool {
         match &self.0 {
-            CaptureBackend::Niri { state, .. } => state.focused.load(Ordering::Acquire),
+            CaptureBackend::Worker { state, .. } => state.focused.load(Ordering::Acquire),
             CaptureBackend::Embedded(capture) => capture.is_focused(),
         }
     }
@@ -110,7 +132,7 @@ impl CaptureSession {
 
 impl Drop for CaptureSession {
     fn drop(&mut self) {
-        if let CaptureBackend::Niri { state, worker } = &mut self.0 {
+        if let CaptureBackend::Worker { state, worker } = &mut self.0 {
             state.stop.store(true, Ordering::Release);
             if let Some(worker) = worker.take() {
                 let _ = worker.join();
@@ -205,7 +227,10 @@ mod tests {
     #[test]
     fn portable_toplevel_ids_cannot_be_used_as_niri_ids() {
         assert!(matches!(
-            Niri::for_window(RawWindowId::ForeignToplevel(11)),
+            Niri::for_window(RawWindowId::ForeignToplevel(super::super::ForeignWindow {
+                compositor: 11,
+                identifier: [0; 32],
+            })),
             Err(Error::UnsupportedFeature(_))
         ));
     }

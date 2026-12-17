@@ -219,7 +219,7 @@ fn pass_the_pointer_through(
         },
     });
     let has_aim = aim.is_some();
-    session.aim(aim);
+    let has_aim = session.aim(aim).is_ok() && has_aim;
     for event in button_events.read() {
         let button = match event.button {
             MouseButton::Left => PointerButton::Primary,

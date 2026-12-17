@@ -13,7 +13,7 @@ machine the viewer runs on, and windows are not catalog files.
 | Windows | Yes | Windows.Graphics.Capture | Pointer and keyboard passthrough |
 | Linux (Wayland — built-in session) | Yes (apps launched inside the viewer session) | Direct GLES/dmabuf + SHM capture (including popups) | Direct unprivileged pointer and keyboard passthrough |
 | Linux with niri (outer desktop windows) | Yes | Per-window PipeWire stream | Lazy-elevated evdev + uinput + niri virtual-output passthrough |
-| Other Wayland compositors (outer windows) | With `ext-foreign-toplevel-list-v1` | Unavailable (use built-in session) | Unavailable (use built-in session) |
+| Other Wayland compositors (outer windows) | With `ext-foreign-toplevel-list-v1` | Per-toplevel image-copy capture where exposed | View-only |
 | macOS and X11 | Unavailable | Unavailable | Unavailable |
 
 On Linux (Wayland), the **Windows** pause screen offers two complementary modes:
@@ -31,9 +31,18 @@ On Linux (Wayland), the **Windows** pause screen offers two complementary modes:
   one-time `pkexec` fd-passing prompt) together with a niri virtual staging output
   (`CreateVirtualOutput` on niri DRM sessions) and `zwlr_virtual_pointer_v1`.
 
-On compositors that provide only the foreign toplevel list, the picker can
-show outer window titles alongside built-in session windows. That protocol
-supplies neither process IDs nor window sizes.
+On compositors such as Sway 1.12, select an outer window in the **Windows**
+picker. The viewer captures that exact window when the compositor exposes
+the foreign-toplevel image source and `ext-image-copy-capture-v1` with
+shared-memory buffers. A compositor that exposes only
+`ext-foreign-toplevel-list-v1` provides window titles, but cannot supply
+frames through this route. The list supplies neither process IDs nor window
+sizes.
+
+Portable outer windows are view-only. RemoteDesktop can grant access to
+pointer and keyboard devices, but does not scope clicks or keys to a single
+toplevel. For interaction on these compositors, open the app in the built-in
+viewer session.
 
 ## Interaction
 
@@ -117,10 +126,11 @@ never depend on the catalog's layout, and a catalog reload never moves them.
 | Out of view | none (paused) |
 
 On Windows, skipped frames are dropped before GPU readback. On niri, skipped
-buffers are returned to PipeWire before the viewer copies their pixels. The
-compositor still produces those buffers. If a window changes while paused,
-the backend requests a fresh frame when capture resumes. Both capture backends
-use the native rate for the focused window.
+buffers are returned to PipeWire before the viewer copies their pixels.
+Portable Wayland capture alternates shared-memory buffers so the viewer can
+retain the latest skipped frame without copying its pixels. If a window
+changes while paused, capture resumes with its latest contents. Portable
+toplevels use visible-window pacing because their protocol does not report focus.
 
 ## Passthrough on Windows
 

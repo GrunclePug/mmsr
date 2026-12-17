@@ -6,7 +6,7 @@
 //! |---|---|---|
 //! | Windows 10 1903+ | Windows.Graphics.Capture | passthrough: low-level hooks, the window lined up under the pointer |
 //! | macOS | not yet implemented | not yet implemented |
-//! | Linux (Wayland) | built-in Wayland session (unprivileged) + niri PipeWire capture for outer desktop windows | direct unprivileged input for built-in session windows; lazy-elevated evdev + niri virtual-output passthrough for outer desktop windows |
+//! | Linux (Wayland) | built-in session, niri PipeWire, and per-toplevel image-copy capture | built-in session and niri outer windows |
 //! | Linux (X11) | not yet implemented | not yet implemented |
 //!
 //! Unimplemented platforms compile and return [`Error::UnsupportedPlatform`]

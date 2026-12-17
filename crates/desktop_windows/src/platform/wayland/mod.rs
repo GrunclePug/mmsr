@@ -4,11 +4,12 @@
 //! - Niri IPC + PipeWire ScreenCast for capturing outer desktop windows;
 //! - Lazy-elevated evdev + uinput + niri virtual-output staging +
 //!   `zwlr_virtual_pointer_v1` for outer desktop window passthrough;
-//! - `ext-foreign-toplevel-list-v1` enumeration on other compositors.
+//! - Foreign-toplevel enumeration and per-toplevel image copy on other compositors.
 
 mod capture;
 mod embedded;
 mod foreign_toplevel;
+mod image_copy;
 mod input_helper;
 mod niri;
 mod niri_stage;
@@ -31,8 +32,16 @@ pub(crate) use passthrough::PassthroughSession;
 pub(crate) enum RawWindowId {
     Embedded(u64),
     Niri { compositor: u32, id: u64 },
-    ForeignToplevel(u64),
+    ForeignToplevel(ForeignWindow),
     Synthetic(u32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) struct ForeignWindow {
+    compositor: u32,
+    // The protocol limits identifiers to 32 printable ASCII bytes. Keep the
+    // entire identifier so capture can resolve exactly the selected toplevel.
+    identifier: [u8; 32],
 }
 
 pub(crate) fn start_embedded_session() -> Result<EmbeddedSessionInfo, Error> {

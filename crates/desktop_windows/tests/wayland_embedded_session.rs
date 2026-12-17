@@ -88,10 +88,12 @@ fn embedded_session_captures_and_passes_pointer_wheel_and_keyboard_parity() {
         host_from_frame: [[200.0, 0.0, 100.0], [0.0, 100.0, 50.0], [0.0, 0.0, 1.0]],
     };
     passthrough.notify_host_pointer(Some([200.0, 100.0]), [1280, 720], 1.0);
-    passthrough.aim(Some(PassthroughAim {
-        window: info.id,
-        projection,
-    }));
+    passthrough
+        .aim(Some(PassthroughAim {
+            window: info.id,
+            projection,
+        }))
+        .unwrap();
     // Embedded windows keep host hit-testing on (no click-through or cursor warping).
     assert!(!passthrough.wants_host_click_through());
     assert!(passthrough.in_front());
@@ -288,7 +290,7 @@ fn embedded_session_captures_and_passes_pointer_wheel_and_keyboard_parity() {
             .any(|&(b, p)| b == BTN_LEFT && p)
             .then_some(())
     });
-    passthrough.aim(None);
+    passthrough.aim(None).unwrap();
     assert!(passthrough.forward_host_button(PointerButton::Primary, false));
     wait_for(&mut client, |state| {
         state
@@ -297,10 +299,12 @@ fn embedded_session_captures_and_passes_pointer_wheel_and_keyboard_parity() {
             .any(|&(b, p)| b == BTN_LEFT && !p)
             .then_some(())
     });
-    passthrough.aim(Some(PassthroughAim {
-        window: info.id,
-        projection,
-    }));
+    passthrough
+        .aim(Some(PassthroughAim {
+            window: info.id,
+            projection,
+        }))
+        .unwrap();
 
     // 7. Nested xdg_popups composite in front-to-back order (child over parent)
     //    and receive pointer clicks.
