@@ -43,7 +43,7 @@ pub use framing::{
     read_frame, write_binary_attachment, write_frame, write_json_rpc, BinaryAttachmentHeader,
     CancelParams, Frame, FrameError, FrameKind, MemoryBudget, MemoryReservation, RpcError, RpcId,
     RpcMessage, RpcNotification, RpcRequest, RpcResponse, DEFAULT_PLUGIN_MEMORY_BUDGET,
-    MAX_FRAME_BYTES,
+    FRAME_HEADER_BYTES, MAX_FRAME_BYTES,
 };
 pub use identity::{
     CanonicalPluginId, IdentityError, ItemKey, PluginAlias, VersionTag, RESERVED_HOST_PREFIX,

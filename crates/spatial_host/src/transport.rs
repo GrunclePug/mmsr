@@ -264,7 +264,7 @@ fn start(command: &mut Command, emit: Emit) -> Result<Process> {
         match connect() {
             Ok((read, write)) => run_io(read, write, emit),
             Err(error) => {
-                emit(Event::Closed(error.to_string()));
+                emit(Event::Closed(format!("{error:#}")));
             }
         }
     });
@@ -280,60 +280,196 @@ mod accept {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use anyhow::{bail, Result};
+    use anyhow::{anyhow, Result};
+    use spatial_plugin_protocol::{FrameKind, FRAME_HEADER_BYTES};
 
-    /// The first connection to `listener`, once it authenticates with `token`
-    /// by `deadline`, as a blocking socket ready for the plugin's frames.
+    /// The most connections taken off the listener between two rounds of
+    /// reads, so that a stream of new ones cannot keep the plugin's unread.
+    const ACCEPTS_PER_ROUND: usize = 64;
+
+    /// The connection to `listener` that authenticates with `token` by
+    /// `deadline`, as a blocking socket ready for the plugin's frames.
+    ///
+    /// Any local program can connect too, so every connection is heard at
+    /// once instead of in turn. One that fails to authenticate, or never
+    /// finishes, is dropped and cannot hold up or fail the plugin's.
     pub(super) fn accept_plugin(
         listener: &TcpListener,
         token: &str,
         deadline: Instant,
     ) -> Result<TcpStream> {
-        loop {
-            if Instant::now() >= deadline {
-                bail!("Plugin connection timed out")
+        let mut pending: Vec<Pending> = Vec::new();
+        // Kept only to explain a timeout.
+        let mut accept_error = None;
+        let mut failed_logins = 0;
+        while Instant::now() < deadline {
+            let mut progressed = false;
+            for _ in 0..ACCEPTS_PER_ROUND {
+                match listener.accept() {
+                    Ok((socket, _)) => {
+                        progressed = true;
+                        // Windows gives an accepted socket the listener's
+                        // non-blocking mode; Linux, where the tests run,
+                        // does not.
+                        if socket.set_nonblocking(true).is_ok() {
+                            pending.push(Pending {
+                                socket,
+                                frame: Vec::new(),
+                            });
+                        }
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                    // A stranger can cause any of these: a connection reset
+                    // before it is accepted, or a flood running the host out
+                    // of sockets. None is a reason to give up on the plugin.
+                    Err(error) => {
+                        accept_error = Some(error);
+                        break;
+                    }
+                }
             }
-            match listener.accept() {
-                Ok((socket, _)) => {
-                    // Windows gives an accepted socket the listener's
-                    // non-blocking mode, and a read with nothing waiting would
-                    // then fail at once instead of waiting for the plugin.
-                    socket.set_nonblocking(false)?;
-                    super::tcp_authenticate(
-                        &mut ReadBy {
-                            socket: &socket,
-                            deadline,
-                        },
-                        token,
-                    )?;
-                    socket.set_read_timeout(None)?;
-                    socket.set_write_timeout(Some(Duration::from_secs(5)))?;
-                    return Ok(socket);
+            let mut index = 0;
+            while index < pending.len() {
+                match pending[index].read() {
+                    Heard::Nothing => index += 1,
+                    Heard::Part => {
+                        progressed = true;
+                        index += 1;
+                    }
+                    Heard::Rejected => {
+                        progressed = true;
+                        pending.swap_remove(index);
+                    }
+                    Heard::Frame => {
+                        progressed = true;
+                        let Pending { socket, frame } = pending.swap_remove(index);
+                        if super::tcp_authenticate(&mut frame.as_slice(), token).is_ok() {
+                            socket.set_nonblocking(false)?;
+                            socket.set_write_timeout(Some(Duration::from_secs(5)))?;
+                            return Ok(socket);
+                        }
+                        failed_logins += 1;
+                    }
                 }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(10))
+            }
+            if !progressed {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        let timed_out = match failed_logins {
+            0 => "Plugin connection timed out".to_owned(),
+            count => format!("Plugin connection timed out (failed logins: {count})"),
+        };
+        Err(match accept_error {
+            Some(error) => anyhow!(error).context(timed_out),
+            None => anyhow!(timed_out),
+        })
+    }
+
+    /// A connection still sending what should be its authentication frame.
+    struct Pending {
+        socket: TcpStream,
+        frame: Vec<u8>,
+    }
+
+    /// What a `Pending::read` heard from its connection.
+    #[derive(Debug, PartialEq)]
+    enum Heard {
+        Nothing,
+        /// More of the frame, but not all of it.
+        Part,
+        /// The whole frame has been read, and nothing past it.
+        Frame,
+        /// The connection closed, failed, or announced a frame that cannot
+        /// be an authentication.
+        Rejected,
+    }
+
+    impl Pending {
+        /// Reads what has arrived of the frame. Never past its end, so the
+        /// plugin's next frames stay on the socket; never more than arrived
+        /// into memory, so a connection that says nothing costs nothing.
+        fn read(&mut self) -> Heard {
+            let mut heard = Heard::Nothing;
+            loop {
+                let wanted = match self.frame.first_chunk::<FRAME_HEADER_BYTES>() {
+                    None => FRAME_HEADER_BYTES,
+                    Some(&[a, b, c, d, kind]) => {
+                        let len = u32::from_be_bytes([a, b, c, d]) as usize;
+                        if kind != FrameKind::JsonRpc as u8 || len > super::AUTH_FRAME_BYTES {
+                            return Heard::Rejected;
+                        }
+                        FRAME_HEADER_BYTES + len
+                    }
+                };
+                let missing = wanted - self.frame.len();
+                if missing == 0 {
+                    return Heard::Frame;
                 }
-                Err(error) => return Err(error.into()),
+                let mut bytes = [0; 1024];
+                let take = missing.min(bytes.len());
+                match (&self.socket).read(&mut bytes[..take]) {
+                    Ok(0) => return Heard::Rejected,
+                    Ok(count) => {
+                        self.frame.extend_from_slice(&bytes[..count]);
+                        heard = Heard::Part;
+                    }
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                        ) =>
+                    {
+                        return heard
+                    }
+                    Err(_) => return Heard::Rejected,
+                }
             }
         }
     }
 
-    /// Reads from `socket` that all end by `deadline`, however slowly its peer
-    /// sends: each read waits only for the time left.
-    struct ReadBy<'a> {
-        socket: &'a TcpStream,
-        deadline: Instant,
-    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::io::Write;
 
-    impl Read for ReadBy<'_> {
-        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            let left = self.deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Err(io::ErrorKind::TimedOut.into());
+        /// What the host hears from a connection that sends `bytes`.
+        fn heard(bytes: &[u8]) -> Heard {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut stranger = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            stranger.write_all(bytes).unwrap();
+            let (socket, _) = listener.accept().unwrap();
+            socket.set_nonblocking(true).unwrap();
+            let mut pending = Pending {
+                socket,
+                frame: Vec::new(),
+            };
+            let deadline = Instant::now() + Duration::from_secs(5);
+            // Until all of `bytes` has arrived or the read stops on its own.
+            loop {
+                match pending.read() {
+                    Heard::Part | Heard::Nothing
+                        if pending.frame.len() < bytes.len() && Instant::now() < deadline =>
+                    {
+                        thread::sleep(Duration::from_millis(1))
+                    }
+                    heard => return heard,
+                }
             }
-            self.socket.set_read_timeout(Some(left))?;
-            let mut socket = self.socket;
-            socket.read(buf)
+        }
+
+        #[test]
+        fn a_header_that_cannot_start_an_authentication_is_rejected_before_its_payload() {
+            let over = (super::super::AUTH_FRAME_BYTES as u32 + 1).to_be_bytes();
+            assert_eq!(
+                heard(&[over[0], over[1], over[2], over[3], 0]),
+                Heard::Rejected
+            );
+            let binary = FrameKind::BinaryAttachment as u8;
+            assert_eq!(heard(&[0, 0, 0, 20, binary]), Heard::Rejected);
+            // The largest authentication still waits for its payload.
+            let most = (super::super::AUTH_FRAME_BYTES as u32).to_be_bytes();
+            assert_eq!(heard(&[most[0], most[1], most[2], most[3], 0]), Heard::Part);
         }
     }
 }
@@ -396,8 +532,11 @@ mod windows {
     }
 }
 
+/// The largest payload a plugin's authentication frame may have.
+const AUTH_FRAME_BYTES: usize = 4096;
+
 pub fn tcp_authenticate(reader: &mut impl Read, token: &str) -> Result<()> {
-    let budget = MemoryBudget::new(4096);
+    let budget = MemoryBudget::new(AUTH_FRAME_BYTES);
     let frame =
         read_frame(reader, Some(&budget))?.context("Missing plugin authentication frame")?;
     if frame.kind == FrameKind::JsonRpc {
@@ -775,19 +914,20 @@ mod tests {
         (listener, address, frame)
     }
 
-    #[test]
-    fn an_accepted_plugin_connection_waits_for_a_slow_plugin() {
-        // Unlike Linux, Windows passes the listener's non-blocking mode on to
-        // the accepted socket, so there this fails unless `accept_plugin`
-        // makes the socket blocking.
+    /// Connects `strangers` to the listener, so that they queue ahead of the
+    /// plugin, then the plugin, which `sends` its authentication frame and
+    /// then `b"late"`. Asserts that `accept_plugin` hands over the plugin's
+    /// connection with `b"late"` still unread.
+    fn assert_plugin_connects(
+        strangers: impl FnOnce(std::net::SocketAddr) -> Vec<std::net::TcpStream>,
+        sends: impl FnOnce(&mut std::net::TcpStream, Vec<u8>) + Send + 'static,
+    ) {
         let (listener, address, frame) = plugin_listener();
+        // Kept open until the plugin is through.
+        let _strangers = strangers(address);
         let plugin = thread::spawn(move || {
             let mut socket = std::net::TcpStream::connect(address).unwrap();
-            // Nothing has arrived yet when the host first reads.
-            thread::sleep(Duration::from_millis(200));
-            socket.write_all(&frame).unwrap();
-            thread::sleep(Duration::from_millis(200));
-            socket.write_all(b"late").unwrap();
+            sends(&mut socket, frame);
             socket
         });
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -798,11 +938,140 @@ mod tests {
         drop(plugin.join().unwrap());
     }
 
+    /// The authentication and what follows it in a single write.
+    fn at_once(socket: &mut std::net::TcpStream, frame: Vec<u8>) {
+        socket
+            .write_all(&[frame.as_slice(), b"late"].concat())
+            .unwrap();
+    }
+
+    #[test]
+    fn an_accepted_plugin_connection_waits_for_a_slow_plugin() {
+        // Unlike Linux, Windows passes the listener's non-blocking mode on to
+        // the accepted socket, so there this fails unless `accept_plugin`
+        // makes the socket blocking.
+        assert_plugin_connects(
+            |_| Vec::new(),
+            |socket, frame| {
+                // Nothing has arrived yet when the host first reads.
+                thread::sleep(Duration::from_millis(200));
+                socket.write_all(&frame).unwrap();
+                thread::sleep(Duration::from_millis(200));
+                socket.write_all(b"late").unwrap();
+            },
+        );
+    }
+
+    #[test]
+    fn a_stranger_with_the_wrong_token_does_not_stop_the_plugin_connecting() {
+        assert_plugin_connects(
+            |address| {
+                let auth = spatial_plugin_protocol::RpcNotification::new(
+                    "plugin.auth",
+                    serde_json::json!({ "token": "guess" }),
+                );
+                let mut frame = Vec::new();
+                write_json_rpc(&mut frame, &RpcMessage::Notification(auth)).unwrap();
+                let mut socket = std::net::TcpStream::connect(address).unwrap();
+                socket.write_all(&frame).unwrap();
+                vec![socket]
+            },
+            at_once,
+        );
+    }
+
+    #[test]
+    fn a_stranger_that_hangs_up_or_sends_junk_does_not_stop_the_plugin_connecting() {
+        assert_plugin_connects(
+            |address| {
+                drop(std::net::TcpStream::connect(address).unwrap());
+                let sending = |bytes: &[u8]| {
+                    let mut socket = std::net::TcpStream::connect(address).unwrap();
+                    socket.write_all(bytes).unwrap();
+                    socket
+                };
+                // Hangs up partway through a frame.
+                drop(sending(&[0, 0, 0, 9, 0, b'{']));
+                vec![
+                    sending(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"),
+                    // Frames that cannot be an authentication, each sent
+                    // without its payload: too large, and a binary attachment.
+                    sending(&[0x7f, 0xff, 0xff, 0xff, 0]),
+                    sending(&[0, 0, 0, 20, 1]),
+                    // An empty frame.
+                    sending(&[0, 0, 0, 0, 0]),
+                ]
+            },
+            at_once,
+        );
+    }
+
+    #[test]
+    fn strangers_that_connect_and_say_nothing_do_not_hold_up_the_plugin() {
+        assert_plugin_connects(
+            |address| {
+                (0..50)
+                    .map(|index| {
+                        let mut socket = std::net::TcpStream::connect(address).unwrap();
+                        // Some stop partway through a frame's header, others
+                        // partway through its payload.
+                        match index % 3 {
+                            1 => socket.write_all(&[0, 0]).unwrap(),
+                            2 => socket.write_all(&[0, 0, 0, 9, 0, b'{']).unwrap(),
+                            _ => {}
+                        }
+                        socket
+                    })
+                    .collect()
+            },
+            at_once,
+        );
+    }
+
+    #[test]
+    fn a_plugin_sending_its_authentication_a_byte_at_a_time_connects() {
+        assert_plugin_connects(
+            |_| Vec::new(),
+            |socket, frame| {
+                socket.set_nodelay(true).unwrap();
+                for byte in frame {
+                    socket.write_all(&[byte]).unwrap();
+                    thread::sleep(Duration::from_millis(1));
+                }
+                socket.write_all(b"late").unwrap();
+            },
+        );
+    }
+
+    #[test]
+    fn the_plugin_frame_after_authentication_stays_on_the_socket() {
+        assert_plugin_connects(|_| Vec::new(), at_once);
+    }
+
+    #[test]
+    fn a_timeout_says_how_many_logins_failed() {
+        let (listener, address, _) = plugin_listener();
+        let auth = spatial_plugin_protocol::RpcNotification::new(
+            "plugin.auth",
+            serde_json::json!({ "token": "stale" }),
+        );
+        let mut frame = Vec::new();
+        write_json_rpc(&mut frame, &RpcMessage::Notification(auth)).unwrap();
+        let mut stale = std::net::TcpStream::connect(address).unwrap();
+        stale.write_all(&frame).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_millis(300);
+        let error = accept::accept_plugin(&listener, "secret", deadline).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Plugin connection timed out (failed logins: 1)"
+        );
+    }
+
     #[test]
     fn a_plugin_trickling_its_authentication_is_cut_off_at_the_deadline() {
         let (listener, address, frame) = plugin_listener();
-        // One byte at a time, each well inside any single read's timeout,
-        // but the whole frame takes far longer than the deadline.
+        // One byte at a time: the connection keeps making progress, but
+        // the whole frame takes far longer than the deadline.
         let plugin = thread::spawn(move || {
             let mut socket = std::net::TcpStream::connect(address).unwrap();
             for byte in frame {
@@ -816,13 +1085,7 @@ mod tests {
         let deadline = started + Duration::from_millis(500);
         let error = accept::accept_plugin(&listener, "secret", deadline).unwrap_err();
         let elapsed = started.elapsed();
-        assert!(
-            matches!(
-                error.downcast_ref::<spatial_plugin_protocol::FrameError>(),
-                Some(spatial_plugin_protocol::FrameError::Io(_))
-            ),
-            "{error:#}"
-        );
+        assert_eq!(error.to_string(), "Plugin connection timed out");
         assert!(
             (Duration::from_millis(400)..Duration::from_secs(2)).contains(&elapsed),
             "{elapsed:?}"

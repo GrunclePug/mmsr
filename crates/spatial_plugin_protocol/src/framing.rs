@@ -19,6 +19,9 @@ use thiserror::Error;
 /// Maximum payload length for a single frame (64 MiB).
 pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 
+/// Bytes in a frame's header: the payload length, then the kind.
+pub const FRAME_HEADER_BYTES: usize = 5;
+
 /// Default per-plugin in-flight frame memory reservation budget (512 MiB).
 pub const DEFAULT_PLUGIN_MEMORY_BUDGET: usize = 512 * 1024 * 1024;
 
@@ -173,7 +176,7 @@ pub fn read_frame(
     reader: &mut impl Read,
     budget: Option<&MemoryBudget>,
 ) -> Result<Option<Frame>, FrameError> {
-    let mut header = [0u8; 5];
+    let mut header = [0u8; FRAME_HEADER_BYTES];
     if !read_exact_or_eof(reader, &mut header)? {
         return Ok(None);
     }
