@@ -3917,6 +3917,49 @@ mod tests {
     }
 
     #[test]
+    fn updating_a_plugin_gives_a_worker_that_never_finishes_starting_three_more_attempts() {
+        // Four attempts grow the start-up time to the 80 s cap, and two more
+        // run out of it, one short of being marked as not responding.
+        let (_scratch, mut actor) = actor();
+        // Installs and updates publish the new lockfile, then apply the change.
+        let update = |actor: &mut Actor| {
+            let change = PluginChange {
+                upserts: vec![actor.registry.plugins[ID].clone()],
+                removes: Vec::new(),
+                rollback_available: false,
+                rollback_ids: BTreeSet::new(),
+            };
+            let state = actor.registry.state_dir().to_path_buf();
+            let commit: CommitLock = Box::new(move || {
+                let lock = crate::pkgmgr::lockfile::load_current(&state)?;
+                let publication = crate::pkgmgr::lockfile::commit(&state, &lock)?;
+                Ok((publication, false, BTreeSet::new()))
+            });
+            let outcome = actor.publish_change(change, commit).unwrap();
+            assert!(matches!(outcome, PublishOutcome::Applied { .. }));
+        };
+        run_out_of_startup_time(&mut actor, 6);
+        assert_eq!(actor.workers[ID].capped_starts, 2);
+        assert_eq!(actor.registry.plugins[ID].status, PluginStatus::Starting);
+
+        // After the update, it takes three more attempts at the cap, not one,
+        // before it stops.
+        update(&mut actor);
+        assert_eq!(actor.workers[ID].capped_starts, 0);
+        assert_eq!(actor.workers[ID].startup_timeout, Duration::from_secs(80));
+        run_out_of_startup_time(&mut actor, 2);
+        assert_eq!(actor.registry.plugins[ID].status, PluginStatus::Starting);
+        run_out_of_startup_time(&mut actor, 1);
+        assert_eq!(actor.registry.plugins[ID].status, PluginStatus::Error);
+
+        // Updating a plugin that already stopped starts it again.
+        update(&mut actor);
+        actor.tick(actor.workers[ID].next_start);
+        assert!(actor.active(ID).is_some());
+        assert_eq!(actor.registry.plugins[ID].status, PluginStatus::Starting);
+    }
+
+    #[test]
     fn latest_saved_config_is_confirmed_before_the_worker_becomes_ready() {
         let (_scratch, mut actor) = actor();
         let packets = writer(&mut actor, 4);
