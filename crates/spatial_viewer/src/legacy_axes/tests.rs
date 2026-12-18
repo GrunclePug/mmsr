@@ -685,3 +685,24 @@ fn a_source_match_with_named_axes_waits_for_the_matching_view() {
     }
     assert_eq!(store.current_camera(), Some(camera()));
 }
+
+#[test]
+fn the_lookup_does_not_follow_a_plugin_redirect_with_the_token() {
+    let elsewhere = TcpListener::bind("127.0.0.1:0").unwrap();
+    elsewhere.set_nonblocking(true).unwrap();
+    let target = format!("http://{}/stolen", elsewhere.local_addr().unwrap());
+    // `reply` writes the status line as given, so the header rides along.
+    let redirect: &'static str = format!("307 Temporary Redirect\r\nLocation: {target}").leak();
+    let (client, server) = serve(vec![
+        listed(vec![summary("example.plain", true)]),
+        (redirect, String::new()),
+    ]);
+    let client = client.with_token("launch-token");
+    let found = lookup(&client, &[Some(0), Some(1), None], &[local_source()]);
+    server.join().unwrap();
+    assert!(found.is_err(), "{found:?}");
+    assert!(
+        elsewhere.accept().is_err(),
+        "the redirect was followed with the token"
+    );
+}

@@ -34,18 +34,14 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 type LookupReply = Result<Option<LegacyAxesResponse>, String>;
 
 /// Asks one plugin. `None` when it does not offer the route.
-fn ask(
-    http: &reqwest::blocking::Client,
-    client: &SpatialApiClient,
-    plugin_id: &str,
-    body: &[u8],
-) -> LookupReply {
+fn ask(client: &SpatialApiClient, plugin_id: &str, body: &[u8]) -> LookupReply {
     let mut url = reqwest::Url::parse(client.base_url()).map_err(|error| error.to_string())?;
     url.path_segments_mut()
         .map_err(|()| "The host address cannot take a path.".to_owned())?
         .pop_if_empty()
         .extend(["plugins", plugin_id, "legacy-axes"]);
-    let mut request = http
+    let mut request = client
+        .http()
         .post(url)
         .timeout(REQUEST_TIMEOUT)
         .header(reqwest::header::CONTENT_TYPE, "application/json")
@@ -75,7 +71,6 @@ pub(crate) fn lookup(
     indices: &[Option<i64>; 3],
     sources: &[SourceEntry],
 ) -> LookupReply {
-    let http = reqwest::blocking::Client::new();
     let mut failure = None;
     let plugins = client.list_plugins()?.plugins;
     if plugins.is_empty() {
@@ -100,7 +95,7 @@ pub(crate) fn lookup(
         if !plugin.enabled || plugin.id.starts_with("core.") {
             continue;
         }
-        match ask(&http, client, &plugin.id, &body) {
+        match ask(client, &plugin.id, &body) {
             Ok(Some(mut answer)) => {
                 if request.has_url_sources {
                     let alias = request.url_alias.as_deref().unwrap_or("url-catalog");

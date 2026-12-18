@@ -952,12 +952,23 @@ impl SpatialApiClient {
         Self {
             base_url: base_url.into().trim_end_matches('/').to_owned(),
             token: None,
+            // Requests carry the launch token in plain HTTP: never hand them to
+            // a proxy from the environment or the system, and never follow a
+            // redirect elsewhere with the token.
             client: Client::builder()
                 .timeout(READ_TIMEOUT)
                 .redirect(redirect::Policy::none())
+                .no_proxy()
                 .build()
                 .expect("HTTP client configuration is valid"),
         }
+    }
+
+    /// The HTTP client every request to the host goes through. Callers that
+    /// build their own host requests use it to keep its proxy and redirect
+    /// rules.
+    pub fn http(&self) -> &Client {
+        &self.client
     }
 
     /// Attaches the per-launch `X-Spatial-Token` sent on every route except `GET /health`.
