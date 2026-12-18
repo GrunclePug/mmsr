@@ -51,6 +51,9 @@ const CALIBRATION_QUANTILE_MIN_COHORT: usize = 16;
 const CALIBRATION_MAX_REACH: f64 = 8.0;
 /// Spreads at or below the rounding error of an `f32` cosine carry no signal.
 const CALIBRATION_FLOOR: f64 = 1e-6;
+/// A placed query marker stands over this many of its best matches when its
+/// own position cannot be read.
+const MARKER_MATCHES: usize = 8;
 const CACHED_BASES: usize = 8;
 const CACHED_FRAMES: usize = 4;
 const KNN_WEIGHT_EPS: f64 = 0.25;
@@ -305,7 +308,8 @@ struct CachedEmbeddingFrame {
     #[cfg(unix)]
     image_calibration: [AxisCalibration; 3],
     #[cfg(unix)]
-    nonlinear_native: std::collections::BTreeSet<u64>,
+    /// The daemon scored single-pole axes by a metric no vector inverts.
+    nonlinear_native: bool,
     #[cfg(unix)]
     native_search_active: bool,
     session: u64,
@@ -770,7 +774,6 @@ fn project(
             mix,
             &search_paths,
             &single_poles,
-            place,
         ) {
             Ok(scores) => scores,
             Err(error) => return checked_failure(error),
@@ -784,7 +787,8 @@ fn project(
     let native_poles: Option<NativePoles> = None;
     if let Some(poles) = &native_poles {
         texts = dual_poles.clone();
-        if place || poles.missing_rows > 0 {
+        // The placed query marker reads the prompt's vector on cosine axes.
+        if (place && poles.cosine) || poles.falls_back_to_cosine() {
             texts.extend(single_poles.iter().cloned());
         }
         if !search_query.is_empty() {
@@ -978,7 +982,7 @@ fn project(
             .filter(|_| {
                 native_poles
                     .as_ref()
-                    .is_none_or(|poles| poles.missing_rows > 0)
+                    .is_none_or(NativePoles::falls_back_to_cosine)
             })
             .chain(&dual_poles)
             .any(|text| lookup(text).is_none())
@@ -1223,7 +1227,10 @@ fn project(
         frame,
         &lookup,
         placed_search,
-        native_poles.as_ref().map(|_| single_poles.as_slice()),
+        native_poles.as_ref().map(|poles| ScoredPoles {
+            prompts: &single_poles,
+            cosine: poles.cosine,
+        }),
         &exemplars,
         &orthogonal_axes,
     );
@@ -1231,7 +1238,12 @@ fn project(
         result.frame_id.push_str("-native");
         if poles.missing_rows > 0 {
             result.stats.push(StatLine {
-                label: "Cosine fallback".into(),
+                label: if poles.cosine {
+                    "Cosine fallback"
+                } else {
+                    "No axis score"
+                }
+                .into(),
                 value: format!("{} / {} items", poles.missing_rows, cohort.len()),
             });
         }
@@ -1433,7 +1445,7 @@ fn project(
 
     if let Some(query) = displayed_query.filter(|_| params.offset == 0 && limit > 0) {
         let position = if let Some(grid_res) = &even_grid_result {
-            let top = grid_res.cells.len().min(8);
+            let top = grid_res.cells.len().min(MARKER_MATCHES);
             let mean = |axis: usize| {
                 (0..top).map(|i| grid_res.position(i)[axis]).sum::<f64>() / top.max(1) as f64
             };
@@ -1453,12 +1465,22 @@ fn project(
             // Prompts sit much closer to each other than to media, which would put
             // the marker far outside an axis calibrated on media.
             let edge = CUBE_EXTENT * controls.scale;
-            for (coordinate, source) in position.iter_mut().zip(axes.source) {
-                if matches!(
-                    source,
-                    ProjectionAxis::Text { .. } | ProjectionAxis::Exemplar(_)
-                ) {
-                    *coordinate = coordinate.clamp(-edge, edge);
+            let best = &unit_positions[..unit_positions.len().min(MARKER_MATCHES)];
+            for (axis, (coordinate, source)) in position.iter_mut().zip(axes.source).enumerate() {
+                match source {
+                    // The query has no score of that kind against an axis prompt,
+                    // so it stands over its best matches.
+                    ProjectionAxis::Text {
+                        native: Some(NativePole { cosine: false, .. }),
+                        ..
+                    } => {
+                        let sum: f64 = best.iter().map(|position| position[axis]).sum();
+                        *coordinate = sum / best.len().max(1) as f64 * controls.scale;
+                    }
+                    ProjectionAxis::Text { .. } | ProjectionAxis::Exemplar(_) => {
+                        *coordinate = coordinate.clamp(-edge, edge);
+                    }
+                    ProjectionAxis::Pc(_) | ProjectionAxis::Unset => {}
                 }
             }
             // The query matches itself best, so no match may stand above it.
@@ -1567,7 +1589,7 @@ fn project(
                         .capabilities
                         .is_some_and(|c| c.modality_alignment),
             });
-            frame.cache_native_geometry(&calibration, native_poles);
+            frame.cache_native_geometry(&calibration, native_poles.as_ref());
         }
         frame.manifold = manifold.clone();
         if let Some(grid_res) = &even_grid_result {
@@ -1635,14 +1657,12 @@ impl CachedEmbeddingFrame {
     fn cache_native_geometry(
         &mut self,
         calibration: &[ModalityCalibration; 3],
-        native: Option<NativePoles>,
+        native: Option<&NativePoles>,
     ) {
         // Only images can be seeds. Keep global calibration for generic
         // unprojection, and the displayed image gain for a pinned target.
         self.image_calibration = calibration.each_ref().map(|c| c.for_kind(MediaKind::Image));
-        if let Some(native) = native.filter(|p| !p.cosine) {
-            self.nonlinear_native = native.rows.into_keys().collect();
-        }
+        self.nonlinear_native = native.is_some_and(|native| !native.cosine);
     }
 }
 
@@ -1650,8 +1670,16 @@ struct NativePoles {
     space: Space,
     rows: BTreeMap<u64, Vec<f32>>,
     missing_rows: usize,
-    #[cfg(unix)]
+    /// Whether the rows are cosines, on the scale of a vector's own cosine
+    /// with the prompt. MaxSim rows are not.
     cosine: bool,
+}
+
+impl NativePoles {
+    /// A file without a cosine row takes its own cosine with the prompt.
+    fn falls_back_to_cosine(&self) -> bool {
+        self.cosine && self.missing_rows > 0
+    }
 }
 
 #[cfg(unix)]
@@ -1665,7 +1693,6 @@ impl NativePoles {
         mix: Option<&SpaceMix>,
         paths: &fitting::SearchPaths,
         prompts: &[String],
-        place: bool,
     ) -> Result<Option<Self>> {
         use anyhow::{ensure, Context};
 
@@ -1684,9 +1711,6 @@ impl NativePoles {
         else {
             return Ok(None);
         };
-        if place && response.scoring_mode != "cosine" {
-            return Ok(None);
-        }
         let space = match mix {
             Some(mix) if mix.contains(&response.layout_space_id) => mix.space().clone(),
             _ => Space {
@@ -2286,11 +2310,29 @@ enum ProjectionAxis<'a> {
     Text {
         negative: Option<&'a Vector>,
         positive: Option<&'a Vector>,
-        native: Option<(usize, f32)>,
+        native: Option<NativePole>,
         orthogonal: Option<&'a OrthogonalAxis>,
     },
     Exemplar(&'a ExemplarAxis),
     Unset,
+}
+
+/// The single-pole prompts the daemon scored, and whether it scored them by
+/// cosine.
+#[derive(Clone, Copy)]
+struct ScoredPoles<'a> {
+    prompts: &'a [String],
+    cosine: bool,
+}
+
+/// A text axis read from the daemon's row for one prompt.
+#[derive(Clone, Copy)]
+struct NativePole {
+    index: usize,
+    sign: f32,
+    /// A file without a cosine row can take its own cosine with the prompt.
+    /// Any other score sits on a scale that cosine does not share.
+    cosine: bool,
 }
 
 impl<'a> ProjectionAxes<'a> {
@@ -2299,7 +2341,7 @@ impl<'a> ProjectionAxes<'a> {
         frame: Option<&'a PcaFrame>,
         lookup: &impl Fn(&str) -> Option<&'a Vector>,
         place: bool,
-        single_poles: Option<&[String]>,
+        scored_poles: Option<ScoredPoles<'_>>,
         exemplars: &'a [Option<Arc<ExemplarAxis>>; 3],
         orthogonal_axes: &'a [Option<OrthogonalAxis>; 3],
     ) -> Self {
@@ -2337,8 +2379,12 @@ impl<'a> ProjectionAxes<'a> {
                             _ => None,
                         }
                         .and_then(|(text, sign)| {
-                            let index = single_poles?.iter().position(|pole| pole == text)?;
-                            Some((index, sign))
+                            let scored = scored_poles?;
+                            Some(NativePole {
+                                index: scored.prompts.iter().position(|pole| pole == text)?,
+                                sign,
+                                cosine: scored.cosine,
+                            })
                         })
                     };
                     let [negative_vector, positive_vector] = [lookup(negative), lookup(positive)];
@@ -2429,13 +2475,13 @@ impl<'a> ProjectionAxes<'a> {
                     );
                 }
                 match native {
-                    Some((index, sign)) => native_row
-                        .map(|row| row[index])
+                    Some(pole) => native_row
+                        .map(|row| row[pole.index])
                         .or_else(|| {
-                            let pole = positive.or(negative)?;
-                            vector.cosine(pole).map(similarity)
+                            let prompt = positive.or(negative).filter(|_| pole.cosine)?;
+                            vector.cosine(prompt).map(similarity)
                         })
-                        .map(|score| f64::from(sign * score)),
+                        .map(|score| f64::from(pole.sign * score)),
                     None => {
                         let score = |text: Option<&Vector>| {
                             text.and_then(|text| vector.cosine(text)).unwrap_or(0.0)
@@ -2675,7 +2721,7 @@ fn build_cached_embedding_frame(
                         mean_bias: calibration[axis].mean,
                         factor: calibration[axis].gain(controls.scale),
                     }
-                } else if let Some((_, sign)) = native {
+                } else if let Some(NativePole { sign, .. }) = native {
                     approximate_axes = true;
                     let sign_f64 = f64::from(sign);
                     let prompt = if sign > 0.0 {
@@ -3797,7 +3843,10 @@ mod tests {
                 None,
                 &lookup,
                 false,
-                Some(&single_poles),
+                Some(ScoredPoles {
+                    prompts: &single_poles,
+                    cosine: true,
+                }),
                 &NO_EXEMPLARS,
                 &NO_ORTHOGONAL,
             );
@@ -3957,7 +4006,10 @@ mod tests {
             Some(&fit.frame),
             &lookup,
             true,
-            Some(&single_poles),
+            Some(ScoredPoles {
+                prompts: &single_poles,
+                cosine: true,
+            }),
             &NO_EXEMPLARS,
             &NO_ORTHOGONAL,
         );
@@ -4561,7 +4613,10 @@ mod tests {
             None,
             &lookup,
             false,
-            Some(single_poles.as_slice()),
+            Some(ScoredPoles {
+                prompts: &single_poles,
+                cosine: true,
+            }),
             &NO_EXEMPLARS,
             &NO_ORTHOGONAL,
         );

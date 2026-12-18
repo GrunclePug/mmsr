@@ -268,8 +268,9 @@ impl Snapshot {
                 match spec {
                     AxisInverseSpec::NativeSinglePole { calibration, .. } => {
                         *calibration = frame.image_calibration[i];
-                        // Rows missing from the daemon used the cosine fallback.
-                        if frame.nonlinear_native.contains(&seed) {
+                        // Only cosine rows, and the cosine fallback for files
+                        // without one, invert through the prompt's vector.
+                        if frame.nonlinear_native {
                             nonlinear[i] = true;
                             *spec = AxisInverseSpec::Unset;
                         }
@@ -1563,7 +1564,10 @@ mod tests {
             None,
             &lookup,
             false,
-            Some(&prompts),
+            Some(ScoredPoles {
+                prompts: &prompts,
+                cosine: true,
+            }),
             &examples,
             &orthogonal,
         );
@@ -1623,7 +1627,7 @@ mod tests {
                 cosine,
             })
         };
-        frame.cache_native_geometry(&calibration, native(true));
+        frame.cache_native_geometry(&calibration, native(true).as_ref());
         frame.owned = Arc::new(vec![
             (0, vector(0.), MediaKind::Image),
             (1, vector(0.125), MediaKind::Image),
@@ -1639,13 +1643,20 @@ mod tests {
             let row = linear.snapshot.frames[0].rows[i].as_ref().unwrap();
             assert!((row.normal[1] * row.factor - derivative).abs() < 1e-9);
         }
-        frame.cache_native_geometry(&calibration, native(false));
-        let nonlinear = pin(frame);
-        let f = &nonlinear.snapshot.frames[0];
-        assert!(f.rows[..2].iter().all(Option::is_none));
-        assert_eq!(f.active(), vec![0, 1]);
-        let (b, _) = f.inverse(&nonlinear.seed, &nonlinear.local).unwrap();
-        assert!(b.norm() > 0.);
+        frame.cache_native_geometry(&calibration, native(false).as_ref());
+        // Seed 1 has no row and sits at the axis centre, so no cosine inverts
+        // its axis either.
+        for seed in [0, 1] {
+            let nonlinear = TargetSession::new(
+                Snapshot::pin(frame.clone(), seed, false, |_| panic!()).unwrap(),
+            )
+            .unwrap();
+            let f = &nonlinear.snapshot.frames[0];
+            assert!(f.rows[..2].iter().all(Option::is_none));
+            assert_eq!(f.active(), vec![0, 1]);
+            let (b, _) = f.inverse(&nonlinear.seed, &nonlinear.local).unwrap();
+            assert!(b.norm() > 0.);
+        }
     }
     #[test]
     fn distances_use_frozen_modality_alignment_across_axes() {

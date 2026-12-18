@@ -106,7 +106,10 @@ semantic search results across compatible layouts.
   **Examples**. Examples are items listed by path, file name, or ID, separated
   by commas. The axis runs from the negative examples to the positive ones, and
   needs no text encoder. **Instruction** tells the daemon how to compare media
-  with the prompts.
+  with the prompts. An axis with a single prompt uses the daemon's own scores,
+  such as MaxSim with a multi-vector model. When those are not cosines, a file
+  the daemon did not score stays in the middle of the axis and is counted under
+  **No axis score**.
 
 When the index holds more than one embedding space, **Embedding Space** selects
 one of them or a **Weighted mix**. The similarity of two items in a mix is the

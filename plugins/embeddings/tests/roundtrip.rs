@@ -1732,6 +1732,167 @@ fn place_keeps_the_query_marker_above_every_match() {
     session.finish();
 }
 
+/// Twelve images whose daemon scores are MaxSim rows. They rank the images in
+/// the opposite order to the mean-vector cosine with the prompt, which grows
+/// with the index, while the images also get further from "east". The last
+/// image has no "toes" row.
+fn maxsim_session(folder: &Path) -> (Mock, Session, Vec<u64>) {
+    let socket = folder.join("media.sock");
+    let paths: Vec<_> = (0..12)
+        .map(|index| file(folder, &format!("{index:02}.png"), b"a"))
+        .collect();
+    let daemon = Mock::start(&socket, {
+        let paths = paths.clone();
+        move |request| match request["cmd"].as_str().unwrap() {
+            "hello" => hello_v2(),
+            "status" => ndjson(json!({"indexing":{"state":"idle"}})),
+            "index_folders" => ndjson(json!({"state":"idle","remaining":0})),
+            "vectors" => indexed(
+                paths
+                    .iter()
+                    .enumerate()
+                    .map(|(index, path)| {
+                        let angle = 0.1 * index as f32;
+                        (
+                            path.to_str().unwrap().into(),
+                            "image",
+                            "visual",
+                            None,
+                            Some([angle.cos(), angle.sin(), 0.0, 0.0]),
+                        )
+                    })
+                    .collect(),
+            ),
+            "embed_text" => text(&request),
+            "search" => unsupported(),
+            "score_texts" => {
+                let count = if request["texts"] == json!(["toes"]) {
+                    11
+                } else {
+                    12
+                };
+                let scores: BTreeMap<_, _> = paths[..count]
+                    .iter()
+                    .enumerate()
+                    .map(|(index, path)| (path.to_str().unwrap(), [0.5 - 0.03 * index as f32]))
+                    .collect();
+                ndjson(json!({"layout_space_id":"visual","dim":DIM,
+                    "scoring_mode":"maxsim","scores":scores}))
+            }
+            cmd => panic!("unexpected media-index command {cmd}"),
+        }
+    });
+    let mut session = Session::with_data(folder);
+    session.configure(&socket, json!({"roots": folder}));
+    let ids: Vec<u64> = (1..=12).collect();
+    let items: Vec<_> = paths
+        .iter()
+        .zip(&ids)
+        .map(|(path, &id)| item(id, path, true, RepresentationRole::Primary, "image/png"))
+        .collect();
+    session.enrich(3, &items, json!({}));
+    (daemon, session, ids)
+}
+
+fn x_positions(result: &LayoutProjectResult) -> BTreeMap<u64, f32> {
+    result
+        .points
+        .iter()
+        .map(|point| (point.item_id, point.position[0]))
+        .collect()
+}
+
+/// Prompts whose vectors the plugin asked the daemon for.
+fn embedded_texts(daemon: &Mock) -> BTreeSet<String> {
+    daemon
+        .calls("embed_text")
+        .iter()
+        .flat_map(|call| call.body["texts"].as_array().unwrap().clone())
+        .map(|text| text.as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn place_uses_maxsim_axis_scores_and_puts_the_marker_over_the_best_matches() {
+    let folder = tempfile::tempdir().unwrap();
+    let (daemon, mut session, ids) = maxsim_session(folder.path());
+    let place = session.project(
+        4,
+        &ids,
+        json!({"query":"east","search_mode":"place","even_grid":false,
+            "mode":"text_axes","text_axis_x_pos":"feet"}),
+        false,
+    );
+    assert_eq!(place.error, None);
+    assert!(place.frame_id.contains("-native"), "{}", place.frame_id);
+    // X follows the MaxSim rows, not the cosine with the prompt.
+    let x = x_positions(&place);
+    assert_eq!(x.len(), 12);
+    assert!(
+        ids.windows(2).all(|pair| x[&pair[0]] > x[&pair[1]]),
+        "{x:?}"
+    );
+    // The query has no MaxSim score on the axis, so the marker stands over its
+    // eight best matches. The search orders the points by similarity.
+    let best: Vec<_> = place.points[..8].iter().map(|p| p.item_id).collect();
+    assert_eq!(best, (1..=8).collect::<Vec<_>>());
+    let mean = best.iter().map(|id| x[id]).sum::<f32>() / 8.0;
+    let marker = place.synthetic_points[0].position;
+    assert!((marker[0] - mean).abs() < 1e-4, "{marker:?} vs {mean}");
+    // Nothing reads the prompt's own vector.
+    assert!(!embedded_texts(&daemon).contains("feet"));
+    session.finish();
+}
+
+#[test]
+fn images_without_a_maxsim_row_stay_at_the_axis_centre() {
+    let folder = tempfile::tempdir().unwrap();
+    let (daemon, mut session, ids) = maxsim_session(folder.path());
+    // A cosine sits on another scale than MaxSim. The last image's cosine with
+    // "toes" would put it past every match.
+    let place = session.project(
+        4,
+        &ids,
+        json!({"query":"east","search_mode":"place","even_grid":false,
+            "mode":"text_axes","text_axis_x_pos":"toes"}),
+        false,
+    );
+    // Pinning that image cannot invert the axis by its cosine with the prompt
+    // either, so the target never asks for the prompt's vector.
+    let _owner = spatial_plugin_embeddings::TargetOwner::new(folder.path(), "unscored").unwrap();
+    let open = TargetOpenParams {
+        target_id: "unscored".into(),
+        frame_id: place.frame_id.clone(),
+        item_id: 12,
+        ..Default::default()
+    };
+    session.send_request(5, TARGET_OPEN, json!(open));
+    let info: TargetSessionInfo = session.result(5);
+    assert_eq!(info.axes.x_pos, "toes");
+    assert!(!embedded_texts(&daemon).contains("toes"));
+    // A second axis loads the prompt's vector, which must not stand in either.
+    let highlight = session.project(
+        6,
+        &ids,
+        json!({"mode":"text_axes","text_axis_x_pos":"toes","even_grid":false,
+            "text_axis_y_neg":"west","text_axis_y_pos":"toes"}),
+        false,
+    );
+    for result in [&place, &highlight] {
+        assert!(result
+            .stats
+            .iter()
+            .any(|stat| stat.label == "No axis score" && stat.value == "1 / 12 items"));
+        let x = x_positions(result);
+        assert_eq!(x[&12], 0.0, "{x:?}");
+        assert!(
+            ids[..11].windows(2).all(|pair| x[&pair[0]] > x[&pair[1]]),
+            "{x:?}"
+        );
+    }
+    session.finish();
+}
+
 #[test]
 fn fitted_text_axes_hold_still_until_their_scores_change() {
     let folder = tempfile::tempdir().unwrap();
