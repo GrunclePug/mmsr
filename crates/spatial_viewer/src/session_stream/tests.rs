@@ -198,6 +198,8 @@ fn stop_before_the_first_baseline_cancels_the_new_host_session() {
                 Err(error) => panic!("cancel request did not arrive: {error}"),
             }
         };
+        // On Windows the accepted socket keeps the listener's non-blocking mode.
+        cancel.set_nonblocking(false).unwrap();
         let (route, body) = read_request(&mut cancel);
         assert!(route.starts_with("POST /catalog/cancel"));
         assert_eq!(
