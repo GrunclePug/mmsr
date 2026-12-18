@@ -54,16 +54,17 @@ debug = false
 opt-level = 3
 
 # A Wasm plugin gets 4 ms of CPU time per frame (`FRAME_EPOCH_MS`), and the
-# host's work for the frame counts against it: lowering values into the guest,
-# hashing point keys. Unoptimized, that work alone can use up the 4 ms, and
-# plugins time out in debug builds and tests although nothing is wrong with
-# them. Wasmtime's lowering code is generic, so it is compiled into the sandbox
-# crate.
+# host's work of lowering values into the guest counts against it. Unoptimized,
+# that work alone can use up the 4 ms, and plugins time out in debug builds and
+# tests although nothing is wrong with them. Wasmtime's lowering code is
+# generic, so it is compiled into the sandbox crate.
 [profile.dev.package.spatial_viewer_sandbox]
 opt-level = 3
 
 [profile.dev.package.wasmtime]
 opt-level = 3
 
+# Hashing point keys into tokens no longer counts against the guest, but it
+# runs on the plugin thread for each new scene.
 [profile.dev.package.sha2]
 opt-level = 3

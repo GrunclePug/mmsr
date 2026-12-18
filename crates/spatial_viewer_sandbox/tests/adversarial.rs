@@ -1770,8 +1770,8 @@ fn point_sampling_component() -> Vec<u8> {
     //   elem+0: str ptr, elem+4: str len -> log first point_key to host_log!
     // Only invoke sample-point-positions on FrameTick (disc == 0) so we don't
     // run it redundantly on SceneChanged in the same frame slice.
-    // Request 256 points out of 5_000 (strided sampling + fast debug-mode lowering)
-    // and log the first returned key to prove opaque "pt:<u64>" redaction!
+    // Request 256 points out of 5_000 (strided sampling) and log the first
+    // returned key to prove opaque "pt:<u64>" redaction!
     let mut on_event = Function::new([(1, ValType::I32)]); // local 1=list_ptr
     on_event.instruction(&Instruction::LocalGet(0));
     on_event.instruction(&Instruction::I32Load8U(mem0(0)));
@@ -1917,11 +1917,12 @@ fn enforces_opaque_point_tokens_privacy_and_sample_point_positions() {
     assert!(!logs[0].message.contains("secret"));
 }
 
-/// The host's own work in a frame counts against the guest's slice: preparing
-/// and lowering the scene, hashing private point keys into tokens, lowering the
-/// sampled points. That work must leave a guest most of its slice, or a guest
-/// that does almost nothing times out on a slow machine. So a frame that sends
-/// a large scene of private keys and samples it has to fit in half the slice.
+/// Some host work in a frame counts against the guest's slice: lowering the
+/// scene and the sampled points into the guest, which it asked for. Preparing
+/// the events and hashing private point keys into tokens do not count. What
+/// counts must leave a guest most of its slice, or a guest that does almost
+/// nothing times out on a slow machine. So a frame that sends a large scene of
+/// private keys and samples it has to fit in half the slice.
 /// Only on Unix: elsewhere the slice counts wall-clock time, so the test would
 /// measure how busy the machine is.
 #[cfg(unix)]

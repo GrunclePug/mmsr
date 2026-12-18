@@ -101,7 +101,8 @@ pub(crate) struct HostState {
     morph_status: Arc<MorphStatus>,
     pub(crate) scenery: crate::SceneryAvailability,
 
-    // Cached scene sampling state (`viewer_scene_read` gated)
+    // Cached scene sampling state (`viewer_scene_read` gated), every key an
+    // opaque token
     sampled_points: Arc<[SampledPoint]>,
     sampled_scene_revision: u64,
 
@@ -341,7 +342,7 @@ impl HostState {
         }
         if scene.scene_revision != self.sampled_scene_revision || self.sampled_points.is_empty() {
             self.sampled_scene_revision = scene.scene_revision;
-            self.sampled_points = Arc::clone(&scene.sampled_points);
+            self.sampled_points = with_opaque_keys(&scene.sampled_points);
         }
     }
 
@@ -351,7 +352,21 @@ impl HostState {
 
     /// Filters events by module capabilities, updates click-gesture state, and
     /// converts the event to its WIT wire representation.
+    ///
+    /// This is the host's work, so the guest's slice does not pay for it. What
+    /// it costs is bounded by the host: at most 64 events per module a frame,
+    /// 64 selected points and 2 backend results in flight. Keep it that way:
+    /// work a guest can make bigger belongs in the slice.
     pub fn prepare_event(&mut self, event: &PluginEvent) -> Option<wit_types::ViewerEvent> {
+        let paused = self.slice.pause();
+        let prepared = self.convert_event(event);
+        self.slice.resume(paused);
+        prepared
+    }
+
+    fn convert_event(&mut self, event: &PluginEvent) -> Option<wit_types::ViewerEvent> {
+        #[cfg(test)]
+        crate::slice::test_clock::prepare_an_event();
         self.click_gesture_active = false;
         self.action_dispatched_this_gesture = false;
         self.camera_focus_used_this_gesture = false;
@@ -978,7 +993,7 @@ impl HostState {
         if len <= limit {
             for pt in self.sampled_points.iter() {
                 out.push((
-                    ensure_opaque_point_key(&pt.point_key),
+                    pt.point_key.clone(),
                     vec3_to_wit(pt.position_cube),
                     pt.score.filter(|s| s.is_finite()),
                 ));
@@ -988,7 +1003,7 @@ impl HostState {
                 let idx = ((i as u64 * len as u64) / limit as u64) as usize;
                 let pt = &self.sampled_points[idx];
                 out.push((
-                    ensure_opaque_point_key(&pt.point_key),
+                    pt.point_key.clone(),
                     vec3_to_wit(pt.position_cube),
                     pt.score.filter(|s| s.is_finite()),
                 ));
@@ -1428,6 +1443,25 @@ pub(crate) fn push_coalesced_surface_update(queue: &mut Vec<SurfaceUpdate>, upd:
     }
 }
 
+/// `points` with every key an opaque token. Hashed once per scene here, so
+/// sampling the points again in a frame does not hash them again.
+fn with_opaque_keys(points: &Arc<[SampledPoint]>) -> Arc<[SampledPoint]> {
+    if points
+        .iter()
+        .all(|pt| is_valid_opaque_point_token(&pt.point_key))
+    {
+        return Arc::clone(points);
+    }
+    points
+        .iter()
+        .map(|pt| SampledPoint {
+            point_key: ensure_opaque_point_key(&pt.point_key),
+            position_cube: pt.position_cube,
+            score: pt.score,
+        })
+        .collect()
+}
+
 fn looks_like_os_path(raw: &str) -> bool {
     raw.starts_with('/')
         || raw.starts_with("~/")
@@ -1493,6 +1527,72 @@ mod tests {
             assert!(is_valid_opaque_point_token(key), "non-opaque key: {key}");
             assert!(!key.contains("alice") && !key.contains("private"));
         }
+    }
+
+    /// A scene of `points` sampled points keyed by private paths, which the
+    /// host has to hash into tokens.
+    fn private_scene(revision: u64, points: usize) -> SceneSnapshot {
+        let sampled: Vec<SampledPoint> = (0..points)
+            .map(|i| SampledPoint {
+                point_key: format!("file:/home/alice/private/img_{i}.png"),
+                position_cube: [i as f32, 0.0, 0.0],
+                score: None,
+            })
+            .collect();
+        SceneSnapshot {
+            scene_revision: revision,
+            sampled_points: Arc::from(sampled),
+            ..SceneSnapshot::default()
+        }
+    }
+
+    fn point_keys_hashed() -> usize {
+        crate::validate::POINT_KEYS_HASHED.with(std::cell::Cell::get)
+    }
+
+    #[test]
+    fn point_keys_are_hashed_once_per_scene_not_per_sample() {
+        let mut host = test_host_state(true);
+        let scene = private_scene(1, 500);
+        host.update_scene_samples(&scene);
+        let keys = |host: &HostState, max| -> Vec<String> {
+            let sampled = host.host_sample_point_positions(max).unwrap();
+            sampled.into_iter().map(|(key, _, _)| key).collect()
+        };
+        let first = keys(&host, 100);
+
+        let hashed = point_keys_hashed();
+        for _ in 0..3 {
+            assert_eq!(keys(&host, 100), first);
+            assert_eq!(keys(&host, 500).len(), 500);
+        }
+        host.update_scene_samples(&scene);
+        assert_eq!(point_keys_hashed(), hashed, "the same scene again");
+
+        host.update_scene_samples(&private_scene(2, 300));
+        host.host_sample_point_positions(300).unwrap();
+        assert_eq!(point_keys_hashed(), hashed + 300, "a new scene");
+    }
+
+    /// Preparing events is the host's work, so the guest's slice must not pay
+    /// for it, however long it takes.
+    #[test]
+    fn preparing_events_is_not_charged_to_the_guest() {
+        use crate::slice::test_clock;
+        let budget = Duration::from_millis(crate::engine::FRAME_EPOCH_MS);
+        let mut host = test_host_state(true);
+        test_clock::install();
+        host.begin_frame_slice(budget);
+
+        test_clock::preparing_an_event_takes(budget * 3);
+        let scene = PluginEvent::SceneChanged(Box::new(private_scene(1, 10)));
+        assert!(host.prepare_event(&scene).is_some());
+        assert!(host.prepare_event(&PluginEvent::FrameTick(0.1)).is_some());
+        assert_eq!(host.slice().remaining(), Some(budget));
+
+        // The guest's own time still counts.
+        test_clock::advance(budget / 4);
+        assert_eq!(host.slice().remaining(), Some(budget * 3 / 4));
     }
 
     #[test]

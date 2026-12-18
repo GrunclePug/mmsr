@@ -471,13 +471,14 @@ impl ModuleInstance {
             let teardown = self.build_teardown_output(&fault);
             return Err(Box::new((fault, teardown)));
         }
-        self.store.set_epoch_deadline(epochs_in(budget));
-        self.store.data_mut().begin_frame_slice(budget);
-
+        // The host's own setup comes before the guest's slice starts.
         if let Some(scene) = scene_for_sampling {
             self.store.data_mut().update_scene_samples(scene);
         }
         self.store.data_mut().update_morph_status(morph);
+
+        self.store.set_epoch_deadline(epochs_in(budget));
+        self.store.data_mut().begin_frame_slice(budget);
 
         for event in events {
             let Some(wit_event) = self.store.data_mut().prepare_event(event) else {

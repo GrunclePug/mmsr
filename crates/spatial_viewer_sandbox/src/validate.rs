@@ -671,11 +671,19 @@ pub fn is_valid_opaque_point_token(token: &str) -> bool {
     digits.parse::<u64>().is_ok()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many point keys this thread has hashed into tokens.
+    pub(crate) static POINT_KEYS_HASHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Ensures a point key crossing into Wasm never exposes raw OS paths.
 pub(crate) fn ensure_opaque_point_key(raw: &str) -> String {
     if is_valid_opaque_point_token(raw) {
         return raw.to_owned();
     }
+    #[cfg(test)]
+    POINT_KEYS_HASHED.with(|hashed| hashed.set(hashed.get() + 1));
     let digest = Sha256::digest(raw.as_bytes());
     let mut id_bytes = [0u8; 8];
     id_bytes.copy_from_slice(&digest[..8]);
