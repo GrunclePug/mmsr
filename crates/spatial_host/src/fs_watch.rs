@@ -145,7 +145,7 @@ pub fn should_reconcile_after_scan(notices: &[String], cancelled: bool) -> bool 
 /// Opens an absolute directory path with no `.` or `..` components strictly
 /// without following symlinks at any component: each component is opened
 /// inside the one before it, with `O_DIRECTORY | O_NOFOLLOW` on Unix and
-/// `FILE_OPEN_REPARSE_POINT` on Windows (see `open_approved_dir_windows`).
+/// `FILE_OPEN_REPARSE_POINT` on Windows (see `nt_open::open_no_follow`).
 pub fn open_approved_dir(path: &Path) -> io::Result<File> {
     if !path.is_absolute() {
         return Err(io::Error::new(
@@ -155,7 +155,7 @@ pub fn open_approved_dir(path: &Path) -> io::Result<File> {
     }
     // Refuse a malformed path before the file system interprets any of it.
     #[cfg(windows)]
-    let (root, names) = windows_components(path)?;
+    crate::nt_open::split_path(path)?;
     let meta = fs::symlink_metadata(path)?;
     if meta.file_type().is_symlink() || !meta.is_dir() {
         return Err(io::Error::new(
@@ -199,7 +199,7 @@ pub fn open_approved_dir(path: &Path) -> io::Result<File> {
 
     #[cfg(windows)]
     {
-        open_approved_dir_windows(root, &names)
+        crate::nt_open::open_no_follow(path, crate::nt_open::Leaf::Directory)
     }
 
     #[cfg(not(any(unix, windows)))]
@@ -209,102 +209,6 @@ pub fn open_approved_dir(path: &Path) -> io::Result<File> {
             "strict directory opens are unavailable on this platform",
         ))
     }
-}
-
-/// Splits `path` into the root of its drive or share and the names below
-/// it. Refuses `.` and `..`, device (`\\.\`) and bare verbatim
-/// (`\\?\GLOBALROOT`) prefixes, and names that hold a stream
-/// (`dir::$INDEX_ALLOCATION` is `dir` itself) or, in a verbatim path where
-/// `/` is no separator, a slash.
-#[cfg(windows)]
-fn windows_components(path: &Path) -> io::Result<(std::ffi::OsString, Vec<&std::ffi::OsStr>)> {
-    use std::os::windows::ffi::OsStrExt;
-    use std::path::Prefix;
-
-    let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
-    let mut components = path.components();
-    let root = match (components.next(), components.next()) {
-        (Some(Component::Prefix(prefix)), Some(Component::RootDir))
-            if matches!(
-                prefix.kind(),
-                Prefix::Disk(_)
-                    | Prefix::VerbatimDisk(_)
-                    | Prefix::UNC(..)
-                    | Prefix::VerbatimUNC(..)
-            ) =>
-        {
-            let mut root = prefix.as_os_str().to_os_string();
-            root.push("\\");
-            root
-        }
-        _ => {
-            return Err(invalid(
-                "directory path must start at a drive or share root",
-            ))
-        }
-    };
-    components
-        .map(|component| match component {
-            Component::Normal(name)
-                if !name
-                    .encode_wide()
-                    .any(|unit| [0, u16::from(b':'), u16::from(b'/')].contains(&unit)) =>
-            {
-                Ok(name)
-            }
-            Component::Normal(_) => Err(invalid("invalid character in path component")),
-            _ => Err(invalid("non-canonical path component")),
-        })
-        .collect::<io::Result<_>>()
-        .map(|names| (root, names))
-}
-
-/// Walks from `root` through `names` one component at a time, opening each
-/// inside the handle of the one before, like the Unix `openat` walk. Any
-/// symlink, junction or mount point along the way is refused: those are the
-/// reparse points that redirect to another name. Others, such as OneDrive
-/// placeholders, are ordinary folders and pass. The path need not be spelled
-/// canonically (case, 8.3 names, `\\?\` prefix), since no spelling can lead
-/// through a link, but callers that compare path strings must canonicalize
-/// first.
-#[cfg(windows)]
-fn open_approved_dir_windows(
-    root: std::ffi::OsString,
-    names: &[&std::ffi::OsStr],
-) -> io::Result<File> {
-    use std::os::windows::fs::OpenOptionsExt;
-    use windows_sys::Wdk::Storage::FileSystem::{
-        FILE_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
-    };
-    use windows_sys::Win32::Foundation::OBJ_CASE_INSENSITIVE;
-    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_READ};
-
-    let mut dir = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-        .open(root)?;
-    for name in names {
-        dir = crate::nt_open::open_relative(
-            &dir,
-            name,
-            &crate::nt_open::Relative {
-                attributes: OBJ_CASE_INSENSITIVE,
-                access: FILE_GENERIC_READ,
-                disposition: FILE_OPEN,
-                options: FILE_DIRECTORY_FILE
-                    | FILE_OPEN_REPARSE_POINT
-                    | FILE_SYNCHRONOUS_IO_NONALERT,
-            },
-        )?;
-        // std reports name-surrogate reparse points as symlinks.
-        if dir.metadata()?.file_type().is_symlink() {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "path is not a real directory",
-            ));
-        }
-    }
-    Ok(dir)
 }
 
 /// Returns the pinned `(dev, ino)` identity of an already-opened directory or file.
@@ -2000,22 +1904,7 @@ mod tests {
         let real = tmp.path().join("real");
         fs::create_dir_all(real.join("inner")).unwrap();
         let link = tmp.path().join("link");
-        let made = std::process::Command::new("cmd")
-            .arg("/C")
-            .arg("mklink")
-            .arg("/J")
-            .arg(&link)
-            .arg(&real)
-            .status()
-            .unwrap();
-        assert!(made.success(), "mklink /J failed: {made}");
-        assert!(
-            fs::symlink_metadata(&link)
-                .unwrap()
-                .file_type()
-                .is_symlink(),
-            "mklink /J made no junction"
-        );
+        crate::nt_open::junction(&link, &real);
 
         let verbatim_link = tmp.path().canonicalize().unwrap().join("link");
         for (path, refusal) in [

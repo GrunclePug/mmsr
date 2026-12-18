@@ -479,29 +479,104 @@ pub fn open_approved(path: &Path) -> io::Result<std::fs::File> {
         }
         Ok(directory)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::{
-            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        };
-        // Share everything, as the Unix `openat` path does: the host only reads, and must
-        // not stop the program still writing, moving or deleting the file.
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(path)?;
-        if path.canonicalize()? != path || file.metadata()?.file_type().is_symlink() {
-            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
-        }
-        Ok(file)
+        crate::nt_open::open_no_follow(path, crate::nt_open::Leaf::File)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "strict file opens are unavailable on this platform",
+        ))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn an_approved_open_refuses_links_streams_parents_devices_and_directories_on_windows() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let (real, outside) = (base.join("real"), base.join("outside"));
+        std::fs::create_dir(&real).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(real.join("photo.png"), b"inside").unwrap();
+        std::fs::write(outside.join("photo.png"), b"outside").unwrap();
+        crate::nt_open::junction(&real.join("link"), &outside);
+
+        for (path, refusal) in [
+            (
+                real.join("link").join("photo.png"),
+                io::ErrorKind::PermissionDenied,
+            ),
+            (
+                format!(r"{}\..\outside\photo.png", real.display()).into(),
+                io::ErrorKind::InvalidInput,
+            ),
+            (
+                tmp.path()
+                    .join("real")
+                    .join("..")
+                    .join("outside")
+                    .join("photo.png"),
+                io::ErrorKind::InvalidInput,
+            ),
+            (real.join("photo.png:hidden"), io::ErrorKind::InvalidInput),
+            (real.join("photo.png::$DATA"), io::ErrorKind::InvalidInput),
+            (
+                std::path::PathBuf::from(r"\\.\C:\Windows\win.ini"),
+                io::ErrorKind::InvalidInput,
+            ),
+            // std reads these as a share on server `?` or `.`; Win32 as devices.
+            (
+                std::path::PathBuf::from("//?/C:/Windows/win.ini"),
+                io::ErrorKind::InvalidInput,
+            ),
+            (
+                std::path::PathBuf::from(r"\\?/C:\Windows\win.ini"),
+                io::ErrorKind::InvalidInput,
+            ),
+            (
+                std::path::PathBuf::from("//./C:/Windows/win.ini"),
+                io::ErrorKind::InvalidInput,
+            ),
+            (
+                std::path::PathBuf::from("//?/pipe/spatial-host-test"),
+                io::ErrorKind::InvalidInput,
+            ),
+        ] {
+            match open_approved(&path) {
+                Ok(_) => panic!("{} was opened", path.display()),
+                Err(error) => assert_eq!(error.kind(), refusal, "{}: {error}", path.display()),
+            }
+        }
+        // A directory is not a file, even when it is a real one.
+        assert_eq!(
+            open_approved(&real).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_approved_open_takes_plain_and_verbatim_windows_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let plain = tmp.path().join("photo.png");
+        std::fs::write(&plain, b"inside").unwrap();
+        for path in [plain.clone(), plain.canonicalize().unwrap()] {
+            let mut text = String::new();
+            open_approved(&path)
+                .unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+                .read_to_string(&mut text)
+                .unwrap();
+            assert_eq!(text, "inside");
+        }
+    }
 
     #[cfg(windows)]
     #[test]
