@@ -670,7 +670,9 @@ fn v2_round_trip_preserves_frozen_layout_and_skips_only_matching_digests() {
 
     let addition = item(15, &added, false, RepresentationRole::Poster, "image/png");
     session.enrich(5, &[addition], json!({}));
-    let new = session.project(6, &[11, 12, 13, 15], continuous.clone(), false);
+    // Item 99 still waits for its embedding, so the basis is not refitted on
+    // the complete catalog yet.
+    let new = session.project(6, &[11, 12, 13, 15, 99], continuous.clone(), false);
     assert_eq!(new.frame_id, first.frame_id);
     assert_eq!(&new.points[..3], first.points.as_slice());
     let refit = session.project(7, &[11, 12, 13, 15], continuous, true);
@@ -1737,6 +1739,14 @@ fn place_keeps_the_query_marker_above_every_match() {
 /// with the index, while the images also get further from "east". The last
 /// image has no "toes" row.
 fn maxsim_session(folder: &Path) -> (Mock, Session, Vec<u64>) {
+    let (daemon, mut session, items) = maxsim_catalog(folder);
+    session.enrich(3, &items, json!({}));
+    (daemon, session, (1..=12).collect())
+}
+
+/// Twelve images whose MaxSim score with any prompt but "toes" falls with
+/// their index, and the enrichment items for them. Nothing is enriched yet.
+fn maxsim_catalog(folder: &Path) -> (Mock, Session, Vec<EnrichBatchItem>) {
     let socket = folder.join("media.sock");
     let paths: Vec<_> = (0..12)
         .map(|index| file(folder, &format!("{index:02}.png"), b"a"))
@@ -1784,14 +1794,12 @@ fn maxsim_session(folder: &Path) -> (Mock, Session, Vec<u64>) {
     });
     let mut session = Session::with_data(folder);
     session.configure(&socket, json!({"roots": folder}));
-    let ids: Vec<u64> = (1..=12).collect();
     let items: Vec<_> = paths
         .iter()
-        .zip(&ids)
-        .map(|(path, &id)| item(id, path, true, RepresentationRole::Primary, "image/png"))
+        .zip(1..)
+        .map(|(path, id)| item(id, path, true, RepresentationRole::Primary, "image/png"))
         .collect();
-    session.enrich(3, &items, json!({}));
-    (daemon, session, ids)
+    (daemon, session, items)
 }
 
 fn x_positions(result: &LayoutProjectResult) -> BTreeMap<u64, f32> {
@@ -1890,6 +1898,30 @@ fn images_without_a_maxsim_row_stay_at_the_axis_centre() {
             "{x:?}"
         );
     }
+    session.finish();
+}
+
+#[test]
+fn a_text_axis_recalibrates_once_its_cohort_has_loaded() {
+    let folder = tempfile::tempdir().unwrap();
+    let (_daemon, mut session, items) = maxsim_catalog(folder.path());
+    // The host has listed all twelve images, but the plugin has embedded only
+    // nine of them so far.
+    session.enrich(3, &items[..9], json!({}));
+    let ids: Vec<u64> = (1..=12).collect();
+    let controls = json!({"mode":"text_axes","text_axis_x_pos":"feet","even_grid":false});
+    let early = session.project(4, &ids, controls.clone(), false);
+    assert_eq!(early.error, None);
+    assert_eq!(x_positions(&early).len(), 9);
+    // The last three arrive. They grow the cohort by a third, which alone
+    // would not refit the basis that the axis is calibrated on.
+    session.enrich(5, &items[9..], json!({}));
+    let complete = session.project(6, &ids, controls, false);
+    let x = x_positions(&complete);
+    assert_eq!(x.len(), 12);
+    // The axis is centred on the mean score of the whole catalog.
+    let sum: f32 = x.values().sum();
+    assert!(sum.abs() < 1e-3, "{x:?}");
     session.finish();
 }
 

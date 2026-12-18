@@ -7,9 +7,9 @@ use std::time::Instant;
 
 use spatial_pca::{quantile_type7, LayoutSpaceId, LinearConstraint, PcaFrame};
 use spatial_plugin_protocol::{
-    LayoutPointOutput, LayoutProjectParams, LayoutProjectResult, LayoutScore, LayoutScores,
-    LayoutUnprojectParams, LayoutUnprojectResult, NeighborMetric, NullspacePrior, RpcError,
-    ScoreAxisPolicy, UnprojectAxisPole, UnprojectEmbeddingResult, UnprojectNeighbor,
+    EnricherItemState, LayoutPointOutput, LayoutProjectParams, LayoutProjectResult, LayoutScore,
+    LayoutScores, LayoutUnprojectParams, LayoutUnprojectResult, NeighborMetric, NullspacePrior,
+    RpcError, ScoreAxisPolicy, UnprojectAxisPole, UnprojectEmbeddingResult, UnprojectNeighbor,
     MAX_UNPROJECT_K,
 };
 use spatial_sdk::api::{ControlValue, ControlValues, PanelLayoutHint, ProjectionPoint, StatLine};
@@ -185,6 +185,8 @@ struct Baseline {
     balance_media: bool,
     primary: bool,
     fitted_complete: bool,
+    /// Whether every listed item had its embedding when the basis was fitted.
+    fitted_loaded: bool,
     fit: Arc<Fitted>,
 }
 
@@ -192,11 +194,16 @@ impl Baseline {
     /// Whether a larger cohort has left this basis behind. Only growth counts,
     /// so filtered views of one catalog cannot refit it in turns. That includes
     /// a manual fit on a filtered view once the filter is cleared.
+    ///
+    /// Embeddings keep arriving after the host has listed a catalog, so a
+    /// basis fitted before they all did is fitted again once they have. Text
+    /// axes calibrate on the fitted cohort, and would keep a partial mean.
     fn is_outgrown(
         &self,
         count: usize,
         current_counts: &KindCounts,
         catalog_complete: bool,
+        loaded: bool,
     ) -> bool {
         let fitted = self.fit.cohort.len();
         // Without an axis every point sits at the origin.
@@ -210,7 +217,7 @@ impl Baseline {
             );
         is_outgrown(fitted, self.fitted_complete, count, catalog_complete)
             || modality_outgrown
-            || (is_flat && count > fitted)
+            || (count > fitted && (is_flat || (loaded && !self.fitted_loaded)))
     }
 }
 
@@ -551,6 +558,9 @@ fn project(
     let mut unmapped = BTreeMap::new();
     let mut groups = BTreeMap::<Space, Cohort>::new();
     let mut kinds = BTreeMap::<u64, MediaKind>::new();
+    // Listed items whose embedding has yet to arrive. Items the enricher has
+    // not been sent count, though some of them it will never accept.
+    let mut waiting = 0;
     #[cfg(unix)]
     let mut search_paths = BTreeMap::new();
     #[cfg(unix)]
@@ -577,6 +587,9 @@ fn project(
                     .or_default()
                     .push((*id, Arc::clone(vector)));
             } else {
+                if item.is_none_or(|item| item.state == EnricherItemState::Pending) {
+                    waiting += 1;
+                }
                 #[cfg(unix)]
                 let absent = "Waiting for an embedding";
                 #[cfg(not(unix))]
@@ -847,6 +860,7 @@ fn project(
         }
     }
     let refit = matches!(params.activated.as_deref(), Some("refit" | "refit_pca"));
+    let loaded = params.catalog_complete && waiting == 0;
     let preferred_space = native_poles.as_ref().map(|poles| &poles.space).or_else(|| {
         (provisional.search_mode != SearchMode::Highlight)
             .then_some(query_embedding.as_ref())
@@ -879,6 +893,7 @@ fn project(
             provisional.balance_media,
             refit,
             is_spare,
+            loaded,
             check,
         )
     };
@@ -1826,6 +1841,7 @@ type SelectedFrame = (Option<Space>, Option<Arc<Fitted>>);
 impl LayoutState {
     /// Picks the space to show and its basis, fitting one when it is due. A
     /// basis that `is_spare` is only fitted to settle the space of a catalog.
+    /// The catalog is `loaded` once every listed item has its embedding.
     #[allow(clippy::too_many_arguments)]
     fn select(
         &mut self,
@@ -1836,6 +1852,7 @@ impl LayoutState {
         balance_media: bool,
         refit: bool,
         is_spare: bool,
+        loaded: bool,
         check: impl Fn() -> Result<()>,
     ) -> Result<SelectedFrame> {
         let catalog = &params.catalog_id;
@@ -1888,7 +1905,12 @@ impl LayoutState {
                 } else {
                     KindCounts::new()
                 };
-                self.fits[index].is_outgrown(cohort.len(), &current_counts, params.catalog_complete)
+                self.fits[index].is_outgrown(
+                    cohort.len(),
+                    &current_counts,
+                    params.catalog_complete,
+                    loaded,
+                )
             }
             _ => false,
         };
@@ -1921,6 +1943,7 @@ impl LayoutState {
                 balance_media,
                 primary: is_primary,
                 fitted_complete: params.catalog_complete,
+                fitted_loaded: loaded,
                 fit: Arc::clone(&fit),
             });
             retain_recent_mixes(&mut self.fits, |basis| {
@@ -3631,6 +3654,7 @@ mod tests {
                 true,
                 false,
                 false,
+                params.catalog_complete,
                 || Ok(())
             )
             .unwrap()
@@ -3647,6 +3671,7 @@ mod tests {
                 true,
                 false,
                 false,
+                params.catalog_complete,
                 || Ok(()),
             )
             .unwrap()
@@ -3662,6 +3687,7 @@ mod tests {
                 true,
                 false,
                 false,
+                params.catalog_complete,
                 || Ok(()),
             )
             .unwrap()
@@ -3681,6 +3707,7 @@ mod tests {
                 true,
                 false,
                 false,
+                params.catalog_complete,
                 || Ok(())
             )
             .unwrap()
@@ -3696,6 +3723,7 @@ mod tests {
                 true,
                 false,
                 false,
+                params.catalog_complete,
                 || Ok(()),
             )
             .unwrap()
@@ -3713,9 +3741,17 @@ mod tests {
         let groups = BTreeMap::from([(cohort[0].1.space.clone(), cohort.to_vec())]);
         let no_kinds = BTreeMap::new();
         state
-            .select(params, &groups, &no_kinds, None, true, refit, false, || {
-                Ok(())
-            })
+            .select(
+                params,
+                &groups,
+                &no_kinds,
+                None,
+                true,
+                refit,
+                false,
+                params.catalog_complete,
+                || Ok(()),
+            )
             .unwrap()
             .1
             .unwrap()
@@ -4151,6 +4187,7 @@ mod tests {
                     true,
                     false,
                     false,
+                    true,
                     || Ok(()),
                 )
                 .unwrap()
