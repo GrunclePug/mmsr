@@ -258,28 +258,8 @@ fn start(command: &mut Command, emit: Emit) -> Result<Process> {
     thread::spawn(move || {
         let deadline = Instant::now() + Duration::from_secs(5);
         let connect = || -> Result<_> {
-            loop {
-                if Instant::now() >= deadline {
-                    bail!("Plugin connection timed out")
-                }
-                match listener.accept() {
-                    Ok((mut socket, _)) => {
-                        socket.set_read_timeout(Some(
-                            deadline
-                                .saturating_duration_since(Instant::now())
-                                .max(Duration::from_millis(1)),
-                        ))?;
-                        tcp_authenticate(&mut socket, &token)?;
-                        socket.set_read_timeout(None)?;
-                        socket.set_write_timeout(Some(Duration::from_secs(5)))?;
-                        return Ok((socket.try_clone()?, socket));
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(10))
-                    }
-                    Err(error) => return Err(error.into()),
-                }
-            }
+            let socket = accept::accept_plugin(&listener, &token, deadline)?;
+            Ok((socket.try_clone()?, socket))
         };
         match connect() {
             Ok((read, write)) => run_io(read, write, emit),
@@ -289,6 +269,73 @@ fn start(command: &mut Command, emit: Emit) -> Result<Process> {
         }
     });
     Ok(Process { child, _job: job })
+}
+
+/// Accepting a Windows plugin's TCP connection, which unlike a Unix socket
+/// pair arrives through a listener any local program can reach.
+#[cfg(any(windows, test))]
+mod accept {
+    use std::io::{self, Read};
+    use std::net::{TcpListener, TcpStream};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use anyhow::{bail, Result};
+
+    /// The first connection to `listener`, once it authenticates with `token`
+    /// by `deadline`, as a blocking socket ready for the plugin's frames.
+    pub(super) fn accept_plugin(
+        listener: &TcpListener,
+        token: &str,
+        deadline: Instant,
+    ) -> Result<TcpStream> {
+        loop {
+            if Instant::now() >= deadline {
+                bail!("Plugin connection timed out")
+            }
+            match listener.accept() {
+                Ok((socket, _)) => {
+                    // Windows gives an accepted socket the listener's
+                    // non-blocking mode, and a read with nothing waiting would
+                    // then fail at once instead of waiting for the plugin.
+                    socket.set_nonblocking(false)?;
+                    super::tcp_authenticate(
+                        &mut ReadBy {
+                            socket: &socket,
+                            deadline,
+                        },
+                        token,
+                    )?;
+                    socket.set_read_timeout(None)?;
+                    socket.set_write_timeout(Some(Duration::from_secs(5)))?;
+                    return Ok(socket);
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10))
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+
+    /// Reads from `socket` that all end by `deadline`, however slowly its peer
+    /// sends: each read waits only for the time left.
+    struct ReadBy<'a> {
+        socket: &'a TcpStream,
+        deadline: Instant,
+    }
+
+    impl Read for ReadBy<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let left = self.deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            self.socket.set_read_timeout(Some(left))?;
+            let mut socket = self.socket;
+            socket.read(buf)
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -594,6 +641,76 @@ mod tests {
         let renamed = path.with_file_name("renamed.png");
         std::fs::rename(&path, &renamed).unwrap();
         std::fs::remove_file(&renamed).unwrap();
+    }
+
+    /// A listener set up as `start` sets up the host's, and the frame a
+    /// plugin authenticates with.
+    fn plugin_listener() -> (std::net::TcpListener, std::net::SocketAddr, Vec<u8>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let auth = spatial_plugin_protocol::RpcNotification::new(
+            "plugin.auth",
+            serde_json::json!({ "token": "secret" }),
+        );
+        let mut frame = Vec::new();
+        write_json_rpc(&mut frame, &RpcMessage::Notification(auth)).unwrap();
+        (listener, address, frame)
+    }
+
+    #[test]
+    fn an_accepted_plugin_connection_waits_for_a_slow_plugin() {
+        // Unlike Linux, Windows passes the listener's non-blocking mode on to
+        // the accepted socket, so there this fails unless `accept_plugin`
+        // makes the socket blocking.
+        let (listener, address, frame) = plugin_listener();
+        let plugin = thread::spawn(move || {
+            let mut socket = std::net::TcpStream::connect(address).unwrap();
+            // Nothing has arrived yet when the host first reads.
+            thread::sleep(Duration::from_millis(200));
+            socket.write_all(&frame).unwrap();
+            thread::sleep(Duration::from_millis(200));
+            socket.write_all(b"late").unwrap();
+            socket
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut socket = accept::accept_plugin(&listener, "secret", deadline).unwrap();
+        let mut bytes = [0; 4];
+        socket.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"late");
+        drop(plugin.join().unwrap());
+    }
+
+    #[test]
+    fn a_plugin_trickling_its_authentication_is_cut_off_at_the_deadline() {
+        let (listener, address, frame) = plugin_listener();
+        // One byte at a time, each well inside any single read's timeout,
+        // but the whole frame takes far longer than the deadline.
+        let plugin = thread::spawn(move || {
+            let mut socket = std::net::TcpStream::connect(address).unwrap();
+            for byte in frame {
+                if socket.write_all(&[byte]).is_err() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let started = std::time::Instant::now();
+        let deadline = started + Duration::from_millis(500);
+        let error = accept::accept_plugin(&listener, "secret", deadline).unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(
+                error.downcast_ref::<spatial_plugin_protocol::FrameError>(),
+                Some(spatial_plugin_protocol::FrameError::Io(_))
+            ),
+            "{error:#}"
+        );
+        assert!(
+            (Duration::from_millis(400)..Duration::from_secs(2)).contains(&elapsed),
+            "{elapsed:?}"
+        );
+        plugin.join().unwrap();
     }
 
     #[test]
