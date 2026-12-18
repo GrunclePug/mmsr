@@ -53,13 +53,20 @@ impl LabelFont {
 }
 
 /// Loads the label fonts: the `SPATIAL_VIEWER_GIZMO_FONT` override first,
-/// then system fonts in fontconfig's fallback order (or well-known paths),
+/// then system fonts in fontconfig's fallback order and at well-known paths,
 /// then the font embedded in the binary.
 pub(crate) fn load_label_font() -> LabelFont {
     let override_path = env::var_os(FONT_OVERRIDE_VAR).map(PathBuf::from);
-    build_label_font(override_path, fontconfig_fallbacks)
+    build_label_font(override_path, || {
+        fontconfig_fallbacks()
+            .into_iter()
+            .chain(well_known_font_paths())
+            .collect()
+    })
 }
 
+/// Chains the override, the first loadable `system_candidates`, and the
+/// embedded font. Only the given candidates are probed.
 fn build_label_font(
     override_path: Option<PathBuf>,
     system_candidates: impl FnOnce() -> Vec<PathBuf>,
@@ -77,7 +84,6 @@ fn build_label_font(
     let mut seen = Vec::new();
     let system = system_candidates()
         .into_iter()
-        .chain(well_known_font_paths())
         .filter(|path| Some(path) != override_path.as_ref());
     for path in system {
         if seen.len() == MAX_SYSTEM_FONTS {
@@ -196,6 +202,15 @@ mod tests {
         })
     }
 
+    /// Only the candidates passed in are probed, so tests do not depend on the
+    /// fonts installed on the machine that runs them.
+    #[test]
+    fn with_no_candidates_only_the_embedded_font_loads() {
+        let font = build_label_font(None, Vec::new);
+        assert_eq!(font.chain.len(), 1);
+        assert_eq!(font.primary().glyph_id('↔'), GlyphId(0));
+    }
+
     /// Labels never vanish for lack of a system font.
     #[test]
     fn with_no_usable_font_the_embedded_one_draws_ascii() {
@@ -215,7 +230,8 @@ mod tests {
             eprintln!("skipped: no well-known system font installed");
             return;
         };
-        let font = build_label_font(Some(system.clone()), Vec::new);
+        // Other installed fonts would come first if the override were not.
+        let font = build_label_font(Some(system.clone()), || well_known_font_paths().to_vec());
         let expected = load_font(&system).unwrap();
         assert_eq!(font.primary().glyph_id('A'), expected.glyph_id('A'));
         assert_eq!(
