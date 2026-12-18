@@ -3364,7 +3364,9 @@ mod discovery {
     /// within 40 s is running by then even after timing out at 5, 10 and 20 s.
     /// Slow disks need far more than an idle machine: with every fsync stalled
     /// for a second, `discovery_runs_pools_and_fetches_together_within_bounds`
-    /// takes 57 s instead of 1 s.
+    /// takes 57 s instead of 1 s. Staging an image costs five fsyncs, so a
+    /// fixture that makes a job stage more than about twenty would not finish
+    /// within that job's own budget on such a disk.
     const JOB_BOUND_MS: u64 = 125_000;
     const JOB_BOUND: Duration = Duration::from_millis(JOB_BOUND_MS);
     const ID: &str = "builtin:gallery";
@@ -4656,46 +4658,36 @@ label = "Map""#,
         let api = &h.api;
         let http = Server::http("127.0.0.1:0").unwrap();
         let base = format!("http://{}", http.server_addr());
+        // The second pool's fetches wait for the cancel inside the plugin,
+        // so slow staging cannot trip the crawler's 15 s silence timeout.
+        let mut held = pool(format!("{base}/held"));
+        held.entry.entry_id = "held".into();
+        held.entry
+            .config
+            .insert("wait_after_keep".into(), ControlValue::Bool(true));
         api.discovery_pools(&SavePools {
             remove_id: None,
             session_id: id.clone(),
             revision: 0,
-            pools: vec![pool(format!("{base}/gallery"))],
+            pools: vec![pool(format!("{base}/gallery")), held],
         })
         .unwrap();
-        let preview = api.discovery_preview(&run(&id)).unwrap();
-        let task = api
-            .discovery_jobs(&StartDiscovery {
-                session_id: id.clone(),
-                preview_id: preview.preview_id,
-                request_id: "cancel-after-3".into(),
-            })
-            .unwrap();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let server = thread::spawn(move || {
-            let mut held = vec![];
-            for _ in 0..7 {
-                let request = http.recv_timeout(JOB_BOUND).unwrap().unwrap();
-                let size = match request.url() {
-                    "/gallery" => {
-                        let data = tiny_http::Response::from_data(gallery(30..36));
-                        request.respond(data).unwrap();
-                        continue;
-                    }
-                    image => image[1..3].parse().unwrap(),
-                };
-                if size < 33 {
-                    let data = tiny_http::Response::from_data(test_png(size));
-                    request.respond(data).unwrap();
-                } else {
-                    held.push((size, request));
-                }
-            }
-            release_rx.recv_timeout(JOB_BOUND).unwrap();
-            for (size, request) in held {
-                let _ = request.respond(tiny_http::Response::from_data(test_png(size)));
-            }
-        });
+        let mut both = run(&id);
+        both.pool_ids.push("held".into());
+        let server = serve(
+            http,
+            [
+                ("/gallery", 200, gallery(30..33)),
+                ("/held", 200, gallery(33..36)),
+                ("/30.png", 200, test_png(30)),
+                ("/31.png", 200, test_png(31)),
+                ("/32.png", 200, test_png(32)),
+                ("/33.png", 200, test_png(33)),
+                ("/34.png", 200, test_png(34)),
+                ("/35.png", 200, test_png(35)),
+            ],
+        );
+        let task = start(api, &both, "cancel-after-3");
         let deadline = Instant::now() + JOB_BOUND;
         while api.discovery_state(&id).unwrap().jobs[0].staged < 3 {
             assert!(
@@ -4705,17 +4697,23 @@ label = "Map""#,
             );
             thread::sleep(Duration::from_millis(10));
         }
+        // Every image was downloaded, so the held fetches are in flight.
+        server.join().unwrap();
         api.control_task(&TaskControlRequest {
             session_id: id.clone(),
             task_id: task.task_id.clone(),
             action: TaskControlAction::Cancel,
         })
         .unwrap();
-        let _ = release_tx.send(());
         let done = job(api, &id, &task.task_id);
-        server.join().unwrap();
-        assert_cancelled(&done);
-        assert_eq!(done.staged, 3);
+        assert!(done.finished && done.cancelled, "{done:?}");
+        assert_eq!((done.staged, done.error), (3, None));
+        let ends: Vec<_> = done
+            .pools
+            .iter()
+            .map(|pool| pool.terminal.clone())
+            .collect();
+        assert_eq!(ends, [Some(PoolEnd::Done), Some(PoolEnd::Cancelled)]);
         thread::sleep(Duration::from_millis(200));
         assert_eq!(api.discovery_review(&id, None, 10).unwrap().total, 3);
         api.cancel_catalog(&id).unwrap();
@@ -4748,7 +4746,9 @@ label = "Map""#,
                 width: 1,
                 height: 1,
                 bytes: 1,
-                staged_seq: 0,
+                // Already numbered: loading renumbers items without a
+                // number, at two fsyncs each.
+                staged_seq: n as u64 + 1,
                 score: None,
                 dhash: None,
                 perceptual_duplicate: false,
@@ -5114,6 +5114,10 @@ label = "Map""#,
         special_pool(api, &id, &http, "endless");
         let task = start(api, &run(&id), "endless");
         let budget = CrawlBudget::default();
+        // Every page shows the same image, so only the first is staged and
+        // the rest are known.
+        let image = test_png(20);
+        let mut pages = std::collections::BTreeSet::new();
         for _ in 0..budget.pages {
             let request = http
                 .recv_timeout(JOB_BOUND)
@@ -5124,14 +5128,19 @@ label = "Map""#,
                 .unwrap()
                 .parse()
                 .unwrap();
+            pages.insert(page);
             // One at a time, so the queue outlives the listing.
             thread::sleep(Duration::from_millis(10));
             request
-                .respond(tiny_http::Response::from_data(test_png(20 + page)))
+                .respond(tiny_http::Response::from_data(image.clone()))
                 .unwrap();
         }
+        assert!(pages.into_iter().eq(0..budget.pages));
         let done = job(api, &id, &task.task_id);
-        assert_eq!((done.staged, done.error), (budget.pages, None));
+        assert_eq!(
+            (done.staged, done.skipped, done.error),
+            (1, budget.pages - 1, None)
+        );
         assert_eq!(done.usage.pages, budget.pages);
         assert_eq!(done.pools[0].terminal, Some(PoolEnd::Budget));
         api.cancel_catalog(&id).unwrap();
