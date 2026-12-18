@@ -1615,7 +1615,9 @@ fn preflight_names_missing_toolchains_and_a_verified_asset_needs_no_compiler() {
     let port = listener.local_addr().unwrap().port();
     let body = served.clone();
     thread::spawn(move || {
-        for stream in listener.incoming().flatten() {
+        // Stop at the first failed accept: one that keeps failing would
+        // spin this thread (#53).
+        for stream in listener.incoming().map_while(Result::ok) {
             let mut stream = stream;
             let mut request = [0_u8; 2048];
             let _ = stream.read(&mut request);

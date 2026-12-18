@@ -34,6 +34,12 @@ const MAX_REQUEST_HEAD_BYTES: u64 = 64 * 1024;
 /// Response headers passed back to ffmpeg as the host sent them.
 const PASSED_HEADERS: [reqwest::header::HeaderName; 3] =
     [CONTENT_TYPE, CONTENT_RANGE, CONTENT_LENGTH];
+/// The name of the thread that accepts ffmpeg's connections.
+const ACCEPT_THREAD_NAME: &str = "stream-relay";
+/// The pause after an accept fails.
+const ACCEPT_RETRY_INITIAL: Duration = Duration::from_millis(5);
+/// The longest pause between accepts while they keep failing.
+const ACCEPT_RETRY_MAX: Duration = Duration::from_secs(1);
 
 /// One host the relay reads for ffmpeg, and how it asks it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -54,7 +60,11 @@ pub struct StreamRelay {
 impl StreamRelay {
     /// Starts the relay on a loopback port of its own.
     pub fn start() -> std::io::Result<Self> {
-        let listener = TcpListener::bind("127.0.0.1:0")?;
+        Self::start_on(TcpListener::bind("127.0.0.1:0")?)
+    }
+
+    /// Starts the relay on `listener`.
+    fn start_on(listener: TcpListener) -> std::io::Result<Self> {
         let relay = Self {
             port: listener.local_addr()?.port(),
             origins: Arc::default(),
@@ -67,15 +77,35 @@ impl StreamRelay {
             .map_err(std::io::Error::other)?;
         let serving = relay.clone();
         std::thread::Builder::new()
-            .name("stream-relay".to_owned())
+            .name(ACCEPT_THREAD_NAME.to_owned())
             .spawn(move || {
-                for connection in listener.incoming().flatten() {
-                    let (relay, client) = (serving.clone(), client.clone());
-                    std::thread::spawn(move || {
-                        if let Err(error) = relay.serve(connection, &client) {
-                            eprintln!("Stream relay: {error}");
+                let mut retry = AcceptRetry::default();
+                for connection in listener.incoming() {
+                    let connection = match connection {
+                        Ok(connection) => connection,
+                        Err(error) => {
+                            let pause = retry.failed();
+                            if pause.starts_run {
+                                report(format_args!("accepting failed, retrying: {error}"));
+                            }
+                            std::thread::sleep(pause.wait);
+                            continue;
                         }
-                    });
+                    };
+                    retry.accepted();
+                    let (relay, client) = (serving.clone(), client.clone());
+                    // Out of threads, the connection is dropped; it must not
+                    // end the accept thread, as `thread::spawn` would.
+                    let spawned = std::thread::Builder::new()
+                        .name("stream-relay-connection".to_owned())
+                        .spawn(move || {
+                            if let Err(error) = relay.serve(connection, &client) {
+                                report(format_args!("{error}"));
+                            }
+                        });
+                    if let Err(error) = spawned {
+                        report(format_args!("cannot serve a connection: {error}"));
+                    }
                 }
             })?;
         Ok(relay)
@@ -236,6 +266,50 @@ impl StreamRelay {
     }
 }
 
+/// How long the relay waits before accepting again after accepts fail.
+/// Waiting keeps a failure that lasts (no file descriptors left, or Windows
+/// having shut its sockets down while the viewer exits) from spinning the
+/// accept thread; never giving up lets the relay serve again once the
+/// failure clears (#53). A connection reset before the relay took it costs
+/// one short pause.
+#[derive(Debug, Default)]
+struct AcceptRetry {
+    /// The next pause, while accepts are failing.
+    next: Option<Duration>,
+}
+
+/// A pause before the next accept.
+#[derive(Debug, PartialEq, Eq)]
+struct AcceptPause {
+    wait: Duration,
+    /// Whether the failure starts a run of them, and so is worth reporting.
+    starts_run: bool,
+}
+
+impl AcceptRetry {
+    /// The pause after a failed accept, twice the last one up to
+    /// [`ACCEPT_RETRY_MAX`].
+    fn failed(&mut self) -> AcceptPause {
+        let pause = AcceptPause {
+            wait: self.next.unwrap_or(ACCEPT_RETRY_INITIAL),
+            starts_run: self.next.is_none(),
+        };
+        self.next = Some((pause.wait * 2).min(ACCEPT_RETRY_MAX));
+        pause
+    }
+
+    /// Ends a run of failures.
+    fn accepted(&mut self) {
+        self.next = None;
+    }
+}
+
+/// Writes `message` to stderr. Unlike `eprintln!`, it cannot panic, and so
+/// end the accept thread, when stderr is a closed pipe.
+fn report(message: std::fmt::Arguments) {
+    let _ = writeln!(std::io::stderr(), "Stream relay: {message}");
+}
+
 fn is_absolute(address: &str) -> bool {
     address.starts_with("https://") || address.starts_with("http://")
 }
@@ -320,6 +394,74 @@ mod tests {
             url: url.to_owned(),
             http_headers: vec![("Referer".to_owned(), "https://site.example/".to_owned())],
         }
+    }
+
+    /// The CPU time, in clock ticks, that the relays' accept threads have
+    /// used.
+    #[cfg(target_os = "linux")]
+    fn accept_thread_ticks() -> u64 {
+        std::fs::read_dir("/proc/self/task")
+            .unwrap()
+            .flatten()
+            .filter(|task| {
+                std::fs::read_to_string(task.path().join("comm"))
+                    .is_ok_and(|name| name.trim_end() == ACCEPT_THREAD_NAME)
+            })
+            .filter_map(|task| std::fs::read_to_string(task.path().join("stat")).ok())
+            .map(|stat| {
+                // utime and stime, the 14th and 15th fields: the 12th and
+                // 13th after the parenthesized name.
+                let (_, after_name) = stat.rsplit_once(')').unwrap();
+                let mut times = after_name.split_whitespace().skip(11);
+                let mut next = || times.next().unwrap().parse::<u64>().unwrap();
+                next() + next()
+            })
+            .sum()
+    }
+
+    /// Shutting a listening socket down makes every later accept on it fail
+    /// at once on Linux, as running out of file descriptors does, or Windows
+    /// shutting its sockets down while the viewer exits (#53).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn accepts_that_keep_failing_do_not_spin_the_accept_thread() {
+        use std::os::fd::AsRawFd;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let socket = listener.try_clone().unwrap();
+        let _relay = StreamRelay::start_on(listener).unwrap();
+        // SAFETY: `socket` owns an open descriptor for the rest of the test.
+        let shut = unsafe { libc::shutdown(socket.as_raw_fd(), libc::SHUT_RDWR) };
+        assert_eq!(shut, 0);
+        let before = accept_thread_ticks();
+        std::thread::sleep(Duration::from_millis(500));
+        let used = accept_thread_ticks() - before;
+        // Clock ticks are hundredths of a second. Spinning uses about all
+        // 50 of the half second, less what a busy machine takes from it;
+        // waiting between accepts uses none.
+        assert!(
+            used < 10,
+            "the accept thread used {used} ticks of CPU time in half a second"
+        );
+    }
+
+    #[test]
+    fn failed_accepts_wait_twice_as_long_each_time_up_to_a_second() {
+        let mut retry = AcceptRetry::default();
+        let pauses: Vec<AcceptPause> = (0..10).map(|_| retry.failed()).collect();
+        let millis: Vec<u128> = pauses.iter().map(|pause| pause.wait.as_millis()).collect();
+        assert_eq!(millis, [5, 10, 20, 40, 80, 160, 320, 640, 1000, 1000]);
+        // Only the first failure of a run is reported.
+        assert!(pauses[0].starts_run && pauses[1..].iter().all(|pause| !pause.starts_run));
+
+        // An accepted connection ends the run.
+        retry.accepted();
+        assert_eq!(
+            retry.failed(),
+            AcceptPause {
+                wait: ACCEPT_RETRY_INITIAL,
+                starts_run: true
+            }
+        );
     }
 
     #[test]

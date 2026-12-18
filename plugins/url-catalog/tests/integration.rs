@@ -684,7 +684,9 @@ mod rpc_tests {
         let cookies_clone = Arc::clone(&seen_cookies);
 
         thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
+            // Stop at the first failed accept: one that keeps failing would
+            // spin this thread (#53).
+            for stream in listener.incoming().map_while(Result::ok) {
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut request_line = String::new();
                 if reader.read_line(&mut request_line).is_err() {
