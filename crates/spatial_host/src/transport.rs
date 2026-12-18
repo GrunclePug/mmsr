@@ -499,6 +499,11 @@ fn logs(mut reader: impl Read + Send + 'static, level: &'static str, emit: Emit)
     });
 }
 
+/// Opens the regular file at the absolute `path` for reading without
+/// following a link at any component. Refuses `.` and `..` components and
+/// relative paths with `InvalidInput`, and a leaf that is not a regular file
+/// (a directory, FIFO, socket or device) with `PermissionDenied`, the same
+/// on Unix and Windows.
 pub fn open_approved(path: &Path) -> io::Result<std::fs::File> {
     #[cfg(unix)]
     {
@@ -507,24 +512,76 @@ pub fn open_approved(path: &Path) -> io::Result<std::fs::File> {
         use std::os::unix::ffi::OsStrExt;
         use std::path::Component;
 
-        let mut directory = std::fs::File::open("/")?;
-        let mut components = path
-            .components()
-            .filter(|part| *part != Component::RootDir)
-            .peekable();
-        while let Some(Component::Normal(part)) = components.next() {
-            let name = CString::new(part.as_bytes())?;
-            let mut flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
-            if components.peek().is_some() {
-                flags |= libc::O_DIRECTORY;
-            }
-            let fd = unsafe { libc::openat(directory.as_raw_fd(), name.as_ptr(), flags) };
+        let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
+        let mut components = path.components();
+        if components.next() != Some(Component::RootDir) {
+            return Err(invalid("path must be absolute"));
+        }
+        let names = components
+            .map(|component| match component {
+                Component::Normal(name) => {
+                    CString::new(name.as_bytes()).map_err(|_| invalid("NUL byte in path component"))
+                }
+                _ => Err(invalid("non-canonical path component")),
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        let Some((leaf, parents)) = names.split_last() else {
+            return Err(invalid("path names the root directory, not a file"));
+        };
+        let open_at = |directory: &std::fs::File, name: &CString, flags| {
+            // SAFETY: `name` is NUL-terminated and `directory` is open.
+            let fd = unsafe {
+                libc::openat(
+                    directory.as_raw_fd(),
+                    name.as_ptr(),
+                    flags | libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
             if fd < 0 {
                 return Err(io::Error::last_os_error());
             }
-            directory = unsafe { std::fs::File::from_raw_fd(fd) };
+            // SAFETY: the successful openat returned an fd nothing else owns.
+            Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+        };
+        let mut directory = std::fs::File::open("/")?;
+        for name in parents {
+            directory = open_at(&directory, name, libc::O_DIRECTORY)?;
         }
-        Ok(directory)
+        let not_a_file = || {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "path is not a regular file",
+            )
+        };
+        // Look before opening: opening a device can itself have effects.
+        let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: `leaf` is NUL-terminated and `stat` is written on success.
+        if unsafe {
+            libc::fstatat(
+                directory.as_raw_fd(),
+                leaf.as_ptr(),
+                stat.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } < 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: fstatat succeeded.
+        match unsafe { stat.assume_init() }.st_mode & libc::S_IFMT {
+            libc::S_IFREG => {}
+            // The error the O_NOFOLLOW open of a link gives.
+            libc::S_IFLNK => return Err(io::Error::from_raw_os_error(libc::ELOOP)),
+            _ => return Err(not_a_file()),
+        }
+        // The leaf can be swapped after that look, so the open handle is
+        // checked again. Non-blocking, so that a FIFO swapped in opens at
+        // once to be refused; no controlling terminal from a tty.
+        let file = open_at(&directory, leaf, libc::O_NONBLOCK | libc::O_NOCTTY)?;
+        if !file.metadata()?.file_type().is_file() {
+            return Err(not_a_file());
+        }
+        Ok(file)
     }
     #[cfg(windows)]
     {
@@ -641,6 +698,65 @@ mod tests {
         let renamed = path.with_file_name("renamed.png");
         std::fs::rename(&path, &renamed).unwrap();
         std::fs::remove_file(&renamed).unwrap();
+    }
+
+    /// #58: the Unix walk refuses what the Windows one has since c9aa67f,
+    /// rather than stopping early and returning the directory it got to.
+    #[cfg(unix)]
+    #[test]
+    fn an_approved_open_refuses_links_parents_relative_paths_and_non_files_on_unix() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let (real, outside) = (base.join("real"), base.join("outside"));
+        std::fs::create_dir(&real).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(real.join("photo.png"), b"inside").unwrap();
+        std::fs::write(outside.join("photo.png"), b"outside").unwrap();
+        std::os::unix::fs::symlink(&outside, real.join("link")).unwrap();
+        std::os::unix::fs::symlink(outside.join("photo.png"), real.join("alias.png")).unwrap();
+        let fifo =
+            std::ffi::CString::new(real.join("pipe.png").as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+
+        let relative = real.strip_prefix("/").unwrap().join("photo.png");
+        for (path, refusal) in [
+            (
+                real.join("..").join("outside").join("photo.png"),
+                io::ErrorKind::InvalidInput,
+            ),
+            (
+                real.join("..").join("real").join("photo.png"),
+                io::ErrorKind::InvalidInput,
+            ),
+            (real.join(".."), io::ErrorKind::InvalidInput),
+            (relative, io::ErrorKind::InvalidInput),
+            (std::path::PathBuf::from("/"), io::ErrorKind::InvalidInput),
+            (std::path::PathBuf::new(), io::ErrorKind::InvalidInput),
+            (real.join("photo\0.png"), io::ErrorKind::InvalidInput),
+            (real.clone(), io::ErrorKind::PermissionDenied),
+            (real.join("pipe.png"), io::ErrorKind::PermissionDenied),
+        ] {
+            match open_approved(&path) {
+                Ok(_) => panic!("{} was opened", path.display()),
+                Err(error) => assert_eq!(error.kind(), refusal, "{}: {error}", path.display()),
+            }
+        }
+        // A link anywhere along the path, as before.
+        for (path, errno) in [
+            (real.join("link").join("photo.png"), libc::ENOTDIR),
+            (real.join("alias.png"), libc::ELOOP),
+        ] {
+            match open_approved(&path) {
+                Ok(_) => panic!("{} was opened", path.display()),
+                Err(error) => assert_eq!(error.raw_os_error(), Some(errno), "{}", path.display()),
+            }
+        }
+        let mut text = String::new();
+        open_approved(&real.join("photo.png"))
+            .unwrap()
+            .read_to_string(&mut text)
+            .unwrap();
+        assert_eq!(text, "inside");
     }
 
     /// A listener set up as `start` sets up the host's, and the frame a
