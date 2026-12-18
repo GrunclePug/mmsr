@@ -1,0 +1,18 @@
+# Bevy decodes KTX2 images with ruzstd 0.8, which has a decompression-bomb
+# advisory (RUSTSEC-2026-0344) that deny.toml ignores. The ignore holds only
+# while bevy never decodes image bytes from outside the binary: media goes
+# through the `image` crate instead. These rules make any new route to bevy's
+# loaders an explicit, reviewed exception.
+#
+# Clippy reads only the nearest clippy.toml, so crates/spatial_viewer and
+# crates/spatial_viewer_ui repeat these rules in their own files; a test in
+# spatial_viewer_ui's ui_audit checks that they do.
+disallowed-types = [
+  { path = "bevy::asset::AssetServer", reason = "bevy's loaders decode KTX2 with ruzstd 0.8 (RUSTSEC-2026-0344): load only `embedded://` assets, under an `expect` that says so" },
+]
+disallowed-methods = [
+  { path = "bevy::image::Image::from_buffer", reason = "may decode KTX2 with ruzstd 0.8 (RUSTSEC-2026-0344): decode media with the `image` crate" },
+  { path = "bevy::image::ktx2_buffer_to_image", reason = "decodes KTX2 with ruzstd 0.8 (RUSTSEC-2026-0344): decode media with the `image` crate" },
+  { path = "bevy::asset::DirectAssetAccessExt::load_asset", reason = "goes through bevy's loaders, which decode KTX2 with ruzstd 0.8 (RUSTSEC-2026-0344)" },
+  { path = "bevy::asset::DirectAssetAccessExt::load_asset_with_settings", reason = "goes through bevy's loaders, which decode KTX2 with ruzstd 0.8 (RUSTSEC-2026-0344)" },
+]

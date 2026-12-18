@@ -168,6 +168,10 @@ struct Pipeline {
     passes: [CachedRenderPipelineId; 2],
 }
 
+#[expect(
+    clippy::disallowed_types,
+    reason = "loads only the shader compiled in with `embedded_asset!`"
+)]
 fn init(
     mut commands: Commands,
     assets: Res<AssetServer>,

@@ -1,0 +1,32 @@
+# cargo-deny configuration. CI runs `cargo deny --locked check advisories bans`
+# (see .github/workflows/ci.yml) on every push and pull request.
+
+[graph]
+# Also scan dependencies that only optional features pull in.
+all-features = true
+
+[advisories]
+# An ignore that no longer matches anything fails the check, so it is removed
+# in the same change that makes it unnecessary.
+unused-ignored-advisory = "deny"
+ignore = [
+    # ruzstd 0.8 lets a crafted zstd frame allocate gigabytes (denial of
+    # service only). Its one dependent is bevy_image 0.18 (enforced under
+    # [bans] below), which decodes zstd only inside KTX2 images, and the
+    # workspace gives bevy no image bytes it did not compile in: media goes
+    # through the `image` crate, and bevy's asset server only loads
+    # `embedded://` shaders (clippy.toml forbids the calls that would change
+    # that). So ruzstd only decodes bevy's built-in tonemapping lookup tables
+    # and blue-noise texture. The fixed ruzstd 0.9 needs bevy_image 0.20.
+    { id = "RUSTSEC-2026-0344", reason = "only decodes bevy's compiled-in KTX2 data; fixed by moving to bevy 0.20 (#56)" },
+]
+
+[bans]
+# Only the advisory-backed rule below is checked here; duplicate versions are
+# not this file's concern.
+multiple-versions = "allow"
+deny = [
+    # Keeps the RUSTSEC-2026-0344 ignore above honest: nothing but bevy_image
+    # may use ruzstd.
+    { crate = "ruzstd", wrappers = ["bevy_image"] },
+]

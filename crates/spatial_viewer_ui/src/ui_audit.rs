@@ -329,3 +329,45 @@ fn viewer_crates_share_identical_color_clippy_config() {
         assert!(ui_cfg.contains(required), "clippy.toml must ban {required}");
     }
 }
+
+/// Clippy reads only the nearest clippy.toml, so the viewer crates' own files
+/// must repeat the workspace's rules (the bevy asset bans behind deny.toml's
+/// RUSTSEC-2026-0344 ignore), each in the same list.
+#[test]
+fn viewer_clippy_configs_repeat_the_workspace_rules() {
+    /// Each `{ path = … }` rule with the list (`disallowed-types = [` …) it is in.
+    fn rules(config: &str) -> Vec<(&str, &str)> {
+        let mut list = "";
+        let mut rules = Vec::new();
+        for line in config.lines().map(str::trim) {
+            if line.ends_with("= [") {
+                list = line;
+            } else if line.starts_with("{ path = ") {
+                rules.push((list, line));
+            }
+        }
+        rules
+    }
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("crates directory");
+    let root = std::fs::read_to_string(crates.join("../clippy.toml")).expect("clippy.toml");
+    let required = rules(&root);
+    assert!(
+        !required.is_empty(),
+        "no rules found in the root clippy.toml"
+    );
+    for config in [
+        "spatial_viewer_ui/clippy.toml",
+        "spatial_viewer/clippy.toml",
+    ] {
+        let text = std::fs::read_to_string(crates.join(config)).expect(config);
+        let present = rules(&text);
+        for rule in &required {
+            assert!(
+                present.contains(rule),
+                "{config} must repeat the root clippy.toml rule {rule:?}"
+            );
+        }
+    }
+}

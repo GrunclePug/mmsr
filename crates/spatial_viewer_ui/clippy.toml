@@ -1,7 +1,17 @@
 # Enforce themed colors across the viewer crates.
 # Theme-to-Bevy conversion lives in `spatial_viewer_ui::hud_style::color`;
 # pre-existing legacy sites carry targeted, ratcheted `#[allow(clippy::disallowed_methods)]`.
+#
+# The bevy asset rules are the root clippy.toml's (RUSTSEC-2026-0344), repeated
+# because clippy reads only the nearest clippy.toml (ui_audit checks it).
+disallowed-types = [
+  { path = "bevy::asset::AssetServer", reason = "bevy's loaders decode KTX2 with ruzstd 0.8 (RUSTSEC-2026-0344): load only `embedded://` assets, under an `expect` that says so" },
+]
 disallowed-methods = [
+  { path = "bevy::image::Image::from_buffer", reason = "may decode KTX2 with ruzstd 0.8 (RUSTSEC-2026-0344): decode media with the `image` crate" },
+  { path = "bevy::image::ktx2_buffer_to_image", reason = "decodes KTX2 with ruzstd 0.8 (RUSTSEC-2026-0344): decode media with the `image` crate" },
+  { path = "bevy::asset::DirectAssetAccessExt::load_asset", reason = "goes through bevy's loaders, which decode KTX2 with ruzstd 0.8 (RUSTSEC-2026-0344)" },
+  { path = "bevy::asset::DirectAssetAccessExt::load_asset_with_settings", reason = "goes through bevy's loaders, which decode KTX2 with ruzstd 0.8 (RUSTSEC-2026-0344)" },
   { path = "bevy::color::Color::srgb", reason = "take colors from `spatial_theme`/`HudTheme` via `ui_color(theme.…)` (axes: `theme.axes`, accents: `theme.search`, states: `theme.status`)" },
   { path = "bevy::color::Color::srgba", reason = "take colors from `spatial_theme`/`HudTheme` via `ui_color(theme.…)` (axes: `theme.axes`, accents: `theme.search`, states: `theme.status`)" },
   { path = "bevy::color::Color::srgb_u8", reason = "take colors from `spatial_theme`/`HudTheme` via `ui_color(theme.…)` (axes: `theme.axes`, accents: `theme.search`, states: `theme.status`)" },
