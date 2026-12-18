@@ -312,7 +312,7 @@ images as their colors come in. They are kept in a small cache for next time.
 --image-concurrency <COUNT>  Concurrent decode workers [default: 12]
 --max-texture-side <PX>      Cap on decoded texture size; 0 = source [default: 0]
 --max-video-fps <FPS>        Cap on video playback rate [default: 60]
---scenery <SCENE>            off, sky, lagoon, sunset, alpine or midnight
+--scenery <SCENE>            off, sky, lagoon, sunset, alpine, midnight or blood-moon
 --background-image <PATH>    Stationary picture covering the view
 --panorama <PATH>            Equirectangular 360° background
 --gravity <VALUE>            Enable physics, from -20 to 40 world units/s²

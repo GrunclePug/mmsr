@@ -551,7 +551,7 @@ OPTIONS:
                           required) and write sheet.png, index.html, and stamp.json
 
 SCENERY OPTIONS (also available in Pause -> Scenery):
-    --scenery <SCENE>     off, sky, lagoon, sunset, alpine, or midnight
+    --scenery <SCENE>     off, sky, lagoon, sunset, alpine, midnight, or blood-moon
     --background-image <PATH>  Fill the background with a stationary image
     --panorama <PATH>     Wrap an equirectangular image around the camera
     --gravity <VALUE>     Enable physics, -20 to 40 world units/s² (positive falls)
