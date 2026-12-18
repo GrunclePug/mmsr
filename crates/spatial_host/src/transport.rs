@@ -482,10 +482,15 @@ pub fn open_approved(path: &Path) -> io::Result<std::fs::File> {
     #[cfg(not(unix))]
     {
         use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+        // Share everything, as the Unix `openat` path does: the host only reads, and must
+        // not stop the program still writing, moving or deleting the file.
         let file = std::fs::OpenOptions::new()
             .read(true)
-            .share_mode(1)
-            .custom_flags(0x0020_0000)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)?;
         if path.canonicalize()? != path || file.metadata()?.file_type().is_symlink() {
             return Err(io::Error::from(io::ErrorKind::PermissionDenied));
@@ -497,6 +502,24 @@ pub fn open_approved(path: &Path) -> io::Result<std::fs::File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn an_approved_open_lets_other_programs_write_rename_and_delete_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().canonicalize().unwrap().join("photo.png");
+        std::fs::write(&path, b"partial").unwrap();
+        let _probe = open_approved(&path).unwrap();
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b" rest")
+            .unwrap();
+        let renamed = path.with_file_name("renamed.png");
+        std::fs::rename(&path, &renamed).unwrap();
+        std::fs::remove_file(&renamed).unwrap();
+    }
 
     #[test]
     fn media_index_environment_is_only_forwarded_to_bundled_embeddings() {
