@@ -65,9 +65,9 @@ zstd = { version = "0.13", default-features = false }
 # video sound can play from a custom streamed source that reports how far it
 # played, which the bevy_audio asset API cannot do.
 rodio = { version = "0.19", default-features = false }
-# The stream relay's client (see `stream_relay`), on the TLS stack the
-# catalog API client already uses.
-reqwest = { version = "0.11.27", default-features = false, features = ["blocking", "rustls-tls"] }
+# The stream relay's client (see `stream_relay`). It fetches from the web,
+# so it adds `http2` and `system-proxy` to the workspace entry.
+reqwest = { workspace = true, features = ["blocking", "http2", "system-proxy"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

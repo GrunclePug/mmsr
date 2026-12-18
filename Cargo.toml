@@ -38,6 +38,10 @@ bevy_math = "0.18.1"
 nalgebra = { version = "0.34", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Without `charset`, reqwest decodes every text body as UTF-8, whatever the
+# page declares. Crates that fetch from the web add `http2` and
+# `system-proxy` (the OS proxy settings); the host API client needs neither.
+reqwest = { version = "0.12.28", default-features = false, features = ["charset", "rustls-tls"] }
 
 [patch.crates-io]
 # Backport the relaxed SPIR-V atomic fix until the renderer can use a fixed Naga release.
