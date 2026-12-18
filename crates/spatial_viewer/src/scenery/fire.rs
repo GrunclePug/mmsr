@@ -156,6 +156,7 @@ fn target_seed(target: &FlameTarget) -> f32 {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw(
     mut commands: Commands,
     pictures: Pictures,

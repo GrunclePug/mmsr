@@ -630,8 +630,8 @@ pub(crate) struct ArrangementStore {
     /// Views whose numeric axes got a definite answer in this run.
     axes_asked: HashSet<String>,
     unsaved_since: Option<Instant>,
-    /// The camera pose last written to the log, for `--camera`.
-    logged_camera: Option<SavedCamera>,
+    /// A pose this run remembered and has yet to log, for `--camera`.
+    unlogged_camera: Option<SavedCamera>,
     writer: SettingsWriter,
 }
 
@@ -668,7 +668,7 @@ impl ArrangementStore {
             kept_revision: None,
             axes_asked: HashSet::new(),
             unsaved_since: None,
-            logged_camera: None,
+            unlogged_camera: None,
             writer: SettingsWriter::new("arrangements"),
         }
     }
@@ -685,14 +685,9 @@ impl ArrangementStore {
         };
         if self.cameras.get(view) != Some(&camera) {
             self.cameras.insert(view.clone(), camera);
+            self.unlogged_camera = Some(camera);
             self.unsaved_since.get_or_insert_with(Instant::now);
         }
-    }
-
-    /// The current view's camera, when it moved since it was last logged.
-    fn camera_to_log(&mut self) -> Option<SavedCamera> {
-        let camera = self.current_camera()?;
-        (self.logged_camera.replace(camera) != Some(camera)).then_some(camera)
     }
 
     pub(crate) fn folder_display(&self) -> FolderDisplay {
@@ -1178,7 +1173,7 @@ impl ArrangementStore {
         }
         // Logged with the save rather than on every stop, so a slow pan
         // writes one line, not one a frame.
-        if let Some(camera) = self.camera_to_log() {
+        if let Some(camera) = self.unlogged_camera.take() {
             info!(
                 "The camera rests at --camera {}",
                 crate::cli::camera_argument(camera.position, camera.yaw, camera.pitch)
@@ -1606,18 +1601,23 @@ mod tests {
     }
 
     #[test]
-    fn the_resting_camera_is_logged_once_per_pose() {
+    fn only_poses_this_run_remembered_are_logged() {
         let mut store = ArrangementStore::in_memory();
-        assert_eq!(store.camera_to_log(), None, "no view yet");
         let mut arrangement = ManualArrangement::default();
         let page = projection();
         let view = view_input("shapes").canonical_json();
+        // Kept by an earlier run: the camera may not be there now.
+        store.cameras.insert(view.clone(), camera(1.0));
         store.switch_view(view, &mut arrangement, &page, Vec3::ZERO);
+        assert_eq!(store.current_camera(), Some(camera(1.0)));
+        assert_eq!(store.unlogged_camera.take(), None);
         store.remember_camera(camera(1.0));
-        assert_eq!(store.camera_to_log(), Some(camera(1.0)));
-        assert_eq!(store.camera_to_log(), None);
+        assert_eq!(store.unlogged_camera.take(), None, "unchanged");
         store.remember_camera(camera(2.0));
-        assert_eq!(store.camera_to_log(), Some(camera(2.0)));
+        store.save(false);
+        assert_eq!(store.unlogged_camera, None, "logged with the save");
+        store.remember_camera(camera(3.0));
+        assert_eq!(store.unlogged_camera, Some(camera(3.0)));
     }
 
     #[test]
