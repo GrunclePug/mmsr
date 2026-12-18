@@ -504,12 +504,10 @@ fn enforces_infinite_loop_out_of_fuel() {
     assert_eq!(engine.resources().wasm_bytes_used(), 0);
 }
 
-#[test]
-fn enforces_epoch_watchdog_interruption() {
-    // Bulk-memory `memory.fill` loop: each 64 KiB fill costs only ~6 Wasm fuel
-    // while taking several microseconds of real memory bandwidth, so within 4 ms
-    // it burns < 10_000 fuel (out of 8_000_000) and deterministically hits
-    // EpochWatchdog's Trap::Interrupt (EpochTimeout)!
+/// A guest whose `on_event` never returns. Each 64 KiB `memory.fill` costs only
+/// ~6 Wasm fuel but takes microseconds, so in 4 ms it burns < 10_000 fuel (out
+/// of 8_000_000): only the time budget can stop it.
+fn spinning_component() -> Vec<u8> {
     let mut on_event = Function::new([]);
     on_event.instruction(&Instruction::Loop(BlockType::Empty));
     on_event.instruction(&Instruction::I32Const(0));
@@ -521,14 +519,19 @@ fn enforces_epoch_watchdog_interruption() {
     on_event.instruction(&Instruction::End);
 
     let core = build_core_plugin_module(&[], false, noop_init_fn(), on_event, vec![]);
-    let bytes = build_test_component(TestComponentSpec {
+    build_test_component(TestComponentSpec {
         initial_pages: 1,
         static_data: vec![],
         host_imports: vec![],
         core_module: core,
         extra_component_import: None,
         omit_on_event: false,
-    });
+    })
+}
+
+#[test]
+fn enforces_epoch_watchdog_interruption() {
+    let bytes = spinning_component();
 
     let engine = Arc::new(SandboxEngine::new().expect("engine"));
     assert_eq!(engine.watchdog().active_count(), 0);
@@ -1754,24 +1757,11 @@ fn enforces_surface_b_bounds_dirty_rect_resize_and_global_memory_cap() {
 // 11. Opaque Point Tokens Privacy & sample-point-positions (<= 4096)
 // ---------------------------------------------------------------------------
 
-#[test]
-fn enforces_opaque_point_tokens_privacy_and_sample_point_positions() {
-    // Verify OpaquePointTokens round-trip and validation.
-    let mut table = OpaquePointTokens::new();
-    let tok1 = table.token_for("file:/home/alice/private/photo.png");
-    let tok2 = table.token_for("file:/home/alice/private/photo.png");
-    assert_eq!(tok1, tok2);
-    assert!(is_valid_opaque_point_token(&tok1));
-    assert!(!is_valid_opaque_point_token(
-        "file:/home/alice/private/photo.png"
-    ));
-    assert_eq!(
-        table.resolve(&tok1),
-        Some("file:/home/alice/private/photo.png")
-    );
-
-    // Guest requests sample-point-positions(10_000) -> host MUST clamp to <= 4096
-    // and ensure every point_key starts with "pt:" (never exposing raw OS paths!).
+/// A guest that, on each frame tick, samples 256 of the scene's points and logs
+/// the first key it got back.
+fn point_sampling_component() -> Vec<u8> {
+    // Every point_key the host returns must be an opaque "pt:<u64>" token,
+    // never a raw OS path.
     // Ret layout for `result<list<tuple<string, vec3, option<f32>>>, string>`:
     //   retptr+0: tag u8 (0 = Ok)
     //   retptr+4: list ptr u32
@@ -1826,7 +1816,7 @@ fn enforces_opaque_point_tokens_privacy_and_sample_point_positions() {
         on_event,
         vec![],
     );
-    let bytes = build_test_component(TestComponentSpec {
+    build_test_component(TestComponentSpec {
         initial_pages: 8,
         static_data: vec![],
         host_imports: vec![
@@ -1836,22 +1826,20 @@ fn enforces_opaque_point_tokens_privacy_and_sample_point_positions() {
         core_module: core,
         extra_component_import: None,
         omit_on_event: false,
-    });
+    })
+}
 
-    let engine = Arc::new(SandboxEngine::new().expect("engine"));
-    let worker = SandboxWorker::new_sync(Arc::clone(&engine));
-    let limits = ViewerModuleLimits {
+fn point_sampling_limits() -> ViewerModuleLimits {
+    ViewerModuleLimits {
         max_memory_mib: 16,
         max_fuel_per_frame: 4_000_000,
         ..Default::default()
-    };
-    let spec = make_test_spec("priv", "sample", bytes, all_viewer_permissions(), limits);
-    let key = spec.key.clone();
-    let st = worker.load_module_sync(spec);
-    assert!(st.is_running(), "load failed: {st:?}");
+    }
+}
 
-    // Build a scene with 5_000 points whose raw keys look like private OS paths,
-    // plus 100 selected points (verifying cap <= 64).
+/// 5,000 sampled points and 100 selected ones (over the cap of 64), all keyed
+/// by private OS paths.
+fn private_path_scene() -> SceneSnapshot {
     let raw_samples: Vec<SampledPoint> = (0..5_000)
         .map(|i| SampledPoint {
             point_key: format!("file:/home/secret/dir/img_{i}.png"),
@@ -1873,7 +1861,7 @@ fn enforces_opaque_point_tokens_privacy_and_sample_point_positions() {
             coordinate_labels: vec![Some("/home/secret/dir".to_owned())],
         })
         .collect();
-    let scene = SceneSnapshot {
+    SceneSnapshot {
         scene_revision: 1,
         total_points: 5_000,
         visible_points: 5_000,
@@ -1881,7 +1869,39 @@ fn enforces_opaque_point_tokens_privacy_and_sample_point_positions() {
         selected_points: raw_selected,
         sampled_points: Arc::from(raw_samples),
         ..SceneSnapshot::default()
-    };
+    }
+}
+
+#[test]
+fn enforces_opaque_point_tokens_privacy_and_sample_point_positions() {
+    // Verify OpaquePointTokens round-trip and validation.
+    let mut table = OpaquePointTokens::new();
+    let tok1 = table.token_for("file:/home/alice/private/photo.png");
+    let tok2 = table.token_for("file:/home/alice/private/photo.png");
+    assert_eq!(tok1, tok2);
+    assert!(is_valid_opaque_point_token(&tok1));
+    assert!(!is_valid_opaque_point_token(
+        "file:/home/alice/private/photo.png"
+    ));
+    assert_eq!(
+        table.resolve(&tok1),
+        Some("file:/home/alice/private/photo.png")
+    );
+
+    let engine = Arc::new(SandboxEngine::new().expect("engine"));
+    let worker = SandboxWorker::new_sync(Arc::clone(&engine));
+    let spec = make_test_spec(
+        "priv",
+        "sample",
+        point_sampling_component(),
+        all_viewer_permissions(),
+        point_sampling_limits(),
+    );
+    let key = spec.key.clone();
+    let st = worker.load_module_sync(spec);
+    assert!(st.is_running(), "load failed: {st:?}");
+
+    let scene = private_path_scene();
     assert!(scene.selected_points.len() > MAX_SELECTED_POINTS);
 
     let outs = worker.step_sync(FrameInput::new(0.05).with_scene(scene));
@@ -1895,6 +1915,45 @@ fn enforces_opaque_point_tokens_privacy_and_sample_point_positions() {
         logs[0].message
     );
     assert!(!logs[0].message.contains("secret"));
+}
+
+/// The host's own work in a frame counts against the guest's slice: preparing
+/// and lowering the scene, hashing private point keys into tokens, lowering the
+/// sampled points. That work must leave a guest most of its slice, or a guest
+/// that does almost nothing times out on a slow machine. So a frame that sends
+/// a large scene of private keys and samples it has to fit in half the slice.
+/// Only on Unix: elsewhere the slice counts wall-clock time, so the test would
+/// measure how busy the machine is.
+#[cfg(unix)]
+#[test]
+fn host_work_for_a_large_private_scene_fits_in_half_a_frame_slice() {
+    let bytes = point_sampling_component();
+    let engine = SandboxEngine::new().expect("engine");
+    let compiled = engine.compile_component(&bytes).expect("compile");
+    let spec = make_test_spec(
+        "priv",
+        "half",
+        bytes,
+        all_viewer_permissions(),
+        point_sampling_limits(),
+    );
+    let mut instance = engine
+        .instantiate_module(spec, &compiled)
+        .expect("instantiate");
+
+    let scene = private_path_scene();
+    let events = [
+        PluginEvent::SceneChanged(Box::new(scene.clone())),
+        PluginEvent::FrameTick(0.05),
+    ];
+    let half_slice = Duration::from_millis(spatial_viewer_sandbox::FRAME_EPOCH_MS) / 2;
+    let out = match instance.step_events(&events, Some(&scene), &Arc::default(), half_slice) {
+        Ok(out) => out,
+        Err(err) => panic!("frame did not fit in {half_slice:?}: {:?}", err.0),
+    };
+    // The guest logs a key only once it has sampled the points.
+    assert_eq!(out.logs.len(), 1, "{:?}", out.logs);
+    assert!(is_valid_opaque_point_token(&out.logs[0].message));
 }
 
 #[test]
@@ -2786,26 +2845,7 @@ fn rejects_nested_type_declaration_and_element_item_bombs() {
 
 #[test]
 fn standalone_module_instance_retains_epoch_watchdog_after_engine_drop() {
-    // Bulk-memory `memory.fill` infinite loop deterministically hits EpochTimeout.
-    let mut on_event = Function::new([]);
-    on_event.instruction(&Instruction::Loop(BlockType::Empty));
-    on_event.instruction(&Instruction::I32Const(0));
-    on_event.instruction(&Instruction::I32Const(0x55));
-    on_event.instruction(&Instruction::I32Const(65_536));
-    on_event.instruction(&Instruction::MemoryFill(0));
-    on_event.instruction(&Instruction::Br(0));
-    on_event.instruction(&Instruction::End);
-    on_event.instruction(&Instruction::End);
-
-    let core = build_core_plugin_module(&[], false, noop_init_fn(), on_event, vec![]);
-    let bytes = build_test_component(TestComponentSpec {
-        initial_pages: 1,
-        static_data: vec![],
-        host_imports: vec![],
-        core_module: core,
-        extra_component_import: None,
-        omit_on_event: false,
-    });
+    let bytes = spinning_component();
 
     let engine = SandboxEngine::new().expect("engine");
     let compiled = engine.compile_component(&bytes).expect("compile");
