@@ -190,7 +190,7 @@ mod tests {
     use super::*;
     use spatial_api::PointStatus;
     use std::collections::BTreeMap;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     fn point(index: usize) -> ProjectionPoint {
         ProjectionPoint {
@@ -422,17 +422,18 @@ mod tests {
 
     /// Applies 1,000 upserts and 100 removals to a catalog of 100,000
     /// points and checks the result against a reference model. Debug builds
-    /// check complexity (the work is far below a rebuild of the catalog);
-    /// the 8 ms budget is asserted by `delta_perf_release`.
+    /// check complexity: the best of 5 runs of the delta is far below the
+    /// best of 5 rebuilds of the index. One sample of each is too noisy on a
+    /// busy machine (#55). The 8 ms budget is asserted by `delta_perf_release`.
     #[test]
     fn a_thousand_upserts_and_a_hundred_removals_on_a_big_catalog_match_the_model() {
         const COUNT: usize = 100_000;
-        let mut page = page(COUNT);
-        let mut index = ProjectionIndex::build(&page.points);
-        let mut stable = StablePositions::default();
+        const RUNS: usize = 5;
+        let start = page(COUNT);
+        let start_index = ProjectionIndex::build(&start.points);
         let (upserts, removals) = big_delta(COUNT);
 
-        let mut expected = model(&page);
+        let mut expected = model(&start);
         for key in &removals {
             expected.remove(key);
         }
@@ -440,22 +441,37 @@ mod tests {
             expected.insert(upsert.point_key.clone().expect("keyed"), upsert.clone());
         }
 
-        let started = Instant::now();
-        let report = index.apply_delta(&mut page, upserts, &removals, &mut stable);
-        let elapsed = started.elapsed();
+        // Each run applies the delta to fresh copies, made outside the timed
+        // part; a rebuild of the result is timed between runs, so a busy
+        // spell slows both alike.
+        let (mut best_delta, mut best_rebuild) = (Duration::MAX, Duration::MAX);
+        for run in 0..RUNS {
+            let mut page = start.clone();
+            let mut index = start_index.clone();
+            let mut stable = StablePositions::default();
+            let upserts = upserts.clone();
 
-        assert_eq!(report.removed.len(), 100);
-        assert_eq!(report.inserted.len(), 500);
-        assert_eq!(model(&page), expected);
-        assert!(index.is_coherent_with(&page.points));
+            let started = Instant::now();
+            let report = index.apply_delta(&mut page, upserts, &removals, &mut stable);
+            best_delta = best_delta.min(started.elapsed());
+
+            assert_eq!(report.removed.len(), 100);
+            assert_eq!(report.inserted.len(), 500);
+            if run == 0 {
+                assert_eq!(model(&page), expected);
+                assert!(index.is_coherent_with(&page.points));
+            }
+
+            let started = Instant::now();
+            // Bound, so it is dropped after the timed part.
+            let _rebuilt = std::hint::black_box(ProjectionIndex::build(&page.points));
+            best_rebuild = best_rebuild.min(started.elapsed());
+        }
         // A rebuild of the index alone costs tens of milliseconds even in a
         // release build; applying the delta must not come near it.
-        let rebuild_started = Instant::now();
-        let _ = ProjectionIndex::build(&page.points);
-        let rebuild = rebuild_started.elapsed();
         assert!(
-            elapsed < rebuild / 4,
-            "applying the delta ({elapsed:?}) must be far cheaper than rebuilding the index ({rebuild:?})"
+            best_delta < best_rebuild / 4,
+            "applying the delta (best {best_delta:?}) must be far cheaper than rebuilding the index (best {best_rebuild:?})"
         );
     }
 
