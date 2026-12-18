@@ -5,6 +5,7 @@ use crate::{
         apply_control_submit_requests,
         tests::{catalog_app, test_snapshot},
     },
+    effects::absolute_test_path,
     image_loading::make_test_resident,
     tests::test_scene,
 };
@@ -3014,7 +3015,7 @@ fn source_approval_request_prompts_independently_of_item_actions_and_posts_user_
             request_id: "req-42".to_owned(),
             plugin_id: "builtin:gen".to_owned(),
             plugin_label: "Generator".to_owned(),
-            canonical_path: "/srv/generated".to_owned(),
+            canonical_path: absolute_test_path("/srv/generated"),
             recursive: true,
             os_trusted: false,
         },
@@ -3038,7 +3039,7 @@ fn source_approval_request_prompts_independently_of_item_actions_and_posts_user_
         assert!(pending
             .prompt_lines()
             .iter()
-            .any(|line| line.contains("/srv/generated")));
+            .any(|line| line.contains(&absolute_test_path("/srv/generated"))));
         pending.id
     };
     assert!(
@@ -3074,7 +3075,7 @@ fn source_approval_request_prompts_independently_of_item_actions_and_posts_user_
             request_id: "req-dismiss".to_owned(),
             plugin_id: "builtin:gen".to_owned(),
             plugin_label: "Generator".to_owned(),
-            canonical_path: "/srv/other".to_owned(),
+            canonical_path: absolute_test_path("/srv/other"),
             recursive: false,
             os_trusted: false,
         },
@@ -3136,7 +3137,7 @@ fn source_approval_fails_closed_when_confirmation_ui_unavailable() {
             request_id: "req-no-ui".to_owned(),
             plugin_id: "builtin:gen".to_owned(),
             plugin_label: "Generator".to_owned(),
-            canonical_path: "/srv/generated".to_owned(),
+            canonical_path: absolute_test_path("/srv/generated"),
             recursive: true,
             os_trusted: false,
         },

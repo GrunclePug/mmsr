@@ -408,11 +408,17 @@ mod tests {
 
     #[test]
     fn references_name_folders_and_addresses_only() {
-        let folder = local_root_entry("/data/one/");
-        assert_eq!(
-            entry_references(&folder),
-            vec![SourceReference::Local("/data/one".to_owned())]
-        );
+        // A folder that does not exist yet resolves through its nearest
+        // existing ancestor, a canonical scratch folder, which is absolute on
+        // every platform as the folders a user picks are.
+        let scratch = Scratch::new();
+        let one = fs::canonicalize(&scratch.0)
+            .expect("canonical scratch folder")
+            .join("data")
+            .join("one");
+        let one = one.to_string_lossy().into_owned();
+        let folder = local_root_entry(format!("{one}{}", std::path::MAIN_SEPARATOR));
+        assert_eq!(entry_references(&folder), vec![SourceReference::Local(one)]);
         let page = url_catalog_entry(&UrlCatalog::new("example.com/gallery"));
         assert_eq!(
             entry_references(&page),

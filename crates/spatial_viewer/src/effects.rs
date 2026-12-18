@@ -910,6 +910,18 @@ impl EffectEngine {
     }
 }
 
+/// `posix` made absolute on this platform, for source-approval fixtures that
+/// never touch the disk. The host only sends canonical paths, and on Windows
+/// a path needs a drive to be absolute.
+#[cfg(test)]
+pub(crate) fn absolute_test_path(posix: &str) -> String {
+    if cfg!(windows) {
+        format!("C:{posix}")
+    } else {
+        posix.to_owned()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1387,7 +1399,10 @@ mod tests {
     #[test]
     fn adding_a_new_folder_or_address_asks_and_known_ones_do_not() {
         let mut engine = EffectEngine::default();
-        let current = vec![local("/data/one"), page("https://example.com/a")];
+        // Canonical and absolute on every platform, as the host's own paths are.
+        let scratch = Scratch::new();
+        let folder = |name: &str| scratch.0.join(name).to_string_lossy().into_owned();
+        let current = vec![local(&folder("one")), page("https://example.com/a")];
         let ctx_sources = current.clone();
         let ctx = context(Some(PluginRuntimeKind::Rust), &ctx_sources);
 
@@ -1402,7 +1417,7 @@ mod tests {
         ));
 
         let new_folder = TypedEffect::OpenSources {
-            entries: vec![local("/data/two")],
+            entries: vec![local(&folder("two"))],
             mode: OpenSourcesMode::Add,
             push_history: false,
         };
@@ -1410,7 +1425,8 @@ mod tests {
             panic!("a new folder asks");
         };
         let prompt = engine.next_confirmation().expect("prompt").prompt_lines();
-        assert!(prompt.iter().any(|line| line.contains("/data/two")));
+        // The prompt wraps long paths, such as the Windows runner's temp folder.
+        assert!(prompt.concat().contains(&folder("two")));
         assert!(matches!(
             engine.answer(id, true),
             Some(SideEffect::ApplySources(_))
@@ -1897,7 +1913,7 @@ mod tests {
                 "req-allow".to_owned(),
                 "builtin:generator".to_owned(),
                 "Image Generator".to_owned(),
-                "/var/data/outputs".to_owned(),
+                absolute_test_path("/var/data/outputs"),
                 true,
                 false,
             )
@@ -1909,7 +1925,7 @@ mod tests {
                 "req-allow".to_owned(),
                 "builtin:generator".to_owned(),
                 "Image Generator".to_owned(),
-                "/var/data/outputs".to_owned(),
+                absolute_test_path("/var/data/outputs"),
                 true,
                 false,
             )
@@ -1921,7 +1937,7 @@ mod tests {
         assert!(pending
             .prompt_lines()
             .iter()
-            .any(|l| l.contains("/var/data/outputs")));
+            .any(|l| l.contains(&absolute_test_path("/var/data/outputs"))));
         assert!(engine.drain_source_approvals().is_empty());
 
         // Answering allow queues AllowOnce (never local SideEffect).
@@ -1943,7 +1959,7 @@ mod tests {
                 "req-deny".to_owned(),
                 "builtin:generator".to_owned(),
                 "Image Generator".to_owned(),
-                "/etc/secret".to_owned(),
+                absolute_test_path("/etc/secret"),
                 false,
                 false,
             )
@@ -1965,7 +1981,7 @@ mod tests {
                 "req-always".to_owned(),
                 "builtin:generator".to_owned(),
                 "Image Generator".to_owned(),
-                "/var/data/outputs".to_owned(),
+                absolute_test_path("/var/data/outputs"),
                 true,
                 true,
             )
@@ -1999,12 +2015,19 @@ mod tests {
         ];
 
         for (req_id, path) in bad_paths {
+            // Rooted fixtures get a drive on Windows, so each one is refused
+            // for its own flaw and not only for being relative.
+            let path = if path.starts_with('/') {
+                absolute_test_path(path)
+            } else {
+                path.to_owned()
+            };
             let queued = engine.queue_source_approval(
                 "sess-1".to_owned(),
                 req_id.to_owned(),
                 "builtin:gen".to_owned(),
                 "Generator".to_owned(),
-                path.to_owned(),
+                path.clone(),
                 true,
                 false,
             );
@@ -2030,7 +2053,7 @@ mod tests {
                 "req-x".to_owned(),
                 "builtin:gen".to_owned(),
                 "Generator".to_owned(),
-                "/var/data".to_owned(),
+                absolute_test_path("/var/data"),
                 false,
                 false,
             ),
@@ -2042,7 +2065,7 @@ mod tests {
                 "   ".to_owned(),
                 "builtin:gen".to_owned(),
                 "Generator".to_owned(),
-                "/var/data".to_owned(),
+                absolute_test_path("/var/data"),
                 false,
                 false,
             ),
@@ -2060,7 +2083,7 @@ mod tests {
                 "req-label".to_owned(),
                 "builtin:\u{202E}evil\nid".to_owned(),
                 "Bad\n\u{202E}Label\x1b[31m".to_owned(),
-                "/var/data/album".to_owned(),
+                absolute_test_path("/var/data/album"),
                 false,
                 false,
             )
@@ -2093,7 +2116,7 @@ mod tests {
                 "req-new".to_owned(),
                 "builtin:gen".to_owned(),
                 "Gen".to_owned(),
-                "/var/data/new".to_owned(),
+                absolute_test_path("/var/data/new"),
                 true,
                 false,
             )
