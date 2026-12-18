@@ -153,6 +153,8 @@ fn single_file_and_invalid_legacy_roots_are_accounted_for_on_the_stream() {
         image.to_string_lossy().into_owned(),
         missing.to_string_lossy().into_owned(),
     ]);
+    // The host names files by their canonical paths.
+    let canonical_image = image.canonicalize().unwrap();
     let mut warning = false;
     let mut available = false;
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -167,7 +169,7 @@ fn single_file_and_invalid_legacy_roots_are_accounted_for_on_the_stream() {
                     available |= projection
                         .points
                         .iter()
-                        .any(|point| point.path == image.to_string_lossy());
+                        .any(|point| Path::new(&point.path) == canonical_image);
                 }
                 _ => {}
             }

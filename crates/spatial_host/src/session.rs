@@ -2680,7 +2680,9 @@ mod tests {
     #[test]
     fn discovery_shutdown_waits_for_publication_and_live_index() {
         let scratch = tempfile::tempdir().unwrap();
-        let root = scratch.path().join("images");
+        // The session keeps its roots canonical, which on Windows is not
+        // how the temporary directory is spelled.
+        let root = scratch.path().canonicalize().unwrap().join("images");
         std::fs::create_dir(&root).unwrap();
         let supervisor = Supervisor::start(scratch.path(), None, &[]).unwrap();
         let sessions = Sessions::new(supervisor, scratch.path().join("cache"));
@@ -3045,6 +3047,14 @@ mod tests {
         use spatial_plugin_protocol::EnsureLocalSourceParams;
 
         let state_tmp = tempfile::tempdir().unwrap();
+        // Windows keeps its temporary directory under AppData, which no
+        // source may mount, so there the source lives beside the test binary.
+        #[cfg(windows)]
+        let out_tmp = {
+            let exe = std::env::current_exe().unwrap();
+            tempfile::tempdir_in(exe.parent().unwrap()).unwrap()
+        };
+        #[cfg(not(windows))]
         let out_tmp = tempfile::tempdir().unwrap();
         let plugin_id = "github.com/example/gen";
         let supervisor = Supervisor::start(state_tmp.path(), None, &[]).unwrap();

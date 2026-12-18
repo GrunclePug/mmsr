@@ -242,12 +242,14 @@ fn local_non_picture_media_keeps_its_kind_path_and_kind_tile_label() {
 #[test]
 fn a_later_scan_keeps_earlier_admissions_on_a_full_page() {
     let root = tempfile::tempdir().unwrap();
+    // Scan the root by the name the catalog keeps, as the host does.
+    let canonical = root.path().canonicalize().unwrap();
     let owner = origin(0, LOCAL_FS);
     let mut catalog = Catalog::default();
-    catalog.roots.push(root.path().canonicalize().unwrap());
+    catalog.roots.push(canonical.clone());
     let scan = |catalog: &mut Catalog| {
         core_builtin::walk_local(
-            root.path(),
+            &canonical,
             &BTreeSet::new(),
             &BTreeSet::new(),
             || false,
@@ -276,8 +278,9 @@ fn a_later_scan_keeps_earlier_admissions_on_a_full_page() {
             .collect::<Vec<_>>()
     };
     let before = page(&catalog);
-    assert!(before[0].ends_with("/t.png"));
-    assert!(before[1].ends_with("/z.png"));
+    let file = |name| format!("{}{name}", std::path::MAIN_SEPARATOR);
+    assert!(before[0].ends_with(&file("t.png")), "{before:?}");
+    assert!(before[1].ends_with(&file("z.png")), "{before:?}");
     fs::write(root.path().join("000_early.png"), b"image").unwrap();
     scan(&mut catalog);
     assert_eq!(catalog.items().count(), 4);

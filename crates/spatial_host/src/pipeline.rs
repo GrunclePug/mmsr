@@ -7326,6 +7326,24 @@ mod tests {
 
     const FIXTURE_LAYOUT: &str = "fixture::example";
 
+    /// A temporary directory named by its canonical path, the form the
+    /// pipeline keeps its roots in. On Windows the plain temporary path
+    /// lacks the `\\?\` prefix, so it never equals such a root.
+    struct Scratch {
+        _dir: tempfile::TempDir,
+        path: PathBuf,
+    }
+    impl Scratch {
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+    fn scratch_dir() -> Scratch {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().canonicalize().unwrap();
+        Scratch { _dir: dir, path }
+    }
+
     /// A pipeline over `count` image files named in grid order, bundled with a
     /// fixture plugin that declares a layout and an enricher.
     fn camera_fixture(
@@ -7482,7 +7500,7 @@ role = "primary"
 
     #[test]
     fn an_unpublished_frame_leaves_the_camera_page_alone() {
-        let scratch = tempfile::tempdir().unwrap();
+        let scratch = scratch_dir();
         let (mut pipeline, ids) = camera_fixture(scratch.path(), 24, 6, ControlValues::new(), 4);
         // Twelve grid columns: item 23 sits at the end of the second row.
         report(&mut pipeline, [13.2, 1.2, 0.0], false);
@@ -7512,7 +7530,7 @@ role = "primary"
 
     #[test]
     fn publishing_a_new_frame_adopts_its_resident_page_for_pinning() {
-        let scratch = tempfile::tempdir().unwrap();
+        let scratch = scratch_dir();
         let (mut pipeline, ids) = camera_fixture(scratch.path(), 24, 6, ControlValues::new(), 4);
         assert_eq!(publish(&mut pipeline), 1);
         pipeline
@@ -7597,7 +7615,7 @@ role = "primary"
 
     #[test]
     fn camera_requests_probe_off_page_items_nearest_the_camera_first() {
-        let scratch = tempfile::tempdir().unwrap();
+        let scratch = scratch_dir();
         let (mut pipeline, ids) = camera_fixture(scratch.path(), 40, 4, ControlValues::new(), 4);
         assert_eq!(pipeline.cached_scene().unwrap().page.points.len(), 4);
         let positions = pipeline.positions.borrow().clone();
@@ -7625,7 +7643,7 @@ role = "primary"
 
     #[test]
     fn probe_ranking_follows_new_positions_in_the_same_frame() {
-        let scratch = tempfile::tempdir().unwrap();
+        let scratch = scratch_dir();
         let (mut pipeline, ids) = camera_fixture(scratch.path(), 10, 4, fixture_layout(), 1);
         line_layout(&mut pipeline, on_line(&ids, |index| index as f32));
         let frame = pipeline.cached_scene().unwrap().coordinate_frame.clone();
@@ -7646,7 +7664,7 @@ role = "primary"
 
     #[test]
     fn a_camera_request_waits_for_a_permit_before_it_is_served() {
-        let scratch = tempfile::tempdir().unwrap();
+        let scratch = scratch_dir();
         let total = CPU_ENRICH_BATCH_SIZE + 24;
         let (mut pipeline, ids) = camera_fixture(scratch.path(), total, 4, fixture_layout(), 1);
         line_layout(&mut pipeline, on_line(&ids, |index| index as f32));
@@ -7690,7 +7708,7 @@ role = "primary"
 
     #[test]
     fn camera_requests_rank_split_retries_without_merging_them() {
-        let scratch = tempfile::tempdir().unwrap();
+        let scratch = scratch_dir();
         let total = CPU_ENRICH_BATCH_SIZE + 24;
         let (mut pipeline, ids) = camera_fixture(scratch.path(), total, 4, fixture_layout(), 4);
         line_layout(&mut pipeline, on_line(&ids, |index| index as f32));
@@ -7729,7 +7747,7 @@ role = "primary"
 
     #[test]
     fn camera_ranking_skips_items_the_batch_would_not_send() {
-        let scratch = tempfile::tempdir().unwrap();
+        let scratch = scratch_dir();
         let (mut pipeline, ids) = camera_fixture(scratch.path(), 40, 4, fixture_layout(), 4);
         let origin = pipeline.source_specs.values().next().unwrap().0.clone();
         let video = scratch.path().join("media").join("clip.mp4");
@@ -8083,7 +8101,7 @@ role = "primary"
 
     #[test]
     fn warm_start_restores_layout_ids_and_probes_then_reconciles_changed_files() {
-        let scratch = tempfile::tempdir().unwrap();
+        let scratch = scratch_dir();
         let media = scratch.path().join("media");
         let bundled = scratch.path().join("plugins");
         let plugin = bundled.join("fixture");
@@ -8226,7 +8244,7 @@ label = "Example"
             eprintln!("Skipping video probe test without ffmpeg and ffprobe");
             return;
         }
-        let scratch = tempfile::tempdir().unwrap();
+        let scratch = scratch_dir();
         let media = scratch.path().join("media");
         let bundled = scratch.path().join("plugins");
         let cache = scratch.path().join("cache");
@@ -8282,7 +8300,7 @@ label = "Example"
 
     #[test]
     fn initial_scene_settles_while_a_file_probe_is_in_flight() {
-        let scratch = tempfile::tempdir().unwrap();
+        let scratch = scratch_dir();
         let video = scratch.path().join("clip.mp4");
         std::fs::write(&video, b"video").unwrap();
         let supervisor = Supervisor::start(scratch.path(), None, &[]).unwrap();
@@ -8315,7 +8333,7 @@ label = "Example"
 
     #[test]
     fn layout_rpc_diagnostics_preserve_the_last_good_projection() {
-        let scratch = tempfile::tempdir().unwrap();
+        let scratch = scratch_dir();
         let bundled = scratch.path().join("plugins");
         let plugin = bundled.join("fixture");
         std::fs::create_dir_all(&plugin).unwrap();
@@ -8459,7 +8477,7 @@ label = "Example"
 
     #[test]
     fn queued_layout_submit_is_rejected_when_its_layout_is_replaced() {
-        let scratch = tempfile::tempdir().unwrap();
+        let scratch = scratch_dir();
         let supervisor = Supervisor::start(scratch.path(), None, &[]).unwrap();
         let mut pipeline = Pipeline::new(
             supervisor,
@@ -8548,7 +8566,7 @@ label = "Example"
 
     #[test]
     fn a_swap_waits_for_the_plugin_and_never_applies_a_rejected_edit() {
-        let scratch = tempfile::tempdir().unwrap();
+        let scratch = scratch_dir();
         let mut pipeline = live_controls_pipeline(scratch.path());
         assert_eq!(submit_live(&mut pipeline, 1, "a", &[("a", "x")]), None);
         // The viewer sends the unanswered edit along with the swap.
@@ -8581,7 +8599,7 @@ label = "Example"
 
     #[test]
     fn a_swap_applies_after_the_commit_of_the_text_it_exchanges() {
-        let scratch = tempfile::tempdir().unwrap();
+        let scratch = scratch_dir();
         let mut pipeline = live_controls_pipeline(scratch.path());
         submit_live(&mut pipeline, 1, "b", &[("b", "new")]);
         submit_live(&mut pipeline, 2, "swap", &[("b", "gamma"), ("c", "new")]);
@@ -8594,7 +8612,7 @@ label = "Example"
 
     #[test]
     fn a_swap_needs_two_enabled_controls_and_one_that_submits() {
-        let scratch = tempfile::tempdir().unwrap();
+        let scratch = scratch_dir();
         let mut pipeline = live_controls_pipeline(scratch.path());
         /// A child of the section (1 and 2 swap, 3 is the swap itself), and
         /// the field of it to set.
@@ -8628,7 +8646,7 @@ label = "Example"
 
     #[test]
     fn queued_edits_of_one_control_coalesce_and_distinct_controls_stay_in_order() {
-        let scratch = tempfile::tempdir().unwrap();
+        let scratch = scratch_dir();
         let mut pipeline = live_controls_pipeline(scratch.path());
         submit_live(&mut pipeline, 1, "a", &[("a", "first")]);
         // Dispatching takes a submit off the queue, out of reach of later ones.
@@ -8659,7 +8677,7 @@ label = "Example"
 
     #[test]
     fn rejecting_a_coalesced_submit_settles_the_ones_it_replaced() {
-        let scratch = tempfile::tempdir().unwrap();
+        let scratch = scratch_dir();
         let mut pipeline = live_controls_pipeline(scratch.path());
         for seq in 1..=3 {
             submit_live(&mut pipeline, seq, "a", &[("a", &format!("text {seq}"))]);
@@ -8678,7 +8696,7 @@ label = "Example"
 
     #[test]
     fn source_edits_keep_the_other_entry_on_the_same_worker() {
-        let scratch = tempfile::tempdir().unwrap();
+        let scratch = scratch_dir();
         let supervisor = Supervisor::start(scratch.path(), None, &[]).unwrap();
         let entry = |id: &str, url: &str| SourceEntry {
             entry_id: id.into(),
@@ -8742,7 +8760,7 @@ label = "Example"
 
     #[test]
     fn adding_an_approved_root_reprobes_a_plugin_file() {
-        let scratch = tempfile::tempdir().unwrap();
+        let scratch = scratch_dir();
         let external = scratch.path().join("external");
         std::fs::create_dir(&external).unwrap();
         let image = external.join("picture.png");
@@ -8784,7 +8802,7 @@ label = "Example"
 
     #[test]
     fn removing_a_validated_source_revokes_already_shared_read_roots() {
-        let scratch = tempfile::tempdir().unwrap();
+        let scratch = scratch_dir();
         let media = scratch.path().join("separate");
         std::fs::create_dir(&media).unwrap();
         let manifest = media.join("manifest.json");
@@ -8825,7 +8843,7 @@ label = "Example"
 
     #[test]
     fn removed_items_do_not_keep_unapproved_probe_entries() {
-        let scratch = tempfile::tempdir().unwrap();
+        let scratch = scratch_dir();
         let external = scratch.path().join("external");
         std::fs::create_dir(&external).unwrap();
         let image = external.join("picture.png");
@@ -8853,7 +8871,7 @@ label = "Example"
 
     #[test]
     fn a_source_facet_change_keeps_an_in_flight_primary_probe() {
-        let scratch = tempfile::tempdir().unwrap();
+        let scratch = scratch_dir();
         let media = scratch.path().join("media");
         std::fs::create_dir(&media).unwrap();
         let video = media.join("clip.mp4");
@@ -8941,7 +8959,7 @@ label = "Example"
 
     #[test]
     fn enricher_progress_counts_past_batch_size_and_ignores_plugin_progress() {
-        let scratch = tempfile::tempdir().unwrap();
+        let scratch = scratch_dir();
         let plugins_dir = scratch.path().join("plugins");
         let gpu_dir = plugins_dir.join("gpu_mock");
         let cpu_dir = plugins_dir.join("cpu_mock");
@@ -9142,7 +9160,7 @@ label = "Example"
 
     #[test]
     fn stale_probe_result_from_old_roots_generation_is_ignored() {
-        let scratch = tempfile::tempdir().unwrap();
+        let scratch = scratch_dir();
         let (mut pipeline, ids) = camera_fixture(scratch.path(), 1, 1, ControlValues::new(), 2);
         let id = ids[0];
         let primary_rev = pipeline.catalog.item(id).unwrap().primary_rev;
@@ -9173,7 +9191,7 @@ label = "Example"
 
     #[test]
     fn next_deadline_ignores_expired_entries_for_stopped_or_disabled_tasks() {
-        let scratch = tempfile::tempdir().unwrap();
+        let scratch = scratch_dir();
         let (mut pipeline, _ids) = camera_fixture(scratch.path(), 1, 1, ControlValues::new(), 2);
         let now = Instant::now();
         let past = now - Duration::from_secs(5);
@@ -9223,7 +9241,7 @@ label = "Example"
 
     #[test]
     fn finished_gpu_enricher_does_not_requeue_when_viewer_is_busy_or_camera_moves() {
-        let scratch = tempfile::tempdir().unwrap();
+        let scratch = scratch_dir();
         let (mut pipeline, ids) = camera_fixture(scratch.path(), 2, 1, ControlValues::new(), 2);
         let now = Instant::now();
         let manifest = spatial_plugin_protocol::PluginManifest::parse_toml(
@@ -9425,7 +9443,7 @@ label = "Example"
 
     #[test]
     fn discovery_save_keeps_restored_positions_until_the_embedding_worker_is_ready() {
-        let scratch = tempfile::tempdir().unwrap();
+        let scratch = scratch_dir();
         let (mut pipeline, placed) = restored_embeddings(scratch.path());
         let before = pipeline.cached_scene().unwrap().page.points.clone();
         let mut combined = pipeline.persisted_layouts[0].result.clone();
@@ -9533,7 +9551,7 @@ label = "Example"
 
     #[test]
     fn discovery_save_rechecks_due_cache_misses_and_leaves_ordinary_retries_alone() {
-        let scratch = tempfile::tempdir().unwrap();
+        let scratch = scratch_dir();
         let (mut pipeline, placed) = restored_embeddings(scratch.path());
         let (plugin, decl, key) = enricher_key(&pipeline);
         let missing = placed[0];
@@ -9588,7 +9606,7 @@ label = "Example"
     #[test]
     fn discovery_save_reaches_a_replacement_worker_before_the_first_combined_frame() {
         for live in [false, true] {
-            let scratch = tempfile::tempdir().unwrap();
+            let scratch = scratch_dir();
             let (mut pipeline, _) = restored_embeddings(scratch.path());
             let (mut plugin, key, saved) = save_in_busy_layout(&mut pipeline, scratch.path());
             let layout = pipeline.active_layout();
@@ -9634,7 +9652,7 @@ label = "Example"
 
     #[test]
     fn restored_layout_does_not_wait_on_removed_items_or_terminal_errors() {
-        let scratch = tempfile::tempdir().unwrap();
+        let scratch = scratch_dir();
         let (mut pipeline, placed) = restored_embeddings(scratch.path());
         let (plugin, decl, key) = enricher_key(&pipeline);
         pipeline
@@ -9660,7 +9678,7 @@ label = "Example"
 
     #[test]
     fn discovery_save_joins_the_active_layout_while_thumbnails_are_loading() {
-        let scratch = tempfile::tempdir().unwrap();
+        let scratch = scratch_dir();
         let (mut pipeline, ids) = camera_fixture(scratch.path(), 3, 10, fixture_layout(), 2);
         line_layout(&mut pipeline, on_line(&ids, |index| index as f32));
         let before = pipeline.cached_scene().unwrap();
@@ -9728,7 +9746,7 @@ label = "Example"
 
     #[test]
     fn discovery_save_is_not_hidden_by_an_unrelated_projection() {
-        let scratch = tempfile::tempdir().unwrap();
+        let scratch = scratch_dir();
         let (mut pipeline, _) = camera_fixture(scratch.path(), 0, 10, fixture_layout(), 2);
         line_layout(&mut pipeline, []);
         let (plugin, key, saved) = save_in_busy_layout(&mut pipeline, scratch.path());
@@ -9753,7 +9771,7 @@ label = "Example"
 
     #[test]
     fn discovery_save_preserves_a_full_page_with_an_unmapped_file() {
-        let scratch = tempfile::tempdir().unwrap();
+        let scratch = scratch_dir();
         let (mut pipeline, ids) = camera_fixture(scratch.path(), 3, 3, fixture_layout(), 2);
         line_layout(&mut pipeline, on_line(&ids[..2], |index| index as f32));
         let before = page_ids(&pipeline);
@@ -9765,7 +9783,7 @@ label = "Example"
     #[test]
     fn discovery_save_keeps_crash_retries_isolated() {
         for in_split in [false, true] {
-            let scratch = tempfile::tempdir().unwrap();
+            let scratch = scratch_dir();
             let (mut pipeline, ids) = camera_fixture(scratch.path(), 2, 10, fixture_layout(), 2);
             let (plugin, key, saved) = save_in_busy_layout(&mut pipeline, scratch.path());
             mark_probed(&mut pipeline, &ids);
@@ -9787,7 +9805,7 @@ label = "Example"
 
     #[test]
     fn discovery_save_can_reach_each_gpu_enricher_of_the_layout() {
-        let scratch = tempfile::tempdir().unwrap();
+        let scratch = scratch_dir();
         let (mut pipeline, _) = camera_fixture(scratch.path(), 0, 10, fixture_layout(), 2);
         let (plugin, mut second, key) = enricher_key(&pipeline);
         second.id = "second".into();
@@ -9818,7 +9836,7 @@ label = "Example"
     #[test]
     fn discovery_save_respects_pause_and_finishes_the_last_queued_item() {
         use spatial_api::TaskControlAction;
-        let scratch = tempfile::tempdir().unwrap();
+        let scratch = scratch_dir();
         let (mut pipeline, _) = camera_fixture(scratch.path(), 0, 10, fixture_layout(), 2);
         line_layout(&mut pipeline, []);
         let (plugin, key, id) = save_in_busy_layout(&mut pipeline, scratch.path());
@@ -9852,7 +9870,7 @@ label = "Example"
 
     #[test]
     fn discovery_queued_approval_after_removal_never_publishes() {
-        let scratch = tempfile::tempdir().unwrap();
+        let scratch = scratch_dir();
         let (mut pipeline, _) = camera_fixture(scratch.path(), 0, 10, ControlValues::new(), 1);
         let root = scratch.path().join("media");
         let id = fs_watch::dir_identity(&root).unwrap();
@@ -9877,7 +9895,7 @@ label = "Example"
     }
     #[test]
     fn discovery_approval_survives_scan_and_prefix_ordering() {
-        let scratch = tempfile::tempdir().unwrap();
+        let scratch = scratch_dir();
         let (mut pipeline, _) = camera_fixture(scratch.path(), 0, 10, ControlValues::new(), 1);
         let root = scratch.path().join("media");
         let nested = root.join("nested");
@@ -9925,7 +9943,7 @@ label = "Example"
     }
     #[test]
     fn discovery_excludes_host_and_transfer_from_walk_and_watch() {
-        let scratch = tempfile::tempdir().unwrap();
+        let scratch = scratch_dir();
         let (pipeline, _) = camera_fixture(scratch.path(), 0, 10, ControlValues::new(), 1);
         let dirs = [
             scratch.path().join("discovery/pending"),
@@ -9957,7 +9975,7 @@ label = "Example"
     }
     #[test]
     fn periodic_local_rescan_without_changes_does_not_retrigger_layout() {
-        let scratch = tempfile::tempdir().unwrap();
+        let scratch = scratch_dir();
         let (mut pipeline, _ids) = camera_fixture(scratch.path(), 2, 1, ControlValues::new(), 2);
         let shapes = test_layout_plugin(
             scratch.path(),
@@ -10064,7 +10082,7 @@ label = "Example"
 
     #[test]
     fn unrelated_enrichment_does_not_retrigger_active_layout_but_owned_enrichment_does() {
-        let scratch = tempfile::tempdir().unwrap();
+        let scratch = scratch_dir();
         let (mut pipeline, ids) = camera_fixture(scratch.path(), 2, 1, ControlValues::new(), 2);
         let shapes = test_layout_plugin(
             scratch.path(),
@@ -10211,7 +10229,7 @@ label = "Example"
 
     #[test]
     fn stopping_first_scan_and_changing_extensions_preserve_initial_discovery() {
-        let scratch = tempfile::tempdir().unwrap();
+        let scratch = scratch_dir();
         let (mut pipeline, _) = camera_fixture(scratch.path(), 2, 1, ControlValues::new(), 2);
 
         // Pause `core:scan` before the initial walk runs: discovery must not
@@ -10276,7 +10294,7 @@ label = "Example"
 
     #[test]
     fn unproject_fails_fast_on_zero_projection_seq_and_preserves_dispatched_layout_id() {
-        let scratch = tempfile::tempdir().unwrap();
+        let scratch = scratch_dir();
         let (mut pipeline, _ids) = camera_fixture(scratch.path(), 4, 4, fixture_layout(), 1);
         let layout_key = "demo::line";
         pipeline
@@ -10380,7 +10398,7 @@ supports_unproject = true
 
     #[test]
     fn sources_updated_echo_on_control_submit_preserves_base_sources_and_warm_cache() {
-        let scratch = tempfile::tempdir().unwrap();
+        let scratch = scratch_dir();
         let (mut pipeline, _ids) = camera_fixture(scratch.path(), 2, 2, ControlValues::new(), 1);
         let dyn_dir = scratch.path().join("dynamic_out");
         std::fs::create_dir_all(&dyn_dir).unwrap();
@@ -10433,7 +10451,7 @@ supports_unproject = true
 
     #[test]
     fn add_dynamic_local_source_cancels_inflight_scan_before_reconciling_new_origin() {
-        let scratch = tempfile::tempdir().unwrap();
+        let scratch = scratch_dir();
         let (mut pipeline, _ids) = camera_fixture(scratch.path(), 2, 2, ControlValues::new(), 1);
         let dyn_dir = scratch.path().join("dynamic_scan_race");
         std::fs::create_dir_all(&dyn_dir).unwrap();
@@ -10502,7 +10520,7 @@ supports_unproject = true
 
     #[test]
     fn plugin_control_defaults_retains_reactive_controls_for_hybrid_plugins() {
-        let scratch = tempfile::tempdir().unwrap();
+        let scratch = scratch_dir();
         let (mut pipeline, _ids) = camera_fixture(scratch.path(), 2, 2, ControlValues::new(), 1);
         let hybrid = test_layout_plugin(
             scratch.path(),
@@ -10549,7 +10567,7 @@ supports_unproject = true
 
     #[test]
     fn embeddings_warm_restart_preserves_auto_scale_and_legacy_plane_migration() {
-        let scratch = tempfile::tempdir().unwrap();
+        let scratch = scratch_dir();
         let (mut pipeline, _ids) = camera_fixture(scratch.path(), 2, 2, ControlValues::new(), 1);
         let mut embeddings = test_layout_plugin(
             scratch.path(),
@@ -10671,7 +10689,7 @@ supports_unproject = true
 
     #[test]
     fn unlisted_submitted_controls_reach_next_layout_projection() {
-        let scratch = tempfile::tempdir().unwrap();
+        let scratch = scratch_dir();
         let (mut pipeline, _ids) = camera_fixture(scratch.path(), 2, 2, ControlValues::new(), 1);
         let mut embeddings = test_layout_plugin(
             scratch.path(),
@@ -10744,7 +10762,7 @@ supports_unproject = true
 
     #[test]
     fn control_patches_defer_settlement_merge_keys_and_surface_in_effective_controls() {
-        let scratch = tempfile::tempdir().unwrap();
+        let scratch = scratch_dir();
         let (mut pipeline, _ids) = camera_fixture(scratch.path(), 2, 2, ControlValues::new(), 1);
         let mut embeddings = test_layout_plugin(
             scratch.path(),
@@ -10832,7 +10850,7 @@ supports_unproject = true
 
     #[test]
     fn default_and_inactive_grid_order_are_omitted_from_arrangement_view_key() {
-        let scratch = tempfile::tempdir().unwrap();
+        let scratch = scratch_dir();
         let (mut pipeline, _ids) = camera_fixture(scratch.path(), 2, 2, ControlValues::new(), 1);
         let mut embeddings = test_layout_plugin(
             scratch.path(),
