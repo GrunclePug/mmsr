@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"math"
 	"net"
+	"strings"
 	"testing"
 	"time"
 )
@@ -360,5 +361,24 @@ func TestTCPPluginAuthHandshake(t *testing.T) {
 
 	if err := <-pluginErrCh; err != nil {
 		t.Fatalf("plugin run error: %v", err)
+	}
+}
+
+func TestLayoutResultAsksToBeProjectedAgainOnlyWhenSet(t *testing.T) {
+	delay := uint64(500)
+	message := "Loading a model"
+	waiting, err := json.Marshal(LayoutProjectResult{Error: &message, RetryAfterMS: &delay})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(waiting), `"retry_after_ms":500`) {
+		t.Fatalf("missing retry_after_ms: %s", waiting)
+	}
+	plain, err := json.Marshal(LayoutProjectResult{FrameID: "line-v1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(plain), "retry_after_ms") {
+		t.Fatalf("unexpected retry_after_ms: %s", plain)
 	}
 }

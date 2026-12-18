@@ -457,6 +457,13 @@ and bundled reference plugins.
 Out-of-process backend plugins communicate with `spatial_host` using the
 following protocol methods:
 
+- **Layout Retry (`retry_after_ms` in a `layout.project` result)**: A layout
+  that waits on work longer than a request may take, such as a model that is
+  still loading, sets `retry_after_ms` in its result. The host projects the
+  same view again after that many milliseconds (clamped to 100 ms–30 s), at
+  most 240 times for one view. With `error` set as well, the host keeps the
+  current layout, shows the error as the layout task's waiting reason, and
+  keeps the submitted controls.
 - **Layout Unprojection (`layout.unproject`, `host.unproject`)**: Maps a
   cube-space camera target plus optional `slot` / `slot_fraction` /
   `anchor_point_key` / `anchor_group_key` hint back into authoritative axis

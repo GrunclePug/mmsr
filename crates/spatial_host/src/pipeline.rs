@@ -68,6 +68,11 @@ const MAX_PAGE: usize = 100_000;
 const LAYOUT_SLICE: usize = 4096;
 /// Smallest slice after a plugin reports a reply over the frame limit.
 const MIN_LAYOUT_SLICE: usize = 16;
+/// Bounds on the delay a layout asks for before the host projects it again.
+const LAYOUT_RETRY_DELAYS: (Duration, Duration) =
+    (Duration::from_millis(100), Duration::from_secs(30));
+/// Times the host projects one view again for a layout that still waits.
+const LAYOUT_RETRIES: u32 = 240;
 /// Smallest slice, and the number of halvings, after timed-out slices. A
 /// timeout costs a full call deadline, so it shrinks less far.
 const MIN_TIMED_OUT_SLICE: usize = 256;
@@ -173,6 +178,7 @@ pub struct Pipeline {
     layout_attempt: Option<String>,
     last_layout_request: Option<(String, u64)>,
     failed_layout: Option<(String, String)>,
+    layout_retry: Option<LayoutRetry>,
     layout_input_rev: Option<(String, String)>,
     submits: VecDeque<Submit>,
     last_submit: u64,
@@ -622,6 +628,16 @@ impl LayoutSlices {
     }
 }
 
+/// A layout that asked to be projected again, because it waits on work that
+/// outlasts a request.
+struct LayoutRetry {
+    id: String,
+    /// The inputs it was projected with. Other inputs are projected anyway.
+    signature: String,
+    due: Instant,
+    attempts: u32,
+}
+
 struct CachedLayout {
     catalog_id: String,
     cache_key: String,
@@ -840,6 +856,7 @@ impl Pipeline {
             layout_attempt: None,
             last_layout_request: None,
             failed_layout: None,
+            layout_retry: None,
             layout_input_rev: None,
             submits: VecDeque::new(),
             last_submit: 0,
@@ -3410,6 +3427,9 @@ impl Pipeline {
         if let Some(due) = self.scheduler.next_deadline(self.session, now) {
             consider(due);
         }
+        if let Some(retry) = &self.layout_retry {
+            consider(retry.due);
+        }
         earliest
     }
 
@@ -3651,6 +3671,18 @@ impl Pipeline {
         let id = self.active_layout();
         let task_id = layout_task(&id);
         let run_now = self.scheduler.run_requested(self.session, &task_id);
+        if let Some(retry) = &self.layout_retry {
+            if retry.id != id {
+                self.layout_retry = None;
+            } else if Instant::now() >= retry.due
+                && self.pending_layout.is_none()
+                && self.layout_attempt.as_ref() == Some(&retry.signature)
+            {
+                // Project the same view again.
+                self.layout_attempt = None;
+                self.layout_input_rev = None;
+            }
+        }
         if self
             .pending_layout
             .as_ref()
@@ -4079,6 +4111,29 @@ impl Pipeline {
         Ok(None)
     }
 
+    /// When to project `pending`'s view again, if its plugin asked to and has
+    /// not asked too often for these inputs.
+    fn next_layout_retry(
+        &self,
+        pending: &LayoutWork,
+        retry_after_ms: Option<u64>,
+    ) -> Option<LayoutRetry> {
+        let (shortest, longest) = LAYOUT_RETRY_DELAYS;
+        let delay = Duration::from_millis(retry_after_ms?).clamp(shortest, longest);
+        let attempts = match &self.layout_retry {
+            Some(retry) if retry.id == pending.id && retry.signature == pending.signature => {
+                retry.attempts + 1
+            }
+            _ => 1,
+        };
+        (attempts <= LAYOUT_RETRIES).then(|| LayoutRetry {
+            id: pending.id.clone(),
+            signature: pending.signature.clone(),
+            due: Instant::now() + delay,
+            attempts,
+        })
+    }
+
     fn fail_layout(
         &mut self,
         id: String,
@@ -4088,6 +4143,7 @@ impl Pipeline {
         clear_drafts: bool,
     ) {
         self.layouts_rev += 1;
+        self.layout_retry = None;
         self.scheduler
             .failed(self.session, &layout_task(&id), reason.clone());
         self.failed_layout = Some((id, signature));
@@ -4145,8 +4201,25 @@ impl Pipeline {
     fn handle_layout_result(&mut self, pending: LayoutWork, mut result: LayoutProjectResult) {
         self.layouts_rev += 1;
         let task_id = layout_task(&pending.id);
+        let retry = self.next_layout_retry(&pending, result.retry_after_ms.take());
         if let Some(reason) = result.error.take() {
             self.record_layout_diagnostics(&pending.id, &pending.catalog_id, &mut result);
+            if retry.is_some() {
+                // The plugin is still working on it: the scene keeps its
+                // layout, and the controls stand.
+                self.scheduler.waiting(
+                    self.session,
+                    &task_id,
+                    "Updating layout",
+                    Lane::Layout,
+                    &reason,
+                );
+                if let Some(submit) = &pending.submit {
+                    self.accept(submit);
+                }
+                self.layout_retry = retry;
+                return;
+            }
             self.fail_layout(
                 pending.id,
                 pending.signature,
@@ -4156,6 +4229,7 @@ impl Pipeline {
             );
             return;
         }
+        self.layout_retry = retry;
         self.scheduler.finished(self.session, &task_id);
         for (id, targets) in pending.projected_saves {
             if let Some(save) = self.discovery_saves.get_mut(&id) {

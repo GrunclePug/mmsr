@@ -419,3 +419,9 @@ def test_tcp_plugin_auth_handshake() -> None:
         server.close()
         thread.join(timeout=5.0)
         assert not thread.is_alive()
+
+
+def test_layout_result_asks_to_be_projected_again_only_when_set() -> None:
+    waiting = LayoutProjectResult(frame_id="", error="Loading a model", retry_after_ms=500)
+    assert waiting.to_dict()["retry_after_ms"] == 500
+    assert "retry_after_ms" not in LayoutProjectResult(frame_id="grid-v1").to_dict()

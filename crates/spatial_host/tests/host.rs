@@ -3526,11 +3526,13 @@ mod discovery {
     fn worker() {
         if std::env::var_os("SPATIAL_HOST_FD").is_some() {
             let server = spatial_sdk::PluginServer::new(Gallery);
-            let server = if std::env::var("SPATIAL_PLUGIN_ID").is_ok_and(|id| id.ends_with("axes"))
-            {
+            let id = std::env::var("SPATIAL_PLUGIN_ID").unwrap_or_default();
+            let server = if id.ends_with("axes") {
                 server
                     .with_layout(Gallery)
                     .with_semantic_target(TestTarget::default())
+            } else if id.ends_with("waits") {
+                server.with_layout(Waits::default())
             } else {
                 server.with_crawler(Gallery)
             };
@@ -3564,6 +3566,87 @@ mod discovery {
                 ..Default::default()
             })
         }
+    }
+    /// A layout that waits on slow work, such as a model that loads, and
+    /// answers only when the host asks for the same view a second time.
+    #[derive(Default)]
+    struct Waits(std::sync::Mutex<std::collections::BTreeSet<String>>);
+    impl spatial_sdk::LayoutHandler for Waits {
+        fn project(
+            &self,
+            ctx: &PluginContext,
+            cancel: &CancelToken,
+            p: spatial_plugin_protocol::LayoutProjectParams,
+            attachments: spatial_sdk::AttachmentMap,
+        ) -> anyhow::Result<spatial_plugin_protocol::LayoutProjectResult> {
+            let view = format!("{:?}", (&p.item_ids, p.catalog_complete, &p.control_values));
+            if self.0.lock().unwrap().insert(view) {
+                return Ok(spatial_plugin_protocol::LayoutProjectResult {
+                    error: Some("Waiting for a model to load".into()),
+                    retry_after_ms: Some(100),
+                    ..Default::default()
+                });
+            }
+            Gallery.project(ctx, cancel, p, attachments)
+        }
+    }
+    #[test]
+    fn a_layout_that_waits_on_its_plugin_is_projected_again() {
+        let scratch = tempfile::tempdir().unwrap();
+        let plugins = scratch.path().join("workers");
+        worker_plugin(
+            &plugins,
+            "waits",
+            "default_enabled = true\n[[layouts]]\nid = \"map\"\nlabel = \"Map\"",
+        );
+        let root = scratch.path().join("images");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("seed.png"), test_png(11)).unwrap();
+        let h = Harness::new(&scratch.path().join("state"), Some(&plugins));
+        let stream = h.api.clone();
+        let request = projection()
+            .with_roots(vec![root.display().to_string()])
+            .with_controls(
+                ControlValues::from([(LAYOUT.into(), ControlValue::Text("waits::map".into()))]),
+                None,
+            )
+            .with_client_capabilities(vec![
+                CAPABILITY_PANEL_V2.into(),
+                CAPABILITY_POINT_KEYS.into(),
+            ]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let _ = stream.stream_catalog(&request, |e| tx.send(e).is_ok());
+        });
+        // Only the plugin's layout marks points eligible for a target.
+        let deadline = Instant::now() + JOB_BOUND;
+        loop {
+            let event = rx
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("the layout of the second request");
+            let points = match &event {
+                CatalogStreamEvent::Snapshot { projection, .. } => &projection.points,
+                CatalogStreamEvent::Delta { upserts, .. } => upserts,
+                _ => continue,
+            };
+            if points.iter().any(|point| point.semantic_target_eligible) {
+                break;
+            }
+        }
+    }
+    fn worker_plugin(plugins: &Path, name: &str, roles: &str) {
+        manifest(plugins, name, roles);
+        let launcher = plugins.join(name).join("worker");
+        let exe = std::env::current_exe().unwrap();
+        fs::write(
+            &launcher,
+            format!(
+                "#!/bin/sh\nexec '{}' --exact discovery::worker --nocapture\n",
+                exe.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(launcher, fs::Permissions::from_mode(0o700)).unwrap();
     }
     #[derive(Default)]
     struct TestTarget(std::sync::Mutex<std::collections::BTreeMap<u64, TargetRecipe>>);
@@ -3772,7 +3855,6 @@ mod discovery {
     ) {
         let scratch = tempfile::tempdir().unwrap();
         let plugins = scratch.path().join("workers");
-        let exe = std::env::current_exe().unwrap();
         for (name, roles) in [
             ("gallery", "default_enabled = true"),
             (
@@ -3783,17 +3865,7 @@ id = "map"
 label = "Map""#,
             ),
         ] {
-            manifest(&plugins, name, roles);
-            let launcher = plugins.join(name).join("worker");
-            fs::write(
-                &launcher,
-                format!(
-                    "#!/bin/sh\nexec '{}' --exact discovery::worker --nocapture\n",
-                    exe.display()
-                ),
-            )
-            .unwrap();
-            fs::set_permissions(launcher, fs::Permissions::from_mode(0o700)).unwrap();
+            worker_plugin(&plugins, name, roles);
         }
         let root = scratch.path().join("images");
         fs::create_dir_all(&root).unwrap();

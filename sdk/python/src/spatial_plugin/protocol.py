@@ -1228,6 +1228,10 @@ class LayoutProjectResult:
     sections: list[dict[str, Any]] = field(default_factory=list)
     error: str | None = None
     clear_drafts: bool = False
+    # Asks the host to project the same view again after this many
+    # milliseconds, for a layout that waits on slow work. With `error`, the
+    # host keeps the current layout until then.
+    retry_after_ms: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -1251,6 +1255,8 @@ class LayoutProjectResult:
             out["unmapped_reasons"] = {str(k): v for k, v in self.unmapped_reasons.items()}
         if self.error is not None:
             out["error"] = self.error
+        if self.retry_after_ms is not None:
+            out["retry_after_ms"] = int(self.retry_after_ms)
         return out
 
 

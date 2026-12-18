@@ -711,6 +711,10 @@ type LayoutProjectResult struct {
 	Sections        []json.RawMessage   `json:"sections"`
 	Error           *string             `json:"error,omitempty"`
 	ClearDrafts     bool                `json:"clear_drafts"`
+	// RetryAfterMS asks the host to project the same view again after this
+	// many milliseconds, for a layout that waits on slow work. With Error,
+	// the host keeps the current layout until then.
+	RetryAfterMS *uint64 `json:"retry_after_ms,omitempty"`
 }
 
 // ---------------------------------------------------------------------------

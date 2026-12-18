@@ -5,7 +5,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::{fs::MetadataExt, net::UnixStream, process::CommandExt};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, TryLockError, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -21,8 +21,12 @@ use spatial_plugin_protocol::{
 use spatial_sdk::{CancelToken, PluginContext, ResourceAcquireError, ResourceLeaseGuard};
 
 use crate::spaces::{SpaceMix, StoredSpace};
-use crate::store::{lock_cancellable, SearchPath, Space, Vector};
+use crate::store::{lock_cancellable, SearchPath, Space, Vector, Waited};
 use crate::Config;
+
+#[path = "text_jobs.rs"]
+mod text_jobs;
+use text_jobs::{JobOutcome, TextJob, TextJobs};
 
 const MAX_REQUEST: usize = 16 * 1024 * 1024;
 const MAX_HEADER: usize = 256 * 1024 * 1024;
@@ -37,6 +41,10 @@ const PAUSE_QUIET_TIMEOUT: Duration = Duration::from_secs(5);
 const WATCHDOG_IDLE_TIMEOUT: Duration = Duration::from_secs(6);
 const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 const TEXT_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a projection's text job may take, model load included.
+const TEXT_JOB_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+const TEXT_JOB_FIRST_RETRY: Duration = Duration::from_millis(250);
+const TEXT_JOB_LAST_RETRY: Duration = Duration::from_secs(5);
 const TEXT_CACHE_CAPACITY: usize = 32;
 /// A nonlinear layout of a large catalog can take minutes on a CPU.
 const MANIFOLD_TIMEOUT: Duration = Duration::from_secs(60 * 60);
@@ -1035,6 +1043,9 @@ pub(crate) struct Daemon {
     resource_lease: Mutex<Option<ResourceLeaseGuard>>,
     /// What the last connected daemon offers. Outlives its connections.
     offer: Mutex<Offer>,
+    text_jobs: TextJobs,
+    /// The connection that text jobs run on, one at a time.
+    text_connection: Mutex<Option<Connection>>,
 }
 
 /// Protocol v2 features beyond the base commands.
@@ -1124,9 +1135,13 @@ struct QueryConnection {
     /// Text vectors by instruction and text.
     cache: HashMap<(String, String), Arc<Vector>>,
     native: VecDeque<NativeSearchCache>,
-    text_scores: VecDeque<(TextScoreKey, Arc<TextScores>)>,
+    /// `None` where the daemon cannot score texts.
+    text_scores: VecDeque<(TextScoreKey, Option<Arc<TextScores>>)>,
     /// Stored vectors by space and root. Files without a root share one entry.
     stored: BTreeMap<(String, Option<String>), StoredVectors>,
+    /// The socket of the daemon that answered, which a projection checks
+    /// before it reads a cached text answer without connecting.
+    answered_by: Option<(u64, u64)>,
 }
 
 #[derive(Default)]
@@ -1148,10 +1163,11 @@ impl QueryConnection {
             self.text_scores.clear();
             self.stored.clear();
         }
+        self.answered_by = connection.identity.socket;
     }
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct TextScoreKey {
     prompts: Vec<String>,
     roots: BTreeSet<String>,
@@ -1333,6 +1349,8 @@ impl Daemon {
             pause_gate: Arc::default(),
             resource_lease: Mutex::default(),
             offer: Mutex::default(),
+            text_jobs: TextJobs::default(),
+            text_connection: Mutex::default(),
         }
     }
 
@@ -1967,14 +1985,18 @@ impl Daemon {
         Ok(output)
     }
 
+    /// Scores `texts` against the indexed files of `paths`, or `None` when
+    /// the daemon cannot. Waits for the daemon until `until` only, as scoring
+    /// may first load a model: see [`text_jobs`].
     pub fn score_texts(
-        &self,
+        self: &Arc<Self>,
         ctx: &PluginContext,
         scope: &Scope<'_>,
         texts: &[String],
         paths: &[&SearchPath],
         revision: u64,
-    ) -> Result<Option<Arc<TextScores>>> {
+        until: Instant,
+    ) -> Result<Waited<Option<Arc<TextScores>>>> {
         let key = TextScoreKey {
             prompts: texts.to_vec(),
             roots: paths.iter().filter_map(|path| path.root.clone()).collect(),
@@ -1985,34 +2007,237 @@ impl Daemon {
                 .collect(),
             revision,
         };
-        let mut query = lock_cancellable(&self.query, || scope.check())?;
-        let mut connection = self.connection(&mut query.connection, scope)?;
-        query.refresh(&mut connection);
-        if let Some(scores) = query
-            .text_scores
-            .iter()
-            .find_map(|(cached_key, scores)| (cached_key == &key).then(|| Arc::clone(scores)))
-        {
-            query.connection = Some(connection);
-            scope.check()?;
-            return Ok(Some(scores));
-        }
-        let result = self.score_texts_with_wire(&mut connection.wire(scope), ctx, &key);
-        if !connection.desynced
-            && (result.is_ok() || result.as_ref().is_err_and(can_reuse_connection))
-        {
-            query.connection = Some(connection);
-        }
-        let Some(scores) = result? else {
-            return Ok(None);
+        let job = TextJob::Scores(key.clone());
+        let waited = self.await_text(ctx, scope, &job, until, |query| {
+            query
+                .text_scores
+                .iter()
+                .find_map(|(cached, scores)| (*cached == key).then(|| scores.clone()))
+        })?;
+        let Waited::Pending(progress) = waited else {
+            return Ok(waited);
         };
-        scope.check()?;
-        let scores = Arc::new(scores);
-        if query.text_scores.len() == TEXT_SCORE_CACHE_CAPACITY {
-            query.text_scores.pop_front();
+        // While files are indexed, each batch asks for new scores, which can
+        // come slower than the batches. The last scores of the same prompts
+        // and roots place the files they cover until then.
+        let query = match self.query.try_lock() {
+            Ok(query) => query,
+            Err(TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(TryLockError::WouldBlock) => return Ok(Waited::Pending(progress)),
+        };
+        let older = query.text_scores.iter().rev().find_map(|(cached, scores)| {
+            scores
+                .as_ref()
+                .filter(|_| cached.prompts == key.prompts && cached.roots == key.roots)
+                .map(Arc::clone)
+        });
+        Ok(match older {
+            Some(scores) => Waited::Older(Some(scores), progress),
+            None => Waited::Pending(progress),
+        })
+    }
+
+    /// Reads the vectors of `texts`, waiting for the daemon until `until`
+    /// only, as it may first load a model: see [`text_jobs`].
+    pub fn layout_text(
+        self: &Arc<Self>,
+        ctx: &PluginContext,
+        scope: &Scope<'_>,
+        texts: &[String],
+        instruction: &str,
+        until: Instant,
+    ) -> Result<Waited<Vec<Arc<Vector>>>> {
+        let key = |text: &String| (instruction.to_owned(), text.clone());
+        loop {
+            let missing = {
+                let Some(mut query) = self.lock_query_until(scope, until)? else {
+                    return Ok(Waited::Pending(self.text_jobs.progress()));
+                };
+                self.forget_replaced(&mut query);
+                let mut missing: Vec<String> = Vec::new();
+                for text in texts {
+                    if !query.cache.contains_key(&key(text)) && !missing.contains(text) {
+                        missing.push(text.clone());
+                    }
+                }
+                if missing.is_empty() {
+                    let vectors = texts
+                        .iter()
+                        .map(|text| Arc::clone(&query.cache[&key(text)]));
+                    return Ok(Waited::Ready(vectors.collect()));
+                }
+                missing
+            };
+            let job = TextJob::Embed {
+                instruction: instruction.to_owned(),
+                texts: missing.clone(),
+            };
+            // Another job may have dropped some of the vectors from the cache.
+            match self.await_text(ctx, scope, &job, until, |query| {
+                missing
+                    .iter()
+                    .all(|text| query.cache.contains_key(&key(text)))
+                    .then_some(())
+            })? {
+                Waited::Ready(()) | Waited::Older(..) => continue,
+                Waited::Pending(progress) => return Ok(Waited::Pending(progress)),
+            }
         }
-        query.text_scores.push_back((key, Arc::clone(&scores)));
-        Ok(Some(scores))
+    }
+
+    /// Waits until `job` has left an answer that `answer` finds, or until
+    /// `until`.
+    fn await_text<T>(
+        self: &Arc<Self>,
+        ctx: &PluginContext,
+        scope: &Scope<'_>,
+        job: &TextJob,
+        until: Instant,
+        answer: impl Fn(&QueryConnection) -> Option<T>,
+    ) -> Result<Waited<T>> {
+        loop {
+            let seen = self.text_jobs.finished();
+            {
+                let Some(mut query) = self.lock_query_until(scope, until)? else {
+                    return Ok(Waited::Pending(self.text_jobs.progress()));
+                };
+                self.forget_replaced(&mut query);
+                if let Some(answer) = answer(&query) {
+                    return Ok(Waited::Ready(answer));
+                }
+            }
+            match self.text_jobs.wait(self, ctx, scope, job, seen, until)? {
+                JobOutcome::Finished => {}
+                JobOutcome::Failed(error) => bail!(error),
+                JobOutcome::Pending(progress) => return Ok(Waited::Pending(progress)),
+            }
+        }
+    }
+
+    /// Locks the query connection, or gives up at `until` while another
+    /// request holds it, as one may wait for the daemon to load a model.
+    fn lock_query_until(
+        &self,
+        scope: &Scope<'_>,
+        until: Instant,
+    ) -> Result<Option<MutexGuard<'_, QueryConnection>>> {
+        loop {
+            scope.check()?;
+            match self.query.try_lock() {
+                Ok(query) => return Ok(Some(query)),
+                Err(TryLockError::Poisoned(error)) => return Ok(Some(error.into_inner())),
+                Err(TryLockError::WouldBlock) if Instant::now() >= until => return Ok(None),
+                Err(TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(10)),
+            }
+        }
+    }
+
+    /// Forgets the text answers of a daemon that another one has replaced
+    /// at the socket. A daemon that is gone leaves them, to answer until one
+    /// starts.
+    fn forget_replaced(&self, query: &mut QueryConnection) {
+        let Some(socket) = self.config.socket_path.as_deref().and_then(socket_identity) else {
+            return;
+        };
+        if query
+            .answered_by
+            .is_some_and(|answered_by| answered_by != socket)
+        {
+            query.connection = None;
+            query.answered_by = None;
+            query.cache.clear();
+            query.text_scores.clear();
+        }
+    }
+
+    /// Runs `job` on a connection of its own, retrying while the daemon is
+    /// busy, and keeps its answer for the projections that wait for it. The
+    /// query lock is held only to store the answer, so that a projection can
+    /// stop waiting.
+    fn run_text_job(&self, ctx: &PluginContext, job: &TextJob) -> std::result::Result<(), String> {
+        let mut slot = self.text_connection.lock().unwrap();
+        let cancel = CancelToken::default();
+        let scope = Scope {
+            cancel: &cancel,
+            superseded: None,
+        };
+        let deadline = Instant::now() + TEXT_JOB_TIMEOUT;
+        let mut pause = TEXT_JOB_FIRST_RETRY;
+        loop {
+            let result = self
+                .connection(&mut slot, &scope)
+                .and_then(|mut connection| {
+                    // Answers from an earlier daemon go before this one's come. A
+                    // new connection to the same daemon keeps them, as one opens
+                    // each time a slow attempt times out.
+                    {
+                        let mut query = self.query.lock().unwrap();
+                        if query.answered_by != connection.identity.socket {
+                            query.cache.clear();
+                            query.text_scores.clear();
+                            query.answered_by = connection.identity.socket;
+                        }
+                    }
+                    let result =
+                        self.text_job_attempt(&mut connection.wire(&scope), ctx, job, deadline);
+                    if !connection.desynced
+                        && (result.is_ok() || result.as_ref().is_err_and(can_reuse_connection))
+                    {
+                        *slot = Some(connection);
+                    }
+                    result
+                });
+            match result {
+                Ok(()) => return Ok(()),
+                // A daemon that is loading a model, or reading a large index,
+                // can be slow to answer anything.
+                Err(error)
+                    if is_retryable(&error)
+                        && !error.chain().any(|cause| cause.is::<Unavailable>())
+                        && Instant::now() + pause < deadline =>
+                {
+                    self.text_jobs.retrying(describe(&error));
+                    thread::sleep(pause);
+                    pause = (pause * 2).min(TEXT_JOB_LAST_RETRY);
+                }
+                Err(error) => return Err(describe(&error)),
+            }
+        }
+    }
+
+    fn text_job_attempt(
+        &self,
+        wire: &mut Wire<'_, '_>,
+        ctx: &PluginContext,
+        job: &TextJob,
+        deadline: Instant,
+    ) -> Result<()> {
+        match job {
+            TextJob::Scores(key) => {
+                let scores = self.score_texts_with_wire(wire, ctx, key, deadline)?;
+                let mut query = self.query.lock().unwrap();
+                if query.text_scores.len() == TEXT_SCORE_CACHE_CAPACITY {
+                    query.text_scores.pop_front();
+                }
+                query
+                    .text_scores
+                    .push_back((key.clone(), scores.map(Arc::new)));
+            }
+            TextJob::Embed { instruction, texts } => {
+                let vectors = self.inference(wire, ctx, texts.len(), true, |wire, device| {
+                    wire.with_timeout(deadline.saturating_duration_since(Instant::now()), |wire| {
+                        wire.embed_text(texts, instruction, device)
+                    })
+                })?;
+                let mut query = self.query.lock().unwrap();
+                if query.cache.len() + texts.len() > TEXT_CACHE_CAPACITY {
+                    query.cache.clear();
+                }
+                let keys = texts.iter().map(|text| (instruction.clone(), text.clone()));
+                query.cache.extend(keys.zip(vectors));
+            }
+        }
+        Ok(())
     }
 
     fn score_texts_with_wire(
@@ -2020,6 +2245,7 @@ impl Daemon {
         wire: &mut Wire<'_, '_>,
         ctx: &PluginContext,
         key: &TextScoreKey,
+        deadline: Instant,
     ) -> Result<Option<TextScores>> {
         let mut responses = None;
         let calls = (!key.roots.is_empty())
@@ -2035,7 +2261,7 @@ impl Daemon {
             .collect::<Vec<_>>();
         for (command, field, values) in calls {
             let result = self.inference(wire, ctx, key.prompts.len(), true, |wire, device| {
-                wire.with_timeout(TEXT_TIMEOUT, |wire| {
+                wire.with_timeout(deadline.saturating_duration_since(Instant::now()), |wire| {
                     let mut request =
                         json!({"cmd": command, "texts": key.prompts, "pool": "mean", "device": device});
                     request[field] = json!(values);

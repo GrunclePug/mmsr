@@ -766,9 +766,12 @@ fn v2_round_trip_preserves_frozen_layout_and_skips_only_matching_digests() {
     assert_eq!(filtered.excluded_ids, BTreeSet::from([11, 13, 15]));
     assert!(filtered.unmapped_reasons.is_empty());
     assert_eq!(filtered.scores.unwrap().values[&12].score, 1.0);
+    // The enrichment, the stored-vector queries and the text the projections
+    // embed each keep a connection of their own.
     let hello = daemon.calls("hello");
-    assert_eq!(hello.len(), 2);
-    assert_ne!(hello[0].connection, hello[1].connection);
+    assert_eq!(hello.len(), 3);
+    let connections: BTreeSet<_> = hello.iter().map(|hello| hello.connection).collect();
+    assert_eq!(connections.len(), 3);
     session.finish();
 }
 
@@ -1739,57 +1742,30 @@ fn place_keeps_the_query_marker_above_every_match() {
 /// with the index, while the images also get further from "east". The last
 /// image has no "toes" row.
 fn maxsim_session(folder: &Path) -> (Mock, Session, Vec<u64>) {
-    let (daemon, mut session, items) = maxsim_catalog(folder);
+    let (daemon, mut session, items) = maxsim_catalog(folder, |_| None);
     session.enrich(3, &items, json!({}));
     (daemon, session, (1..=12).collect())
 }
 
 /// Twelve images whose MaxSim score with any prompt but "toes" falls with
 /// their index, and the enrichment items for them. Nothing is enriched yet.
-fn maxsim_catalog(folder: &Path) -> (Mock, Session, Vec<EnrichBatchItem>) {
+/// `first` can answer a command before the daemon does.
+fn maxsim_catalog(
+    folder: &Path,
+    first: impl Fn(&str) -> Option<MockResponse> + Send + Sync + 'static,
+) -> (Mock, Session, Vec<EnrichBatchItem>) {
     let socket = folder.join("media.sock");
     let paths: Vec<_> = (0..12)
         .map(|index| file(folder, &format!("{index:02}.png"), b"a"))
         .collect();
     let daemon = Mock::start(&socket, {
         let paths = paths.clone();
-        move |request| match request["cmd"].as_str().unwrap() {
-            "hello" => hello_v2(),
-            "status" => ndjson(json!({"indexing":{"state":"idle"}})),
-            "index_folders" => ndjson(json!({"state":"idle","remaining":0})),
-            "vectors" => indexed(
-                paths
-                    .iter()
-                    .enumerate()
-                    .map(|(index, path)| {
-                        let angle = 0.1 * index as f32;
-                        (
-                            path.to_str().unwrap().into(),
-                            "image",
-                            "visual",
-                            None,
-                            Some([angle.cos(), angle.sin(), 0.0, 0.0]),
-                        )
-                    })
-                    .collect(),
-            ),
-            "embed_text" => text(&request),
-            "search" => unsupported(),
-            "score_texts" => {
-                let count = if request["texts"] == json!(["toes"]) {
-                    11
-                } else {
-                    12
-                };
-                let scores: BTreeMap<_, _> = paths[..count]
-                    .iter()
-                    .enumerate()
-                    .map(|(index, path)| (path.to_str().unwrap(), [0.5 - 0.03 * index as f32]))
-                    .collect();
-                ndjson(json!({"layout_space_id":"visual","dim":DIM,
-                    "scoring_mode":"maxsim","scores":scores}))
+        move |request| {
+            let command = request["cmd"].as_str().unwrap();
+            if let Some(reply) = first(command) {
+                return reply;
             }
-            cmd => panic!("unexpected media-index command {cmd}"),
+            maxsim_reply(&paths, command, &request)
         }
     });
     let mut session = Session::with_data(folder);
@@ -1800,6 +1776,47 @@ fn maxsim_catalog(folder: &Path) -> (Mock, Session, Vec<EnrichBatchItem>) {
         .map(|(path, id)| item(id, path, true, RepresentationRole::Primary, "image/png"))
         .collect();
     (daemon, session, items)
+}
+
+fn maxsim_reply(paths: &[PathBuf], command: &str, request: &Value) -> MockResponse {
+    match command {
+        "hello" => hello_v2(),
+        "status" => ndjson(json!({"indexing":{"state":"idle"}})),
+        "index_folders" => ndjson(json!({"state":"idle","remaining":0})),
+        "vectors" => indexed(
+            paths
+                .iter()
+                .enumerate()
+                .map(|(index, path)| {
+                    let angle = 0.1 * index as f32;
+                    (
+                        path.to_str().unwrap().into(),
+                        "image",
+                        "visual",
+                        None,
+                        Some([angle.cos(), angle.sin(), 0.0, 0.0]),
+                    )
+                })
+                .collect(),
+        ),
+        "embed_text" => text(request),
+        "search" => unsupported(),
+        "score_texts" => {
+            let count = if request["texts"] == json!(["toes"]) {
+                11
+            } else {
+                12
+            };
+            let scores: BTreeMap<_, _> = paths[..count]
+                .iter()
+                .enumerate()
+                .map(|(index, path)| (path.to_str().unwrap(), [0.5 - 0.03 * index as f32]))
+                .collect();
+            ndjson(json!({"layout_space_id":"visual","dim":DIM,
+                "scoring_mode":"maxsim","scores":scores}))
+        }
+        cmd => panic!("unexpected media-index command {cmd}"),
+    }
 }
 
 fn x_positions(result: &LayoutProjectResult) -> BTreeMap<u64, f32> {
@@ -1904,7 +1921,7 @@ fn images_without_a_maxsim_row_stay_at_the_axis_centre() {
 #[test]
 fn a_text_axis_recalibrates_once_its_cohort_has_loaded() {
     let folder = tempfile::tempdir().unwrap();
-    let (_daemon, mut session, items) = maxsim_catalog(folder.path());
+    let (_daemon, mut session, items) = maxsim_catalog(folder.path(), |_| None);
     // The host has listed all twelve images, but the plugin has embedded only
     // nine of them so far.
     session.enrich(3, &items[..9], json!({}));
@@ -1922,6 +1939,163 @@ fn a_text_axis_recalibrates_once_its_cohort_has_loaded() {
     // The axis is centred on the mean score of the whole catalog.
     let sum: f32 = x.values().sum();
     assert!(sum.abs() < 1e-3, "{x:?}");
+    session.finish();
+}
+
+/// The text-scoring reply of `result`, which waits for media-index.
+fn waiting_for_text(result: &LayoutProjectResult) -> Option<&str> {
+    let stat = result
+        .stats
+        .iter()
+        .find(|stat| stat.label == "Text embeddings")?;
+    stat.value
+        .starts_with("Waiting for media-index")
+        .then_some(stat.value.as_str())
+}
+
+#[test]
+fn text_axes_wait_for_media_index_to_load_its_model() {
+    let folder = tempfile::tempdir().unwrap();
+    // The daemon has unloaded its model: it reads no text until it is loaded.
+    let loading = Arc::new(AtomicBool::new(true));
+    let (daemon, mut session, items) = maxsim_catalog(folder.path(), {
+        let loading = Arc::clone(&loading);
+        move |command| {
+            if matches!(command, "score_texts" | "embed_text") {
+                let end = Instant::now() + Duration::from_secs(20);
+                while loading.load(Ordering::Relaxed) && Instant::now() < end {
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+            None
+        }
+    });
+    session.enrich(3, &items, json!({}));
+    session.host.set_read_timeout(Some(4 * WAIT)).unwrap();
+    let ids: Vec<u64> = (1..=12).collect();
+    let single = json!({"mode":"text_axes","text_axis_x_pos":"feet","even_grid":false});
+    let dual = json!({"mode":"text_axes","text_axis_y_neg":"west","text_axis_y_pos":"east",
+        "even_grid":false});
+
+    // Each projection answers within the host's time and asks to come back,
+    // while the scoring goes on.
+    for (id, controls) in [(4, &single), (5, &single), (6, &dual)] {
+        let started = Instant::now();
+        let waiting = session.project(id, &ids, controls.clone(), false);
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert_eq!(waiting.error.as_deref(), waiting_for_text(&waiting));
+        assert!(waiting.error.is_some(), "{:?}", waiting.stats);
+        assert_eq!(waiting.retry_after_ms, Some(500));
+    }
+    assert_eq!(daemon.calls("score_texts").len(), 1);
+
+    loading.store(false, Ordering::Relaxed);
+    let both = json!({"mode":"text_axes","text_axis_x_pos":"feet",
+        "text_axis_y_neg":"west","text_axis_y_pos":"east","even_grid":false});
+    let placed = session.project(7, &ids, both, false);
+    assert_eq!(placed.error, None);
+    assert_eq!(placed.retry_after_ms, None);
+    assert_eq!(x_positions(&placed).len(), 12);
+    assert!(waiting_for_text(&placed).is_none());
+    // The scores that the first projection asked for were read once.
+    assert_eq!(daemon.calls("score_texts").len(), 1);
+    session.finish();
+}
+
+#[test]
+fn text_axes_keep_their_last_scores_while_new_ones_are_read() {
+    let folder = tempfile::tempdir().unwrap();
+    let slow = Arc::new(AtomicBool::new(false));
+    let (daemon, mut session, items) = maxsim_catalog(folder.path(), {
+        let slow = Arc::clone(&slow);
+        move |command| {
+            if command == "score_texts" {
+                let end = Instant::now() + Duration::from_secs(20);
+                while slow.load(Ordering::Relaxed) && Instant::now() < end {
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+            None
+        }
+    });
+    session.host.set_read_timeout(Some(4 * WAIT)).unwrap();
+    session.enrich(3, &items[..9], json!({}));
+    let ids: Vec<u64> = (1..=12).collect();
+    let controls = json!({"mode":"text_axes","text_axis_x_pos":"feet","even_grid":false});
+    let early = session.project(4, &ids, controls.clone(), false);
+    assert_eq!(early.error, None);
+    assert_eq!(x_positions(&early).len(), 9);
+
+    // More files are indexed while the daemon is slow to score them.
+    slow.store(true, Ordering::Relaxed);
+    session.enrich(5, &items[9..], json!({}));
+    let meanwhile = session.project(6, &ids, controls.clone(), false);
+    assert_eq!(meanwhile.error, None);
+    assert!(
+        waiting_for_text(&meanwhile).is_some(),
+        "{:?}",
+        meanwhile.stats
+    );
+    assert_eq!(meanwhile.retry_after_ms, Some(500));
+    assert!(x_positions(&meanwhile).len() >= 9);
+
+    slow.store(false, Ordering::Relaxed);
+    let placed = session.project(7, &ids, controls, false);
+    assert_eq!(placed.error, None);
+    assert_eq!(placed.retry_after_ms, None);
+    assert_eq!(x_positions(&placed).len(), 12);
+    assert_eq!(daemon.calls("score_texts").len(), 2);
+    session.finish();
+}
+
+#[test]
+fn text_scores_of_a_replaced_daemon_are_read_again() {
+    let folder = tempfile::tempdir().unwrap();
+    let (daemon, mut session, items) = maxsim_catalog(folder.path(), |_| None);
+    session.enrich(3, &items, json!({}));
+    let ids: Vec<u64> = (1..=12).collect();
+    let controls = json!({"mode":"text_axes","text_axis_x_pos":"feet","even_grid":false});
+    let first = session.project(4, &ids, controls.clone(), false);
+    assert_eq!(x_positions(&first).len(), 12);
+    assert_eq!(daemon.calls("score_texts").len(), 1);
+
+    // Another daemon, perhaps with another model, takes over the socket.
+    drop(daemon);
+    let socket = folder.path().join("media.sock");
+    std::fs::remove_file(&socket).unwrap();
+    let paths: Vec<_> = (0..12)
+        .map(|index| folder.path().join(format!("{index:02}.png")))
+        .collect();
+    let replaced = Mock::start(&socket, move |request| {
+        let command = request["cmd"].as_str().unwrap().to_owned();
+        maxsim_reply(&paths, &command, &request)
+    });
+    let again = session.project(5, &ids, controls, false);
+    assert_eq!(again.error, None);
+    assert_eq!(x_positions(&again).len(), 12);
+    assert_eq!(replaced.calls("score_texts").len(), 1);
+    session.finish();
+}
+
+#[test]
+fn a_text_request_the_daemon_drops_is_sent_again() {
+    let folder = tempfile::tempdir().unwrap();
+    let dropped = Arc::new(AtomicBool::new(false));
+    let (daemon, mut session, items) = maxsim_catalog(folder.path(), {
+        let dropped = Arc::clone(&dropped);
+        move |command| {
+            // A daemon that restarts closes the connection without a reply.
+            (command == "score_texts" && !dropped.swap(true, Ordering::Relaxed))
+                .then(|| (Value::Null, Vec::new()))
+        }
+    });
+    session.enrich(3, &items, json!({}));
+    let ids: Vec<u64> = (1..=12).collect();
+    let controls = json!({"mode":"text_axes","text_axis_x_pos":"feet","even_grid":false});
+    let placed = session.project(4, &ids, controls, false);
+    assert_eq!(placed.error, None);
+    assert_eq!(x_positions(&placed).len(), 12);
+    assert_eq!(daemon.calls("score_texts").len(), 2);
     session.finish();
 }
 

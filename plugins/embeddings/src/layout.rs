@@ -2,8 +2,7 @@ use std::collections::{hash_map::DefaultHasher, BTreeMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-#[cfg(unix)]
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use spatial_pca::{quantile_type7, LayoutSpaceId, LinearConstraint, PcaFrame};
 use spatial_plugin_protocol::{
@@ -27,7 +26,9 @@ use crate::panel::{
     suppress_legacy_controls, Axis, Backend, Controls, GridOrder, Note, SearchMode,
 };
 use crate::spaces::{retain_recent_mixes, SpaceMix};
-use crate::store::{distinct_space, lock_cancellable, similarity, MediaKind, Space, Vector};
+use crate::store::{
+    distinct_space, lock_cancellable, similarity, MediaKind, Progress, Space, Vector, Waited,
+};
 use crate::{Embeddings, Runtime};
 
 #[cfg(unix)]
@@ -54,6 +55,12 @@ const CALIBRATION_FLOOR: f64 = 1e-6;
 /// A placed query marker stands over this many of its best matches when its
 /// own position cannot be read.
 const MARKER_MATCHES: usize = 8;
+/// How long a projection waits for media-index to read its text before it
+/// asks the host to come back. Loading a model can take far longer than the
+/// host gives a projection.
+const TEXT_WAIT: Duration = Duration::from_secs(3);
+/// How soon the host asks again for a projection that waits for media-index.
+const TEXT_RETRY_MS: u64 = 500;
 const CACHED_BASES: usize = 8;
 const CACHED_FRAMES: usize = 4;
 const KNN_WEIGHT_EPS: f64 = 0.25;
@@ -777,6 +784,17 @@ fn project(
             }
         }
     }
+    // One wait for media-index covers every text request of the projection.
+    let text_until = Instant::now() + TEXT_WAIT;
+    let checked_waiting = |progress: &Progress| {
+        cancel.check()?;
+        query_token.check()?;
+        let mut result = text_failure(&provisional, waiting_for_text(progress));
+        result.retry_after_ms = Some(TEXT_RETRY_MS);
+        Ok(result)
+    };
+    let mut text_error = None;
+    let mut retry_after = None;
     #[cfg(unix)]
     let native_poles = if provisional.instruction.is_empty() {
         match NativePoles::load(
@@ -787,8 +805,16 @@ fn project(
             mix,
             &search_paths,
             &single_poles,
+            text_until,
         ) {
-            Ok(scores) => scores,
+            Ok(Waited::Ready(scores)) => scores,
+            // The files that the last scores missed take their own cosines.
+            Ok(Waited::Older(scores, progress)) => {
+                text_error = Some(waiting_for_text(&progress));
+                retry_after = Some(TEXT_RETRY_MS);
+                scores
+            }
+            Ok(Waited::Pending(progress)) => return checked_waiting(&progress),
             Err(error) => return checked_failure(error),
         }
     } else {
@@ -819,14 +845,23 @@ fn project(
     }
     let mut embeddings = BTreeMap::new();
     let mut query_embedding: Option<Arc<Vector>> = None;
-    let mut text_error = None;
     let last = batches.len() - 1;
+    let needs_text = !single_poles.is_empty() || !dual_poles.is_empty() || place;
     for (index, (texts, instruction)) in batches.into_iter().enumerate() {
         if texts.is_empty() {
             continue;
         }
-        match text_embeddings(runtime, ctx, cancel, &query_token, &texts, instruction) {
-            Ok(vectors) => {
+        let vectors = text_embeddings(
+            runtime,
+            ctx,
+            cancel,
+            &query_token,
+            &texts,
+            instruction,
+            text_until,
+        );
+        match vectors {
+            Ok(Waited::Ready(vectors) | Waited::Older(vectors, _)) => {
                 let mut vectors: Vec<_> = texts
                     .into_iter()
                     .zip(vectors)
@@ -849,9 +884,16 @@ fn project(
                         .filter_map(|(text, vector)| Some((text, vector?))),
                 );
             }
-            Err(error) if !single_poles.is_empty() || !dual_poles.is_empty() || place => {
-                return checked_failure(error);
+            Ok(Waited::Pending(progress)) if needs_text => return checked_waiting(&progress),
+            // Only a highlighting search needs the vector, so the layout can
+            // come now and the search once the vector is read.
+            Ok(Waited::Pending(progress)) => {
+                cancel.check()?;
+                query_token.check()?;
+                text_error = Some(waiting_for_text(&progress));
+                retry_after = Some(TEXT_RETRY_MS);
             }
+            Err(error) if needs_text => return checked_failure(error),
             Err(error) => {
                 cancel.check()?;
                 query_token.check()?;
@@ -971,6 +1013,7 @@ fn project(
         score_axis: ScoreAxisPolicy::ZOverride,
         layout_hint: PanelLayoutHint::Wide,
         error: controls.error.clone(),
+        retry_after_ms: retry_after,
         ..LayoutProjectResult::default()
     };
     if let Some(manifold) = &manifold {
@@ -1708,11 +1751,12 @@ impl NativePoles {
         mix: Option<&SpaceMix>,
         paths: &fitting::SearchPaths,
         prompts: &[String],
-    ) -> Result<Option<Self>> {
-        use anyhow::{ensure, Context};
+        until: Instant,
+    ) -> Result<Waited<Option<Self>>> {
+        use anyhow::{bail, ensure};
 
         if prompts.is_empty() || groups.is_empty() {
-            return Ok(None);
+            return Ok(Waited::Ready(None));
         }
         let inputs: Vec<_> = paths.values().map(|(path, _)| path).collect();
         let revision = paths
@@ -1720,11 +1764,14 @@ impl NativePoles {
             .map(|(_, request)| *request)
             .max()
             .unwrap_or(0);
-        let Some(response) = runtime
+        let (response, pending) = match runtime
             .daemon
-            .score_texts(ctx, scope, prompts, &inputs, revision)?
-        else {
-            return Ok(None);
+            .score_texts(ctx, scope, prompts, &inputs, revision, until)?
+        {
+            Waited::Ready(Some(response)) => (response, None),
+            Waited::Older(Some(response), progress) => (response, Some(progress)),
+            Waited::Ready(None) | Waited::Older(None, _) => return Ok(Waited::Ready(None)),
+            Waited::Pending(progress) => return Ok(Waited::Pending(progress)),
         };
         let space = match mix {
             Some(mix) if mix.contains(&response.layout_space_id) => mix.space().clone(),
@@ -1733,9 +1780,14 @@ impl NativePoles {
                 dim: response.dim,
             },
         };
-        let cohort = groups
-            .get(&space)
-            .context("media-index text scores disagree with the catalog embedding space")?;
+        let cohort = match (groups.get(&space), &pending) {
+            (Some(cohort), _) => cohort,
+            // Older scores may be from before the catalog changed its space.
+            (None, Some(progress)) => return Ok(Waited::Pending(progress.clone())),
+            (None, None) => {
+                bail!("media-index text scores disagree with the catalog embedding space")
+            }
+        };
         let mut rows = BTreeMap::new();
         for (id, _) in cohort {
             scope.check()?;
@@ -1755,12 +1807,16 @@ impl NativePoles {
             );
             rows.insert(*id, row.clone());
         }
-        Ok(Some(Self {
+        let poles = Some(Self {
             space,
             missing_rows: cohort.len() - rows.len(),
             cosine: response.scoring_mode == "cosine",
             rows,
-        }))
+        });
+        Ok(match pending {
+            Some(progress) => Waited::Older(poles, progress),
+            None => Waited::Ready(poles),
+        })
     }
 }
 
@@ -1778,6 +1834,14 @@ fn unreadable_text(mix: Option<&SpaceMix>, text_space: Option<&str>) -> String {
 
 fn text_failure(controls: &Controls, error: String) -> LayoutProjectResult {
     failure(controls, "Text embeddings", error)
+}
+
+fn waiting_for_text(progress: &Progress) -> String {
+    let seconds = progress.elapsed.as_secs();
+    match &progress.retrying {
+        Some(error) => format!("Waiting for media-index ({seconds} s): {error}"),
+        None => format!("Waiting for media-index ({seconds} s)"),
+    }
 }
 
 fn failure(controls: &Controls, label: &str, error: String) -> LayoutProjectResult {
@@ -1816,10 +1880,11 @@ fn text_embeddings(
     query: &CancelToken,
     texts: &[String],
     instruction: &str,
-) -> Result<Vec<Arc<Vector>>> {
+    until: Instant,
+) -> Result<Waited<Vec<Arc<Vector>>>> {
     #[cfg(unix)]
     {
-        runtime.daemon.text(
+        runtime.daemon.layout_text(
             ctx,
             &crate::client::Scope {
                 cancel,
@@ -1827,11 +1892,12 @@ fn text_embeddings(
             },
             texts,
             instruction,
+            until,
         )
     }
     #[cfg(not(unix))]
     {
-        let _ = (runtime, ctx, cancel, query, texts, instruction);
+        let _ = (runtime, ctx, cancel, query, texts, instruction, until);
         anyhow::bail!(crate::enricher::UNIX_ONLY);
     }
 }

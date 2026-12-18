@@ -819,6 +819,12 @@ pub struct LayoutProjectResult {
     pub error: Option<String>,
     #[serde(default)]
     pub clear_drafts: bool,
+    /// The layout waits on work that outlasts a request, such as a model that
+    /// is still loading: the host asks again for the same view after this many
+    /// milliseconds, at most 240 times. With `error` set as well, the host
+    /// keeps the current layout until then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_ms: Option<u64>,
 }
 
 // ---------------------------------------------------------------------------

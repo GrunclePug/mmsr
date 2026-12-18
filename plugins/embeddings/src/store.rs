@@ -220,6 +220,25 @@ impl StoredItem {
     }
 }
 
+/// An answer, or the progress of the work that will give it. The layout
+/// reads it on every platform, and the media-index client, which is Unix
+/// only, gives it.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) enum Waited<T> {
+    Ready(T),
+    /// An answer to an earlier request, while the current one is pending.
+    Older(T, Progress),
+    Pending(Progress),
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Progress {
+    /// How long the work has taken so far.
+    pub elapsed: Duration,
+    /// The error of its last attempt, which it is retrying.
+    pub retrying: Option<String>,
+}
+
 #[cfg(unix)]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct SearchPath {
