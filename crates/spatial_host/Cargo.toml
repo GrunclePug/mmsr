@@ -23,6 +23,7 @@ sha2 = "0.11"
 spatial_api = { path = "../spatial_api" }
 spatial_luau_worker = { path = "../spatial_luau_worker" }
 spatial_plugin_protocol = { path = "../spatial_plugin_protocol" }
+spatial_sdk = { path = "../spatial_sdk" }
 spatial-plugin-embeddings = { path = "../../plugins/embeddings" }
 spatial-plugin-url-catalog = { path = "../../plugins/url-catalog" }
 subtle = "2"
@@ -54,6 +55,5 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
-spatial_sdk = { path = "../spatial_sdk" }
 url_catalog = { path = "../url_catalog" }
 reqwest = { workspace = true, features = ["blocking", "json"] }

@@ -4,6 +4,7 @@ mod attachments;
 mod context;
 mod handlers;
 mod server;
+mod stamp;
 mod transport;
 
 use std::fs;
@@ -21,6 +22,7 @@ pub use handlers::*;
 pub use server::PluginServer;
 pub use spatial_api as api;
 pub use spatial_plugin_protocol as protocol;
+pub use stamp::{file_identity, file_stamp, stamp_of};
 pub use transport::{connect_from_env, connect_tcp, Transport};
 
 #[derive(Debug, Clone, Default)]

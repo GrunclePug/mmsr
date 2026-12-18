@@ -213,41 +213,8 @@ pub fn open_approved_dir(path: &Path) -> io::Result<File> {
 
 /// Returns the pinned `(dev, ino)` identity of an already-opened directory or file.
 pub fn file_identity(file: &File) -> io::Result<DirIdentity> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let metadata = file.metadata()?;
-        Ok(DirIdentity {
-            dev: metadata.dev(),
-            ino: metadata.ino(),
-        })
-    }
-    #[cfg(windows)]
-    {
-        use std::mem::MaybeUninit;
-        use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::Storage::FileSystem::{
-            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
-        };
-        let mut info = MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::zeroed();
-        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) };
-        if ok == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let info = unsafe { info.assume_init() };
-        Ok(DirIdentity {
-            dev: u64::from(info.dwVolumeSerialNumber),
-            ino: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
-        })
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = file;
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "file identity unavailable on this platform",
-        ))
-    }
+    let (dev, ino) = spatial_sdk::file_identity(file)?;
+    Ok(DirIdentity { dev, ino })
 }
 
 /// Opens `path` via [`open_approved_dir`] and returns its pinned `(dev, ino)`.

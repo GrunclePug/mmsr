@@ -142,28 +142,7 @@ fn open_fetched_lock(version_dir: &Path) -> Result<File> {
         .with_context(|| format!("open fetched cache lock {}", path.display()))
 }
 
-/// Computes a [`ContentStamp::File`] matching the host's file-fencing format.
-pub fn file_stamp(path: &Path) -> std::io::Result<ContentStamp> {
-    let metadata = fs::metadata(path)?;
-    #[cfg(unix)]
-    let (dev, ino) = {
-        use std::os::unix::fs::MetadataExt;
-        (metadata.dev(), metadata.ino())
-    };
-    #[cfg(not(unix))]
-    let (dev, ino) = (0, 0);
-    let modified = metadata.modified()?;
-    let nanos = match modified.duration_since(UNIX_EPOCH) {
-        Ok(duration) => duration.as_nanos() as i128,
-        Err(error) => -(error.duration().as_nanos() as i128),
-    };
-    Ok(ContentStamp::File {
-        dev,
-        ino,
-        size: metadata.len(),
-        mtime_ns: nanos.clamp(i64::MIN as i128, i64::MAX as i128) as i64,
-    })
-}
+pub use spatial_sdk::file_stamp;
 
 /// Abstraction over `url_catalog` operations so tests can inject deterministic
 /// offline implementations without touching external networks.
@@ -410,13 +389,38 @@ fn try_reuse_cached(
     }
     let current_stamp = file_stamp(&canonical_file).ok()?;
     if current_stamp != sidecar.stamp {
-        return None;
+        if !stamped_without_identity(&sidecar.stamp, &current_stamp) {
+            return None;
+        }
+        // Keep a copy whose source may be gone, under the stamp it has now.
+        let restamped = FetchSidecar {
+            path: sidecar.path.clone(),
+            mime: sidecar.mime.clone(),
+            stamp: current_stamp.clone(),
+        };
+        let _ = publish_file(sidecar_path, |file| {
+            serde_json::to_writer(file, &restamped)?;
+            Ok(())
+        });
     }
     Some(MediaFetchResult {
         path: canonical_file.to_string_lossy().into_owned(),
         mime: sidecar.mime,
         stamp: Some(current_stamp),
     })
+}
+
+/// Whether `recorded` is `current` as stamped before Windows stamps carried
+/// the file's identity (#57): `dev` and `ino` 0, with the same size and
+/// modification time. No file stamped since has both 0.
+fn stamped_without_identity(recorded: &ContentStamp, current: &ContentStamp) -> bool {
+    matches!(
+        (recorded, current),
+        (
+            ContentStamp::File { dev: 0, ino: 0, size, mtime_ns },
+            ContentStamp::File { size: current_size, mtime_ns: current_mtime_ns, .. },
+        ) if size == current_size && mtime_ns == current_mtime_ns
+    )
 }
 
 fn is_lower_hex(stem: &str, len: usize) -> bool {
@@ -966,6 +970,46 @@ mod tests {
             },
             page_number: None,
         }
+    }
+
+    /// #57: a copy fetched before Windows stamps carried the file's
+    /// identity is kept and restamped; one whose size changed is not.
+    #[test]
+    fn a_copy_stamped_without_identity_is_reused_and_restamped() {
+        let dir = tempfile::tempdir().unwrap();
+        let fetched = dir.path().join("fetched");
+        fs::create_dir(&fetched).unwrap();
+        let blob = fetched.join("blob.mp4");
+        fs::write(&blob, [0xAB_u8; 128]).unwrap();
+        let blob = blob.canonicalize().unwrap();
+        let current = file_stamp(&blob).unwrap();
+        let ContentStamp::File { size, mtime_ns, .. } = current else {
+            panic!("a local file has a file stamp")
+        };
+        let sidecar_path = fetched.join("key.v2.meta.json");
+        let write_sidecar = |size| {
+            let sidecar = FetchSidecar {
+                path: blob.to_string_lossy().into_owned(),
+                mime: "video/mp4".into(),
+                stamp: ContentStamp::File {
+                    dev: 0,
+                    ino: 0,
+                    size,
+                    mtime_ns,
+                },
+            };
+            fs::write(&sidecar_path, serde_json::to_vec(&sidecar).unwrap()).unwrap();
+        };
+
+        write_sidecar(size + 1);
+        assert!(try_reuse_cached(&sidecar_path, &fetched, 1024).is_none());
+
+        write_sidecar(size);
+        let reused = try_reuse_cached(&sidecar_path, &fetched, 1024).unwrap();
+        assert_eq!(reused.stamp.as_ref(), Some(&current));
+        let restamped: FetchSidecar =
+            serde_json::from_slice(&fs::read(&sidecar_path).unwrap()).unwrap();
+        assert_eq!(restamped.stamp, current);
     }
 
     #[test]

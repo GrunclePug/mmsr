@@ -132,17 +132,16 @@ fn read_grant(grant: &ReadGrant, limit: Option<usize>) -> Result<Vec<u8>> {
     if !metadata.is_file() || metadata.len() > limit as u64 {
         bail!("access denied")
     }
+    // Stamped from the open handle, so this is the file that is read.
+    let opened = spatial_sdk::stamp_of(&file)?;
     if let Some(expected @ ContentStamp::File { .. }) = &grant.stamp {
-        if crate::core_builtin::stamp_from_metadata(&metadata)? != *expected {
+        if opened != *expected {
             bail!("access denied")
         }
     }
     let mut bytes = Vec::with_capacity(metadata.len() as usize);
     (&mut file).take(limit as u64 + 1).read_to_end(&mut bytes)?;
-    if bytes.len() > limit
-        || crate::core_builtin::stamp_from_metadata(&file.metadata()?)?
-            != crate::core_builtin::stamp_from_metadata(&metadata)?
-    {
+    if bytes.len() > limit || spatial_sdk::stamp_of(&file)? != opened {
         bail!("access denied");
     }
     Ok(bytes)
@@ -3703,6 +3702,66 @@ fn record_crash(crashes: &mut VecDeque<Instant>, now: Instant) -> bool {
     }
     crashes.push_back(now);
     crashes.len() >= 5
+}
+
+/// Grant reads run on every platform; the rest of the tests drive a Unix
+/// worker script.
+#[cfg(test)]
+mod grant_tests {
+    use super::*;
+    use std::fs;
+
+    /// Puts another file with the same size and modification time at `path`.
+    fn replace_keeping_size_and_mtime(path: &Path, contents: &[u8]) {
+        let replacement = path.with_extension("replacement");
+        fs::write(&replacement, contents).unwrap();
+        let mtime = fs::metadata(path).unwrap().modified().unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&replacement)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        fs::rename(&replacement, path).unwrap();
+    }
+
+    /// #57: a grant reads the file stamped when it was scanned, and not
+    /// another file put in its place with the same size and mtime.
+    #[test]
+    fn a_grant_reads_the_scanned_file_and_not_one_put_in_its_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join("photo.png");
+        fs::write(&path, b"scanned").unwrap();
+        let scanned = crate::core_builtin::file_stamp(&path).unwrap();
+        let grant = ReadGrant {
+            item_id: 1,
+            repr_index: 0,
+            path: path.clone(),
+            mime: "image/png".into(),
+            stamp: Some(scanned.clone()),
+            roots: Arc::new(vec![root]),
+            source_roots: None,
+        };
+        // The scan's stamp agrees with the one read_grant takes from the handle.
+        assert_eq!(read_grant(&grant, None).unwrap(), b"scanned");
+
+        replace_keeping_size_and_mtime(&path, b"swapped");
+        let (
+            ContentStamp::File { size, mtime_ns, .. },
+            ContentStamp::File {
+                size: new_size,
+                mtime_ns: new_mtime_ns,
+                ..
+            },
+        ) = (&scanned, crate::core_builtin::file_stamp(&path).unwrap())
+        else {
+            panic!("local files have file stamps")
+        };
+        assert_eq!((*size, *mtime_ns), (new_size, new_mtime_ns));
+        let error = read_grant(&grant, None).unwrap_err();
+        assert_eq!(error.to_string(), "access denied");
+    }
 }
 
 #[cfg(all(test, unix))]

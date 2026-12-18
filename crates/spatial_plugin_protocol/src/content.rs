@@ -191,10 +191,16 @@ pub mod methods {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ContentStamp {
+    /// A local file. The host compares every field with its own stamp of
+    /// the file, from `spatial_sdk::file_stamp`; Python's `os.stat` fills
+    /// the same values on Unix and Windows.
     File {
+        /// The device on Unix; the volume serial number on Windows.
         dev: u64,
+        /// The inode on Unix; the file index on Windows.
         ino: u64,
         size: u64,
+        /// Modification time in nanoseconds since the Unix epoch.
         mtime_ns: i64,
     },
     Stream {

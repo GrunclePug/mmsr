@@ -12,7 +12,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use spatial_api::{ControlValue, ControlValues, SourceSchema};
 use spatial_plugin_protocol::{
-    ContentStamp, FacetValue, ItemKey, LayoutPointOutput, LayoutProjectResult, Representation,
+    FacetValue, ItemKey, LayoutPointOutput, LayoutProjectResult, Representation,
     RepresentationAccess, RepresentationRole, SourceItem, SourceValidateResult,
 };
 use walkdir::WalkDir;
@@ -25,30 +25,7 @@ pub const COLUMNS: &str = "__grid_columns";
 const LOCAL_MAX_DEPTH: usize = 24;
 const LOCAL_MAX_ITEMS: usize = 200_000;
 
-pub fn file_stamp(path: &Path) -> std::io::Result<ContentStamp> {
-    stamp_from_metadata(&fs::metadata(path)?)
-}
-
-pub fn stamp_from_metadata(metadata: &fs::Metadata) -> std::io::Result<ContentStamp> {
-    #[cfg(unix)]
-    let (dev, ino) = {
-        use std::os::unix::fs::MetadataExt;
-        (metadata.dev(), metadata.ino())
-    };
-    #[cfg(not(unix))]
-    let (dev, ino) = (0, 0);
-    let modified = metadata.modified()?;
-    let nanos = match modified.duration_since(UNIX_EPOCH) {
-        Ok(duration) => duration.as_nanos() as i128,
-        Err(error) => -(error.duration().as_nanos() as i128),
-    };
-    Ok(ContentStamp::File {
-        dev,
-        ino,
-        size: metadata.len(),
-        mtime_ns: nanos.clamp(i64::MIN as i128, i64::MAX as i128) as i64,
-    })
-}
+pub use spatial_sdk::file_stamp;
 
 pub fn local_schema() -> SourceSchema {
     SourceSchema {
