@@ -1128,6 +1128,7 @@ mod tests {
                 PluginStatus::Disabled
             },
             status_message: None,
+            not_responding: false,
             dependencies: Vec::new(),
             dependents: Vec::new(),
             permissions: Vec::new(),

@@ -534,6 +534,7 @@ mod tests {
             worker_gen: 0,
             status: spatial_api::PluginStatus::Starting,
             message: None,
+            missed_health: None,
         };
         assert!(command(&plugin, Origin::Bundled).is_ok());
         let error = command(&plugin, Origin::Installed).unwrap_err();

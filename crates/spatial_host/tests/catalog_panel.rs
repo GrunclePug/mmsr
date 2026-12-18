@@ -580,7 +580,7 @@ fn section_errors_and_apply_drafts_stay_in_the_target_scope() {
             alias: a.clone(),
             sections: vec![section("first", "query"), section("second", "other")],
             submit_rejection: None,
-            status: status(&a, PluginStatus::Error, Some("Offline")),
+            status: status(&a, PluginStatus::Error, false, Some("Offline")),
             extra_stats: vec![],
         },
         PluginSectionInput {

@@ -1795,6 +1795,7 @@ mod tests {
                 PluginStatus::Disabled
             },
             message: None,
+            missed_health: None,
         }
     }
 
@@ -2448,6 +2449,7 @@ mod tests {
             worker_gen: 1,
             status: PluginStatus::Running,
             message: None,
+            missed_health: None,
         };
         let wasm_only = make_wasm_plugin(
             dir.path(),
@@ -2620,6 +2622,7 @@ viewer_ui = true
                 worker_gen: 1,
                 status: spatial_api::PluginStatus::Running,
                 message: None,
+                missed_health: None,
             }
         };
 
@@ -2698,6 +2701,7 @@ viewer_ui = true
             worker_gen: 1,
             status: spatial_api::PluginStatus::Running,
             message: None,
+            missed_health: None,
         };
 
         let cache = ViewerModuleCache::new();

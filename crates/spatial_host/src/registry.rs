@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 use spatial_api::{
@@ -31,9 +33,55 @@ pub struct Plugin {
     pub worker_gen: u64,
     pub status: PluginStatus,
     pub message: Option<String>,
+    /// Set once the live worker has missed several health checks in a row
+    /// (the supervisor's `MAX_MISSED_CHECKS`), and shown in place of `message`
+    /// until it answers one or stops.
+    pub missed_health: Option<MissedHealth>,
+}
+
+/// Health checks that a live worker missed in a row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MissedHealth {
+    pub checks: u32,
+    /// When the worker missed the last one.
+    pub last: SystemTime,
+}
+
+impl fmt::Display for MissedHealth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "Not responding: missed {} health checks in a row, last at {} UTC",
+            self.checks,
+            utc_clock_time(self.last)
+        )
+    }
+}
+
+/// `at` as `HH:MM:SS` in UTC.
+fn utc_clock_time(at: SystemTime) -> String {
+    let seconds = at
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
+        % 86_400;
+    format!(
+        "{:02}:{:02}:{:02}",
+        seconds / 3600,
+        seconds / 60 % 60,
+        seconds % 60
+    )
 }
 
 impl Plugin {
+    /// What the plugin's status says: a run of missed health checks, or else
+    /// the status message.
+    pub fn status_message(&self) -> Option<String> {
+        match &self.missed_health {
+            Some(missed) => Some(missed.to_string()),
+            None => self.message.clone(),
+        }
+    }
+
     pub fn layout_id(&self, local: &str) -> String {
         format!("{}::{local}", self.alias)
     }
@@ -179,6 +227,7 @@ impl Registry {
                     PluginStatus::Disabled
                 },
                 message: None,
+                missed_health: None,
             };
             if builtin {
                 registry.bundled.insert(key.clone(), plugin.clone());
@@ -626,7 +675,8 @@ impl Registry {
                 enabled: plugin.enabled,
                 builtin: plugin.id.is_builtin(),
                 status: plugin.status,
-                status_message: plugin.message.clone(),
+                status_message: plugin.status_message(),
+                not_responding: plugin.missed_health.is_some(),
                 dependencies: plugin.manifest.dependencies.keys().cloned().collect(),
                 dependents: self
                     .dependents(std::slice::from_ref(id))
@@ -794,6 +844,7 @@ fn builtin(id: &str, name: &str, role: PluginRole) -> PluginSummary {
         builtin: true,
         status: PluginStatus::Running,
         status_message: None,
+        not_responding: false,
         dependencies: Vec::new(),
         dependents: Vec::new(),
         permissions: Vec::new(),
@@ -803,5 +854,22 @@ fn builtin(id: &str, name: &str, role: PluginRole) -> PluginSummary {
         updatable: false,
         bundled_override: false,
         viewer_modules: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn missed_health_checks_name_the_time_of_the_last_miss() {
+        let last = UNIX_EPOCH + Duration::from_secs(3 * 86_400 + 3600 + 2 * 60 + 3);
+        let missed = MissedHealth { checks: 4, last };
+        assert_eq!(
+            missed.to_string(),
+            "Not responding: missed 4 health checks in a row, last at 01:02:03 UTC"
+        );
+        assert_eq!(utc_clock_time(UNIX_EPOCH), "00:00:00");
     }
 }

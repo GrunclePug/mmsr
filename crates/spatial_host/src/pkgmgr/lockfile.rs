@@ -275,6 +275,7 @@ pub fn plugin_from_lock(
             PluginStatus::Disabled
         },
         message: None,
+        missed_health: None,
     })
 }
 

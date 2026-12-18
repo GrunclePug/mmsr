@@ -1834,8 +1834,11 @@ fn role_label(role: PluginRole) -> &'static str {
     }
 }
 
-fn status_label(status: PluginStatus) -> &'static str {
-    match status {
+fn status_label(plugin: &PluginSummary) -> &'static str {
+    if plugin.not_responding {
+        return "Not responding";
+    }
+    match plugin.status {
         PluginStatus::Running => "Running",
         PluginStatus::Disabled => "Disabled",
         PluginStatus::Starting => "Starting",
@@ -1846,8 +1849,11 @@ fn status_label(status: PluginStatus) -> &'static str {
     }
 }
 
-fn status_ink(status: PluginStatus) -> MenuInk {
-    match status {
+fn status_ink(plugin: &PluginSummary) -> MenuInk {
+    if plugin.not_responding {
+        return MenuInk::Error;
+    }
+    match plugin.status {
         PluginStatus::Running => MenuInk::Readout,
         PluginStatus::Disabled | PluginStatus::Unknown => MenuInk::MUTED,
         PluginStatus::Starting | PluginStatus::Building => MenuInk::SECONDARY,
@@ -2678,10 +2684,7 @@ pub fn update_plugins_text(
                 set_text_if_neq(&mut text, value);
             }
             ViewerUiText::PluginRowStatus(index) => {
-                let value = panel
-                    .plugin_at(index)
-                    .map(|plugin| status_label(plugin.status))
-                    .unwrap_or_default();
+                let value = panel.plugin_at(index).map(status_label).unwrap_or_default();
                 set_text_if_neq(&mut text, value);
             }
             ViewerUiText::PluginRowViewerModules(index) => {
@@ -2910,7 +2913,7 @@ fn style_plugin_status(
     for (kind, mut ink) in &mut badges {
         if let ViewerUiText::PluginRowStatus(index) = *kind {
             if let Some(plugin) = panel.plugin_at(index) {
-                ink.set_if_neq(MenuText::new(TextRole::Body, status_ink(plugin.status)));
+                ink.set_if_neq(MenuText::new(TextRole::Body, status_ink(plugin)));
             }
         }
     }
@@ -3398,6 +3401,7 @@ mod tests {
                 PluginStatus::Disabled
             },
             status_message: None,
+            not_responding: false,
             dependencies: Vec::new(),
             dependents: Vec::new(),
             permissions: Vec::new(),
@@ -3533,10 +3537,20 @@ mod tests {
         let mut crashed = plugin("builtin:x", true);
         crashed.status = PluginStatus::Crashed;
         crashed.status_message = Some("exited with code 3".to_owned());
-        assert_eq!(status_label(crashed.status), "Crashed");
-        assert_eq!(status_ink(crashed.status), MenuInk::Error);
+        assert_eq!(status_label(&crashed), "Crashed");
+        assert_eq!(status_ink(&crashed), MenuInk::Error);
         assert!(detail_line(&crashed).contains("exited with code 3"));
         assert!(detail_line(&crashed).starts_with("builtin:x (alias)"));
+
+        let mut hung = plugin("builtin:x", true);
+        hung.status = PluginStatus::Running;
+        hung.not_responding = true;
+        hung.status_message = Some(
+            "Not responding: missed 3 health checks in a row, last at 14:03:12 UTC".to_owned(),
+        );
+        assert_eq!(status_label(&hung), "Not responding");
+        assert_eq!(status_ink(&hung), MenuInk::Error);
+        assert!(detail_line(&hung).ends_with("last at 14:03:12 UTC"));
     }
 
     #[test]

@@ -386,9 +386,11 @@ fn structure(widgets: &[Value]) -> Vec<Value> {
 pub fn status(
     alias: &PluginAlias,
     state: PluginStatus,
+    not_responding: bool,
     message: Option<&str>,
 ) -> Option<PluginSectionStatus> {
     let (badge, accent) = match state {
+        _ if not_responding => ("Not responding", WidgetAccent::Red),
         PluginStatus::Starting | PluginStatus::Building => ("Starting", WidgetAccent::Hardware),
         PluginStatus::Crashed | PluginStatus::Error => ("Error", WidgetAccent::Red),
         _ => return None,
@@ -402,4 +404,20 @@ pub fn status(
             str::to_owned,
         ),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_running_plugin_that_is_not_responding_shows_a_badge() {
+        let alias = PluginAlias::new("fixture").unwrap();
+        assert_eq!(status(&alias, PluginStatus::Running, false, None), None);
+        let message = "Not responding: missed 3 health checks in a row, last at 14:03:12 UTC";
+        let shown = status(&alias, PluginStatus::Running, true, Some(message)).unwrap();
+        assert_eq!(shown.badge, "Not responding");
+        assert_eq!(shown.accent, WidgetAccent::Red);
+        assert_eq!(shown.info_value, message);
+    }
 }

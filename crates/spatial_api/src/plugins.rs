@@ -733,6 +733,11 @@ pub struct PluginSummary {
     pub status: PluginStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_message: Option<String>,
+    /// The plugin's worker is running but has missed several health checks in
+    /// a row. Calls are still routed to it; `status_message` says when it
+    /// last missed one.
+    #[serde(default, skip_serializing_if = "crate::is_false")]
+    pub not_responding: bool,
     #[serde(default)]
     pub dependencies: Vec<String>,
     #[serde(default)]

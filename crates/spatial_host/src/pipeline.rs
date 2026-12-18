@@ -6077,7 +6077,12 @@ impl Pipeline {
             .collect();
         let mut plugins = Vec::new();
         for (id, plugin) in &self.plugins {
-            let status = composer::status(&plugin.alias, plugin.status, plugin.message.as_deref());
+            let status = composer::status(
+                &plugin.alias,
+                plugin.status,
+                plugin.missed_health.is_some(),
+                plugin.status_message().as_deref(),
+            );
             if !plugin.enabled && status.is_none() {
                 continue;
             }
@@ -6121,6 +6126,7 @@ impl Pipeline {
                 input.status = composer::status(
                     &plugin.alias,
                     spatial_api::PluginStatus::Error,
+                    false,
                     Some(&error.to_string()),
                 );
             }
@@ -8994,6 +9000,7 @@ label = "Example"
                 worker_gen: 1,
                 status: spatial_api::PluginStatus::Running,
                 message: None,
+                missed_health: None,
             }
         };
         let gpu_plugin = load_plugin(&gpu_dir, "gpu_mock", "gpu_mock");
@@ -9242,6 +9249,7 @@ label = "Example"
             worker_gen: 1,
             status: spatial_api::PluginStatus::Running,
             message: None,
+            missed_health: None,
         };
         let decl = gpu_plugin.manifest.enrichers[0].clone();
         let target = enricher(&gpu_plugin, &decl);
@@ -9374,6 +9382,7 @@ label = "Example"
             worker_gen: 1,
             status: spatial_api::PluginStatus::Running,
             message: None,
+            missed_health: None,
         }
     }
 
@@ -10299,6 +10308,7 @@ supports_unproject = true
             worker_gen: 1,
             status: spatial_api::PluginStatus::Running,
             message: None,
+            missed_health: None,
         };
         pipeline
             .plugins

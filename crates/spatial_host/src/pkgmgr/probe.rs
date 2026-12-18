@@ -213,6 +213,7 @@ mod tests {
             worker_gen: 0,
             status: PluginStatus::Starting,
             message: None,
+            missed_health: None,
         }
     }
 

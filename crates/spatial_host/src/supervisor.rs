@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -34,7 +34,7 @@ use spatial_plugin_protocol::{
 };
 
 use crate::catalog::{approved_path, Attachments};
-use crate::registry::Registry;
+use crate::registry::{MissedHealth, Registry};
 use crate::resources::{
     AcquireCaller, AcquireOutcome, BrokerAction, HOST_SCHEDULER_ACTIVITY_ID,
     RECLAIM_TIMEOUT_COOLDOWN,
@@ -59,6 +59,14 @@ const MAX_STARTUP_GROWTH: u32 = 16;
 /// times since it was last ready is not responding: it waits for the user to
 /// restart, re-enable or update it.
 const MAX_CAPPED_STARTS: u32 = 3;
+/// A live worker that misses this many health checks in a row is shown as not
+/// responding until it answers one.
+const MAX_MISSED_CHECKS: u32 = 3;
+/// A worker restarted this many times in a row because it did not answer the
+/// cancellation of a timed-out or abandoned call, without answering a call in
+/// between, is not responding: it waits for the user to restart, re-enable or
+/// update it.
+const MAX_HUNG_RESTARTS: u32 = 3;
 const MAX_LOG_LINES: usize = 500;
 const MAX_FILE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_QUEUED_CALLS: usize = 128;
@@ -413,21 +421,38 @@ struct Worker {
     /// Starts that ran out of the longest start-up time since the worker was
     /// last ready.
     capped_starts: u32,
+    /// Restarts because the worker did not answer a cancellation, since it last
+    /// answered a call.
+    hung_restarts: u32,
     active: Option<Active>,
     waiting: VecDeque<Call>,
     logs: VecDeque<String>,
 }
 
 impl Worker {
+    /// The worker kept hanging and is stopped until the user retries it.
     fn not_responding(&self) -> bool {
-        self.capped_starts >= MAX_CAPPED_STARTS
+        self.capped_starts >= MAX_CAPPED_STARTS || self.hung_restarts >= MAX_HUNG_RESTARTS
     }
 
     fn not_responding_reason(&self) -> String {
+        if self.hung_restarts >= MAX_HUNG_RESTARTS {
+            return format!(
+                "Not responding: did not answer a cancellation, {} times",
+                self.hung_restarts
+            );
+        }
         format!(
             "Not responding: did not start within {:?}, {} times",
             self.startup_timeout, self.capped_starts
         )
+    }
+
+    /// The user restarted, re-enabled or updated the plugin: give a worker
+    /// that stopped responding another go.
+    fn retry(&mut self) {
+        self.capped_starts = 0;
+        self.hung_restarts = 0;
     }
 }
 
@@ -441,6 +466,12 @@ struct Active {
     in_flight_config_rev: Option<u64>,
     deadline: Instant,
     next_check: Instant,
+    /// Health checks missed in a row since the worker last answered one.
+    missed_checks: u32,
+    /// The latest missed health checks, so that a late answer to one counts.
+    /// The last `MAX_MISSED_CHECKS` are enough: a late answer to an older one
+    /// comes after those, or the worker is still busy with it.
+    missed_requests: VecDeque<u64>,
     in_flight: BTreeMap<u64, InFlight>,
     reads: usize,
     catalog_reads: usize,
@@ -820,6 +851,7 @@ impl Actor {
                             crashes: VecDeque::new(),
                             startup_timeout: options.startup_timeout,
                             capped_starts: 0,
+                            hung_restarts: 0,
                             active: None,
                             waiting: VecDeque::new(),
                             logs: VecDeque::new(),
@@ -1341,7 +1373,7 @@ impl Actor {
                     if enabled {
                         let worker = self.workers.get_mut(&affected).expect("known worker");
                         worker.crashes.clear();
-                        worker.capped_starts = 0;
+                        worker.retry();
                     } else if self
                         .registry
                         .plugins
@@ -1364,10 +1396,7 @@ impl Actor {
                     bail!("Enable the plugin before restarting it")
                 }
                 if has_worker {
-                    self.workers
-                        .get_mut(&id)
-                        .expect("known worker")
-                        .capped_starts = 0;
+                    self.workers.get_mut(&id).expect("known worker").retry();
                     self.reset(&id, "Plugin restarted", false);
                 }
                 self.sync_viewer_modules_for(&id);
@@ -1454,7 +1483,7 @@ impl Actor {
             self.reset(id, reason, false);
             if let Some(worker) = self.workers.get_mut(id) {
                 worker.crashes.clear();
-                worker.capped_starts = 0;
+                worker.retry();
             }
         }
         self.registry.apply(&mut change, current)?;
@@ -1474,6 +1503,7 @@ impl Actor {
                     crashes: VecDeque::new(),
                     startup_timeout: self.startup_timeout,
                     capped_starts: 0,
+                    hung_restarts: 0,
                     active: None,
                     waiting: VecDeque::new(),
                     logs: VecDeque::new(),
@@ -1601,6 +1631,7 @@ impl Actor {
             for req_id in health_timeouts {
                 self.forget_in_flight(&id, req_id);
                 self.log(&id, "Plugin did not answer a health check in time".into());
+                self.missed_health_check(&id, Some(req_id));
             }
             if self.active(&id).is_none() {
                 continue;
@@ -1615,11 +1646,7 @@ impl Actor {
                         report(call.reply, Err(Failure::TimedOut));
                     }
                 }
-                self.reset(
-                    &id,
-                    "Plugin did not respond to cancellation; restarting",
-                    false,
-                );
+                self.restart_hung(&id);
                 continue;
             }
             let active = self.active(&id).expect("active plugin");
@@ -1654,6 +1681,7 @@ impl Actor {
             plugin.worker_gen += 1;
             plugin.status = PluginStatus::Starting;
             plugin.message = None;
+            plugin.missed_health = None;
         }
         let generation = self.registry.plugins[id].worker_gen;
         self.bump_plugins_rev();
@@ -1676,6 +1704,8 @@ impl Actor {
                     in_flight_config_rev: None,
                     deadline: now + worker.startup_timeout,
                     next_check: now + HEALTH_INTERVAL,
+                    missed_checks: 0,
+                    missed_requests: VecDeque::new(),
                     in_flight: BTreeMap::new(),
                     reads: 0,
                     catalog_reads: 0,
@@ -1710,10 +1740,7 @@ impl Actor {
             }
         }
         if worker.not_responding() {
-            let message = worker.not_responding_reason();
-            self.reset(id, &format!("Plugin did not start within {spent:?}"), false);
-            self.log(id, message.clone());
-            self.set_error(id, &message);
+            self.stop_not_responding(id, &format!("Plugin did not start within {spent:?}"));
             return;
         }
         let reason = format!(
@@ -1727,12 +1754,89 @@ impl Actor {
         let plugin = self.registry.plugins.get_mut(id).expect("known plugin");
         plugin.status = PluginStatus::Error;
         plugin.message = Some(reason.into());
+        plugin.missed_health = None;
         self.bump_plugins_rev();
         let worker = self.workers.get_mut(id).expect("known worker");
         worker.next_start = Instant::now() + Duration::from_secs(2);
         for call in worker.waiting.drain(..) {
             report(call.reply, Err(Failure::Unavailable(reason.into())));
         }
+    }
+
+    /// Counts a health check that the live worker did not answer in time, or
+    /// that could not be sent because the worker stopped reading. After
+    /// `MAX_MISSED_CHECKS` in a row the plugin shows as not responding, with
+    /// the time of the latest miss, until the worker answers one. It keeps
+    /// running, calls are still routed to it, and no crash is counted: the
+    /// user can restart it.
+    fn missed_health_check(&mut self, id: &str, request: Option<u64>) {
+        let Some(active) = self.active(id) else {
+            return;
+        };
+        active.missed_checks += 1;
+        if let Some(request) = request {
+            if active.missed_requests.len() >= MAX_MISSED_CHECKS as usize {
+                active.missed_requests.pop_front();
+            }
+            active.missed_requests.push_back(request);
+        }
+        let checks = active.missed_checks;
+        if checks < MAX_MISSED_CHECKS {
+            return;
+        }
+        let missed = MissedHealth {
+            checks,
+            last: SystemTime::now(),
+        };
+        self.registry
+            .plugins
+            .get_mut(id)
+            .expect("known plugin")
+            .missed_health = Some(missed);
+        self.bump_plugins_rev();
+        self.log(id, missed.to_string());
+    }
+
+    /// The live worker answered a health check, in time or late.
+    fn health_answered(&mut self, id: &str) {
+        let Some(active) = self.active(id) else {
+            return;
+        };
+        active.missed_checks = 0;
+        active.missed_requests.clear();
+        let plugin = self.registry.plugins.get_mut(id).expect("known plugin");
+        if plugin.missed_health.take().is_some() {
+            self.bump_plugins_rev();
+            self.log(id, "Plugin is responding again".into());
+        }
+    }
+
+    /// A live worker that did not answer the cancellation of a timed-out or
+    /// abandoned call is busy or hung, not crashed: it restarts without counting towards the
+    /// crash-loop guard. After `MAX_HUNG_RESTARTS` such restarts with no call
+    /// answered in between, it is stopped instead and the plugin shows as not
+    /// responding until the user restarts, re-enables or updates it.
+    fn restart_hung(&mut self, id: &str) {
+        let worker = self.workers.get_mut(id).expect("known worker");
+        worker.hung_restarts += 1;
+        if !worker.not_responding() {
+            self.reset(
+                id,
+                "Plugin did not respond to cancellation; restarting",
+                false,
+            );
+            return;
+        }
+        self.stop_not_responding(id, "Plugin did not respond to cancellation");
+    }
+
+    /// Stops a worker that kept hanging, without counting a crash, and shows
+    /// the plugin as not responding until the user retries it.
+    fn stop_not_responding(&mut self, id: &str, reason: &str) {
+        let message = self.workers[id].not_responding_reason();
+        self.reset(id, reason, false);
+        self.log(id, message.clone());
+        self.set_error(id, &message);
     }
 
     fn broadcast(&mut self, event: Event) {
@@ -1795,6 +1899,7 @@ impl Actor {
             PluginStatus::Disabled
         };
         plugin.message = Some(reason.into());
+        plugin.missed_health = None;
         worker.next_start = now + RESTART_DELAY;
         if disabled {
             let message = "Plugin disabled after five crashes in 60 seconds";
@@ -1985,6 +2090,7 @@ impl Actor {
                     id,
                     "Plugin IPC send queue is full; skipped a health check".into(),
                 );
+                self.missed_health_check(id, None);
                 return None;
             }
             Err(_) => {
@@ -2198,11 +2304,11 @@ impl Actor {
         active.in_flight_config_rev = Some(params.config_rev);
         active.ready = false;
         active.deadline = Instant::now() + timeout;
-        self.registry
-            .plugins
-            .get_mut(id)
-            .expect("known plugin")
-            .status = PluginStatus::Starting;
+        active.missed_checks = 0;
+        active.missed_requests.clear();
+        let plugin = self.registry.plugins.get_mut(id).expect("known plugin");
+        plugin.status = PluginStatus::Starting;
+        plugin.missed_health = None;
         self.internal_with_timeout(
             id,
             PLUGIN_CONFIGURE,
@@ -2222,8 +2328,36 @@ impl Actor {
                     .active(id)
                     .and_then(|active| active.in_flight.remove(&request))
                 else {
+                    // A late answer to a missed health check shows that the
+                    // worker is responding again. A cancellation notice does
+                    // not, and what a late answer reports is stale: the next
+                    // check sets the status.
+                    let late_health = self.active(id).is_some_and(|active| {
+                        let position = active
+                            .missed_requests
+                            .iter()
+                            .position(|&missed| missed == request);
+                        position
+                            .and_then(|index| active.missed_requests.remove(index))
+                            .is_some()
+                    });
+                    let cancelled = response
+                        .error
+                        .as_ref()
+                        .is_some_and(|error| error.code == RpcError::CANCELLED);
+                    if late_health && !cancelled {
+                        self.health_answered(id);
+                    }
                     return;
                 };
+                if matches!(call.reply, Reply::User(..)) {
+                    // A worker that answers a call, even a cancelled one, is
+                    // not hung.
+                    self.workers
+                        .get_mut(id)
+                        .expect("known worker")
+                        .hung_restarts = 0;
+                }
                 let result = if call.cancelled {
                     Err(Failure::Cancelled)
                 } else if let Some(error) = response.error {
@@ -2365,23 +2499,29 @@ impl Actor {
                         }
                         self.drain_broker_actions();
                     }
-                    Reply::Health => match result.and_then(decode::<PluginHealthResult>) {
-                        Ok(health) if self.active(id).is_some_and(|active| active.ready) => {
-                            let plugin = self.registry.plugins.get_mut(id).expect("known plugin");
-                            let status = if health.ok {
-                                PluginStatus::Running
-                            } else {
-                                PluginStatus::Error
-                            };
-                            if plugin.status != status || plugin.message != health.message {
-                                plugin.status = status;
-                                plugin.message = health.message;
-                                self.bump_plugins_rev();
-                            }
+                    Reply::Health => {
+                        if !matches!(result, Err(Failure::Cancelled)) {
+                            self.health_answered(id);
                         }
-                        Ok(_) => {}
-                        Err(error) => self.log(id, error.to_string()),
-                    },
+                        match result.and_then(decode::<PluginHealthResult>) {
+                            Ok(health) if self.active(id).is_some_and(|active| active.ready) => {
+                                let plugin =
+                                    self.registry.plugins.get_mut(id).expect("known plugin");
+                                let status = if health.ok {
+                                    PluginStatus::Running
+                                } else {
+                                    PluginStatus::Error
+                                };
+                                if plugin.status != status || plugin.message != health.message {
+                                    plugin.status = status;
+                                    plugin.message = health.message;
+                                    self.bump_plugins_rev();
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(error) => self.log(id, error.to_string()),
+                        }
+                    }
                     reply => report(reply, result),
                 }
                 self.pump(id);
@@ -4006,7 +4146,7 @@ mod tests {
 
     /// Sends a call that the fixture worker never answers, lets it time out
     /// and its cancellation go unanswered, asserts that the worker was
-    /// restarted without counting a crash or disabling the plugin, and returns
+    /// stopped without counting a crash or disabling the plugin, and returns
     /// the supervisor's reply to the call.
     fn time_out_a_call_that_ignores_cancellation(
         actor: &mut Actor,
@@ -4033,28 +4173,51 @@ mod tests {
         assert_eq!(cancel.params, json!({"request_id": slow}));
         actor.tick(deadline + GRACE);
         let worker = &actor.workers[ID];
-        assert!(worker.active.is_none(), "the hung worker was not restarted");
+        assert!(worker.active.is_none(), "the hung worker was not stopped");
         assert!(worker.crashes.is_empty(), "a crash was counted");
+        assert!(
+            actor.registry.plugins[ID].enabled,
+            "the plugin was disabled"
+        );
+        replies.try_recv().expect("a reply to the slow call")
+    }
+
+    fn assert_restarting_after_unanswered_cancellation(actor: &Actor) {
         let plugin = &actor.registry.plugins[ID];
-        assert!(plugin.enabled, "the plugin was disabled");
         assert_eq!(plugin.status, PluginStatus::Starting);
         assert_eq!(
             plugin.message.as_deref(),
             Some("Plugin did not respond to cancellation; restarting")
         );
-        replies.try_recv().expect("a reply to the slow call")
+    }
+
+    /// Sends a call and answers it.
+    fn answer_a_call(actor: &mut Actor, packets: &Receiver<Packet>) {
+        let (reply, replies) = mpsc::channel();
+        actor.queue(ID, user_call(reply));
+        let call = request(packets.try_recv().expect("the call"));
+        actor.rpc(
+            ID,
+            RpcMessage::Response(RpcResponse::ok(call.id, json!({}))),
+            None,
+        );
+        assert!(matches!(replies.try_recv(), Ok(Ok(_))));
     }
 
     #[test]
     fn a_live_worker_that_ignores_cancellation_is_restarted_without_counting_crashes() {
-        // The fixture worker stays alive and never answers, not even a cancellation.
+        // The fixture worker stays alive and answers one call per start, but
+        // not the next one, not even its cancellation.
         let (_scratch, mut actor) = actor();
-        // More restarts than the five crashes that would disable the plugin.
+        // More restarts than the five crashes that would disable the plugin,
+        // and than the hung restarts in a row that would stop it.
         for cycle in 1..=6 {
             let packets = writer(&mut actor, 64);
             ready(&mut actor);
             let generation = actor.registry.plugins[ID].worker_gen;
+            answer_a_call(&mut actor, &packets);
             let result = time_out_a_call_that_ignores_cancellation(&mut actor, &packets, cycle);
+            assert_restarting_after_unanswered_cancellation(&actor);
             // The caller learns that its call timed out.
             assert!(matches!(result, Err(Failure::TimedOut)), "{result:?}");
             let restart = actor.workers[ID].next_start;
@@ -4085,8 +4248,289 @@ mod tests {
         );
         assert_eq!(request(packets.try_recv().unwrap()).method, ENRICH_BATCH);
         let result = time_out_a_call_that_ignores_cancellation(&mut actor, &packets, 2);
+        assert_restarting_after_unanswered_cancellation(&actor);
         assert!(matches!(result, Err(Failure::TimedOut)), "{result:?}");
         let result = replies.try_recv().expect("a reply to the batch");
         assert!(matches!(result, Err(Failure::Unavailable(_))), "{result:?}");
+    }
+
+    /// Sends the next health check and lets it go unanswered. Returns its
+    /// request id.
+    fn miss_health_check(actor: &mut Actor, packets: &Receiver<Packet>) -> u64 {
+        let check = actor.active(ID).unwrap().next_check;
+        actor.tick(check);
+        let health = request(packets.try_recv().expect("a health check"));
+        assert_eq!(health.method, PLUGIN_HEALTH);
+        let health = health.id.as_u64().unwrap();
+        let deadline = actor.active(ID).unwrap().in_flight[&health].deadline;
+        // The deadline is stamped from the real clock, behind `check`.
+        actor.tick(deadline.max(check));
+        let RpcMessage::Notification(cancel) = packets.try_recv().unwrap().message else {
+            panic!("expected a cancel notice")
+        };
+        assert_eq!(cancel.method, CANCEL_REQUEST);
+        health
+    }
+
+    fn answer_health(actor: &mut Actor, request: u64, result: Value) {
+        actor.rpc(
+            ID,
+            RpcMessage::Response(RpcResponse::ok(RpcId::Number(request), result)),
+            None,
+        );
+    }
+
+    fn not_responding(actor: &Actor) -> bool {
+        let summary = actor
+            .registry
+            .list()
+            .plugins
+            .into_iter()
+            .find(|plugin| plugin.id == ID)
+            .unwrap();
+        let plugin = &actor.registry.plugins[ID];
+        assert_eq!(summary.not_responding, plugin.missed_health.is_some());
+        assert_eq!(summary.status_message, plugin.status_message());
+        summary.not_responding
+    }
+
+    fn assert_not_responding(actor: &Actor, misses: u32) {
+        assert!(
+            not_responding(actor),
+            "the plugin is not shown as not responding"
+        );
+        let message = actor.registry.plugins[ID]
+            .status_message()
+            .unwrap_or_default();
+        let message = message.as_str();
+        let expected = format!("Not responding: missed {misses} health checks in a row, last at ");
+        assert!(
+            message.starts_with(&expected) && message.ends_with(" UTC"),
+            "{message}"
+        );
+        assert_eq!(
+            actor.workers[ID].logs.back().map(String::as_str),
+            Some(message)
+        );
+    }
+
+    #[test]
+    fn a_live_worker_that_never_answers_health_checks_shows_as_not_responding_until_restarted() {
+        // The fixture worker stays alive and never answers.
+        let (_scratch, mut actor) = actor();
+        let packets = writer(&mut actor, 64);
+        ready(&mut actor);
+        let generation = actor.registry.plugins[ID].worker_gen;
+        for _ in 1..MAX_MISSED_CHECKS {
+            miss_health_check(&mut actor, &packets);
+        }
+        assert!(!not_responding(&actor));
+        assert_eq!(actor.registry.plugins[ID].message, None);
+
+        miss_health_check(&mut actor, &packets);
+        assert_still_running(&actor, generation);
+        assert_not_responding(&actor, 3);
+        // Each further miss updates the message.
+        miss_health_check(&mut actor, &packets);
+        assert_still_running(&actor, generation);
+        assert_not_responding(&actor, 4);
+
+        // Calls are still routed to it.
+        let (reply, _replies) = mpsc::channel();
+        actor.queue(ID, user_call(reply));
+        assert_eq!(request(packets.try_recv().unwrap()).method, "test.queued");
+
+        // Restarting it by hand starts a new worker without counting a crash.
+        actor.admin(Admin::Restart(ID.into())).unwrap();
+        assert!(!not_responding(&actor));
+        assert_eq!(actor.registry.plugins[ID].status, PluginStatus::Starting);
+        actor.tick(actor.workers[ID].next_start);
+        assert!(actor.active(ID).is_some());
+        assert!(actor.workers[ID].crashes.is_empty());
+        assert_eq!(actor.registry.plugins[ID].worker_gen, generation + 1);
+        assert!(!not_responding(&actor));
+    }
+
+    #[test]
+    fn a_slow_worker_that_answers_a_missed_health_check_late_is_responding_again() {
+        let (_scratch, mut actor) = actor();
+        let packets = writer(&mut actor, 64);
+        ready(&mut actor);
+        let generation = actor.registry.plugins[ID].worker_gen;
+
+        // Misses broken by an answer in time never add up.
+        for _ in 0..3 {
+            for _ in 1..MAX_MISSED_CHECKS {
+                miss_health_check(&mut actor, &packets);
+            }
+            let check = actor.active(ID).unwrap().next_check;
+            actor.tick(check);
+            let health = request(packets.try_recv().unwrap()).id.as_u64().unwrap();
+            answer_health(&mut actor, health, json!({"ok": true}));
+            assert!(!not_responding(&actor));
+        }
+
+        let missed: Vec<u64> = (0..MAX_MISSED_CHECKS)
+            .map(|_| miss_health_check(&mut actor, &packets))
+            .collect();
+        assert_not_responding(&actor, 3);
+
+        // Confirming the cancellation of a missed check is not an answer.
+        actor.rpc(
+            ID,
+            RpcMessage::Response(RpcResponse::err(
+                RpcId::Number(missed[2]),
+                RpcError {
+                    code: RpcError::CANCELLED,
+                    message: "cancelled".into(),
+                    data: None,
+                },
+            )),
+            None,
+        );
+        assert_not_responding(&actor, 3);
+
+        // A late answer to a missed check shows the worker is responding
+        // again. What it reports is stale, so the next check sets the status.
+        answer_health(
+            &mut actor,
+            missed[1],
+            json!({"ok": false, "message": "late"}),
+        );
+        assert!(!not_responding(&actor));
+        assert_still_running(&actor, generation);
+        assert_eq!(actor.registry.plugins[ID].message, None);
+        assert_eq!(
+            actor.workers[ID].logs.back().map(String::as_str),
+            Some("Plugin is responding again")
+        );
+        // It takes another full run of misses to show it again.
+        for _ in 1..MAX_MISSED_CHECKS {
+            miss_health_check(&mut actor, &packets);
+        }
+        assert!(!not_responding(&actor));
+        miss_health_check(&mut actor, &packets);
+        assert_not_responding(&actor, 3);
+
+        // An answer in time clears it and applies what the worker reports.
+        let check = actor.active(ID).unwrap().next_check;
+        actor.tick(check);
+        let health = request(packets.try_recv().unwrap()).id.as_u64().unwrap();
+        answer_health(&mut actor, health, json!({"ok": true, "message": "Ready"}));
+        assert!(!not_responding(&actor));
+        assert_still_running(&actor, generation);
+        assert_eq!(actor.registry.plugins[ID].message.as_deref(), Some("Ready"));
+    }
+
+    #[test]
+    fn health_checks_skipped_on_a_full_send_queue_count_as_missed() {
+        let (_scratch, mut actor) = actor();
+        let packets = writer(&mut actor, 1);
+        ready(&mut actor);
+        let generation = actor.registry.plugins[ID].worker_gen;
+        actor
+            .packet(
+                ID,
+                RpcMessage::Notification(RpcNotification::new("test.busy", Value::Null)),
+                0,
+                Vec::new(),
+            )
+            .unwrap();
+        for _ in 0..MAX_MISSED_CHECKS {
+            let check = actor.active(ID).unwrap().next_check;
+            actor.tick(check);
+        }
+        assert_still_running(&actor, generation);
+        assert_not_responding(&actor, 3);
+
+        // Once the worker drains its queue and answers, it is responding.
+        packets.try_recv().unwrap();
+        let check = actor.active(ID).unwrap().next_check;
+        actor.tick(check);
+        let health = request(packets.try_recv().unwrap()).id.as_u64().unwrap();
+        answer_health(&mut actor, health, json!({"ok": true}));
+        assert!(!not_responding(&actor));
+        assert_still_running(&actor, generation);
+    }
+
+    #[test]
+    fn a_worker_that_keeps_ignoring_cancellation_is_shown_as_not_responding_until_restarted() {
+        // The fixture worker stays alive and never answers, not even a
+        // cancellation.
+        let (_scratch, mut actor) = actor();
+        for cycle in 1..MAX_HUNG_RESTARTS {
+            let packets = writer(&mut actor, 64);
+            ready(&mut actor);
+            let result =
+                time_out_a_call_that_ignores_cancellation(&mut actor, &packets, cycle.into());
+            assert!(matches!(result, Err(Failure::TimedOut)), "{result:?}");
+            assert_restarting_after_unanswered_cancellation(&actor);
+            actor.tick(actor.workers[ID].next_start);
+            assert!(actor.active(ID).is_some());
+        }
+        let packets = writer(&mut actor, 64);
+        ready(&mut actor);
+        let result = time_out_a_call_that_ignores_cancellation(&mut actor, &packets, 9);
+        assert!(matches!(result, Err(Failure::TimedOut)), "{result:?}");
+        let plugin = &actor.registry.plugins[ID];
+        assert_eq!(plugin.status, PluginStatus::Error);
+        assert_eq!(
+            plugin.message.as_deref(),
+            Some("Not responding: did not answer a cancellation, 3 times")
+        );
+        assert_eq!(actor.workers[ID].logs.back(), plugin.message.as_ref());
+
+        // It is not started again on its own, and calls fail straight away.
+        actor.tick(Instant::now() + Duration::from_secs(3600));
+        assert!(actor.active(ID).is_none());
+        let (reply, replies) = mpsc::channel();
+        actor.queue(ID, user_call(reply));
+        assert!(matches!(
+            replies.try_recv(),
+            Ok(Err(Failure::Unavailable(reason))) if reason.starts_with("Not responding")
+        ));
+
+        // Restarting it by hand starts it again, with no crash counted.
+        actor.admin(Admin::Restart(ID.into())).unwrap();
+        actor.tick(actor.workers[ID].next_start);
+        assert!(actor.active(ID).is_some());
+        assert!(actor.workers[ID].crashes.is_empty());
+        assert_eq!(actor.registry.plugins[ID].status, PluginStatus::Starting);
+        // The next hang restarts it again rather than stopping it.
+        let packets = writer(&mut actor, 64);
+        ready(&mut actor);
+        time_out_a_call_that_ignores_cancellation(&mut actor, &packets, 10).unwrap_err();
+        assert_restarting_after_unanswered_cancellation(&actor);
+    }
+
+    #[test]
+    fn changing_settings_of_a_worker_that_is_not_responding_clears_the_missed_checks() {
+        let (_scratch, mut actor) = actor();
+        let packets = writer(&mut actor, 64);
+        ready(&mut actor);
+        actor.registry.plugins.get_mut(ID).unwrap().message = Some("Ready".into());
+        for _ in 0..MAX_MISSED_CHECKS {
+            miss_health_check(&mut actor, &packets);
+        }
+        assert_not_responding(&actor, 3);
+        actor.configure(ID);
+        assert!(!not_responding(&actor));
+        let plugin = &actor.registry.plugins[ID];
+        assert_eq!(plugin.status, PluginStatus::Starting);
+        assert_eq!(plugin.status_message().as_deref(), Some("Ready"));
+        // Once the worker confirms the settings, it takes a full run of misses
+        // to show it again.
+        let configure = request(packets.try_recv().unwrap());
+        assert_eq!(configure.method, PLUGIN_CONFIGURE);
+        actor.rpc(
+            ID,
+            RpcMessage::Response(RpcResponse::ok(configure.id, Value::Null)),
+            None,
+        );
+        assert!(actor.active(ID).unwrap().ready);
+        for _ in 1..MAX_MISSED_CHECKS {
+            miss_health_check(&mut actor, &packets);
+        }
+        assert!(!not_responding(&actor));
     }
 }
