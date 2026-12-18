@@ -55,11 +55,12 @@ pub fn require_path(root: &Path, name: &str) -> Result<PathBuf> {
         "invalid module name"
     );
     let relative = Path::new(name);
+    // Only names and `.`: on Windows a rooted path such as `/absolute` is not
+    // `is_absolute()`, since it has no drive, yet still leaves the root.
     ensure!(
-        !relative.is_absolute()
-            && !relative
-                .components()
-                .any(|part| part == Component::ParentDir),
+        relative
+            .components()
+            .all(|part| matches!(part, Component::Normal(_) | Component::CurDir)),
         "module name must stay inside the plugin directory"
     );
     if name.ends_with(".lua") || name.ends_with(".luau") {
