@@ -15,8 +15,9 @@ the viewer needs from a server is described in [docs/api.md](docs/api.md).
 
 The screenshots come from
 [`docs/screenshots/screenshots.toml`](docs/screenshots/screenshots.toml), using
-photographs from [Pexels](https://www.pexels.com/license/); run the
-`screenshots` workflow to regenerate them.
+photographs from [Pexels](https://www.pexels.com/license/). The `screenshots`
+workflow captures them again after every merge to main and commits the ones
+that changed.
 
 ## Features
 

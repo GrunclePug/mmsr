@@ -1,11 +1,12 @@
-# Regenerates docs/screenshots and commits the images that changed (forge's screenshots
-# harness on the self-hosted GPU runner). On demand only for now: captures of the same
-# commit still differ (animated scenery, time-based camera moves), so a run after every
-# merge would commit new images each time. Add `push: branches: [main]` once #36 makes
-# them repeatable; a newer run then cancels the one in progress, so the latest merge wins.
+# Regenerates docs/screenshots after every merge to main and commits the images that
+# changed (forge's screenshots harness on the self-hosted GPU runner). The scenario pins
+# the camera and holds the scenery still, so a merge that changes nothing visible
+# commits nothing. A newer run cancels the one in progress, so the latest merge wins.
 name: screenshots
 
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
 
 concurrency:

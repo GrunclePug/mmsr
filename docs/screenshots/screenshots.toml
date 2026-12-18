@@ -2,6 +2,12 @@
 # .github/workflows/screenshots.yml (forge's screenshots harness).
 # Run locally: uvx --from "forge[screenshots] @ git+https://github.com/poipoi300/forge@<sha>" forge screenshots run
 #
+# The same commit must give the same images, or every merge commits new ones. So no step
+# moves the camera on a timer: `--camera` places it once each view has loaded, and
+# `--scenery-time` holds the clouds and water still. To frame a new shot, fly there in
+# the viewer, wait a second, and copy the pose from the log line "The camera rests at
+# --camera X,Y,Z,YAW,PITCH" in its output (also in viewer.log beside its settings).
+#
 # Sample photographs are from Pexels (https://www.pexels.com/license/). The embedding
 # layout uses media-index, pinned below, with SigLIP 2. Coordinates are output pixels.
 
@@ -45,13 +51,9 @@ files = [
 services = [
   { name = "host", argv = ["{cache}/target/release/spatial_host", "--port", "{port}", "--plugins-dir", "{repo}/plugins", "--state-dir", "{run}/state", "--write-token-file", "{run}/token"], ready = { path = "{run}/token" } },
 ]
-app = { argv = ["{cache}/target/release/spatial_viewer", "--api", "http://127.0.0.1:{port}", "--api-token-file", "{run}/token", "--scenery", "sunset"], env = { WINIT_X11_SCALE_FACTOR = "{scale}" }, window = "Mixed Media Spatial Renderer" }
-steps = [
-  { wait = 20 },
-  { keys = ["f", "f"], gap = 0.08 }, { wait = 2 },
-  { hold = "s", seconds = 0.9 },
-  { look = [0, -25], at = [1600, 1100] }, { wait = 3 },
-]
+app = { argv = ["{cache}/target/release/spatial_viewer", "--api", "http://127.0.0.1:{port}", "--api-token-file", "{run}/token", "--scenery", "sunset", "--scenery-time", "30", "--camera", "21.301098,9.585495,21.3011,45,-11.062"], env = { WINIT_X11_SCALE_FACTOR = "{scale}" }, window = "Mixed Media Spatial Renderer" }
+# Loading, then the photographs settle on the still water.
+steps = [{ wait = 25 }]
 
 # The 93 photographs in an embedding cube: a 3D t-SNE of SigLIP 2 embeddings, snapped to an
 # even grid with tight neighbours. Catalog > Layout > Embeddings > Order: Tight neighbors.
@@ -65,22 +67,14 @@ services = [
   { name = "media-index", argv = ["{cache}/media-index/.venv/bin/media-index", "--db", "{fixtures}/index/media.sqlite", "daemon", "--model", "google/siglip2-so400m-patch14-384"], env = { HF_HOME = "{cache}/huggingface", HF_HUB_OFFLINE = "1" }, ready = { path = "{xdg}/media-index.sock", timeout = 180 } },
   { name = "host", argv = ["{cache}/target/release/spatial_host", "--port", "{port}", "--plugins-dir", "{repo}/plugins", "--state-dir", "{run}/state", "--write-token-file", "{run}/token"], ready = { path = "{run}/token" } },
 ]
-app = { argv = ["{cache}/target/release/spatial_viewer", "--api", "http://127.0.0.1:{port}", "--api-token-file", "{run}/token"], env = { WINIT_X11_SCALE_FACTOR = "{scale}" }, window = "Mixed Media Spatial Renderer" }
+app = { argv = ["{cache}/target/release/spatial_viewer", "--api", "http://127.0.0.1:{port}", "--api-token-file", "{run}/token", "--camera", "36.751087,31.037376,-4.230252,96.566,-39.996"], env = { WINIT_X11_SCALE_FACTOR = "{scale}" }, window = "Mixed Media Spatial Renderer" }
 steps = [
   { wait = 30 },
   { click = [160, 83] }, { wait = 2 },
   { click = [515, 323] }, { wait = 1.5 },
   { click = [404, 615] }, { wait = 15 },
   { click = [1383, 1391] }, { wait = 10 },
-  { click = [160, 83] }, { wait = 2 },
-  { keys = ["f", "f"], gap = 0.08 }, { wait = 1.5 },
-  { look = [-300, 0], at = [1600, 1100] },
-  { look = [0, 90], at = [1600, 1100] },
-  { keys = ["f", "f"], gap = 0.08 }, { wait = 1.5 },
-  { hold = "s", seconds = 0.2 }, { wait = 1.5 },
-  { look = [120, 0], at = [1600, 1100] },
-  { keys = ["f", "f"], gap = 0.08 }, { wait = 1.5 },
-  { hold = "s", seconds = 0.2 }, { wait = 1.5 },
+  { click = [160, 83] }, { wait = 5 },
 ]
 
 [[fixtures]]  # Pexels 2138922
