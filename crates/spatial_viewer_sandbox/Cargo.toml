@@ -17,12 +17,12 @@ spatial_api = { path = "../spatial_api" }
 spatial_theme = { path = "../spatial_theme" }
 thiserror = "2"
 wasmparser = "=0.236.1"
-wasmtime = { version = "=36.0.24", default-features = false, features = ["runtime", "cranelift", "component-model", "std"] }
+wasmtime = { version = "=36.0.25", default-features = false, features = ["runtime", "cranelift", "component-model", "std"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["time"] }
 
 [dev-dependencies]
 wasm-encoder = "=0.236.1"
-wasmtime = { version = "=36.0.24", default-features = false, features = ["wat"] }
+wasmtime = { version = "=36.0.25", default-features = false, features = ["wat"] }
 wit-component = "=0.236.1"
