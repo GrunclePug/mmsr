@@ -1956,6 +1956,52 @@ fn host_work_for_a_large_private_scene_fits_in_half_a_frame_slice() {
     assert!(is_valid_opaque_point_token(&out.logs[0].message));
 }
 
+#[cfg(unix)]
+fn thread_cpu_time() -> Duration {
+    let now = rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime);
+    Duration::try_from(now).expect("thread CPU time")
+}
+
+/// A guest runs until the CPU time it was given is used up, and only a little
+/// past it. The watchdog's thread looks once per 1 ms epoch, and a busy machine
+/// may wake it late while the guest keeps running. Under 24 busy processes the
+/// guest ran at most 1.1 ms over; the ceiling allows three whole slices more.
+#[cfg(unix)]
+#[test]
+fn spinning_guest_is_stopped_once_its_cpu_budget_is_spent() {
+    let bytes = spinning_component();
+    let engine = SandboxEngine::new().expect("engine");
+    let compiled = engine.compile_component(&bytes).expect("compile");
+    let limits = ViewerModuleLimits {
+        max_fuel_per_frame: ViewerModuleLimits::HARD_MAX_FUEL_PER_FRAME,
+        ..Default::default()
+    };
+    let spec = make_test_spec("cpu", "spin", bytes, all_viewer_permissions(), limits);
+    let mut instance = engine
+        .instantiate_module(spec, &compiled)
+        .expect("instantiate");
+
+    let budget = Duration::from_millis(spatial_viewer_sandbox::FRAME_EPOCH_MS);
+    let before = thread_cpu_time();
+    let err = instance
+        .step_events(
+            &[PluginEvent::FrameTick(0.05)],
+            None,
+            &Arc::default(),
+            budget,
+        )
+        .expect_err("a guest that never returns must be stopped");
+    let used = thread_cpu_time() - before;
+
+    assert_eq!(err.0.kind, FaultKind::EpochTimeout);
+    assert!(
+        used >= budget,
+        "stopped after {used:?}, short of {budget:?}"
+    );
+    let ceiling = budget * 4;
+    assert!(used <= ceiling, "ran {used:?}, past {ceiling:?}");
+}
+
 #[test]
 fn enforces_surface_b_per_frame_4mib_upload_cap_and_polyline_vertex_cap() {
     // (a) Surface B 4 MiB/frame upload cap:
