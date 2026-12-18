@@ -1,41 +1,25 @@
 //! Use the pinned directory handle as RootDirectory for both opens and
 //! renames. No path is reconstructed after directory validation.
 use super::*;
+use crate::nt_open::{check, open_relative, Relative};
 use std::{
+    ffi::OsStr,
     mem::{offset_of, size_of},
-    os::windows::{
-        fs::MetadataExt,
-        io::{AsRawHandle, FromRawHandle},
-    },
-    ptr::{null, null_mut},
+    os::windows::{fs::MetadataExt, io::AsRawHandle},
 };
 use windows_sys::{
-    Wdk::{
-        Foundation::OBJECT_ATTRIBUTES,
-        Storage::FileSystem::{
-            FileDispositionInformation, FileRenameInformation, NtCreateFile, NtSetInformationFile,
-            FILE_CREATE, FILE_DISPOSITION_INFORMATION, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
-            FILE_OPEN_REPARSE_POINT, FILE_RENAME_INFORMATION, FILE_SYNCHRONOUS_IO_NONALERT,
-        },
+    Wdk::Storage::FileSystem::{
+        FileDispositionInformation, FileRenameInformation, NtSetInformationFile, FILE_CREATE,
+        FILE_DISPOSITION_INFORMATION, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT,
+        FILE_RENAME_INFORMATION, FILE_SYNCHRONOUS_IO_NONALERT,
     },
     Win32::{
-        Foundation::{RtlNtStatusToDosError, UNICODE_STRING},
         Storage::FileSystem::{
-            DELETE, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_GENERIC_READ,
-            FILE_GENERIC_WRITE, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
         },
         System::IO::IO_STATUS_BLOCK,
     },
 };
-
-fn check(status: i32) -> Result<()> {
-    if status < 0 {
-        // SAFETY: pure translation of an NT status to a Win32 error.
-        let code = unsafe { RtlNtStatusToDosError(status) };
-        return Err(std::io::Error::from_raw_os_error(code as i32).into());
-    }
-    Ok(())
-}
 
 pub(super) fn open(dir: &File, name: &str, create: bool, delete: bool) -> Result<File> {
     open_access(dir, name, create, delete, create)
@@ -46,19 +30,6 @@ pub(super) fn sync(dir: &File, name: &str) -> Result<()> {
 }
 fn open_access(dir: &File, name: &str, create: bool, delete: bool, write: bool) -> Result<File> {
     leaf(name)?;
-    let mut wide: Vec<u16> = name.encode_utf16().collect();
-    let len = u16::try_from(wide.len() * 2)?;
-    let component = UNICODE_STRING {
-        Buffer: wide.as_mut_ptr(),
-        Length: len,
-        MaximumLength: len,
-    };
-    let attrs = OBJECT_ATTRIBUTES {
-        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
-        RootDirectory: dir.as_raw_handle(),
-        ObjectName: &component,
-        ..Default::default()
-    };
     let mut access = FILE_GENERIC_READ;
     if write {
         access |= FILE_GENERIC_WRITE;
@@ -66,27 +37,19 @@ fn open_access(dir: &File, name: &str, create: bool, delete: bool, write: bool) 
     if delete {
         access |= DELETE;
     }
-    let mut handle = null_mut();
-    let mut ios = IO_STATUS_BLOCK::default();
-    // SAFETY: both the object attributes and their counted name remain live
-    // until this synchronous open completes. FILE_CREATE is exclusive.
-    check(unsafe {
-        NtCreateFile(
-            &mut handle,
+    // FILE_CREATE is exclusive.
+    let file = open_relative(
+        dir,
+        OsStr::new(name),
+        &Relative {
+            attributes: 0,
             access,
-            &attrs,
-            &mut ios,
-            null(),
-            FILE_ATTRIBUTE_NORMAL,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            if create { FILE_CREATE } else { FILE_OPEN },
-            FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
-            null(),
-            0,
-        )
-    })?;
-    // SAFETY: the successful open returned an owned handle.
-    let file = unsafe { File::from_raw_handle(handle) };
+            disposition: if create { FILE_CREATE } else { FILE_OPEN },
+            options: FILE_NON_DIRECTORY_FILE
+                | FILE_OPEN_REPARSE_POINT
+                | FILE_SYNCHRONOUS_IO_NONALERT,
+        },
+    )?;
     ensure!(
         file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
         "Unexpected reparse point"
@@ -116,6 +79,7 @@ pub(super) fn remove(dir: &File, name: &str) -> Result<()> {
             FileDispositionInformation,
         )
     })
+    .map_err(Into::into)
 }
 
 pub(super) fn publish(dir: &File, prepared: &File, name: &str) -> Result<()> {

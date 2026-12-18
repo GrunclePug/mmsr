@@ -5,6 +5,8 @@ pub mod composer;
 pub mod core_builtin;
 mod discovery;
 pub mod fs_watch;
+#[cfg(windows)]
+mod nt_open;
 mod pipeline;
 pub mod pkgmgr;
 mod probe;
