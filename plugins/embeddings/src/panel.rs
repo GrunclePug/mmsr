@@ -105,6 +105,7 @@ impl Sampler {
     }
 
     /// The smallest catalog that the daemon can lay out.
+    #[cfg(unix)]
     pub fn min_items(self) -> usize {
         if self == Self::Pacmap {
             8

@@ -313,6 +313,7 @@ struct CachedEmbeddingFrame {
     projection_seq: u64,
     space: Space,
     /// The spaces that a text vector has to be lifted into.
+    #[cfg(unix)]
     mix: Option<SpaceMix>,
     /// The fitted layout that placed the items, which no axis explains.
     manifold: Option<Arc<Manifold>>,
@@ -371,6 +372,8 @@ enum AxisInverseSpec {
     },
     /// `coord = gain * (sign * similarity(vector · v) - mean)`
     NativeSinglePole {
+        /// Embedded on demand by the daemon when `vector` is missing.
+        #[cfg(unix)]
         prompt: String,
         sign: f64,
         vector: Option<Arc<Vector>>,
@@ -379,6 +382,8 @@ enum AxisInverseSpec {
     },
     /// `coord = gain * (similarity(vector · v) - mean)`
     SearchPlace {
+        /// Embedded on demand by the daemon when `vector` is missing.
+        #[cfg(unix)]
         prompt: String,
         vector: Option<Arc<Vector>>,
         calibration: AxisCalibration,
@@ -459,6 +464,7 @@ impl AxisInverseSpec {
         })
     }
 
+    #[cfg(unix)]
     fn missing_prompt(&self) -> Option<&str> {
         match self {
             Self::NativeSinglePole {
@@ -475,6 +481,7 @@ impl AxisInverseSpec {
         }
     }
 
+    #[cfg(unix)]
     fn fill_prompt_vector(&mut self, prompt_key: &str, vec: &Arc<Vector>) {
         match self {
             Self::NativeSinglePole { prompt, vector, .. }
@@ -638,6 +645,7 @@ fn project(
         superseded: Some(&query_token),
     };
     struct ExcludedItem {
+        #[cfg(unix)]
         id: u64,
         kind: MediaKind,
         #[cfg(unix)]
@@ -684,6 +692,7 @@ fn project(
                         .filter_map(|id| {
                             let item = store.items.get(&id)?;
                             Some(ExcludedItem {
+                                #[cfg(unix)]
                                 id,
                                 kind: item.kind,
                                 #[cfg(unix)]
@@ -2618,6 +2627,7 @@ fn build_cached_embedding_frame(
     let axis_specs = std::array::from_fn(|axis| {
         if placed_search && axis == 2 {
             return AxisInverseSpec::SearchPlace {
+                #[cfg(unix)]
                 prompt: controls.query.clone(),
                 vector: lookup_arc(&controls.query),
                 calibration: calibration[2],
@@ -2681,6 +2691,7 @@ fn build_cached_embedding_frame(
                         norm_divisor,
                     });
                     AxisInverseSpec::NativeSinglePole {
+                        #[cfg(unix)]
                         prompt,
                         sign: sign_f64,
                         vector,
@@ -2790,6 +2801,7 @@ fn build_cached_embedding_frame(
         frame_id,
         projection_seq,
         space,
+        #[cfg(unix)]
         mix: controls.mix.clone(),
         manifold: None,
         manifold_slots: controls.manifold_slots(),
@@ -2823,67 +2835,77 @@ fn unproject(
     }
     cancel.check()?;
 
-    let mut frame = {
+    let frame = {
         let mut layout = lock_cancellable(&runtime.layout, || cancel.check())?;
         layout.lookup_frame(params.session, &params.frame_id, params.projection_seq)?
     };
-
-    // Lazily fetch missing native single-pole / search-place text embeddings on demand.
     #[cfg(unix)]
-    {
-        let mut missing_prompts: Vec<String> = Vec::new();
-        for spec in &frame.axis_specs {
-            if let Some(prompt) = spec.missing_prompt() {
-                if !missing_prompts.iter().any(|p| p == prompt) {
-                    missing_prompts.push(prompt.to_owned());
-                }
-            }
-        }
-        if !missing_prompts.is_empty() {
-            let scope = crate::client::Scope {
-                cancel,
-                superseded: None,
-            };
-            match runtime.daemon.text(ctx, &scope, &missing_prompts, "") {
-                Ok(vectors) => {
-                    let resolved: Vec<(String, Arc<Vector>)> = missing_prompts
-                        .into_iter()
-                        .zip(vectors)
-                        .filter_map(|(prompt, vector)| {
-                            let vector = match &frame.mix {
-                                Some(mix) => Arc::new(mix.lift(&vector)?),
-                                None => vector,
-                            };
-                            (vector.space == frame.space).then_some((prompt, vector))
-                        })
-                        .collect();
-                    if !resolved.is_empty() {
-                        for (prompt, vec) in &resolved {
-                            for spec in &mut frame.axis_specs {
-                                spec.fill_prompt_vector(prompt, vec);
-                            }
-                        }
-                        if let Ok(mut layout) = runtime.layout.lock() {
-                            layout.cache_resolved_prompts(
-                                params.session,
-                                &params.frame_id,
-                                params.projection_seq,
-                                &resolved,
-                            );
-                        }
-                    }
-                }
-                Err(_) => {
-                    cancel.check()?;
-                    // Leave missing axis constraints unset gracefully when daemon is unavailable.
-                }
-            }
-        }
-    }
+    let frame = resolve_missing_prompts(runtime, ctx, cancel, &params, frame)?;
     #[cfg(not(unix))]
     let _ = ctx;
 
     unproject_cached_frame(&frame, &params, cancel)
+}
+
+/// Lazily fetches missing native single-pole / search-place text embeddings
+/// from the daemon and caches them on the stored frame.
+#[cfg(unix)]
+fn resolve_missing_prompts(
+    runtime: &Runtime,
+    ctx: &PluginContext,
+    cancel: &CancelToken,
+    params: &LayoutUnprojectParams,
+    mut frame: CachedEmbeddingFrame,
+) -> Result<CachedEmbeddingFrame> {
+    let mut missing_prompts: Vec<String> = Vec::new();
+    for spec in &frame.axis_specs {
+        if let Some(prompt) = spec.missing_prompt() {
+            if !missing_prompts.iter().any(|p| p == prompt) {
+                missing_prompts.push(prompt.to_owned());
+            }
+        }
+    }
+    if !missing_prompts.is_empty() {
+        let scope = crate::client::Scope {
+            cancel,
+            superseded: None,
+        };
+        match runtime.daemon.text(ctx, &scope, &missing_prompts, "") {
+            Ok(vectors) => {
+                let resolved: Vec<(String, Arc<Vector>)> = missing_prompts
+                    .into_iter()
+                    .zip(vectors)
+                    .filter_map(|(prompt, vector)| {
+                        let vector = match &frame.mix {
+                            Some(mix) => Arc::new(mix.lift(&vector)?),
+                            None => vector,
+                        };
+                        (vector.space == frame.space).then_some((prompt, vector))
+                    })
+                    .collect();
+                if !resolved.is_empty() {
+                    for (prompt, vec) in &resolved {
+                        for spec in &mut frame.axis_specs {
+                            spec.fill_prompt_vector(prompt, vec);
+                        }
+                    }
+                    if let Ok(mut layout) = runtime.layout.lock() {
+                        layout.cache_resolved_prompts(
+                            params.session,
+                            &params.frame_id,
+                            params.projection_seq,
+                            &resolved,
+                        );
+                    }
+                }
+            }
+            Err(_) => {
+                cancel.check()?;
+                // Leave missing axis constraints unset gracefully when daemon is unavailable.
+            }
+        }
+    }
+    Ok(frame)
 }
 
 fn unproject_cached_frame(

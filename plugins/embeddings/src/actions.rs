@@ -409,7 +409,19 @@ mod tests {
         )
     }
 
+    /// The token that names an item in an exclusion or exemplar list: its file
+    /// name where items carry search paths (Unix), its id elsewhere.
+    fn token(id: u64, file_name: &str) -> String {
+        if cfg!(unix) {
+            file_name.to_owned()
+        } else {
+            id.to_string()
+        }
+    }
+
     fn insert_item(runtime: &Runtime, id: u64, path: &str, values: Vec<f32>) {
+        #[cfg(not(unix))]
+        let _ = path;
         let space = Space {
             id: "visual".into(),
             dim: values.len(),
@@ -530,7 +542,7 @@ mod tests {
                         exclude: String::new(),
                     },
                     Axis::Exemplar {
-                        negative: "frog.png".into(),
+                        negative: token(7, "frog.png"),
                         positive: String::new(),
                     },
                     Axis::Text {
@@ -562,16 +574,13 @@ mod tests {
             },
         )
         .unwrap();
-        #[cfg(unix)]
-        let expected_token = "frog.png";
-        #[cfg(not(unix))]
-        let expected_token = "7";
+        let expected_token = token(7, "frog.png");
         assert!(matches!(
             &res.effects[0],
             TypedEffect::PatchLayoutControls { layout_id, values }
                 if layout_id == "embeddings"
                     && values.get("text_axis_x_exclude")
-                        == Some(&ControlValue::Text(expected_token.into()))
+                        == Some(&ControlValue::Text(expected_token.clone()))
         ));
 
         // Adding frog.png to Y+ examples removes it from Y- examples simultaneously.
@@ -599,9 +608,8 @@ mod tests {
         };
         assert_eq!(
             values.get("text_axis_y_pos"),
-            Some(&ControlValue::Text(expected_token.into()))
+            Some(&ControlValue::Text(expected_token))
         );
-        #[cfg(unix)]
         assert_eq!(
             values.get("text_axis_y_neg"),
             Some(&ControlValue::Text(String::new()))
@@ -627,7 +635,7 @@ mod tests {
             ),
             (
                 "text_axis_x_exclude".to_owned(),
-                ControlValue::Text("frog.png".into()),
+                ControlValue::Text(token(7, "frog.png")),
             ),
         ]);
         let state = state_for_runtime(
@@ -647,7 +655,6 @@ mod tests {
             .find(|a| a.id == "exclude_axis_x")
             .unwrap();
         assert!(!exclude_x.hidden);
-        #[cfg(unix)]
         assert_eq!(exclude_x.value.as_deref(), Some("true"));
 
         let res_second = execute_for_runtime(
@@ -672,10 +679,10 @@ mod tests {
         let TypedEffect::PatchLayoutControls { values, .. } = &res_second.effects[0] else {
             panic!("expected PatchLayoutControls");
         };
-        #[cfg(unix)]
+        let both = format!("{}, {}", token(7, "frog.png"), token(8, "tree.png"));
         assert_eq!(
             values.get("text_axis_x_exclude"),
-            Some(&ControlValue::Text("frog.png, tree.png".into()))
+            Some(&ControlValue::Text(both.clone()))
         );
 
         // 2) Two back-to-back exclusions without host control_values still compose
@@ -730,7 +737,6 @@ mod tests {
         };
         let _first = run(7);
         let second = run(8);
-        #[cfg(unix)]
-        assert_eq!(second, ControlValue::Text("frog.png, tree.png".into()));
+        assert_eq!(second, ControlValue::Text(both));
     }
 }

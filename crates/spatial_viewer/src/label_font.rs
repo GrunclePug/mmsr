@@ -188,8 +188,6 @@ fn run_bounded(mut command: Command, timeout: Duration) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Instant;
-
     use super::*;
 
     fn embedded_only() -> LabelFont {
@@ -250,6 +248,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_stalled_probe_is_abandoned_after_the_timeout() {
+        use std::time::Instant;
+
         let mut command = Command::new("sleep");
         command.arg("5");
         let started = Instant::now();

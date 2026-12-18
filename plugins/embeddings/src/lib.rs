@@ -218,8 +218,8 @@ impl PluginLifecycle for Embeddings {
             "layout_unproject".into(),
             "action".into(),
         ];
-        #[cfg(unix)]
-        {
+        // The daemon that owns the GPU memory runs only on Unix.
+        if cfg!(unix) {
             caps.push("resource_pause".into());
             caps.push("resource_reclaim".into());
         }

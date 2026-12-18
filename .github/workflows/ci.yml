@@ -27,6 +27,7 @@ jobs:
             libclang-dev \
             libpipewire-0.3-dev \
             libasound2-dev \
+            libgbm-dev \
             libudev-dev \
             libwayland-dev \
             libxkbcommon-dev

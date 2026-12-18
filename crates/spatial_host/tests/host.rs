@@ -10,10 +10,13 @@ use std::time::{Duration, Instant};
 use reqwest::blocking::Client;
 use reqwest::Method;
 use serde_json::{json, Value};
+#[cfg(unix)]
+use spatial_api::ControlValues;
 use spatial_api::{
-    CatalogStreamEvent, ControlValues, PluginPreviewOp, PluginPreviewRequest, ProjectionRequest,
-    SpatialApiClient, CAPABILITY_PANEL_V2,
+    CatalogStreamEvent, PluginPreviewOp, PluginPreviewRequest, ProjectionRequest, SpatialApiClient,
+    CAPABILITY_PANEL_V2,
 };
+#[cfg(unix)]
 use spatial_host::composer::{filter_id, HIGHLIGHT, LAYOUT};
 use spatial_host::server::Host;
 use tiny_http::Server;

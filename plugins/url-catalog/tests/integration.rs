@@ -1,33 +1,19 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
-use std::net::TcpListener;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::path::PathBuf;
 
-use serde_json::{json, Value};
 use spatial_api::{
-    ActionJobStatus, ControlValue, ControlValues, EffectKind, MediaInput, MediaStream,
-    OpenSourcesMode, PluginRole, PluginRuntimeKind, SourceEntry, TypedEffect, UrlCatalog,
+    ControlValue, ControlValues, EffectKind, PluginRole, PluginRuntimeKind, SourceEntry,
     VisibleWhen,
 };
-use spatial_plugin_protocol::content::methods::*;
 use spatial_plugin_protocol::*;
 use spatial_plugin_url_catalog::{
     action_descriptors, compute_linked_page_entries, config_panel, ensure_versioned_cache,
-    source_schema, stable_item_key, validate_source_config, MediaBackend, PluginSettings,
-    UrlCatalogPlugin, ACTION_COPY_SOURCE_URL, ACTION_DOWNLOAD, ACTION_OPEN_LINKED_PAGE,
-    ACTION_OPEN_SOURCE_URL, CACHE_VERSION, CACHE_VERSION_DIR, CAP_DOWNLOADED, CAP_HAS_LINKED_PAGE,
-    CAP_HAS_SOURCE_URL, CAP_ORIGIN, CAP_STREAMABLE, LABEL_SAVING, LABEL_SHOW_IN_FILE_BROWSER,
-    LABEL_TRY_AGAIN, PLUGIN_ID,
+    source_schema, stable_item_key, validate_source_config, PluginSettings, ACTION_COPY_SOURCE_URL,
+    ACTION_DOWNLOAD, ACTION_OPEN_LINKED_PAGE, ACTION_OPEN_SOURCE_URL, CACHE_VERSION,
+    CACHE_VERSION_DIR, PLUGIN_ID,
 };
-use spatial_sdk::{PluginIdentity, PluginServer};
-use url_catalog::{FetchError, FetchEvent, FetchOptions, FetchedCatalog, FetchedItem, MediaKind};
-
-const WAIT: Duration = Duration::from_secs(5);
+use url_catalog::{FetchedItem, MediaKind};
 
 #[test]
 fn manifest_parses_cleanly_and_matches_declared_actions_and_permissions() {
@@ -462,12 +448,34 @@ fn item_key_stays_stable_even_when_thumbnail_is_replaced_by_downloaded_video() {
     assert!(!key_without_thumb.as_str().contains("thumb.jpg"));
 }
 
+/// Drives the plugin over its RPC socket, which is a Unix domain socket.
 #[cfg(unix)]
 mod rpc_tests {
     use super::*;
+    use std::io::{BufRead, BufReader, Write};
     use std::net::Shutdown;
+    use std::net::TcpListener;
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixStream;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{mpsc, Arc, Mutex};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use serde_json::{json, Value};
+    use spatial_api::{
+        ActionJobStatus, MediaInput, MediaStream, OpenSourcesMode, TypedEffect, UrlCatalog,
+    };
+    use spatial_plugin_protocol::content::methods::*;
+    use spatial_plugin_url_catalog::{
+        MediaBackend, UrlCatalogPlugin, CAP_DOWNLOADED, CAP_HAS_LINKED_PAGE, CAP_HAS_SOURCE_URL,
+        CAP_ORIGIN, CAP_STREAMABLE, LABEL_SAVING, LABEL_SHOW_IN_FILE_BROWSER, LABEL_TRY_AGAIN,
+    };
+    use spatial_sdk::{PluginIdentity, PluginServer};
+    use url_catalog::{FetchError, FetchEvent, FetchOptions, FetchedCatalog};
+
+    const WAIT: Duration = Duration::from_secs(5);
 
     #[test]
     fn configure_applies_the_cache_budget_before_ingest() {

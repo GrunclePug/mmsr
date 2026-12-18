@@ -99,6 +99,13 @@ pub(crate) struct Store {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(unix, derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(
+    not(any(unix, test)),
+    expect(
+        dead_code,
+        reason = "only the Unix enricher classifies items; elsewhere every item stays an image"
+    )
+)]
 pub(crate) enum MediaKind {
     Audio,
     Document,
@@ -110,6 +117,7 @@ pub(crate) enum MediaKind {
 }
 
 impl MediaKind {
+    #[cfg(any(unix, test))]
     pub fn from_repr(mime: &str, access: &spatial_plugin_protocol::RepresentationAccess) -> Self {
         let by_mime = Self::from_mime(mime);
         if by_mime != Self::Other {
@@ -123,6 +131,7 @@ impl MediaKind {
         Self::Other
     }
 
+    #[cfg(any(unix, test))]
     pub fn from_mime(mime: &str) -> Self {
         let lower = mime.trim().to_ascii_lowercase();
         if lower.starts_with("image/") {
@@ -156,6 +165,7 @@ impl MediaKind {
         }
     }
 
+    #[cfg(any(unix, test))]
     fn from_extension(path: &str) -> Option<Self> {
         let ext = std::path::Path::new(path)
             .extension()?

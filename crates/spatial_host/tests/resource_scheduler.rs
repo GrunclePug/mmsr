@@ -7,20 +7,13 @@ use std::sync::{
     Arc,
 };
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use serde_json::{json, Value};
-use spatial_api::{
-    CatalogStreamEvent, ProjectionRequest, SpatialApiClient, TaskControlAction, TaskControlRequest,
-    ViewportRequest, CAPABILITY_ACTIVITY_EVENTS, CAPABILITY_GPU_YIELD_ACK, CAPABILITY_PANEL_V2,
-    CAPABILITY_SESSION_SETTLEMENT, CAPABILITY_SESSION_VIEWPORT, CAPABILITY_TASK_QUEUE,
-};
+use spatial_api::SpatialApiClient;
 use spatial_host::pkgmgr::PkgOptions;
 use spatial_host::resources::{ResourceConfig, ResourceProbe};
 use spatial_host::server::Host;
-use spatial_plugin_protocol::{
-    GpuVramSource, LeaseState, ResourceAcquireResult, ResourceAcquireStatus, ResourceQueryResult,
-};
+use spatial_plugin_protocol::{GpuVramSource, ResourceQueryResult};
 use tiny_http::Server;
 
 const TOKEN: &str = "resource-scheduler-test-token";
@@ -85,17 +78,6 @@ impl Drop for ChildGuard {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
-}
-
-fn write_tiny_png(path: &Path) {
-    const PNG: &[u8] = &[
-        0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, b'I', b'H', b'D',
-        b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
-        0x77, 0x53, 0xde, 0x00, 0x00, 0x00, 0x0c, b'I', b'D', b'A', b'T', 0x08, 0xd7, 0x63, 0xf8,
-        0xcf, 0xc0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xdd, 0x8d, 0xb0, 0x00, 0x00, 0x00,
-        0x00, b'I', b'E', b'N', b'D', 0xae, 0x42, 0x60, 0x82,
-    ];
-    fs::write(path, PNG).unwrap();
 }
 
 #[test]
@@ -181,14 +163,31 @@ mod unix_e2e {
     use std::os::unix::io::FromRawFd;
     use std::os::unix::net::UnixStream;
     use std::sync::{mpsc, Mutex};
+    use std::time::Instant;
 
-    use spatial_api::PluginStatus;
+    use serde_json::{json, Value};
+    use spatial_api::{
+        CatalogStreamEvent, PluginStatus, ProjectionRequest, TaskControlAction, TaskControlRequest,
+        ViewportRequest, CAPABILITY_ACTIVITY_EVENTS, CAPABILITY_GPU_YIELD_ACK, CAPABILITY_PANEL_V2,
+        CAPABILITY_SESSION_SETTLEMENT, CAPABILITY_SESSION_VIEWPORT, CAPABILITY_TASK_QUEUE,
+    };
     use spatial_plugin_protocol::content::methods::*;
     use spatial_plugin_protocol::{
-        read_frame, write_json_rpc, FrameKind, MemoryBudget, PluginHelloResult,
-        ResourcePauseResult, ResourceReclaimResult, RpcId, RpcMessage, RpcRequest, RpcResponse,
-        PROTOCOL_VERSION,
+        read_frame, write_json_rpc, FrameKind, LeaseState, MemoryBudget, PluginHelloResult,
+        ResourceAcquireResult, ResourceAcquireStatus, ResourcePauseResult, ResourceReclaimResult,
+        RpcId, RpcMessage, RpcRequest, RpcResponse, PROTOCOL_VERSION,
     };
+
+    fn write_tiny_png(path: &Path) {
+        const PNG: &[u8] = &[
+            0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, b'I', b'H',
+            b'D', b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xde, 0x00, 0x00, 0x00, 0x0c, b'I', b'D', b'A', b'T', 0x08,
+            0xd7, 0x63, 0xf8, 0xcf, 0xc0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xdd, 0x8d,
+            0xb0, 0x00, 0x00, 0x00, 0x00, b'I', b'E', b'N', b'D', 0xae, 0x42, 0x60, 0x82,
+        ];
+        fs::write(path, PNG).unwrap();
+    }
 
     fn write_worker_plugin(plugins_dir: &Path, name: &str) {
         let dir = plugins_dir.join(name);

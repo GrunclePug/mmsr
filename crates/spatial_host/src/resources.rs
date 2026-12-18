@@ -612,10 +612,10 @@ fn load_nvml_api() -> Option<NvmlApi> {
         if module.is_null() {
             return None;
         }
-        let init_sym = GetProcAddress(module, b"nvmlInit_v2\0".as_ptr())?;
-        let handle_sym = GetProcAddress(module, b"nvmlDeviceGetHandleByIndex_v2\0".as_ptr())?;
-        let mem_sym = GetProcAddress(module, b"nvmlDeviceGetMemoryInfo\0".as_ptr())?;
-        let shutdown_sym = GetProcAddress(module, b"nvmlShutdown\0".as_ptr())?;
+        let init_sym = GetProcAddress(module, c"nvmlInit_v2".as_ptr().cast())?;
+        let handle_sym = GetProcAddress(module, c"nvmlDeviceGetHandleByIndex_v2".as_ptr().cast())?;
+        let mem_sym = GetProcAddress(module, c"nvmlDeviceGetMemoryInfo".as_ptr().cast())?;
+        let shutdown_sym = GetProcAddress(module, c"nvmlShutdown".as_ptr().cast())?;
         let api = NvmlApi {
             init_v2: std::mem::transmute::<
                 unsafe extern "system" fn() -> isize,
@@ -969,6 +969,7 @@ fn probe_system_ram() -> (Option<u32>, Option<u32>) {
 }
 
 /// Parses Linux `/proc/meminfo` `MemTotal` and `MemAvailable` into MiB.
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn parse_proc_meminfo(contents: &str) -> (Option<u32>, Option<u32>) {
     let mut total_mib = None;
     let mut avail_mib = None;

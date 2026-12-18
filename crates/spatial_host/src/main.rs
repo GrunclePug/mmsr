@@ -213,7 +213,8 @@ fn main() -> Result<()> {
         .next()
         .context("Host did not resolve to a listen address")?;
     let server = Arc::new(tiny_http::Server::http(listen).map_err(|error| anyhow::anyhow!(error))?);
-    let _shutdown_hook = install_shutdown_handler(Arc::clone(&server))?;
+    #[cfg(unix)]
+    let _shutdown_hook = shutdown_signal::install(Arc::clone(&server))?;
     let listen = server
         .server_addr()
         .to_ip()
@@ -392,18 +393,6 @@ mod shutdown_signal {
             watcher: Some(watcher),
         })
     }
-}
-
-#[cfg(unix)]
-fn install_shutdown_handler(
-    server: Arc<tiny_http::Server>,
-) -> Result<shutdown_signal::ShutdownGuard> {
-    shutdown_signal::install(server)
-}
-
-#[cfg(not(unix))]
-fn install_shutdown_handler(_server: Arc<tiny_http::Server>) -> Result<()> {
-    Ok(())
 }
 
 #[cfg(test)]
