@@ -1605,8 +1605,21 @@ impl Actor {
             if self.active(&id).is_none() {
                 continue;
             }
+            // A live worker that ignores a cancellation is busy or hung, not
+            // crashed: restart it to recover, but keep the crash-loop guard
+            // and crash attribution out of it. The expired calls timed out.
             if expired.iter().any(|(_, cancelled)| *cancelled) {
-                self.reset(&id, "Plugin did not respond to cancellation", true);
+                let active = self.active(&id).expect("active plugin");
+                for (request, _) in expired {
+                    if let Some(call) = active.in_flight.remove(&request) {
+                        report(call.reply, Err(Failure::TimedOut));
+                    }
+                }
+                self.reset(
+                    &id,
+                    "Plugin did not respond to cancellation; restarting",
+                    false,
+                );
                 continue;
             }
             let active = self.active(&id).expect("active plugin");
@@ -3989,5 +4002,91 @@ mod tests {
         actor.tick(check);
         assert_eq!(request(packets.try_recv().unwrap()).method, PLUGIN_HEALTH);
         assert_still_running(&actor, generation);
+    }
+
+    /// Sends a call that the fixture worker never answers, lets it time out
+    /// and its cancellation go unanswered, asserts that the worker was
+    /// restarted without counting a crash or disabling the plugin, and returns
+    /// the supervisor's reply to the call.
+    fn time_out_a_call_that_ignores_cancellation(
+        actor: &mut Actor,
+        packets: &Receiver<Packet>,
+        id: u64,
+    ) -> CallResult {
+        let (reply, replies) = mpsc::channel();
+        actor.queue(
+            ID,
+            Call {
+                id,
+                ..user_call(reply)
+            },
+        );
+        let slow = request(packets.try_recv().expect("the slow call"));
+        assert_eq!(slow.method, "test.queued");
+        let slow = slow.id.as_u64().unwrap();
+        let deadline = actor.active(ID).unwrap().in_flight[&slow].deadline;
+        actor.tick(deadline);
+        let RpcMessage::Notification(cancel) = packets.try_recv().unwrap().message else {
+            panic!("expected a cancel notice")
+        };
+        assert_eq!(cancel.method, CANCEL_REQUEST);
+        assert_eq!(cancel.params, json!({"request_id": slow}));
+        actor.tick(deadline + GRACE);
+        let worker = &actor.workers[ID];
+        assert!(worker.active.is_none(), "the hung worker was not restarted");
+        assert!(worker.crashes.is_empty(), "a crash was counted");
+        let plugin = &actor.registry.plugins[ID];
+        assert!(plugin.enabled, "the plugin was disabled");
+        assert_eq!(plugin.status, PluginStatus::Starting);
+        assert_eq!(
+            plugin.message.as_deref(),
+            Some("Plugin did not respond to cancellation; restarting")
+        );
+        replies.try_recv().expect("a reply to the slow call")
+    }
+
+    #[test]
+    fn a_live_worker_that_ignores_cancellation_is_restarted_without_counting_crashes() {
+        // The fixture worker stays alive and never answers, not even a cancellation.
+        let (_scratch, mut actor) = actor();
+        // More restarts than the five crashes that would disable the plugin.
+        for cycle in 1..=6 {
+            let packets = writer(&mut actor, 64);
+            ready(&mut actor);
+            let generation = actor.registry.plugins[ID].worker_gen;
+            let result = time_out_a_call_that_ignores_cancellation(&mut actor, &packets, cycle);
+            // The caller learns that its call timed out.
+            assert!(matches!(result, Err(Failure::TimedOut)), "{result:?}");
+            let restart = actor.workers[ID].next_start;
+            actor.tick(restart);
+            assert!(
+                actor.active(ID).is_some(),
+                "the worker was not started again"
+            );
+            assert!(actor.registry.plugins[ID].worker_gen > generation);
+        }
+    }
+
+    #[test]
+    fn a_restart_for_an_unanswered_cancellation_does_not_blame_another_call() {
+        let (_scratch, mut actor) = actor();
+        let packets = writer(&mut actor, 64);
+        ready(&mut actor);
+        // A batch in flight that did nothing wrong.
+        let (reply, replies) = mpsc::channel();
+        actor.queue(
+            ID,
+            Call {
+                id: 1,
+                method: ENRICH_BATCH.into(),
+                timeout: Duration::from_secs(60),
+                ..user_call(reply)
+            },
+        );
+        assert_eq!(request(packets.try_recv().unwrap()).method, ENRICH_BATCH);
+        let result = time_out_a_call_that_ignores_cancellation(&mut actor, &packets, 2);
+        assert!(matches!(result, Err(Failure::TimedOut)), "{result:?}");
+        let result = replies.try_recv().expect("a reply to the batch");
+        assert!(matches!(result, Err(Failure::Unavailable(_))), "{result:?}");
     }
 }
