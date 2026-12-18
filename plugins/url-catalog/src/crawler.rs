@@ -677,11 +677,15 @@ mod discovery_tests {
             let (connections, requests) = (site.connections.clone(), site.requests.clone());
             let respond = Arc::new(respond);
             std::thread::spawn(move || {
+                // Stop at the first failed accept. Once the test binary
+                // starts to exit, Windows std calls WSACleanup and every
+                // accept fails at once: serving on spawned a thread per
+                // failure until the machine ran out of memory (#44).
                 for socket in listener.incoming() {
+                    let Ok(mut socket) = socket else { return };
                     connections.fetch_add(1, Ordering::SeqCst);
                     let (requests, respond) = (requests.clone(), respond.clone());
                     std::thread::spawn(move || {
-                        let mut socket = socket.unwrap();
                         while let Some(path) = request_path(&mut socket) {
                             requests.fetch_add(1, Ordering::SeqCst);
                             if socket.write_all(&respond(&path)).is_err() {
