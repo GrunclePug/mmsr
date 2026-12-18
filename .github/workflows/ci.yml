@@ -66,12 +66,20 @@ jobs:
         if: runner.os == 'Windows'
         timeout-minutes: 60
         run: python scripts/ci_memory_cap.py -- cargo test --locked --workspace --no-fail-fast
-      # The test step above builds for debug. The plugin sandbox's time budget is
-      # a security limit, so also test it as it ships. Only Linux: on Windows
-      # the budget counts wall-clock time, not the thread's CPU time.
+      # The test steps above build for debug. The plugin sandbox's time budget is
+      # a security limit, so also test it, and the clock it counts in, as they
+      # ship.
       - name: cargo test (sandbox, release)
         if: runner.os == 'Linux'
-        run: cargo test --locked --release -p spatial_viewer_sandbox
+        run: cargo test --locked --release -p spatial_viewer_sandbox -p spatial_thread_time
+      - name: Build sandbox tests (Windows, release)
+        if: runner.os == 'Windows'
+        timeout-minutes: 45
+        run: cargo test --locked --release -p spatial_viewer_sandbox -p spatial_thread_time --no-run
+      - name: cargo test (sandbox, release, Windows, memory-capped)
+        if: runner.os == 'Windows'
+        timeout-minutes: 30
+        run: python scripts/ci_memory_cap.py -- cargo test --locked --release -p spatial_viewer_sandbox -p spatial_thread_time
 
   sdk-python:
     runs-on: ubuntu-latest

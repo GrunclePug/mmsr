@@ -13,6 +13,9 @@ use wasmtime::Engine;
 
 const MAX_TICKS_PER_WAKE: u64 = 1_000;
 
+/// How long the watchdog sleeps between checks while modules are active.
+const TICK: Duration = Duration::from_millis(1);
+
 #[derive(Debug, Default)]
 struct WatchdogInner {
     active_modules: usize,
@@ -136,11 +139,16 @@ fn watchdog_loop(engine: &Engine, shared: &WatchdogShared) {
 
         let mut last = Instant::now();
         while !guard.shutdown && guard.active_modules > 0 {
-            let (next_guard, _) = shared
-                .wake
-                .wait_timeout(guard, Duration::from_millis(1))
+            // Not a timed wait on `wake`: on Windows that wakes only on the
+            // system's timer tick, about 15.6 ms, so a guest would run four
+            // slices before it is checked. `thread::sleep` uses a
+            // high-resolution timer there.
+            drop(guard);
+            thread::sleep(TICK);
+            guard = shared
+                .inner
+                .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard = next_guard;
             if guard.shutdown {
                 return;
             }

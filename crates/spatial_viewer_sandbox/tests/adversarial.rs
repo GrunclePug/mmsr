@@ -1923,9 +1923,9 @@ fn enforces_opaque_point_tokens_privacy_and_sample_point_positions() {
 /// counts must leave a guest most of its slice, or a guest that does almost
 /// nothing times out on a slow machine. So a frame that sends a large scene of
 /// private keys and samples it has to fit in half the slice.
-/// Only on Unix: elsewhere the slice counts wall-clock time, so the test would
-/// measure how busy the machine is.
-#[cfg(unix)]
+/// Only where the slice counts the thread's running time: elsewhere it counts
+/// wall-clock time, so the test would measure how busy the machine is.
+#[cfg(any(unix, all(windows, any(target_arch = "x86", target_arch = "x86_64"))))]
 #[test]
 fn host_work_for_a_large_private_scene_fits_in_half_a_frame_slice() {
     let bytes = point_sampling_component();
@@ -1957,17 +1957,16 @@ fn host_work_for_a_large_private_scene_fits_in_half_a_frame_slice() {
     assert!(is_valid_opaque_point_token(&out.logs[0].message));
 }
 
-#[cfg(unix)]
-fn thread_cpu_time() -> Duration {
-    let now = rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime);
-    Duration::try_from(now).expect("thread CPU time")
+#[cfg(any(unix, all(windows, any(target_arch = "x86", target_arch = "x86_64"))))]
+fn thread_running_time() -> Duration {
+    spatial_thread_time::thread_running_time().expect("thread running time")
 }
 
 /// A guest runs until the CPU time it was given is used up, and only a little
 /// past it. The watchdog's thread looks once per 1 ms epoch, and a busy machine
 /// may wake it late while the guest keeps running. Under 24 busy processes the
 /// guest ran at most 1.1 ms over; the ceiling allows three whole slices more.
-#[cfg(unix)]
+#[cfg(any(unix, all(windows, any(target_arch = "x86", target_arch = "x86_64"))))]
 #[test]
 fn spinning_guest_is_stopped_once_its_cpu_budget_is_spent() {
     let bytes = spinning_component();
@@ -1983,7 +1982,7 @@ fn spinning_guest_is_stopped_once_its_cpu_budget_is_spent() {
         .expect("instantiate");
 
     let budget = Duration::from_millis(spatial_viewer_sandbox::FRAME_EPOCH_MS);
-    let before = thread_cpu_time();
+    let before = thread_running_time();
     let err = instance
         .step_events(
             &[PluginEvent::FrameTick(0.05)],
@@ -1992,7 +1991,7 @@ fn spinning_guest_is_stopped_once_its_cpu_budget_is_spent() {
             budget,
         )
         .expect_err("a guest that never returns must be stopped");
-    let used = thread_cpu_time() - before;
+    let used = thread_running_time() - before;
 
     assert_eq!(err.0.kind, FaultKind::EpochTimeout);
     assert!(

@@ -2,6 +2,8 @@
 
 use std::time::{Duration, Instant};
 
+use spatial_thread_time::thread_running_time;
+
 /// A budget of time, charged only while this thread is running. On a busy
 /// machine the system may set it aside for longer than the whole budget, which
 /// is no fault of the guest's.
@@ -129,17 +131,6 @@ pub(crate) struct Paused {
     ran: Option<Duration>,
 }
 
-#[cfg(unix)]
-fn thread_running_time() -> Option<Duration> {
-    let time = rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime);
-    Duration::try_from(time).ok()
-}
-
-#[cfg(not(unix))]
-fn thread_running_time() -> Option<Duration> {
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -158,7 +149,7 @@ mod tests {
         assert!(slice.is_spent());
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, all(windows, any(target_arch = "x86", target_arch = "x86_64"))))]
     #[test]
     fn only_time_spent_running_counts() {
         let slice = Slice::start(Duration::from_millis(20));
