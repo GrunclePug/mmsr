@@ -318,6 +318,8 @@ struct FlyCamera {
 }
 
 const CAMERA_VELOCITY_RESPONSE_PER_SECOND: f32 = 6.5;
+/// The steepest the fly camera looks up or down, in radians.
+const MAX_CAMERA_PITCH: f32 = 1.48;
 const CAMERA_STOP_EPSILON: f32 = 0.0001;
 /// Raw mouse motion (device pixels) a held right button must accumulate
 /// before it counts as a look-drag; below this it is a plain right click and
@@ -796,7 +798,8 @@ fn main() -> Result<()> {
         .init_resource::<CatalogLoadTask>()
         .init_resource::<TrajectoryPaths>()
         .init_resource::<SessionHudState>()
-        .init_resource::<InitialPlayerPlacement>()
+        .insert_resource(InitialPlayerPlacement::with_pin(args.camera))
+        .insert_resource(scenery::SceneryTime(args.scenery_time))
         .init_resource::<FolderPickTask>()
         .init_resource::<LastPickedFolder>()
         .init_resource::<UiInputCapture>()
@@ -2991,7 +2994,7 @@ fn fly_camera_controls(
             camera.pitch -= motion.delta.y * camera.sensitivity;
             rotated = true;
         }
-        camera.pitch = camera.pitch.clamp(-1.48, 1.48);
+        camera.pitch = camera.pitch.clamp(-MAX_CAMERA_PITCH, MAX_CAMERA_PITCH);
         transform.rotation = fly_camera_rotation(camera.yaw, camera.pitch);
         if rotated {
             axis_gizmo.clear_selection();

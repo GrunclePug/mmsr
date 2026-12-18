@@ -19,13 +19,24 @@ mod terrain;
 mod view;
 pub(crate) use render::{shadows, RayLighting, Sun};
 
+use std::time::Duration;
+
 use bevy::prelude::*;
+use bevy::render::{
+    extract_resource::{ExtractResource, ExtractResourcePlugin},
+    Render, RenderApp, RenderSystems,
+};
 use spatial_viewer_ui::scenery::{SceneryRequest, ScenerySettings, SceneryStatus};
 
 use crate::{session_stream::report_session_viewport, ExplorerScene};
 use surface::{Basin, Ground, Waves};
 
 pub(crate) struct SceneryPlugin;
+
+/// The moment `--scenery-time` holds the scenery's animation at, so two
+/// captures of one scene match. `None` lets it run with the clock.
+#[derive(Resource, ExtractResource, Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct SceneryTime(pub Option<f32>);
 
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct SceneryUpdate;
@@ -37,11 +48,13 @@ impl Plugin for SceneryPlugin {
             .init_resource::<picture::Backdrop>()
             .init_resource::<Surface>()
             .init_resource::<Simulation>()
+            .init_resource::<SceneryTime>()
             .add_message::<SceneryRequest>()
             .add_plugins((
                 render::EnvironmentRenderer,
                 fire::FirePlugin,
                 petals::PetalsPlugin,
+                ExtractResourcePlugin::<SceneryTime>::default(),
             ))
             .add_systems(
                 Update,
@@ -57,7 +70,32 @@ impl Plugin for SceneryPlugin {
                     .in_set(SceneryUpdate)
                     .before(report_session_viewport),
             );
+        // The sky, fire and petal shaders animate on `globals.time`, which
+        // Bevy fills from the render world's `Time` in `PrepareResources`.
+        // Nothing else in the render world reads that `Time`.
+        if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
+            render_app.add_systems(
+                Render,
+                hold_shader_time
+                    .after(RenderSystems::ExtractCommands)
+                    .before(RenderSystems::Prepare),
+            );
+        }
     }
+}
+
+/// Replaces the extracted frame time with the held moment, standing still.
+fn hold_shader_time(held: Option<Res<SceneryTime>>, mut time: ResMut<Time>) {
+    if let Some(seconds) = held.and_then(|held| held.0) {
+        *time = held_time(seconds);
+    }
+}
+
+fn held_time(seconds: f32) -> Time {
+    let mut time = Time::default();
+    time.advance_to(Duration::from_secs_f32(seconds));
+    time.advance_by(Duration::ZERO);
+    time
 }
 
 #[derive(Resource, Default)]
@@ -88,4 +126,27 @@ fn prepare_surface(
         surface.ground = Some(Ground::new(basin, settings.water));
     }
     surface.waves.set_amplitude(settings.waves);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn held_scenery_time_replaces_the_shader_clock_and_stops_it() {
+        let mut app = App::new();
+        let mut time = Time::<()>::default();
+        time.advance_by(Duration::from_secs(3));
+        time.advance_by(Duration::from_millis(16));
+        app.insert_resource(time)
+            .add_systems(Update, hold_shader_time);
+        app.update();
+        assert_eq!(app.world().resource::<Time>().elapsed_secs(), 3.016);
+
+        app.insert_resource(SceneryTime(Some(1234.5)));
+        app.update();
+        let time = app.world().resource::<Time>();
+        assert_eq!(time.elapsed_secs_wrapped(), 1234.5);
+        assert_eq!(time.delta_secs(), 0.0);
+    }
 }

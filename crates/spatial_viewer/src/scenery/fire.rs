@@ -160,6 +160,7 @@ fn draw(
     mut commands: Commands,
     pictures: Pictures,
     time: Res<Time<Real>>,
+    held: Res<super::SceneryTime>,
     mut flames: Local<Flames>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<Flame>>,
@@ -188,7 +189,7 @@ fn draw(
         });
         commands.entity(entity).insert(sheet(pose, half));
         if lights < LIGHTS {
-            let t = time.elapsed_secs() + seed * 23.;
+            let t = held.0.unwrap_or_else(|| time.elapsed_secs()) + seed * 23.;
             let intensity = 1.0 + 0.14 * (t * 7.5).sin() + 0.13 * (t * 17.8).sin();
             commands.entity(entity).insert(PointLight {
                 color: Srgba::from_u8_array_no_alpha([255, 109, 37]).into(),

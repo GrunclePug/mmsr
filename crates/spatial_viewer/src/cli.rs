@@ -15,7 +15,9 @@ use spatial_viewer_ui::{
     MIN_TILE_CACHE_MIB, TONEMAPPING_NAMES,
 };
 
+use crate::catalog_load::CameraPin;
 use crate::media_decode::DEFAULT_MAX_VIDEO_FPS;
+use crate::MAX_CAMERA_PITCH;
 
 #[derive(Debug, Clone)]
 enum SceneChoice {
@@ -53,6 +55,11 @@ pub struct ViewerArgs {
     scenery: Option<SceneChoice>,
     gravity: Option<f32>,
     solari: bool,
+    /// Holds the scenery's animation (clouds, water, fire, petals) at this
+    /// many seconds, from `--scenery-time`, so captures repeat.
+    pub scenery_time: Option<f32>,
+    /// Where every view places the camera, from `--camera`.
+    pub camera: Option<CameraPin>,
     pub api: String,
     /// File holding the API's per-launch token, from `--api-token-file`.
     pub api_token_file: Option<std::path::PathBuf>,
@@ -181,6 +188,8 @@ impl ViewerArgs {
             scenery: None,
             gravity: None,
             solari: false,
+            scenery_time: None,
+            camera: None,
             api: "http://127.0.0.1:8765".to_owned(),
             api_token_file: None,
             api_token: None,
@@ -311,6 +320,17 @@ impl ViewerArgs {
                     parsed.gravity = Some(gravity);
                 }
                 "--solari" => parsed.solari = true,
+                "--scenery-time" => {
+                    let seconds: f32 = parse_value(&flag, args.next())?;
+                    // The shader clock wraps every hour, so later moments repeat.
+                    if !(0.0..3600.0).contains(&seconds) {
+                        bail!("--scenery-time must be at least 0 and under 3600 seconds");
+                    }
+                    parsed.scenery_time = Some(seconds);
+                }
+                "--camera" => {
+                    parsed.camera = Some(parse_camera(&required_value(&flag, args.next())?)?)
+                }
                 "--renderer" => parsed.renderer = parse_value(&flag, args.next())?,
                 "--splat-budget-mib" => {
                     let value: u32 = parse_value(&flag, args.next())?;
@@ -486,6 +506,40 @@ fn read_token_file(path: &std::path::Path, source: &str) -> Result<String> {
     Ok(token.to_owned())
 }
 
+/// A pose as `--camera` takes it: the position relative to the layout
+/// origin, then yaw and pitch in degrees.
+pub(crate) fn camera_argument(position: [f32; 3], yaw: f32, pitch: f32) -> String {
+    let [x, y, z] = position;
+    format!("{x},{y},{z},{},{}", yaw.to_degrees(), pitch.to_degrees())
+}
+
+/// `X,Y,Z,YAW,PITCH`: a position relative to the layout origin and look
+/// angles in degrees.
+fn parse_camera(raw: &str) -> Result<CameraPin> {
+    let usage = "--camera takes X,Y,Z,YAW,PITCH: a position and two angles in degrees";
+    let values = raw
+        .split(',')
+        .map(|part| part.trim().parse::<f32>())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| anyhow::anyhow!("{usage}: {error} in '{raw}'"))?;
+    let [x, y, z, yaw, pitch] = values[..] else {
+        bail!("{usage}; got {} values in '{raw}'", values.len());
+    };
+    if !values.iter().all(|value| value.is_finite()) {
+        bail!("{usage}; '{raw}' is not finite");
+    }
+    // Clamped like a look-drag, so a logged pose at the limit replays even
+    // when its degrees round past it.
+    let pitch = pitch
+        .to_radians()
+        .clamp(-MAX_CAMERA_PITCH, MAX_CAMERA_PITCH);
+    Ok(CameraPin {
+        position: [x, y, z],
+        yaw: yaw.to_radians(),
+        pitch,
+    })
+}
+
 fn required_value(flag: &str, value: Option<String>) -> Result<String> {
     value.with_context(|| format!("Missing value for {flag}"))
 }
@@ -557,6 +611,18 @@ SCENERY OPTIONS (also available in Pause -> Scenery):
     --gravity <VALUE>     Enable physics, -20 to 40 world units/s² (positive falls)
     --solari              Raytrace terrain on supported GPUs (solari or dlss build)
 
+CAPTURE OPTIONS (for repeatable screenshots):
+    --camera <X,Y,Z,YAW,PITCH>
+                          Place the camera here whenever a view finishes loading,
+                          instead of where it was left; flying during the load
+                          cancels it for that view. X,Y,Z are relative to the layout
+                          origin; YAW and PITCH are degrees, PITCH clamped to the fly
+                          camera's ±84.8. With Remember camera on, the log
+                          shows where the camera comes to rest in this form
+    --scenery-time <SECONDS>
+                          Hold clouds, water, fire and petals at this moment (at
+                          least 0, under 3600) instead of animating them
+
 EXPERIMENTAL OPTIONS (also toggleable live from Pause -> Experimental):
     --renderer <KIND>     billboards (default) or splats. `splats` renders from
                           precomputed .splat sidecars with stochastic gaussian point
@@ -627,6 +693,60 @@ mod tests {
             ["--scenery", "invalid"],
         ] {
             assert!(parse(&args).is_err());
+        }
+    }
+
+    #[test]
+    fn camera_takes_a_position_and_two_angles_in_degrees() {
+        let args = parse(&["--camera", "1, -2, 3.5,90,-30"]).unwrap();
+        let pin = args.camera.unwrap();
+        assert_eq!(pin.position, [1.0, -2.0, 3.5]);
+        assert!((pin.yaw - std::f32::consts::FRAC_PI_2).abs() < 1e-6);
+        assert!((pin.pitch + std::f32::consts::FRAC_PI_6).abs() < 1e-6);
+        assert_eq!(parse(&[]).unwrap().camera, None);
+        for bad in [
+            "1,2,3,4",
+            "1,2,3,4,5,6",
+            "1,2,x,4,5",
+            "1,2,inf,4,5",
+            "1,2,3,nan,5",
+            "",
+        ] {
+            assert!(parse(&["--camera", bad]).is_err(), "{bad}");
+        }
+        assert!(parse(&["--camera"]).is_err());
+        for (degrees, radians) in [(90.0, MAX_CAMERA_PITCH), (-84.8, -MAX_CAMERA_PITCH)] {
+            let pin = parse_camera(&format!("0,0,0,0,{degrees}")).unwrap();
+            assert_eq!(pin.pitch, radians);
+        }
+    }
+
+    #[test]
+    fn a_logged_pose_is_a_camera_argument_for_the_same_pose() {
+        for (position, yaw, pitch) in [
+            ([21.184984, -9.533243, 0.1], 1.2, -0.4),
+            ([0.0, 1.0, 2.0], -3.0, MAX_CAMERA_PITCH),
+        ] {
+            let pin = parse_camera(&camera_argument(position, yaw, pitch)).unwrap();
+            assert_eq!(pin.position, position);
+            assert!((pin.yaw - yaw).abs() < 1e-6);
+            assert!((pin.pitch - pitch).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn scenery_time_is_a_number_of_seconds() {
+        assert_eq!(parse(&[]).unwrap().scenery_time, None);
+        assert_eq!(
+            parse(&["--scenery-time", "12.5"]).unwrap().scenery_time,
+            Some(12.5)
+        );
+        assert_eq!(
+            parse(&["--scenery-time", "0"]).unwrap().scenery_time,
+            Some(0.0)
+        );
+        for bad in ["-1", "nan", "inf", "3600", "1e38", "soon"] {
+            assert!(parse(&["--scenery-time", bad]).is_err(), "{bad}");
         }
     }
 

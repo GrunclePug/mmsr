@@ -170,6 +170,9 @@ pub(super) struct Waves {
     pub rings: [Vec4; MAX_RIPPLES],
     next: usize,
     pub time: f32,
+    /// The moment the swell stands still at, from `--scenery-time`. Kept
+    /// here because the solver advances the waves without access to it.
+    held: Option<f32>,
 }
 
 impl Waves {
@@ -181,8 +184,17 @@ impl Waves {
         ];
     }
 
+    /// Holds the swell at `at` seconds, or lets it run again with `None`.
+    /// Ripples still spread and fade.
+    pub fn hold(&mut self, at: Option<f32>) {
+        self.held = at;
+        if let Some(at) = at {
+            self.time = at;
+        }
+    }
+
     pub fn advance(&mut self, dt: f32) {
-        self.time += dt;
+        self.time = self.held.unwrap_or(self.time + dt);
         for ring in self.rings.iter_mut().filter(|ring| ring.w != 0.0) {
             ring.z += dt;
             if ring.z >= 4.0 {
@@ -233,6 +245,25 @@ mod tests {
             Ground::new(basin, false).height(basin.center.xz()),
             basin.center.y
         );
+    }
+
+    #[test]
+    fn a_held_swell_stands_still_while_ripples_still_spread() {
+        let mut waves = Waves::default();
+        waves.set_amplitude(1.0);
+        waves.advance(2.0);
+        waves.hold(Some(7.5));
+        let still = waves.height(Vec2::new(0.4, -1.3));
+        // Far enough that it adds nothing where the swell is measured.
+        waves.ripple(Vec2::splat(50.0), 0.3);
+        waves.advance(1.0);
+        waves.advance(0.5);
+        assert_eq!(waves.time, 7.5);
+        assert_eq!(waves.rings[0].z, 1.5);
+        assert_eq!(waves.height(Vec2::new(0.4, -1.3)), still);
+        waves.hold(None);
+        waves.advance(0.5);
+        assert_eq!(waves.time, 8.0);
     }
 
     #[test]

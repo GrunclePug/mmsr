@@ -328,19 +328,54 @@ pub(crate) struct InitialPlayerPlacement {
     /// The exact camera state written by the most recent automatic placement,
     /// cleared once the camera moves or its speed changes.
     pub placed: Option<PlacedCamera>,
+    /// The pose from `--camera`, placed in every view instead of a remembered
+    /// or initial one.
+    pin: Option<CameraPin>,
+    /// The pin while the view being loaded is yet to be placed there.
+    pending_pin: Option<CameraPin>,
+}
+
+/// A camera pose given on the command line: the position relative to the
+/// layout origin, like `SavedCamera`, and the look angles in radians.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct CameraPin {
+    pub position: [f32; 3],
+    pub yaw: f32,
+    pub pitch: f32,
 }
 
 impl InitialPlayerPlacement {
+    /// Places every view the camera enters at `pin`, when there is one.
+    pub(crate) fn with_pin(pin: Option<CameraPin>) -> Self {
+        Self {
+            pin,
+            pending_pin: pin,
+            ..Self::default()
+        }
+    }
+
     /// The camera stands where the current view put it: no load is still
     /// to place it.
     pub(crate) fn settled(&self) -> bool {
-        self.positioned && self.remembered.is_none()
+        self.positioned && self.remembered.is_none() && self.pending_pin.is_none()
     }
 
     pub(crate) fn reset(&mut self, remembered: Option<SavedCamera>) {
         self.positioned = false;
         self.remembered = remembered;
         self.placed = None;
+        self.pending_pin = self.pin;
+    }
+
+    /// Entering a view without starting over: the camera is placed again only
+    /// where this view has a pose to restore, its remembered one or the pin.
+    pub(crate) fn restore(&mut self, remembered: Option<SavedCamera>) {
+        if remembered.is_some() || self.pin.is_some() {
+            self.positioned = false;
+            self.placed = None;
+        }
+        self.remembered = remembered;
+        self.pending_pin = self.pin;
     }
 
     pub(crate) fn record_placed(
@@ -374,8 +409,16 @@ impl InitialPlayerPlacement {
             })
         {
             self.remembered = None;
+            if self.pending_pin.take().is_some() {
+                warn!("The camera moved while the view loaded, so --camera was not applied to it");
+            }
         }
         if complete {
+            if let Some(pin) = self.pending_pin.take() {
+                self.remembered = None;
+                self.positioned = true;
+                return Some(PlayerPlacement::Pinned(pin));
+            }
             if let Some(saved) = self.remembered.take() {
                 self.positioned = true;
                 return Some(PlayerPlacement::Remembered(saved));
@@ -417,6 +460,8 @@ pub(crate) enum PlayerPlacement {
     Initial,
     /// Where it was left in this view.
     Remembered(SavedCamera),
+    /// Where `--camera` puts it, at the view's own speed.
+    Pinned(CameraPin),
 }
 
 /// Receiver for the native folder picker dialog running on a background
@@ -1035,14 +1080,11 @@ pub(crate) fn handle_start_menu_requests(
         scene.folders.origin,
     );
     // Back where the camera was left in this view, once its layout arrives.
-    let remembered = arrangements
-        .current_camera()
-        .filter(|_| view_settings.remember_camera);
-    if remembered.is_some() {
-        initial_player_placement.positioned = false;
-        initial_player_placement.placed = None;
-    }
-    initial_player_placement.remembered = remembered;
+    initial_player_placement.restore(
+        arrangements
+            .current_camera()
+            .filter(|_| view_settings.remember_camera),
+    );
     let input = folder_view.layout_input(
         scene.billboard_world_size,
         &FolderScene::default(),
@@ -1765,7 +1807,9 @@ pub(crate) fn place_player(
     placement: PlayerPlacement,
 ) -> Option<PlacedCamera> {
     match placement {
-        PlayerPlacement::Initial => navigation.base_speed = scene.camera_speed,
+        PlayerPlacement::Initial | PlayerPlacement::Pinned(_) => {
+            navigation.base_speed = scene.camera_speed;
+        }
         PlayerPlacement::Remembered(camera) => navigation.set_base_speed(camera.base_speed),
     }
     navigation.retarget_reference_distance(scene.navigation_reference_distance);
@@ -1783,12 +1827,22 @@ pub(crate) fn place_player(
                 );
             }
         }
-        PlayerPlacement::Remembered(saved) => place_camera_at_pose(
+        PlayerPlacement::Remembered(SavedCamera {
+            position,
+            yaw,
+            pitch,
+            ..
+        })
+        | PlayerPlacement::Pinned(CameraPin {
+            position,
+            yaw,
+            pitch,
+        }) => place_camera_at_pose(
             &mut transform,
             &mut camera,
-            scene.folders.origin + Vec3::from_array(saved.position),
-            saved.yaw,
-            saved.pitch,
+            scene.folders.origin + Vec3::from_array(position),
+            yaw,
+            pitch,
         ),
     }
     Some(PlacedCamera {
@@ -2221,6 +2275,118 @@ pub(crate) mod tests {
         assert_eq!(app.world().resource::<NavigationSettings>().base_speed, 9.0);
         let placement = app.world().resource::<InitialPlayerPlacement>();
         assert!(placement.settled());
+    }
+
+    const PIN: CameraPin = CameraPin {
+        position: [1.0, 2.0, 3.0],
+        yaw: 0.5,
+        pitch: -0.2,
+    };
+
+    #[test]
+    fn a_pinned_camera_beats_a_remembered_one_and_keeps_the_views_speed() {
+        let (mut app, camera, sender) = catalog_app();
+        let mut placement = InitialPlayerPlacement::with_pin(Some(PIN));
+        placement.remembered = Some(SavedCamera {
+            position: [3.0, -2.0, 40.0],
+            yaw: 0.7,
+            pitch: -0.3,
+            base_speed: 9.0,
+        });
+        app.insert_resource(placement);
+        let input = FolderViewState::default().layout_input(
+            test_scene().billboard_world_size,
+            &FolderScene::default(),
+            &ManualArrangement::default(),
+        );
+        assert!(prepare_loaded_catalog(
+            &sender,
+            &mut HashMap::new(),
+            test_snapshot(&[(0, [100.0, 20.0, 30.0])], true),
+            &input,
+        ));
+        app.update();
+        let scene = app.world().resource::<ExplorerScene>();
+        let transform = app.world().get::<Transform>(camera).unwrap();
+        assert!(
+            transform
+                .translation
+                .distance(scene.folders.origin + Vec3::new(1.0, 2.0, 3.0))
+                < 1e-4
+        );
+        let fly_camera = app.world().get::<FlyCamera>(camera).unwrap();
+        assert_eq!((fly_camera.yaw, fly_camera.pitch), (0.5, -0.2));
+        assert_eq!(
+            app.world().resource::<NavigationSettings>().base_speed,
+            scene.camera_speed
+        );
+        assert!(app.world().resource::<InitialPlayerPlacement>().settled());
+    }
+
+    #[test]
+    fn every_view_is_placed_at_the_pin_once_it_has_loaded() {
+        let mut placement = InitialPlayerPlacement::with_pin(Some(PIN));
+        // The first images stay in view until the load completes.
+        assert_eq!(
+            placement.for_projection(true, false, None, 1.0),
+            Some(PlayerPlacement::Initial)
+        );
+        assert!(!placement.settled());
+        assert_eq!(
+            placement.for_projection(true, true, None, 1.0),
+            Some(PlayerPlacement::Pinned(PIN))
+        );
+        assert!(placement.settled());
+        assert_eq!(placement.for_projection(true, true, None, 1.0), None);
+
+        // Another layout, even one with nothing to remember.
+        placement.reset(None);
+        assert_eq!(
+            placement.for_projection(true, true, None, 1.0),
+            Some(PlayerPlacement::Pinned(PIN))
+        );
+        // Reloading the same view.
+        placement.restore(None);
+        assert!(!placement.settled());
+        assert_eq!(
+            placement.for_projection(true, true, None, 1.0),
+            Some(PlayerPlacement::Pinned(PIN))
+        );
+
+        // Without a pin, a reload with nothing remembered leaves the camera.
+        let mut unpinned = InitialPlayerPlacement::default();
+        unpinned.for_projection(true, true, None, 1.0);
+        unpinned.restore(None);
+        assert!(unpinned.settled());
+        assert_eq!(unpinned.for_projection(true, true, None, 1.0), None);
+    }
+
+    #[test]
+    fn flying_off_before_the_view_loads_cancels_the_pin_for_that_view() {
+        let mut placement = InitialPlayerPlacement::with_pin(Some(PIN));
+        assert_eq!(
+            placement.for_projection(true, false, None, 1.0),
+            Some(PlayerPlacement::Initial)
+        );
+        placement.record_placed(Vec3::ZERO, 0.0, 0.0, 1.0);
+        let moved = Transform::from_xyz(5.0, 0.0, 0.0);
+        let camera = FlyCamera {
+            yaw: 0.0,
+            pitch: 0.0,
+            sensitivity: 0.0025,
+            velocity: Vec3::ZERO,
+            velocity_response: CAMERA_VELOCITY_RESPONSE_PER_SECOND,
+        };
+        assert_eq!(
+            placement.for_projection(true, true, Some((&moved, &camera)), 1.0),
+            None
+        );
+        assert!(placement.settled());
+        placement.reset(None);
+        assert_eq!(
+            placement.for_projection(true, true, None, 1.0),
+            Some(PlayerPlacement::Pinned(PIN))
+        );
     }
 
     #[test]

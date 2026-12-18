@@ -732,7 +732,9 @@ pub(super) fn simulate(
     mut status: ResMut<SceneryStatus>,
     mut requests: MessageReader<SceneryRequest>,
     time: Res<Time<Real>>,
+    held: Res<super::SceneryTime>,
 ) {
+    surface.waves.hold(held.0);
     let sim = &mut *simulation;
     for request in requests.read() {
         if let SceneryRequest::Tool(tool) = request {
@@ -915,6 +917,7 @@ mod tests {
             .init_resource::<BillboardFacingSettings>()
             .init_resource::<SelectionState>()
             .init_resource::<Simulation>()
+            .init_resource::<super::super::SceneryTime>()
             .init_resource::<Surface>()
             .init_resource::<SceneryStatus>()
             .init_resource::<ImageMorph>()
@@ -1072,6 +1075,18 @@ mod tests {
             world.resource::<ExplorerScene>().image_points[0].position,
             anchor
         );
+    }
+
+    #[test]
+    fn held_scenery_time_stills_the_swell_the_pictures_float_on() {
+        let mut app = floating_scene(Vec3::ZERO);
+        app.update();
+        assert!(app.world().resource::<Surface>().waves.time > 0.0);
+        app.insert_resource(super::super::SceneryTime(Some(12.0)));
+        for _ in 0..5 {
+            app.update();
+            assert_eq!(app.world().resource::<Surface>().waves.time, 12.0);
+        }
     }
 
     #[test]
