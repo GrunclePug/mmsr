@@ -28,7 +28,9 @@ use bevy::camera::{ClearColorConfig, ImageRenderTarget, RenderTarget, RenderTarg
 use bevy::ecs::system::SystemParam;
 use bevy::image::ImageSampler;
 use bevy::prelude::*;
+use bevy::render::extract_component::ExtractComponent;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat, TextureUsages};
+use bevy::render::renderer::RenderDevice;
 use bevy::ui::UiSystems;
 use bevy::window::{CursorOptions, PrimaryWindow, SystemCursorIcon};
 use spatial_viewer_ui::discovery_panel::Panel;
@@ -45,6 +47,9 @@ use spatial_viewer_ui::{
 };
 
 use crate::base_atlas::{combine_billboard_hit, BaseBillboardAtlas};
+use crate::discover_surface_mips::{
+    DiscoverSurfaceMipTargets, DiscoverSurfaceMipsPlugin, DISCOVER_SURFACE_FORMAT,
+};
 use crate::fit_view::{billboard_view_corners, focused_billboard_pose};
 use crate::folders::face_camera;
 use crate::image_loading::{content_half_extents, MediaBillboard};
@@ -56,6 +61,9 @@ use crate::manual_spacing::{
     cursor_world_ray_at, handle_selection_and_drag, nearest_billboard_hit, nearest_picture_hit,
     Placeable, PlaceableMoved, SelectionState, TranslateGizmo,
 };
+use crate::media_decode::{
+    billboard_trilinear_sampler, hero_mip_level_count, BillboardTextureEncoding,
+};
 use crate::point_cloud::ViewBounds;
 use crate::video_controls::{ray_plane_hit, ray_rect_hit};
 use crate::video_strip::{nearest_strip_hit, VideoStripHitQuery};
@@ -65,6 +73,20 @@ use crate::{ExplorerScene, FlyCamera, RightDragCursorState, BILLBOARD_WORLD_SIZE
 /// Logical size of the offscreen Discover UI texture (16:9, matching the
 /// billboard's content aspect).
 pub(crate) const DISCOVER_UI_LOGICAL_SIZE: UVec2 = UVec2::new(1600, 900);
+/// Supersampling scale for the offscreen Discover UI render target when the
+/// GPU supports a `3200x1800` texture, giving review tiles and text 2x texel
+/// density up close and clean linear-light mipmaps at viewing distance.
+pub(crate) const DISCOVER_UI_SCALE_FACTOR: f32 = 2.0;
+
+pub(crate) fn discover_ui_scale_factor(max_texture_dim: u32) -> f32 {
+    let required =
+        (DISCOVER_UI_LOGICAL_SIZE.max_element() as f32 * DISCOVER_UI_SCALE_FACTOR).ceil() as u32;
+    if max_texture_dim >= required {
+        DISCOVER_UI_SCALE_FACTOR
+    } else {
+        1.0
+    }
+}
 /// World scale of the gallery billboard's width relative to `BILLBOARD_WORLD_SIZE`.
 const GALLERY_SCALE: f32 = 1.75;
 /// How far in front of the camera the gallery billboard is first placed.
@@ -112,6 +134,7 @@ pub(crate) struct DiscoverWorldPlugin;
 impl Plugin for DiscoverWorldPlugin {
     fn build(&self, app: &mut App) {
         app.add_message::<PlaceableMoved>()
+            .add_plugins(DiscoverSurfaceMipsPlugin)
             .init_resource::<DiscoverWorldAssets>()
             .init_resource::<DiscoverGalleryBarHover>()
             .init_resource::<DiscoverCardReturnHover>()
@@ -184,7 +207,7 @@ struct DiscoverReturnTipRoot;
 struct DiscoverReturnTipText;
 
 /// The offscreen UI camera that renders the Discover panel into its texture.
-#[derive(Component)]
+#[derive(Component, Clone, Copy, Default, ExtractComponent)]
 pub(crate) struct DiscoverUiCamera;
 
 /// Root of the offscreen UI tree that carries Discover and its floating UI.
@@ -242,12 +265,16 @@ struct DiscoverWorldCard {
     digest: String,
     material: Handle<StandardMaterial>,
     tile_rect: Rect,
-    bucket: u32,
     half_extents: Vec2,
     world_size: f32,
     /// Full un-minimized uniform scale restored if the user lifts the card out
     /// of an in-progress Minimize animation.
     rest_scale: f32,
+    has_original: bool,
+    requested_hq_fallback: bool,
+    /// Longest edge of the texture currently bound to `material` so cache
+    /// eviction of a high-res thumbnail never lets a smaller bucket downgrade it.
+    displayed_side: u32,
 }
 
 /// In-progress Minimize animation for one world card.
@@ -385,37 +412,76 @@ fn setup_discover_ui_surface(
     mut in_world: ResMut<DiscoverInWorld>,
     mut assets: ResMut<DiscoverWorldAssets>,
     view_settings: Option<Res<ViewSettings>>,
+    mut mip_targets: ResMut<DiscoverSurfaceMipTargets>,
+    render_device: Option<Res<RenderDevice>>,
+    encoding: Option<Res<BillboardTextureEncoding>>,
     gallery: Option<Res<crate::ui_gallery::UiGalleryRun>>,
     theme: Res<HudTheme>,
 ) {
     let size = DISCOVER_UI_LOGICAL_SIZE;
-    let mut image = Image::new_fill(
-        Extent3d {
-            width: size.x,
-            height: size.y,
-            depth_or_array_layers: 1,
-        },
+    let max_texture_dim = render_device
+        .as_deref()
+        .map(|device| device.limits().max_texture_dimension_2d)
+        .or_else(|| encoding.as_deref().map(|enc| enc.max_texture_side))
+        .unwrap_or(0);
+    let scale_factor = discover_ui_scale_factor(max_texture_dim);
+    let physical_size = (size.as_vec2() * scale_factor)
+        .round()
+        .as_uvec2()
+        .max(UVec2::ONE);
+    let extent = Extent3d {
+        width: physical_size.x,
+        height: physical_size.y,
+        depth_or_array_layers: 1,
+    };
+
+    // Bevy's `RenderTarget::Image` binds the default texture view, which
+    // requires a single mip level. Render UI into `rt_texture` (1 mip), then
+    // `DiscoverSurfaceMipNode` copies mip 0 into `display_texture` and builds
+    // hardware linear-light mipmaps for trilinear + anisotropic 3D sampling.
+    let mut rt_image = Image::new_uninit(
+        extent,
         TextureDimension::D2,
-        &[0, 0, 0, 255],
-        TextureFormat::Bgra8UnormSrgb,
+        DISCOVER_SURFACE_FORMAT,
         RenderAssetUsages::default(),
     );
-    image.texture_descriptor.usage =
+    rt_image.texture_descriptor.usage = TextureUsages::TEXTURE_BINDING
+        | TextureUsages::COPY_SRC
+        | TextureUsages::COPY_DST
+        | TextureUsages::RENDER_ATTACHMENT;
+    let rt_texture = images.add(rt_image);
+
+    let mut display_image = Image::new_uninit(
+        extent,
+        TextureDimension::D2,
+        DISCOVER_SURFACE_FORMAT,
+        RenderAssetUsages::default(),
+    );
+    display_image.texture_descriptor.mip_level_count =
+        hero_mip_level_count(physical_size.x, physical_size.y);
+    display_image.texture_descriptor.usage =
         TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST | TextureUsages::RENDER_ATTACHMENT;
-    let texture = images.add(image);
+    display_image.sampler = billboard_trilinear_sampler();
+    let display_texture = images.add(display_image);
+
+    mip_targets.source = Some(rt_texture.id());
+    mip_targets.display = Some(display_texture.id());
+
     let clear = ui_color(theme.void.background.bottom);
     let camera = commands
         .spawn((
             Camera2d,
             Camera {
-                order: 4,
+                // Render before the main 3D scene (`order: 0`) so the gallery
+                // billboard samples this frame's freshly mipmapped UI surface.
+                order: -4,
                 is_active: false,
                 clear_color: ClearColorConfig::Custom(clear),
                 ..default()
             },
             RenderTarget::Image(ImageRenderTarget {
-                handle: texture.clone(),
-                scale_factor: 1.0,
+                handle: rt_texture,
+                scale_factor,
             }),
             DiscoverUiCamera,
             Name::new("discover UI camera"),
@@ -439,7 +505,7 @@ fn setup_discover_ui_surface(
     let badge_disc = images.add(badge_mask_texture(None, 0.94));
     let badge_ring = images.add(badge_mask_texture(Some(0.86), 0.96));
     assets.quad = Some(meshes.add(Rectangle::new(1.0, 1.0)));
-    assets.ui_material = Some(materials.add(ui_material(texture.clone())));
+    assets.ui_material = Some(materials.add(ui_material(display_texture.clone())));
     assets.bar_material =
         Some(materials.add(bar_material(ui_color(theme.ink.secondary.with_alpha(1.0)))));
     assets.bar_hovered_material =
@@ -467,9 +533,10 @@ fn setup_discover_ui_surface(
         });
     in_world.enabled = gallery.is_none() && mode.is_in_world();
     in_world.camera = Some(camera);
-    in_world.image = Some(texture);
+    in_world.image = Some(display_texture);
     in_world.root = Some(root);
     in_world.size = size;
+    in_world.scale_factor = scale_factor;
 }
 
 /// Syncs [`DiscoverInWorld::enabled`] with [`ViewSettings::discover_ui_mode`]
@@ -617,25 +684,26 @@ fn sync_discover_ui_surface(
         if camera.is_active != active {
             camera.is_active = active;
         }
-        let size = in_world.size;
-        if camera
-            .computed
-            .target_info
-            .as_ref()
-            .is_none_or(|info| info.physical_size != size || (info.scale_factor - 1.0).abs() > 1e-4)
-        {
+        let scale_factor = in_world.effective_scale_factor();
+        let physical_size = (in_world.size.as_vec2() * scale_factor)
+            .round()
+            .as_uvec2()
+            .max(UVec2::ONE);
+        if camera.computed.target_info.as_ref().is_none_or(|info| {
+            info.physical_size != physical_size || (info.scale_factor - scale_factor).abs() > 1e-4
+        }) {
             camera.computed.target_info = Some(RenderTargetInfo {
-                physical_size: size,
-                scale_factor: 1.0,
+                physical_size,
+                scale_factor,
             });
         }
         if camera
             .viewport
             .as_ref()
-            .is_none_or(|viewport| viewport.physical_size != size)
+            .is_none_or(|viewport| viewport.physical_size != physical_size)
         {
             camera.viewport = Some(Viewport {
-                physical_size: size,
+                physical_size,
                 ..default()
             });
         }
@@ -893,18 +961,39 @@ fn style_discover_chrome(
     );
 }
 
-fn thumbnail_for(bank: &PreviewTextureBank, digest: &str, bucket: u32) -> Option<Handle<Image>> {
-    bank.originals
-        .get(digest)
-        .cloned()
-        .or_else(|| bank.thumbnails.get(&(digest.to_owned(), bucket)).cloned())
-        .or_else(|| {
-            bank.thumbnails
-                .iter()
-                .filter(|((item, _), _)| item == digest)
-                .max_by_key(|((_, side), _)| *side)
-                .map(|(_, handle)| handle.clone())
-        })
+fn request_world_card_media(
+    panel: &mut Panel,
+    bank: &PreviewTextureBank,
+    digest: &str,
+    bucket: u32,
+) {
+    let is_video = panel
+        .review
+        .items
+        .iter()
+        .any(|item| item.digest == digest && spatial_api::review_item_is_video(item));
+    if is_video {
+        let wanted = spatial_api::MAX_THUMBNAIL_SIDE;
+        if !bank.has_at_least(digest, wanted) {
+            panel.push_action(spatial_viewer_ui::DiscoveryUiAction::RequestThumbnails {
+                requests: vec![(digest.to_owned(), wanted)],
+            });
+        }
+        return;
+    }
+    if !bank.originals.contains_key(digest) {
+        panel.push_action(spatial_viewer_ui::DiscoveryUiAction::RequestOriginal {
+            digest: digest.to_owned(),
+        });
+        // Keep a crisp preview visible immediately while the full-resolution
+        // original decodes, without refetching if a good thumbnail is cached.
+        let fast_bucket = bucket.clamp(512, spatial_api::MAX_THUMBNAIL_SIDE);
+        if !bank.has_at_least(digest, fast_bucket) {
+            panel.push_action(spatial_viewer_ui::DiscoveryUiAction::RequestThumbnails {
+                requests: vec![(digest.to_owned(), fast_bucket)],
+            });
+        }
+    }
 }
 
 /// Pose of a tile slot on the gallery surface, in world space.
@@ -1538,14 +1627,21 @@ fn spawn_card(
     assets: &DiscoverWorldAssets,
     bank: &PreviewTextureBank,
     digest: &str,
-    bucket: u32,
     tile_rect: Rect,
     half_extents: Vec2,
     world_size: f32,
     pose: Transform,
     initial_arrow_angle: f32,
 ) {
-    let texture = thumbnail_for(bank, digest, bucket);
+    let (texture, has_original) = match bank.best_available_for(digest) {
+        Some((handle, is_original)) => (Some(handle), is_original),
+        None => (None, false),
+    };
+    let displayed_side = texture
+        .as_ref()
+        .and_then(|handle| bank.image_sizes.get(&handle.id()))
+        .map(|size| size.max_element())
+        .unwrap_or(0);
     let material = materials.add(card_material(texture));
     let bounds = Rect::from_center_size(Vec2::ZERO, half_extents * 2.0);
     let root = commands
@@ -1561,10 +1657,12 @@ fn spawn_card(
                 digest: digest.to_owned(),
                 material: material.clone(),
                 tile_rect,
-                bucket,
                 half_extents,
                 world_size,
                 rest_scale: pose.scale.x,
+                has_original,
+                requested_hq_fallback: false,
+                displayed_side,
             },
             Name::new(format!("discover card {digest}")),
         ))
@@ -1755,26 +1853,19 @@ fn drain_world_commands(
                 bucket,
             } => {
                 panel.world_cards.insert(digest.clone());
-                panel.push_action(spatial_viewer_ui::DiscoveryUiAction::RequestThumbnails {
-                    requests: vec![(digest.clone(), bucket)],
-                });
-                if !panel
-                    .review
-                    .items
-                    .iter()
-                    .any(|item| item.digest == digest && spatial_api::review_item_is_video(item))
-                {
-                    panel.push_action(spatial_viewer_ui::DiscoveryUiAction::RequestOriginal {
-                        digest: digest.clone(),
-                    });
-                }
+                request_world_card_media(&mut panel, &bank, &digest, bucket);
                 let source_size = panel
                     .review
                     .items
                     .iter()
                     .find(|item| item.digest == digest)
                     .filter(|item| item.width > 0 && item.height > 0)
-                    .map(|item| UVec2::new(item.width, item.height));
+                    .map(|item| UVec2::new(item.width, item.height))
+                    .or_else(|| {
+                        bank.best_available_for(&digest)
+                            .and_then(|(handle, _)| bank.image_sizes.get(&handle.id()).copied())
+                            .filter(|size| size.x > 0 && size.y > 0)
+                    });
                 let half_extents = content_half_extents(source_size, world_size);
                 let mut obstacles = gallery_quads.clone();
                 obstacles.extend(
@@ -1807,10 +1898,12 @@ fn drain_world_commands(
                         digest: digest.clone(),
                         material: card.material.clone(),
                         tile_rect,
-                        bucket,
                         half_extents: card.half_extents,
                         world_size: card.world_size,
                         rest_scale: pose.scale.x,
+                        has_original: card.has_original,
+                        requested_hq_fallback: card.requested_hq_fallback,
+                        displayed_side: card.displayed_side,
                     });
                 } else {
                     spawn_card(
@@ -1819,7 +1912,6 @@ fn drain_world_commands(
                         &assets,
                         &bank,
                         &digest,
-                        bucket,
                         tile_rect,
                         half_extents,
                         world_size,
@@ -1927,20 +2019,67 @@ fn orient_card_return_arrows(
 
 fn sync_card_textures(
     bank: Res<PreviewTextureBank>,
+    mut panel: ResMut<Panel>,
     mut materials: ResMut<Assets<StandardMaterial>>,
-    cards: Query<&DiscoverWorldCard>,
+    mut cards: Query<&mut DiscoverWorldCard>,
 ) {
-    for card in &cards {
-        let Some(handle) = thumbnail_for(&bank, &card.digest, card.bucket) else {
+    for mut card in &mut cards {
+        if !card.has_original
+            && !card.requested_hq_fallback
+            && matches!(
+                bank.original_status.get(&card.digest),
+                Some(
+                    spatial_viewer_ui::OriginalLoadStatus::TooLarge(_)
+                        | spatial_viewer_ui::OriginalLoadStatus::BudgetFull(_)
+                        | spatial_viewer_ui::OriginalLoadStatus::Unavailable(_)
+                        | spatial_viewer_ui::OriginalLoadStatus::Failed(_)
+                )
+            )
+        {
+            card.requested_hq_fallback = true;
+            let fallback = spatial_api::MAX_THUMBNAIL_SIDE;
+            if !bank.has_at_least(&card.digest, fallback) {
+                panel.push_action(spatial_viewer_ui::DiscoveryUiAction::RequestThumbnails {
+                    requests: vec![(card.digest.clone(), fallback)],
+                });
+            }
+        }
+
+        let Some((handle, is_original)) = bank.best_available_for(&card.digest) else {
             continue;
         };
-        if materials
+        // Never downgrade a world card that already holds its full-resolution
+        // original texture if the preview bank later drops the digest.
+        if card.has_original && !is_original {
+            continue;
+        }
+        if is_original {
+            card.has_original = true;
+        }
+
+        let current_texture = materials
             .get(&card.material)
-            .is_some_and(|mat| mat.base_color_texture.as_ref() != Some(&handle))
-        {
+            .and_then(|mat| mat.base_color_texture.as_ref());
+        let current_side = card.displayed_side.max(
+            current_texture
+                .and_then(|tex| bank.image_sizes.get(&tex.id()))
+                .map_or(0, |size| size.max_element()),
+        );
+        let candidate_side = bank
+            .image_sizes
+            .get(&handle.id())
+            .map_or(0, |size| size.max_element());
+        if !is_original && current_side > 0 && candidate_side > 0 && candidate_side < current_side {
+            continue;
+        }
+
+        if current_texture != Some(&handle) {
             if let Some(material) = materials.get_mut(&card.material) {
-                material.base_color_texture = Some(handle);
+                material.base_color_texture = Some(handle.clone());
             }
+        }
+        if candidate_side > card.displayed_side {
+            card.displayed_side = candidate_side;
         }
     }
 }
@@ -3412,10 +3551,12 @@ mod tests {
                     digest: "dig-icon".into(),
                     material: Handle::default(),
                     tile_rect,
-                    bucket: 256,
                     half_extents: card_half,
                     world_size: BILLBOARD_WORLD_SIZE,
                     rest_scale: 1.0,
+                    has_original: false,
+                    requested_hq_fallback: false,
+                    displayed_side: 0,
                 },
                 Placeable {
                     bounds: card_bounds,
@@ -3893,10 +4034,12 @@ mod tests {
                     digest: "moved-card".into(),
                     material,
                     tile_rect,
-                    bucket: 512,
                     half_extents: content_half_extents(None, BILLBOARD_WORLD_SIZE),
                     world_size: BILLBOARD_WORLD_SIZE,
                     rest_scale: 1.0,
+                    has_original: false,
+                    requested_hq_fallback: false,
+                    displayed_side: 0,
                 },
                 DiscoverCardMinimize {
                     elapsed: 0.0,
@@ -4860,10 +5003,12 @@ mod tests {
                 digest: "card-1".to_owned(),
                 material: Handle::default(),
                 tile_rect: Rect::from_corners(Vec2::ZERO, Vec2::splat(100.0)),
-                bucket: 0,
                 half_extents,
                 world_size,
                 rest_scale: 1.0,
+                has_original: false,
+                requested_hq_fallback: false,
+                displayed_side: 0,
             },
         ));
 
@@ -4924,5 +5069,318 @@ mod tests {
                 .pointer_over_ui,
             "clicking the card return icon claims pointer_over_ui so selection drag stands down"
         );
+    }
+
+    #[test]
+    fn expand_requests_original_for_images_and_max_thumbnail_for_videos() {
+        let mut app = lifecycle_app();
+        app.world_mut().resource_mut::<Panel>().review.items = vec![
+            spatial_api::ReviewItem {
+                digest: "img-expand".into(),
+                source_url: "https://example.invalid/photo.jpg".into(),
+                plugin_id: "test".into(),
+                width: 2400,
+                height: 1600,
+                format: "jpeg".into(),
+                bytes: 500_000,
+                staged_seq: 1,
+                score: None,
+                dhash: None,
+                perceptual_duplicate: false,
+                media_type: "image".into(),
+            },
+            spatial_api::ReviewItem {
+                digest: "vid-expand".into(),
+                source_url: "https://example.invalid/clip.mp4".into(),
+                plugin_id: "test".into(),
+                width: 1920,
+                height: 1080,
+                format: "mp4".into(),
+                bytes: 2_000_000,
+                staged_seq: 2,
+                score: None,
+                dhash: None,
+                perceptual_duplicate: false,
+                media_type: "video".into(),
+            },
+        ];
+        app.update();
+        let tile_rect = Rect::from_center_size(Vec2::new(400.0, 225.0), Vec2::splat(176.0));
+        {
+            let mut panel = app.world_mut().resource_mut::<Panel>();
+            panel
+                .world_commands
+                .push_back(DiscoverWorldCommand::SpawnBillboard {
+                    digest: "img-expand".into(),
+                    tile_rect,
+                    bucket: 256,
+                });
+            panel
+                .world_commands
+                .push_back(DiscoverWorldCommand::SpawnBillboard {
+                    digest: "vid-expand".into(),
+                    tile_rect,
+                    bucket: 256,
+                });
+        }
+        app.update();
+
+        let actions = app.world_mut().resource_mut::<Panel>().drain_actions();
+        assert!(
+            actions.iter().any(|action| matches!(
+                action,
+                spatial_viewer_ui::DiscoveryUiAction::RequestOriginal { digest } if digest == "img-expand"
+            )),
+            "expanding an image tile must request its full-resolution original: {actions:?}"
+        );
+        assert!(
+            actions.iter().any(|action| matches!(
+                action,
+                spatial_viewer_ui::DiscoveryUiAction::RequestThumbnails { requests }
+                    if requests.iter().any(|(d, side)| d == "vid-expand" && *side == spatial_api::MAX_THUMBNAIL_SIDE)
+            )),
+            "expanding a video tile must request the max-resolution video poster: {actions:?}"
+        );
+        assert!(
+            !actions.iter().any(|action| matches!(
+                action,
+                spatial_viewer_ui::DiscoveryUiAction::RequestOriginal { digest } if digest == "vid-expand"
+            )),
+            "video cards should not request raw video bytes via RequestOriginal"
+        );
+    }
+
+    #[test]
+    fn sync_card_textures_upgrades_to_original_without_downgrade_and_falls_back_when_too_large() {
+        let mut app = lifecycle_app();
+        app.add_systems(Update, sync_card_textures.after(drain_world_commands));
+        app.update();
+
+        let thumb_handle = app
+            .world_mut()
+            .resource_mut::<Assets<Image>>()
+            .add(Image::default());
+        let orig_handle = app
+            .world_mut()
+            .resource_mut::<Assets<Image>>()
+            .add(Image::default());
+        let too_large_thumb = app
+            .world_mut()
+            .resource_mut::<Assets<Image>>()
+            .add(Image::default());
+
+        {
+            let mut bank = app.world_mut().resource_mut::<PreviewTextureBank>();
+            bank.thumbnails
+                .insert(("dig-img".into(), 256), thumb_handle.clone());
+            bank.record_size(&thumb_handle, UVec2::new(256, 170));
+            bank.thumbnails
+                .insert(("dig-huge".into(), 256), too_large_thumb.clone());
+            bank.record_size(&too_large_thumb, UVec2::new(256, 256));
+        }
+
+        let tile_rect = Rect::from_center_size(Vec2::new(400.0, 225.0), Vec2::splat(176.0));
+        {
+            let mut panel = app.world_mut().resource_mut::<Panel>();
+            panel
+                .world_commands
+                .push_back(DiscoverWorldCommand::SpawnBillboard {
+                    digest: "dig-img".into(),
+                    tile_rect,
+                    bucket: 256,
+                });
+            panel
+                .world_commands
+                .push_back(DiscoverWorldCommand::SpawnBillboard {
+                    digest: "dig-huge".into(),
+                    tile_rect,
+                    bucket: 256,
+                });
+        }
+        app.update();
+        let _ = app.world_mut().resource_mut::<Panel>().drain_actions();
+
+        let card_ent = card_entity(&mut app, "dig-img").expect("image card");
+        let mat_handle = app
+            .world()
+            .get::<DiscoverWorldCard>(card_ent)
+            .unwrap()
+            .material
+            .clone();
+        assert_eq!(
+            app.world()
+                .resource::<Assets<StandardMaterial>>()
+                .get(&mat_handle)
+                .unwrap()
+                .base_color_texture
+                .as_ref(),
+            Some(&thumb_handle)
+        );
+
+        // Original finishes decoding for `dig-img`; `dig-huge` hits the decode budget.
+        {
+            let mut bank = app.world_mut().resource_mut::<PreviewTextureBank>();
+            bank.originals.insert("dig-img".into(), orig_handle.clone());
+            bank.record_size(&orig_handle, UVec2::new(3000, 2000));
+            bank.original_status.insert(
+                "dig-huge".into(),
+                spatial_viewer_ui::OriginalLoadStatus::TooLarge(
+                    "24000x24000 exceeds budget".into(),
+                ),
+            );
+        }
+        app.update();
+
+        assert_eq!(
+            app.world()
+                .resource::<Assets<StandardMaterial>>()
+                .get(&mat_handle)
+                .unwrap()
+                .base_color_texture
+                .as_ref(),
+            Some(&orig_handle),
+            "card material must upgrade to the full-resolution original"
+        );
+        let card = app.world().get::<DiscoverWorldCard>(card_ent).unwrap();
+        assert!(card.has_original);
+        assert_eq!(card.displayed_side, 3000);
+
+        let fallback_actions = app.world_mut().resource_mut::<Panel>().drain_actions();
+        assert!(
+            fallback_actions.iter().any(|action| matches!(
+                action,
+                spatial_viewer_ui::DiscoveryUiAction::RequestThumbnails { requests }
+                    if requests.iter().any(|(d, side)| d == "dig-huge" && *side == spatial_api::MAX_THUMBNAIL_SIDE)
+            )),
+            "cards whose original is blocked by decode budget must request MAX_THUMBNAIL_SIDE fallback"
+        );
+
+        // Clearing `bank.originals` must never downgrade an already-upgraded card back to 256 px.
+        app.world_mut()
+            .resource_mut::<PreviewTextureBank>()
+            .originals
+            .clear();
+        app.update();
+        assert_eq!(
+            app.world()
+                .resource::<Assets<StandardMaterial>>()
+                .get(&mat_handle)
+                .unwrap()
+                .base_color_texture
+                .as_ref(),
+            Some(&orig_handle),
+            "card must keep its full-resolution texture and never downgrade to a thumbnail"
+        );
+
+        // Even for a fallback card (`dig-huge`) that upgrades to a 1024 px thumbnail
+        // and later loses that handle from the thumbnail LRU (along with `image_sizes`),
+        // a newly arriving 512 px thumbnail must never downgrade the card.
+        let huge_ent = card_entity(&mut app, "dig-huge").expect("huge card");
+        let huge_mat = app
+            .world()
+            .get::<DiscoverWorldCard>(huge_ent)
+            .unwrap()
+            .material
+            .clone();
+        let fallback_1024 = app
+            .world_mut()
+            .resource_mut::<Assets<Image>>()
+            .add(Image::default());
+        let smaller_512 = app
+            .world_mut()
+            .resource_mut::<Assets<Image>>()
+            .add(Image::default());
+        {
+            let mut bank = app.world_mut().resource_mut::<PreviewTextureBank>();
+            bank.thumbnails
+                .insert(("dig-huge".into(), 1024), fallback_1024.clone());
+            bank.record_size(&fallback_1024, UVec2::new(1024, 1024));
+        }
+        app.update();
+        assert_eq!(
+            app.world()
+                .resource::<Assets<StandardMaterial>>()
+                .get(&huge_mat)
+                .unwrap()
+                .base_color_texture
+                .as_ref(),
+            Some(&fallback_1024)
+        );
+        {
+            let mut bank = app.world_mut().resource_mut::<PreviewTextureBank>();
+            bank.thumbnails.remove(&("dig-huge".into(), 1024));
+            bank.prune_unreferenced_size(fallback_1024.id());
+            bank.thumbnails
+                .insert(("dig-huge".into(), 512), smaller_512.clone());
+            bank.record_size(&smaller_512, UVec2::new(512, 512));
+        }
+        app.update();
+        assert_eq!(
+            app.world()
+                .resource::<Assets<StandardMaterial>>()
+                .get(&huge_mat)
+                .unwrap()
+                .base_color_texture
+                .as_ref(),
+            Some(&fallback_1024),
+            "evicting a 1024 px thumbnail from bank must never let a 512 px thumbnail downgrade the card"
+        );
+    }
+
+    #[test]
+    fn setup_discover_ui_surface_builds_supersampled_mipmapped_surface_when_supported() {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, InputPlugin))
+            .init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<Image>>()
+            .init_resource::<Assets<StandardMaterial>>()
+            .init_resource::<HudTheme>()
+            .init_resource::<DiscoverInWorld>()
+            .init_resource::<DiscoverUiPointer>()
+            .init_resource::<PauseMenuState>()
+            .init_resource::<Panel>()
+            .init_resource::<PreviewTextureBank>()
+            .insert_resource(BillboardTextureEncoding {
+                format: crate::media_decode::BillboardTextureFormat::Bc7,
+                max_texture_side: 8192,
+            })
+            .add_plugins(DiscoverWorldPlugin);
+        app.update();
+
+        let in_world = app.world().resource::<DiscoverInWorld>();
+        assert_eq!(in_world.size, DISCOVER_UI_LOGICAL_SIZE);
+        assert_eq!(in_world.effective_scale_factor(), DISCOVER_UI_SCALE_FACTOR);
+        let mip_targets = app.world().resource::<DiscoverSurfaceMipTargets>();
+        let source_id = mip_targets.source.expect("source render target id");
+        let display_id = mip_targets.display.expect("display mipmapped texture id");
+        assert_ne!(source_id, display_id);
+        assert_eq!(in_world.image.as_ref().map(Handle::id), Some(display_id));
+
+        let images = app.world().resource::<Assets<Image>>();
+        let rt_img = images.get(source_id).expect("rt image");
+        assert_eq!(rt_img.texture_descriptor.size.width, 3200);
+        assert_eq!(rt_img.texture_descriptor.size.height, 1800);
+        assert_eq!(rt_img.texture_descriptor.mip_level_count, 1);
+
+        let display_img = images.get(display_id).expect("display image");
+        assert_eq!(display_img.texture_descriptor.size.width, 3200);
+        assert_eq!(display_img.texture_descriptor.size.height, 1800);
+        assert_eq!(
+            display_img.texture_descriptor.mip_level_count,
+            hero_mip_level_count(3200, 1800)
+        );
+        match &display_img.sampler {
+            bevy::image::ImageSampler::Descriptor(desc) => {
+                assert_eq!(desc.mag_filter, bevy::image::ImageFilterMode::Linear);
+                assert_eq!(desc.min_filter, bevy::image::ImageFilterMode::Linear);
+                assert_eq!(desc.mipmap_filter, bevy::image::ImageFilterMode::Linear);
+                assert_eq!(desc.anisotropy_clamp, 4);
+            }
+            other => panic!("expected explicit trilinear sampler, got {other:?}"),
+        }
+
+        // Low-limit device falls back cleanly to 1x logical resolution.
+        assert_eq!(discover_ui_scale_factor(2048), 1.0);
+        assert_eq!(discover_ui_scale_factor(3200), 2.0);
     }
 }

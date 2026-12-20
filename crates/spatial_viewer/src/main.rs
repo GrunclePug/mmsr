@@ -108,6 +108,7 @@ mod media_decode;
 mod media_probe;
 mod media_settings;
 use media_decode::{BillboardTextureEncoding, BillboardTextureFormat};
+mod discover_surface_mips;
 mod discover_world;
 mod discovery_client;
 mod discovery_previews;

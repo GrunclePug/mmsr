@@ -968,7 +968,7 @@ fn dispatch_api_action(
             preview_loader.queue_thumbnails(requests, client, sid, tex_bank, wake);
         }
         DiscoveryUiAction::RequestOriginal { digest } => {
-            preview_loader.request_original(digest, client, sid, tex_bank, wake);
+            preview_loader.request_original(digest, client, sid, tex_bank, Some(panel), wake);
         }
         DiscoveryUiAction::OpenInDefaultApp { digest } => {
             preview_loader.open_in_default_app(digest, client, sid, temp_dir, wake);

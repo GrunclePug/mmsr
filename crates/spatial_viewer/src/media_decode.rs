@@ -1339,6 +1339,21 @@ pub fn billboard_surface_to_bevy_image(surface: BillboardSurface) -> Image {
 /// pixel_size for compressed textures is invalid"). Since the assert is a
 /// `debug_assert`, routing BC7 through it would panic in every debug build
 /// while release builds happened to work — the worst possible failure mode.
+/// Trilinear clamped sampler with 4x anisotropic filtering shared by billboard
+/// and interactive world-UI surfaces so oblique views stay sharp without shimmer.
+pub(crate) fn billboard_trilinear_sampler() -> ImageSampler {
+    ImageSampler::Descriptor(ImageSamplerDescriptor {
+        address_mode_u: ImageAddressMode::ClampToEdge,
+        address_mode_v: ImageAddressMode::ClampToEdge,
+        address_mode_w: ImageAddressMode::ClampToEdge,
+        mag_filter: ImageFilterMode::Linear,
+        min_filter: ImageFilterMode::Linear,
+        mipmap_filter: ImageFilterMode::Linear,
+        anisotropy_clamp: 4,
+        ..Default::default()
+    })
+}
+
 fn billboard_surface_image(
     width: u32,
     height: u32,
@@ -1359,16 +1374,7 @@ fn billboard_surface_image(
     };
     image.texture_descriptor.mip_level_count = mip_level_count;
     image.texture_descriptor.format = format.wgpu_format();
-    image.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
-        address_mode_u: ImageAddressMode::ClampToEdge,
-        address_mode_v: ImageAddressMode::ClampToEdge,
-        address_mode_w: ImageAddressMode::ClampToEdge,
-        mag_filter: ImageFilterMode::Linear,
-        min_filter: ImageFilterMode::Linear,
-        mipmap_filter: ImageFilterMode::Linear,
-        anisotropy_clamp: 4,
-        ..Default::default()
-    });
+    image.sampler = billboard_trilinear_sampler();
     image.asset_usage = RenderAssetUsages::RENDER_WORLD;
     image
 }
@@ -1652,6 +1658,55 @@ fn encode_rgba_mip_chain_capturing(
 ) -> (Vec<u8>, u32, HeroMipCaptures) {
     let levels = hero_mip_level_count(width, height);
     let total_bytes = format.surface_bytes(width, height);
+    if format == BillboardTextureFormat::Rgba8 {
+        // Take ownership of mip 0 directly and generate subsequent mips into
+        // the same contiguous buffer so mip 0 is never duplicated in memory.
+        let mut out = current;
+        let mut prev_start = 0usize;
+        let mut prev_end = (width as usize) * (height as usize) * 4;
+        debug_assert_eq!(out.len(), prev_end);
+        out.resize(total_bytes, 0);
+        let mut mw = width;
+        let mut mh = height;
+        let mut captures = HeroMipCaptures::default();
+        for mip in 1..levels {
+            let next_w = (mw >> 1).max(1);
+            let next_h = (mh >> 1).max(1);
+            let next_bytes = (next_w as usize) * (next_h as usize) * 4;
+            let (written, rest) = out.split_at_mut(prev_end);
+            let dst = &mut rest[..next_bytes];
+            downsample_mip_rgba_into(&written[prev_start..prev_end], mw, mh, dst, next_w, next_h);
+            if let Some(spec) = capture_spec {
+                let has_next = mip + 1 < levels;
+                if spec.want_mid
+                    && captures.mid.is_none()
+                    && next_w >= spec.mid_min_w
+                    && next_h >= spec.mid_min_h
+                    && (!has_next
+                        || (next_w >> 1).max(1) < spec.mid_min_w
+                        || (next_h >> 1).max(1) < spec.mid_min_h)
+                {
+                    captures.mid = Some((dst.to_vec(), next_w, next_h));
+                }
+                if spec.want_base
+                    && captures.base.is_none()
+                    && next_w >= spec.base_min_w
+                    && next_h >= spec.base_min_h
+                    && (!has_next
+                        || (next_w >> 1).max(1) < spec.base_min_w
+                        || (next_h >> 1).max(1) < spec.base_min_h)
+                {
+                    captures.base = Some((dst.to_vec(), next_w, next_h));
+                }
+            }
+            prev_start = prev_end;
+            prev_end += next_bytes;
+            mw = next_w;
+            mh = next_h;
+        }
+        debug_assert_eq!(prev_end, total_bytes);
+        return (out, levels, captures);
+    }
     let mut out = Vec::with_capacity(total_bytes);
     let mut pad_scratch = Vec::new();
     let mut mw = width;
@@ -1682,12 +1737,8 @@ fn encode_rgba_mip_chain_capturing(
                 }
             }
         }
-        match format {
-            BillboardTextureFormat::Rgba8 => out.extend_from_slice(&current),
-            BillboardTextureFormat::Bc7 => {
-                compress_rgba_mip_to_bc7_into(&current, mw, mh, alpha, &mut pad_scratch, &mut out);
-            }
-        }
+        debug_assert_eq!(format, BillboardTextureFormat::Bc7);
+        compress_rgba_mip_to_bc7_into(&current, mw, mh, alpha, &mut pad_scratch, &mut out);
         if mip + 1 < levels {
             let next_w = (mw >> 1).max(1);
             let next_h = (mh >> 1).max(1);
@@ -1928,7 +1979,7 @@ pub fn encode_still_billboard_surface_with_piggybacks(
             }
         }
         other => {
-            let rgba = other.to_rgba8();
+            let rgba = other.into_rgba8();
             if want_mid {
                 let (decoded, base, captured_mid) = encode_still_rgba_with_piggybacks(
                     RgbaSource::Borrowed(&rgba),
@@ -2164,6 +2215,25 @@ pub fn encode_still_billboard_surface(
     Ok((decoded, base))
 }
 
+/// Chooses the single-pass area-box downsampler whenever the downscale ratio is
+/// `>= 2×` on both axes OR when `resize_rgba_linear`'s horizontal float buffer
+/// (`dst_w * src_h * 16`) plus source and destination would exceed 256 MiB.
+fn should_use_box_downsample_rgba(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> bool {
+    if dst_w * 2 <= src_w && dst_h * 2 <= src_h {
+        return true;
+    }
+    if dst_w <= src_w && dst_h <= src_h {
+        let src_bytes = u64::from(src_w) * u64::from(src_h) * 4;
+        let horiz_bytes = u64::from(dst_w) * u64::from(src_h) * 16;
+        let dst_bytes = u64::from(dst_w) * u64::from(dst_h) * 4;
+        return src_bytes
+            .saturating_add(horiz_bytes)
+            .saturating_add(dst_bytes)
+            > 256 * 1024 * 1024;
+    }
+    false
+}
+
 fn encode_still_rgba_with_piggybacks(
     source: RgbaSource<'_>,
     max_texture_side: u32,
@@ -2242,16 +2312,23 @@ fn encode_still_rgba_with_piggybacks(
         if width == target_width && height == target_height {
             source.into_vec()
         } else {
-            pack_edge_replicated_rgba(
+            let packed = pack_edge_replicated_rgba(
                 source_ref.as_raw(),
                 target_width,
                 target_height,
                 width,
                 height,
-            )
+            );
+            drop(source);
+            packed
         }
     } else {
-        let fitted = if target_width * 2 <= source_width && target_height * 2 <= source_height {
+        let fitted = if should_use_box_downsample_rgba(
+            source_width,
+            source_height,
+            target_width,
+            target_height,
+        ) {
             box_downsample_rgba(
                 source_ref.as_raw(),
                 source_width,
@@ -2268,6 +2345,7 @@ fn encode_still_rgba_with_piggybacks(
                 target_height,
             )
         };
+        drop(source);
         if width == target_width && height == target_height {
             fitted
         } else {
@@ -3281,18 +3359,25 @@ fn box_downsample_rgb(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32
     dst
 }
 
-/// Linear-light mip step for arbitrary RGBA8 dimensions (uses the fast 2x2
-/// halving loop when exact 2x, else linear area-box downsampling so odd mip
-/// dimensions never drop their trailing row or column).
-fn downsample_mip_rgba(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
+/// Linear-light mip step for arbitrary RGBA8 dimensions writing directly into
+/// `dst` (uses the fast 2x2 halving loop when exact 2x, else linear area-box
+/// downsampling so odd mip dimensions never drop their trailing row or column).
+fn downsample_mip_rgba_into(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst: &mut [u8],
+    dst_w: u32,
+    dst_h: u32,
+) {
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+    debug_assert_eq!(dst.len(), dw * dh * 4);
     if src_w == dst_w * 2 && src_h == dst_h * 2 {
         let srgb_to_lin = &*SRGB_TO_LINEAR_U16;
         let lin_to_srgb = &*LINEAR_U14_TO_SRGB;
         let sw = src_w as usize;
-        let dw = dst_w as usize;
-        let dh = dst_h as usize;
         let src_stride = sw * 4;
-        let mut dst = vec![0u8; dw * dh * 4];
         for y in 0..dh {
             let row0 = &src[(y * 2) * src_stride..(y * 2 + 1) * src_stride];
             let row1 = &src[(y * 2 + 1) * src_stride..(y * 2 + 2) * src_stride];
@@ -3338,9 +3423,16 @@ fn downsample_mip_rgba(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u3
                 }
             }
         }
-        return dst;
+        return;
     }
-    box_downsample_rgba(src, src_w, src_h, dst_w, dst_h)
+    let fallback = box_downsample_rgba(src, src_w, src_h, dst_w, dst_h);
+    dst.copy_from_slice(&fallback);
+}
+
+fn downsample_mip_rgba(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
+    let mut dst = vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
+    downsample_mip_rgba_into(src, src_w, src_h, &mut dst, dst_w, dst_h);
+    dst
 }
 
 /// Linear-light mip step for arbitrary opaque RGB8 dimensions (bit-identical to
@@ -6132,5 +6224,16 @@ mod tests {
         );
         assert!(started.elapsed() < timeout + Duration::from_secs(2));
         assert_single_pid_reaped(&pid_file, "close stdout then hang");
+    }
+
+    #[test]
+    fn large_sub_2x_rgba_downscale_routes_to_bounded_box_resampler() {
+        // 6000x4000 -> 3540x2360 triangle resize would allocate ~226 MiB float
+        // horizontal buffer (~339 MiB total); bounded box resampler avoids it.
+        assert!(should_use_box_downsample_rgba(6000, 4000, 3540, 2360));
+        // Smaller sub-2x downscales stay well under 256 MiB and keep triangle resize.
+        assert!(!should_use_box_downsample_rgba(1600, 1200, 1200, 900));
+        // >= 2x downscales on both axes always use exact-area box downsampling.
+        assert!(should_use_box_downsample_rgba(2000, 1000, 1000, 500));
     }
 }
