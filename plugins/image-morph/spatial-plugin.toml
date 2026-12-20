@@ -1,7 +1,7 @@
 schema_version = 1
 id = "image-morph"
 name = "Image Morph"
-description = "Arrange catalog images to resemble a picture you choose."
+description = "Arrange catalog images to resemble an image or video you choose."
 version = "0.1.0"
 host_api = "^1"
 runtime = "wasm"
@@ -11,9 +11,9 @@ update_source = "github.com/poipoi300/Mixed-Media-Spatial-Renderer//plugins/imag
 [[viewer_modules]]
 id = "morph"
 label = "Image Morph"
-description = "Choose an image, then watch the catalog fly into it. The layout comes back on request."
+description = "Choose an image or video and watch the catalog form each frame. The layout comes back on request."
 path = "viewer/image-morph.wasm"
-sha256 = "8f8942fb6c6e310074eba3b2d3a4f2b1fec2027a294b9ac228b8189b5767e73f"
+sha256 = "8e75f768c9181874910a48ad7aeb2e548b121c2af8b600fa269a44eb1d2fefbd"
 wit_world = "spatial:viewer/plugin@1.0.0"
 surfaces = ["ui", "pixel_buffer"]
 default_visible = true

@@ -114,6 +114,55 @@ pub(crate) fn place_strip(
     if depth < near * STRIP_MIN_DEPTH_NEAR_PLANES {
         return None;
     }
+    place_on_plane(camera, camera_transform, window_size, strip, depth)
+}
+
+/// A morph fills the view instead of occupying a single billboard.
+pub(crate) fn place_morph_strip(
+    camera: &Camera,
+    camera_transform: &Transform,
+    near: f32,
+    window_size: Vec2,
+) -> Option<StripPlacement> {
+    let strip = morph_strip(window_size)?;
+    place_on_plane(
+        camera,
+        camera_transform,
+        window_size,
+        strip,
+        near * STRIP_MIN_DEPTH_NEAR_PLANES,
+    )
+}
+
+/// Use the space between the dock and gizmo. On narrow windows move
+/// above both so the controls remain readable and accept the pointer.
+fn morph_strip(window: Vec2) -> Option<ScreenStrip> {
+    use spatial_viewer_ui::{hud_dock_rect, hud_gizmo_rect, hud_safe_frame, HUD_INSET};
+    let mut area = hud_safe_frame(window).inflate(-HUD_INSET);
+    let dock = hud_dock_rect(window);
+    let gizmo = hud_gizmo_rect(window);
+    let left = dock.max.x + STRIP_WINDOW_MARGIN;
+    let right = gizmo.map_or(area.max.x, |g| g.min.x - STRIP_WINDOW_MARGIN);
+    if right - left >= STRIP_MIN_WIDTH {
+        area.min.x = left;
+        area.max.x = right;
+    } else {
+        area.max.y = gizmo.map_or(dock.min.y, |g| g.min.y.min(dock.min.y)) - STRIP_WINDOW_MARGIN;
+    }
+    (!area.is_empty()).then(|| strip_in_area(area))
+}
+
+fn place_on_plane(
+    camera: &Camera,
+    camera_transform: &Transform,
+    window_size: Vec2,
+    strip: ScreenStrip,
+    depth: f32,
+) -> Option<StripPlacement> {
+    let viewport_per_window = camera.logical_viewport_size()? / window_size;
+    let camera_pose = GlobalTransform::from(*camera_transform);
+    let eye = camera_transform.translation;
+    let forward = *camera_transform.forward();
     let point_at_depth = |window_point: Vec2| {
         let ray = camera
             .viewport_to_world(&camera_pose, window_point * viewport_per_window)
@@ -423,6 +472,26 @@ mod tests {
                 .length()
                 < 1e-4
         );
+    }
+
+    #[test]
+    fn the_morph_strip_clears_the_dock_and_gizmo() {
+        for window in [
+            Vec2::new(1440.0, 900.0),
+            Vec2::new(800.0, 600.0),
+            Vec2::new(420.0, 750.0),
+        ] {
+            let strip = morph_strip(window).unwrap();
+            assert_inside(strip.rect, Rect::from_corners(Vec2::ZERO, window));
+            assert!(strip
+                .rect
+                .intersect(spatial_viewer_ui::hud_dock_rect(window))
+                .is_empty());
+            assert!(strip
+                .rect
+                .intersect(spatial_viewer_ui::hud_gizmo_rect(window).unwrap())
+                .is_empty());
+        }
     }
 
     #[test]

@@ -137,7 +137,7 @@ pub fn format_viewer_permission(token: &str) -> String {
             "viewer:scenery (presets, camera views and picture effects on click)".to_owned()
         }
         "viewer:morph" => {
-            "viewer:morph (arrange the catalog into a picture you choose, and preview it)"
+            "viewer:morph (arrange the catalog into an image or video you choose, and preview it)"
                 .to_owned()
         }
         other if other.starts_with("viewer:dispatch_action:") => {

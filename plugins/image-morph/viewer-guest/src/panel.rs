@@ -113,8 +113,7 @@ impl Panel {
                 ui.text(
                     HINT,
                     Some(ROOT),
-                    "Choose the image the catalog turns into: from a file, the selected image, \
-                     or by right-clicking one.",
+                    "Choose an image or local video, or right-click a catalog item and select Use as morph target.",
                     UiTextRole::Body,
                     UiTone::Secondary,
                 );
@@ -124,7 +123,7 @@ impl Panel {
             .button(
                 CHOOSE_BUTTON,
                 Some(CHOOSE_ROW),
-                "Choose image…",
+                "Choose file…",
                 UiTone::Primary,
                 true,
                 false,

@@ -10,7 +10,7 @@
 //! meshes and materials are shared by every strip. Only the time label is
 //! per strip.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use crate::label_font::LabelFont;
 use bevy::asset::RenderAssetUsages;
@@ -20,12 +20,13 @@ use bevy::mesh::PrimitiveTopology;
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 use spatial_viewer_ui::{
-    Action, Animation, AnimationSettings, ControlInput, HudVisibility, PauseMenuState,
+    Action, Animation, AnimationSettings, ContextMenu, ControlInput, HudVisibility, PauseMenuState,
     PlaybackSettings, RenderResolutionSettings, UiInputCapture,
 };
 
 use crate::axis_gizmo::{cursor_over_axis_gizmo, render_label_text, LabelTextLine};
 use crate::image_loading::MediaBillboard;
+use crate::image_morph::{ImageMorph, MORPH_CHANNEL};
 use crate::manual_spacing::{
     cursor_world_ray, nearest_billboard_hit, SelectionState, TranslateGizmo,
 };
@@ -36,13 +37,13 @@ use crate::video_controls::{
     VideoPlaybackControl, VideoStripStatus,
 };
 use crate::video_strip_layout::{
-    place_strip, place_strip_on_picture, SliderSpan, StripLayout, StripPlacement, BUTTON_SIZE,
-    ICON_SIZE, SPEAKER_SIZE, STRIP_HEIGHT, TIME_LABEL_HEIGHT,
+    place_morph_strip, place_strip, place_strip_on_picture, SliderSpan, StripLayout,
+    StripPlacement, BUTTON_SIZE, ICON_SIZE, SPEAKER_SIZE, STRIP_HEIGHT, TIME_LABEL_HEIGHT,
 };
 use crate::{ExplorerScene, FlyCamera};
 
 #[allow(clippy::disallowed_methods)]
-const PANEL_COLOR: Color = Color::srgba(0.05, 0.06, 0.08, 0.82);
+const PANEL_COLOR: Color = Color::srgba(0.05, 0.06, 0.08, 0.96);
 #[allow(clippy::disallowed_methods)]
 const BUTTON_COLOR: Color = Color::srgb(0.22, 0.68, 1.0);
 #[allow(clippy::disallowed_methods)]
@@ -70,7 +71,8 @@ pub(crate) struct VideoControlsFont(pub Option<LabelFont>);
 /// Root of one video's strip; its `StripLayout` sits alongside.
 #[derive(Component)]
 pub(crate) struct VideoStripRoot {
-    image_id: usize,
+    owner: VideoControlsOwner,
+    status: VideoStripStatus,
 }
 
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
@@ -249,7 +251,7 @@ type StripRootQuery<'w, 's> = Query<
     's,
     (
         Entity,
-        &'static VideoStripRoot,
+        &'static mut VideoStripRoot,
         &'static mut Transform,
         &'static mut Visibility,
         &'static mut StripLayout,
@@ -273,7 +275,7 @@ type StripPartQuery<'w, 's> = Query<
 /// A cursor ray landing on a strip part.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct StripHit {
-    pub image_id: usize,
+    pub owner: VideoControlsOwner,
     pub part: VideoStripPart,
     /// Normalized position on the hit part, x rightward and y upward.
     pub normalized: Vec2,
@@ -281,6 +283,7 @@ pub(crate) struct StripHit {
 
 #[derive(SystemParam)]
 pub(crate) struct StripLabelAssets<'w> {
+    font: Res<'w, VideoControlsFont>,
     meshes: ResMut<'w, Assets<Mesh>>,
     materials: ResMut<'w, Assets<StandardMaterial>>,
     images: ResMut<'w, Assets<Image>>,
@@ -306,6 +309,7 @@ pub(crate) fn handle_video_strip_input(
     parts: VideoStripHitQuery,
     billboards: Query<(&MediaBillboard, &GlobalTransform, &Visibility)>,
     mut playback: VideoPlaybackControl,
+    mut morph: ResMut<ImageMorph>,
 ) {
     if pause_menu.paused {
         return;
@@ -321,20 +325,29 @@ pub(crate) fn handle_video_strip_input(
     else {
         return;
     };
-    let slider_position = |image_id: usize, slider: StripSlider| {
+    let slider_position = |target: VideoControlsOwner, slider: StripSlider| {
         let track = slider_track(slider);
         parts
             .iter()
             .find_map(|(part, owner, transform, visibility)| {
-                (*part == track && owner.image_id == image_id && visibility.get())
-                    .then_some(transform)
+                (*part == track && *owner == target && visibility.get()).then_some(transform)
             })
             .and_then(|transform| slider_normalized_from_ray(ray_origin, ray_direction, transform))
             .map(|normalized| along_slider(slider, normalized))
     };
 
+    if let Some(video) = morph.video_mut() {
+        if let Some((_, slider)) = video.controls.dragged_slider() {
+            if let Some(position) = slider_position(VideoControlsOwner::Morph, slider) {
+                video
+                    .controls
+                    .drag_slider_to(position, playback.media_settings_mut());
+            }
+            return;
+        }
+    }
     if let Some((image_id, slider)) = playback.state().dragged_slider() {
-        if let Some(position) = slider_position(image_id, slider) {
+        if let Some(position) = slider_position(VideoControlsOwner::Billboard(image_id), slider) {
             let (controls, settings) = playback.state_and_settings();
             controls.drag_slider_to(position, settings);
         }
@@ -361,49 +374,59 @@ pub(crate) fn handle_video_strip_input(
     };
     // A right-drag look sweeps strips under the look crosshair, where the
     // pointer is parked: that hovers them too.
-    let controls = playback.state_mut();
-    controls.reveal(hit.image_id);
-    if hit.part.opens_volume_popup() {
-        controls.hover_volume(hit.image_id);
-    }
-    if !input.just_pressed(Action::Select) {
-        return;
-    }
-    let Some(billboard) = billboards
-        .iter()
-        .map(|(billboard, _, _)| billboard)
-        .find(|billboard| billboard.image_id == hit.image_id)
-    else {
-        return;
+    let pressed = input.just_pressed(Action::Select);
+    let (controls, settings, key, id) = match hit.owner {
+        VideoControlsOwner::Morph => {
+            let Some(video) = morph.video_mut() else {
+                return;
+            };
+            (
+                &mut video.controls,
+                playback.media_settings_mut(),
+                &video.clip.settings_key,
+                MORPH_CHANNEL,
+            )
+        }
+        VideoControlsOwner::Billboard(id) => {
+            let Some((billboard, ..)) = billboards.iter().find(|(b, ..)| b.image_id == id) else {
+                return;
+            };
+            if pressed
+                && matches!(
+                    hit.part,
+                    VideoStripPart::PlayPauseButton
+                        | VideoStripPart::TimelineKnob
+                        | VideoStripPart::TimelineTrack
+                )
+            {
+                playback.started(billboard);
+            }
+            let (controls, settings) = playback.state_and_settings();
+            (controls, settings, &billboard.settings_key, id)
+        }
     };
+    controls.reveal(id);
+    if hit.part.opens_volume_popup() {
+        controls.hover_volume(id);
+    }
+    if !pressed {
+        return;
+    }
     match hit.part {
-        VideoStripPart::PlayPauseButton => playback.started(billboard).toggle_playing(hit.image_id),
-        VideoStripPart::TimelineTrack => playback.started(billboard).begin_scrub(
-            hit.image_id,
+        VideoStripPart::PlayPauseButton => controls.toggle_playing(id),
+        VideoStripPart::TimelineTrack => controls.begin_scrub(
+            id,
             ScrubGrab::Track(along_slider(StripSlider::Timeline, hit.normalized)),
         ),
         VideoStripPart::TimelineKnob => {
-            // A knob grab is measured along the track, not across the knob.
-            if let Some(grabbed_at) = slider_position(hit.image_id, StripSlider::Timeline) {
-                playback
-                    .started(billboard)
-                    .begin_scrub(hit.image_id, ScrubGrab::Knob(grabbed_at));
+            if let Some(grabbed_at) = slider_position(hit.owner, StripSlider::Timeline) {
+                controls.begin_scrub(id, ScrubGrab::Knob(grabbed_at));
             }
         }
-        VideoStripPart::SpeakerButton => playback
-            .media_settings_mut()
-            .update(&billboard.settings_key, VideoFileSettings::toggle_mute),
+        VideoStripPart::SpeakerButton => settings.update(key, VideoFileSettings::toggle_mute),
         VideoStripPart::VolumePopupPanel => {
-            // The whole popup takes presses, read along the slider and
-            // clamped, so a press past either end sets silence or full.
-            if let Some(position) = slider_position(hit.image_id, StripSlider::Volume) {
-                let (controls, settings) = playback.state_and_settings();
-                controls.begin_volume_drag(
-                    hit.image_id,
-                    &billboard.settings_key,
-                    position,
-                    settings,
-                );
+            if let Some(position) = slider_position(hit.owner, StripSlider::Volume) {
+                controls.begin_volume_drag(id, key, position, settings);
             }
         }
         _ => {}
@@ -425,7 +448,7 @@ pub(crate) fn sync_video_strips(
     playback_settings: Res<PlaybackSettings>,
     selection: Res<SelectionState>,
     scene: Res<ExplorerScene>,
-    video_font: Res<VideoControlsFont>,
+    menu: Res<ContextMenu<crate::billboard_menu::BillboardMenuCommand>>,
     strip_assets: Res<VideoStripAssets>,
     mut label_assets: StripLabelAssets,
     window_query: Query<&Window, With<PrimaryWindow>>,
@@ -433,6 +456,7 @@ pub(crate) fn sync_video_strips(
     billboards: Query<(&MediaBillboard, &Transform, &Visibility), Without<VideoStripRoot>>,
     mut roots: StripRootQuery,
     hud: Res<HudVisibility>,
+    morph: Res<ImageMorph>,
 ) {
     let (Ok(window), Ok((camera, camera_transform, projection))) =
         (window_query.single(), camera_query.single())
@@ -444,7 +468,7 @@ pub(crate) fn sync_video_strips(
         Projection::Orthographic(orthographic) => orthographic.near,
         Projection::Custom(_) => 0.1,
     };
-    let mut wanted: HashMap<usize, _> = billboards
+    let mut wanted: HashMap<VideoControlsOwner, _> = billboards
         .iter()
         // None while the interface is hidden.
         .filter(|(billboard, _, visibility)| {
@@ -464,15 +488,42 @@ pub(crate) fn sync_video_strips(
             } else {
                 Some(place_strip_on_picture(transform, half_extents))
             };
-            (billboard.image_id, (billboard, placement))
+            let duration = video_duration_seconds(billboard);
+            let status = controls_state.strip_status(
+                billboard.image_id,
+                duration,
+                playback_settings.remember_position,
+                &media_settings.video(&billboard.settings_key),
+            );
+            (
+                VideoControlsOwner::Billboard(billboard.image_id),
+                (duration, placement, status),
+            )
         })
         .collect();
 
-    for (entity, root, mut transform, mut visibility, mut layout) in &mut roots {
-        let Some((_, placement)) = wanted.remove(&root.image_id) else {
+    if let Some(video) = morph.video().filter(|video| {
+        !hud.hidden && !menu.is_open() && video.controls.strip_shown(MORPH_CHANNEL, false)
+    }) {
+        let placement = place_morph_strip(camera, camera_transform, near, window.size());
+        let status = video.controls.strip_status(
+            MORPH_CHANNEL,
+            video.duration(),
+            false,
+            &media_settings.video(&video.clip.settings_key),
+        );
+        wanted.insert(
+            VideoControlsOwner::Morph,
+            (video.duration(), placement, status),
+        );
+    }
+
+    for (entity, mut root, mut transform, mut visibility, mut layout) in &mut roots {
+        let Some((_, placement, status)) = wanted.remove(&root.owner) else {
             commands.entity(entity).despawn();
             continue;
         };
+        root.status = status;
         match placement {
             Some(placement) => {
                 transform.set_if_neq(placement.transform);
@@ -488,23 +539,15 @@ pub(crate) fn sync_video_strips(
             }
         }
     }
-    for (image_id, (billboard, placement)) in wanted {
-        let duration_seconds = video_duration_seconds(billboard);
-        let status = controls_state.strip_status(
-            image_id,
-            duration_seconds,
-            playback_settings.remember_position,
-            &media_settings.video(&billboard.settings_key),
-        );
+    for (owner, (duration_seconds, placement, status)) in wanted {
         spawn_video_strip(
             &mut commands,
             &strip_assets,
             &mut label_assets,
-            video_font.0.as_ref(),
-            image_id,
+            owner,
             duration_seconds,
             placement,
-            &status,
+            status,
         );
     }
 }
@@ -512,31 +555,18 @@ pub(crate) fn sync_video_strips(
 /// Lays out every strip's parts for its current width and its video's clock
 /// and volume.
 pub(crate) fn layout_video_strip_parts(
-    controls_state: Res<VideoControlsState>,
-    media_settings: Res<MediaSettings>,
-    playback_settings: Res<PlaybackSettings>,
-    billboards: Query<&MediaBillboard>,
     roots: Query<(&VideoStripRoot, &StripLayout)>,
     mut parts: StripPartQuery,
 ) {
     if roots.is_empty() {
         return;
     }
-    let layouts: HashMap<usize, StripLayout> = roots
+    let layouts: HashMap<_, _> = roots
         .iter()
-        .map(|(root, layout)| (root.image_id, *layout))
+        .map(|(root, layout)| (root.owner, (layout, &root.status)))
         .collect();
-    let statuses = strip_statuses(
-        &controls_state,
-        &media_settings,
-        playback_settings.remember_position,
-        &billboards,
-        layouts.keys().copied(),
-    );
     for (part, owner, mut transform, mut visibility, label) in &mut parts {
-        let (Some(layout), Some(status)) =
-            (layouts.get(&owner.image_id), statuses.get(&owner.image_id))
-        else {
+        let Some(&(layout, status)) = layouts.get(owner) else {
             continue;
         };
         let label_size = label.map_or(Vec2::ZERO, |label| label.size);
@@ -547,12 +577,8 @@ pub(crate) fn layout_video_strip_parts(
 
 /// Re-renders a strip's time label when its text changes.
 pub(crate) fn update_video_strip_labels(
-    controls_state: Res<VideoControlsState>,
-    media_settings: Res<MediaSettings>,
-    playback_settings: Res<PlaybackSettings>,
-    video_font: Res<VideoControlsFont>,
+    roots: Query<&VideoStripRoot>,
     mut label_assets: StripLabelAssets,
-    billboards: Query<&MediaBillboard>,
     mut labels: Query<(
         &VideoControlsOwner,
         &mut VideoStripLabel,
@@ -560,24 +586,18 @@ pub(crate) fn update_video_strip_labels(
         &MeshMaterial3d<StandardMaterial>,
     )>,
 ) {
-    let Some(font) = video_font.0.as_ref() else {
+    let Some(font) = label_assets.font.0.as_ref() else {
         return;
     };
     if labels.is_empty() {
         return;
     }
-    let statuses = strip_statuses(
-        &controls_state,
-        &media_settings,
-        playback_settings.remember_position,
-        &billboards,
-        labels.iter().map(|(owner, ..)| owner.image_id),
-    );
+    let texts: HashMap<_, _> = roots
+        .iter()
+        .map(|root| (root.owner, &root.status.time_label))
+        .collect();
     for (owner, mut label, mut mesh, material) in &mut labels {
-        let Some(text) = statuses
-            .get(&owner.image_id)
-            .map(|status| &status.time_label)
-        else {
+        let Some(&text) = texts.get(owner) else {
             continue;
         };
         if label.displayed_text == *text {
@@ -594,32 +614,6 @@ pub(crate) fn update_video_strip_labels(
             material.base_color_texture = Some(label_assets.images.add(rendered.image));
         }
     }
-}
-
-/// What the strips of the videos in `image_ids` show this frame. A video
-/// whose billboard is gone has none; its strip is despawned this frame
-/// anyway.
-fn strip_statuses(
-    controls_state: &VideoControlsState,
-    media_settings: &MediaSettings,
-    remember_position: bool,
-    billboards: &Query<&MediaBillboard>,
-    image_ids: impl IntoIterator<Item = usize>,
-) -> HashMap<usize, VideoStripStatus> {
-    let image_ids: HashSet<usize> = image_ids.into_iter().collect();
-    billboards
-        .iter()
-        .filter(|billboard| billboard.is_video && image_ids.contains(&billboard.image_id))
-        .map(|billboard| {
-            let status = controls_state.strip_status(
-                billboard.image_id,
-                video_duration_seconds(billboard),
-                remember_position,
-                &media_settings.video(&billboard.settings_key),
-            );
-            (billboard.image_id, status)
-        })
-        .collect()
 }
 
 /// Nearest strip part under the ray, unless something at
@@ -642,7 +636,7 @@ pub(crate) fn nearest_strip_hit(
             }
             Some((
                 StripHit {
-                    image_id: owner.image_id,
+                    owner: *owner,
                     part: *part,
                     normalized: (local + 0.5).clamp(Vec2::ZERO, Vec2::ONE),
                 },
@@ -741,13 +735,12 @@ fn spawn_video_strip(
     commands: &mut Commands,
     strip_assets: &VideoStripAssets,
     label_assets: &mut StripLabelAssets,
-    font: Option<&LabelFont>,
-    image_id: usize,
+    owner: VideoControlsOwner,
     duration_seconds: f32,
     placement: Option<StripPlacement>,
-    status: &VideoStripStatus,
+    status: VideoStripStatus,
 ) {
-    let owner = VideoControlsOwner { image_id };
+    let font = label_assets.font.0.as_ref();
     // The label slot fits the widest text this video's duration produces.
     let label_width = font.map_or(0.0, |font| {
         render_time_label(
@@ -782,6 +775,7 @@ fn spawn_video_strip(
         Some(placement) => (placement.transform, Visibility::Inherited),
         None => (Transform::default(), Visibility::Hidden),
     };
+    let status = &status;
     let mesh_part =
         |part: VideoStripPart, mesh: &Handle<Mesh>, material: &Handle<StandardMaterial>| {
             (
@@ -809,8 +803,11 @@ fn spawn_video_strip(
             transform,
             visibility,
             layout,
-            VideoStripRoot { image_id },
-            Name::new(format!("video controls {image_id}")),
+            VideoStripRoot {
+                owner,
+                status: status.clone(),
+            },
+            Name::new(format!("video controls {owner:?}")),
         ))
         .with_children(|strip| {
             strip.spawn(quad_part(VideoStripPart::Panel, &strip_assets.panel));

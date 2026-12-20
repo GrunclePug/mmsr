@@ -1158,6 +1158,123 @@ file movie.mp4
     assert!(crate::media_decode::single_video_preview(&list, 128).is_err());
 }
 
+#[test]
+fn video_plays_every_frame_in_the_live_view_and_restores_the_layout() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let folder = Folder(std::env::temp_dir().join(format!("morph_video_{}", std::process::id())));
+    let (mut app, key) = app_with_plugin(&folder);
+    app.update();
+    let homes = catalog_places(&app);
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/video-rotation/video-90.mp4");
+    let mut point = app.world().resource::<ExplorerScene>().image_points[0].clone();
+    // A local video can have an image poster. Use the primary file.
+    point.is_video = true;
+    point.path = path.to_string_lossy().into();
+    app.world_mut()
+        .resource_mut::<crate::media_settings::MediaSettings>()
+        .update(&point.settings_key(), |video| video.looping = false);
+    app.world_mut()
+        .resource_mut::<ImageMorph>()
+        .use_item(Some(&point));
+    update_until(&mut app, "video target", |morph| {
+        morph.target.is_some() || morph.notice.is_some()
+    });
+    let morph = app.world().resource::<ImageMorph>();
+    assert_eq!(morph.notice(), None);
+    let target = &morph.target.as_ref().unwrap().description;
+    assert_eq!((target.width, target.height), (180, 320));
+    assert_eq!(target.label, "video-90.mp4");
+    assert!(target.preview_width < target.preview_height);
+
+    click(&mut app, &key, START_BUTTON);
+    let frame = |morph: &ImageMorph| morph.video().map(|video| video.number);
+    update_until(&mut app, "first video frame", |morph| {
+        frame(morph) == Some(1) || morph.notice.is_some()
+    });
+    assert_eq!(frame(app.world().resource::<ImageMorph>()), Some(1));
+    let places = shown_places(&app);
+    assert_ne!(places, homes);
+    app.world_mut().resource_mut::<PauseMenuState>().paused = true;
+    for _ in 0..8 {
+        app.update();
+    }
+    assert_eq!(frame(app.world().resource::<ImageMorph>()), Some(1));
+    app.world_mut().resource_mut::<PauseMenuState>().paused = false;
+    let offset = Vec3::new(50.0, -20.0, 8.0);
+    app.world_mut()
+        .query_filtered::<&mut Transform, With<FlyCamera>>()
+        .single_mut(app.world_mut())
+        .unwrap()
+        .translation += offset;
+    app.update();
+    for (id, place) in shown_places(&app) {
+        assert!(place.distance(places[&id] + offset) < 0.0001);
+    }
+    assert_eq!(loader_places(&app), homes);
+    let mut seen = vec![1];
+    let started = Instant::now();
+    loop {
+        app.update();
+        let morph = app.world().resource::<ImageMorph>();
+        assert_eq!(morph.notice(), None);
+        let number = frame(morph).expect("a finished clip keeps its controls");
+        if !morph
+            .video()
+            .unwrap()
+            .controls
+            .clock_advancing(MORPH_CHANNEL)
+        {
+            break;
+        }
+        if seen.last() != Some(&number) {
+            seen.push(number);
+        }
+        assert!(started.elapsed().as_secs() < 10);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!(seen, [1, 2, 3, 4, 5]);
+    assert_eq!(catalog_places(&app), homes);
+
+    app.init_resource::<crate::video_controls::VideoControlsState>()
+        .init_resource::<crate::media_probe::MediaProbes>()
+        .init_resource::<crate::video_stream::VideoPlaybackState>()
+        .init_resource::<spatial_viewer_ui::PlaybackSettings>();
+    let press = |app: &mut App, key| {
+        let world = app.world_mut();
+        world.resource_mut::<ButtonInput<KeyCode>>().press(key);
+        world
+            .run_system_once(crate::video_controls::handle_video_keyboard)
+            .unwrap();
+        world.resource_mut::<ButtonInput<KeyCode>>().reset_all();
+        let controls = &world.resource::<ImageMorph>().video().unwrap().controls;
+        (
+            controls.clock_advancing(MORPH_CHANNEL),
+            controls.clock(MORPH_CHANNEL).unwrap().normalized_time(),
+        )
+    };
+    assert_eq!(press(&mut app, KeyCode::KeyK), (true, 0.0));
+    update_until(&mut app, "replay", |morph| frame(morph) == Some(1));
+    assert!(!press(&mut app, KeyCode::KeyK).0);
+    assert_eq!(press(&mut app, KeyCode::KeyL), (false, 1.0));
+    assert_eq!(press(&mut app, KeyCode::KeyJ), (false, 0.0));
+    assert_eq!(press(&mut app, KeyCode::KeyK), (true, 0.0));
+    click(&mut app, &key, STOP_BUTTON);
+    update_until(&mut app, "stopped", |morph| {
+        morph.activity() == MorphActivity::Holding
+    });
+    let stopped = shown_places(&app);
+    for _ in 0..10 {
+        app.update();
+    }
+    assert_eq!(shown_places(&app), stopped);
+    click(&mut app, &key, RESTORE_BUTTON);
+    update_until(&mut app, "restored", |morph| !morph.is_displacing());
+    assert_eq!(loader_places(&app), homes);
+}
+
 pub(super) fn ffmpeg_available() -> bool {
     ["ffmpeg", "ffprobe"].into_iter().all(|program| {
         std::process::Command::new(program)

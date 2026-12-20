@@ -190,7 +190,7 @@ pub fn hud_right_column_max_height(window_size: Vec2) -> f32 {
     (bottom - HUD_INSET).max(0.0)
 }
 
-pub(crate) fn hud_dock_rect(window_size: Vec2) -> Rect {
+pub fn hud_dock_rect(window_size: Vec2) -> Rect {
     let frame = hud_safe_frame(window_size);
     let inset = Vec2::splat(HUD_INSET).min(frame.size() * 0.5);
     let left = frame.min.x + inset.x;

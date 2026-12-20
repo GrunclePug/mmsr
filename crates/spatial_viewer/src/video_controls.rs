@@ -55,6 +55,7 @@ use crate::audio_stream::{
 use crate::axis_gizmo::cursor_over_axis_gizmo;
 use crate::folders::BillboardHover;
 use crate::image_loading::{ImageLoadingState, MediaBillboard, BILLBOARD_VIDEO_TEXTURE_SIDE};
+use crate::image_morph::{ImageMorph, MORPH_CHANNEL};
 use crate::manual_spacing::{cursor_world_ray, nearest_billboard_hit, SelectionState};
 use crate::media_probe::{MediaProbe, MediaProbes};
 use crate::media_settings::{MediaSettings, VideoFileSettings};
@@ -699,9 +700,10 @@ impl VideoControlsState {
 
 /// Marks every part of a control strip that is hit tested or updated per
 /// video, naming the video it belongs to.
-#[derive(Component, Clone, Copy)]
-pub(crate) struct VideoControlsOwner {
-    pub image_id: usize,
+#[derive(Component, Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) enum VideoControlsOwner {
+    Billboard(usize),
+    Morph,
 }
 
 /// Starting playback touches the clock and both decode pipelines at once;
@@ -721,10 +723,6 @@ pub(crate) struct VideoPlaybackControl<'w> {
 impl VideoPlaybackControl<'_> {
     pub(crate) fn state(&self) -> &VideoControlsState {
         &self.controls
-    }
-
-    pub(crate) fn state_mut(&mut self) -> &mut VideoControlsState {
-        &mut self.controls
     }
 
     /// The controls together with the per-file settings a volume change
@@ -938,11 +936,13 @@ pub(crate) fn release_slider_drag(
     input: ControlInput,
     pause_menu: Res<PauseMenuState>,
     mut controls_state: ResMut<VideoControlsState>,
+    mut morph: ResMut<ImageMorph>,
 ) {
-    if controls_state.dragged_slider().is_some()
-        && (pause_menu.paused || !input.pressed(Action::Select))
-    {
+    if pause_menu.paused || !input.pressed(Action::Select) {
         controls_state.end_slider_drag();
+        if let Some(video) = morph.video_mut() {
+            video.controls.end_slider_drag();
+        }
     }
 }
 
@@ -965,6 +965,7 @@ pub(crate) fn reveal_hovered_videos(
     camera_query: Query<(&Camera, &GlobalTransform), With<FlyCamera>>,
     billboards: Query<(&MediaBillboard, &GlobalTransform, &Visibility)>,
     strip_parts: VideoStripHitQuery,
+    mut morph: ResMut<ImageMorph>,
 ) {
     controls_state.tick_reveals(time.delta_secs());
     // A look drag sweeps the scene under the parked pointer, which moves it
@@ -987,6 +988,10 @@ pub(crate) fn reveal_hovered_videos(
     else {
         return;
     };
+    if let Some(video) = morph.video_mut() {
+        video.controls.reveal(MORPH_CHANNEL);
+        return;
+    }
     let Some(hit) = nearest_billboard_hit(
         ray_origin,
         ray_direction,
@@ -1017,6 +1022,7 @@ pub(crate) fn handle_video_keyboard(
     hover: Res<BillboardHover>,
     billboards: Query<&MediaBillboard>,
     mut playback: VideoPlaybackControl,
+    mut morph: ResMut<ImageMorph>,
 ) {
     if pause_menu.paused {
         return;
@@ -1025,6 +1031,19 @@ pub(crate) fn handle_video_keyboard(
     let seek_steps = i32::from(input.just_pressed(Action::SeekForward))
         - i32::from(input.just_pressed(Action::SeekBack));
     if !toggle && seek_steps == 0 {
+        return;
+    }
+    if let Some(video) = morph.video_mut() {
+        video.controls.reveal(MORPH_CHANNEL);
+        if toggle {
+            video.controls.toggle_playing(MORPH_CHANNEL);
+        }
+        if seek_steps != 0 {
+            video.controls.seek_by(
+                MORPH_CHANNEL,
+                seek_steps as f32 * VIDEO_KEYBOARD_SEEK_SECONDS,
+            );
+        }
         return;
     }
     let hovered_video = billboards

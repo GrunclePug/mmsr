@@ -42,7 +42,7 @@ use crate::media_probe::{MediaInfo, MediaProbe, MediaProbes};
 use crate::media_settings::{MediaSettings, SubtitleChoice, VideoFileSettings};
 use crate::scenery::Simulation;
 use crate::ui_gallery::UiGalleryRun;
-use crate::video_controls::{format_seconds_mmss, VideoControlsState};
+use crate::video_controls::{format_seconds_mmss, VideoControlsOwner, VideoControlsState};
 use crate::video_stream::VideoPlaybackState;
 use crate::video_strip::{nearest_strip_hit, VideoStripHitQuery};
 use crate::{ExplorerScene, FlyCamera};
@@ -117,6 +117,7 @@ pub(crate) fn billboard_menu_systems(
 #[derive(Clone)]
 enum MenuTarget {
     Billboard(MenuItem),
+    Morph(Arc<str>),
     Folder(FolderKey),
     Space,
 }
@@ -193,7 +194,7 @@ impl BillboardMenuTarget {
     pub(crate) fn point_key(&self) -> Option<&str> {
         match self.0.as_ref()? {
             MenuTarget::Billboard(item) => item.point_key.as_deref(),
-            MenuTarget::Folder(_) | MenuTarget::Space => None,
+            MenuTarget::Folder(_) | MenuTarget::Space | MenuTarget::Morph(_) => None,
         }
     }
 
@@ -296,14 +297,24 @@ pub(crate) fn open_billboard_menu(
     } else {
         base_pick.combine_hit(hero_hit, ray_origin, ray_direction, camera_global)
     };
-    let image_id = nearest_strip_hit(
+    let strip = nearest_strip_hit(
         ray_origin,
         ray_direction,
         &strip_parts,
         billboard_hit.map(|hit| hit.distance),
     )
-    .map(|hit| hit.image_id)
-    .or(billboard_hit.map(|hit| hit.image_id));
+    .map(|hit| hit.owner);
+    let image_id = match strip {
+        Some(VideoControlsOwner::Morph) => {
+            if let Some(video) = media.morph.video() {
+                target.0 = Some(MenuTarget::Morph(video.clip.settings_key.clone()));
+                menu.open(cursor, morph_menu_model(video, &media.settings));
+            }
+            return;
+        }
+        Some(VideoControlsOwner::Billboard(id)) => Some(id),
+        None => billboard_hit.map(|hit| hit.image_id),
+    };
     let handle = handles
         .hit(ray_origin, ray_direction)
         .filter(|handle| billboard_hit.is_none_or(|hit| handle.distance < hit.distance));
@@ -439,6 +450,17 @@ pub(crate) fn refresh_billboard_menu(
     }
     let item = match current {
         MenuTarget::Billboard(item) => item,
+        MenuTarget::Morph(key) => {
+            if let Some(video) = morph
+                .video()
+                .filter(|video| *key == video.clip.settings_key)
+            {
+                menu.update(morph_menu_model(video, &media_settings));
+            } else {
+                menu.close();
+            }
+            return;
+        }
         MenuTarget::Folder(folder) => {
             if scene
                 .folders
@@ -634,15 +656,26 @@ pub(crate) fn apply_billboard_menu_commands(
                 ),
                 Some(MenuTarget::Space) => (ActionTargetScope::Space, None),
                 Some(MenuTarget::Folder(_)) => (ActionTargetScope::Folder, None),
-                None => continue,
+                None | Some(MenuTarget::Morph(_)) => continue,
             };
             item_actions.handle_command(action, scope, point_key);
+            continue;
+        }
+        let settings_key = match target.0.as_ref() {
+            Some(MenuTarget::Billboard(item)) => &item.settings_key,
+            Some(MenuTarget::Morph(key))
+                if morph.video().is_some_and(|v| v.clip.settings_key == *key) =>
+            {
+                key
+            }
+            _ => continue,
+        };
+        if apply_video_setting(&mut media_settings, settings_key, command.clone()) {
             continue;
         }
         let Some(MenuTarget::Billboard(MenuItem {
             image_id,
             path,
-            settings_key,
             point_key,
             primary_rev,
             ..
@@ -650,40 +683,7 @@ pub(crate) fn apply_billboard_menu_commands(
         else {
             continue;
         };
-        let shift_delay =
-            |delay_ms: i32, step_ms: i32| (delay_ms + step_ms).clamp(-MAX_DELAY_MS, MAX_DELAY_MS);
         match command {
-            BillboardMenuCommand::SetLooping(looping) => {
-                media_settings.update(settings_key, |video| video.looping = looping);
-            }
-            BillboardMenuCommand::SetSpeed(speed) => {
-                media_settings.update(settings_key, |video| video.speed = speed);
-            }
-            BillboardMenuCommand::SetAudioTrack(stream_index) => {
-                media_settings.update(settings_key, |video| video.audio_track = Some(stream_index));
-            }
-            BillboardMenuCommand::ShiftAudioDelay(step_ms) => {
-                media_settings.update(settings_key, |video| {
-                    video.audio_delay_ms = shift_delay(video.audio_delay_ms, step_ms);
-                })
-            }
-            BillboardMenuCommand::ResetAudioDelay => {
-                media_settings.update(settings_key, |video| video.audio_delay_ms = 0);
-            }
-            BillboardMenuCommand::SetSubtitles(choice) => {
-                media_settings.update(settings_key, |video| video.subtitles = choice);
-            }
-            BillboardMenuCommand::ShiftSubtitleDelay(step_ms) => {
-                media_settings.update(settings_key, |video| {
-                    video.subtitle_delay_ms = shift_delay(video.subtitle_delay_ms, step_ms);
-                });
-            }
-            BillboardMenuCommand::ResetSubtitleDelay => {
-                media_settings.update(settings_key, |video| video.subtitle_delay_ms = 0);
-            }
-            BillboardMenuCommand::ResetVideoSettings => {
-                media_settings.update(settings_key, VideoFileSettings::reset_playback);
-            }
             BillboardMenuCommand::SaveFrame => {
                 // The frame on screen, not the clock's exact time, which
                 // is usually part way to the next frame.
@@ -737,13 +737,54 @@ pub(crate) fn apply_billboard_menu_commands(
                 settings_key,
                 &mut clipboard,
             ),
-            // Handled before a billboard target was required.
-            BillboardMenuCommand::Discover
-            | BillboardMenuCommand::FindSimilar
-            | BillboardMenuCommand::Folder(_)
-            | BillboardMenuCommand::Action(_) => {}
+            // Handled before a billboard was required.
+            _ => {}
         }
     }
+}
+
+fn apply_video_setting(
+    media_settings: &mut MediaSettings,
+    settings_key: &Arc<str>,
+    command: BillboardMenuCommand,
+) -> bool {
+    let shift_delay =
+        |delay_ms: i32, step_ms: i32| (delay_ms + step_ms).clamp(-MAX_DELAY_MS, MAX_DELAY_MS);
+    match command {
+        BillboardMenuCommand::SetLooping(looping) => {
+            media_settings.update(settings_key, |video| video.looping = looping);
+        }
+        BillboardMenuCommand::SetSpeed(speed) => {
+            media_settings.update(settings_key, |video| video.speed = speed);
+        }
+        BillboardMenuCommand::SetAudioTrack(stream_index) => {
+            media_settings.update(settings_key, |video| video.audio_track = Some(stream_index));
+        }
+        BillboardMenuCommand::ShiftAudioDelay(step_ms) => {
+            media_settings.update(settings_key, |video| {
+                video.audio_delay_ms = shift_delay(video.audio_delay_ms, step_ms);
+            })
+        }
+        BillboardMenuCommand::ResetAudioDelay => {
+            media_settings.update(settings_key, |video| video.audio_delay_ms = 0);
+        }
+        BillboardMenuCommand::SetSubtitles(choice) => {
+            media_settings.update(settings_key, |video| video.subtitles = choice);
+        }
+        BillboardMenuCommand::ShiftSubtitleDelay(step_ms) => {
+            media_settings.update(settings_key, |video| {
+                video.subtitle_delay_ms = shift_delay(video.subtitle_delay_ms, step_ms);
+            });
+        }
+        BillboardMenuCommand::ResetSubtitleDelay => {
+            media_settings.update(settings_key, |video| video.subtitle_delay_ms = 0);
+        }
+        BillboardMenuCommand::ResetVideoSettings => {
+            media_settings.update(settings_key, VideoFileSettings::reset_playback);
+        }
+        _ => return false,
+    }
+    true
 }
 
 /// The menu of an image in file `path`.
@@ -921,16 +962,25 @@ fn file_actions() -> impl Iterator<Item = ContextMenuItem<BillboardMenuCommand>>
     })
 }
 
-/// The menu of the video in file `path`.
-fn video_menu_model(
-    image_id: usize,
-    path: &str,
-    probe: Option<&MediaProbe>,
-    settings: &VideoFileSettings,
+fn morph_menu_model(
+    video: &crate::image_morph::MorphPlayback,
+    media: &MediaSettings,
 ) -> ContextMenuModel<BillboardMenuCommand> {
-    let info = probe.and_then(MediaProbe::info);
-    let reading = matches!(probe, None | Some(MediaProbe::Pending));
-    let mut sections = vec![
+    let clip = &video.clip;
+    let mut sections = playback_sections(Some(&clip.info), false, &media.video(&clip.settings_key));
+    sections.push(reset_video_section());
+    ContextMenuModel {
+        title: file_name(&clip.path.to_string_lossy()),
+        sections,
+    }
+}
+
+fn playback_sections(
+    info: Option<&MediaInfo>,
+    reading: bool,
+    settings: &VideoFileSettings,
+) -> Vec<ContextMenuSection<BillboardMenuCommand>> {
+    vec![
         ContextMenuSection {
             heading: Some("Playback".to_owned()),
             items: vec![
@@ -967,24 +1017,36 @@ fn video_menu_model(
                 },
             ],
         },
-        ContextMenuSection {
-            heading: Some("Subtitles".to_owned()),
-            items: vec![
-                track_item(
-                    reading,
-                    info.map(|info| subtitle_track_item(info, settings)),
-                ),
-                ContextMenuItem::Stepper {
-                    label: "Delay".to_owned(),
-                    value: delay_label(settings.subtitle_delay_ms),
-                    decrease: BillboardMenuCommand::ShiftSubtitleDelay(-SUBTITLE_DELAY_STEP_MS),
-                    increase: BillboardMenuCommand::ShiftSubtitleDelay(SUBTITLE_DELAY_STEP_MS),
-                    reset: (settings.subtitle_delay_ms != 0)
-                        .then_some(BillboardMenuCommand::ResetSubtitleDelay),
-                },
-            ],
-        },
-    ];
+    ]
+}
+
+/// The menu of the video in file `path`.
+fn video_menu_model(
+    image_id: usize,
+    path: &str,
+    probe: Option<&MediaProbe>,
+    settings: &VideoFileSettings,
+) -> ContextMenuModel<BillboardMenuCommand> {
+    let info = probe.and_then(MediaProbe::info);
+    let reading = matches!(probe, None | Some(MediaProbe::Pending));
+    let mut sections = playback_sections(info, reading, settings);
+    sections.push(ContextMenuSection {
+        heading: Some("Subtitles".to_owned()),
+        items: vec![
+            track_item(
+                reading,
+                info.map(|info| subtitle_track_item(info, settings)),
+            ),
+            ContextMenuItem::Stepper {
+                label: "Delay".to_owned(),
+                value: delay_label(settings.subtitle_delay_ms),
+                decrease: BillboardMenuCommand::ShiftSubtitleDelay(-SUBTITLE_DELAY_STEP_MS),
+                increase: BillboardMenuCommand::ShiftSubtitleDelay(SUBTITLE_DELAY_STEP_MS),
+                reset: (settings.subtitle_delay_ms != 0)
+                    .then_some(BillboardMenuCommand::ResetSubtitleDelay),
+            },
+        ],
+    });
     let mut file_items = info.map(file_details).unwrap_or_default();
     if !path.is_empty() {
         file_items.push(ContextMenuItem::Action {
@@ -1000,16 +1062,20 @@ fn video_menu_model(
             items: file_items,
         });
     }
-    sections.push(ContextMenuSection {
+    sections.push(reset_video_section());
+    ContextMenuModel {
+        title: file_name(path),
+        sections,
+    }
+}
+
+fn reset_video_section() -> ContextMenuSection<BillboardMenuCommand> {
+    ContextMenuSection {
         heading: None,
         items: vec![ContextMenuItem::Action {
             label: "Reset video settings".to_owned(),
             command: BillboardMenuCommand::ResetVideoSettings,
         }],
-    });
-    ContextMenuModel {
-        title: file_name(path),
-        sections,
     }
 }
 
