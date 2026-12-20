@@ -239,6 +239,7 @@ fn find_point<'a>(
 fn right_click_blocked_by_surface(ui_capture: &UiInputCapture) -> bool {
     ui_capture.pointer_over_live_window
         || ui_capture.pointer_over_live_window_bar
+        || ui_capture.pointer_over_discover_bar
         || ui_capture.pointer_over_plugin_surface
 }
 
@@ -1582,6 +1583,10 @@ mod tests {
         }));
         assert!(right_click_blocked_by_surface(&UiInputCapture {
             pointer_over_live_window_bar: true,
+            ..default()
+        }));
+        assert!(right_click_blocked_by_surface(&UiInputCapture {
+            pointer_over_discover_bar: true,
             ..default()
         }));
     }

@@ -1887,6 +1887,8 @@ pub struct DiscoverUiPointer {
     pub cursor: Option<Vec2>,
     /// Whether this frame's pointer belongs to the in-world Discover UI.
     pub over_ui: bool,
+    /// Whether the pointer is hovering the gallery's drag handle bar.
+    pub over_bar: bool,
     /// The pointer is over a world card's icon and owns the click itself.
     pub ui_click: bool,
     /// The UI node held by the current press across frames.

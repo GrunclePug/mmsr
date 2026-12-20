@@ -36,6 +36,7 @@ use super::menu::{window_menu_model, LiveWindowMenuCommand, LiveWindowMenuTarget
 use super::scan_codes::{key_code, scan_code};
 use super::{LiveScreen, LiveWindow, LiveWindowBar, LiveWindowContent};
 use crate::billboard_menu::WorldRightClick;
+use crate::discover_world::{DiscoverGalleryBar, DiscoverGallerySurface};
 use crate::image_loading::MediaBillboard;
 use crate::manual_spacing::{nearest_billboard_hit, SelectionState};
 use crate::video_controls::ray_rect_hit;
@@ -166,6 +167,24 @@ pub(super) struct PointerRay<'w, 's> {
     >,
 }
 
+/// Logical pointer position on the host window, falling back to the
+/// passthrough system pointer while the viewer window lets clicks through
+/// to a live window.
+pub(crate) fn host_cursor_position(
+    window: &Window,
+    cursor_options: Option<&CursorOptions>,
+    passthrough: Option<&LivePassthrough>,
+) -> Option<Vec2> {
+    if cursor_options.is_none_or(|options| options.hit_test) {
+        return window.cursor_position();
+    }
+    let [x, y] = passthrough?.session()?.pointer_on_host()?;
+    let cursor = Vec2::new(x as f32, y as f32) / window.scale_factor();
+    Rect::from_corners(Vec2::ZERO, window.size())
+        .contains(cursor)
+        .then_some(cursor)
+}
+
 impl PointerRay<'_, '_> {
     /// The pointer over the view, in logical window coordinates. While the
     /// view lets the pointer through, its window gets no pointer events, so
@@ -177,14 +196,7 @@ impl PointerRay<'_, '_> {
         if self.right_drag.look_dragging() {
             return Some(window.size() * 0.5);
         }
-        if cursor_options.hit_test {
-            return window.cursor_position();
-        }
-        let [x, y] = self.passthrough.session()?.pointer_on_host()?;
-        let cursor = Vec2::new(x as f32, y as f32) / window.scale_factor();
-        Rect::from_corners(Vec2::ZERO, window.size())
-            .contains(cursor)
-            .then_some(cursor)
+        host_cursor_position(window, Some(cursor_options), Some(&self.passthrough))
     }
 
     /// While the view lets the pointer through: the pointer in physical
@@ -250,6 +262,13 @@ type InterfaceNodes<'w, 's> = Query<
     With<Interaction>,
 >;
 
+type DiscoverPartQuery<'w, 's> = Query<
+    'w,
+    's,
+    (&'static GlobalTransform, &'static InheritedVisibility),
+    Or<(With<DiscoverGallerySurface>, With<DiscoverGalleryBar>)>,
+>;
+
 /// Finds the window part under the pointer, before anything in the world
 /// reads this frame's clicks. Content claims the pointer for its
 /// application; a bar leaves presses to the selection and only keeps its
@@ -258,8 +277,10 @@ type InterfaceNodes<'w, 's> = Query<
 pub(super) fn track_live_window_pointer(
     pause_menu: Res<PauseMenuState>,
     scene: Res<ExplorerScene>,
+    gizmo: Option<Res<crate::manual_spacing::TranslateGizmo>>,
     ray: PointerRay,
     parts: PartQuery,
+    discover_parts: DiscoverPartQuery,
     windows: Query<&LiveWindow>,
     billboards: Query<(&MediaBillboard, &GlobalTransform, &Visibility)>,
     interface: InterfaceNodes,
@@ -280,35 +301,58 @@ pub(super) fn track_live_window_pointer(
         }
     }
     pointer.hovered = None;
-    if !pause_menu.paused && !capture.pointer_over_ui {
+    if !pause_menu.paused && !capture.pointer_over_ui && !capture.pointer_over_discover_bar {
         if let Some((origin, direction)) = ray.drawn() {
-            let nearest_window = parts
-                .iter()
-                .filter(|(_, visibility, _, _)| visibility.get())
-                .filter_map(|(transform, _, content, bar)| {
-                    let (distance, _) =
-                        ray_rect_hit(origin, direction, transform, UNIT_HALF_EXTENTS)?;
-                    let (window, part) = match (content, bar) {
-                        (Some(content), _) => (content.window, WindowPart::Content),
-                        (None, Some(bar)) => (bar.window, WindowPart::Bar),
-                        (None, None) => return None,
-                    };
-                    Some(WindowHit {
-                        window,
-                        part,
-                        distance,
-                        accepts_input: windows
-                            .get(window)
-                            .is_ok_and(|live| Passthrough::check_target(live.id).is_ok()),
+            // A visible translate gizmo draws over the whole scene and owns
+            // presses on its arrows even when a live window sits behind it.
+            let over_gizmo = gizmo
+                .as_deref()
+                .and_then(|gizmo| gizmo.axis_under_ray(origin, direction))
+                .is_some();
+            if !over_gizmo {
+                let nearest_window = parts
+                    .iter()
+                    .filter(|(_, visibility, _, _)| visibility.get())
+                    .filter_map(|(transform, _, content, bar)| {
+                        let (distance, _) =
+                            ray_rect_hit(origin, direction, transform, UNIT_HALF_EXTENTS)?;
+                        let (window, part) = match (content, bar) {
+                            (Some(content), _) => (content.window, WindowPart::Content),
+                            (None, Some(bar)) => (bar.window, WindowPart::Bar),
+                            (None, None) => return None,
+                        };
+                        Some(WindowHit {
+                            window,
+                            part,
+                            distance,
+                            accepts_input: windows
+                                .get(window)
+                                .is_ok_and(|live| Passthrough::check_target(live.id).is_ok()),
+                        })
                     })
-                })
-                .min_by(|left, right| left.distance.total_cmp(&right.distance));
-            // A picture in front of the window keeps the pointer.
-            let nearest_picture =
-                nearest_billboard_hit(origin, direction, scene.billboard_world_size, &billboards);
-            pointer.hovered = nearest_window.filter(|hit| {
-                nearest_picture.is_none_or(|picture| hit.distance < picture.distance)
-            });
+                    .min_by(|left, right| left.distance.total_cmp(&right.distance));
+                // A picture or Discover gallery surface/bar in front of the
+                // window keeps the pointer (even when Discover itself yielded
+                // to a closer atlas picture or video strip).
+                let nearest_picture = nearest_billboard_hit(
+                    origin,
+                    direction,
+                    scene.billboard_world_size,
+                    &billboards,
+                );
+                let nearest_discover = discover_parts
+                    .iter()
+                    .filter(|(_, visibility)| visibility.get())
+                    .filter_map(|(transform, _)| {
+                        ray_rect_hit(origin, direction, transform, UNIT_HALF_EXTENTS)
+                            .map(|(distance, _)| distance)
+                    })
+                    .min_by(f32::total_cmp);
+                pointer.hovered = nearest_window.filter(|hit| {
+                    nearest_picture.is_none_or(|picture| hit.distance < picture.distance)
+                        && nearest_discover.is_none_or(|discover| hit.distance < discover)
+                });
+            }
         }
     }
     let mut window_holds_pointer = false;
@@ -317,12 +361,13 @@ pub(super) fn track_live_window_pointer(
     {
         window_holds_pointer = session.window_holds_pointer();
         if !window_holds_pointer
-            && pointer
+            && !pointer
                 .hovered
-                .is_some_and(|hit| hit.part == WindowPart::Content && !hit.accepts_input)
+                .is_some_and(|hit| hit.part == WindowPart::Content && hit.accepts_input)
         {
             // An embedded aim from the last frame must not receive this
-            // frame's pointer events over a view-only window.
+            // frame's pointer events once the pointer leaves interactive
+            // content (onto Discover, a bar, a gizmo arrow, or a view-only window).
             let _ = session.aim(None);
         }
         let size = window.resolution.physical_size();
@@ -567,7 +612,7 @@ pub(super) fn forward_host_input_to_session(
             continue;
         };
         let pressed = event.state.is_pressed();
-        if pressed && (menus_open || capture.pointer_over_ui) {
+        if pressed && (menus_open || capture.pointer_over_ui || capture.pointer_over_discover_bar) {
             if matches!(session.foreground(), Foreground::Window(id) if id.is_embedded()) {
                 session.take_foreground();
             }
@@ -576,7 +621,7 @@ pub(super) fn forward_host_input_to_session(
         session.forward_host_button(button, pressed);
     }
 
-    if menus_open || capture.pointer_over_ui {
+    if menus_open || capture.pointer_over_ui || capture.pointer_over_discover_bar {
         wheel_events.clear();
     } else {
         for wheel in wheel_events.read() {

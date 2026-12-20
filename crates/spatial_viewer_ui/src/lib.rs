@@ -27,6 +27,8 @@ pub use graphics_panel::{handle_graphics_buttons, update_graphics_ui};
 pub mod hover_tip;
 pub use hover_tip::{hover_tip_rect, spawn_hover_tip, update_hover_tip, HoverTip};
 mod hud_chrome;
+#[doc(hidden)]
+pub use hud_chrome::{sync_menu_layout, ClosedMenu};
 pub use hud_chrome::{HudFramePlugin, HudViewCamera};
 mod hud_frame;
 pub mod hud_style;
@@ -742,6 +744,10 @@ pub struct UiInputCapture {
     /// bar is the window's handle), but its right-click opens the window's
     /// menu. Set with `pointer_over_live_window`.
     pub pointer_over_live_window_bar: bool,
+    /// The cursor is over the in-world Discover gallery's drag handle bar:
+    /// left presses belong to the viewer's selection tools, while live windows
+    /// and picture menus behind the bar must yield.
+    pub pointer_over_discover_bar: bool,
     /// The cursor is over a sandboxed plugin surface (HUD panel, 2D canvas, or
     /// interactive 3D primitive). Included in [`Self::pointer_taken`] and
     /// [`Self::wants_pointer`] so world-space tools yield automatically.
@@ -785,9 +791,9 @@ pub fn update_ui_input_capture(
     mut removed_interactions: RemovedComponents<Interaction>,
     mut cached_over_ui: Local<Option<bool>>,
 ) {
-    // In-world Discover maps its pointer from the gallery billboard UV: the
-    // pointer owns UI clicks when it hits interactive UI, but clicking the
-    // panel's own background can still select or move the billboard itself.
+    // In-world Discover maps its pointer from the gallery content surface: the
+    // pointer belongs to the Discover UI anywhere on the panel, while the drag
+    // handle bar below it leaves the pointer to the viewer's selection tools.
     let world_pointer = in_world
         .as_deref()
         .filter(|world| world.enabled)
@@ -811,6 +817,11 @@ pub fn update_ui_input_capture(
             }
         }
     };
+    let pointer_over_discover_bar = in_world.as_deref().is_some_and(|world| world.enabled)
+        && pause_menu.discovering()
+        && discover_pointer
+            .as_deref()
+            .is_some_and(|pointer| pointer.over_bar);
     // The catalog options screen only opens with the pause menu, so `paused`
     // alone covers every menu level. Per-frame overlay flags (`context_menu_open`,
     // `pointer_over_live_window*`, `pointer_over_plugin_surface`) reset here
@@ -821,6 +832,7 @@ pub fn update_ui_input_capture(
         context_menu_open: false,
         pointer_over_live_window: false,
         pointer_over_live_window_bar: false,
+        pointer_over_discover_bar,
         pointer_over_plugin_surface: false,
     };
     capture.set_if_neq(next);

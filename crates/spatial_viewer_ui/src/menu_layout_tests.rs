@@ -4784,8 +4784,8 @@ mod discover_layout_tests {
             assert!(pointer.over_ui);
         }
 
-        // Clicking the panel's own background does not claim the pointer for UI
-        // buttons, leaving world selection free to grab the billboard.
+        // Moving onto the panel's own background still keeps pointer ownership
+        // inside Discover (the drag bar below handles selection and movement).
         {
             let mut pointer = app.world_mut().resource_mut::<crate::DiscoverUiPointer>();
             pointer.cursor = Some(panel_corner);
@@ -4795,8 +4795,8 @@ mod discover_layout_tests {
             let world = app.world();
             let pointer = world.resource::<crate::DiscoverUiPointer>();
             assert!(
-                !pointer.over_ui,
-                "panel background leaves the pointer to the world billboard"
+                pointer.over_ui,
+                "panel background claims pointer so clicks don't leak into the world"
             );
             assert_eq!(
                 pointer.pressed,
@@ -4823,6 +4823,31 @@ mod discover_layout_tests {
             app.world().resource::<crate::DiscoverUiPointer>().pressed,
             None
         );
+
+        // Even at the outermost corner of the opaque gallery quad (outside any
+        // rounded/chamfered node bounds), a surface hit still claims `over_ui`
+        // so clicks and scroll cannot leak through to the scene behind it.
+        {
+            let mut pointer = app.world_mut().resource_mut::<crate::DiscoverUiPointer>();
+            pointer.cursor = Some(Vec2::new(0.5, 0.5));
+        }
+        app.update();
+        {
+            let world = app.world();
+            let pointer = world.resource::<crate::DiscoverUiPointer>();
+            assert!(
+                pointer.over_ui,
+                "opaque gallery quad corner still claims pointer ownership"
+            );
+            assert_eq!(
+                world.get::<Interaction>(button).copied(),
+                Some(Interaction::None)
+            );
+            assert_eq!(
+                world.get::<Interaction>(panel).copied(),
+                Some(Interaction::None)
+            );
+        }
 
         // A pointer miss clears every offscreen interaction and relative cursor.
         app.world_mut()

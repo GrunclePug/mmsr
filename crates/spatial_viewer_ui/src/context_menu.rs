@@ -220,11 +220,34 @@ pub enum ContextMenuSystems {
     Render,
 }
 
-pub struct ContextMenuPlugin<C>(PhantomData<C>);
+#[derive(Resource)]
+struct ContextMenuPlacement<C> {
+    mount_in_discover_world: bool,
+    _marker: PhantomData<C>,
+}
+
+pub struct ContextMenuPlugin<C> {
+    mount_in_discover_world: bool,
+    _marker: PhantomData<C>,
+}
 
 impl<C> Default for ContextMenuPlugin<C> {
     fn default() -> Self {
-        Self(PhantomData)
+        Self {
+            mount_in_discover_world: false,
+            _marker: PhantomData,
+        }
+    }
+}
+
+impl<C> ContextMenuPlugin<C> {
+    /// Mounts this menu onto the offscreen Discover UI surface when in-world
+    /// Discover is active (for menus opened inside the Discover panel itself).
+    pub fn in_discover_world() -> Self {
+        Self {
+            mount_in_discover_world: true,
+            _marker: PhantomData,
+        }
     }
 }
 
@@ -232,6 +255,10 @@ impl<C: Clone + PartialEq + Send + Sync + 'static> Plugin for ContextMenuPlugin<
     fn build(&self, app: &mut App) {
         // The pause key closes the menu, read through the bindings.
         app.init_resource::<ContextMenu<C>>()
+            .insert_resource(ContextMenuPlacement::<C> {
+                mount_in_discover_world: self.mount_in_discover_world,
+                _marker: PhantomData,
+            })
             .init_resource::<ControlBindings>()
             .init_resource::<ControlInputState>()
             .init_resource::<TypingFocus>()
@@ -278,10 +305,12 @@ struct ContextMenuRoot<C> {
     marker: PhantomData<C>,
 }
 
-/// Marker on every context menu root so the viewer can move it onto the
-/// in-world Discover UI layer while that billboard is active.
+/// Marker on every context menu root so the viewer can tell Discover-owned
+/// menus apart from main-window menus when routing the in-world UI layer.
 #[derive(Component)]
-pub struct ContextMenuRootMarker;
+pub struct ContextMenuRootMarker {
+    pub in_discover_world: bool,
+}
 
 /// A submenu's panel, fitted inside the window like the menu itself.
 #[derive(Component)]
@@ -373,6 +402,7 @@ fn handle_context_menu_input<C: Clone + PartialEq + Send + Sync + 'static>(
 fn sync_context_menu_widget<C: Clone + PartialEq + Send + Sync + 'static>(
     mut commands: Commands,
     menu: Res<ContextMenu<C>>,
+    placement: Option<Res<ContextMenuPlacement<C>>>,
     pause_menu: Option<Res<crate::PauseMenuState>>,
     in_world: Option<Res<crate::DiscoverInWorld>>,
     roots: Query<(Entity, &ContextMenuRoot<C>)>,
@@ -392,12 +422,14 @@ fn sync_context_menu_widget<C: Clone + PartialEq + Send + Sync + 'static>(
     let Some(open) = menu.open.as_ref() else {
         return;
     };
-    let active = crate::discover_in_world_active(
-        in_world.as_deref(),
-        pause_menu
-            .as_deref()
-            .unwrap_or(&crate::PauseMenuState::default()),
-    );
+    let in_discover_world = placement.is_some_and(|p| p.mount_in_discover_world);
+    let active = in_discover_world
+        && crate::discover_in_world_active(
+            in_world.as_deref(),
+            pause_menu
+                .as_deref()
+                .unwrap_or(&crate::PauseMenuState::default()),
+        );
     let size = if active {
         in_world
             .as_deref()
@@ -412,7 +444,14 @@ fn sync_context_menu_widget<C: Clone + PartialEq + Send + Sync + 'static>(
     let parent = active
         .then(|| in_world.as_deref().and_then(|world| world.root))
         .flatten();
-    spawn_menu_widget(&mut commands, open, menu.revision, size, parent);
+    spawn_menu_widget(
+        &mut commands,
+        open,
+        menu.revision,
+        size,
+        parent,
+        in_discover_world,
+    );
 }
 
 type SubmenuPlacementQuery<'w, 's, C> = Query<
@@ -431,18 +470,20 @@ type SubmenuPlacementQuery<'w, 's, C> = Query<
 /// are known. Each stays hidden until it stands where it will be shown.
 fn place_context_menu<C: Clone + PartialEq + Send + Sync + 'static>(
     mut menu: ResMut<ContextMenu<C>>,
+    placement: Option<Res<ContextMenuPlacement<C>>>,
     pause_menu: Option<Res<crate::PauseMenuState>>,
     in_world: Option<Res<crate::DiscoverInWorld>>,
     windows: Query<&Window, With<PrimaryWindow>>,
     mut roots: Query<(&ComputedNode, &mut Node, &mut Visibility), With<ContextMenuRoot<C>>>,
     mut submenus: SubmenuPlacementQuery<C>,
 ) {
-    let active = crate::discover_in_world_active(
-        in_world.as_deref(),
-        pause_menu
-            .as_deref()
-            .unwrap_or(&crate::PauseMenuState::default()),
-    );
+    let active = placement.is_some_and(|p| p.mount_in_discover_world)
+        && crate::discover_in_world_active(
+            in_world.as_deref(),
+            pause_menu
+                .as_deref()
+                .unwrap_or(&crate::PauseMenuState::default()),
+        );
     let window_size = if active {
         in_world
             .as_deref()
@@ -503,6 +544,7 @@ fn spawn_menu_widget<C: Clone + PartialEq + Send + Sync + 'static>(
     revision: u64,
     window_size: Vec2,
     parent: Option<Entity>,
+    in_discover_world: bool,
 ) {
     let (position, visibility) = match open.placed_at {
         Some(placed) => (placed, Visibility::Inherited),
@@ -533,7 +575,7 @@ fn spawn_menu_widget<C: Clone + PartialEq + Send + Sync + 'static>(
                 revision,
                 marker: PhantomData,
             },
-            ContextMenuRootMarker,
+            ContextMenuRootMarker { in_discover_world },
         ))
         .id();
     if let Some(parent) = parent {
@@ -951,7 +993,14 @@ mod tests {
         };
         {
             let mut commands = world.commands();
-            spawn_menu_widget(&mut commands, &open, 1, Vec2::new(1920.0, 1080.0), None);
+            spawn_menu_widget(
+                &mut commands,
+                &open,
+                1,
+                Vec2::new(1920.0, 1080.0),
+                None,
+                false,
+            );
         }
         world.flush();
 
@@ -966,5 +1015,80 @@ mod tests {
         let title_text = world.get::<Text>(title_child).expect("title text");
         assert_eq!(title_text.0.chars().count(), MENU_TITLE_MAX_CHARS);
         assert!(title_text.0.ends_with(".png"));
+    }
+
+    #[test]
+    fn only_discover_scoped_context_menus_mount_onto_offscreen_discover_root() {
+        #[derive(Clone, Debug, PartialEq)]
+        enum SceneCommand {
+            Inspect,
+        }
+
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            bevy::input::InputPlugin,
+            ContextMenuPlugin::<SceneCommand>::default(),
+            ContextMenuPlugin::<Command>::in_discover_world(),
+        ))
+        .init_resource::<crate::UiInputCapture>()
+        .init_resource::<crate::PauseMenuState>()
+        .init_resource::<crate::DiscoverInWorld>();
+
+        let discover_root = app.world_mut().spawn_empty().id();
+        app.world_mut().spawn((Window::default(), PrimaryWindow));
+        {
+            let mut pause = app.world_mut().resource_mut::<crate::PauseMenuState>();
+            pause.open_discovery();
+            let mut world = app.world_mut().resource_mut::<crate::DiscoverInWorld>();
+            world.enabled = true;
+            world.root = Some(discover_root);
+            world.size = UVec2::new(1600, 900);
+        }
+        app.world_mut()
+            .resource_mut::<ContextMenu<SceneCommand>>()
+            .open(
+                Vec2::new(40.0, 40.0),
+                ContextMenuModel {
+                    title: "Scene".into(),
+                    sections: vec![ContextMenuSection {
+                        heading: None,
+                        items: vec![ContextMenuItem::Toggle {
+                            label: "Inspect".into(),
+                            on: false,
+                            command: SceneCommand::Inspect,
+                        }],
+                    }],
+                },
+            );
+        app.world_mut()
+            .resource_mut::<ContextMenu<Command>>()
+            .open(Vec2::new(40.0, 40.0), model("1x"));
+        app.update();
+
+        let scene_root = {
+            let world = app.world_mut();
+            let mut q = world.query_filtered::<(Entity, &ContextMenuRootMarker, Option<&ChildOf>), With<ContextMenuRoot<SceneCommand>>>();
+            let (entity, marker, parent) = q.single(world).expect("scene menu spawned");
+            assert!(!marker.in_discover_world);
+            assert!(
+                parent.is_none(),
+                "scene context menu must stay on the main window, not DiscoverUiRoot"
+            );
+            entity
+        };
+        let discover_menu = {
+            let world = app.world_mut();
+            let mut q = world.query_filtered::<(Entity, &ContextMenuRootMarker, Option<&ChildOf>), With<ContextMenuRoot<Command>>>();
+            let (entity, marker, parent) = q.single(world).expect("discover menu spawned");
+            assert!(marker.in_discover_world);
+            assert_eq!(
+                parent.map(ChildOf::parent),
+                Some(discover_root),
+                "Discover context menu mounts onto DiscoverUiRoot"
+            );
+            entity
+        };
+        assert_ne!(scene_root, discover_menu);
     }
 }

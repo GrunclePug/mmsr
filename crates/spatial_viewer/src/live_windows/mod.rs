@@ -32,7 +32,7 @@ use spatial_viewer_ui::{
 use crate::manual_spacing::{handle_selection_and_drag, Placeable};
 use crate::BILLBOARD_WORLD_SIZE;
 pub(crate) use arrangement::{WindowArrangement, WindowArrangementSnapshot};
-pub(crate) use input::ViewPointer;
+pub(crate) use input::{host_cursor_position, LivePassthrough, ViewPointer};
 use menu::LiveWindowMenuCommand;
 
 /// World size of one window pixel, the same for every window so they keep
@@ -149,6 +149,13 @@ pub(crate) struct LiveWindow {
 #[derive(Component)]
 pub(crate) struct LiveWindowContent {
     window: Entity,
+}
+
+#[cfg(test)]
+impl LiveWindowContent {
+    pub(crate) fn for_test(window: Entity) -> Self {
+        Self { window }
+    }
 }
 
 /// The bar under a window, which moves it and opens its menu.

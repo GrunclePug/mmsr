@@ -28,7 +28,8 @@ use crate::axis_gizmo::{cursor_over_axis_gizmo, render_label_text, LabelTextLine
 use crate::image_loading::MediaBillboard;
 use crate::image_morph::{ImageMorph, MORPH_CHANNEL};
 use crate::manual_spacing::{
-    cursor_world_ray, nearest_billboard_hit, SelectionState, TranslateGizmo,
+    cursor_world_ray, nearest_billboard_hit, nearest_placeable_hit, PlaceablePoses, SelectionState,
+    TranslateGizmo,
 };
 use crate::media_settings::{MediaSettings, VideoFileSettings};
 use crate::video_controls::{
@@ -105,7 +106,7 @@ pub(crate) enum VideoStripPart {
 impl VideoStripPart {
     /// Parts a press can land on. The panels are among them so a press
     /// between controls is still the strip's, never the video's behind it.
-    fn hit_testable(self) -> bool {
+    pub(crate) fn hit_testable(self) -> bool {
         matches!(
             self,
             Self::Panel
@@ -308,6 +309,7 @@ pub(crate) fn handle_video_strip_input(
     gizmo: Res<TranslateGizmo>,
     parts: VideoStripHitQuery,
     billboards: Query<(&MediaBillboard, &GlobalTransform, &Visibility)>,
+    placeables: PlaceablePoses,
     mut playback: VideoPlaybackControl,
     mut morph: ResMut<ImageMorph>,
 ) {
@@ -362,13 +364,19 @@ pub(crate) fn handle_video_strip_input(
     {
         return;
     }
-    let occluder_distance = nearest_billboard_hit(
+    let billboard_distance = nearest_billboard_hit(
         ray_origin,
         ray_direction,
         scene.billboard_world_size,
         &billboards,
     )
     .map(|hit| hit.distance);
+    let placeable_distance =
+        nearest_placeable_hit(ray_origin, ray_direction, &placeables).map(|hit| hit.distance);
+    let occluder_distance = [billboard_distance, placeable_distance]
+        .into_iter()
+        .flatten()
+        .min_by(f32::total_cmp);
     let Some(hit) = nearest_strip_hit(ray_origin, ray_direction, &parts, occluder_distance) else {
         return;
     };

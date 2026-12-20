@@ -2,11 +2,11 @@
 //!
 //! Opening Discover no longer pauses flight or draws a fullscreen overlay: the
 //! whole Discover panel is rendered through a dedicated offscreen UI camera
-//! into a texture shown on one ordinary world billboard (`Mesh3d` +
-//! `MediaBillboard` + `Placeable`, faced by the existing billboard system).
-//! Pointer rays hitting that billboard are mapped from its UVs to UI logical
-//! pixels so tabs, buttons, sliders, scrollbars, hover tips, and text fields
-//! stay interactive in the world.
+//! into a texture shown on an interactive world surface with a drag handle bar
+//! below it (a [`Placeable`], like OS live windows). Pointer rays hitting the
+//! panel surface are mapped from its UVs to UI logical pixels so tabs, buttons,
+//! sliders, scrollbars, hover tips, and text fields stay interactive in the
+//! world, while the bar below selects and moves the gallery.
 //!
 //! Review tiles can also become world billboards: Expand spawns a card at its
 //! tile slot pose (slightly larger than the slot), Minimize animates it back to
@@ -20,31 +20,49 @@ use std::sync::Arc;
 
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::{ClearColorConfig, ImageRenderTarget, RenderTarget, RenderTargetInfo, Viewport};
+use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat, TextureUsages};
 use bevy::ui::UiSystems;
-use bevy::window::PrimaryWindow;
+use bevy::window::{CursorOptions, PrimaryWindow};
 use spatial_viewer_ui::discovery_panel::Panel;
 use spatial_viewer_ui::hover_tip::HoverTipRoot;
 use spatial_viewer_ui::hud_style::{ui_color, HudIcon, HudTheme};
 use spatial_viewer_ui::{
     BillboardFacingAxis, BillboardFacingSettings, ComboScrim, ComboTip, ContextMenuRootMarker,
-    ContextMenuSystems, DiscoverInWorld, DiscoverUiPointer, DiscoverWorldCommand, PauseMenuState,
-    PreviewTextureBank, RenderResolutionSettings, UiPointerInput, ViewerUiPanel,
+    ContextMenuSystems, ControlPanelState, DiscoverInWorld, DiscoverUiPointer,
+    DiscoverWorldCommand, PauseMenuState, PreviewTextureBank, RenderResolutionSettings,
+    UiPointerInput, ViewerUiPanel,
 };
 
+use crate::base_atlas::{combine_billboard_hit, BaseBillboardAtlas};
 use crate::image_loading::{
     billboard_rotation, content_half_extents, BillboardMesh, BillboardSurfaceAssets, MediaBillboard,
 };
-use crate::manual_spacing::{cursor_world_ray, Placeable};
+use crate::image_morph::ImageMorph;
+use crate::live_windows::{
+    host_cursor_position, LivePassthrough, LiveWindowBar, LiveWindowContent,
+};
+use crate::manual_spacing::{
+    cursor_world_ray_at, BillboardHit, Placeable, SelectionState, TranslateGizmo,
+};
+use crate::point_cloud::ViewBounds;
 use crate::video_controls::ray_rect_hit;
-use crate::{FlyCamera, BILLBOARD_WORLD_SIZE};
+use crate::video_strip::VideoStripHitQuery;
+use crate::{ExplorerScene, FlyCamera, BILLBOARD_WORLD_SIZE};
 
 /// Logical size of the offscreen Discover UI texture (16:9, matching the
 /// billboard's content aspect).
 pub(crate) const DISCOVER_UI_LOGICAL_SIZE: UVec2 = UVec2::new(1600, 900);
-/// World scale of the gallery billboard's square footprint.
+/// World scale of the gallery billboard's width relative to `BILLBOARD_WORLD_SIZE`.
 const GALLERY_SCALE: f32 = 1.75;
+/// Drag handle bar proportions in Discover UI logical pixels, matching live OS windows.
+const BAR_HEIGHT_PIXELS: f32 = 22.0;
+const BAR_GAP_PIXELS: f32 = 10.0;
+const BAR_MIN_WIDTH_PIXELS: f32 = 120.0;
+const BAR_MAX_WIDTH_PIXELS: f32 = 320.0;
+/// Share of the gallery's width the drag bar takes, clamped to the pixel bounds above.
+const BAR_WIDTH_SHARE: f32 = 0.3;
 /// How far in front of the camera the gallery billboard is first placed.
 const GALLERY_DISTANCE: f32 = BILLBOARD_WORLD_SIZE * 2.6;
 /// How far in front of the camera a double-click card appears.
@@ -72,6 +90,7 @@ pub(crate) struct DiscoverWorldPlugin;
 impl Plugin for DiscoverWorldPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<DiscoverWorldAssets>()
+            .init_resource::<DiscoverGalleryBarHover>()
             .add_systems(Startup, setup_discover_ui_surface)
             .add_systems(
                 PreUpdate,
@@ -84,6 +103,7 @@ impl Plugin for DiscoverWorldPlugin {
                 (
                     sync_discover_ui_surface,
                     sync_gallery_billboard,
+                    style_gallery_bar,
                     drain_world_commands,
                     sync_card_textures,
                     animate_minimizing_cards,
@@ -96,7 +116,10 @@ impl Plugin for DiscoverWorldPlugin {
 
 #[derive(Resource)]
 struct DiscoverWorldAssets {
+    quad: Option<Handle<Mesh>>,
     ui_material: Option<Handle<StandardMaterial>>,
+    bar_material: Option<Handle<StandardMaterial>>,
+    bar_hovered_material: Option<Handle<StandardMaterial>>,
     minimize_icon_material: Option<Handle<StandardMaterial>>,
     next_image_id: usize,
 }
@@ -104,11 +127,19 @@ struct DiscoverWorldAssets {
 impl Default for DiscoverWorldAssets {
     fn default() -> Self {
         Self {
+            quad: None,
             ui_material: None,
+            bar_material: None,
+            bar_hovered_material: None,
             minimize_icon_material: None,
             next_image_id: SYNTHETIC_IMAGE_ID_BASE,
         }
     }
+}
+
+#[derive(Resource, Default)]
+struct DiscoverGalleryBarHover {
+    hovered: bool,
 }
 
 impl DiscoverWorldAssets {
@@ -132,9 +163,19 @@ pub(crate) struct DiscoverUiRoot;
 #[derive(Component)]
 pub(crate) struct DiscoverBillboard;
 
-/// The single world billboard displaying the interactive Discover gallery UI.
+/// The single world root displaying the interactive Discover gallery UI and
+/// its drag handle bar. Its origin sits at the center of the drag bar, matching
+/// OS live windows.
 #[derive(Component)]
 pub(crate) struct DiscoverGalleryBillboard;
+
+/// The quad showing the offscreen Discover UI texture above the drag bar.
+#[derive(Component)]
+pub(crate) struct DiscoverGallerySurface;
+
+/// The slim drag handle bar below the Discover gallery surface.
+#[derive(Component)]
+pub(crate) struct DiscoverGalleryBar;
 
 /// One Review image card living in the world.
 #[derive(Component)]
@@ -150,7 +191,86 @@ struct DiscoverWorldCard {
 struct DiscoverCardMinimize {
     elapsed: f32,
     start: Transform,
-    end: Transform,
+    /// Target slot pose in the gallery root's local frame so moving the gallery
+    /// mid-animation still pulls the card into its slot.
+    local_end: Transform,
+    /// World-space fallback if the gallery closes before the animation finishes.
+    fallback_end: Transform,
+}
+
+/// World sizes and offsets of the gallery's UI surface and drag bar.
+/// The root entity's origin sits at the center of the drag bar, matching OS live windows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct GalleryGeometry {
+    content: Vec2,
+    bar: Vec2,
+    /// Distance of the UI surface's center above the drag bar's center.
+    bar_drop: f32,
+}
+
+impl GalleryGeometry {
+    fn content_center(&self) -> Vec2 {
+        Vec2::new(0.0, self.bar_drop)
+    }
+
+    /// Grabbed only by the drag bar; bounded by both the bar and UI surface.
+    fn placeable(&self) -> Placeable {
+        let half_width = self.content.x.max(self.bar.x) * 0.5;
+        Placeable {
+            grab: Rect::from_center_size(Vec2::ZERO, self.bar),
+            bounds: Rect::new(
+                -half_width,
+                -self.bar.y * 0.5,
+                half_width,
+                self.bar_drop + self.content.y * 0.5,
+            ),
+        }
+    }
+
+    /// Root pose (bar center) that puts the middle of the whole gallery at `middle`.
+    fn pose_with_middle_at(&self, middle: Transform) -> Transform {
+        let offset = self.placeable().bounds.center().extend(0.0);
+        Transform {
+            translation: middle.translation - middle.rotation * offset,
+            rotation: middle.rotation,
+            scale: Vec3::ONE,
+        }
+    }
+
+    fn content_pose(&self) -> Transform {
+        Transform::from_translation(self.content_center().extend(0.0))
+            .with_scale(self.content.extend(1.0))
+    }
+
+    fn bar_pose(&self) -> Transform {
+        Transform::from_scale(self.bar.extend(1.0))
+    }
+}
+
+fn gallery_geometry(size: UVec2, world_size: f32) -> GalleryGeometry {
+    let width = world_size * GALLERY_SCALE;
+    let height = width * gallery_content_aspect(size);
+    let pixel_world = width / size.x.max(1) as f32;
+    let bar_width = (size.x as f32 * BAR_WIDTH_SHARE)
+        .clamp(BAR_MIN_WIDTH_PIXELS, BAR_MAX_WIDTH_PIXELS)
+        * pixel_world;
+    let bar_height = BAR_HEIGHT_PIXELS * pixel_world;
+    let bar_drop = height * 0.5 + (BAR_GAP_PIXELS + BAR_HEIGHT_PIXELS * 0.5) * pixel_world;
+    GalleryGeometry {
+        content: Vec2::new(width, height),
+        bar: Vec2::new(bar_width, bar_height),
+        bar_drop,
+    }
+}
+
+fn bar_material(color: Color) -> StandardMaterial {
+    StandardMaterial {
+        base_color: color,
+        unlit: true,
+        cull_mode: None,
+        fog_enabled: false,
+        ..default()
+    }
 }
 
 fn gallery_content_aspect(size: UVec2) -> f32 {
@@ -193,8 +313,10 @@ fn icon_material(texture: Handle<Image>) -> StandardMaterial {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn setup_discover_ui_surface(
     mut commands: Commands,
+    mut meshes: ResMut<Assets<Mesh>>,
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut in_world: ResMut<DiscoverInWorld>,
@@ -250,7 +372,12 @@ fn setup_discover_ui_surface(
             Name::new("discover UI root"),
         ))
         .id();
+    assets.quad = Some(meshes.add(Rectangle::new(1.0, 1.0)));
     assets.ui_material = Some(materials.add(ui_material(texture.clone())));
+    assets.bar_material =
+        Some(materials.add(bar_material(ui_color(theme.ink.secondary.with_alpha(1.0)))));
+    assets.bar_hovered_material =
+        Some(materials.add(bar_material(ui_color(theme.ink.primary.with_alpha(1.0)))));
     assets.minimize_icon_material = Some(materials.add(icon_material(HudIcon::Minimize.handle())));
     in_world.enabled = gallery.is_none();
     in_world.camera = Some(camera);
@@ -259,14 +386,28 @@ fn setup_discover_ui_surface(
     in_world.size = size;
 }
 
+/// Marks `root` and every descendant's [`Children`] component changed so Bevy's
+/// UI layout re-synchronizes Taffy child lists after moving a subtree out of a
+/// non-`Node` `ClosedMenu` container (which layout traversals skip while closed).
+fn mark_subtree_children_changed(root: Entity, children: &mut Query<&mut Children>) {
+    let mut targets = vec![root];
+    targets.extend(children.iter_descendants(root));
+    let mut parents = children.iter_many_mut(targets);
+    while let Some(mut list) = parents.fetch_next() {
+        list.set_changed();
+    }
+}
+
 fn ensure_parent(
     commands: &mut Commands,
     entity: Entity,
     current: Option<&ChildOf>,
     wanted: Entity,
+    children: &mut Query<&mut Children>,
 ) {
     if current.map(ChildOf::parent) != Some(wanted) {
         commands.entity(entity).insert(ChildOf(wanted));
+        mark_subtree_children_changed(entity, children);
     }
 }
 
@@ -284,7 +425,8 @@ fn sync_discover_ui_surface(
     tip_roots: Query<(Entity, Option<&ChildOf>), With<HoverTipRoot>>,
     combo_scrims: Query<(Entity, Option<&ChildOf>), With<ComboScrim>>,
     combo_tips: Query<(Entity, Option<&ChildOf>), With<ComboTip>>,
-    context_menus: Query<(Entity, Option<&ChildOf>), With<ContextMenuRootMarker>>,
+    context_menus: Query<(Entity, &ContextMenuRootMarker, Option<&ChildOf>)>,
+    mut children: Query<&mut Children>,
 ) {
     let active = in_world.enabled && pause.discovering();
     let root = in_world.root;
@@ -301,31 +443,41 @@ fn sync_discover_ui_surface(
         .iter()
         .find(|(_, panel, _)| matches!(panel, ViewerUiPanel::Discover))
     {
-        let wanted = if active { root } else { pause_overlay };
-        if let Some(wanted) = wanted {
-            ensure_parent(&mut commands, entity, child, wanted);
+        if active {
+            if let Some(wanted) = root {
+                ensure_parent(&mut commands, entity, child, wanted, &mut children);
+            }
+        } else if child.map(ChildOf::parent) == root {
+            // Only return Discover from the offscreen root; while closed under
+            // `PauseOverlay` or its `ClosedMenu` holder, leave `sync_menu_layout`
+            // in control so we never ping-pong across frames.
+            if let Some(wanted) = pause_overlay {
+                ensure_parent(&mut commands, entity, child, wanted, &mut children);
+            }
         }
     }
 
     let floating_target = if active { root } else { main_root };
     if let Some(target) = floating_target {
         for (entity, child) in &tip_roots {
-            ensure_parent(&mut commands, entity, child, target);
+            ensure_parent(&mut commands, entity, child, target, &mut children);
         }
         for (entity, child) in &combo_scrims {
-            ensure_parent(&mut commands, entity, child, target);
+            ensure_parent(&mut commands, entity, child, target, &mut children);
         }
         for (entity, child) in &combo_tips {
-            ensure_parent(&mut commands, entity, child, target);
+            ensure_parent(&mut commands, entity, child, target, &mut children);
         }
-        for (entity, child) in &context_menus {
-            ensure_parent(&mut commands, entity, child, target);
+        for (entity, marker, child) in &context_menus {
+            if marker.in_discover_world {
+                ensure_parent(&mut commands, entity, child, target, &mut children);
+            }
         }
         if let Some((entity, _, child)) = panels
             .iter()
             .find(|(_, panel, _)| matches!(panel, ViewerUiPanel::MenuCombobox))
         {
-            ensure_parent(&mut commands, entity, child, target);
+            ensure_parent(&mut commands, entity, child, target, &mut children);
         }
     }
 
@@ -358,9 +510,12 @@ fn sync_discover_ui_surface(
     }
 }
 
-fn gallery_pose(camera: Option<&Transform>, facing: BillboardFacingAxis) -> Transform {
-    let scale = Vec3::splat(GALLERY_SCALE);
-    match camera {
+fn gallery_pose(
+    camera: Option<&Transform>,
+    facing: BillboardFacingAxis,
+    geometry: &GalleryGeometry,
+) -> Transform {
+    let middle = match camera {
         Some(camera) => {
             let position = camera.translation + camera.forward() * GALLERY_DISTANCE;
             let to_camera = (camera.translation - position).normalize_or_zero();
@@ -373,15 +528,16 @@ fn gallery_pose(camera: Option<&Transform>, facing: BillboardFacingAxis) -> Tran
             Transform {
                 translation: position,
                 rotation,
-                scale,
+                scale: Vec3::ONE,
             }
         }
         None => Transform {
             translation: Vec3::new(0.0, 0.0, -GALLERY_DISTANCE),
             rotation: billboard_rotation(Vec3::Z, Vec3::Z, Vec3::Y, facing),
-            scale,
+            scale: Vec3::ONE,
         },
-    }
+    };
+    geometry.pose_with_middle_at(middle)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -390,8 +546,7 @@ fn sync_gallery_billboard(
     pause: Res<PauseMenuState>,
     in_world: Res<DiscoverInWorld>,
     facing: Option<Res<BillboardFacingSettings>>,
-    mesh: Option<Res<BillboardMesh>>,
-    mut assets: ResMut<DiscoverWorldAssets>,
+    assets: Res<DiscoverWorldAssets>,
     cameras: Query<&Transform, With<FlyCamera>>,
     gallery: Query<(Entity, &DiscoverGalleryBillboard)>,
 ) {
@@ -405,70 +560,80 @@ fn sync_gallery_billboard(
     if gallery.iter().next().is_some() {
         return;
     }
-    let (Some(mesh), Some(texture), Some(material)) = (
-        mesh.as_deref(),
-        in_world.image.as_ref(),
+    let (Some(quad), Some(ui_mat), Some(bar_mat)) = (
+        assets.quad.as_ref(),
         assets.ui_material.as_ref(),
+        assets.bar_material.as_ref(),
     ) else {
         return;
     };
-    let mesh = mesh.0.clone();
-    let texture = texture.clone();
-    let material = material.clone();
-    let image_id = assets.next_image_id();
     let axis = facing
         .as_deref()
         .map(|facing| facing.axis)
         .unwrap_or(BillboardFacingAxis::All);
     let camera = cameras.single().ok();
-    let pose = gallery_pose(camera, axis);
-    let aspect = gallery_content_aspect(in_world.size);
-    let half = Vec2::new(
-        BILLBOARD_WORLD_SIZE * 0.5,
-        BILLBOARD_WORLD_SIZE * 0.5 * aspect,
-    );
-    let bounds = Rect::from_center_size(Vec2::ZERO, half * 2.0);
+    let geometry = gallery_geometry(in_world.size, BILLBOARD_WORLD_SIZE);
+    let pose = gallery_pose(camera, axis, &geometry);
     let root = commands
         .spawn((
             pose,
             DiscoverBillboard,
             Visibility::Inherited,
-            Placeable {
-                grab: bounds,
-                bounds,
-            },
+            geometry.placeable(),
             DiscoverGalleryBillboard,
             Name::new("discover gallery billboard"),
         ))
         .id();
-    let child = commands
-        .spawn((
-            Mesh3d(mesh.clone()),
-            MeshMaterial3d(material.clone()),
-            Transform {
-                scale: Vec3::new(1.0, aspect, 1.0),
-                ..default()
-            },
-            ChildOf(root),
-            Name::new("discover gallery UI surface"),
-        ))
-        .id();
-    commands.entity(root).insert(MediaBillboard {
-        image_id,
-        point_key: None,
-        primary_rev: 0,
-        settings_key: Arc::from("discover-gallery"),
-        path: Arc::from("discover-gallery"),
-        is_video: false,
-        duration_seconds: None,
-        source_size: Some(in_world.size),
-        texture_side: in_world.size.max_element(),
-        surface_assets: BillboardSurfaceAssets {
-            entity: Some(child),
-            texture_handle: Some(texture.clone()),
-            material_handle: Some(material.clone()),
-        },
-    });
+    commands.spawn((
+        Mesh3d(quad.clone()),
+        MeshMaterial3d(ui_mat.clone()),
+        geometry.content_pose(),
+        DiscoverGallerySurface,
+        ChildOf(root),
+        Name::new("discover gallery UI surface"),
+    ));
+    commands.spawn((
+        Mesh3d(quad.clone()),
+        MeshMaterial3d(bar_mat.clone()),
+        geometry.bar_pose(),
+        DiscoverGalleryBar,
+        ChildOf(root),
+        Name::new("discover gallery drag bar"),
+    ));
+}
+
+/// Lights the gallery's drag bar on hover and keeps bar colors synced with theme changes.
+fn style_gallery_bar(
+    theme: Option<Res<HudTheme>>,
+    assets: Res<DiscoverWorldAssets>,
+    bar_hover: Res<DiscoverGalleryBarHover>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut bars: Query<&mut MeshMaterial3d<StandardMaterial>, With<DiscoverGalleryBar>>,
+) {
+    if let Some(theme) = theme.filter(|theme| theme.is_changed()) {
+        if let Some(bar_handle) = &assets.bar_material {
+            if let Some(mat) = materials.get_mut(bar_handle) {
+                mat.base_color = ui_color(theme.ink.secondary.with_alpha(1.0));
+            }
+        }
+        if let Some(hovered_handle) = &assets.bar_hovered_material {
+            if let Some(mat) = materials.get_mut(hovered_handle) {
+                mat.base_color = ui_color(theme.ink.primary.with_alpha(1.0));
+            }
+        }
+    }
+    let Some(wanted) = (if bar_hover.hovered {
+        assets.bar_hovered_material.as_ref()
+    } else {
+        assets.bar_material.as_ref()
+    }) else {
+        return;
+    };
+    for mut material in &mut bars {
+        if material.0 != *wanted {
+            material.0 = wanted.clone();
+        }
+    }
 }
 
 fn thumbnail_for(bank: &PreviewTextureBank, digest: &str, bucket: u32) -> Option<Handle<Image>> {
@@ -485,7 +650,7 @@ fn thumbnail_for(bank: &PreviewTextureBank, digest: &str, bucket: u32) -> Option
         })
 }
 
-/// Pose of a tile slot on the gallery billboard, in world space. `growth`
+/// Pose of a tile slot on the gallery surface, in world space. `growth`
 /// scales the card footprint (1.0 is the tile slot itself).
 fn slot_pose(
     gallery: &Transform,
@@ -495,19 +660,24 @@ fn slot_pose(
     growth: f32,
     standoff: bool,
 ) -> Transform {
-    let aspect = gallery_content_aspect(size);
+    let geometry = gallery_geometry(size, world_size);
     let logical = size.as_vec2();
     let u = (tile_rect.center().x / logical.x.max(1.0)).clamp(0.0, 1.0);
     let v = (tile_rect.center().y / logical.y.max(1.0)).clamp(0.0, 1.0);
-    let local = Vec3::new((u - 0.5) * world_size, (0.5 - v) * world_size * aspect, 0.0);
+    let local = Vec3::new(
+        (u - 0.5) * geometry.content.x,
+        geometry.bar_drop + (0.5 - v) * geometry.content.y,
+        0.0,
+    );
     let mut translation = gallery.transform_point(local);
+    let scale_x = gallery.scale.x.max(0.01);
     if standoff {
         translation +=
-            gallery.rotation * Vec3::Z * (world_size * gallery.scale.x * GALLERY_STANDOFF_FRACTION);
+            gallery.rotation * Vec3::Z * (geometry.content.x * scale_x * GALLERY_STANDOFF_FRACTION);
     }
     let width_fraction = (tile_rect.width() / logical.x.max(1.0)).clamp(0.01, 1.0);
-    let slot_world = width_fraction * world_size * gallery.scale.x.max(0.01);
-    let slot_scale = slot_world / world_size;
+    let slot_world = width_fraction * geometry.content.x * scale_x;
+    let slot_scale = slot_world / world_size.max(0.001);
     Transform {
         translation,
         rotation: gallery.rotation,
@@ -545,14 +715,9 @@ fn in_front_of_camera(
     }
 }
 
-fn gallery_local_to_ui_cursor(
-    local: Vec2,
-    world_size: f32,
-    content_aspect: f32,
-    logical: Vec2,
-) -> Vec2 {
-    let u = (local.x / world_size.max(0.001) + 0.5).clamp(0.0, 1.0);
-    let v = (0.5 - local.y / (world_size.max(0.001) * content_aspect.max(0.001))).clamp(0.0, 1.0);
+fn gallery_surface_local_to_ui_cursor(local: Vec2, logical: Vec2) -> Vec2 {
+    let u = (local.x + 0.5).clamp(0.0, 1.0);
+    let v = (0.5 - local.y).clamp(0.0, 1.0);
     Vec2::new(u * logical.x, v * logical.y)
 }
 
@@ -572,40 +737,86 @@ fn card_icon_uv_rect() -> Rect {
     )
 }
 
-/// Maps the camera cursor ray onto the gallery billboard or a world card's
-/// Minimize icon, feeding the offscreen Discover UI its pointer cursor and
-/// pressing a card icon's Minimize command directly.
+#[derive(SystemParam)]
+#[allow(clippy::type_complexity)]
+struct DiscoverPointerScene<'w, 's> {
+    scene: Option<Res<'w, ExplorerScene>>,
+    selection: Option<Res<'w, SelectionState>>,
+    gizmo: Option<Res<'w, TranslateGizmo>>,
+    morph: Option<Res<'w, ImageMorph>>,
+    base_atlas: Option<Res<'w, BaseBillboardAtlas>>,
+    facing: Option<Res<'w, BillboardFacingSettings>>,
+    control_panel: Option<Res<'w, ControlPanelState>>,
+    view_bounds: Option<Res<'w, ViewBounds>>,
+    passthrough: Option<Res<'w, LivePassthrough>>,
+    surfaces: Query<
+        'w,
+        's,
+        (&'static GlobalTransform, &'static InheritedVisibility),
+        With<DiscoverGallerySurface>,
+    >,
+    bars: Query<
+        'w,
+        's,
+        (&'static GlobalTransform, &'static InheritedVisibility),
+        With<DiscoverGalleryBar>,
+    >,
+    billboards: Query<
+        'w,
+        's,
+        (
+            &'static MediaBillboard,
+            &'static GlobalTransform,
+            &'static Visibility,
+        ),
+        Without<DiscoverWorldCard>,
+    >,
+    video_strips: VideoStripHitQuery<'w, 's>,
+    live_window_parts: Query<
+        'w,
+        's,
+        (&'static GlobalTransform, &'static InheritedVisibility),
+        Or<(With<LiveWindowContent>, With<LiveWindowBar>)>,
+    >,
+    cards: Query<
+        'w,
+        's,
+        (
+            &'static DiscoverWorldCard,
+            &'static GlobalTransform,
+            &'static InheritedVisibility,
+            &'static Placeable,
+            Option<&'static DiscoverCardMinimize>,
+        ),
+    >,
+}
+
+/// Maps the camera cursor ray onto the gallery UI surface, its drag handle bar,
+/// or a world card's Minimize icon, feeding the offscreen Discover UI its
+/// pointer cursor and pressing a card icon's Minimize command directly.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn route_discover_pointer(
     pause: Res<PauseMenuState>,
     in_world: Res<DiscoverInWorld>,
     mut pointer: ResMut<DiscoverUiPointer>,
-    windows: Query<&Window, With<PrimaryWindow>>,
+    mut bar_hover: ResMut<DiscoverGalleryBarHover>,
+    windows: Query<(&Window, Option<&CursorOptions>), With<PrimaryWindow>>,
     camera: Query<(&Camera, &GlobalTransform), With<FlyCamera>>,
     render_resolution: Option<Res<RenderResolutionSettings>>,
     main_ui: Query<(&ComputedUiTargetCamera, &Interaction)>,
-    gallery: Query<(
-        &DiscoverGalleryBillboard,
-        &GlobalTransform,
-        &InheritedVisibility,
-    )>,
-    cards: Query<(
-        &DiscoverWorldCard,
-        &GlobalTransform,
-        &InheritedVisibility,
-        &Placeable,
-        Option<&DiscoverCardMinimize>,
-    )>,
+    world_scene: DiscoverPointerScene,
     pointer_input: UiPointerInput,
     mut panel: ResMut<Panel>,
 ) {
     pointer.cursor = None;
     pointer.over_ui = false;
+    pointer.over_bar = false;
     pointer.ui_click = false;
+    bar_hover.hovered = false;
     let Some(camera_entity) = in_world.camera else {
         return;
     };
-    if !in_world.enabled || pause.paused || (!pause.discovering() && cards.is_empty()) {
+    if !in_world.enabled || pause.paused || (!pause.discovering() && world_scene.cards.is_empty()) {
         return;
     }
     // A window-space HUD control under the pointer keeps its own click.
@@ -614,29 +825,140 @@ fn route_discover_pointer(
     }) {
         return;
     }
-    let (Ok(window), Ok((camera, camera_pose))) = (windows.single(), camera.single()) else {
+    // While a selection drag (including dragging the gallery bar or gizmo) is
+    // already underway, keep the offscreen Discover UI quiet.
+    if world_scene
+        .selection
+        .as_deref()
+        .is_some_and(SelectionState::is_dragging)
+    {
+        return;
+    }
+    let (Ok((window, cursor_options)), Ok((camera, camera_pose))) =
+        (windows.single(), camera.single())
+    else {
+        return;
+    };
+    let Some(cursor) =
+        host_cursor_position(window, cursor_options, world_scene.passthrough.as_deref())
+    else {
         return;
     };
     let default_resolution = RenderResolutionSettings::default();
     let resolution = render_resolution.as_deref().unwrap_or(&default_resolution);
-    let Some((origin, direction)) = cursor_world_ray(window, camera, camera_pose, resolution)
+    let Some((origin, direction)) =
+        cursor_world_ray_at(window, cursor, camera, camera_pose, resolution)
     else {
         return;
     };
+    // The translate gizmo renders on top of the scene; yield when the ray aims
+    // at a visible gizmo arrow so the user can grab it right over the gallery.
+    if world_scene
+        .gizmo
+        .as_deref()
+        .and_then(|gizmo| gizmo.axis_under_ray(origin, direction))
+        .is_some()
+    {
+        return;
+    }
     let world_size = BILLBOARD_WORLD_SIZE;
-    let content_aspect = gallery_content_aspect(in_world.size);
-    let gallery_half = Vec2::new(world_size * 0.5, world_size * 0.5 * content_aspect);
-    let gallery_hit = gallery
+    let billboard_size = world_scene
+        .scene
+        .as_deref()
+        .map_or(BILLBOARD_WORLD_SIZE, |scene| scene.billboard_world_size);
+    let unit_half = Vec2::splat(0.5);
+    let hero_picture = world_scene
+        .billboards
+        .iter()
+        .filter(|(_, _, visibility)| **visibility != Visibility::Hidden)
+        .filter_map(|(billboard, transform, _)| {
+            let half_extents = billboard.content_half_extents(billboard_size);
+            ray_rect_hit(origin, direction, transform, half_extents).map(|(distance, _)| {
+                BillboardHit {
+                    image_id: billboard.image_id,
+                    distance,
+                }
+            })
+        })
+        .min_by(|left, right| left.distance.total_cmp(&right.distance));
+    let morphed_picture = world_scene
+        .morph
+        .as_deref()
+        .and_then(|morph| morph.nearest_hit(origin, direction));
+    let hero_or_morph = [hero_picture, morphed_picture]
+        .into_iter()
+        .flatten()
+        .min_by(|left, right| left.distance.total_cmp(&right.distance));
+    let nearest_picture = if world_scene
+        .morph
+        .as_deref()
+        .is_some_and(ImageMorph::is_displacing)
+    {
+        hero_or_morph
+    } else {
+        combine_billboard_hit(
+            world_scene.base_atlas.as_deref(),
+            world_scene.facing.as_deref(),
+            world_scene.control_panel.as_deref(),
+            world_scene.view_bounds.as_deref(),
+            hero_or_morph,
+            origin,
+            direction,
+            camera_pose,
+        )
+    }
+    .map(|hit| hit.distance);
+    let nearest_video_strip = world_scene
+        .video_strips
+        .iter()
+        .filter(|(part, _, _, visibility)| part.hit_testable() && visibility.get())
+        .filter_map(|(_, _, transform, _)| {
+            ray_rect_hit(origin, direction, transform, unit_half).map(|(distance, _)| distance)
+        })
+        .min_by(f32::total_cmp);
+    let nearest_live_window = world_scene
+        .live_window_parts
+        .iter()
+        .filter(|(_, visibility)| visibility.get())
+        .filter_map(|(transform, _)| {
+            ray_rect_hit(origin, direction, transform, unit_half).map(|(distance, _)| distance)
+        })
+        .min_by(f32::total_cmp);
+    let nearest_occluder = [nearest_picture, nearest_video_strip, nearest_live_window]
+        .into_iter()
+        .flatten()
+        .min_by(f32::total_cmp);
+    let surface_hit = world_scene
+        .surfaces
         .single()
         .ok()
         .filter(|_| pause.discovering())
-        .and_then(|(_, transform, visibility)| {
+        .and_then(|(transform, visibility)| {
             visibility
                 .get()
-                .then(|| ray_rect_hit(origin, direction, transform, gallery_half))
+                .then(|| ray_rect_hit(origin, direction, transform, unit_half))
                 .flatten()
         });
-    let card_hit = cards
+    let bar_hit = world_scene
+        .bars
+        .single()
+        .ok()
+        .filter(|_| pause.discovering())
+        .and_then(|(transform, visibility)| {
+            visibility
+                .get()
+                .then(|| ray_rect_hit(origin, direction, transform, unit_half))
+                .flatten()
+                .map(|(distance, _)| distance)
+        });
+    let nearest_gallery_distance = match (surface_hit, bar_hit) {
+        (Some((s, _)), Some(b)) => Some(s.min(b)),
+        (Some((s, _)), None) => Some(s),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    let card_hit = world_scene
+        .cards
         .iter()
         .filter(|(_, _, visibility, _, _)| visibility.get())
         .filter_map(|(card, transform, _, placeable, minimizing)| {
@@ -647,7 +969,9 @@ fn route_discover_pointer(
         })
         .min_by(|left, right| left.0.total_cmp(&right.0));
     if let Some((distance, icon, card, minimizing)) = card_hit {
-        if gallery_hit.is_none_or(|(gallery_distance, _)| distance < gallery_distance) {
+        if nearest_gallery_distance.is_none_or(|gallery_distance| distance < gallery_distance)
+            && nearest_occluder.is_none_or(|other| distance < other)
+        {
             if icon {
                 pointer.ui_click = true;
                 pointer.over_ui = true;
@@ -663,13 +987,22 @@ fn route_discover_pointer(
             return;
         }
     }
-    if let Some((_, local)) = gallery_hit {
-        pointer.cursor = Some(gallery_local_to_ui_cursor(
-            local,
-            world_size,
-            content_aspect,
-            in_world.size.as_vec2(),
-        ));
+    if let Some(bar_distance) = bar_hit {
+        if surface_hit.is_none_or(|(surface_distance, _)| bar_distance < surface_distance)
+            && nearest_occluder.is_none_or(|other| bar_distance < other)
+        {
+            bar_hover.hovered = true;
+            pointer.over_bar = true;
+            return;
+        }
+    }
+    if let Some((surface_distance, local)) = surface_hit {
+        if nearest_occluder.is_none_or(|other| surface_distance < other) {
+            pointer.cursor = Some(gallery_surface_local_to_ui_cursor(
+                local,
+                in_world.size.as_vec2(),
+            ));
+        }
     }
 }
 
@@ -799,11 +1132,12 @@ fn drain_world_commands(
         .map(|facing| facing.axis)
         .unwrap_or(BillboardFacingAxis::All);
     let camera = cameras.single().ok();
+    let geometry = gallery_geometry(size, world_size);
     let gallery_transform = gallery
         .single()
         .ok()
         .map(|(_, transform)| *transform)
-        .unwrap_or_else(|| gallery_pose(camera, axis));
+        .unwrap_or_else(|| gallery_pose(camera, axis, &geometry));
     let pending: Vec<_> = panel.world_commands.drain(..).collect();
     let mut spawned_now: HashSet<String> = HashSet::new();
     for command in pending {
@@ -872,12 +1206,20 @@ fn drain_world_commands(
                                 })
                         })
                         .unwrap_or(tile_rect);
-                    let end =
-                        slot_pose(&gallery_transform, size, tile_rect, world_size, 1.0, false);
+                    let local_end = slot_pose(
+                        &Transform::IDENTITY,
+                        size,
+                        tile_rect,
+                        world_size,
+                        1.0,
+                        false,
+                    );
+                    let fallback_end = gallery_transform.mul_transform(local_end);
                     commands.entity(entity).insert(DiscoverCardMinimize {
                         elapsed: 0.0,
                         start: *transform,
-                        end,
+                        local_end,
+                        fallback_end,
                     });
                 } else {
                     panel.world_cards.remove(&digest);
@@ -968,6 +1310,13 @@ fn animate_minimizing_cards(
     mut commands: Commands,
     mut panel: ResMut<Panel>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    gallery: Query<
+        &Transform,
+        (
+            With<DiscoverGalleryBillboard>,
+            Without<DiscoverCardMinimize>,
+        ),
+    >,
     mut cards: Query<(
         Entity,
         &mut Transform,
@@ -976,6 +1325,7 @@ fn animate_minimizing_cards(
     )>,
 ) {
     let delta = time.as_deref().map_or(0.0, |time| time.delta_secs());
+    let gallery_transform = gallery.single().ok().copied();
     for (entity, mut transform, mut minimize, card) in &mut cards {
         minimize.elapsed += delta;
         let raw = (minimize.elapsed / MINIMIZE_SECS).clamp(0.0, 1.0);
@@ -985,10 +1335,18 @@ fn animate_minimizing_cards(
             panel.world_cards.remove(&card.digest);
             continue;
         }
+        let end = match gallery_transform {
+            Some(gallery) => {
+                let target = gallery.mul_transform(minimize.local_end);
+                minimize.fallback_end = target;
+                target
+            }
+            None => minimize.fallback_end,
+        };
         let t = raw * raw * (3.0 - 2.0 * raw);
-        transform.translation = minimize.start.translation.lerp(minimize.end.translation, t);
-        transform.rotation = minimize.start.rotation.slerp(minimize.end.rotation, t);
-        transform.scale = minimize.start.scale.lerp(minimize.end.scale, t);
+        transform.translation = minimize.start.translation.lerp(end.translation, t);
+        transform.rotation = minimize.start.rotation.slerp(end.rotation, t);
+        transform.scale = minimize.start.scale.lerp(end.scale, t);
     }
 }
 
@@ -1016,6 +1374,7 @@ mod tests {
             .init_resource::<BillboardFacingSettings>()
             .init_resource::<RenderResolutionSettings>()
             .init_resource::<DiscoverWorldAssets>()
+            .init_resource::<DiscoverGalleryBarHover>()
             .init_resource::<DiscoverInWorld>()
             .init_resource::<DiscoverUiPointer>()
             .init_resource::<PauseMenuState>()
@@ -1025,23 +1384,40 @@ mod tests {
                 Update,
                 (
                     sync_gallery_billboard,
+                    style_gallery_bar,
                     drain_world_commands,
                     animate_minimizing_cards,
                 )
                     .chain(),
             );
+        let quad = app
+            .world_mut()
+            .resource_mut::<Assets<Mesh>>()
+            .add(Rectangle::new(1.0, 1.0));
         let texture = Handle::<Image>::default();
         let material = app
             .world_mut()
             .resource_mut::<Assets<StandardMaterial>>()
             .add(ui_material(texture.clone()));
+        let theme = HudTheme::default();
+        let bar_mat = app
+            .world_mut()
+            .resource_mut::<Assets<StandardMaterial>>()
+            .add(bar_material(ui_color(theme.ink.secondary.with_alpha(1.0))));
+        let bar_hovered_mat = app
+            .world_mut()
+            .resource_mut::<Assets<StandardMaterial>>()
+            .add(bar_material(ui_color(theme.ink.primary.with_alpha(1.0))));
         let icon = app
             .world_mut()
             .resource_mut::<Assets<StandardMaterial>>()
             .add(icon_material(HudIcon::Minimize.handle()));
         {
             let mut assets = app.world_mut().resource_mut::<DiscoverWorldAssets>();
+            assets.quad = Some(quad);
             assets.ui_material = Some(material);
+            assets.bar_material = Some(bar_mat);
+            assets.bar_hovered_material = Some(bar_hovered_mat);
             assets.minimize_icon_material = Some(icon);
         }
         let camera = app
@@ -1103,25 +1479,44 @@ mod tests {
             catalog_query.get(world).get(first).is_err(),
             "renderer handoff must leave Discover assets alive"
         );
-        let first_id = {
+        {
             let world = app.world_mut();
+            let geometry = gallery_geometry(DISCOVER_UI_LOGICAL_SIZE, BILLBOARD_WORLD_SIZE);
             let transform = world.get::<Transform>(first).unwrap();
-            assert_eq!(transform.scale, Vec3::splat(GALLERY_SCALE));
-            let billboard = world.get::<MediaBillboard>(first).unwrap();
-            assert!(billboard.image_id >= SYNTHETIC_IMAGE_ID_BASE);
-            assert_eq!(billboard.source_size, Some(DISCOVER_UI_LOGICAL_SIZE));
-            assert!(world.get::<Placeable>(first).is_some());
-            let surface = billboard.surface_assets.entity.expect("UI surface child");
+            assert_eq!(transform.scale, Vec3::ONE);
+            assert!(
+                world.get::<MediaBillboard>(first).is_none(),
+                "gallery is a pure Placeable so manual_spacing moves it by its drag bar"
+            );
+            let placeable = world.get::<Placeable>(first).expect("gallery placeable");
+            assert_eq!(placeable.grab.size(), geometry.bar);
+            assert!(placeable.grab.contains(Vec2::ZERO));
+            assert!(
+                !placeable.grab.contains(geometry.content_center()),
+                "gallery content belongs to the UI, not the drag handle"
+            );
+            assert!(placeable.bounds.contains(geometry.content_center()));
+            assert!(placeable.bounds.contains(Vec2::ZERO));
+
+            let mut surfaces = world
+                .query_filtered::<(Entity, &Transform, &ChildOf), With<DiscoverGallerySurface>>();
+            let (surface, surface_transform, surface_parent) =
+                surfaces.single(world).expect("UI surface child");
+            assert_eq!(surface_parent.parent(), first);
             assert!(world.get::<Mesh3d>(surface).is_some());
             assert!(world
                 .get::<MeshMaterial3d<StandardMaterial>>(surface)
                 .is_some());
-            assert_eq!(
-                world.get::<Transform>(surface).unwrap().scale,
-                Vec3::new(1.0, gallery_content_aspect(DISCOVER_UI_LOGICAL_SIZE), 1.0)
-            );
-            billboard.image_id
-        };
+            assert_eq!(*surface_transform, geometry.content_pose());
+
+            let mut bars =
+                world.query_filtered::<(Entity, &Transform, &ChildOf), With<DiscoverGalleryBar>>();
+            let (bar, bar_transform, bar_parent) = bars.single(world).expect("drag bar child");
+            assert_eq!(bar_parent.parent(), first);
+            assert!(world.get::<Mesh3d>(bar).is_some());
+            assert!(world.get::<MeshMaterial3d<StandardMaterial>>(bar).is_some());
+            assert_eq!(*bar_transform, geometry.bar_pose());
+        }
         app.world_mut()
             .resource_mut::<PauseMenuState>()
             .close_discovery();
@@ -1135,8 +1530,7 @@ mod tests {
             .open_discovery();
         app.update();
         let second = gallery_entity(&mut app).expect("gallery respawns on reopen");
-        let second_billboard = app.world().get::<MediaBillboard>(second).unwrap();
-        assert_ne!(second_billboard.image_id, first_id, "fresh billboard id");
+        assert_ne!(second, first, "fresh gallery entity on reopen");
     }
 
     #[test]
@@ -1368,29 +1762,22 @@ mod tests {
     fn uv_mapping_roundtrips_billboard_corners_and_icon_rect() {
         let logical = DISCOVER_UI_LOGICAL_SIZE.as_vec2();
         let world_size = BILLBOARD_WORLD_SIZE;
-        let aspect = gallery_content_aspect(DISCOVER_UI_LOGICAL_SIZE);
-        let half = Vec2::new(world_size * 0.5, world_size * 0.5 * aspect);
         let cases = [
-            (Vec2::new(-half.x, half.y), Vec2::new(0.0, 0.0)),
-            (Vec2::new(half.x, half.y), Vec2::new(logical.x, 0.0)),
-            (Vec2::new(-half.x, -half.y), Vec2::new(0.0, logical.y)),
-            (Vec2::new(half.x, -half.y), logical),
+            (Vec2::new(-0.5, 0.5), Vec2::new(0.0, 0.0)),
+            (Vec2::new(0.5, 0.5), Vec2::new(logical.x, 0.0)),
+            (Vec2::new(-0.5, -0.5), Vec2::new(0.0, logical.y)),
+            (Vec2::new(0.5, -0.5), logical),
             (Vec2::ZERO, logical * 0.5),
         ];
         for (local, expected) in cases {
-            let cursor = gallery_local_to_ui_cursor(local, world_size, aspect, logical);
+            let cursor = gallery_surface_local_to_ui_cursor(local, logical);
             assert!(
                 cursor.abs_diff_eq(expected, 1e-3),
                 "{local:?} -> {cursor:?}, expected {expected:?}"
             );
         }
         assert_eq!(
-            gallery_local_to_ui_cursor(
-                Vec2::new(-half.x * 3.0, half.y * 3.0),
-                world_size,
-                aspect,
-                logical,
-            ),
+            gallery_surface_local_to_ui_cursor(Vec2::new(-1.5, 1.5), logical),
             Vec2::ZERO
         );
 
@@ -1409,15 +1796,15 @@ mod tests {
     fn slot_pose_puts_a_card_on_the_gallery_plane_at_its_tile_slot() {
         let gallery = Transform::from_xyz(3.0, 2.0, -4.0)
             .with_rotation(Quat::from_rotation_y(0.4))
-            .with_scale(Vec3::splat(GALLERY_SCALE));
+            .with_scale(Vec3::ONE);
         let size = DISCOVER_UI_LOGICAL_SIZE;
+        let geometry = gallery_geometry(size, BILLBOARD_WORLD_SIZE);
         let logical = size.as_vec2();
         let tile_rect = Rect::from_center_size(Vec2::new(400.0, 225.0), Vec2::splat(176.0));
         let pose = slot_pose(&gallery, size, tile_rect, BILLBOARD_WORLD_SIZE, 1.0, false);
-        let aspect = gallery_content_aspect(size);
         let local = Vec3::new(
-            (tile_rect.center().x / logical.x - 0.5) * BILLBOARD_WORLD_SIZE,
-            (0.5 - tile_rect.center().y / logical.y) * BILLBOARD_WORLD_SIZE * aspect,
+            (tile_rect.center().x / logical.x - 0.5) * geometry.content.x,
+            geometry.bar_drop + (0.5 - tile_rect.center().y / logical.y) * geometry.content.y,
             0.0,
         );
         let expected_center = gallery.transform_point(local);
@@ -1442,15 +1829,32 @@ mod tests {
     }
 
     #[test]
-    fn pointer_ray_maps_to_ui_cursor_and_card_icon_click_queues_minimize() {
+    fn pointer_ray_maps_to_ui_cursor_highlights_bar_and_card_icon_queues_minimize() {
         let mut app = App::new();
         app.add_plugins((MinimalPlugins, InputPlugin))
+            .init_resource::<Assets<StandardMaterial>>()
+            .init_resource::<DiscoverWorldAssets>()
+            .init_resource::<DiscoverGalleryBarHover>()
             .init_resource::<DiscoverInWorld>()
             .init_resource::<DiscoverUiPointer>()
             .init_resource::<PauseMenuState>()
             .init_resource::<Panel>()
             .init_resource::<RenderResolutionSettings>()
-            .add_systems(Update, route_discover_pointer);
+            .add_systems(Update, (route_discover_pointer, style_gallery_bar).chain());
+        let theme = HudTheme::default();
+        let bar_mat = app
+            .world_mut()
+            .resource_mut::<Assets<StandardMaterial>>()
+            .add(bar_material(ui_color(theme.ink.secondary.with_alpha(1.0))));
+        let bar_hovered_mat = app
+            .world_mut()
+            .resource_mut::<Assets<StandardMaterial>>()
+            .add(bar_material(ui_color(theme.ink.primary.with_alpha(1.0))));
+        {
+            let mut assets = app.world_mut().resource_mut::<DiscoverWorldAssets>();
+            assets.bar_material = Some(bar_mat.clone());
+            assets.bar_hovered_material = Some(bar_hovered_mat.clone());
+        }
         let mut window = Window {
             resolution: WindowResolution::new(800, 600),
             ..default()
@@ -1481,12 +1885,26 @@ mod tests {
                 },
             ))
             .id();
+        let geometry = gallery_geometry(DISCOVER_UI_LOGICAL_SIZE, BILLBOARD_WORLD_SIZE);
+        let root_pose = Transform::from_xyz(0.0, -geometry.bar_drop, 0.0);
+        let surface_global = GlobalTransform::from(root_pose * geometry.content_pose());
+        let bar_global = GlobalTransform::from(root_pose * geometry.bar_pose());
         app.world_mut().spawn((
-            DiscoverGalleryBillboard,
-            Transform::from_scale(Vec3::splat(GALLERY_SCALE)),
-            GlobalTransform::from(Transform::from_scale(Vec3::splat(GALLERY_SCALE))),
+            DiscoverGallerySurface,
+            root_pose * geometry.content_pose(),
+            surface_global,
             InheritedVisibility::VISIBLE,
         ));
+        let bar_entity = app
+            .world_mut()
+            .spawn((
+                DiscoverGalleryBar,
+                MeshMaterial3d(bar_mat.clone()),
+                root_pose * geometry.bar_pose(),
+                bar_global,
+                InheritedVisibility::VISIBLE,
+            ))
+            .id();
         {
             let mut world = app.world_mut().resource_mut::<DiscoverInWorld>();
             world.enabled = true;
@@ -1506,6 +1924,57 @@ mod tests {
                 "center ray maps to UI center, got {cursor:?}"
             );
             assert!(!pointer.over_ui && !pointer.ui_click);
+            assert!(!app.world().resource::<DiscoverGalleryBarHover>().hovered);
+            assert_eq!(
+                app.world()
+                    .get::<MeshMaterial3d<StandardMaterial>>(bar_entity)
+                    .unwrap()
+                    .0,
+                bar_mat
+            );
+        }
+
+        // Aiming at the drag bar highlights it and leaves the pointer to the world.
+        let bar_screen = app
+            .world()
+            .get::<Camera>(camera)
+            .unwrap()
+            .world_to_viewport(
+                &GlobalTransform::from(camera_pose),
+                bar_global.translation(),
+            )
+            .expect("bar projects onto screen");
+        {
+            let world = app.world_mut();
+            world
+                .query_filtered::<&mut Window, With<PrimaryWindow>>()
+                .single_mut(world)
+                .unwrap()
+                .set_cursor_position(Some(bar_screen));
+        }
+        app.update();
+        {
+            let world = app.world();
+            let pointer = world.resource::<DiscoverUiPointer>();
+            assert!(pointer.cursor.is_none());
+            assert!(!pointer.over_ui && !pointer.ui_click);
+            assert!(world.resource::<DiscoverGalleryBarHover>().hovered);
+            assert_eq!(
+                world
+                    .get::<MeshMaterial3d<StandardMaterial>>(bar_entity)
+                    .unwrap()
+                    .0,
+                bar_hovered_mat
+            );
+        }
+        // Reset cursor back to center for card occlusion checks below.
+        {
+            let world = app.world_mut();
+            world
+                .query_filtered::<&mut Window, With<PrimaryWindow>>()
+                .single_mut(world)
+                .unwrap()
+                .set_cursor_position(Some(Vec2::new(400.0, 300.0)));
         }
 
         // A world card in front of the gallery wins the ray; clicking its
@@ -1622,9 +2091,732 @@ mod tests {
     }
 
     #[test]
+    fn discover_pointer_respects_live_window_billboard_and_gizmo_depth_order() {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, InputPlugin))
+            .init_resource::<DiscoverGalleryBarHover>()
+            .init_resource::<DiscoverInWorld>()
+            .init_resource::<DiscoverUiPointer>()
+            .init_resource::<PauseMenuState>()
+            .init_resource::<Panel>()
+            .init_resource::<RenderResolutionSettings>()
+            .init_resource::<TranslateGizmo>()
+            .init_resource::<SelectionState>()
+            .init_resource::<spatial_viewer_ui::UiInputCapture>()
+            .add_systems(
+                Update,
+                (
+                    route_discover_pointer,
+                    spatial_viewer_ui::update_ui_input_capture,
+                )
+                    .chain(),
+            );
+
+        let mut window = Window {
+            resolution: WindowResolution::new(800, 600),
+            ..default()
+        };
+        window.set_cursor_position(Some(Vec2::new(400.0, 300.0)));
+        app.world_mut().spawn((window, PrimaryWindow));
+        let camera_pose = Transform::from_xyz(0.0, 0.0, 10.0).looking_at(Vec3::ZERO, Vec3::Y);
+        let projection = Projection::Perspective(PerspectiveProjection::default());
+        let mut camera_component = Camera::default();
+        camera_component.computed.target_info = Some(RenderTargetInfo {
+            physical_size: UVec2::new(800, 600),
+            scale_factor: 1.0,
+        });
+        camera_component.computed.clip_from_view = projection.get_clip_from_view();
+        let camera = app
+            .world_mut()
+            .spawn((
+                camera_component,
+                projection,
+                camera_pose,
+                GlobalTransform::from(camera_pose),
+                FlyCamera {
+                    yaw: 0.0,
+                    pitch: 0.0,
+                    sensitivity: 0.0025,
+                    velocity: Vec3::ZERO,
+                    velocity_response: 6.5,
+                },
+            ))
+            .id();
+
+        let geometry = gallery_geometry(DISCOVER_UI_LOGICAL_SIZE, BILLBOARD_WORLD_SIZE);
+        let root_pose = Transform::from_xyz(0.0, -geometry.bar_drop, 0.0);
+        let bar_global = GlobalTransform::from(root_pose * geometry.bar_pose());
+        app.world_mut().spawn((
+            DiscoverGallerySurface,
+            root_pose * geometry.content_pose(),
+            GlobalTransform::from(root_pose * geometry.content_pose()),
+            InheritedVisibility::VISIBLE,
+        ));
+        app.world_mut().spawn((
+            DiscoverGalleryBar,
+            root_pose * geometry.bar_pose(),
+            bar_global,
+            InheritedVisibility::VISIBLE,
+        ));
+        {
+            let mut world = app.world_mut().resource_mut::<DiscoverInWorld>();
+            world.enabled = true;
+            world.camera = Some(camera);
+            world.size = DISCOVER_UI_LOGICAL_SIZE;
+        }
+        app.world_mut()
+            .resource_mut::<PauseMenuState>()
+            .open_discovery();
+
+        // 1. LiveWindow BEHIND the Discover drag bar: Discover bar still wins and
+        // sets `pointer_over_discover_bar` so LiveWindow routing yields.
+        let bar_screen = app
+            .world()
+            .get::<Camera>(camera)
+            .unwrap()
+            .world_to_viewport(
+                &GlobalTransform::from(camera_pose),
+                bar_global.translation(),
+            )
+            .expect("bar projects onto screen");
+        let fake_live_window = app.world_mut().spawn_empty().id();
+        let behind_pose = Transform::from_xyz(0.0, -geometry.bar_drop, -2.0)
+            .with_scale(Vec3::new(10.0, 10.0, 1.0));
+        let live_content = app
+            .world_mut()
+            .spawn((
+                LiveWindowContent::for_test(fake_live_window),
+                behind_pose,
+                GlobalTransform::from(behind_pose),
+                InheritedVisibility::VISIBLE,
+            ))
+            .id();
+        {
+            let world = app.world_mut();
+            world
+                .query_filtered::<&mut Window, With<PrimaryWindow>>()
+                .single_mut(world)
+                .unwrap()
+                .set_cursor_position(Some(bar_screen));
+        }
+        app.update();
+        assert!(app.world().resource::<DiscoverGalleryBarHover>().hovered);
+        assert!(app.world().resource::<DiscoverUiPointer>().over_bar);
+        assert!(
+            app.world()
+                .resource::<spatial_viewer_ui::UiInputCapture>()
+                .pointer_over_discover_bar
+        );
+
+        // 2. Move that LiveWindow IN FRONT of the Discover drag bar: Discover yields.
+        let in_front_pose = Transform::from_xyz(0.0, -geometry.bar_drop, 2.0)
+            .with_scale(Vec3::new(10.0, 10.0, 1.0));
+        app.world_mut()
+            .entity_mut(live_content)
+            .insert((in_front_pose, GlobalTransform::from(in_front_pose)));
+        app.update();
+        assert!(!app.world().resource::<DiscoverGalleryBarHover>().hovered);
+        assert!(!app.world().resource::<DiscoverUiPointer>().over_bar);
+        assert!(
+            !app.world()
+                .resource::<spatial_viewer_ui::UiInputCapture>()
+                .pointer_over_discover_bar
+        );
+
+        // 3. Aim at the Discover content center with a LiveWindow in front: yields.
+        {
+            let world = app.world_mut();
+            world
+                .query_filtered::<&mut Window, With<PrimaryWindow>>()
+                .single_mut(world)
+                .unwrap()
+                .set_cursor_position(Some(Vec2::new(400.0, 300.0)));
+        }
+        app.update();
+        assert!(
+            app.world().resource::<DiscoverUiPointer>().cursor.is_none(),
+            "foreground LiveWindow must occlude Discover surface"
+        );
+
+        // 4. Despawn the foreground LiveWindow and place a MediaBillboard in front:
+        // Discover surface must yield to the foreground picture.
+        app.world_mut().entity_mut(live_content).despawn();
+        let picture_pose = Transform::from_xyz(0.0, 0.0, 2.0);
+        let picture = app
+            .world_mut()
+            .spawn((
+                MediaBillboard {
+                    image_id: 1,
+                    point_key: None,
+                    primary_rev: 0,
+                    settings_key: Arc::from("pic:1"),
+                    path: Arc::from("pic.png"),
+                    is_video: false,
+                    duration_seconds: None,
+                    source_size: Some(UVec2::splat(256)),
+                    texture_side: 256,
+                    surface_assets: BillboardSurfaceAssets {
+                        entity: None,
+                        texture_handle: None,
+                        material_handle: None,
+                    },
+                },
+                picture_pose,
+                GlobalTransform::from(picture_pose),
+                Visibility::Visible,
+            ))
+            .id();
+        app.update();
+        assert!(
+            app.world().resource::<DiscoverUiPointer>().cursor.is_none(),
+            "foreground MediaBillboard must occlude Discover surface"
+        );
+
+        // 5. Remove the foreground picture and show a TranslateGizmo at the gallery
+        // center: hovering the gizmo's X arrow yields Discover so the arrow can be grabbed.
+        app.world_mut().entity_mut(picture).despawn();
+        let gizmo_root = app.world_mut().spawn_empty().id();
+        app.world_mut()
+            .resource_mut::<TranslateGizmo>()
+            .set_for_test(gizmo_root, Vec3::ZERO, 2.0);
+        let arrow_screen = app
+            .world()
+            .get::<Camera>(camera)
+            .unwrap()
+            .world_to_viewport(
+                &GlobalTransform::from(camera_pose),
+                Vec3::new(1.2, 0.0, 0.0),
+            )
+            .expect("gizmo arrow projects onto screen");
+        {
+            let world = app.world_mut();
+            world
+                .query_filtered::<&mut Window, With<PrimaryWindow>>()
+                .single_mut(world)
+                .unwrap()
+                .set_cursor_position(Some(arrow_screen));
+        }
+        app.update();
+        assert!(
+            app.world().resource::<DiscoverUiPointer>().cursor.is_none(),
+            "visible TranslateGizmo arrow must win over Discover surface"
+        );
+
+        // Aiming away from all gizmo arrows onto the Discover surface works again.
+        let panel_corner_screen = app
+            .world()
+            .get::<Camera>(camera)
+            .unwrap()
+            .world_to_viewport(
+                &GlobalTransform::from(camera_pose),
+                Vec3::new(-3.0, 2.0, 0.0),
+            )
+            .expect("panel surface projects onto screen");
+        {
+            let world = app.world_mut();
+            world
+                .query_filtered::<&mut Window, With<PrimaryWindow>>()
+                .single_mut(world)
+                .unwrap()
+                .set_cursor_position(Some(panel_corner_screen));
+        }
+        app.update();
+        assert!(
+            app.world().resource::<DiscoverUiPointer>().cursor.is_some(),
+            "Discover surface remains interactive away from gizmo arrows"
+        );
+
+        // 6. Video strip behind the Discover drag bar loses to the bar (setting
+        // `pointer_over_discover_bar`), whereas a video strip in front of the
+        // bar occludes it so playback controls keep their click.
+        let strip_behind =
+            Transform::from_xyz(0.0, -geometry.bar_drop, -2.0).with_scale(Vec3::new(6.0, 2.0, 1.0));
+        let strip = app
+            .world_mut()
+            .spawn((
+                crate::video_strip::VideoStripPart::PlayPauseButton,
+                crate::video_controls::VideoControlsOwner::Billboard(99),
+                strip_behind,
+                GlobalTransform::from(strip_behind),
+                InheritedVisibility::VISIBLE,
+            ))
+            .id();
+        {
+            let world = app.world_mut();
+            world
+                .query_filtered::<&mut Window, With<PrimaryWindow>>()
+                .single_mut(world)
+                .unwrap()
+                .set_cursor_position(Some(bar_screen));
+        }
+        app.update();
+        assert!(
+            app.world().resource::<DiscoverUiPointer>().over_bar,
+            "Discover bar wins over a video strip behind it"
+        );
+        assert!(
+            app.world()
+                .resource::<spatial_viewer_ui::UiInputCapture>()
+                .pointer_over_discover_bar
+        );
+
+        let strip_in_front =
+            Transform::from_xyz(0.0, -geometry.bar_drop, 2.0).with_scale(Vec3::new(6.0, 2.0, 1.0));
+        app.world_mut()
+            .entity_mut(strip)
+            .insert((strip_in_front, GlobalTransform::from(strip_in_front)));
+        app.update();
+        assert!(
+            !app.world().resource::<DiscoverUiPointer>().over_bar,
+            "foreground video strip occludes the Discover drag bar behind it"
+        );
+        assert!(
+            !app.world()
+                .resource::<spatial_viewer_ui::UiInputCapture>()
+                .pointer_over_discover_bar
+        );
+    }
+
+    #[test]
+    fn minimizing_card_tracks_moved_gallery_slot() {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .init_resource::<Assets<StandardMaterial>>()
+            .init_resource::<Panel>()
+            .add_systems(Update, animate_minimizing_cards);
+        app.world_mut()
+            .insert_resource(TimeUpdateStrategy::ManualDuration(
+                std::time::Duration::from_secs_f32(MINIMIZE_SECS * 0.9),
+            ));
+
+        let original_gallery = Transform::from_xyz(0.0, 0.0, 0.0);
+        let moved_gallery = Transform::from_xyz(18.0, 4.0, -3.0);
+        let gallery = app
+            .world_mut()
+            .spawn((DiscoverGalleryBillboard, original_gallery))
+            .id();
+        let tile_rect = Rect::new(300.0, 200.0, 500.0, 400.0);
+        let local_end = slot_pose(
+            &Transform::IDENTITY,
+            DISCOVER_UI_LOGICAL_SIZE,
+            tile_rect,
+            BILLBOARD_WORLD_SIZE,
+            1.0,
+            false,
+        );
+        let fallback_end = original_gallery.mul_transform(local_end);
+        let start = Transform::from_xyz(0.0, 0.0, 5.0);
+        let material = app
+            .world_mut()
+            .resource_mut::<Assets<StandardMaterial>>()
+            .add(StandardMaterial::default());
+        let card = app
+            .world_mut()
+            .spawn((
+                DiscoverWorldCard {
+                    digest: "moved-card".into(),
+                    material,
+                    tile_rect,
+                    bucket: 512,
+                },
+                DiscoverCardMinimize {
+                    elapsed: 0.0,
+                    start,
+                    local_end,
+                    fallback_end,
+                },
+                start,
+            ))
+            .id();
+
+        // Move the gallery before advancing the minimize animation.
+        *app.world_mut().get_mut::<Transform>(gallery).unwrap() = moved_gallery;
+        app.update();
+        app.update();
+
+        let expected_end = moved_gallery.mul_transform(local_end);
+        let card_pos = app.world().get::<Transform>(card).unwrap().translation;
+        assert!(
+            card_pos.distance(expected_end.translation)
+                < card_pos.distance(fallback_end.translation),
+            "minimizing card should track moved gallery slot: got {card_pos:?}, expected near {:?}, old {:?}",
+            expected_end.translation,
+            fallback_end.translation,
+        );
+    }
+
+    #[test]
+    fn reopening_discover_from_closed_menu_holder_lays_out_its_children() {
+        use bevy::app::{HierarchyPropagatePlugin, PropagateSet};
+        use bevy::text::CosmicFontSystem;
+        use bevy::ui::ui_surface::UiSurface;
+        use bevy::ui::{
+            ui_layout_system, ComputedUiRenderTargetInfo, ComputedUiTargetCamera, UiScale,
+            UiSystems,
+        };
+
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            HierarchyPropagatePlugin::<ComputedUiTargetCamera>::new(PostUpdate),
+            HierarchyPropagatePlugin::<ComputedUiRenderTargetInfo>::new(PostUpdate),
+        ))
+        .init_resource::<UiScale>()
+        .init_resource::<CosmicFontSystem>()
+        .init_resource::<UiSurface>()
+        .init_resource::<DiscoverInWorld>()
+        .init_resource::<PauseMenuState>()
+        .configure_sets(
+            PostUpdate,
+            (
+                UiSystems::Prepare,
+                PropagateSet::<ComputedUiTargetCamera>::default(),
+                PropagateSet::<ComputedUiRenderTargetInfo>::default(),
+                UiSystems::Layout,
+            )
+                .chain(),
+        )
+        .add_systems(Update, sync_discover_ui_surface)
+        .add_systems(
+            PostUpdate,
+            (
+                spatial_viewer_ui::sync_menu_layout.before(UiSystems::Prepare),
+                bevy::ui::update::propagate_ui_target_cameras.in_set(UiSystems::Prepare),
+                ui_layout_system.in_set(UiSystems::Layout),
+            ),
+        );
+
+        let main_camera = app
+            .world_mut()
+            .spawn((
+                Camera2d,
+                Camera {
+                    viewport: Some(Viewport {
+                        physical_size: DISCOVER_UI_LOGICAL_SIZE,
+                        ..default()
+                    }),
+                    ..default()
+                },
+            ))
+            .id();
+        app.world_mut()
+            .get_mut::<Camera>(main_camera)
+            .unwrap()
+            .computed
+            .target_info = Some(RenderTargetInfo {
+            physical_size: DISCOVER_UI_LOGICAL_SIZE,
+            scale_factor: 1.0,
+        });
+        let discover_camera = app
+            .world_mut()
+            .spawn((
+                Camera2d,
+                Camera {
+                    is_active: false,
+                    viewport: Some(Viewport {
+                        physical_size: DISCOVER_UI_LOGICAL_SIZE,
+                        ..default()
+                    }),
+                    ..default()
+                },
+                DiscoverUiCamera,
+            ))
+            .id();
+        let main_root = app
+            .world_mut()
+            .spawn((
+                Node {
+                    width: Val::Percent(100.0),
+                    height: Val::Percent(100.0),
+                    ..default()
+                },
+                UiTargetCamera(main_camera),
+            ))
+            .id();
+        let discover_root = app
+            .world_mut()
+            .spawn((
+                Node {
+                    width: Val::Percent(100.0),
+                    height: Val::Percent(100.0),
+                    ..default()
+                },
+                UiTargetCamera(discover_camera),
+                DiscoverUiRoot,
+            ))
+            .id();
+        let pause_overlay = app
+            .world_mut()
+            .spawn((
+                Node {
+                    display: Display::None,
+                    width: Val::Percent(100.0),
+                    height: Val::Percent(100.0),
+                    ..default()
+                },
+                ViewerUiPanel::PauseOverlay,
+                ChildOf(main_root),
+            ))
+            .id();
+        // Real `hud_chrome::ClosedMenu` child: `sync_menu_layout` parks screens here
+        // while `PauseOverlay` is `Display::None`.
+        let closed_menu = app
+            .world_mut()
+            .spawn((
+                spatial_viewer_ui::ClosedMenu,
+                Visibility::Hidden,
+                ChildOf(pause_overlay),
+            ))
+            .id();
+        let controls_panel = app
+            .world_mut()
+            .spawn((
+                Node {
+                    display: Display::None,
+                    width: Val::Px(800.0),
+                    height: Val::Px(600.0),
+                    ..default()
+                },
+                ViewerUiPanel::PauseControls,
+                ChildOf(pause_overlay),
+            ))
+            .id();
+        let discover_panel = app
+            .world_mut()
+            .spawn((
+                Node {
+                    display: Display::None,
+                    width: Val::Px(1600.0),
+                    height: Val::Px(900.0),
+                    flex_direction: FlexDirection::Column,
+                    ..default()
+                },
+                ViewerUiPanel::Discover,
+                ChildOf(pause_overlay),
+            ))
+            .id();
+        let header = app
+            .world_mut()
+            .spawn((
+                Node {
+                    width: Val::Percent(100.0),
+                    height: Val::Px(26.0),
+                    ..default()
+                },
+                ChildOf(discover_panel),
+            ))
+            .id();
+        let title_chip = app
+            .world_mut()
+            .spawn((
+                Node {
+                    width: Val::Px(120.0),
+                    height: Val::Px(20.0),
+                    ..default()
+                },
+                ChildOf(header),
+            ))
+            .id();
+        let dropdown_popup = app
+            .world_mut()
+            .spawn((
+                Node {
+                    position_type: PositionType::Absolute,
+                    display: Display::Flex,
+                    width: Val::Px(240.0),
+                    height: Val::Px(140.0),
+                    ..default()
+                },
+                ViewerUiPanel::MenuCombobox,
+                ChildOf(main_root),
+            ))
+            .id();
+        let dropdown_option = app
+            .world_mut()
+            .spawn((
+                Node {
+                    width: Val::Px(220.0),
+                    height: Val::Px(28.0),
+                    ..default()
+                },
+                ChildOf(dropdown_popup),
+            ))
+            .id();
+
+        {
+            let mut in_world = app.world_mut().resource_mut::<DiscoverInWorld>();
+            in_world.enabled = true;
+            in_world.camera = Some(discover_camera);
+            in_world.root = Some(discover_root);
+            in_world.size = DISCOVER_UI_LOGICAL_SIZE;
+        }
+
+        // Initial closed frames: real `sync_menu_layout` parks both pause screens in `ClosedMenu`,
+        // and `sync_discover_ui_surface` must not ping-pong Discover back out.
+        app.update();
+        app.update();
+        assert_eq!(
+            app.world()
+                .get::<ChildOf>(discover_panel)
+                .map(ChildOf::parent),
+            Some(closed_menu),
+            "closed Discover stays in ClosedMenu instead of ping-ponging to PauseOverlay"
+        );
+        assert_eq!(
+            app.world()
+                .get::<ChildOf>(controls_panel)
+                .map(ChildOf::parent),
+            Some(closed_menu),
+        );
+        assert_eq!(
+            app.world().get::<ComputedNode>(header).unwrap().size(),
+            Vec2::ZERO
+        );
+
+        // 1. Open Discover into the world: panel, descendants, and dropdown must all lay out.
+        app.world_mut()
+            .get_mut::<Node>(discover_panel)
+            .unwrap()
+            .display = Display::Flex;
+        app.world_mut()
+            .resource_mut::<PauseMenuState>()
+            .open_discovery();
+        app.update();
+        app.update();
+        assert_eq!(
+            app.world()
+                .get::<ChildOf>(discover_panel)
+                .map(ChildOf::parent),
+            Some(discover_root)
+        );
+        assert_eq!(
+            app.world()
+                .get::<ChildOf>(dropdown_popup)
+                .map(ChildOf::parent),
+            Some(discover_root)
+        );
+        assert_eq!(
+            app.world()
+                .get::<ComputedNode>(discover_panel)
+                .unwrap()
+                .size(),
+            Vec2::new(1600.0, 900.0)
+        );
+        assert_eq!(
+            app.world().get::<ComputedNode>(header).unwrap().size(),
+            Vec2::new(1600.0, 26.0),
+            "header child must be laid out, not stuck at 0x0"
+        );
+        assert_eq!(
+            app.world().get::<ComputedNode>(title_chip).unwrap().size(),
+            Vec2::new(120.0, 20.0),
+            "grandchild must also be laid out"
+        );
+        assert_eq!(
+            app.world()
+                .get::<ComputedNode>(dropdown_option)
+                .unwrap()
+                .size(),
+            Vec2::new(220.0, 28.0),
+            "floating dropdown child must lay out on DiscoverUiRoot"
+        );
+
+        // 2. Switch to Pause -> Controls: Discover returns to PauseOverlay, dropdown returns to
+        // main_root, and real `sync_menu_layout` brings Controls out of ClosedMenu.
+        app.world_mut()
+            .resource_mut::<PauseMenuState>()
+            .toggle_controls();
+        app.world_mut()
+            .get_mut::<Node>(pause_overlay)
+            .unwrap()
+            .display = Display::Flex;
+        app.world_mut()
+            .get_mut::<Node>(discover_panel)
+            .unwrap()
+            .display = Display::None;
+        app.world_mut()
+            .get_mut::<Node>(controls_panel)
+            .unwrap()
+            .display = Display::Flex;
+        app.update();
+        app.update();
+        assert_eq!(
+            app.world()
+                .get::<ChildOf>(discover_panel)
+                .map(ChildOf::parent),
+            Some(pause_overlay)
+        );
+        assert_eq!(
+            app.world()
+                .get::<ChildOf>(dropdown_popup)
+                .map(ChildOf::parent),
+            Some(main_root)
+        );
+        assert_eq!(
+            app.world()
+                .get::<ComputedNode>(controls_panel)
+                .unwrap()
+                .size(),
+            Vec2::new(800.0, 600.0)
+        );
+
+        // 3. Close Pause: `sync_menu_layout` parks both screens back into ClosedMenu.
+        app.world_mut().resource_mut::<PauseMenuState>().resume();
+        app.world_mut()
+            .get_mut::<Node>(pause_overlay)
+            .unwrap()
+            .display = Display::None;
+        app.world_mut()
+            .get_mut::<Node>(controls_panel)
+            .unwrap()
+            .display = Display::None;
+        app.update();
+        app.update();
+        assert_eq!(
+            app.world()
+                .get::<ChildOf>(discover_panel)
+                .map(ChildOf::parent),
+            Some(closed_menu)
+        );
+
+        // 4. Reopen Discover from ClosedMenu again: panel, children, and dropdown all lay out.
+        app.world_mut()
+            .get_mut::<Node>(discover_panel)
+            .unwrap()
+            .display = Display::Flex;
+        app.world_mut()
+            .resource_mut::<PauseMenuState>()
+            .open_discovery();
+        app.update();
+        app.update();
+        assert_eq!(
+            app.world()
+                .get::<ChildOf>(discover_panel)
+                .map(ChildOf::parent),
+            Some(discover_root)
+        );
+        assert_eq!(
+            app.world().get::<ComputedNode>(header).unwrap().size(),
+            Vec2::new(1600.0, 26.0)
+        );
+        assert_eq!(
+            app.world().get::<ComputedNode>(title_chip).unwrap().size(),
+            Vec2::new(120.0, 20.0)
+        );
+        assert_eq!(
+            app.world()
+                .get::<ComputedNode>(dropdown_option)
+                .unwrap()
+                .size(),
+            Vec2::new(220.0, 28.0)
+        );
+    }
+
+    #[test]
     fn plugin_registers_and_updates_without_query_conflicts() {
         let mut app = App::new();
         app.add_plugins((MinimalPlugins, InputPlugin))
+            .init_resource::<Assets<Mesh>>()
             .init_resource::<Assets<Image>>()
             .init_resource::<Assets<StandardMaterial>>()
             .init_resource::<HudTheme>()

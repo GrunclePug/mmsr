@@ -118,7 +118,7 @@ impl Plugin for DiscoverPanelPlugin {
             .init_resource::<DiscoverUiPointer>()
             .init_resource::<target::TargetViewportOverlayLayout>()
             .init_resource::<review::ReviewGridPoolMeta>()
-            .add_plugins(ContextMenuPlugin::<DiscoverTileCommand>::default())
+            .add_plugins(ContextMenuPlugin::<DiscoverTileCommand>::in_discover_world())
             .add_systems(PreUpdate, apply_discover_pointer.after(UiSystems::Focus))
             .add_systems(
                 Update,
@@ -713,7 +713,6 @@ type DiscoverPointerNodeQuery<'w, 's> = Query<
         Option<&'static FocusPolicy>,
         Option<&'static mut Interaction>,
         Option<&'static mut RelativeCursorPosition>,
-        Option<&'static ViewerUiPanel>,
     ),
 >;
 
@@ -723,7 +722,6 @@ struct DiscoverPointerHit {
     stack_index: u32,
     has_interaction: bool,
     focus_policy: FocusPolicy,
-    is_panel_root: bool,
 }
 
 /// Feeds the in-world Discover UI the pointer mapped from the gallery billboard.
@@ -786,7 +784,6 @@ pub fn apply_discover_pointer(
         focus_policy,
         interaction,
         relative_cursor,
-        panel,
     ) in &mut nodes
     {
         if target_camera.get() != Some(camera) {
@@ -831,7 +828,6 @@ pub fn apply_discover_pointer(
                 stack_index: computed.stack_index,
                 has_interaction: interaction.is_some(),
                 focus_policy: focus_policy.copied().unwrap_or(FocusPolicy::Block),
-                is_panel_root: matches!(panel, Some(ViewerUiPanel::Discover)),
             });
         } else if let Some(mut interaction) = interaction {
             if *interaction != Interaction::None {
@@ -847,11 +843,9 @@ pub fn apply_discover_pointer(
     hovered.sort_by(|left, right| right.stack_index.cmp(&left.stack_index));
     let mut prefix_len = hovered.len();
     let mut pressed_target = None;
-    let mut pressed_is_panel_root = false;
     for (index, hit) in hovered.iter().enumerate() {
         if hit.has_interaction && pressed_target.is_none() {
             pressed_target = Some(hit.entity);
-            pressed_is_panel_root = hit.is_panel_root;
         }
         if hit.focus_policy == FocusPolicy::Block {
             prefix_len = index + 1;
@@ -866,7 +860,10 @@ pub fn apply_discover_pointer(
             pointer.pressed = None;
         }
     }
-    pointer.over_ui = pressed_target.is_some() && !pressed_is_panel_root;
+    // A winning surface ray hit always claims pointer ownership across the
+    // whole opaque gallery quad (including chamfered chassis corners) so
+    // clicks and scroll never leak to pictures or fly speed behind it.
+    pointer.over_ui = true;
 
     for (index, hit) in hovered.iter().enumerate() {
         if !hit.has_interaction {
@@ -879,7 +876,7 @@ pub fn apply_discover_pointer(
         } else {
             Interaction::Hovered
         };
-        if let Ok((_, _, _, _, _, _, Some(mut interaction), _, _)) = nodes.get_mut(hit.entity) {
+        if let Ok((_, _, _, _, _, _, Some(mut interaction), _)) = nodes.get_mut(hit.entity) {
             if *interaction != next {
                 *interaction = next;
             }

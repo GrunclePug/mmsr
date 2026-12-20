@@ -772,9 +772,9 @@ fn fit_dock(
 /// A non-Node child of a menu scrim. Its descendants stay alive, but Bevy's
 /// layout, clipping and UI stack traversals stop here while the menu is closed.
 #[derive(Component)]
-pub(crate) struct ClosedMenu;
+pub struct ClosedMenu;
 
-fn sync_menu_layout(
+pub fn sync_menu_layout(
     mut commands: Commands,
     menus: Query<(Entity, &ChildOf), With<ClosedMenu>>,
     overlays: Query<(&Node, &ComputedNode)>,

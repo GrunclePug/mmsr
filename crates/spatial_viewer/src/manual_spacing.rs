@@ -204,13 +204,13 @@ pub(crate) type PlaceablePoses<'w, 's> = Query<
 
 /// A cursor ray landing on a placeable's grab area.
 #[derive(Clone, Copy, Debug)]
-struct PlaceableHit {
-    entity: Entity,
-    distance: f32,
+pub(crate) struct PlaceableHit {
+    pub(crate) entity: Entity,
+    pub(crate) distance: f32,
 }
 
 /// The nearest shown placeable whose grab area is under the cursor ray.
-fn nearest_placeable_hit(
+pub(crate) fn nearest_placeable_hit(
     ray_origin: Vec3,
     ray_direction: Vec3,
     placeables: &PlaceablePoses,
@@ -368,6 +368,10 @@ impl SelectionState {
 
     pub(crate) fn is_placeable_selected(&self, entity: Entity) -> bool {
         self.placeables.contains(&entity)
+    }
+
+    pub(crate) fn is_dragging(&self) -> bool {
+        self.press.is_some()
     }
 
     /// The selected image, when nothing else is selected.
@@ -670,6 +674,13 @@ impl TranslateGizmo {
         self.root?;
         hit_translate_gizmo_axis(self.origin, self.scale, ray_origin, ray_direction)
     }
+
+    #[cfg(test)]
+    pub(crate) fn set_for_test(&mut self, root: Entity, origin: Vec3, scale: f32) {
+        self.root = Some(root);
+        self.origin = origin;
+        self.scale = scale;
+    }
 }
 
 /// Marker for the accent quad parented under each selected billboard.
@@ -900,9 +911,21 @@ fn selection_hit(
             camera_pose,
         )
     };
+    let placeable_hit = nearest_placeable_hit(ray_origin, ray_direction, &queries.placeable_poses)
+        .filter(|hit| billboard_hit.is_none_or(|picture| hit.distance < picture.distance));
     // Presses on a visible video control strip belong to playback, which
-    // already acted on them this frame, and never touch the selection.
-    let occluder_distance = billboard_hit.map(|hit| hit.distance);
+    // already acted on them this frame, and never touch the selection. A
+    // placeable handle (Discover gallery bar or live-window bar) in front of
+    // a video strip occludes it.
+    let occluder_distance = match (
+        billboard_hit.map(|hit| hit.distance),
+        placeable_hit.map(|hit| hit.distance),
+    ) {
+        (Some(b), Some(p)) => Some(b.min(p)),
+        (Some(b), None) => Some(b),
+        (None, Some(p)) => Some(p),
+        (None, None) => None,
+    };
     if nearest_strip_hit(
         ray_origin,
         ray_direction,
@@ -913,8 +936,6 @@ fn selection_hit(
     {
         return SelectionHit::VideoStrip;
     }
-    let placeable_hit = nearest_placeable_hit(ray_origin, ray_direction, &queries.placeable_poses)
-        .filter(|hit| billboard_hit.is_none_or(|picture| hit.distance < picture.distance));
     // A folder's handle in front of every picture and placeable stands in
     // for the folder, or closes it.
     let handle = handles.hit(ray_origin, ray_direction).filter(|handle| {
@@ -2261,7 +2282,22 @@ pub(crate) fn cursor_world_ray(
     camera_pose: &GlobalTransform,
     render_resolution: &RenderResolutionSettings,
 ) -> Option<(Vec3, Vec3)> {
-    let (_, ray) = GesturePointer::at(window)?.world_ray(camera, camera_pose, render_resolution)?;
+    let cursor = window.cursor_position()?;
+    cursor_world_ray_at(window, cursor, camera, camera_pose, render_resolution)
+}
+
+pub(crate) fn cursor_world_ray_at(
+    window: &Window,
+    logical_position: Vec2,
+    camera: &Camera,
+    camera_pose: &GlobalTransform,
+    render_resolution: &RenderResolutionSettings,
+) -> Option<(Vec3, Vec3)> {
+    let (_, ray) = GesturePointer {
+        window,
+        logical_position,
+    }
+    .world_ray(camera, camera_pose, render_resolution)?;
     Some((ray.origin, *ray.direction))
 }
 
