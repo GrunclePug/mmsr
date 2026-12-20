@@ -8251,8 +8251,11 @@ name = "url_catalog"
 version = "0.1.0"
 dependencies = [
  "dirs",
+ "encoding_rs",
+ "flate2",
  "headless_chrome",
  "imagesize 0.15.0",
+ "mime",
  "regex",
  "reqwest",
  "scraper",
