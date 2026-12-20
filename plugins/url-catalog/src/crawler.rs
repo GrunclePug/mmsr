@@ -10,17 +10,14 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     process::Command,
-    time::Instant,
+    sync::Arc,
+    time::{Duration, Instant},
 };
 #[cfg(any(target_os = "linux", test))]
 use std::{
     io::Read,
     process::{Child, Stdio},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
-    time::Duration,
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 // The host's tests compile this file in place, where only a path relative to
@@ -666,66 +663,59 @@ fn run_external_extractor(
     let budget = Arc::new(ByteBudget::new(byte_cap));
 
     #[cfg(target_os = "linux")]
-    let use_linux_netns = transport::linux_netns_available();
-    #[cfg(not(target_os = "linux"))]
-    let use_linux_netns = false;
-
-    if use_linux_netns {
-        #[cfg(target_os = "linux")]
-        {
-            let proxy_url = format!("http://127.0.0.1:{}", transport::ISOLATED_PROXY_PORT);
-            configure_extractor_command(
-                &mut command,
-                &proxy_url,
-                page_url,
-                pass_proxy_flag,
-                append_page_arg,
-            );
-            let bridge = match transport::attach_isolated_netns(&mut command) {
-                Ok(bridge) => bridge,
-                Err(err) => {
-                    return Ok(sandbox_unavailable_output(format!(
-                        "External crawler network isolation unavailable: {err}"
-                    )));
-                }
-            };
-            let mut child = match command.spawn() {
-                Ok(child) => child,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                    return Ok(missing_output(err.to_string()));
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
-                    return Ok(sandbox_unavailable_output(format!(
-                        "External crawler network isolation unavailable (Linux user/network namespaces disabled): {err}"
-                    )));
-                }
-                Err(err) => return Err(err.into()),
-            };
-            let listener = match bridge.receive_listener() {
-                Ok(listener) => listener,
-                Err(err) => {
-                    kill_process_tree(&mut child);
-                    let _ = child.wait();
-                    return Ok(sandbox_unavailable_output(format!(
-                        "External crawler network isolation failed: {err}"
-                    )));
-                }
-            };
-            let proxy = match GuardedProxy::start_with_listener(
-                listener,
-                Arc::clone(&budget),
-                deadline,
-                cancel.clone(),
-            ) {
-                Ok(proxy) => proxy,
-                Err(err) => {
-                    kill_process_tree(&mut child);
-                    let _ = child.wait();
-                    return Err(err);
-                }
-            };
-            return run_external_process(child, proxy, budget, deadline, usage, cancel);
-        }
+    if transport::linux_netns_available() {
+        let proxy_url = format!("http://127.0.0.1:{}", transport::ISOLATED_PROXY_PORT);
+        configure_extractor_command(
+            &mut command,
+            &proxy_url,
+            page_url,
+            pass_proxy_flag,
+            append_page_arg,
+        );
+        let bridge = match transport::attach_isolated_netns(&mut command) {
+            Ok(bridge) => bridge,
+            Err(err) => {
+                return Ok(sandbox_unavailable_output(format!(
+                    "External crawler network isolation unavailable: {err}"
+                )));
+            }
+        };
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(missing_output(err.to_string()));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                return Ok(sandbox_unavailable_output(format!(
+                    "External crawler network isolation unavailable (Linux user/network namespaces disabled): {err}"
+                )));
+            }
+            Err(err) => return Err(err.into()),
+        };
+        let listener = match bridge.receive_listener() {
+            Ok(listener) => listener,
+            Err(err) => {
+                kill_process_tree(&mut child);
+                let _ = child.wait();
+                return Ok(sandbox_unavailable_output(format!(
+                    "External crawler network isolation failed: {err}"
+                )));
+            }
+        };
+        let proxy = match GuardedProxy::start_with_listener(
+            listener,
+            Arc::clone(&budget),
+            deadline,
+            cancel.clone(),
+        ) {
+            Ok(proxy) => proxy,
+            Err(err) => {
+                kill_process_tree(&mut child);
+                let _ = child.wait();
+                return Err(err);
+            }
+        };
+        return run_external_process(child, proxy, budget, deadline, usage, cancel);
     }
 
     #[cfg(test)]

@@ -1282,21 +1282,89 @@ mod linux_netns {
         Ok(fd)
     }
 
+    /// Enters an unprivileged user/network/IPC namespace, maps the caller's
+    /// UID/GID, brings up `lo`, and binds the isolated loopback proxy listener.
+    /// Shared by `linux_netns_available()` and `attach_isolated_netns()` so
+    /// AppArmor / kernel restrictions on userns capabilities (such as Ubuntu
+    /// 24.04's `apparmor_restrict_unprivileged_userns`) are detected during
+    /// probing rather than failing mid-crawl.
+    fn enter_isolated_netns(uid_map: &[u8], gid_map: &[u8]) -> io::Result<i32> {
+        // SAFETY: async-signal-safe syscalls on stack buffers only.
+        if unsafe { unshare(CLONE_NEWUSER | CLONE_NEWNET | CLONE_NEWIPC) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        write_proc_file(b"/proc/self/setgroups\0", b"deny", true)?;
+        write_proc_file(b"/proc/self/uid_map\0", uid_map, false)?;
+        write_proc_file(b"/proc/self/gid_map\0", gid_map, false)?;
+
+        let ctl = unsafe { socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0) };
+        if ctl < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut ifr = IfReqFlags {
+            ifr_name: [0u8; 16],
+            ifr_flags: IFF_UP | IFF_RUNNING,
+            _pad: [0u8; 22],
+        };
+        ifr.ifr_name[0] = b'l';
+        ifr.ifr_name[1] = b'o';
+        let ioctl_rc = unsafe { ioctl(ctl, SIOCSIFFLAGS, &mut ifr) };
+        unsafe { close(ctl) };
+        if ioctl_rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        let lst = unsafe { socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0) };
+        if lst < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let one: i32 = 1;
+        unsafe {
+            let _ = setsockopt(
+                lst,
+                SOL_SOCKET,
+                SO_REUSEADDR,
+                (&raw const one).cast(),
+                std::mem::size_of::<i32>() as u32,
+            );
+        }
+        let addr = SockAddrIn {
+            sin_family: AF_INET as u16,
+            sin_port: ISOLATED_PROXY_PORT.to_be(),
+            sin_addr: u32::from_be_bytes([127, 0, 0, 1]).to_be(),
+            sin_zero: [0u8; 8],
+        };
+        if unsafe { bind(lst, &addr, std::mem::size_of::<SockAddrIn>() as u32) } < 0
+            || unsafe { listen(lst, 64) } < 0
+        {
+            let err = io::Error::last_os_error();
+            unsafe { close(lst) };
+            return Err(err);
+        }
+        Ok(lst)
+    }
+
     pub fn linux_netns_available() -> bool {
         static AVAILABLE: OnceLock<bool> = OnceLock::new();
         *AVAILABLE.get_or_init(|| {
+            // Pre-format UID/GID map lines before fork so the child uses only
+            // async-signal-safe syscalls and stack buffers.
+            let (uid_map, uid_len) = format_id_map(unsafe { geteuid() });
+            let (gid_map, gid_len) = format_id_map(unsafe { getegid() });
             // Probe in a short-lived single-threaded child so the current
             // multithreaded process is never modified.
-            // SAFETY: child only invokes `unshare` and `_exit`.
             let pid = unsafe { fork() };
             if pid < 0 {
                 return false;
             }
             if pid == 0 {
-                let rc = unsafe { unshare(CLONE_NEWUSER | CLONE_NEWNET | CLONE_NEWIPC) };
-                let ok = rc == 0
-                    && mark_extra_fds_cloexec().is_ok()
-                    && install_socket_seccomp_filter().is_ok();
+                let ok = match enter_isolated_netns(&uid_map[..uid_len], &gid_map[..gid_len]) {
+                    Ok(lst) => {
+                        unsafe { close(lst) };
+                        mark_extra_fds_cloexec().is_ok() && install_socket_seccomp_filter().is_ok()
+                    }
+                    Err(_) => false,
+                };
                 unsafe { _exit(if ok { 0 } else { 1 }) };
             }
             let mut status = 0i32;
@@ -1324,64 +1392,13 @@ mod linux_netns {
                     let _ = close(child_fd);
                     return Err(io::Error::last_os_error());
                 }
-                if unshare(CLONE_NEWUSER | CLONE_NEWNET | CLONE_NEWIPC) < 0 {
-                    let err = io::Error::last_os_error();
-                    let _ = close(child_fd);
-                    return Err(err);
-                }
-                write_proc_file(b"/proc/self/setgroups\0", b"deny", true)?;
-                write_proc_file(b"/proc/self/uid_map\0", &uid_map[..uid_len], false)?;
-                write_proc_file(b"/proc/self/gid_map\0", &gid_map[..gid_len], false)?;
-
-                let ctl = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-                if ctl < 0 {
-                    let err = io::Error::last_os_error();
-                    let _ = close(child_fd);
-                    return Err(err);
-                }
-                let mut ifr = IfReqFlags {
-                    ifr_name: [0u8; 16],
-                    ifr_flags: IFF_UP | IFF_RUNNING,
-                    _pad: [0u8; 22],
+                let lst = match enter_isolated_netns(&uid_map[..uid_len], &gid_map[..gid_len]) {
+                    Ok(lst) => lst,
+                    Err(err) => {
+                        let _ = close(child_fd);
+                        return Err(err);
+                    }
                 };
-                ifr.ifr_name[0] = b'l';
-                ifr.ifr_name[1] = b'o';
-                let ioctl_rc = ioctl(ctl, SIOCSIFFLAGS, &mut ifr);
-                let _ = close(ctl);
-                if ioctl_rc < 0 {
-                    let err = io::Error::last_os_error();
-                    let _ = close(child_fd);
-                    return Err(err);
-                }
-
-                let lst = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-                if lst < 0 {
-                    let err = io::Error::last_os_error();
-                    let _ = close(child_fd);
-                    return Err(err);
-                }
-                let one: i32 = 1;
-                let _ = setsockopt(
-                    lst,
-                    SOL_SOCKET,
-                    SO_REUSEADDR,
-                    (&raw const one).cast(),
-                    std::mem::size_of::<i32>() as u32,
-                );
-                let addr = SockAddrIn {
-                    sin_family: AF_INET as u16,
-                    sin_port: ISOLATED_PROXY_PORT.to_be(),
-                    sin_addr: u32::from_be_bytes([127, 0, 0, 1]).to_be(),
-                    sin_zero: [0u8; 8],
-                };
-                if bind(lst, &addr, std::mem::size_of::<SockAddrIn>() as u32) < 0
-                    || listen(lst, 64) < 0
-                {
-                    let err = io::Error::last_os_error();
-                    let _ = close(lst);
-                    let _ = close(child_fd);
-                    return Err(err);
-                }
                 let sent = send_fd(child_fd, lst);
                 let _ = close(lst);
                 let _ = close(child_fd);
@@ -1427,8 +1444,7 @@ mod linux_netns {
 #[cfg(target_os = "linux")]
 pub(super) use linux_netns::{attach_isolated_netns, linux_netns_available};
 
-#[cfg(not(target_os = "linux"))]
-#[cfg(test)]
+#[cfg(all(unix, not(target_os = "linux"), test))]
 pub(super) fn linux_netns_available() -> bool {
     false
 }
