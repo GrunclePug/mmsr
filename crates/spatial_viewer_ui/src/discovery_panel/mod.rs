@@ -110,7 +110,8 @@ pub struct DiscoverPanelPlugin;
 
 impl Plugin for DiscoverPanelPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<crate::UiInputCapture>()
+        app.add_message::<crate::WorldRightClick>()
+            .init_resource::<crate::UiInputCapture>()
             .init_resource::<Panel>()
             .init_resource::<TargetViewportTexture>()
             .init_resource::<PreviewTextureBank>()
@@ -431,6 +432,8 @@ pub(crate) fn spawn(overlay: &mut ChildSpawnerCommands) {
 pub fn input(
     mut panel: ResMut<Panel>,
     mut pause: ResMut<PauseMenuState>,
+    in_world: Option<Res<DiscoverInWorld>>,
+    mut ui_capture: Option<ResMut<crate::UiInputCapture>>,
     mut entry: ResMut<TextEntry>,
     mut controls: ResMut<ControlPanelState>,
     buttons: ButtonInteractionQuery,
@@ -449,6 +452,11 @@ pub fn input(
         entry.cancel();
         panel.open_plain();
         pause.open_discovery();
+        if crate::discover_modal_open(&pause, in_world.as_deref()) {
+            if let Some(capture) = ui_capture.as_deref_mut() {
+                capture.menu_open = true;
+            }
+        }
     }
 }
 
@@ -1063,5 +1071,44 @@ fn sync_shell_bars(
                 t.0 = msg.clone();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opening_2d_discover_sets_menu_open_in_same_frame() {
+        let mut app = App::new();
+        let mut panel = Panel::default();
+        panel.offer.crawlers.push(spatial_api::CrawlerOffer {
+            generation: (1, 1),
+            plugin_id: "gallery".into(),
+            label: "Gallery".into(),
+        });
+        app.insert_resource(panel)
+            .init_resource::<PauseMenuState>()
+            .insert_resource(DiscoverInWorld {
+                enabled: false,
+                ..default()
+            })
+            .init_resource::<crate::UiInputCapture>()
+            .init_resource::<TextEntry>()
+            .init_resource::<ControlPanelState>()
+            .add_systems(Update, input);
+
+        app.world_mut().spawn((
+            Button,
+            Interaction::Pressed,
+            ViewerUiButton::Discover(Action::Open),
+        ));
+        app.update();
+
+        assert!(app.world().resource::<PauseMenuState>().discovering());
+        assert!(
+            app.world().resource::<crate::UiInputCapture>().menu_open,
+            "opening 2D Discover must set menu_open immediately in the same Update frame"
+        );
     }
 }

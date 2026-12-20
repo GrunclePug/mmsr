@@ -164,12 +164,14 @@ fn apply_live_window_menu_commands(
 
 fn close_stale_live_window_menu(
     pause_menu: Res<PauseMenuState>,
+    ui_capture: Option<Res<spatial_viewer_ui::UiInputCapture>>,
     target: Res<LiveWindowMenuTarget>,
     windows: Query<(), With<LiveWindow>>,
     mut menu: ResMut<ContextMenu<LiveWindowMenuCommand>>,
 ) {
     if menu.is_open()
-        && (pause_menu.paused || target.0.is_none_or(|window| !windows.contains(window)))
+        && (spatial_viewer_ui::pause_menu_captures_input(Some(&pause_menu), ui_capture.as_deref())
+            || target.0.is_none_or(|window| !windows.contains(window)))
     {
         menu.close();
     }

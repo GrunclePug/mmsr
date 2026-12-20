@@ -34,7 +34,8 @@ mod hud_frame;
 pub mod hud_style;
 pub use hud_frame::{
     fit_hud_right_column, hud_dock_rect, hud_gizmo_rect, hud_right_column_max_height,
-    hud_safe_frame, HudRightColumn, HUD_GIZMO_MAX, HUD_INSET, HUD_MAX_ASPECT,
+    hud_safe_frame, pause_menu_captures_input, HudRightColumn, HUD_GIZMO_MAX, HUD_INSET,
+    HUD_MAX_ASPECT,
 };
 pub use hud_style::FontSettings;
 mod input_bindings;
@@ -130,10 +131,10 @@ pub use plugin_surfaces::{
     update_plugin_surface_pointer_capture, wcag_contrast_ratio, PluginFloatingLayer,
     PluginHudLayer, PluginLayoutBox, PluginLeftStackSlot, PluginPanelAnchor, PluginPanelRoot,
     PluginPixelCanvas, PluginPointerButton, PluginRightColumnHost, PluginSurfaceInteractive,
-    PluginSurfacesPlugin, PluginUiEvent, PluginUiEvents, PluginUiNode, PluginUiPanelSpec,
-    PluginUiRuntimeState, PluginUiSurfaceStyle, PluginUiSurfaces, PluginUiTextRole, PluginUiTone,
-    PluginUiWidget, MAX_PLUGIN_PANEL_HEIGHT_PX, MAX_PLUGIN_PANEL_WIDTH_PX,
-    MIN_PLUGIN_PANEL_HEIGHT_PX, MIN_PLUGIN_PANEL_WIDTH_PX,
+    PluginSurfacesPlugin, PluginUiEvent, PluginUiEvents, PluginUiInputSystems, PluginUiNode,
+    PluginUiPanelSpec, PluginUiRuntimeState, PluginUiSurfaceStyle, PluginUiSurfaces,
+    PluginUiTextRole, PluginUiTone, PluginUiWidget, MAX_PLUGIN_PANEL_HEIGHT_PX,
+    MAX_PLUGIN_PANEL_WIDTH_PX, MIN_PLUGIN_PANEL_HEIGHT_PX, MIN_PLUGIN_PANEL_WIDTH_PX,
 };
 pub use plugins_panel::{
     badges as plugin_badges, config_fields, format_viewer_permission, handle_plugins_buttons,
@@ -719,6 +720,14 @@ pub struct PauseMenuState {
     pub discover_open: bool,
 }
 
+/// A right press released while the scene is live before it became a look-drag.
+///
+/// UI panels, in-world surfaces, and plugins never capture right-button presses
+/// while the scene is live; anything in the world that opens a context menu or
+/// runs a secondary-click action consumes this message on release instead.
+#[derive(Message, Clone, Copy, Debug)]
+pub struct WorldRightClick;
+
 /// Snapshot of where this frame's pointer input belongs, sampled after
 /// `bevy_ui` focus runs and before any gameplay click handler. World-space
 /// click/drag systems consult this instead of re-deriving UI state so a click
@@ -752,6 +761,9 @@ pub struct UiInputCapture {
     /// interactive 3D primitive). Included in [`Self::pointer_taken`] and
     /// [`Self::wants_pointer`] so world-space tools yield automatically.
     pub pointer_over_plugin_surface: bool,
+    /// True while right-drag camera look has crossed its drag threshold and is
+    /// actively turning the camera. Updated by the viewer's look-drag system.
+    pub look_dragging: bool,
 }
 
 impl UiInputCapture {
@@ -794,12 +806,14 @@ pub fn update_ui_input_capture(
     // In-world Discover maps its pointer from the gallery content surface: the
     // pointer belongs to the Discover UI anywhere on the panel, while the drag
     // handle bar below it leaves the pointer to the viewer's selection tools.
-    let world_pointer = in_world
+    // A popped-out card's return icon (`pointer.ui_click`) also claims the
+    // pointer even after the user switches Discover to 2D overlay mode.
+    let in_world_enabled = in_world.as_deref().is_some_and(|world| world.enabled);
+    let world_pointer = discover_pointer
         .as_deref()
-        .filter(|world| world.enabled)
-        .and(discover_pointer.as_deref())
         .filter(|pointer| {
-            (pause_menu.discovering() && pointer.cursor.is_some()) || pointer.ui_click
+            pointer.ui_click
+                || (in_world_enabled && pause_menu.discovering() && pointer.cursor.is_some())
         })
         .map(|pointer| pointer.over_ui);
     let pointer_over_ui = match world_pointer {
@@ -817,23 +831,27 @@ pub fn update_ui_input_capture(
             }
         }
     };
-    let pointer_over_discover_bar = in_world.as_deref().is_some_and(|world| world.enabled)
+    let pointer_over_discover_bar = in_world_enabled
         && pause_menu.discovering()
         && discover_pointer
             .as_deref()
             .is_some_and(|pointer| pointer.over_bar);
-    // The catalog options screen only opens with the pause menu, so `paused`
-    // alone covers every menu level. Per-frame overlay flags (`context_menu_open`,
-    // `pointer_over_live_window*`, `pointer_over_plugin_surface`) reset here
-    // every frame before their owners re-assert them.
+    // The catalog options screen only opens with the pause menu, while 2D
+    // Discover opens as a fullscreen modal without pausing; either one pauses
+    // world navigation and right-drag camera look. Per-frame overlay flags
+    // (`context_menu_open`, `pointer_over_live_window*`,
+    // `pointer_over_plugin_surface`, `look_dragging`) reset here every frame
+    // before their owners re-assert them.
+    let discover_modal_open = discover_modal_open(&pause_menu, in_world.as_deref());
     let next = UiInputCapture {
         pointer_over_ui,
-        menu_open: pause_menu.paused,
+        menu_open: pause_menu.paused || discover_modal_open,
         context_menu_open: false,
         pointer_over_live_window: false,
         pointer_over_live_window_bar: false,
         pointer_over_discover_bar,
         pointer_over_plugin_surface: false,
+        look_dragging: false,
     };
     capture.set_if_neq(next);
 }
@@ -867,18 +885,44 @@ impl Default for PlaybackSettings {
     }
 }
 
+/// How Discover opens when launched from the viewer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DiscoverUiMode {
+    /// Interactive 3D gallery billboard in the world with a drag handle bar.
+    #[default]
+    InWorld,
+    /// Fullscreen 2D modal overlay on the main window.
+    Overlay2d,
+}
+
+impl DiscoverUiMode {
+    pub fn is_in_world(self) -> bool {
+        matches!(self, Self::InWorld)
+    }
+
+    pub fn summary(self) -> &'static str {
+        match self {
+            Self::InWorld => "Discover opens as a 3D gallery in the world",
+            Self::Overlay2d => "Discover opens as a 2D overlay",
+        }
+    }
+}
+
 /// App-wide settings for the view, from the pause-menu settings screen.
 #[derive(Resource, Clone, Copy, Debug, PartialEq)]
 pub struct ViewSettings {
     /// Each catalog view opens with the camera where it was left there:
     /// position, direction and base speed.
     pub remember_camera: bool,
+    /// Whether Discover opens as an in-world 3D gallery or the 2D overlay.
+    pub discover_ui_mode: DiscoverUiMode,
 }
 
 impl Default for ViewSettings {
     fn default() -> Self {
         Self {
             remember_camera: true,
+            discover_ui_mode: DiscoverUiMode::InWorld,
         }
     }
 }
@@ -1082,6 +1126,8 @@ pub enum ViewerUiButton {
     SaveDownloadsToDownloadsFolder,
     SaveDownloadsToCatalogCache,
     ChooseDownloadFolder,
+    SetDiscoverModeInWorld,
+    SetDiscoverModeOverlay,
     ToggleAnimationsDisabled,
     ToggleAnimation(Animation),
     SetAnimationScaleFromSlider,
@@ -1201,6 +1247,7 @@ pub enum ViewerUiText {
     RememberPlaybackPositionMark,
     RememberCameraMark,
     DownloadDestinationSummary,
+    DiscoverUiModeSummary,
     AnimationsDisabledMark,
     AnimationScaleSummary,
     AnimationMark(Animation),
@@ -2620,6 +2667,12 @@ pub fn handle_pause_menu_buttons(
                 download_settings.choose_folder_requested = true;
                 download_settings.dialog_error = None;
             }
+            ViewerUiButton::SetDiscoverModeInWorld => {
+                view_settings.discover_ui_mode = DiscoverUiMode::InWorld;
+            }
+            ViewerUiButton::SetDiscoverModeOverlay => {
+                view_settings.discover_ui_mode = DiscoverUiMode::Overlay2d;
+            }
             ViewerUiButton::PauseQuit => {
                 app_exit.write(AppExit::Success);
             }
@@ -2643,6 +2696,15 @@ pub(crate) fn discover_in_world_active(
     pause_menu: &PauseMenuState,
 ) -> bool {
     in_world.is_some_and(|world| world.enabled) && pause_menu.discovering()
+}
+
+/// True when Discover is currently open as the 2D fullscreen modal overlay
+/// (as opposed to closed or mounted in the 3D world).
+pub fn discover_modal_open(
+    pause_menu: &PauseMenuState,
+    in_world: Option<&DiscoverInWorld>,
+) -> bool {
+    pause_menu.discovering() && !in_world.is_some_and(|world| world.enabled)
 }
 
 /// Logical width the Discover UI is laid out against: the offscreen texture's
@@ -3158,6 +3220,9 @@ pub fn update_audio_text(
             ViewerUiText::DownloadDestinationSummary => {
                 set_text_if_neq(&mut text, download_settings.summary());
             }
+            ViewerUiText::DiscoverUiModeSummary => {
+                set_text_if_neq(&mut text, view_settings.discover_ui_mode.summary());
+            }
             ViewerUiText::AudioVolumeSummary => {
                 set_text_if_neq(
                     &mut text,
@@ -3404,6 +3469,7 @@ pub fn update_pause_panels(
     let settings_just_opened = settings_open && !*was_settings_open;
     let in_world_enabled = in_world.as_deref().is_some_and(|world| world.enabled);
     let changed = pause_menu.is_changed()
+        || in_world.as_ref().is_some_and(|world| world.is_changed())
         || (settings_open && (render_resolution.is_changed() || audio_settings.is_changed()));
     if *initialized && !changed && !settings_just_opened && added.is_empty() {
         *was_settings_open = settings_open;
@@ -3725,6 +3791,12 @@ pub fn update_pause_button_colors(
                     download_settings.destination,
                     DownloadDestination::Folder(_)
                 )
+            }
+            ViewerUiButton::SetDiscoverModeInWorld => {
+                view_settings.discover_ui_mode == DiscoverUiMode::InWorld
+            }
+            ViewerUiButton::SetDiscoverModeOverlay => {
+                view_settings.discover_ui_mode == DiscoverUiMode::Overlay2d
             }
             ViewerUiButton::ToggleRememberPlaybackPosition => playback_settings.remember_position,
             ViewerUiButton::ToggleRememberCamera => view_settings.remember_camera,
@@ -4105,6 +4177,21 @@ fn spawn_settings_trays(settings: &mut ChildSpawnerCommands) {
                 (ViewerUiButton::SaveDownloadsToDownloadsFolder, "Downloads"),
                 (ViewerUiButton::SaveDownloadsToCatalogCache, "Cache"),
                 (ViewerUiButton::ChooseDownloadFolder, "Choose folder"),
+            ],
+            KeyRow::Segmented,
+        );
+    });
+    spawn_tray(settings, Some("Behavior")).with_children(|tray| {
+        spawn_menu_text(
+            tray,
+            ViewerUiText::DiscoverUiModeSummary,
+            MenuInk::SECONDARY,
+        );
+        spawn_key_row(
+            tray,
+            &[
+                (ViewerUiButton::SetDiscoverModeInWorld, "3D in-world"),
+                (ViewerUiButton::SetDiscoverModeOverlay, "2D overlay"),
             ],
             KeyRow::Segmented,
         );
@@ -5481,6 +5568,127 @@ mod tests {
         app.update();
         assert!(!app.world().resource::<PauseMenuState>().paused);
         app.world_mut().despawn(close);
+    }
+
+    #[test]
+    fn settings_behavior_buttons_toggle_discover_ui_mode_and_summary() {
+        let mut app = App::new();
+        app.init_resource::<PlaybackSettings>()
+            .init_resource::<AudioSettings>()
+            .init_resource::<ViewSettings>()
+            .init_resource::<DownloadSettings>()
+            .init_resource::<ControlPanelState>()
+            .add_message::<AppExit>()
+            .insert_resource(PauseMenuState {
+                paused: true,
+                screen: PauseScreen::Settings,
+                discover_open: false,
+            })
+            .add_systems(
+                Update,
+                (
+                    handle_pause_menu_buttons,
+                    update_audio_text,
+                    update_pause_button_colors,
+                )
+                    .chain(),
+            );
+        let summary = app
+            .world_mut()
+            .spawn((Text::new(""), ViewerUiText::DiscoverUiModeSummary))
+            .id();
+        let in_world_btn = app
+            .world_mut()
+            .spawn((
+                Button,
+                Interaction::None,
+                HudKey::flat(),
+                ViewerUiButton::SetDiscoverModeInWorld,
+            ))
+            .id();
+        let overlay_btn = app
+            .world_mut()
+            .spawn((
+                Button,
+                Interaction::None,
+                HudKey::flat(),
+                ViewerUiButton::SetDiscoverModeOverlay,
+            ))
+            .id();
+
+        app.update();
+        assert_eq!(
+            app.world().resource::<ViewSettings>().discover_ui_mode,
+            DiscoverUiMode::InWorld
+        );
+        assert_eq!(
+            app.world().get::<Text>(summary).unwrap().0,
+            DiscoverUiMode::InWorld.summary()
+        );
+        assert!(app.world().get::<HudKey>(in_world_btn).unwrap().selected);
+        assert!(!app.world().get::<HudKey>(overlay_btn).unwrap().selected);
+
+        app.world_mut()
+            .entity_mut(overlay_btn)
+            .insert(Interaction::Pressed);
+        app.update();
+        assert_eq!(
+            app.world().resource::<ViewSettings>().discover_ui_mode,
+            DiscoverUiMode::Overlay2d
+        );
+        assert_eq!(
+            app.world().get::<Text>(summary).unwrap().0,
+            DiscoverUiMode::Overlay2d.summary()
+        );
+        assert!(!app.world().get::<HudKey>(in_world_btn).unwrap().selected);
+        assert!(app.world().get::<HudKey>(overlay_btn).unwrap().selected);
+
+        app.world_mut()
+            .entity_mut(overlay_btn)
+            .insert(Interaction::None);
+        app.world_mut()
+            .entity_mut(in_world_btn)
+            .insert(Interaction::Pressed);
+        app.update();
+        assert_eq!(
+            app.world().resource::<ViewSettings>().discover_ui_mode,
+            DiscoverUiMode::InWorld
+        );
+        assert_eq!(
+            app.world().get::<Text>(summary).unwrap().0,
+            DiscoverUiMode::InWorld.summary()
+        );
+        assert!(app.world().get::<HudKey>(in_world_btn).unwrap().selected);
+        assert!(!app.world().get::<HudKey>(overlay_btn).unwrap().selected);
+    }
+
+    #[test]
+    fn ui_input_capture_marks_menu_open_only_for_2d_discover_modal() {
+        let mut app = App::new();
+        app.init_resource::<UiInputCapture>()
+            .init_resource::<PauseMenuState>()
+            .init_resource::<DiscoverInWorld>()
+            .init_resource::<DiscoverUiPointer>()
+            .add_systems(Update, update_ui_input_capture);
+
+        // 3D in-world Discover keeps the scene live (`menu_open == false`).
+        app.world_mut().resource_mut::<DiscoverInWorld>().enabled = true;
+        app.world_mut()
+            .resource_mut::<PauseMenuState>()
+            .open_discovery();
+        app.update();
+        assert!(
+            !app.world().resource::<UiInputCapture>().menu_open,
+            "in-world Discover must not pause world controls or camera look"
+        );
+
+        // 2D overlay Discover acts as a fullscreen modal (`menu_open == true`).
+        app.world_mut().resource_mut::<DiscoverInWorld>().enabled = false;
+        app.update();
+        assert!(
+            app.world().resource::<UiInputCapture>().menu_open,
+            "2D Discover overlay must suspend world flight and camera look"
+        );
     }
 
     #[test]

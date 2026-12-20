@@ -81,13 +81,16 @@ pub(crate) fn handle_trajectory_actions(
     session: Option<Res<SessionStreamTask>>,
     input: ControlInput,
     pause: Res<PauseMenuState>,
+    ui_capture: Option<Res<spatial_viewer_ui::UiInputCapture>>,
     scene: Res<ExplorerScene>,
     mut controls: ResMut<ControlPanelState>,
     mut paths: ResMut<TrajectoryPaths>,
     mut flight: ResMut<CameraFlight>,
     camera: Query<(&Transform, &Projection), With<FlyCamera>>,
 ) {
-    if session.is_none() || pause.paused {
+    if session.is_none()
+        || spatial_viewer_ui::pause_menu_captures_input(Some(&pause), ui_capture.as_deref())
+    {
         return;
     }
     if input.just_pressed(Action::TrajectoryBookmark)

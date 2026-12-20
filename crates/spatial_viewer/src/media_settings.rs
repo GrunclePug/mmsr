@@ -23,10 +23,10 @@ use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
 use spatial_viewer_ui::scenery::ScenerySettings;
 use spatial_viewer_ui::{
-    Animation, AnimationSettings, AudioSettings, BillboardControls, DownloadDestination,
-    DownloadSettings, ExperimentalSettings, FontSettings, GraphicsSettings, PlaybackSettings,
-    SplatQualityMode, ViewSettings, DEFAULT_TILE_CACHE_ENABLED, DEFAULT_TILE_CACHE_MIB,
-    MAX_TILE_CACHE_MIB, MIN_TILE_CACHE_MIB,
+    Animation, AnimationSettings, AudioSettings, BillboardControls, DiscoverUiMode,
+    DownloadDestination, DownloadSettings, ExperimentalSettings, FontSettings, GraphicsSettings,
+    PlaybackSettings, SplatQualityMode, ViewSettings, DEFAULT_TILE_CACHE_ENABLED,
+    DEFAULT_TILE_CACHE_MIB, MAX_TILE_CACHE_MIB, MIN_TILE_CACHE_MIB,
 };
 
 use crate::catalog_session::user_state_directory;
@@ -212,6 +212,8 @@ struct SettingsFile {
     graphics: Option<GraphicsSettings>,
     remember_playback_position: bool,
     remember_camera_position: bool,
+    /// Whether Discover opens as the 3D in-world gallery or the 2D overlay.
+    discover_ui_mode: SavedDiscoverUiMode,
     master_volume: f32,
     animations: SavedAnimations,
     /// The billboards pill's "Grow on hover".
@@ -229,6 +231,31 @@ struct SettingsFile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ui_font: Option<String>,
     videos: BTreeMap<String, VideoFileSettings>,
+}
+
+/// [`DiscoverUiMode`] as the file holds it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum SavedDiscoverUiMode {
+    #[default]
+    InWorld,
+    Overlay2d,
+}
+
+impl SavedDiscoverUiMode {
+    fn of(mode: DiscoverUiMode) -> Self {
+        match mode {
+            DiscoverUiMode::InWorld => Self::InWorld,
+            DiscoverUiMode::Overlay2d => Self::Overlay2d,
+        }
+    }
+
+    fn mode(self) -> DiscoverUiMode {
+        match self {
+            Self::InWorld => DiscoverUiMode::InWorld,
+            Self::Overlay2d => DiscoverUiMode::Overlay2d,
+        }
+    }
 }
 
 /// [`DownloadDestination`] as the file holds it.
@@ -266,6 +293,7 @@ impl Default for SettingsFile {
             graphics: None,
             remember_playback_position: PlaybackSettings::default().remember_position,
             remember_camera_position: ViewSettings::default().remember_camera,
+            discover_ui_mode: SavedDiscoverUiMode::of(ViewSettings::default().discover_ui_mode),
             master_volume: AudioSettings::default().volume(),
             animations: SavedAnimations::of(&AnimationSettings::default()),
             billboard_grow_on_hover: BillboardControls::DEFAULT_GROW_ON_HOVER,
@@ -326,6 +354,7 @@ impl SavedAnimations {
 struct AppSettings {
     remember_playback_position: bool,
     remember_camera_position: bool,
+    discover_ui_mode: SavedDiscoverUiMode,
     master_volume: f32,
     animations: SavedAnimations,
     download_destination: SavedDownloadDestination,
@@ -344,6 +373,7 @@ impl AppSettings {
         Self {
             remember_playback_position: playback.remember_position,
             remember_camera_position: view.remember_camera,
+            discover_ui_mode: SavedDiscoverUiMode::of(view.discover_ui_mode),
             master_volume: audio.volume(),
             animations: SavedAnimations::of(animations),
             download_destination: SavedDownloadDestination::of(&downloads.destination),
@@ -414,6 +444,7 @@ impl MediaSettings {
             animations: saved.animations.settings(),
             view: ViewSettings {
                 remember_camera: saved.remember_camera_position,
+                discover_ui_mode: saved.discover_ui_mode.mode(),
             },
             downloads: DownloadSettings {
                 destination: saved.download_destination.destination(),
@@ -636,6 +667,7 @@ impl MediaSettings {
             graphics: Some(self.graphics),
             remember_playback_position: app.remember_playback_position,
             remember_camera_position: app.remember_camera_position,
+            discover_ui_mode: app.discover_ui_mode,
             master_volume: app.master_volume,
             animations: app.animations,
             billboard_grow_on_hover: self.grow_on_hover,
@@ -986,6 +1018,7 @@ mod tests {
         let app = AppSettings {
             remember_playback_position: false,
             remember_camera_position: false,
+            discover_ui_mode: SavedDiscoverUiMode::Overlay2d,
             master_volume: 0.4,
             animations: SavedAnimations::of(&animations),
             download_destination: SavedDownloadDestination::Folder(PathBuf::from("E:/saved")),
@@ -1014,6 +1047,8 @@ mod tests {
         assert_eq!(reloaded_check.splat_quality(), SplatQualityMode::Ultra);
         assert!(!decoded.remember_playback_position);
         assert!(!decoded.remember_camera_position);
+        assert_eq!(decoded.discover_ui_mode, SavedDiscoverUiMode::Overlay2d);
+        assert_eq!(decoded.discover_ui_mode.mode(), DiscoverUiMode::Overlay2d);
         assert_eq!(decoded.master_volume, 0.4);
         assert_eq!(decoded.animations.settings(), animations);
         let reloaded = MediaSettings::from_file(decoded, None);
@@ -1024,6 +1059,8 @@ mod tests {
             serde_json::from_str(r#"{"videos": {"a.mp4": {"volume": 0.5}}}"#).expect("decodes");
         assert!(old.remember_playback_position);
         assert!(old.remember_camera_position);
+        assert_eq!(old.discover_ui_mode, SavedDiscoverUiMode::InWorld);
+        assert_eq!(old.discover_ui_mode.mode(), DiscoverUiMode::InWorld);
         assert!(old.billboard_grow_on_hover);
         assert_eq!(old.tile_cache_enabled, DEFAULT_TILE_CACHE_ENABLED);
         assert_eq!(old.tile_cache_budget_mib, DEFAULT_TILE_CACHE_MIB);

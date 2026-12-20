@@ -203,8 +203,9 @@ pub fn hud_dock_rect(window_size: Vec2) -> Rect {
 }
 
 /// Check both the current menu state and the snapshot taken before menu
-/// buttons ran, so the HUD ignores input on opening and closing frames.
-pub(crate) fn pause_menu_captures_input(
+/// buttons ran, so world and HUD systems ignore input on opening and closing
+/// frames (including when 2D Discover opens without pausing).
+pub fn pause_menu_captures_input(
     menu: Option<&PauseMenuState>,
     capture: Option<&UiInputCapture>,
 ) -> bool {

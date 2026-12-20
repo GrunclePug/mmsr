@@ -1594,6 +1594,10 @@ impl ControlInputState {
     }
 }
 
+fn modal_open(ui_capture: Option<&crate::UiInputCapture>) -> bool {
+    ui_capture.is_some_and(|capture| capture.menu_open)
+}
+
 /// Records this frame's presses as taps and switches the toggling actions
 /// pressed. Runs after the input update and before anything reads
 /// [`ControlInput`].
@@ -1603,6 +1607,7 @@ pub fn update_control_input_state(
     keys: Res<ButtonInput<KeyCode>>,
     mouse: Res<ButtonInput<MouseButton>>,
     focus: Res<TypingFocus>,
+    ui_capture: Option<Res<crate::UiInputCapture>>,
     mut state: ResMut<ControlInputState>,
 ) {
     let now = real_time.elapsed_secs_f64();
@@ -1623,6 +1628,7 @@ pub fn update_control_input_state(
         mouse: &mouse,
         taps,
         focus: &focus,
+        modal_open: modal_open(ui_capture.as_deref()),
     };
     for &action in Action::ALL {
         if bindings.hold_mode(action) == HoldMode::Toggle
@@ -1648,15 +1654,20 @@ struct InputReading<'a> {
     mouse: &'a ButtonInput<MouseButton>,
     taps: &'a InputTaps,
     focus: &'a TypingFocus,
+    modal_open: bool,
 }
 
 impl InputReading<'_> {
     /// Whether any chord of `action` is in `phase`. Nothing is while a
-    /// binding is being captured; keys stand down while text is typed, and
-    /// [`ActionContext::TextEntry`] actions answer only while typing in a text
-    /// field.
+    /// binding is being captured; world actions stand down while a fullscreen
+    /// modal (`UiInputCapture::menu_open`) is open; keys stand down while text
+    /// is typed, and [`ActionContext::TextEntry`] actions answer only while
+    /// typing in a text field.
     fn action(&self, action: Action, phase: Phase) -> bool {
         if self.focus.capturing {
+            return false;
+        }
+        if self.modal_open && action.context() == ActionContext::World {
             return false;
         }
         if action.context() == ActionContext::TextEntry
@@ -1725,12 +1736,25 @@ pub struct ControlInput<'w> {
     mouse: Res<'w, ButtonInput<MouseButton>>,
     focus: Res<'w, TypingFocus>,
     state: Res<'w, ControlInputState>,
+    ui_capture: Option<Res<'w, crate::UiInputCapture>>,
 }
 
 impl ControlInput<'_> {
+    fn modal_open(&self) -> bool {
+        modal_open(self.ui_capture.as_deref())
+    }
+
+    fn world_blocked(&self, action: Action) -> bool {
+        self.modal_open() && action.context() == ActionContext::World
+    }
+
     pub fn pressed(&self, action: Action) -> bool {
         match self.bindings.hold_mode(action) {
-            HoldMode::Toggle => !self.focus.capturing && self.state.toggles.on.contains(&action),
+            HoldMode::Toggle => {
+                !self.focus.capturing
+                    && !self.world_blocked(action)
+                    && self.state.toggles.on.contains(&action)
+            }
             HoldMode::Hold => self.reading().action(action, Phase::Held),
         }
     }
@@ -1738,7 +1762,8 @@ impl ControlInput<'_> {
     pub fn just_pressed(&self, action: Action) -> bool {
         match self.bindings.hold_mode(action) {
             HoldMode::Toggle => {
-                self.state.toggles.on.contains(&action)
+                !self.world_blocked(action)
+                    && self.state.toggles.on.contains(&action)
                     && !self.state.toggles.was_on.contains(&action)
             }
             HoldMode::Hold => self.reading().action(action, Phase::JustPressed),
@@ -1748,7 +1773,8 @@ impl ControlInput<'_> {
     pub fn just_released(&self, action: Action) -> bool {
         match self.bindings.hold_mode(action) {
             HoldMode::Toggle => {
-                self.state.toggles.was_on.contains(&action)
+                !self.world_blocked(action)
+                    && self.state.toggles.was_on.contains(&action)
                     && !self.state.toggles.on.contains(&action)
             }
             HoldMode::Hold => self.reading().action(action, Phase::JustReleased),
@@ -1811,6 +1837,7 @@ impl ControlInput<'_> {
             mouse: &self.mouse,
             taps: &self.state.taps,
             focus: &self.focus,
+            modal_open: self.modal_open(),
         }
     }
 }
@@ -2475,5 +2502,59 @@ mod tests {
         app.update();
         let snap = app.world().resource::<Snapshot>();
         assert!(!snap.sec_pressed && !snap.mid_pressed);
+    }
+
+    #[test]
+    fn modal_open_gates_world_actions_while_keeping_discover_and_everywhere_active() {
+        #[derive(Resource, Default)]
+        struct Snapshot {
+            trajectory: bool,
+            play_pause: bool,
+            undo: bool,
+            discover_preview: bool,
+            pause_menu: bool,
+        }
+
+        fn sample(input: ControlInput, mut out: ResMut<Snapshot>) {
+            out.trajectory = input.just_pressed(Action::TrajectoryPlayPause);
+            out.play_pause = input.just_pressed(Action::PlayPause);
+            out.undo = input.just_pressed(Action::Undo);
+            out.discover_preview = input.just_pressed(Action::DiscoverPreview);
+            out.pause_menu = input.just_pressed(Action::PauseMenu);
+        }
+
+        let mut app = App::new();
+        app.init_resource::<ControlBindings>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<TypingFocus>()
+            .init_resource::<ControlInputState>()
+            .insert_resource(crate::UiInputCapture {
+                menu_open: true,
+                ..default()
+            })
+            .init_resource::<Snapshot>()
+            .add_systems(Update, sample);
+
+        {
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.press(KeyCode::KeyT);
+            keys.press(KeyCode::KeyK);
+            keys.press(KeyCode::ControlLeft);
+            keys.press(KeyCode::KeyZ);
+            keys.press(KeyCode::KeyI);
+            keys.press(KeyCode::Escape);
+        }
+        app.update();
+
+        let snap = app.world().resource::<Snapshot>();
+        assert!(
+            !snap.trajectory && !snap.play_pause && !snap.undo,
+            "world actions must stay silent while a modal (such as 2D Discover) is open"
+        );
+        assert!(
+            snap.discover_preview && snap.pause_menu,
+            "Discovery and Everywhere actions must stay active while 2D Discover is open"
+        );
     }
 }

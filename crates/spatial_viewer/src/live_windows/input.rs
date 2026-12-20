@@ -170,7 +170,7 @@ pub(super) struct PointerRay<'w, 's> {
 /// Logical pointer position on the host window, falling back to the
 /// passthrough system pointer while the viewer window lets clicks through
 /// to a live window.
-pub(crate) fn host_cursor_position(
+fn host_cursor_position(
     window: &Window,
     cursor_options: Option<&CursorOptions>,
     passthrough: Option<&LivePassthrough>,
@@ -185,6 +185,23 @@ pub(crate) fn host_cursor_position(
         .then_some(cursor)
 }
 
+/// Logical pointer position on the host window, falling back to the
+/// passthrough system pointer while the viewer window lets clicks through
+/// to a live window, and pinning to the center crosshair while look-dragging
+/// (including on compositors like Wayland where locking does not warp the
+/// cursor).
+pub(crate) fn view_cursor_position(
+    window: &Window,
+    cursor_options: Option<&CursorOptions>,
+    passthrough: Option<&LivePassthrough>,
+    right_drag: Option<&RightDragCursorState>,
+) -> Option<Vec2> {
+    if right_drag.is_some_and(|drag| drag.look_dragging()) {
+        return Some(crate::view_center(window));
+    }
+    host_cursor_position(window, cursor_options, passthrough)
+}
+
 impl PointerRay<'_, '_> {
     /// The pointer over the view, in logical window coordinates. While the
     /// view lets the pointer through, its window gets no pointer events, so
@@ -193,10 +210,12 @@ impl PointerRay<'_, '_> {
     /// the window cannot warp the cursor to center itself.
     fn cursor(&self) -> Option<Vec2> {
         let (window, cursor_options) = self.window.single().ok()?;
-        if self.right_drag.look_dragging() {
-            return Some(window.size() * 0.5);
-        }
-        host_cursor_position(window, Some(cursor_options), Some(&self.passthrough))
+        view_cursor_position(
+            window,
+            Some(cursor_options),
+            Some(&self.passthrough),
+            Some(&self.right_drag),
+        )
     }
 
     /// While the view lets the pointer through: the pointer in physical
@@ -301,7 +320,10 @@ pub(super) fn track_live_window_pointer(
         }
     }
     pointer.hovered = None;
-    if !pause_menu.paused && !capture.pointer_over_ui && !capture.pointer_over_discover_bar {
+    if !spatial_viewer_ui::pause_menu_captures_input(Some(&pause_menu), Some(&capture))
+        && !capture.pointer_over_ui
+        && !capture.pointer_over_discover_bar
+    {
         if let Some((origin, direction)) = ray.drawn() {
             // A visible translate gizmo draws over the whole scene and owns
             // presses on its arrows even when a live window sits behind it.
@@ -407,7 +429,9 @@ pub(super) fn route_live_window_right_clicks(
     mut menu: ResMut<ContextMenu<LiveWindowMenuCommand>>,
     mut menu_target: ResMut<LiveWindowMenuTarget>,
 ) {
-    if pause_menu.paused || capture.menu_open || capture.context_menu_open {
+    if spatial_viewer_ui::pause_menu_captures_input(Some(&pause_menu), Some(&capture))
+        || capture.context_menu_open
+    {
         // Those presses belong to the menu.
         right_clicks.clear();
         return;
@@ -572,7 +596,9 @@ pub(super) fn forward_host_input_to_session(
     if focus_lost.read().count() > 0 {
         session.release_host_input();
     }
-    let menus_open = pause_menu.paused || capture.menu_open || capture.context_menu_open;
+    let menus_open =
+        spatial_viewer_ui::pause_menu_captures_input(Some(&pause_menu), Some(&capture))
+            || capture.context_menu_open;
 
     // Ensure embedded aim is up to date on the very first frame the pointer
     // enters a session window so fast clicks land immediately.
@@ -632,7 +658,9 @@ pub(super) fn forward_host_input_to_session(
         }
     }
 
-    let suppress_presses = pause_menu.paused || text_entry.is_active();
+    let suppress_presses =
+        spatial_viewer_ui::pause_menu_captures_input(Some(&pause_menu), Some(&capture))
+            || text_entry.is_active();
     for key in key_events.read() {
         // Wayland clients handle key repeat themselves; forwarding Bevy's
         // host repeat events would double-repeat held keys.
@@ -730,8 +758,10 @@ pub(super) fn aim_live_window_pointer(
     // right below it, while the viewer or one of its windows has the
     // keyboard.
     let in_front = session.in_front();
-    let menus_open = pause_menu.paused || capture.menu_open || capture.context_menu_open;
-    let looking = input.pressed(Action::Look) && !menus_open;
+    let modal_open =
+        spatial_viewer_ui::pause_menu_captures_input(Some(&pause_menu), Some(&capture));
+    let menus_open = modal_open || capture.context_menu_open;
+    let looking = input.pressed(Action::Look) && !modal_open;
     if looking != passthrough.host_holds_input {
         session.set_host_holds_input(looking);
         passthrough.host_holds_input = looking;

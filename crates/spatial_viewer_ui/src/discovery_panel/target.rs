@@ -2210,10 +2210,15 @@ pub(crate) fn handle_input(
                 panel.target.cam.zoom = (panel.target.cam.zoom * factor).clamp(ZOOM_MIN, zmax);
             }
 
-            // Secondary or middle drag anywhere in viewport orbits.
+            // Secondary drag orbits only in 2D modal mode; while Discover lives
+            // in the 3D world, right-drag stays the viewer's camera look (middle
+            // drag or left-drag outside the sphere still orbits).
+            let allow_secondary_orbit =
+                !crate::discover_in_world_active(world_pointer.in_world.as_deref(), &pause);
             let orbit_start = over_vp
                 && !combo.is_open()
-                && (pointer.secondary_just_pressed() || pointer.middle_just_pressed());
+                && ((allow_secondary_orbit && pointer.secondary_just_pressed())
+                    || pointer.middle_just_pressed());
             let primary_start = over_vp && !combo.is_open() && pointer.primary_just_pressed();
 
             if let Some(p) = local_pt {
@@ -2274,7 +2279,7 @@ pub(crate) fn handle_input(
                     let still_held = match active_drag {
                         ViewportDrag::Orbit { .. } => {
                             pointer.primary_pressed()
-                                || pointer.secondary_pressed()
+                                || (allow_secondary_orbit && pointer.secondary_pressed())
                                 || pointer.middle_pressed()
                         }
                         ViewportDrag::Aim(_)
@@ -2398,7 +2403,7 @@ pub(crate) fn handle_input(
                 let still_held = match active_drag {
                     ViewportDrag::Orbit { .. } => {
                         pointer.primary_pressed()
-                            || pointer.secondary_pressed()
+                            || (allow_secondary_orbit && pointer.secondary_pressed())
                             || pointer.middle_pressed()
                     }
                     ViewportDrag::Aim(_)
@@ -2919,11 +2924,12 @@ pub(crate) fn sync_top_chips(
 pub(crate) fn sync_bottom_and_phase(
     panel: Res<Panel>,
     pause: Res<PauseMenuState>,
+    in_world: Option<Res<DiscoverInWorld>>,
     theme: Res<HudTheme>,
     fonts: Option<Res<HudFonts>>,
     overlay_layout: Res<TargetViewportOverlayLayout>,
     mut bottom_and_phase_q: ParamSet<(
-        Query<&mut Node, With<TargetHintLine>>,
+        Query<(&mut Node, &mut Text), With<TargetHintLine>>,
         Query<(&mut StatusLamp, &mut LampAnimation), With<TargetStatusLamp>>,
         Query<(&mut Text, &mut MenuText), With<TargetStatusText>>,
         Query<&mut Text, With<TargetSpaceLabel>>,
@@ -2938,9 +2944,17 @@ pub(crate) fn sync_bottom_and_phase(
     let compact = panel.compact;
     let phase = &panel.target.phase;
     let vp_w = overlay_layout.viewport_size.x.max(298.0);
+    let hint_text = if crate::discover_in_world_active(in_world.as_deref(), &pause) {
+        "Drag the handle or the sphere: aim \u{00b7} Drag outside / middle-drag: orbit \u{00b7} Scroll: zoom"
+    } else {
+        "Drag the handle or the sphere: aim \u{00b7} Drag outside / right-drag: orbit \u{00b7} Scroll: zoom"
+    };
 
-    for mut node in &mut bottom_and_phase_q.p0() {
+    for (mut node, mut text) in &mut bottom_and_phase_q.p0() {
         node.display = display_if(!compact);
+        if text.0 != hint_text {
+            text.0 = hint_text.to_owned();
+        }
     }
 
     let (status_tone, status_lit, status_ink, status_text) =

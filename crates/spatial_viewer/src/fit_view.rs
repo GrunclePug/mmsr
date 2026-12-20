@@ -4,7 +4,9 @@
 use std::collections::HashMap;
 
 use bevy::prelude::*;
-use spatial_viewer_ui::{Action, Animation, AnimationSettings, ControlInput, PauseMenuState};
+use spatial_viewer_ui::{
+    Action, Animation, AnimationSettings, ControlInput, PauseMenuState, UiInputCapture,
+};
 
 use crate::folders::BillboardHover;
 use crate::image_loading::{content_half_extents, MediaBillboard};
@@ -284,10 +286,15 @@ pub(crate) fn fly_to_pose(
 pub(crate) fn fly_camera_to_fit(
     real_time: Res<Time<Real>>,
     animations: Res<AnimationSettings>,
+    pause_menu: Option<Res<PauseMenuState>>,
+    ui_capture: Option<Res<UiInputCapture>>,
     input: ControlInput,
     mut flight: ResMut<CameraFlight>,
     mut camera: Query<(&mut Transform, &mut FlyCamera)>,
 ) {
+    if spatial_viewer_ui::pause_menu_captures_input(pause_menu.as_deref(), ui_capture.as_deref()) {
+        return;
+    }
     let Some(active) = flight.flight.as_mut() else {
         return;
     };
@@ -469,5 +476,53 @@ mod tests {
         // The near square sits 5 in front of the center.
         assert!((distance - 6.0).abs() < 1e-4);
         assert!(fit_view(&[], Quat::IDENTITY, 1.0, 1.0).is_none());
+    }
+
+    #[test]
+    fn active_camera_flight_pauses_while_modal_owns_input() {
+        use spatial_viewer_ui::{ControlBindings, ControlInputState, TypingFocus};
+
+        let mut clock = Time::<Real>::default();
+        clock.advance_by(std::time::Duration::from_millis(70));
+        let mut app = App::new();
+        app.insert_resource(clock)
+            .init_resource::<AnimationSettings>()
+            .init_resource::<ControlBindings>()
+            .init_resource::<ControlInputState>()
+            .init_resource::<TypingFocus>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<PauseMenuState>()
+            .insert_resource(UiInputCapture {
+                menu_open: true,
+                ..default()
+            })
+            .init_resource::<CameraFlight>()
+            .add_systems(Update, fly_camera_to_fit);
+        let camera = app
+            .world_mut()
+            .spawn((
+                Transform::IDENTITY,
+                FlyCamera {
+                    yaw: 0.,
+                    pitch: 0.,
+                    sensitivity: 0.002,
+                    velocity: Vec3::ZERO,
+                    velocity_response: 6.5,
+                },
+            ))
+            .id();
+        fly_to_pose(
+            &mut app.world_mut().resource_mut::<CameraFlight>(),
+            &Transform::IDENTITY,
+            Vec3::new(10.0, 0.0, 0.0),
+            fly_camera_rotation(1.0, 0.0),
+        );
+        app.update();
+        assert_eq!(
+            *app.world().get::<Transform>(camera).unwrap(),
+            Transform::IDENTITY,
+            "an active camera flight must not advance behind a fullscreen modal like 2D Discover"
+        );
     }
 }

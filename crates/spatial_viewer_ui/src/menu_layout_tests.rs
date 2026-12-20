@@ -4372,12 +4372,31 @@ mod discover_layout_tests {
             (preview_tips, open_tips)
         };
         assert!(
-            preview_tips.iter().all(|tip| tip == "Show in world"),
-            "expand action hover explains the world card: {preview_tips:?}"
+            preview_tips.iter().all(|tip| tip == "Preview (I)"),
+            "2D overlay mode hover explains in-modal preview: {preview_tips:?}"
         );
         assert!(
             open_tips.iter().all(|tip| tip == "Open in default app (O)"),
             "open action hover stays useful: {open_tips:?}"
+        );
+
+        app.world_mut()
+            .resource_mut::<crate::DiscoverInWorld>()
+            .enabled = true;
+        settle(&mut app);
+        let in_world_preview_tips: Vec<String> = {
+            let world = app.world_mut();
+            let mut preview = world.query::<(
+                &crate::discovery_panel::review::ReviewTilePreviewButton,
+                &HoverTip,
+            )>();
+            preview.iter(world).map(|(_, tip)| tip.0.clone()).collect()
+        };
+        assert!(
+            in_world_preview_tips
+                .iter()
+                .all(|tip| tip == "Show in world"),
+            "3D in-world mode hover explains the world card: {in_world_preview_tips:?}"
         );
     }
 
@@ -4472,11 +4491,48 @@ mod discover_layout_tests {
         assert_eq!(sliders.iter(world).count(), 1);
     }
 
+    /// Mirrors `DiscoverWorldPlugin::sync_discover_ui_surface` in UI-only tests:
+    /// when `in_world` is enabled, `update_pause_panels` hides `PauseOverlay`, so
+    /// the Discover panel mounts directly under the UI root instead.
+    fn set_discover_in_world(app: &mut App, enabled: bool) {
+        let (discover, overlay, root) = {
+            let world = app.world_mut();
+            let discover = world
+                .query::<(Entity, &ViewerUiPanel)>()
+                .iter(world)
+                .find(|(_, panel)| matches!(panel, ViewerUiPanel::Discover))
+                .map(|(entity, _)| entity)
+                .expect("Discover panel");
+            let overlay = world
+                .query::<(Entity, &ViewerUiPanel)>()
+                .iter(world)
+                .find(|(_, panel)| matches!(panel, ViewerUiPanel::PauseOverlay))
+                .map(|(entity, _)| entity)
+                .expect("PauseOverlay");
+            let root = world
+                .get::<ChildOf>(overlay)
+                .map(ChildOf::parent)
+                .expect("overlay parent root");
+            (discover, overlay, root)
+        };
+        {
+            let mut in_world = app.world_mut().resource_mut::<crate::DiscoverInWorld>();
+            in_world.enabled = enabled;
+            if in_world.size == UVec2::ZERO {
+                in_world.size = UVec2::new(1440, 900);
+            }
+        }
+        let target = if enabled { root } else { overlay };
+        app.world_mut().entity_mut(discover).insert(ChildOf(target));
+        settle(app);
+    }
+
     #[test]
     fn review_expand_icon_tracks_world_card_state() {
         use crate::discovery_panel::review::ReviewTilePreviewIcon;
         use crate::hud_style::HudIcon;
         let mut app = rv_review(UVec2::new(1440, 900), 8);
+        set_discover_in_world(&mut app, true);
         let icon_for_digest = |app: &mut App, digest: &str| -> Entity {
             let world = app.world_mut();
             let mut slots = world.query::<&ReviewTileSlot>();
@@ -4507,11 +4563,20 @@ mod discover_layout_tests {
             HudIcon::Minimize.handle(),
             "a tile whose image is in the world shows the minimize icon"
         );
+        set_discover_in_world(&mut app, false);
+        let icon = icon_for_digest(&mut app, "dig-000");
+        assert_eq!(
+            app.world().get::<ImageNode>(icon).unwrap().image,
+            HudIcon::Expand.handle(),
+            "switching to 2D overlay mode restores the preview expand icon"
+        );
+        set_discover_in_world(&mut app, true);
         app.world_mut()
             .resource_mut::<Panel>()
             .world_cards
             .remove("dig-000");
         settle(&mut app);
+        let icon = icon_for_digest(&mut app, "dig-000");
         assert_eq!(
             app.world().get::<ImageNode>(icon).unwrap().image,
             HudIcon::Expand.handle(),
@@ -4527,6 +4592,7 @@ mod discover_layout_tests {
 
         // Expand icon click: queues Expand and marks the digest as in world.
         let mut app = rv_review(UVec2::new(1440, 900), 8);
+        set_discover_in_world(&mut app, true);
         let tile_entity = {
             let world = app.world_mut();
             let mut slots = world.query::<(Entity, &ReviewTileSlot)>();
@@ -4588,6 +4654,7 @@ mod discover_layout_tests {
 
         // Double-click tile: queues SpawnBillboard in front, keeps the icon state.
         let mut app = rv_review(UVec2::new(1440, 900), 8);
+        set_discover_in_world(&mut app, true);
         let tile_entity = {
             let world = app.world_mut();
             let mut slots = world.query::<(Entity, &ReviewTileSlot)>();
@@ -4619,6 +4686,195 @@ mod discover_layout_tests {
                 "double-click spawns a billboard instead of the modal preview"
             );
         }
+    }
+
+    #[test]
+    fn review_2d_overlay_mode_opens_in_modal_preview_on_expand_and_double_click() {
+        use crate::discovery_panel::review::ReviewTilePreviewButton;
+        use bevy::input::{mouse::MouseButtonInput, ButtonState};
+
+        // 2D overlay mode (in_world.enabled == false): preview button opens in-modal preview.
+        let mut app = rv_review(UVec2::new(1440, 900), 8);
+        let tile_entity = {
+            let world = app.world_mut();
+            let mut slots = world.query::<(Entity, &ReviewTileSlot)>();
+            slots
+                .iter(world)
+                .find(|(_, slot)| slot.digest == "dig-000")
+                .map(|(entity, _)| entity)
+                .unwrap()
+        };
+        let tile_center = logical_rect(app.world(), tile_entity).center();
+        set_primary_window_cursor(&mut app, tile_center);
+        settle(&mut app);
+        let preview_button = {
+            let world = app.world_mut();
+            let mut slots = world.query::<&ReviewTileSlot>();
+            let slot = slots
+                .iter(world)
+                .find(|slot| slot.digest == "dig-000")
+                .map(|slot| (slot.row, slot.col))
+                .unwrap();
+            let mut buttons = world.query::<(Entity, &ReviewTilePreviewButton)>();
+            buttons
+                .iter(world)
+                .find(|(_, button)| button.0 == slot.0 && button.1 == slot.1)
+                .map(|(entity, _)| entity)
+                .unwrap()
+        };
+        let button_center = logical_rect(app.world(), preview_button).center();
+        let win = set_primary_window_cursor(&mut app, button_center);
+        app.world_mut().write_message(MouseButtonInput {
+            button: MouseButton::Left,
+            state: ButtonState::Pressed,
+            window: win,
+        });
+        app.update();
+        app.world_mut().write_message(MouseButtonInput {
+            button: MouseButton::Left,
+            state: ButtonState::Released,
+            window: win,
+        });
+        app.update();
+        {
+            let panel = app.world().resource::<Panel>();
+            assert_eq!(panel.review.preview_digest.as_deref(), Some("dig-000"));
+            assert!(panel.world_commands.is_empty());
+        }
+
+        // Double-click in 2D overlay mode also opens the in-modal preview.
+        let mut app = rv_review(UVec2::new(1440, 900), 8);
+        let tile_entity = {
+            let world = app.world_mut();
+            let mut slots = world.query::<(Entity, &ReviewTileSlot)>();
+            slots
+                .iter(world)
+                .find(|(_, slot)| slot.digest == "dig-000")
+                .map(|(entity, _)| entity)
+                .unwrap()
+        };
+        app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+            std::time::Duration::from_millis(16),
+        ));
+        rv_click(&mut app, tile_entity, 1);
+        rv_click(&mut app, tile_entity, 1);
+        {
+            let panel = app.world().resource::<Panel>();
+            assert_eq!(panel.review.preview_digest.as_deref(), Some("dig-000"));
+            assert!(panel.world_commands.is_empty());
+        }
+    }
+
+    #[test]
+    fn in_world_review_right_click_consumes_world_right_click_not_raw_press() {
+        use crate::discovery_panel::DiscoverTileCommand;
+        use crate::ContextMenu;
+        use bevy::input::{mouse::MouseButtonInput, ButtonState};
+
+        let mut app = rv_review(UVec2::new(1440, 900), 8);
+        set_discover_in_world(&mut app, true);
+        let tile_entity = {
+            let world = app.world_mut();
+            let mut slots = world.query::<(Entity, &ReviewTileSlot)>();
+            slots
+                .iter(world)
+                .find(|(_, slot)| slot.digest == "dig-000")
+                .map(|(entity, _)| entity)
+                .unwrap()
+        };
+        let tile_center = logical_rect(app.world(), tile_entity).center();
+        {
+            let mut pointer = app.world_mut().resource_mut::<crate::DiscoverUiPointer>();
+            pointer.cursor = Some(tile_center);
+            pointer.over_ui = true;
+        }
+        let win = set_primary_window_cursor(&mut app, tile_center);
+        // Raw right-mouse press must NOT open the tile menu in 3D mode (camera look owns it).
+        app.world_mut().write_message(MouseButtonInput {
+            button: MouseButton::Right,
+            state: ButtonState::Pressed,
+            window: win,
+        });
+        app.update();
+        assert!(
+            !app.world()
+                .resource::<ContextMenu<DiscoverTileCommand>>()
+                .is_open(),
+            "in-world Discover must never capture raw right-button presses"
+        );
+        app.world_mut().write_message(MouseButtonInput {
+            button: MouseButton::Right,
+            state: ButtonState::Released,
+            window: win,
+        });
+        app.update();
+        assert!(
+            !app.world()
+                .resource::<ContextMenu<DiscoverTileCommand>>()
+                .is_open(),
+            "releasing after a look-drag (no WorldRightClick) keeps the tile menu closed"
+        );
+        // A plain right-click release (emitted by the viewer as WorldRightClick) opens it.
+        app.world_mut().write_message(crate::WorldRightClick);
+        app.update();
+        assert!(
+            app.world()
+                .resource::<ContextMenu<DiscoverTileCommand>>()
+                .is_open(),
+            "WorldRightClick opens the tile context menu over the hovered tile"
+        );
+    }
+
+    #[test]
+    fn in_world_target_viewport_does_not_capture_secondary_drag() {
+        use crate::discovery_panel::target::TargetViewportContainer;
+        use crate::discovery_panel::ViewportDrag;
+        use bevy::input::{mouse::MouseButtonInput, ButtonState};
+
+        let mut app = rv_target(1);
+        set_discover_in_world(&mut app, true);
+        let vp_entity = rv_one::<TargetViewportContainer>(&mut app);
+        let vp_center = logical_rect(app.world(), vp_entity).center();
+        {
+            let mut pointer = app.world_mut().resource_mut::<crate::DiscoverUiPointer>();
+            pointer.cursor = Some(vp_center);
+            pointer.over_ui = true;
+        }
+        let win = set_primary_window_cursor(&mut app, vp_center);
+        app.world_mut().write_message(MouseButtonInput {
+            button: MouseButton::Right,
+            state: ButtonState::Pressed,
+            window: win,
+        });
+        app.update();
+        assert!(
+            app.world().resource::<Panel>().target.drag.is_none(),
+            "3D in-world Target viewport must leave right-drag to the viewer's camera look"
+        );
+        app.world_mut().write_message(MouseButtonInput {
+            button: MouseButton::Right,
+            state: ButtonState::Released,
+            window: win,
+        });
+        app.update();
+
+        // In 2D overlay mode, secondary drag still orbits the Target sphere.
+        set_discover_in_world(&mut app, false);
+        let vp_center = logical_rect(app.world(), vp_entity).center();
+        let win = set_primary_window_cursor(&mut app, vp_center);
+        app.world_mut().write_message(MouseButtonInput {
+            button: MouseButton::Right,
+            state: ButtonState::Pressed,
+            window: win,
+        });
+        app.update();
+        assert!(
+            matches!(
+                app.world().resource::<Panel>().target.drag,
+                Some(ViewportDrag::Orbit { .. })
+            ),
+            "2D overlay Target viewport keeps secondary-drag orbit"
+        );
     }
 
     fn pointer_apply_app() -> (App, Entity, Entity, Entity) {

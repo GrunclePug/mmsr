@@ -55,9 +55,7 @@ const SUBTITLE_DELAY_STEP_MS: i32 = 100;
 const MAX_DELAY_MS: i32 = 10_000;
 const SCREENSHOT_DIRECTORY_NAME: &str = "Mixed Media Spatial Renderer";
 
-/// A right press released over the world before it became a look-drag.
-#[derive(Message, Clone, Copy, Debug)]
-pub(crate) struct WorldRightClick;
+pub(crate) use spatial_viewer_ui::WorldRightClick;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum BillboardMenuCommand {
@@ -237,10 +235,9 @@ fn find_point<'a>(
 }
 
 fn right_click_blocked_by_surface(ui_capture: &UiInputCapture) -> bool {
-    ui_capture.pointer_over_live_window
+    ui_capture.blocks_world_clicks()
         || ui_capture.pointer_over_live_window_bar
         || ui_capture.pointer_over_discover_bar
-        || ui_capture.pointer_over_plugin_surface
 }
 
 /// Opens the menu of what is under a right-click: a folder, as a left press
@@ -426,6 +423,7 @@ pub(crate) fn open_billboard_menu(
 pub(crate) fn refresh_billboard_menu(
     discovery: Option<Res<spatial_viewer_ui::discovery_panel::Panel>>,
     pause_menu: Res<PauseMenuState>,
+    ui_capture: Option<Res<UiInputCapture>>,
     scene: Res<ExplorerScene>,
     probes: Res<MediaProbes>,
     media_settings: Res<MediaSettings>,
@@ -445,7 +443,7 @@ pub(crate) fn refresh_billboard_menu(
         menu.close();
         return;
     };
-    if pause_menu.paused {
+    if spatial_viewer_ui::pause_menu_captures_input(Some(&pause_menu), ui_capture.as_deref()) {
         menu.close();
         return;
     }
@@ -1573,6 +1571,18 @@ mod tests {
     #[test]
     fn right_click_menu_yields_to_plugin_surfaces_and_live_windows() {
         assert!(!right_click_blocked_by_surface(&UiInputCapture::default()));
+        assert!(right_click_blocked_by_surface(&UiInputCapture {
+            pointer_over_ui: true,
+            ..default()
+        }));
+        assert!(right_click_blocked_by_surface(&UiInputCapture {
+            menu_open: true,
+            ..default()
+        }));
+        assert!(right_click_blocked_by_surface(&UiInputCapture {
+            context_menu_open: true,
+            ..default()
+        }));
         assert!(right_click_blocked_by_surface(&UiInputCapture {
             pointer_over_plugin_surface: true,
             ..default()

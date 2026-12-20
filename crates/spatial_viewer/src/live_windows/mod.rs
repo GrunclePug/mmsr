@@ -32,7 +32,7 @@ use spatial_viewer_ui::{
 use crate::manual_spacing::{handle_selection_and_drag, Placeable};
 use crate::BILLBOARD_WORLD_SIZE;
 pub(crate) use arrangement::{WindowArrangement, WindowArrangementSnapshot};
-pub(crate) use input::{host_cursor_position, LivePassthrough, ViewPointer};
+pub(crate) use input::{view_cursor_position, LivePassthrough, ViewPointer};
 use menu::LiveWindowMenuCommand;
 
 /// World size of one window pixel, the same for every window so they keep
@@ -221,27 +221,46 @@ fn create_live_window_assets(
     commands.insert_resource(assets);
 }
 
-/// World sizes and offsets of a window's parts, from its frame size. The
-/// window's own origin is the center of its bar.
+/// World sizes and offsets of an interactive world surface and its drag bar
+/// below it. The root entity's origin sits at the center of the drag bar.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct WindowGeometry {
-    content: Vec2,
-    bar: Vec2,
-    /// Height of the bar's center below the content's center.
-    bar_drop: f32,
-    outline: Vec2,
-    /// Content and bar together, for laying windows out.
-    footprint: Vec2,
+pub(crate) struct FramedSurfaceGeometry {
+    pub(crate) content: Vec2,
+    pub(crate) bar: Vec2,
+    /// Height of the content's center above the bar's center.
+    pub(crate) bar_drop: f32,
+    /// Content and bar together, for laying surfaces out.
+    pub(crate) footprint: Vec2,
 }
 
-impl WindowGeometry {
+impl FramedSurfaceGeometry {
+    /// Builds framed surface geometry from a pixel size and world units per pixel.
+    pub(crate) fn from_pixel_size(pixel_size: UVec2, pixel_world_size: f32) -> Self {
+        let pixels = pixel_size.as_vec2();
+        let bar_width =
+            (pixels.x * BAR_WIDTH_SHARE).clamp(BAR_MIN_WIDTH_PIXELS, BAR_MAX_WIDTH_PIXELS);
+        let content = pixels * pixel_world_size;
+        let bar = Vec2::new(bar_width, BAR_HEIGHT_PIXELS) * pixel_world_size;
+        let bar_drop =
+            content.y * 0.5 + (BAR_GAP_PIXELS + BAR_HEIGHT_PIXELS * 0.5) * pixel_world_size;
+        Self {
+            content,
+            bar,
+            bar_drop,
+            footprint: Vec2::new(
+                content.x,
+                content.y + (BAR_GAP_PIXELS + BAR_HEIGHT_PIXELS) * pixel_world_size,
+            ),
+        }
+    }
+
     /// Where the content's center is, from the bar's.
-    fn content_center(&self) -> Vec2 {
+    pub(crate) fn content_center(&self) -> Vec2 {
         Vec2::new(0.0, self.bar_drop)
     }
 
-    /// The bar, by which the window is grabbed, and the whole window.
-    fn placeable(&self) -> Placeable {
+    /// The bar, by which the surface is grabbed, and the whole surface.
+    pub(crate) fn placeable(&self) -> Placeable {
         let half_width = self.content.x.max(self.bar.x) * 0.5;
         Placeable {
             grab: Rect::from_center_size(Vec2::ZERO, self.bar),
@@ -254,9 +273,9 @@ impl WindowGeometry {
         }
     }
 
-    /// The window's own pose that puts the middle of the whole window at
+    /// Root pose (bar center) that puts the middle of the whole surface at
     /// `middle`'s place, turned as it is.
-    fn pose_with_middle_at(&self, middle: Transform) -> Transform {
+    pub(crate) fn pose_with_middle_at(&self, middle: Transform) -> Transform {
         let offset = self.placeable().bounds.center().extend(0.0);
         Transform {
             translation: middle.translation - middle.rotation * offset,
@@ -264,25 +283,19 @@ impl WindowGeometry {
             scale: Vec3::ONE,
         }
     }
+
+    pub(crate) fn content_pose(&self) -> Transform {
+        Transform::from_translation(self.content_center().extend(0.0))
+            .with_scale(self.content.extend(1.0))
+    }
+
+    pub(crate) fn bar_pose(&self) -> Transform {
+        Transform::from_scale(self.bar.extend(1.0))
+    }
 }
 
-fn window_geometry(frame_size: UVec2) -> WindowGeometry {
-    let pixels = frame_size.as_vec2();
-    let bar_width = (pixels.x * BAR_WIDTH_SHARE).clamp(BAR_MIN_WIDTH_PIXELS, BAR_MAX_WIDTH_PIXELS);
-    let content = pixels * WINDOW_PIXEL_WORLD_SIZE;
-    let bar = Vec2::new(bar_width, BAR_HEIGHT_PIXELS) * WINDOW_PIXEL_WORLD_SIZE;
-    let bar_drop =
-        content.y * 0.5 + (BAR_GAP_PIXELS + BAR_HEIGHT_PIXELS * 0.5) * WINDOW_PIXEL_WORLD_SIZE;
-    WindowGeometry {
-        content,
-        bar,
-        bar_drop,
-        outline: content + Vec2::splat(2.0 * OUTLINE_PIXELS * WINDOW_PIXEL_WORLD_SIZE),
-        footprint: Vec2::new(
-            content.x,
-            content.y + (BAR_GAP_PIXELS + BAR_HEIGHT_PIXELS) * WINDOW_PIXEL_WORLD_SIZE,
-        ),
-    }
+fn window_geometry(frame_size: UVec2) -> FramedSurfaceGeometry {
+    FramedSurfaceGeometry::from_pixel_size(frame_size, WINDOW_PIXEL_WORLD_SIZE)
 }
 
 type ChromeTransforms<'w, 's> = Query<
@@ -296,19 +309,10 @@ type ChromeTransforms<'w, 's> = Query<
     )>,
 >;
 
-/// Where each part of a window sits, from the bar's center.
-fn content_pose(geometry: &WindowGeometry) -> Transform {
-    Transform::from_translation(geometry.content_center().extend(0.0))
-        .with_scale(geometry.content.extend(1.0))
-}
-
-fn bar_pose(geometry: &WindowGeometry) -> Transform {
-    Transform::from_scale(geometry.bar.extend(1.0))
-}
-
-fn outline_pose(geometry: &WindowGeometry) -> Transform {
+fn outline_pose(geometry: &FramedSurfaceGeometry) -> Transform {
+    let outline = geometry.content + Vec2::splat(2.0 * OUTLINE_PIXELS * WINDOW_PIXEL_WORLD_SIZE);
     Transform::from_translation(geometry.content_center().extend(-OUTLINE_DEPTH))
-        .with_scale(geometry.outline.extend(1.0))
+        .with_scale(outline.extend(1.0))
 }
 
 /// Sizes and places a window's parts for its frame size. Its bar stays
@@ -321,8 +325,8 @@ fn apply_window_geometry(
 ) {
     let geometry = window_geometry(window.frame_size);
     for (part, pose) in [
-        (window.content, content_pose(&geometry)),
-        (window.bar, bar_pose(&geometry)),
+        (window.content, geometry.content_pose()),
+        (window.bar, geometry.bar_pose()),
         (window.outline, outline_pose(&geometry)),
     ] {
         if let Ok(mut transform) = chrome.get_mut(part) {
@@ -353,7 +357,7 @@ fn spawn_live_window(
         .spawn((
             Mesh3d(assets.quad.clone()),
             MeshMaterial3d(material.clone()),
-            content_pose(&geometry),
+            geometry.content_pose(),
             LiveWindowContent { window: root },
         ))
         .id();
@@ -361,7 +365,7 @@ fn spawn_live_window(
         .spawn((
             Mesh3d(assets.quad.clone()),
             MeshMaterial3d(assets.bar.clone()),
-            bar_pose(&geometry),
+            geometry.bar_pose(),
             LiveWindowBar { window: root },
         ))
         .id();

@@ -38,3 +38,20 @@
   `cargo recast status --json`. Verify the behavior and relevant state
   in that same process. Keep the latest result or a bounded log.
 <!-- /cargo-recast -->
+
+## Input rules
+
+- Never capture right click (`Action::Look` / `MouseButton::Right`) in UI
+  panels, in-world surfaces (such as the 3D Discover gallery, live windows,
+  or video controls), or plugins while the 3D scene is live. Right-drag
+  camera look is built-in viewer behavior everywhere, including while
+  hovering or holding left click over an interactive surface.
+- In-world surfaces that open a context menu or run a secondary-click action
+  must consume `WorldRightClick` (emitted on release only when pointer motion
+  stays below the look-drag threshold), never raw right-button press events,
+  and must register their hover/surface flag so world menus behind them stand
+  down.
+- Only fullscreen modal overlays that pause the world (`UiInputCapture::menu_open`,
+  such as the pause menu or the 2D Discover overlay) suspend right-drag camera
+  look.
+

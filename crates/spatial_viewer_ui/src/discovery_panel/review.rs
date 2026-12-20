@@ -1138,15 +1138,22 @@ pub(crate) fn spawn_footer(foot: &mut ChildSpawnerCommands) {
 // Input
 // ---------------------------------------------------------------------------
 
+#[derive(bevy::ecs::system::SystemParam)]
+pub(crate) struct ReviewWorldContext<'w> {
+    in_world: Option<Res<'w, DiscoverInWorld>>,
+    discover_pointer: Option<Res<'w, DiscoverUiPointer>>,
+    ui_capture: Option<Res<'w, crate::UiInputCapture>>,
+}
+
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn handle_input(
     mut panel: ResMut<Panel>,
     pause: Res<PauseMenuState>,
-    in_world: Option<Res<DiscoverInWorld>>,
-    discover_pointer: Option<Res<DiscoverUiPointer>>,
+    world_ctx: ReviewWorldContext,
     time: Option<Res<Time<Real>>>,
     controls: ControlInput,
     pointer: UiPointerInput,
+    mut right_clicks: MessageReader<crate::WorldRightClick>,
     mouse_buttons: Res<ButtonInput<MouseButton>>,
     mut combo: ResMut<MenuCombobox>,
     mut combo_state: ResMut<DiscoverComboState>,
@@ -1214,11 +1221,14 @@ pub(crate) fn handle_input(
     }
 
     if !pause.discovering() || panel.workspace != DiscoveryWorkspace::Review {
+        right_clicks.clear();
         if tile_menu.is_open() {
             tile_menu.close();
         }
         return;
     }
+
+    let in_world_active = crate::discover_in_world_active(world_ctx.in_world.as_deref(), &pause);
 
     let sem = panel.semantic_active();
     let mut floors = panel.short_sides;
@@ -1256,7 +1266,8 @@ pub(crate) fn handle_input(
         panel.review.hide_near_duplicates = !panel.review.hide_near_duplicates;
     }
     if !panel.compact && mouse_buttons.pressed(MouseButton::Left) {
-        let pressed_by_pointer = discover_pointer
+        let pressed_by_pointer = world_ctx
+            .discover_pointer
             .as_deref()
             .and_then(|pointer| pointer.pressed);
         for (entity, interaction, cursor) in &size_slider {
@@ -1331,6 +1342,7 @@ pub(crate) fn handle_input(
     // If preview overlay is open, grid clicks & Review-only shortcuts stand down
     // (preview.rs handles DiscoveryPreview shortcuts; footer Save/Ctrl+Enter stays live!).
     if panel.preview_open() {
+        right_clicks.clear();
         return;
     }
 
@@ -1354,19 +1366,23 @@ pub(crate) fn handle_input(
                         )
                     })
             {
-                if panel.world_cards.contains(&digest) {
-                    panel
-                        .world_commands
-                        .push_back(DiscoverWorldCommand::Minimize { digest, tile_rect });
+                if in_world_active {
+                    if panel.world_cards.contains(&digest) {
+                        panel
+                            .world_commands
+                            .push_back(DiscoverWorldCommand::Minimize { digest, tile_rect });
+                    } else {
+                        panel.world_cards.insert(digest.clone());
+                        panel
+                            .world_commands
+                            .push_back(DiscoverWorldCommand::Expand {
+                                digest,
+                                tile_rect,
+                                bucket,
+                            });
+                    }
                 } else {
-                    panel.world_cards.insert(digest.clone());
-                    panel
-                        .world_commands
-                        .push_back(DiscoverWorldCommand::Expand {
-                            digest,
-                            tile_rect,
-                            bucket,
-                        });
+                    open_preview(&mut panel, digest);
                 }
                 handled_sub_btn = true;
                 break;
@@ -1402,22 +1418,27 @@ pub(crate) fn handle_input(
                 } else {
                     panel.review.toggle_select(&digest);
                     panel.review.selection_anchor = Some(digest.clone());
-                    // Double-click toggles twice (leaving selection unchanged) and spawns the
-                    // image as a billboard in front of the camera, keeping its tile icon/image.
+                    // Double-click toggles twice (leaving selection unchanged): in 3D mode it
+                    // spawns a world billboard in front of the camera; in 2D overlay mode it
+                    // opens the in-modal preview.
                     if let Some((prev_digest, prev_t)) = &panel.review.last_tile_click {
                         if prev_digest == &digest && now - *prev_t <= DOUBLE_TAP_SECONDS {
                             panel.review.last_tile_click = None;
-                            let tile_rect = logical_rect(computed, transform);
-                            if !panel.world_cards.contains(&digest) {
-                                panel.world_cards.insert(digest.clone());
+                            if in_world_active {
+                                let tile_rect = logical_rect(computed, transform);
+                                if !panel.world_cards.contains(&digest) {
+                                    panel.world_cards.insert(digest.clone());
+                                }
+                                panel.world_commands.push_back(
+                                    DiscoverWorldCommand::SpawnBillboard {
+                                        digest: digest.clone(),
+                                        tile_rect,
+                                        bucket: slot.bucket,
+                                    },
+                                );
+                            } else {
+                                open_preview(&mut panel, digest);
                             }
-                            panel
-                                .world_commands
-                                .push_back(DiscoverWorldCommand::SpawnBillboard {
-                                    digest: digest.clone(),
-                                    tile_rect,
-                                    bucket: slot.bucket,
-                                });
                             break;
                         }
                     }
@@ -1429,11 +1450,23 @@ pub(crate) fn handle_input(
     }
 
     // Right-click on any visible tile -> ContextMenu<DiscoverTileCommand> (§8.3).
-    if pointer.secondary_just_pressed() && !combo.is_open() {
+    // In 3D in-world mode, never capture raw right-button presses so right-drag
+    // camera look always works; open the menu only on a plain right-click release.
+    let tile_right_click = if in_world_active {
+        right_clicks.read().count() > 0
+            && !world_ctx
+                .ui_capture
+                .as_deref()
+                .is_some_and(|capture| capture.context_menu_open)
+    } else {
+        right_clicks.clear();
+        pointer.secondary_just_pressed()
+    };
+    if tile_right_click && !combo.is_open() {
         if let Some(cursor_pos) = crate::interface_cursor_position(
             &windows,
-            in_world.as_deref(),
-            discover_pointer.as_deref(),
+            world_ctx.in_world.as_deref(),
+            world_ctx.discover_pointer.as_deref(),
             &pause,
         ) {
             if let Some((_, slot, ..)) = tile_slots.iter().find(|(_, slot, computed, transform)| {
@@ -1694,12 +1727,13 @@ fn start_commit(panel: &mut Panel, save_selected: bool, _now_secs: f64) {
 // Sync / Virtualization / Display
 // ---------------------------------------------------------------------------
 
-#[allow(clippy::type_complexity)]
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub(crate) fn sync_toolbar(
     panel: Res<Panel>,
     theme: Res<HudTheme>,
     fonts: Option<Res<HudFonts>>,
     pause: Res<PauseMenuState>,
+    in_world: Option<Res<DiscoverInWorld>>,
     mut tb_q: ParamSet<(
         Query<&mut Node, With<ReviewWorkspaceRoot>>,
         Query<&mut EngravedLabel, With<ReviewWaitingCount>>,
@@ -1756,8 +1790,14 @@ pub(crate) fn sync_toolbar(
         node.display = display_if(!compact);
         if !compact {
             let width = computed.size().x * computed.inverse_scale_factor() - 6.0;
+            let in_world_active = crate::discover_in_world_active(in_world.as_deref(), &pause);
+            let full_hint = if in_world_active {
+                "Click to keep. Double-click to bring forward. Saving discards the rest."
+            } else {
+                "Click to keep. Double-click to preview. Saving discards the rest."
+            };
             let hint = [
-                "Click to keep. Double-click to bring forward. Saving discards the rest.",
+                full_hint,
                 "Click to keep. Saving discards the rest.",
                 "Click to keep.",
             ]
@@ -2326,6 +2366,7 @@ fn tile_pills(
 pub(crate) fn sync_tiles_b(
     panel: Res<Panel>,
     pause: Res<PauseMenuState>,
+    in_world: Option<Res<DiscoverInWorld>>,
     pool_meta: Res<ReviewGridPoolMeta>,
     mut action_tips: Query<
         (&mut HoverTip, Has<ReviewTilePreviewButton>),
@@ -2346,16 +2387,26 @@ pub(crate) fn sync_tiles_b(
         return;
     }
 
+    let in_world_active = crate::discover_in_world_active(in_world.as_deref(), &pause);
+    let preview_tip = if in_world_active {
+        "Show in world"
+    } else {
+        "Preview (I)"
+    };
     // The hidden row's children keep their old hit boxes until the next layout.
     for (mut tip, preview) in &mut action_tips {
         if panel.preview_open() {
             tip.0.clear();
-        } else if tip.0.is_empty() {
-            tip.0.push_str(if preview {
-                "Show in world"
+        } else {
+            let wanted = if preview {
+                preview_tip
             } else {
                 "Open in default app (O)"
-            });
+            };
+            if tip.0 != wanted {
+                tip.0.clear();
+                tip.0.push_str(wanted);
+            }
         }
     }
 
@@ -2380,8 +2431,9 @@ pub(crate) fn sync_tiles_b(
     };
 
     for (icon, mut image) in &mut preview_icons {
-        let in_world = item_for_slot(icon.0, icon.1)
-            .is_some_and(|item| panel.world_cards.contains(&item.digest));
+        let in_world = in_world_active
+            && item_for_slot(icon.0, icon.1)
+                .is_some_and(|item| panel.world_cards.contains(&item.digest));
         let handle = if in_world {
             HudIcon::Minimize.handle()
         } else {

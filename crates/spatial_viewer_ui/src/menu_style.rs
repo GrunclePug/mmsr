@@ -171,9 +171,10 @@ fn style_scrims(
     mut scrims: Query<(Ref<MenuScrim>, &mut BackgroundColor)>,
 ) {
     let in_world_enabled = in_world.as_deref().is_some_and(|world| world.enabled);
+    let in_world_changed = in_world.as_ref().is_some_and(|world| world.is_changed());
     let shown = pause_menu.paused || (pause_menu.discovering() && !in_world_enabled);
     for (scrim, mut color) in &mut scrims {
-        if theme.is_changed() || scrim.is_added() || pause_menu.is_changed() {
+        if theme.is_changed() || scrim.is_added() || pause_menu.is_changed() || in_world_changed {
             let shade =
                 theme
                     .void

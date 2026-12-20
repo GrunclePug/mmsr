@@ -51,8 +51,9 @@
 //! Beside pictures and folders, any entity carrying [`Placeable`] is an item
 //! the same tools take whole (a live window by its bar): pressed, it
 //! selects as a picture does, and the selection moves it by its transform,
-//! turned along with a free drag so it keeps facing the player. Its owner
-//! hears when it starts and stops moving ([`PlaceableMoved`]).
+//! keeping its orientation steady under cursor drags and turning roll-free
+//! only when the camera itself turns while carrying it. Its owner hears when
+//! it starts and stops moving ([`PlaceableMoved`]).
 
 use std::collections::{HashMap, HashSet};
 
@@ -88,7 +89,10 @@ use crate::point_cloud::{PointCloud, ViewBounds};
 use crate::tier_classifier::BillboardTierStore;
 use crate::video_controls::{ray_plane_hit, ray_rect_hit};
 use crate::video_strip::{nearest_strip_hit, VideoStripHitQuery};
-use crate::{cursor_to_render_target_position, ExplorerScene, FlyCamera, SceneRenderTarget};
+use crate::{
+    cursor_to_render_target_position, fly_camera_rotation, yaw_pitch_from_rotation, ExplorerScene,
+    FlyCamera, SceneRenderTarget, MAX_CAMERA_PITCH,
+};
 
 /// Raw mouse motion (device pixels) a held left button must accumulate over
 /// an item before the press counts as a drag; below this it is a plain click
@@ -207,6 +211,8 @@ pub(crate) type PlaceablePoses<'w, 's> = Query<
 pub(crate) struct PlaceableHit {
     pub(crate) entity: Entity,
     pub(crate) distance: f32,
+    /// Grab point in the placeable's local XY plane (`z = 0`).
+    pub(crate) local: Vec2,
 }
 
 /// The nearest shown placeable whose grab area is under the cursor ray.
@@ -223,6 +229,7 @@ pub(crate) fn nearest_placeable_hit(
             placeable.grab.contains(local).then(|| PlaceableHit {
                 entity,
                 distance: pose.transform_point(local.extend(0.0)).distance(ray_origin),
+                local,
             })
         })
         .min_by(|left, right| left.distance.total_cmp(&right.distance))
@@ -267,6 +274,9 @@ enum Grabbed {
     /// A placeable, by its grab area: as a billboard.
     Placeable {
         entity: Entity,
+        /// Grabbed point in the placeable's local XY plane (`z = 0`), kept
+        /// under the cursor ray when orientation stays steady during a drag.
+        grab_local: Vec2,
         release: ClickRelease,
     },
 }
@@ -298,6 +308,14 @@ enum PressKind {
         /// Where the player was last frame, so flight during the drag
         /// carries the selection by the same displacement.
         last_camera_position: Vec3,
+        /// Camera rotation last frame, so carried placeables turn roll-free
+        /// only when the player turns the camera rather than rotating under
+        /// cursor drags.
+        last_camera_rotation: Quat,
+        /// Whether right-drag camera look was active last frame (locking and
+        /// warping the cursor to center), so cursor-ray dragging skips the
+        /// warp jump and re-anchors cleanly on look-drag exit.
+        was_look_dragging: bool,
     },
     /// A press on empty world: a click clears the selection (unless it
     /// extends it), and a drag selects what the box dragged out holds.
@@ -488,6 +506,7 @@ impl SelectionState {
             Grabbed::Placeable {
                 entity,
                 release: ClickRelease::Deselect,
+                ..
             } => {
                 self.placeables.remove(&entity);
             }
@@ -876,7 +895,10 @@ enum SelectionHit {
         key: FolderKey,
         handle: Option<FolderHandleKind>,
     },
-    Placeable(Entity),
+    Placeable {
+        entity: Entity,
+        local: Vec2,
+    },
     Billboard(usize),
     Empty,
 }
@@ -973,7 +995,10 @@ fn selection_hit(
     match (pressed_folder, placeable_hit, billboard_hit) {
         (Some(key), _, _) => SelectionHit::Folder { key, handle: None },
         // Only nearer than any picture, as filtered above.
-        (None, Some(hit), _) => SelectionHit::Placeable(hit.entity),
+        (None, Some(hit), _) => SelectionHit::Placeable {
+            entity: hit.entity,
+            local: hit.local,
+        },
         (None, None, Some(hit)) => SelectionHit::Billboard(hit.image_id),
         (None, None, None) => SelectionHit::Empty,
     }
@@ -997,6 +1022,7 @@ pub fn handle_selection_and_drag(
     mut mouse_wheel: MessageReader<MouseWheel>,
     pause_menu: Res<PauseMenuState>,
     ui_capture: Res<UiInputCapture>,
+    right_drag: Option<Res<crate::RightDragCursorState>>,
     render_resolution: Res<RenderResolutionSettings>,
     facing: Res<BillboardFacingSettings>,
     billboard_controls: Res<BillboardControls>,
@@ -1007,7 +1033,7 @@ pub fn handle_selection_and_drag(
     mut stores: SelectionDragStores,
     mut queries: SelectionDragQueries,
 ) {
-    if pause_menu.paused {
+    if spatial_viewer_ui::pause_menu_captures_input(Some(&pause_menu), Some(&ui_capture)) {
         mouse_motion.clear();
         mouse_wheel.clear();
         if selection.press.is_some() {
@@ -1188,8 +1214,9 @@ pub fn handle_selection_and_drag(
                 stores.folder_view.toggle(&key, real_time.elapsed_secs());
                 return;
             }
-            SelectionHit::Placeable(entity) => Grabbed::Placeable {
+            SelectionHit::Placeable { entity, local } => Grabbed::Placeable {
                 entity,
+                grab_local: local,
                 release: selection.press_placeable(entity, extend),
             },
             SelectionHit::Billboard(image_id) => Grabbed::Billboard {
@@ -1227,6 +1254,10 @@ pub fn handle_selection_and_drag(
             drag_anchor_direction: anchor_direction,
             last_cursor_direction: anchor_direction,
             last_camera_position: camera_transform.translation,
+            last_camera_rotation: camera_transform.rotation,
+            was_look_dragging: right_drag
+                .as_deref()
+                .is_some_and(crate::RightDragCursorState::look_dragging),
         }));
         return;
     }
@@ -1269,17 +1300,26 @@ pub fn handle_selection_and_drag(
 
     match &mut press.kind {
         PressKind::Item {
+            grabbed,
             accumulated_motion,
             dragging,
             drag_anchor_direction,
             last_cursor_direction,
             last_camera_position,
+            last_camera_rotation,
+            was_look_dragging,
             ..
         } => {
+            let look_dragging = right_drag
+                .as_deref()
+                .is_some_and(crate::RightDragCursorState::look_dragging);
             if !*dragging {
-                // Flight before the drag threshold is crossed must not later
-                // count as a carry displacement, so keep the anchor fresh.
+                // Flight or camera look before the drag threshold is crossed
+                // must not later count as a carry displacement or turn, so
+                // keep the anchors fresh.
                 *last_camera_position = camera_position;
+                *last_camera_rotation = camera_transform.rotation;
+                *was_look_dragging = look_dragging;
                 *accumulated_motion += mouse_motion
                     .read()
                     .map(|motion| motion.delta.length())
@@ -1303,6 +1343,13 @@ pub fn handle_selection_and_drag(
             // to it.
             let player_delta = camera_position - *last_camera_position;
             *last_camera_position = camera_position;
+            let prev_camera_rotation = *last_camera_rotation;
+            let camera_turn = if camera_transform.rotation == prev_camera_rotation {
+                Quat::IDENTITY
+            } else {
+                *last_camera_rotation = camera_transform.rotation;
+                camera_transform.rotation * prev_camera_rotation.inverse()
+            };
 
             // Rotate the selection by the arc the cursor ray swept since
             // last frame; while the cursor is outside the window the ray is
@@ -1311,33 +1358,51 @@ pub fn handle_selection_and_drag(
             // `Transform` — its `GlobalTransform` is only propagated in
             // PostUpdate, and anchoring to that lagged pose made the
             // selection stutter one frame behind view movement mid-drag.
+            //
+            // While right-drag camera look is active, `manage_right_drag_cursor`
+            // locks and warps `window.cursor_position()` to screen center; carry
+            // purely by `camera_turn` and re-anchor the cursor ray so look-drag
+            // never snaps a held item toward screen center on entry or exit.
             let cursor_direction = pointer
                 .and_then(|pointer| {
                     pointer.world_ray(camera, &fresh_camera_pose, &render_resolution)
                 })
                 .map(|(_, ray)| *ray.direction);
-            let rotation = match cursor_direction {
-                Some(cursor_direction) if cursor_direction != *last_cursor_direction => {
-                    // Re-anchor before the anchor arc nears 180°, where
-                    // `from_rotation_arc` degenerates; path independence
-                    // is only interrupted across this rare boundary.
-                    if drag_anchor_direction.dot(cursor_direction) < 0.0 {
-                        *drag_anchor_direction = *last_cursor_direction;
-                    }
-                    let rotation = cursor_drag_rotation(
-                        *drag_anchor_direction,
-                        *last_cursor_direction,
-                        cursor_direction,
-                    );
+            let rotation = if look_dragging || *was_look_dragging {
+                if let Some(cursor_direction) = cursor_direction {
+                    *drag_anchor_direction = cursor_direction;
                     *last_cursor_direction = cursor_direction;
-                    rotation
                 }
-                // A still cursor (or one outside the window) contributes
-                // no rotation; flight carry and scroll still apply.
-                _ => Quat::IDENTITY,
+                *was_look_dragging = look_dragging;
+                camera_turn
+            } else {
+                match cursor_direction {
+                    Some(cursor_direction) if cursor_direction != *last_cursor_direction => {
+                        // Re-anchor before the anchor arc nears 180°, where
+                        // `from_rotation_arc` degenerates; path independence
+                        // is only interrupted across this rare boundary.
+                        if drag_anchor_direction.dot(cursor_direction) < 0.0 {
+                            *drag_anchor_direction = *last_cursor_direction;
+                        }
+                        let rotation = cursor_drag_rotation(
+                            *drag_anchor_direction,
+                            *last_cursor_direction,
+                            cursor_direction,
+                        );
+                        *last_cursor_direction = cursor_direction;
+                        rotation
+                    }
+                    // A still cursor (or one outside the window) contributes
+                    // no rotation; flight carry and scroll still apply.
+                    _ => Quat::IDENTITY,
+                }
             };
 
-            if rotation == Quat::IDENTITY && player_delta == Vec3::ZERO && scroll_steps == 0.0 {
+            if rotation == Quat::IDENTITY
+                && player_delta == Vec3::ZERO
+                && camera_turn == Quat::IDENTITY
+                && scroll_steps == 0.0
+            {
                 return;
             }
 
@@ -1407,14 +1472,41 @@ pub fn handle_selection_and_drag(
                 );
                 press.moved_any = true;
             }
+            let grabbed_placeable = match *grabbed {
+                Grabbed::Placeable {
+                    entity, grab_local, ..
+                } => Some((entity, grab_local)),
+                _ => None,
+            };
             for &entity in &moving.placeables {
                 let Ok(mut transform) = queries.placeable_transforms.get_mut(entity) else {
                     continue;
                 };
-                // Turned by the arc that carries it, so it keeps facing the
-                // player as a picture does.
-                transform.translation = dragged_to(transform.translation);
-                transform.rotation = (rotation * transform.rotation).normalize();
+                // Keep a placeable's orientation steady under cursor drags;
+                // only turn it (roll-free, around the camera's world-space turn
+                // axis) when the player turns the camera while carrying it, so
+                // dragging a window never rotates or tilts it.
+                let next_rotation = if camera_turn != Quat::IDENTITY {
+                    let (yaw, pitch) =
+                        yaw_pitch_from_rotation((camera_turn * transform.rotation).normalize());
+                    fly_camera_rotation(yaw, pitch.clamp(-MAX_CAMERA_PITCH, MAX_CAMERA_PITCH))
+                } else {
+                    transform.rotation
+                };
+                // Preserve the exact grabbed local point under the cursor ray so
+                // an off-center bar grab never slips even though orientation stays
+                // steady during a cursor sweep.
+                if let Some((_, grab_local)) =
+                    grabbed_placeable.filter(|&(grabbed_entity, _)| grabbed_entity == entity)
+                {
+                    let local_offset = grab_local.extend(0.0);
+                    let grabbed_world = transform.translation + transform.rotation * local_offset;
+                    transform.translation =
+                        dragged_to(grabbed_world) - next_rotation * local_offset;
+                } else {
+                    transform.translation = dragged_to(transform.translation);
+                }
+                transform.rotation = next_rotation;
                 lift_placeable(
                     entity,
                     &mut press.lifted_placeables,
@@ -2560,7 +2652,11 @@ mod tests {
     fn click_placeable(selection: &mut SelectionState, entity: Entity, extend: bool) {
         let release = selection.press_placeable(entity, extend);
         selection.release_click(
-            Grabbed::Placeable { entity, release },
+            Grabbed::Placeable {
+                entity,
+                grab_local: Vec2::ZERO,
+                release,
+            },
             &mut FolderViewState::default(),
             0.0,
         );
@@ -2716,6 +2812,8 @@ mod tests {
                 drag_anchor_direction: Vec3::NEG_Z,
                 last_cursor_direction: Vec3::NEG_Z,
                 last_camera_position: Vec3::ZERO,
+                last_camera_rotation: Quat::IDENTITY,
+                was_look_dragging: false,
             }));
             app.world_mut().write_message(MouseWheel {
                 unit: bevy::input::mouse::MouseScrollUnit::Line,
@@ -2949,5 +3047,449 @@ mod tests {
         assert_eq!(index.get(42), Some(0));
         assert_eq!(index.get(7), Some(1));
         assert_eq!(index.get(999), None);
+    }
+
+    #[test]
+    fn dragging_placeable_with_stationary_camera_moves_without_rotating() {
+        use bevy::camera::{Projection, RenderTargetInfo, Viewport};
+        use bevy::window::WindowResolution;
+
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .add_message::<MouseMotion>()
+            .add_message::<MouseWheel>()
+            .add_message::<PlaceableMoved>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<spatial_viewer_ui::ControlBindings>()
+            .init_resource::<spatial_viewer_ui::ControlInputState>()
+            .init_resource::<spatial_viewer_ui::TypingFocus>()
+            .init_resource::<Assets<Image>>()
+            .init_resource::<PauseMenuState>()
+            .init_resource::<UiInputCapture>()
+            .init_resource::<RenderResolutionSettings>()
+            .insert_resource(BillboardFacingSettings {
+                axis: BillboardFacingAxis::All,
+            })
+            .insert_resource(BillboardControls::new(1, 0))
+            .init_resource::<TranslateGizmo>()
+            .init_resource::<FolderHandles>()
+            .init_resource::<SelectionBox>()
+            .init_resource::<SelectionState>()
+            .insert_resource(crate::tests::test_scene())
+            .insert_resource(ImagePointIndex::new(&[]))
+            .insert_resource(ImageLoadingState::new(Vec::new(), 1 << 30, 1, 0))
+            .init_resource::<PointCloud>()
+            .insert_resource(NavigationTargets::from_positions([]))
+            .init_resource::<CatalogLoadTask>()
+            .init_resource::<FolderViewState>()
+            .init_resource::<ImageMorph>()
+            .init_resource::<BillboardTierStore>()
+            .add_systems(Update, handle_selection_and_drag);
+
+        let mut window = Window {
+            resolution: WindowResolution::new(1280, 720),
+            ..default()
+        };
+        window.set_cursor_position(Some(Vec2::new(640.0, 500.0)));
+        let window_entity = app.world_mut().spawn((window, PrimaryWindow)).id();
+
+        let mut camera = Camera {
+            viewport: Some(Viewport {
+                physical_size: UVec2::new(1280, 720),
+                ..default()
+            }),
+            ..default()
+        };
+        camera.computed.target_info = Some(RenderTargetInfo {
+            physical_size: UVec2::new(1280, 720),
+            scale_factor: 1.0,
+        });
+        let camera_entity = app
+            .world_mut()
+            .spawn((
+                FlyCamera {
+                    yaw: 0.25,
+                    pitch: -0.1,
+                    sensitivity: 0.002,
+                    velocity: Vec3::ZERO,
+                    velocity_response: 6.5,
+                },
+                camera,
+                Projection::Perspective(PerspectiveProjection {
+                    aspect_ratio: 1280.0 / 720.0,
+                    ..default()
+                }),
+                Transform::from_rotation(fly_camera_rotation(0.25, -0.1)),
+                GlobalTransform::from(Transform::from_rotation(fly_camera_rotation(0.25, -0.1))),
+            ))
+            .id();
+
+        // Model the Discover gallery: drag bar below center, upright facing camera.
+        let initial_rotation = fly_camera_rotation(0.25, -0.1);
+        let initial_translation = initial_rotation * Vec3::new(0.0, -3.5, -15.0);
+        let placeable = app
+            .world_mut()
+            .spawn((
+                Transform::from_translation(initial_translation).with_rotation(initial_rotation),
+                GlobalTransform::from(
+                    Transform::from_translation(initial_translation)
+                        .with_rotation(initial_rotation),
+                ),
+                InheritedVisibility::VISIBLE,
+                Placeable {
+                    grab: Rect::from_center_size(Vec2::ZERO, Vec2::new(3.0, 0.3)),
+                    bounds: Rect::new(-5.0, -0.15, 5.0, 6.0),
+                },
+            ))
+            .id();
+
+        let select = app
+            .world()
+            .resource::<spatial_viewer_ui::ControlBindings>()
+            .chords(Action::Select)
+            .find_map(|chord| match chord.input {
+                spatial_viewer_ui::Input::Mouse(button) => Some(button),
+                _ => None,
+            })
+            .expect("a mouse button selects");
+        let anchor_dir = Vec3::new(0.0, -0.2, -1.0).normalize();
+        {
+            let mut selection = app.world_mut().resource_mut::<SelectionState>();
+            selection.placeables.insert(placeable);
+            selection.press = Some(PressState::new(PressKind::Item {
+                grabbed: Grabbed::Placeable {
+                    entity: placeable,
+                    grab_local: Vec2::ZERO,
+                    release: ClickRelease::Keep,
+                },
+                pressed_at_seconds: 0.0,
+                accumulated_motion: SELECTION_DRAG_MOTION_THRESHOLD,
+                dragging: true,
+                drag_anchor_direction: anchor_dir,
+                last_cursor_direction: anchor_dir,
+                last_camera_position: Vec3::ZERO,
+                last_camera_rotation: initial_rotation,
+                was_look_dragging: false,
+            }));
+            let mut buttons = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
+            buttons.press(select);
+            buttons.clear();
+        }
+
+        // Drag right, up, left, and diagonally while the camera stays stationary.
+        for pos in [
+            Vec2::new(980.0, 500.0),
+            Vec2::new(980.0, 180.0),
+            Vec2::new(260.0, 220.0),
+            Vec2::new(1040.0, 620.0),
+        ] {
+            app.world_mut()
+                .get_mut::<Window>(window_entity)
+                .unwrap()
+                .set_cursor_position(Some(pos));
+            app.update();
+            let transform = *app.world().get::<Transform>(placeable).unwrap();
+            assert_eq!(
+                transform.rotation, initial_rotation,
+                "dragging a Placeable with a stationary camera must never rotate or tilt it (cursor {pos:?})"
+            );
+        }
+        let moved_translation = app.world().get::<Transform>(placeable).unwrap().translation;
+        assert!(
+            moved_translation.distance(initial_translation) > 1.0,
+            "the drag must still translate the Placeable across the view"
+        );
+
+        // Turning the camera while holding the Placeable turns it roll-free with the camera.
+        let turned_rotation = fly_camera_rotation(0.25 + 0.6, -0.1 + 0.2);
+        *app.world_mut().get_mut::<Transform>(camera_entity).unwrap() =
+            Transform::from_rotation(turned_rotation);
+        *app.world_mut()
+            .get_mut::<GlobalTransform>(camera_entity)
+            .unwrap() = GlobalTransform::from(Transform::from_rotation(turned_rotation));
+        app.update();
+        let after_turn = *app.world().get::<Transform>(placeable).unwrap();
+        assert!(
+            after_turn.rotation.angle_between(turned_rotation) < 1e-4,
+            "turning the camera while carrying a Placeable turns it smoothly with the camera"
+        );
+        assert!(
+            (after_turn.rotation * Vec3::X).y.abs() < 1e-5,
+            "carried Placeable stays roll-free (horizon level)"
+        );
+    }
+
+    #[test]
+    fn off_center_placeable_grab_stays_glued_and_look_drag_does_not_snap() {
+        use bevy::camera::CameraProjection;
+
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .add_message::<MouseMotion>()
+            .add_message::<MouseWheel>()
+            .add_message::<PlaceableMoved>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<spatial_viewer_ui::ControlBindings>()
+            .init_resource::<spatial_viewer_ui::ControlInputState>()
+            .init_resource::<spatial_viewer_ui::TypingFocus>()
+            .init_resource::<Assets<Image>>()
+            .init_resource::<PauseMenuState>()
+            .init_resource::<UiInputCapture>()
+            .init_resource::<crate::RightDragCursorState>()
+            .init_resource::<RenderResolutionSettings>()
+            .insert_resource(BillboardFacingSettings {
+                axis: BillboardFacingAxis::All,
+            })
+            .insert_resource(BillboardControls::new(1, 0))
+            .init_resource::<TranslateGizmo>()
+            .init_resource::<FolderHandles>()
+            .init_resource::<SelectionBox>()
+            .init_resource::<SelectionState>()
+            .insert_resource(crate::tests::test_scene())
+            .insert_resource(ImagePointIndex::new(&[]))
+            .insert_resource(ImageLoadingState::new(Vec::new(), 1 << 30, 1, 0))
+            .init_resource::<PointCloud>()
+            .insert_resource(NavigationTargets::from_positions([]))
+            .init_resource::<CatalogLoadTask>()
+            .init_resource::<FolderViewState>()
+            .init_resource::<ImageMorph>()
+            .init_resource::<BillboardTierStore>()
+            .add_systems(Update, handle_selection_and_drag);
+
+        let mut window = Window {
+            resolution: bevy::window::WindowResolution::new(1280, 720),
+            ..default()
+        };
+        window.set_cursor_position(Some(Vec2::new(640.0, 360.0)));
+        let window_entity = app.world_mut().spawn((window, PrimaryWindow)).id();
+
+        let projection = PerspectiveProjection {
+            fov: std::f32::consts::FRAC_PI_4,
+            aspect_ratio: 1280.0 / 720.0,
+            ..default()
+        };
+        let camera_component = Camera {
+            computed: bevy::camera::ComputedCameraValues {
+                target_info: Some(bevy::camera::RenderTargetInfo {
+                    physical_size: UVec2::new(1280, 720),
+                    scale_factor: 1.0,
+                }),
+                clip_from_view: projection.get_clip_from_view(),
+                ..default()
+            },
+            ..default()
+        };
+        let camera_pose = GlobalTransform::from(Transform::IDENTITY);
+        let camera_entity = app
+            .world_mut()
+            .spawn((
+                FlyCamera {
+                    yaw: 0.0,
+                    pitch: 0.0,
+                    sensitivity: 0.002,
+                    velocity: Vec3::ZERO,
+                    velocity_response: 6.5,
+                },
+                camera_component.clone(),
+                Projection::Perspective(projection),
+                Transform::IDENTITY,
+                camera_pose,
+            ))
+            .id();
+
+        // Grab near the right edge (98% of bar half-width = 1.47 of 1.5).
+        let bar_half_width = 1.5;
+        let grab_local = Vec2::new(bar_half_width * 0.98, 0.0);
+        let initial_translation = Vec3::new(0.0, -2.5, -15.0);
+        let grabbed_world_start = initial_translation + grab_local.extend(0.0);
+        let placeable = app
+            .world_mut()
+            .spawn((
+                Transform::from_translation(initial_translation),
+                GlobalTransform::from(Transform::from_translation(initial_translation)),
+                InheritedVisibility::VISIBLE,
+                Placeable {
+                    grab: Rect::from_center_size(Vec2::ZERO, Vec2::new(bar_half_width * 2.0, 0.3)),
+                    bounds: Rect::new(-5.0, -0.15, 5.0, 6.0),
+                },
+            ))
+            .id();
+
+        let select = app
+            .world()
+            .resource::<spatial_viewer_ui::ControlBindings>()
+            .chords(Action::Select)
+            .find_map(|chord| match chord.input {
+                spatial_viewer_ui::Input::Mouse(button) => Some(button),
+                _ => None,
+            })
+            .expect("a mouse button selects");
+        let start_screen = camera_component
+            .world_to_viewport(&camera_pose, grabbed_world_start)
+            .expect("start point in view");
+        let anchor_dir = grabbed_world_start.normalize();
+        app.world_mut()
+            .get_mut::<Window>(window_entity)
+            .unwrap()
+            .set_cursor_position(Some(start_screen));
+        {
+            let mut selection = app.world_mut().resource_mut::<SelectionState>();
+            selection.placeables.insert(placeable);
+            selection.press = Some(PressState::new(PressKind::Item {
+                grabbed: Grabbed::Placeable {
+                    entity: placeable,
+                    grab_local,
+                    release: ClickRelease::Keep,
+                },
+                pressed_at_seconds: 0.0,
+                accumulated_motion: SELECTION_DRAG_MOTION_THRESHOLD,
+                dragging: true,
+                drag_anchor_direction: anchor_dir,
+                last_cursor_direction: anchor_dir,
+                last_camera_position: Vec3::ZERO,
+                last_camera_rotation: Quat::IDENTITY,
+                was_look_dragging: false,
+            }));
+            let mut buttons = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
+            buttons.press(select);
+            buttons.clear();
+        }
+
+        // Sweep across the screen (~20+ degrees horizontally and diagonally).
+        let target_cursor = Vec2::new(220.0, 200.0);
+        app.world_mut()
+            .get_mut::<Window>(window_entity)
+            .unwrap()
+            .set_cursor_position(Some(target_cursor));
+        app.update();
+
+        let after_sweep = *app.world().get::<Transform>(placeable).unwrap();
+        assert_eq!(
+            after_sweep.rotation,
+            Quat::IDENTITY,
+            "off-center bar sweep keeps orientation steady"
+        );
+        let moved_grab_world =
+            after_sweep.translation + after_sweep.rotation * grab_local.extend(0.0);
+        let expected_ray = camera_component
+            .viewport_to_world(&camera_pose, target_cursor)
+            .unwrap();
+        assert!(
+            moved_grab_world.normalize().dot(*expected_ray.direction) > 0.9999,
+            "off-center grabbed bar point must stay glued on the cursor ray (no slip)"
+        );
+
+        // Engage right-drag camera look (which warps cursor to screen center)
+        // while still holding left-click drag: must NOT snap placeable to center!
+        app.world_mut()
+            .resource_mut::<crate::RightDragCursorState>()
+            .set_look_dragging_for_test(true);
+        app.world_mut()
+            .get_mut::<Window>(window_entity)
+            .unwrap()
+            .set_cursor_position(Some(Vec2::new(640.0, 360.0)));
+        app.update();
+
+        let after_look_start = *app.world().get::<Transform>(placeable).unwrap();
+        assert_eq!(
+            after_look_start.translation, after_sweep.translation,
+            "warping cursor to center on look-drag entry must not snap carried Placeable"
+        );
+
+        // Turn camera during look-drag: carried Placeable rotates cleanly with camera view.
+        let turned_rot = fly_camera_rotation(0.4, 0.0);
+        *app.world_mut().get_mut::<Transform>(camera_entity).unwrap() =
+            Transform::from_rotation(turned_rot);
+        *app.world_mut()
+            .get_mut::<GlobalTransform>(camera_entity)
+            .unwrap() = GlobalTransform::from(Transform::from_rotation(turned_rot));
+        app.update();
+
+        let after_look_turn = *app.world().get::<Transform>(placeable).unwrap();
+        let expected_carried = turned_rot * after_sweep.translation;
+        assert!(
+            after_look_turn.translation.distance(expected_carried) < 1e-3,
+            "turning camera during look-drag carries Placeable without snapping to center"
+        );
+
+        // Exit look-drag while restoring cursor to the grabbed bar point (as
+        // `manage_right_drag_cursor` does while a selection drag is active):
+        // re-anchors cleanly with zero jump, and the next left-drag frame tracks
+        // the grabbed bar point 1:1 with no detachment!
+        let post_turn_grab_world =
+            after_look_turn.translation + after_look_turn.rotation * grab_local.extend(0.0);
+        let post_turn_camera_pose = GlobalTransform::from(Transform::from_rotation(turned_rot));
+        let restored_cursor = camera_component
+            .world_to_viewport(&post_turn_camera_pose, post_turn_grab_world)
+            .expect("grabbed point stays at anchor screen pixel");
+        assert!(
+            restored_cursor.distance(target_cursor) < 1.0,
+            "the grabbed bar point projects back to the pre-look cursor anchor ({restored_cursor:?} vs {target_cursor:?})"
+        );
+        app.world_mut()
+            .resource_mut::<crate::RightDragCursorState>()
+            .set_look_dragging_for_test(false);
+        app.world_mut()
+            .get_mut::<Window>(window_entity)
+            .unwrap()
+            .set_cursor_position(Some(restored_cursor));
+        app.update();
+        let after_look_exit = *app.world().get::<Transform>(placeable).unwrap();
+        assert_eq!(
+            after_look_exit.translation, after_look_turn.translation,
+            "exiting look-drag must re-anchor cursor without jumping the carried Placeable"
+        );
+
+        // Next left-drag frame after look-drag ends: grabbed bar point tracks the new cursor ray 1:1.
+        let next_cursor = restored_cursor + Vec2::new(140.0, -60.0);
+        app.world_mut()
+            .get_mut::<Window>(window_entity)
+            .unwrap()
+            .set_cursor_position(Some(next_cursor));
+        app.update();
+        let after_resumed_drag = *app.world().get::<Transform>(placeable).unwrap();
+        let resumed_grab_world =
+            after_resumed_drag.translation + after_resumed_drag.rotation * grab_local.extend(0.0);
+        let resumed_ray = camera_component
+            .viewport_to_world(&post_turn_camera_pose, next_cursor)
+            .unwrap();
+        assert!(
+            resumed_grab_world.normalize().dot(*resumed_ray.direction) > 0.9999,
+            "left-drag after releasing look-drag must track the grabbed bar point 1:1"
+        );
+
+        // Carrying a sideways Placeable (yaw differs by 90° from camera) while
+        // pitching the camera turns it around the camera's right axis and keeps
+        // it roll-free rather than pitching around the Placeable's own X axis.
+        let sideways_rot = fly_camera_rotation(0.4 + std::f32::consts::FRAC_PI_2, 0.0);
+        app.world_mut()
+            .get_mut::<Transform>(placeable)
+            .unwrap()
+            .rotation = sideways_rot;
+        app.world_mut()
+            .resource_mut::<crate::RightDragCursorState>()
+            .set_look_dragging_for_test(true);
+        let pitched_cam = fly_camera_rotation(0.4, 0.35);
+        *app.world_mut().get_mut::<Transform>(camera_entity).unwrap() =
+            Transform::from_rotation(pitched_cam);
+        *app.world_mut()
+            .get_mut::<GlobalTransform>(camera_entity)
+            .unwrap() = GlobalTransform::from(Transform::from_rotation(pitched_cam));
+        app.update();
+        let after_sideways_pitch = *app.world().get::<Transform>(placeable).unwrap();
+        let expected_turn = pitched_cam * turned_rot.inverse();
+        let (exp_yaw, exp_pitch) =
+            yaw_pitch_from_rotation((expected_turn * sideways_rot).normalize());
+        let expected_sideways = fly_camera_rotation(exp_yaw, exp_pitch);
+        assert!(
+            after_sideways_pitch.rotation.angle_between(expected_sideways) < 1e-4,
+            "sideways carried Placeable must follow world-space camera_turn rather than local Euler pitch"
+        );
+        assert!(
+            (after_sideways_pitch.rotation * Vec3::X).y.abs() < 1e-5,
+            "sideways carried Placeable stays roll-free"
+        );
     }
 }

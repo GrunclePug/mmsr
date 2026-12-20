@@ -486,11 +486,19 @@ pub(crate) const PRESENTATION_RENDER_LAYER: usize = 2;
 /// touches the cursor.
 #[derive(Resource, Default)]
 pub(crate) struct RightDragCursorState {
-    /// Cursor position (logical pixels) when the right button went down in
-    /// the world; `None` while the button is up or the press began over UI.
+    /// Cursor position (logical pixels) when the right button went down while
+    /// the scene was live; `None` while the button is up or a fullscreen modal
+    /// (`menu_open`) was open.
     anchor: Option<Vec2>,
-    /// Raw motion accumulated since the press, before the drag threshold.
+    /// Raw motion magnitude accumulated since the press, before the drag threshold.
     accumulated_motion: f32,
+    /// Raw motion vector buffered while below the drag threshold, flushed as
+    /// soon as the gesture classifies as a look-drag so no motion is lost and
+    /// sub-threshold plain clicks never nudge the camera.
+    pending_delta: Vec2,
+    /// Camera-look pointer delta classified for this frame (including a fast
+    /// flick that crosses the threshold on the release frame).
+    look_delta: Vec2,
     /// The threshold was crossed: the cursor is hidden and pinned to the
     /// center of the view, under the look crosshair, until release.
     dragging: bool,
@@ -501,6 +509,16 @@ impl RightDragCursorState {
     /// center of the view while the scene sweeps under it.
     pub(crate) fn look_dragging(&self) -> bool {
         self.dragging
+    }
+
+    /// Classified camera-look motion delta for this frame.
+    pub(crate) fn look_delta(&self) -> Vec2 {
+        self.look_delta
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_look_dragging_for_test(&mut self, dragging: bool) {
+        self.dragging = dragging;
     }
 }
 
@@ -533,7 +551,6 @@ type FlyCameraTransformQuery<'w, 's> =
 struct FlyCameraInput<'w, 's> {
     time: Res<'w, Time>,
     controls: ControlInput<'w>,
-    mouse_motion: MessageReader<'w, 's, MouseMotion>,
     mouse_wheel: MessageReader<'w, 's, MouseWheel>,
 }
 
@@ -983,6 +1000,13 @@ fn main() -> Result<()> {
         .add_systems(PostUpdate, (disable_camera_msaa, sync_billboard_mip_bias))
         // Between the menu reading this frame's presses and redrawing, so a
         // command's effect shows the frame it is picked.
+        .configure_sets(
+            Update,
+            (
+                ContextMenuSystems::Input.after(show_look_crosshair),
+                spatial_viewer_ui::PluginUiInputSystems.after(manage_right_drag_cursor),
+            ),
+        )
         .add_systems(
             Update,
             billboard_menu_systems()
@@ -1026,7 +1050,9 @@ fn main() -> Result<()> {
         // actions that toggle are current for the whole frame.
         .add_systems(
             PreUpdate,
-            update_control_input_state.after(bevy::input::InputSystems),
+            update_control_input_state
+                .after(bevy::input::InputSystems)
+                .after(update_ui_input_capture),
         )
         .init_resource::<performance::FrameStageProbe>()
         // Clears the previous frame's stamps before recording this one, so
@@ -3017,8 +3043,7 @@ fn fly_camera_controls(
         return;
     };
 
-    if pause_menu.paused {
-        input.mouse_motion.clear();
+    if spatial_viewer_ui::pause_menu_captures_input(Some(&pause_menu), Some(&ui_capture)) {
         input.mouse_wheel.clear();
         camera.velocity = Vec3::ZERO;
         return;
@@ -3035,22 +3060,16 @@ fn fly_camera_controls(
         }
     }
 
-    // Only a right press that began in the world looks around; one that
-    // began over UI or an open menu belongs to them.
-    if input.controls.pressed(Action::Look) && right_drag.anchor.is_some() {
-        let mut rotated = false;
-        for motion in input.mouse_motion.read() {
-            camera.yaw -= motion.delta.x * camera.sensitivity;
-            camera.pitch -= motion.delta.y * camera.sensitivity;
-            rotated = true;
-        }
+    // Camera look motion is classified by `manage_right_drag_cursor` so
+    // live-scene look (everywhere except fullscreen modals) and `WorldRightClick`
+    // share one exact gesture classification with no sub-threshold camera nudge.
+    let look_delta = right_drag.look_delta();
+    if look_delta != Vec2::ZERO {
+        camera.yaw -= look_delta.x * camera.sensitivity;
+        camera.pitch -= look_delta.y * camera.sensitivity;
         camera.pitch = camera.pitch.clamp(-MAX_CAMERA_PITCH, MAX_CAMERA_PITCH);
         transform.rotation = fly_camera_rotation(camera.yaw, camera.pitch);
-        if rotated {
-            axis_gizmo.clear_selection();
-        }
-    } else {
-        input.mouse_motion.clear();
+        axis_gizmo.clear_selection();
     }
 
     let forward = transform.rotation.mul_vec3(Vec3::NEG_Z);
@@ -3098,45 +3117,58 @@ fn fly_camera_controls(
 }
 
 /// Hides the cursor and pins it to the center of the view while the right
-/// button is dragged in the world, so hover effects follow the look
-/// crosshair, and shows it there again on release. A plain right click (no
-/// motion beyond `RIGHT_DRAG_MOTION_THRESHOLD`) leaves the cursor untouched,
-/// as does a right press that starts over UI or while a menu is open.
+/// button is dragged anywhere over the live scene (including over HUD panels,
+/// live windows, open context menus, or the 3D Discover gallery), so hover
+/// effects follow the look crosshair, and shows it there again on release. A
+/// plain right click (no motion beyond `RIGHT_DRAG_MOTION_THRESHOLD`, including
+/// release-frame motion) leaves the cursor untouched and emits
+/// [`WorldRightClick`]. Only fullscreen modal overlays (`menu_open`) suspend
+/// right-drag camera look.
 #[allow(clippy::too_many_arguments)]
 fn manage_right_drag_cursor(
     input: ControlInput,
     mut mouse_motion: MessageReader<MouseMotion>,
     ui_capture: Res<UiInputCapture>,
     pause_menu: Res<PauseMenuState>,
+    selection: Option<Res<SelectionState>>,
     mut state: ResMut<RightDragCursorState>,
     mut right_clicks: MessageWriter<WorldRightClick>,
     view_pointer: Res<live_windows::ViewPointer>,
     mut windows: Query<(&mut Window, &mut CursorOptions), With<PrimaryWindow>>,
 ) {
+    state.look_delta = Vec2::ZERO;
     let Ok((mut window, mut cursor_options)) = windows.single_mut() else {
         return;
     };
-    let menu_open = pause_menu.paused || ui_capture.menu_open || ui_capture.context_menu_open;
+    let menu_open =
+        spatial_viewer_ui::pause_menu_captures_input(Some(&pause_menu), Some(&ui_capture));
     let center = view_center(&window);
+    let (frame_motion, frame_delta) = mouse_motion
+        .read()
+        .fold((0.0_f32, Vec2::ZERO), |(len, sum), motion| {
+            (len + motion.delta.length(), sum + motion.delta)
+        });
 
-    // Over windows in the world too: the right button stays the viewer's
-    // there (a click without a drag is passed on to the window). Pressed
-    // over a window's content, the view was letting the pointer through, so
-    // its window has no cursor position of its own.
-    if input.just_pressed(Action::Look) && !menu_open && !ui_capture.pointer_over_ui {
+    // Right-drag camera look is built-in everywhere while the scene is live —
+    // over the world, HUD panels, open context menus, live windows, and the 3D
+    // Discover gallery, even while left-clicking/holding on them. A click
+    // without a drag emits `WorldRightClick` on release so surfaces open menus
+    // without capturing look.
+    if input.just_pressed(Action::Look) && !menu_open {
         state.anchor = window.cursor_position().or(view_pointer.0);
         state.accumulated_motion = 0.0;
+        state.pending_delta = Vec2::ZERO;
     }
 
     let drag_active = state.anchor.is_some() && input.pressed(Action::Look) && !menu_open;
     if drag_active {
         if !state.dragging {
-            state.accumulated_motion += mouse_motion
-                .read()
-                .map(|motion| motion.delta.length())
-                .sum::<f32>();
+            state.accumulated_motion += frame_motion;
+            state.pending_delta += frame_delta;
             if state.accumulated_motion >= RIGHT_DRAG_MOTION_THRESHOLD {
                 state.dragging = true;
+                state.look_delta = state.pending_delta;
+                state.pending_delta = Vec2::ZERO;
                 // Move to the center before flipping grab/visibility: bevy's
                 // window sync applies a cursor-position change before grab
                 // mode changes within the same frame, so `Locked` captures
@@ -3148,40 +3180,67 @@ fn manage_right_drag_cursor(
                 // window's center on Windows only.
                 cursor_options.grab_mode = CursorGrabMode::Locked;
             }
-        }
-        if state.dragging {
+        } else {
+            state.look_delta = frame_delta;
             window.set_cursor_position(Some(center));
         }
         return;
     }
 
-    mouse_motion.clear();
     if state.dragging {
         cursor_options.visible = true;
         cursor_options.grab_mode = CursorGrabMode::None;
-        // Left where the crosshair was, over what it was hovering.
-        window.set_cursor_position(Some(center));
-    } else if state.anchor.is_some() && input.just_released(Action::Look) {
-        // Released before the drag threshold: a click, not a look.
-        right_clicks.write(WorldRightClick);
+        // While carrying a selection drag, the carried item stayed at its
+        // pre-look screen position (`anchor`), so restore the cursor right
+        // back onto the grabbed handle instead of detaching it at center.
+        let restore_pos = if selection
+            .as_deref()
+            .is_some_and(SelectionState::is_dragging)
+        {
+            state.anchor.unwrap_or(center)
+        } else {
+            center
+        };
+        window.set_cursor_position(Some(restore_pos));
+    } else if !menu_open && state.anchor.is_some() && input.just_released(Action::Look) {
+        if state.accumulated_motion + frame_motion < RIGHT_DRAG_MOTION_THRESHOLD {
+            // Released before the drag threshold (including any motion arriving
+            // in the release frame): a click, not a look.
+            right_clicks.write(WorldRightClick);
+        } else {
+            // Fast flick crossed the drag threshold on the release frame:
+            // suppress `WorldRightClick` and apply the flick to camera look.
+            state.look_delta = state.pending_delta + frame_delta;
+        }
     }
-    if state.anchor.is_some() || state.accumulated_motion != 0.0 || state.dragging {
+    if state.anchor.is_some()
+        || state.accumulated_motion != 0.0
+        || state.pending_delta != Vec2::ZERO
+        || state.dragging
+    {
         state.anchor = None;
         state.accumulated_motion = 0.0;
+        state.pending_delta = Vec2::ZERO;
         state.dragging = false;
     }
 }
 
 /// The center of the window, in logical pixels.
-fn view_center(window: &Window) -> Vec2 {
+pub(crate) fn view_center(window: &Window) -> Vec2 {
     Vec2::new(window.width(), window.height()) * 0.5
 }
 
-/// Shows the look crosshair for exactly as long as the view is dragged.
+/// Shows the look crosshair for exactly as long as the view is dragged, and
+/// publishes look-drag engagement on [`UiInputCapture`] (including single-frame
+/// release flicks) so open context menus dismiss cleanly.
 fn show_look_crosshair(
     state: Res<RightDragCursorState>,
+    mut ui_capture: Option<ResMut<UiInputCapture>>,
     mut crosshair: Query<&mut Visibility, With<LookCrosshair>>,
 ) {
+    if let Some(capture) = ui_capture.as_deref_mut() {
+        capture.look_dragging = state.look_dragging() || state.look_delta() != Vec2::ZERO;
+    }
     let visibility = if state.look_dragging() {
         Visibility::Inherited
     } else {
@@ -3534,7 +3593,7 @@ fn inertial_velocity(
 fn yaw_pitch_from_rotation(rotation: Quat) -> (f32, f32) {
     let forward = rotation.mul_vec3(Vec3::NEG_Z);
     let yaw = (-forward.x).atan2(-forward.z);
-    let pitch = forward.y.asin();
+    let pitch = forward.y.clamp(-1.0, 1.0).asin();
     (yaw, pitch)
 }
 

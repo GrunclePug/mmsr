@@ -254,7 +254,8 @@ impl<C> ContextMenuPlugin<C> {
 impl<C: Clone + PartialEq + Send + Sync + 'static> Plugin for ContextMenuPlugin<C> {
     fn build(&self, app: &mut App) {
         // The pause key closes the menu, read through the bindings.
-        app.init_resource::<ContextMenu<C>>()
+        app.add_message::<crate::WorldRightClick>()
+            .init_resource::<ContextMenu<C>>()
             .insert_resource(ContextMenuPlacement::<C> {
                 mount_in_discover_world: self.mount_in_discover_world,
                 _marker: PhantomData,
@@ -341,8 +342,9 @@ enum ButtonPress<C> {
     Nothing,
 }
 
-/// Counts the open menu as a menu that owns the pointer, so world clicks
-/// and the right-drag look stand down while it is open.
+/// Counts the open menu as a menu that owns world clicks while it is open.
+/// Right-drag camera look stays active while the scene is live and dismisses
+/// the menu once the look-drag threshold is crossed.
 fn capture_pointer_for_context_menu<C: Clone + PartialEq + Send + Sync + 'static>(
     menu: Res<ContextMenu<C>>,
     mut capture: ResMut<UiInputCapture>,
@@ -355,18 +357,26 @@ type RowQuery<'w, 's, C> =
 type ButtonQuery<'w, 's, C> =
     Query<'w, 's, (&'static Interaction, &'static ContextMenuButton<C>), Changed<Interaction>>;
 
+#[allow(clippy::too_many_arguments)]
 fn handle_context_menu_input<C: Clone + PartialEq + Send + Sync + 'static>(
     mut menu: ResMut<ContextMenu<C>>,
     input: ControlInput,
+    ui_capture: Option<Res<UiInputCapture>>,
     mouse_buttons: Res<ButtonInput<MouseButton>>,
+    mut right_clicks: MessageReader<crate::WorldRightClick>,
     rows: RowQuery<C>,
     buttons: ButtonQuery<C>,
     menu_nodes: Query<&Interaction, With<ContextMenuNode<C>>>,
 ) {
+    let has_right_click = right_clicks.read().count() > 0;
     if !menu.is_open() {
         return;
     }
-    if input.just_pressed(Action::PauseMenu) {
+    if ui_capture
+        .as_deref()
+        .is_some_and(|capture| capture.look_dragging)
+        || input.just_pressed(Action::PauseMenu)
+    {
         menu.close();
         return;
     }
@@ -385,11 +395,23 @@ fn handle_context_menu_input<C: Clone + PartialEq + Send + Sync + 'static>(
             ButtonPress::Nothing => {}
         }
     }
-    // A press anywhere else dismisses the menu. It does not reach the world
-    // (the pointer capture keeps world clicks off while the menu is open),
-    // but a press on other UI still acts on that UI.
-    let pressed = mouse_buttons.get_just_pressed().next().is_some();
-    if pressed
+    // While the scene is live, ignore raw right-button presses (which belong
+    // to right-drag camera look) and dismiss on primary/middle press or a
+    // classified `WorldRightClick`. Inside a fullscreen modal (such as 2D
+    // Discover), `WorldRightClick` is suppressed so any raw button press
+    // outside the menu dismisses it.
+    let modal_open = ui_capture
+        .as_deref()
+        .is_some_and(|capture| capture.menu_open);
+    let outside_click = if modal_open {
+        mouse_buttons.get_just_pressed().next().is_some()
+    } else {
+        mouse_buttons
+            .get_just_pressed()
+            .any(|button| *button != MouseButton::Right)
+            || has_right_click
+    };
+    if outside_click
         && menu.is_open()
         && menu_nodes
             .iter()
@@ -1090,5 +1112,44 @@ mod tests {
             entity
         };
         assert_ne!(scene_root, discover_menu);
+    }
+
+    #[test]
+    fn secondary_click_outside_context_menu_dismisses_in_2d_modal_mode() {
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            bevy::input::InputPlugin,
+            ContextMenuPlugin::<Command>::default(),
+        ))
+        .init_resource::<crate::ControlBindings>()
+        .init_resource::<crate::ControlInputState>()
+        .init_resource::<crate::TypingFocus>()
+        .insert_resource(crate::UiInputCapture {
+            menu_open: true,
+            ..default()
+        });
+        let window = app
+            .world_mut()
+            .spawn((Window::default(), PrimaryWindow))
+            .id();
+
+        app.world_mut()
+            .resource_mut::<ContextMenu<Command>>()
+            .open(Vec2::new(40.0, 40.0), model("1x"));
+        app.update();
+        assert!(app.world().resource::<ContextMenu<Command>>().is_open());
+
+        app.world_mut()
+            .write_message(bevy::input::mouse::MouseButtonInput {
+                button: MouseButton::Right,
+                state: bevy::input::ButtonState::Pressed,
+                window,
+            });
+        app.update();
+        assert!(
+            !app.world().resource::<ContextMenu<Command>>().is_open(),
+            "right-clicking outside a tile context menu in 2D Discover must still dismiss it"
+        );
     }
 }

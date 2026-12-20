@@ -1253,12 +1253,20 @@ pub struct PluginUiRuntimeState {
     displayed_text_owner: Option<(String, String)>,
 }
 
+/// Update system set for sandboxed plugin HUD widget and canvas input.
+///
+/// The viewer orders this after `manage_right_drag_cursor` so classified
+/// [`crate::WorldRightClick`] messages reach plugin canvases on the same frame.
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PluginUiInputSystems;
+
 /// Registers Surface A retained plugin HUD resources and systems.
 pub struct PluginSurfacesPlugin;
 
 impl Plugin for PluginSurfacesPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<PluginUiSurfaces>()
+        app.add_message::<crate::WorldRightClick>()
+            .init_resource::<PluginUiSurfaces>()
             .init_resource::<PluginUiEvents>()
             .init_resource::<ActivePluginTextInput>()
             .init_resource::<PluginKeyboardFocus>()
@@ -1273,7 +1281,7 @@ impl Plugin for PluginSurfacesPlugin {
                     sync_plugin_hud_visibility,
                     sync_plugin_ui_surfaces,
                     position_plugin_hud_slots,
-                    handle_plugin_ui_interactions,
+                    handle_plugin_ui_interactions.in_set(PluginUiInputSystems),
                     sync_active_plugin_text_display,
                 )
                     .chain(),
@@ -1980,6 +1988,7 @@ pub fn handle_plugin_ui_interactions(
     hud: Option<Res<HudVisibility>>,
     mut capture: Option<ResMut<UiInputCapture>>,
     pointer: UiPointerInput,
+    mut right_clicks: MessageReader<crate::WorldRightClick>,
     mut wheel: MessageReader<MouseWheel>,
     mut surfaces: ResMut<PluginUiSurfaces>,
     mut events: ResMut<PluginUiEvents>,
@@ -1989,6 +1998,8 @@ pub fn handle_plugin_ui_interactions(
     mut keyboard_focus: Option<ResMut<PluginKeyboardFocus>>,
     mut widgets: PluginWidgetQueries,
 ) {
+    let has_right_click = right_clicks.read().count() > 0
+        && !capture.as_deref().is_some_and(|cap| cap.context_menu_open);
     let wheel_delta: f32 = wheel
         .read()
         .map(|ev| match ev.unit {
@@ -2005,9 +2016,7 @@ pub fn handle_plugin_ui_interactions(
     }
 
     let left_just_pressed = pointer.primary_just_pressed();
-    let right_just_pressed = pointer.secondary_just_pressed();
     let left_just_released = pointer.primary_just_released();
-    let right_just_released = pointer.secondary_just_released();
 
     // Report pointer ownership across panels, canvases, and every child interactive widget.
     // Preserve 3D plugin surface pointer capture set during `PreUpdate`
@@ -2021,15 +2030,16 @@ pub fn handle_plugin_ui_interactions(
         cap.pointer_over_plugin_surface |= over_plugin_surface;
     }
 
-    // Any primary or secondary press outside plugin surfaces (2D HUD or 3D
-    // primitives) releases plugin keyboard focus so world movement and
-    // shortcuts resume cleanly.
+    // Any primary press or classified secondary click outside plugin surfaces
+    // (2D HUD or 3D primitives) releases plugin keyboard focus so world
+    // movement and shortcuts resume cleanly. Raw right-button presses belong
+    // to right-drag camera look and never capture or blur on press.
     let over_any_plugin_surface = over_plugin_surface
         || capture
             .as_deref()
             .is_some_and(|cap| cap.pointer_over_plugin_surface);
     let mut blurred_this_frame: HashSet<String> = HashSet::new();
-    if (left_just_pressed || right_just_pressed) && !over_any_plugin_surface {
+    if (left_just_pressed || has_right_click) && !over_any_plugin_surface {
         if let Some(focus) = keyboard_focus.as_deref_mut() {
             if let Some(prev) = focus.holder.take() {
                 if blurred_this_frame.insert(prev.clone()) {
@@ -2314,57 +2324,68 @@ pub fn handle_plugin_ui_interactions(
                     });
                 }
 
-                for (pressed, button) in [
+                // Secondary clicks arrive on release via `WorldRightClick` only
+                // when the right-button gesture stayed below the camera-look
+                // drag threshold, matching 3D plugin primitives and live windows.
+                for (triggered, button) in [
                     (left_just_pressed, PluginPointerButton::Primary),
-                    (right_just_pressed, PluginPointerButton::Secondary),
+                    (has_right_click, PluginPointerButton::Secondary),
                 ] {
-                    if pressed {
+                    if !triggered {
+                        continue;
+                    }
+                    if button == PluginPointerButton::Primary {
                         runtime.active_canvas_presses.insert(
                             (canvas.module_key.clone(), canvas.surface_id, button),
                             canvas.node_id.clone(),
                         );
-                        end_active_plugin_text_for_non_text_press(
-                            active_text.as_deref_mut(),
-                            text_entry.as_deref_mut(),
-                            &mut runtime,
-                            keyboard_focus.as_deref_mut(),
-                            &mut blurred_this_frame,
-                            &mut events,
-                        );
-                        switch_keyboard_focus(
-                            keyboard_focus.as_deref_mut(),
-                            &mut blurred_this_frame,
-                            &mut events,
-                            &canvas.module_key,
-                            &canvas.node_id,
-                        );
-                        events.push(PluginUiEvent::CanvasPointerDown {
-                            module_key: canvas.module_key.clone(),
-                            node_id: canvas.node_id.clone(),
-                            surface_id: canvas.surface_id,
-                            uv: pos,
-                            button,
-                        });
                     }
-                }
-
-                for (released, button) in [
-                    (left_just_released, PluginPointerButton::Primary),
-                    (right_just_released, PluginPointerButton::Secondary),
-                ] {
-                    if released {
-                        let press_key = (canvas.module_key.clone(), canvas.surface_id, button);
-                        let paired_click =
-                            runtime.active_canvas_presses.remove(&press_key).is_some();
+                    end_active_plugin_text_for_non_text_press(
+                        active_text.as_deref_mut(),
+                        text_entry.as_deref_mut(),
+                        &mut runtime,
+                        keyboard_focus.as_deref_mut(),
+                        &mut blurred_this_frame,
+                        &mut events,
+                    );
+                    switch_keyboard_focus(
+                        keyboard_focus.as_deref_mut(),
+                        &mut blurred_this_frame,
+                        &mut events,
+                        &canvas.module_key,
+                        &canvas.node_id,
+                    );
+                    events.push(PluginUiEvent::CanvasPointerDown {
+                        module_key: canvas.module_key.clone(),
+                        node_id: canvas.node_id.clone(),
+                        surface_id: canvas.surface_id,
+                        uv: pos,
+                        button,
+                    });
+                    if button == PluginPointerButton::Secondary {
                         events.push(PluginUiEvent::CanvasPointerUp {
                             module_key: canvas.module_key.clone(),
                             node_id: canvas.node_id.clone(),
                             surface_id: canvas.surface_id,
                             uv: pos,
                             button,
-                            paired_click,
+                            paired_click: true,
                         });
                     }
+                }
+
+                if left_just_released {
+                    let button = PluginPointerButton::Primary;
+                    let press_key = (canvas.module_key.clone(), canvas.surface_id, button);
+                    let paired_click = runtime.active_canvas_presses.remove(&press_key).is_some();
+                    events.push(PluginUiEvent::CanvasPointerUp {
+                        module_key: canvas.module_key.clone(),
+                        node_id: canvas.node_id.clone(),
+                        surface_id: canvas.surface_id,
+                        uv: pos,
+                        button,
+                        paired_click,
+                    });
                 }
 
                 if wheel_delta.abs() > f32::EPSILON {
@@ -2396,29 +2417,25 @@ pub fn handle_plugin_ui_interactions(
         });
     }
 
-    // Clear any remaining active canvas presses whose button was released off-surface.
-    for (released, button) in [
-        (left_just_released, PluginPointerButton::Primary),
-        (right_just_released, PluginPointerButton::Secondary),
-    ] {
-        if released {
-            let released_off_surface: Vec<((String, u32, PluginPointerButton), String)> = runtime
-                .active_canvas_presses
-                .iter()
-                .filter(|((_, _, b), _)| *b == button)
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect();
-            for (press_key, node_id) in released_off_surface {
-                runtime.active_canvas_presses.remove(&press_key);
-                events.push(PluginUiEvent::CanvasPointerUp {
-                    module_key: press_key.0,
-                    node_id,
-                    surface_id: press_key.1,
-                    uv: Vec2::ZERO,
-                    button: press_key.2,
-                    paired_click: false,
-                });
-            }
+    // Clear any remaining active primary canvas presses released off-surface.
+    if left_just_released {
+        let button = PluginPointerButton::Primary;
+        let released_off_surface: Vec<((String, u32, PluginPointerButton), String)> = runtime
+            .active_canvas_presses
+            .iter()
+            .filter(|((_, _, b), _)| *b == button)
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for (press_key, node_id) in released_off_surface {
+            runtime.active_canvas_presses.remove(&press_key);
+            events.push(PluginUiEvent::CanvasPointerUp {
+                module_key: press_key.0,
+                node_id,
+                surface_id: press_key.1,
+                uv: Vec2::ZERO,
+                button: press_key.2,
+                paired_click: false,
+            });
         }
     }
 }
@@ -5409,6 +5426,79 @@ mod tests {
         assert_eq!(
             app.world().get::<BackgroundColor>(div_ent).unwrap().0,
             expected_divider_bg
+        );
+    }
+
+    #[test]
+    fn interactive_canvas_uses_world_right_click_not_raw_secondary_press() {
+        let mut app = test_app();
+        let images = Assets::<Image>::default();
+        let spec = all_14_widgets_spec(images.reserve_handle());
+        let module_key = spec.module_key.clone();
+        app.world_mut()
+            .resource_mut::<PluginUiSurfaces>()
+            .upsert_panel(spec);
+        app.update();
+
+        let canvas_ent = app.world().resource::<PluginUiRuntimeState>().panels[&module_key].nodes
+            ["canvas-1"]
+            .root;
+        *app.world_mut().get_mut::<Interaction>(canvas_ent).unwrap() = Interaction::Hovered;
+        app.world_mut()
+            .entity_mut(canvas_ent)
+            .insert(RelativeCursorPosition {
+                cursor_over: true,
+                normalized: Some(Vec2::ZERO),
+            });
+
+        // Raw secondary button press+release (as happens during a right-drag look)
+        // must not emit secondary canvas clicks.
+        {
+            let mut mouse = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
+            mouse.press(MouseButton::Right);
+        }
+        app.update();
+        {
+            let mut mouse = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
+            mouse.clear_just_pressed(MouseButton::Right);
+            mouse.release(MouseButton::Right);
+        }
+        app.update();
+        let events = app.world_mut().resource_mut::<PluginUiEvents>().drain();
+        assert!(
+            !events.iter().any(|ev| matches!(
+                ev,
+                PluginUiEvent::CanvasPointerDown {
+                    button: PluginPointerButton::Secondary,
+                    ..
+                } | PluginUiEvent::CanvasPointerUp {
+                    button: PluginPointerButton::Secondary,
+                    ..
+                }
+            )),
+            "raw right button press/release must not reach plugin canvas: {events:?}"
+        );
+
+        // Classified `WorldRightClick` delivers a paired secondary click.
+        app.world_mut().write_message(crate::WorldRightClick);
+        app.update();
+        let events = app.world_mut().resource_mut::<PluginUiEvents>().drain();
+        assert!(
+            events.iter().any(|ev| matches!(
+                ev,
+                PluginUiEvent::CanvasPointerDown {
+                    button: PluginPointerButton::Secondary,
+                    ..
+                }
+            )) && events.iter().any(|ev| matches!(
+                ev,
+                PluginUiEvent::CanvasPointerUp {
+                    button: PluginPointerButton::Secondary,
+                    paired_click: true,
+                    ..
+                }
+            )),
+            "WorldRightClick must deliver paired secondary click to hovered canvas: {events:?}"
         );
     }
 }

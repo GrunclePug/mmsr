@@ -17,8 +17,9 @@ use spatial_viewer_ui::{ViewerNotices, WindowPicker, WindowPickerEntry, WindowPl
 
 use super::input::PointerRay;
 use super::{
-    spawn_live_window, window_geometry, LiveScreen, LiveScreenPanel, LiveWindow, LiveWindowAssets,
-    WindowGeometry, IN_VIEW_FRAMES_PER_SECOND, OUTLINE_DEPTH, WINDOW_PIXEL_WORLD_SIZE,
+    spawn_live_window, window_geometry, FramedSurfaceGeometry, LiveScreen, LiveScreenPanel,
+    LiveWindow, LiveWindowAssets, IN_VIEW_FRAMES_PER_SECOND, OUTLINE_DEPTH,
+    WINDOW_PIXEL_WORLD_SIZE,
 };
 use crate::manual_spacing::{PlaceableMoved, SelectionState};
 use crate::video_controls::ray_rect_hit;
@@ -409,7 +410,7 @@ fn format_session_status(info: Option<&EmbeddedSessionInfo>) -> String {
 pub(super) fn dock(
     window: Entity,
     slot: Option<usize>,
-    geometry: &WindowGeometry,
+    geometry: &FramedSurfaceGeometry,
     view: &ViewGeometry,
     screens: &mut Query<&mut LiveScreen>,
     commands: &mut Commands,
@@ -565,7 +566,7 @@ pub(super) struct ScreenLayout {
     pub(super) panel_size: Vec2,
 }
 
-pub(super) fn screen_layout(windows: &[WindowGeometry]) -> ScreenLayout {
+pub(super) fn screen_layout(windows: &[FramedSurfaceGeometry]) -> ScreenLayout {
     let gap = SCREEN_GAP_PIXELS * WINDOW_PIXEL_WORLD_SIZE;
     let margin = SCREEN_MARGIN_PIXELS * WINDOW_PIXEL_WORLD_SIZE;
     if windows.is_empty() {
@@ -625,7 +626,7 @@ pub(super) fn layout_live_screens(
             commands.entity(screen_entity).despawn();
             continue;
         }
-        let (members, geometries): (Vec<Entity>, Vec<WindowGeometry>) = screen
+        let (members, geometries): (Vec<Entity>, Vec<FramedSurfaceGeometry>) = screen
             .members
             .iter()
             .filter_map(|member| {
@@ -666,7 +667,7 @@ mod tests {
             panic!("two windows were laid out");
         };
         // Tops level.
-        let top = |origin: Vec2, geometry: WindowGeometry| {
+        let top = |origin: Vec2, geometry: FramedSurfaceGeometry| {
             origin.y + geometry.content_center().y + geometry.content.y * 0.5
         };
         assert!((top(first, tall) - top(second, short)).abs() < 1e-5);

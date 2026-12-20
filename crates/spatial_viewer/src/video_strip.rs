@@ -313,7 +313,7 @@ pub(crate) fn handle_video_strip_input(
     mut playback: VideoPlaybackControl,
     mut morph: ResMut<ImageMorph>,
 ) {
-    if pause_menu.paused {
+    if spatial_viewer_ui::pause_menu_captures_input(Some(&pause_menu), Some(&ui_capture)) {
         return;
     }
     let Ok(window) = window_query.single() else {
