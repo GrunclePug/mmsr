@@ -298,6 +298,18 @@ mod accept {
         token: &str,
         deadline: Instant,
     ) -> Result<TcpStream> {
+        accept_with(
+            || listener.accept().map(|(socket, _)| socket),
+            token,
+            deadline,
+        )
+    }
+
+    fn accept_with(
+        mut next: impl FnMut() -> io::Result<TcpStream>,
+        token: &str,
+        deadline: Instant,
+    ) -> Result<TcpStream> {
         let mut pending: Vec<Pending> = Vec::new();
         // Kept only to explain a timeout.
         let mut accept_error = None;
@@ -305,8 +317,8 @@ mod accept {
         while Instant::now() < deadline {
             let mut progressed = false;
             for _ in 0..ACCEPTS_PER_ROUND {
-                match listener.accept() {
-                    Ok((socket, _)) => {
+                match next() {
+                    Ok(socket) => {
                         progressed = true;
                         // Windows gives an accepted socket the listener's
                         // non-blocking mode; Linux, where the tests run,
@@ -319,9 +331,23 @@ mod accept {
                         }
                     }
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                    // A stranger can cause any of these: a connection reset
-                    // before it is accepted, or a flood running the host out
-                    // of sockets. None is a reason to give up on the plugin.
+                    // A stranger resetting before accept already popped that
+                    // entry from the listen queue; keep draining this round
+                    // instead of sleeping 10 ms per reset.
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::ConnectionReset
+                                | io::ErrorKind::ConnectionAborted
+                                | io::ErrorKind::Interrupted
+                        ) =>
+                    {
+                        accept_error = Some(error);
+                        progressed = true;
+                    }
+                    // Resource exhaustion (such as running out of sockets) or
+                    // another listener error: record it and yield before
+                    // retrying instead of giving up on the plugin or spinning.
                     Err(error) => {
                         accept_error = Some(error);
                         break;
@@ -470,6 +496,81 @@ mod accept {
             // The largest authentication still waits for its payload.
             let most = (super::super::AUTH_FRAME_BYTES as u32).to_be_bytes();
             assert_eq!(heard(&[most[0], most[1], most[2], most[3], 0]), Heard::Part);
+        }
+
+        #[test]
+        fn pre_accept_resets_do_not_throttle_accepting_the_plugin() {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let auth = spatial_plugin_protocol::RpcNotification::new(
+                "plugin.auth",
+                serde_json::json!({ "token": "secret" }),
+            );
+            let mut frame = Vec::new();
+            spatial_plugin_protocol::write_json_rpc(
+                &mut frame,
+                &spatial_plugin_protocol::RpcMessage::Notification(auth),
+            )
+            .unwrap();
+            let mut plugin = TcpStream::connect(address).unwrap();
+            plugin
+                .write_all(&[frame.as_slice(), b"late"].concat())
+                .unwrap();
+            let (accepted_plugin, _) = listener.accept().unwrap();
+            let mut plugin_socket = Some(accepted_plugin);
+
+            // Two hundred pre-accept resets/aborts ahead of the plugin. If
+            // each error caused a 10 ms yield, draining them would take at
+            // least 2 s and miss the 500 ms deadline.
+            let mut remaining_resets = 200usize;
+            let deadline = Instant::now() + Duration::from_millis(500);
+            let mut socket = accept_with(
+                || {
+                    if remaining_resets > 0 {
+                        remaining_resets -= 1;
+                        let kind = if remaining_resets % 2 == 0 {
+                            io::ErrorKind::ConnectionReset
+                        } else {
+                            io::ErrorKind::ConnectionAborted
+                        };
+                        return Err(io::Error::from(kind));
+                    }
+                    match plugin_socket.take() {
+                        Some(socket) => Ok(socket),
+                        None => Err(io::Error::from(io::ErrorKind::WouldBlock)),
+                    }
+                },
+                "secret",
+                deadline,
+            )
+            .unwrap();
+            let mut bytes = [0; 4];
+            socket.read_exact(&mut bytes).unwrap();
+            assert_eq!(&bytes, b"late");
+            drop(plugin);
+        }
+
+        #[test]
+        fn a_persistent_accept_error_yields_and_surfaces_on_timeout() {
+            let mut attempts = 0usize;
+            let deadline = Instant::now() + Duration::from_millis(100);
+            let error = accept_with(
+                || {
+                    attempts += 1;
+                    Err(io::Error::other("simulated fd exhaustion"))
+                },
+                "secret",
+                deadline,
+            )
+            .unwrap_err();
+            // Yields ~10 ms between retries instead of busy-spinning.
+            assert!(attempts < 40, "expected yielding, got {attempts} attempts");
+            let chain = format!("{error:#}");
+            assert!(
+                chain.contains("Plugin connection timed out")
+                    && chain.contains("simulated fd exhaustion"),
+                "{chain}"
+            );
         }
     }
 }
