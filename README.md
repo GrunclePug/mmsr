@@ -36,8 +36,8 @@ that changed.
   it with a panorama, or float the pictures on a lake with moving reflections,
   shadows, collisions and interactive tools.
 - **URL catalogs.** Besides folders, a catalog can take web pages: the server
-  downloads their images and, through yt-dlp, their videos and streams, and
-  lays them out as folders by page.
+  groups media by page, fetches original images with gallery-dl on
+  supported sites, and uses yt-dlp for videos and streams.
 - **Built-in benchmarking.** Records frame times, decode pipeline counters and
   GPU pass timings for the catalog you have open, on your hardware.
 
@@ -48,8 +48,10 @@ that changed.
   [docs/design.md](docs/design.md) for why not DX12.
 - [FFmpeg](https://ffmpeg.org/) (`ffmpeg` and `ffprobe` on `PATH`), for video
   only. Images work without it.
-- For URL catalogs only: [yt-dlp](https://github.com/yt-dlp/yt-dlp) on
-  `PATH`, and Chrome or Edge for pages that load more as they scroll.
+- For URL catalogs, put [yt-dlp](https://github.com/yt-dlp/yt-dlp) on
+  `PATH` for video and browser cookies. Optionally install
+  [gallery-dl](https://github.com/mikf/gallery-dl) for image galleries.
+  Pages that load more as they scroll need Chrome or Edge.
 - Linux builds need `pkg-config`, libclang, and the PipeWire development
   headers. [Live window capture](docs/live_windows.md#platform-support)
   also needs a running PipeWire session and a compatible compositor.
@@ -140,10 +142,15 @@ source keeps its own options.
 - **Video quality** caps the resolution yt-dlp picks for streaming and for
   saving, from 360p to 2160p or the best available; 720p by default. A video
   offered only above the cap comes in its smallest format.
+- On supported sites, gallery-dl fetches original images. If the tool
+  is missing, the server warns once and uses images from the page.
+  Both gallery-dl and yt-dlp keep download archives so later fetches skip
+  files already on disk. Set their executable paths in the
+  `builtin:url-catalog` settings.
 - **Pages load more when scrolled** opens each page in a headless browser and
   scrolls it until it stops growing, for infinite feeds.
 
-Pages and videos load with your browser's cookies, so sites you are signed in
+Web URL imports use your browser's cookies, so sites you are signed in
 to show what they show you. The default is the
 [Zen browser](https://zen-browser.app/), a Firefox fork; configure the browser
 name in `builtin:url-catalog` settings for Firefox or any browser yt-dlp's
@@ -177,6 +184,22 @@ folds into a single folder, so the trail stays at hand without crowding the
 new page. Opening a folded page again unfolds it.
 
 Always use `--release`. Debug builds are unoptimized and run far slower.
+
+### Discover
+
+Open **Discover** to review media on a billboard in the scene. In **Pools &
+Search**, choose **Add pool**, enter a public URL, and choose images, direct
+videos, or both under **Crawler**. Discover reads pages anonymously. Browser
+cookies and external downloaders apply only to Web URL imports.
+
+**Image short side** and **Video short side** apply to all pools in a search
+and filter the Review grid. Set a minimum to zero to disable it. The minimum
+megapixel setting applies only to images.
+
+In **Review**, drag **Tiles** to resize the grid. Hover over a tile for file
+details, expand it into the scene, or double-click to bring it in front of
+the camera. Minimize returns the card to the gallery. Video cards show a
+poster frame. Use **Open in default app** to play the original.
 
 ## Controls
 

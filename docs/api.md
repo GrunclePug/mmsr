@@ -83,7 +83,9 @@ session ID and cursor as `after`, or pass `item_key` to fetch one record.
 
 **URL catalogs.** The bundled URL Catalog plugin ingests web pages through
 `sources`. The legacy `url_catalogs` array describes the same kind of source.
-Every field but `url` may be left out:
+The plugin uses gallery-dl for supported image galleries and yt-dlp for
+video. Both tools keep download archives. The built-in page reader handles
+other images. Every field except `url` is optional.
 
 ```json
 {"url": "https://example.com/gallery/page/*", "search_depth": 1,
@@ -110,6 +112,17 @@ heartbeats (`{"kind": "heartbeat"}`) while it has nothing new to send. It may
 also send `{"kind": "progress", "message": "..."}` to say what it is doing
 before anything can show; the viewer puts the message in the catalog screen's
 status line.
+
+**Discover.** A `POST /discovery/preview` request can include
+`"short_sides": {"image": 1024, "video": 480}`. These minimums apply to
+the shorter dimension in pixels for every selected pool, including catalog
+sources. Each value accepts 0 through 16384. Zero disables that minimum.
+Omit the pair to use the pool settings. Pass the resulting `preview_id` to
+`POST /discovery/jobs` to run the same search.
+
+Items returned by `GET /discovery/review` include `media_type` with the
+value `image` or `video`. Older review records default to `image`. A video
+thumbnail shows a poster frame, and the original retains its video format.
 
 **Web media.** A point a URL catalog fetched carries
 `"web": {"source_url": "...", "streamed": false, "links_to": null}`. The
