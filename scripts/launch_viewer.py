@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import http.client
 import json
+import math
 import os
 import re
 import shutil
@@ -16,7 +18,7 @@ import sys
 import threading
 import time
 import tomllib
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -400,7 +402,9 @@ def _run_git(
         cwd=workspace_root,
         env=env,
         capture_output=True,
-        text=True,
+        encoding="utf-8",
+        # rev-parse supplies filesystem paths used for locks and operation markers.
+        errors="surrogateescape" if args[0] == "rev-parse" else "replace",
         check=False,
         timeout=GIT_COMMAND_TIMEOUT_SECONDS,
     )
@@ -410,8 +414,91 @@ def _is_clean_branch_checkout(workspace_root: Path, branch: str, *, git_bin: str
     head_ref = _run_git(workspace_root, ("symbolic-ref", "--quiet", "HEAD"), git_bin=git_bin)
     if head_ref.returncode != 0 or head_ref.stdout.strip() != f"refs/heads/{branch}":
         return False
-    status = _run_git(workspace_root, ("status", "--porcelain"), git_bin=git_bin)
-    return status.returncode == 0 and not status.stdout.strip()
+    status = _run_git(workspace_root, ("status", "--porcelain", "--untracked-files=normal"), git_bin=git_bin)
+    if status.returncode != 0 or status.stdout.strip():
+        return False
+    # A conflict resolved with "ours" can leave an unchanged index while
+    # Git is still waiting for the user to continue an operation.
+    metadata = _run_git(workspace_root, ("rev-parse", "--absolute-git-dir"), git_bin=git_bin)
+    directory = Path(metadata.stdout.rstrip("\r\n"))
+    pending = ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "sequencer", "rebase-apply", "rebase-merge")
+    return (
+        metadata.returncode == 0
+        and directory.is_absolute()
+        and not any((directory / name).exists() for name in pending)
+    )
+
+
+@contextlib.contextmanager
+def _recast_launch_lock(workspace_root: Path, git_bin: str | None) -> Iterator[bool]:
+    """Serialize host setup across worktrees before Recast takes its own session lock."""
+    directory = viewer_manifest_dir(workspace_root) / "target"
+    if git_bin:
+        common = _run_git(workspace_root, ("rev-parse", "--path-format=absolute", "--git-common-dir"), git_bin=git_bin)
+        if common.returncode == 0:
+            directory = Path(common.stdout.strip())
+    directory.mkdir(exist_ok=True)
+    # Leave the inode in place. Closing the handle also releases it on a crash.
+    with (directory / "viewer-recast.lock").open("a+b") as lock:
+        try:
+            if sys.platform == "win32":
+                import msvcrt
+
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                raise
+            yield False
+        else:
+            yield True
+
+
+def _existing_recast(workspace_root: Path, *, starting: bool = False) -> int | None:
+    """Return the live session's result, including failed edits that kept the old app running."""
+    result = subprocess.run(
+        ["cargo", "recast", "status", "--json"],
+        cwd=viewer_manifest_dir(workspace_root),
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+        timeout=10,
+    )
+    try:
+        report = json.loads(result.stdout)
+    except ValueError as exc:
+        detail = result.stderr.strip()[:512] or "Expected JSON from cargo recast status --json."
+        raise LaunchError(f"Cannot read Recast status. {detail}") from exc
+    if not isinstance(report, dict) or not isinstance(report.get("status"), str):
+        raise LaunchError("Invalid response from cargo recast status --json.")
+    status = report["status"]
+    if status == "unavailable":
+        # During a cold launch the owner can hold its lock before status.json exists.
+        error = str(report.get("error") or "No details returned.")
+        stopped = error.startswith(("no session.", "session stopped."))
+        pending = (
+            error.startswith("open ") and "status.json:" in error and error.endswith(("(os error 2)", "(os error 3)"))
+        )
+        if starting and (stopped or pending):
+            _log("Another viewer launcher is starting or stopping Recast. Check cargo recast status --json shortly.")
+            return 0
+        if not stopped:
+            raise LaunchError(f"Recast status is unavailable. {error[:512]} Retry cargo recast status --json.")
+        return None
+    if not {"pid", "running", "attempted"}.issubset(report):
+        raise LaunchError("Incomplete session details from cargo recast status --json.")
+    _log(
+        f"Keeping Recast session in PID {report['pid']} ({status}). "
+        f"Running {report['running']}, attempted {report['attempted']}."
+    )
+    if report.get("error"):
+        _log(f"{report['error']} {report.get('suggestion') or ''}".strip())
+    return result.returncode
 
 
 def parse_subtree_spec(spec: str) -> tuple[str, str, str]:
@@ -1048,6 +1135,27 @@ def _ensure_media_index(
 
 def launch(args: argparse.Namespace) -> int:
     """Build, start the host and viewer, then release their temporary files."""
+    if not math.isfinite(args.poll_interval) or args.poll_interval <= 0:
+        raise LaunchError(f"Invalid --poll-interval {args.poll_interval}. Use a positive, finite number of seconds.")
+    workspace_root = resolve_workspace_root()
+    if not (args.recast or args.follow):
+        return _launch(args, workspace_root)
+    git_bin = shutil.which("git")
+    try:
+        with _recast_launch_lock(workspace_root, git_bin) as owner:
+            existing = _existing_recast(workspace_root, starting=not owner)
+            if existing is not None:
+                return existing
+            if args.follow and (
+                not git_bin or not _is_clean_branch_checkout(workspace_root, args.follow, git_bin=git_bin)
+            ):
+                raise LaunchError(f"Start --follow in a clean checkout of {args.follow}.")
+            return _launch(args, workspace_root)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise LaunchError(f"Cannot launch Recast. {exc}") from exc
+
+
+def _launch(args: argparse.Namespace, workspace_root: Path) -> int:
     default_port = PRESET_PORTS[args.preset]
     forwarded_api, viewer_args = _split_forwarded_api(args.viewer_args)
     port = None
@@ -1058,9 +1166,6 @@ def launch(args: argparse.Namespace) -> int:
     if args.preset != "host":
         _log(f"The {args.preset!r} preset is deprecated. Launching Spatial Host.")
 
-    workspace_root = resolve_workspace_root()
-    if args.poll_interval <= 0:
-        raise LaunchError(f"Invalid --poll-interval {args.poll_interval}: expected a positive number of seconds.")
     subtree_spec = parse_subtree_spec(args.poll_subtree) if args.poll_subtree else None
     use_recast = bool(args.recast or args.follow)
     poll_branch = args.follow or "main"
