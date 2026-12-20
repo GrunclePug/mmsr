@@ -369,6 +369,44 @@ fn lower_background_worker_priority() {
     }
 }
 
+/// Bevy's default plugins as the viewer configures them.
+fn viewer_default_plugins(
+    decode_budget: usize,
+    render_creation: bevy::render::settings::RenderCreation,
+) -> bevy::app::PluginGroupBuilder {
+    DefaultPlugins
+        .set(TaskPoolPlugin {
+            task_pool_options: media_decode_task_pool_options(decode_budget),
+        })
+        .set(bevy::log::LogPlugin {
+            filter: log_file::filter(),
+            custom_layer: log_file::layer,
+            ..default()
+        })
+        .set(WindowPlugin {
+            primary_window: Some(Window {
+                title: "Mixed Media Spatial Renderer".to_owned(),
+                resolution: (1600u32, 1000u32).into(),
+                resize_constraints: WindowResizeConstraints {
+                    min_width: MIN_WINDOW_WIDTH,
+                    min_height: MIN_WINDOW_HEIGHT,
+                    ..default()
+                },
+                ..default()
+            }),
+            ..default()
+        })
+        .set(RenderPlugin {
+            render_creation,
+            ..default()
+        })
+        // The viewer reads no gamepads and plays video sound through its own
+        // rodio stream (`audio_stream`), so keep Bevy's gamepad and audio
+        // plugins from opening host `/dev/input/event*` and audio devices.
+        .disable::<bevy::gilrs::GilrsPlugin>()
+        .disable::<bevy::audio::AudioPlugin>()
+}
+
 /// Sizes Bevy's task pools so the async-compute pool can actually run
 /// `decode_budget` concurrent decodes without preempting render/ECS threads.
 ///
@@ -840,34 +878,7 @@ fn main() -> Result<()> {
         // from the start so the scheduler can never miss the resource.
         .init_resource::<BillboardTextureEncoding>()
         .init_resource::<TranslateGizmo>()
-        .add_plugins(
-            DefaultPlugins
-                .set(TaskPoolPlugin {
-                    task_pool_options: media_decode_task_pool_options(decode_budget),
-                })
-                .set(bevy::log::LogPlugin {
-                    filter: log_file::filter(),
-                    custom_layer: log_file::layer,
-                    ..default()
-                })
-                .set(WindowPlugin {
-                    primary_window: Some(Window {
-                        title: "Mixed Media Spatial Renderer".to_owned(),
-                        resolution: (1600u32, 1000u32).into(),
-                        resize_constraints: WindowResizeConstraints {
-                            min_width: MIN_WINDOW_WIDTH,
-                            min_height: MIN_WINDOW_HEIGHT,
-                            ..default()
-                        },
-                        ..default()
-                    }),
-                    ..default()
-                })
-                .set(RenderPlugin {
-                    render_creation,
-                    ..default()
-                }),
-        )
+        .add_plugins(viewer_default_plugins(decode_budget, render_creation))
         .add_plugins(splat::SplatPlugin {
             settings: splat_settings,
             initially_active: gaussian_splats,
@@ -3956,6 +3967,19 @@ mod tests {
         let mut points = image_morph::tests::scattered(7);
         points[6].point_key = None;
         assert_eq!(use_as_target(points), (true, None));
+    }
+
+    #[test]
+    fn default_plugins_leave_out_gamepads_and_bevy_audio() {
+        // Gilrs opens every readable /dev/input/event* node and bevy's audio
+        // plugin opens an output stream, yet the viewer reads no gamepads and
+        // plays its sound through its own rodio stream (`audio_stream`).
+        let plugins = viewer_default_plugins(1, default());
+        assert!(plugins.contains::<bevy::gilrs::GilrsPlugin>());
+        assert!(!plugins.enabled::<bevy::gilrs::GilrsPlugin>());
+        assert!(plugins.contains::<bevy::audio::AudioPlugin>());
+        assert!(!plugins.enabled::<bevy::audio::AudioPlugin>());
+        assert!(plugins.enabled::<WindowPlugin>());
     }
 
     #[test]
