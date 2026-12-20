@@ -8,14 +8,14 @@ use bevy::camera::{ComputedCameraValues, RenderTargetInfo, Viewport};
 use bevy::input::InputPlugin;
 use bevy::prelude::*;
 use bevy::text::{LineBreak, TextLayoutInfo, TextPlugin};
-use bevy::ui::{UiGlobalTransform, UiPlugin};
+use bevy::ui::{FocusPolicy, RelativeCursorPosition, UiGlobalTransform, UiPlugin};
 
 use crate::controls_sheet::ControlsSheetButton;
 use crate::hud_frame::hud_dock_rect;
 use crate::hud_style::{Chassis, HudStylePlugin};
 use crate::{
-    spawn_pause_overlay, spawn_start_overlay, MenuStylePlugin, PauseMenuState, ViewerUiButton,
-    ViewerUiPanel, ViewerUiText,
+    spawn_pause_overlay, spawn_start_overlay, HoverTip, MenuStylePlugin, PauseMenuState,
+    ViewerUiButton, ViewerUiPanel, ViewerUiText,
 };
 
 /// Shortest a footer key may be laid out.
@@ -970,10 +970,10 @@ mod discover_layout_tests {
     use super::*;
     use bevy::window::{PrimaryWindow, WindowResolution};
     use spatial_api::{
-        CandidateScore, CrawlBudget, CrawlPool, CrawlUsage, CrawlerOffer, DiscoveryJob,
-        DiscoveryOffer, DisplayCoord, PoolRow, ReviewItem, ReviewOrder, SamplerOption,
-        SamplerState, SourceEntry, TargetAxes, TargetDisplay, TargetNeighbor, TargetRunRef,
-        TargetSessionInfo,
+        CandidateScore, ControlValue, CrawlBudget, CrawlPool, CrawlUsage, CrawlerOffer,
+        DiscoveryJob, DiscoveryOffer, DisplayCoord, PoolRow, ReviewItem, ReviewOrder,
+        SamplerOption, SamplerState, SourceEntry, SourceSchema, TargetAxes, TargetDisplay,
+        TargetNeighbor, TargetRunRef, TargetSessionInfo,
     };
 
     use crate::choice_control::{DiscoverComboState, MenuCombobox};
@@ -981,6 +981,7 @@ mod discover_layout_tests {
     use crate::discovery_panel::pools::{
         PoolsAddDrawer, PoolsAddToggleButton, PoolsFooterAgainButton, PoolsFooterPrimaryButton,
         PoolsFooterPrimaryLabel, PoolsFooterRankRow, PoolsFooterSummary, PoolsRightCol,
+        PoolsSharedShortSideStep, PoolsSharedShortSideTrack, PoolsSharedShortSideValue,
         PoolsTrayRoot,
     };
     use crate::discovery_panel::preview::{
@@ -989,9 +990,11 @@ mod discover_layout_tests {
     };
     use crate::discovery_panel::review::{
         ReviewFooterDiscardAllButton, ReviewFooterDiscardText, ReviewFooterHintText,
-        ReviewFooterPrimaryButton, ReviewFooterSelectedText, ReviewSortTrack, ReviewTileLine2Row,
-        ReviewTileSlot,
+        ReviewFooterPrimaryButton, ReviewFooterSelectedText, ReviewShortSideStep,
+        ReviewShortSideTrack, ReviewShortSideValue, ReviewSizeSlider, ReviewSortTrack,
+        ReviewTileLine2Row, ReviewTileSlot,
     };
+    use crate::discovery_panel::state::ShortSideFloors;
     use crate::discovery_panel::target::{
         TargetControlsColumn, TargetNoSeedView, TargetPoleOverlayButton, TargetStatusChip,
         TargetTagOverlay, TargetViewportContainer, TargetViewportOverlayLayout,
@@ -999,12 +1002,15 @@ mod discover_layout_tests {
     use crate::discovery_panel::{
         DiscoverActionBar, DiscoverBody, DiscoverHeaderTabs, DiscoverPanelPlugin,
         DiscoverPrimaryCta, DiscoverReviewTabBadge, DiscoverTabSegment, DiscoverUndoStrip,
-        DiscoveryWorkspace, HeldDiscardState, Panel, ReviewTileSize, SceneSeedSelection,
-        TargetPhase,
+        DiscoveryUiAction, DiscoveryWorkspace, HeldDiscardState, Panel, ReviewTileSize,
+        SceneSeedSelection, TargetPhase,
     };
     use crate::hud_style::HudKey;
     use crate::input_bindings::{ControlBindings, ControlInputState};
-    use crate::{update_pause_panels, ControlPanelState, SourcesForm, TextEntry};
+    use crate::{
+        update_pause_panels, update_start_panels, update_start_text, ControlPanelState,
+        SourcesForm, TextEntry,
+    };
 
     fn discover_app(size: UVec2, scale_factor: f32) -> App {
         let phys = UVec2::new(
@@ -3743,5 +3749,1017 @@ mod discover_layout_tests {
         );
         assert_eq!(cancel_actions[0].2.sampler, "pca");
         assert_eq!(cancel_actions[0].2.x_neg, "darkXYZ");
+    }
+
+    fn crawler_schema() -> SourceSchema {
+        serde_json::from_value(serde_json::json!({
+            "plugin_id": "builtin:url-catalog",
+            "alias": "url-catalog",
+            "label": "Web URL",
+            "description": "Images and videos from a web page.",
+            "widgets": [
+                {"kind": "text", "id": "url", "label": "URL", "value": ""},
+                {
+                    "kind": "select",
+                    "id": "crawler",
+                    "label": "Crawler",
+                    "value": "auto",
+                    "options": [{
+                        "value": "auto",
+                        "label": "Images and videos"
+                    }]
+                },
+                {
+                    "kind": "slider",
+                    "id": "page_start",
+                    "label": "First page",
+                    "value": 1.0,
+                    "minimum": 0.0,
+                    "maximum": 10000.0,
+                    "step": 1.0
+                },
+                {
+                    "kind": "slider",
+                    "id": "min_megapixels",
+                    "label": "Minimum image megapixels",
+                    "value": 1.5,
+                    "minimum": 0.0,
+                    "maximum": 50.0,
+                    "step": 0.25
+                }
+            ],
+            "visible_when": {
+                "page_start": {"op": "contains", "field": "url", "value": "*"}
+            },
+            "uses_browser_cookies": false
+        }))
+        .expect("crawler schema")
+    }
+
+    fn descendant_of(world: &World, mut entity: Entity, ancestor: Entity) -> bool {
+        while let Some(parent) = world.get::<ChildOf>(entity) {
+            if parent.parent() == ancestor {
+                return true;
+            }
+            entity = parent.parent();
+        }
+        false
+    }
+
+    fn saved_pool_row(id: &str, image: u32, video: u32) -> PoolRow {
+        let mut config = spatial_api::ControlValues::new();
+        config.insert(
+            "url".into(),
+            ControlValue::Text("https://example.org/gallery".into()),
+        );
+        config.insert(
+            "min_short_side".into(),
+            ControlValue::Number(f64::from(image)),
+        );
+        config.insert(
+            "min_video_short_side".into(),
+            ControlValue::Number(f64::from(video)),
+        );
+        PoolRow {
+            pool: CrawlPool {
+                entry: SourceEntry {
+                    plugin_id: "builtin:url-catalog".into(),
+                    entry_id: id.into(),
+                    config,
+                },
+                enabled: true,
+            },
+            from_catalog: false,
+            label: id.into(),
+            summary: format!("image ≥ {image} px · video ≥ {video} px"),
+            display_identity: "https://example.org/gallery".into(),
+            uses_query: false,
+            provider_available: true,
+        }
+    }
+
+    #[test]
+    fn discover_add_pool_form_shows_fields_and_status() {
+        let mut app = discover_app(UVec2::new(1440, 900), 1.0);
+        app.init_resource::<crate::StartMenuState>()
+            .add_systems(Update, (update_start_panels, update_start_text));
+        app.world_mut()
+            .resource_mut::<PauseMenuState>()
+            .open_discovery();
+        {
+            let mut panel = app
+                .world_mut()
+                .resource_mut::<crate::discovery_panel::Panel>();
+            panel.offer = sample_offer(false);
+            panel.workspace = crate::discovery_panel::DiscoveryWorkspace::Pools;
+            panel.pools.pools.clear();
+            panel.short_sides = ShortSideFloors {
+                image: 1536,
+                video: 768,
+            };
+        }
+        {
+            let mut form = app.world_mut().resource_mut::<SourcesForm>();
+            form.set_connected(true);
+            form.switch(crate::FormPurpose::Discovery);
+            form.show_schemas(vec![crawler_schema()]);
+        }
+        settle(&mut app);
+
+        {
+            let world = app.world_mut();
+            let drawer = world
+                .query_filtered::<Entity, With<PoolsAddDrawer>>()
+                .single(world)
+                .unwrap();
+            assert_eq!(
+                world.get::<Node>(drawer).unwrap().display,
+                Display::Flex,
+                "Discover's Add pool drawer must be visible"
+            );
+            let mut fields = world.query::<(Entity, &Node, &ViewerUiPanel)>();
+            let mut shown: Vec<usize> = fields
+                .iter(world)
+                .filter_map(|(entity, node, panel)| match panel {
+                    ViewerUiPanel::SourceField(index)
+                        if node.display == Display::Flex
+                            && descendant_of(world, entity, drawer) =>
+                    {
+                        Some(*index)
+                    }
+                    _ => None,
+                })
+                .collect();
+            shown.sort_unstable();
+            assert_eq!(
+                shown,
+                vec![0, 1, 2],
+                "URL, crawler and min megapixels fields"
+            );
+            let mut labels = world.query::<(Entity, &Text, &ViewerUiText)>();
+            let mut label = |index: usize| {
+                labels
+                    .iter(world)
+                    .find_map(|(entity, text, kind)| match kind {
+                        ViewerUiText::SourceFieldLabel(at)
+                            if *at == index && descendant_of(world, entity, drawer) =>
+                        {
+                            Some(text.0.as_str())
+                        }
+                        _ => None,
+                    })
+            };
+            assert_eq!(label(0), Some("URL"));
+            assert_eq!(label(1), Some("Crawler"));
+            assert_eq!(label(2), Some("Minimum image megapixels"));
+            let type_label = labels
+                .iter(world)
+                .find_map(|(entity, text, kind)| match kind {
+                    ViewerUiText::SourceTypeLabel if descendant_of(world, entity, drawer) => {
+                        Some(text.0.as_str())
+                    }
+                    _ => None,
+                });
+            assert_eq!(type_label, Some("Web URL"));
+            // Page fields stay hidden until the URL names pages with `*`.
+            let page_shown = fields.iter(world).any(|(entity, node, panel)| {
+                matches!(panel, ViewerUiPanel::SourceField(3))
+                    && node.display == Display::Flex
+                    && descendant_of(world, entity, drawer)
+            });
+            assert!(!page_shown, "page fields hide without *");
+        }
+
+        let status_text = |app: &mut App| -> Option<String> {
+            let world = app.world_mut();
+            let drawer = world
+                .query_filtered::<Entity, With<PoolsAddDrawer>>()
+                .single(world)
+                .unwrap();
+            let mut statuses = world.query::<(Entity, &Text, &ViewerUiText)>();
+            statuses
+                .iter(world)
+                .find_map(|(entity, text, kind)| match kind {
+                    ViewerUiText::SourceFormStatus if descendant_of(world, entity, drawer) => {
+                        Some(text.0.clone())
+                    }
+                    _ => None,
+                })
+        };
+
+        // Adding with no URL shows a busy status, then the host's validation
+        // error instead of failing silently.
+        {
+            let mut form = app.world_mut().resource_mut::<SourcesForm>();
+            form.begin_add();
+        }
+        settle(&mut app);
+        assert_eq!(status_text(&mut app).as_deref(), Some("Checking..."));
+        let (ticket, sent) = {
+            let mut form = app.world_mut().resource_mut::<SourcesForm>();
+            match form.take_requests().into_iter().next().expect("validate") {
+                crate::SourcesRequest::Validate { ticket, config, .. } => (ticket, config),
+                other => panic!("unexpected request {other:?}"),
+            }
+        };
+        {
+            let mut form = app.world_mut().resource_mut::<SourcesForm>();
+            form.validated(
+                &ticket,
+                sent,
+                spatial_api::SourceValidateResponse {
+                    valid: false,
+                    normalized: None,
+                    error: Some("Missing required `url` field".into()),
+                },
+            );
+        }
+        settle(&mut app);
+        assert_eq!(
+            status_text(&mut app).as_deref(),
+            Some("Missing required `url` field"),
+            "missing URL must surface a validation error"
+        );
+
+        // A numbered URL reveals the crawler's page fields.
+        {
+            let mut form = app.world_mut().resource_mut::<SourcesForm>();
+            form.set_text_field(0, "https://example.com/gallery/*".into());
+        }
+        settle(&mut app);
+        {
+            let world = app.world_mut();
+            let drawer = world
+                .query_filtered::<Entity, With<PoolsAddDrawer>>()
+                .single(world)
+                .unwrap();
+            let mut labels = world.query::<(Entity, &Text, &ViewerUiText)>();
+            let mut label = |index: usize| {
+                labels
+                    .iter(world)
+                    .find_map(|(entity, text, kind)| match kind {
+                        ViewerUiText::SourceFieldLabel(at)
+                            if *at == index && descendant_of(world, entity, drawer) =>
+                        {
+                            Some(text.0.as_str())
+                        }
+                        _ => None,
+                    })
+            };
+            assert_eq!(label(2), Some("First page"));
+            assert_eq!(label(3), Some("Minimum image megapixels"));
+            let mut fields = world.query::<(Entity, &Node, &ViewerUiPanel)>();
+            let page_shown = fields.iter(world).any(|(entity, node, panel)| {
+                matches!(panel, ViewerUiPanel::SourceField(2))
+                    && node.display == Display::Flex
+                    && descendant_of(world, entity, drawer)
+            });
+            assert!(page_shown, "page fields show once the URL has *");
+        }
+
+        // Submitting a valid pool saves it with the shared floors.
+        let (ticket, sent) = {
+            let mut form = app.world_mut().resource_mut::<SourcesForm>();
+            form.begin_add();
+            match form.take_requests().into_iter().next().expect("validate") {
+                crate::SourcesRequest::Validate { ticket, config, .. } => (ticket, config),
+                other => panic!("unexpected request {other:?}"),
+            }
+        };
+        {
+            let mut form = app.world_mut().resource_mut::<SourcesForm>();
+            form.validated(
+                &ticket,
+                sent.clone(),
+                spatial_api::SourceValidateResponse {
+                    valid: true,
+                    normalized: Some(sent),
+                    error: None,
+                },
+            );
+        }
+        settle(&mut app);
+        let panel = app.world().resource::<Panel>();
+        let saved = panel
+            .actions
+            .iter()
+            .find_map(|action| match action {
+                DiscoveryUiAction::SavePools { pools, .. } => Some(pools),
+                _ => None,
+            })
+            .expect("submitting the Add pool form must save the pool");
+        assert_eq!(saved.len(), 1);
+        assert_eq!(
+            saved[0].entry.config["min_short_side"].as_number(),
+            Some(1536.)
+        );
+        assert_eq!(
+            saved[0].entry.config["min_video_short_side"].as_number(),
+            Some(768.)
+        );
+        assert_eq!(
+            status_text(&mut app).as_deref(),
+            Some("Pool validated."),
+            "a saved pool reports validation success"
+        );
+    }
+
+    #[test]
+    fn discover_open_keeps_catalog_overlay_closed() {
+        let mut app = discover_app(UVec2::new(1440, 900), 1.0);
+        app.init_resource::<crate::StartMenuState>()
+            .add_systems(Update, (update_start_panels, update_start_text));
+        let panel_display = |app: &mut App, wanted: fn(&ViewerUiPanel) -> bool| {
+            let world = app.world_mut();
+            let mut nodes = world.query::<(&Node, &ViewerUiPanel)>();
+            nodes
+                .iter(world)
+                .find_map(|(node, panel)| wanted(panel).then_some(node.display))
+                .unwrap()
+        };
+        app.world_mut()
+            .resource_mut::<PauseMenuState>()
+            .open_catalog_options_screen();
+        settle(&mut app);
+        assert_eq!(
+            panel_display(&mut app, |panel| matches!(
+                panel,
+                ViewerUiPanel::StartOverlay
+            )),
+            Display::Flex
+        );
+        app.world_mut()
+            .resource_mut::<PauseMenuState>()
+            .open_discovery();
+        settle(&mut app);
+        assert_eq!(
+            panel_display(&mut app, |panel| matches!(
+                panel,
+                ViewerUiPanel::StartOverlay
+            )),
+            Display::None,
+            "Catalog overlay stays closed while Discover is open"
+        );
+        assert_eq!(
+            panel_display(&mut app, |panel| matches!(panel, ViewerUiPanel::Discover)),
+            Display::Flex
+        );
+    }
+
+    #[test]
+    fn discover_shared_short_sides_are_one_pair_for_pools_and_review() {
+        let mut app = discover_app(UVec2::new(1440, 900), 1.0);
+        app.init_resource::<crate::StartMenuState>()
+            .add_systems(Update, (update_start_panels, update_start_text));
+        app.add_systems(PostUpdate, super::mark_drawn);
+        app.world_mut()
+            .resource_mut::<PauseMenuState>()
+            .open_discovery();
+        {
+            let mut panel = app.world_mut().resource_mut::<Panel>();
+            panel.offer = sample_offer(false);
+            panel.workspace = DiscoveryWorkspace::Pools;
+            panel.pools.pools = vec![saved_pool_row("saved", 1536, 480)];
+            panel.pools.state_revision = 3;
+            panel.short_sides = ShortSideFloors {
+                image: 1536,
+                video: 480,
+            };
+        }
+        settle(&mut app);
+        let image_plus = {
+            let world = app.world_mut();
+            let track = world
+                .query_filtered::<Entity, With<PoolsSharedShortSideTrack>>()
+                .single(world)
+                .unwrap();
+            assert_eq!(world.get::<Node>(track).unwrap().display, Display::Flex);
+            let mut values = world.query::<(&PoolsSharedShortSideValue, &Text)>();
+            let pairs: Vec<(bool, String)> = values
+                .iter(world)
+                .map(|(marker, text)| (marker.video, text.0.clone()))
+                .collect();
+            assert!(
+                pairs.contains(&(false, "1536".into())) && pairs.contains(&(true, "480".into())),
+                "{pairs:?}"
+            );
+            let image_plus = world
+                .query::<(Entity, &PoolsSharedShortSideStep)>()
+                .iter(world)
+                .find(|(_, step)| !step.video && step.delta > 0)
+                .map(|(entity, _)| entity)
+                .unwrap();
+            image_plus
+        };
+        rv_click(&mut app, image_plus, 2);
+        {
+            let panel = app.world().resource::<Panel>();
+            assert_eq!(panel.short_sides.image, 1664);
+            assert_eq!(panel.short_sides.video, 480);
+            assert_eq!(
+                panel.pools.pools[0].pool.entry.config["min_short_side"].as_number(),
+                Some(1664.)
+            );
+            assert_eq!(
+                panel.pools.pools[0].pool.entry.config["min_video_short_side"].as_number(),
+                Some(480.)
+            );
+            assert!(panel
+                .actions
+                .iter()
+                .any(|action| matches!(action, DiscoveryUiAction::SavePools { pools, .. } if pools.len() == 1 && pools[0].entry.config["min_short_side"].as_number() == Some(1664.))));
+        }
+
+        // The same shared pair appears in Review and edits the same pools.
+        app.world_mut().resource_mut::<Panel>().workspace = DiscoveryWorkspace::Review;
+        settle(&mut app);
+        let video_plus = {
+            let world = app.world_mut();
+            let track = world
+                .query_filtered::<Entity, With<ReviewShortSideTrack>>()
+                .single(world)
+                .unwrap();
+            assert_eq!(world.get::<Node>(track).unwrap().display, Display::Flex);
+            let mut values = world.query::<(&ReviewShortSideValue, &Text)>();
+            let pairs: Vec<(bool, String)> = values
+                .iter(world)
+                .map(|(marker, text)| (marker.video, text.0.clone()))
+                .collect();
+            assert!(
+                pairs.contains(&(false, "1664".into())) && pairs.contains(&(true, "480".into())),
+                "Review must show the pools' shared pair: {pairs:?}"
+            );
+            world
+                .query::<(Entity, &ReviewShortSideStep)>()
+                .iter(world)
+                .find(|(_, step)| step.video && step.delta > 0)
+                .map(|(entity, _)| entity)
+                .unwrap()
+        };
+        rv_click(&mut app, video_plus, 2);
+        {
+            let panel = app.world().resource::<Panel>();
+            assert_eq!(panel.short_sides.image, 1664);
+            assert_eq!(panel.short_sides.video, 608);
+            assert_eq!(
+                panel.pools.pools[0].pool.entry.config["min_short_side"].as_number(),
+                Some(1664.)
+            );
+            assert_eq!(
+                panel.pools.pools[0].pool.entry.config["min_video_short_side"].as_number(),
+                Some(608.)
+            );
+            let last_save = panel.actions.iter().rev().find_map(|action| match action {
+                DiscoveryUiAction::SavePools { pools, .. } => Some(pools),
+                _ => None,
+            });
+            assert!(last_save.is_some_and(|pools| {
+                pools.len() == 1
+                    && pools[0].entry.config["min_video_short_side"].as_number() == Some(608.)
+            }));
+        }
+    }
+
+    fn set_primary_window_cursor(app: &mut App, position: Vec2) -> Entity {
+        let w = app.world_mut();
+        let mut q = w.query_filtered::<(Entity, &mut Window), With<PrimaryWindow>>();
+        let (entity, mut window) = q.single_mut(w).unwrap();
+        window.set_cursor_position(Some(position));
+        entity
+    }
+
+    #[test]
+    fn review_tiles_keep_facts_in_hover_info_and_hide_captions() {
+        let mut app = rv_review(UVec2::new(1440, 900), 8);
+        let captions: Vec<Display> = {
+            let world = app.world_mut();
+            let mut q =
+                world.query::<(&crate::discovery_panel::review::ReviewTileCaption, &Node)>();
+            q.iter(world).map(|(_, node)| node.display).collect()
+        };
+        assert!(!captions.is_empty());
+        assert!(
+            captions.iter().all(|display| *display == Display::None),
+            "no title/caption may show under Review image cards: {captions:?}"
+        );
+
+        let (hover_text, tile_rect) = {
+            let world = app.world_mut();
+            let mut slots = world.query::<(
+                Entity,
+                &ReviewTileSlot,
+                &Node,
+                &ComputedNode,
+                &UiGlobalTransform,
+                &HoverTip,
+            )>();
+            let (entity, _, _, _, _, hover) = slots
+                .iter(world)
+                .find(|(_, slot, node, ..)| {
+                    slot.digest == "dig-000" && node.display == Display::Flex
+                })
+                .expect("visible dig-000 tile");
+            (hover.0.clone(), logical_rect(world, entity))
+        };
+        assert!(
+            hover_text.contains("\u{00d7}"),
+            "hover info must keep image dimensions: {hover_text:?}"
+        );
+        assert!(
+            hover_text.contains("Match 92%") && hover_text.contains("+17.5 vs seed"),
+            "hover info must carry the match/delta facts that captions used to show: {hover_text:?}"
+        );
+        assert!(
+            (tile_rect.height() - tile_rect.width()).abs() < 1.5,
+            "caption space removed: tile {tile_rect:?} should be its square thumbnail"
+        );
+
+        let (preview_tips, open_tips) = {
+            let world = app.world_mut();
+            let mut preview = world.query::<(
+                &crate::discovery_panel::review::ReviewTilePreviewButton,
+                &HoverTip,
+            )>();
+            let preview_tips: Vec<String> =
+                preview.iter(world).map(|(_, tip)| tip.0.clone()).collect();
+            let mut open = world.query::<(
+                &crate::discovery_panel::review::ReviewTileOpenButton,
+                &HoverTip,
+            )>();
+            let open_tips: Vec<String> = open.iter(world).map(|(_, tip)| tip.0.clone()).collect();
+            (preview_tips, open_tips)
+        };
+        assert!(
+            preview_tips.iter().all(|tip| tip == "Show in world"),
+            "expand action hover explains the world card: {preview_tips:?}"
+        );
+        assert!(
+            open_tips.iter().all(|tip| tip == "Open in default app (O)"),
+            "open action hover stays useful: {open_tips:?}"
+        );
+    }
+
+    #[test]
+    fn review_tiles_resize_between_column_breakpoints() {
+        use crate::discovery_panel::review::ReviewTileSlot;
+        let mut app = rv_review(UVec2::new(1440, 900), 8);
+        for fraction in [0.47, 0.49, 0.51] {
+            let size = ReviewTileSize::new(fraction);
+            app.world_mut().resource_mut::<Panel>().review.tile_size = size;
+            settle(&mut app);
+            let world = app.world_mut();
+            let width = world
+                .query::<(&ReviewTileSlot, &ComputedNode)>()
+                .iter(world)
+                .find(|(slot, _)| !slot.digest.is_empty())
+                .map(|(_, node)| node.size().x * node.inverse_scale_factor())
+                .unwrap();
+            assert!(
+                (width - size.min_width()).abs() <= 1.5,
+                "rendered width {width}, requested {}",
+                size.min_width()
+            );
+        }
+    }
+
+    #[test]
+    fn review_tile_size_slider_drags_continuously() {
+        use bevy::input::{mouse::MouseButtonInput, ButtonState};
+        let mut app = rv_review(UVec2::new(1440, 900), 8);
+        let slider = rv_one::<crate::discovery_panel::review::ReviewSizeSlider>(&mut app);
+        let rect = logical_rect(app.world(), slider);
+        let fraction_to_point =
+            |fraction: f32| Vec2::new(rect.min.x + fraction * rect.width(), rect.center().y);
+        let mut win = set_primary_window_cursor(&mut app, fraction_to_point(0.5));
+        app.update();
+        app.world_mut().write_message(MouseButtonInput {
+            button: MouseButton::Left,
+            state: ButtonState::Pressed,
+            window: win,
+        });
+        app.update();
+        assert!(
+            (app.world().resource::<Panel>().review.tile_size.fraction() - 0.5).abs() < 0.04,
+            "press sets the slider value"
+        );
+
+        for fraction in [0.0, 0.15, 0.35, 0.6, 0.85, 1.0] {
+            win = set_primary_window_cursor(&mut app, fraction_to_point(fraction));
+            app.update();
+            let world = app.world_mut();
+            let tile_size = world.resource::<Panel>().review.tile_size;
+            assert!(
+                (tile_size.fraction() - fraction).abs() < 0.04,
+                "held drag fraction {fraction}: got {tile_size:?}"
+            );
+            assert!(
+                (tile_size.min_width()
+                    - (ReviewTileSize::MIN_WIDTH
+                        + (ReviewTileSize::MAX_WIDTH - ReviewTileSize::MIN_WIDTH) * fraction))
+                    .abs()
+                    < 4.0,
+                "continuous tile width at fraction {fraction}: {}",
+                tile_size.min_width()
+            );
+            let mut fills = world
+                .query_filtered::<&Node, With<crate::discovery_panel::review::ReviewSizeFill>>();
+            let fill = fills.single(world).unwrap();
+            match fill.width {
+                Val::Percent(percent) => {
+                    assert!(
+                        (percent / 100.0 - fraction).abs() < 0.04,
+                        "slider fill {percent}"
+                    );
+                }
+                other => panic!("expected percent fill, got {other:?}"),
+            }
+        }
+        app.world_mut().write_message(MouseButtonInput {
+            button: MouseButton::Left,
+            state: ButtonState::Released,
+            window: win,
+        });
+        app.update();
+        app.update();
+        // No S/M/L segmented control remains: the continuous slider is the only control.
+        let world = app.world_mut();
+        let mut tracks =
+            world.query_filtered::<&Node, With<crate::discovery_panel::review::ReviewSizeTrack>>();
+        assert_eq!(tracks.iter(world).count(), 1);
+        let mut sliders = world.query::<&ReviewSizeSlider>();
+        assert_eq!(sliders.iter(world).count(), 1);
+    }
+
+    #[test]
+    fn review_expand_icon_tracks_world_card_state() {
+        use crate::discovery_panel::review::ReviewTilePreviewIcon;
+        use crate::hud_style::HudIcon;
+        let mut app = rv_review(UVec2::new(1440, 900), 8);
+        let icon_for_digest = |app: &mut App, digest: &str| -> Entity {
+            let world = app.world_mut();
+            let mut slots = world.query::<&ReviewTileSlot>();
+            let slot = slots
+                .iter(world)
+                .find(|slot| slot.digest == digest)
+                .map(|slot| (slot.row, slot.col))
+                .unwrap();
+            let mut icons = world.query::<(Entity, &ReviewTilePreviewIcon)>();
+            icons
+                .iter(world)
+                .find(|(_, icon)| icon.0 == slot.0 && icon.1 == slot.1)
+                .map(|(entity, _)| entity)
+                .unwrap()
+        };
+        let icon = icon_for_digest(&mut app, "dig-000");
+        assert_eq!(
+            app.world().get::<ImageNode>(icon).unwrap().image,
+            HudIcon::Expand.handle()
+        );
+        app.world_mut()
+            .resource_mut::<Panel>()
+            .world_cards
+            .insert("dig-000".into());
+        settle(&mut app);
+        assert_eq!(
+            app.world().get::<ImageNode>(icon).unwrap().image,
+            HudIcon::Minimize.handle(),
+            "a tile whose image is in the world shows the minimize icon"
+        );
+        app.world_mut()
+            .resource_mut::<Panel>()
+            .world_cards
+            .remove("dig-000");
+        settle(&mut app);
+        assert_eq!(
+            app.world().get::<ImageNode>(icon).unwrap().image,
+            HudIcon::Expand.handle(),
+            "removing the world card restores the expand icon"
+        );
+    }
+
+    #[test]
+    fn review_expand_and_double_click_queue_world_commands() {
+        use crate::discovery_panel::review::ReviewTilePreviewButton;
+        use crate::discovery_panel::DiscoverWorldCommand;
+        use bevy::input::{mouse::MouseButtonInput, ButtonState};
+
+        // Expand icon click: queues Expand and marks the digest as in world.
+        let mut app = rv_review(UVec2::new(1440, 900), 8);
+        let tile_entity = {
+            let world = app.world_mut();
+            let mut slots = world.query::<(Entity, &ReviewTileSlot)>();
+            slots
+                .iter(world)
+                .find(|(_, slot)| slot.digest == "dig-000")
+                .map(|(entity, _)| entity)
+                .unwrap()
+        };
+        let tile_center = logical_rect(app.world(), tile_entity).center();
+        set_primary_window_cursor(&mut app, tile_center);
+        settle(&mut app);
+        let preview_button = {
+            let world = app.world_mut();
+            let mut slots = world.query::<&ReviewTileSlot>();
+            let slot = slots
+                .iter(world)
+                .find(|slot| slot.digest == "dig-000")
+                .map(|slot| (slot.row, slot.col))
+                .unwrap();
+            let mut buttons = world.query::<(Entity, &ReviewTilePreviewButton)>();
+            buttons
+                .iter(world)
+                .find(|(_, button)| button.0 == slot.0 && button.1 == slot.1)
+                .map(|(entity, _)| entity)
+                .unwrap()
+        };
+        let button_center = logical_rect(app.world(), preview_button).center();
+        let win = set_primary_window_cursor(&mut app, button_center);
+        app.world_mut().write_message(MouseButtonInput {
+            button: MouseButton::Left,
+            state: ButtonState::Pressed,
+            window: win,
+        });
+        app.update();
+        app.world_mut().write_message(MouseButtonInput {
+            button: MouseButton::Left,
+            state: ButtonState::Released,
+            window: win,
+        });
+        app.update();
+        app.update();
+        {
+            let panel = app.world().resource::<Panel>();
+            assert!(
+                panel.world_cards.contains("dig-000"),
+                "expand marks world card"
+            );
+            assert!(
+                matches!(
+                    panel.world_commands.front(),
+                    Some(DiscoverWorldCommand::Expand { digest, bucket, tile_rect })
+                        if digest == "dig-000" && *bucket == 256 && tile_rect.width() > 1.0
+                ),
+                "expand queues a world card at its tile rect: {:?}",
+                panel.world_commands
+            );
+        }
+
+        // Double-click tile: queues SpawnBillboard in front, keeps the icon state.
+        let mut app = rv_review(UVec2::new(1440, 900), 8);
+        let tile_entity = {
+            let world = app.world_mut();
+            let mut slots = world.query::<(Entity, &ReviewTileSlot)>();
+            slots
+                .iter(world)
+                .find(|(_, slot)| slot.digest == "dig-000")
+                .map(|(entity, _)| entity)
+                .unwrap()
+        };
+        // Model two clicks at 60 Hz even when a parallel test delays an update.
+        app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+            std::time::Duration::from_millis(16),
+        ));
+        rv_click(&mut app, tile_entity, 1);
+        rv_click(&mut app, tile_entity, 1);
+        {
+            let panel = app.world().resource::<Panel>();
+            assert!(panel.world_cards.contains("dig-000"));
+            assert!(
+                panel
+                    .world_commands
+                    .iter()
+                    .any(|command| matches!(command, DiscoverWorldCommand::SpawnBillboard { digest, .. } if digest == "dig-000")),
+                "double-click queues a front billboard: {:?}",
+                panel.world_commands
+            );
+            assert!(
+                panel.review.preview_digest.is_none(),
+                "double-click spawns a billboard instead of the modal preview"
+            );
+        }
+    }
+
+    fn pointer_apply_app() -> (App, Entity, Entity, Entity) {
+        let mut app = discover_app(UVec2::new(1440, 900), 1.0);
+        let (camera, panel, button) = {
+            let world = app.world_mut();
+            let roots: Vec<Entity> = world
+                .query::<(Entity, &Node, Option<&ChildOf>)>()
+                .iter(world)
+                .filter(|(_, _, child)| child.is_none())
+                .map(|(entity, _, _)| entity)
+                .collect();
+            for root in roots {
+                world.despawn(root);
+            }
+            let cameras: Vec<Entity> = world
+                .query_filtered::<Entity, With<Camera2d>>()
+                .iter(world)
+                .collect();
+            for camera in cameras {
+                world.despawn(camera);
+            }
+            let camera = world
+                .spawn((
+                    Camera2d,
+                    IsDefaultUiCamera,
+                    Camera {
+                        computed: ComputedCameraValues {
+                            target_info: Some(RenderTargetInfo {
+                                physical_size: UVec2::new(1440, 900),
+                                scale_factor: 1.0,
+                            }),
+                            ..default()
+                        },
+                        viewport: Some(Viewport {
+                            physical_size: UVec2::new(1440, 900),
+                            ..default()
+                        }),
+                        ..default()
+                    },
+                ))
+                .id();
+            let mut commands = world.commands();
+            let panel = commands
+                .spawn((
+                    Node {
+                        width: Val::Percent(100.0),
+                        height: Val::Percent(100.0),
+                        justify_content: JustifyContent::Center,
+                        align_items: AlignItems::Center,
+                        ..default()
+                    },
+                    UiTargetCamera(camera),
+                    BackgroundColor(Color::NONE),
+                ))
+                .id();
+            let panel_body = commands
+                .spawn((
+                    Node {
+                        width: Val::Px(200.0),
+                        height: Val::Px(200.0),
+                        justify_content: JustifyContent::Center,
+                        align_items: AlignItems::Center,
+                        ..default()
+                    },
+                    Interaction::default(),
+                    FocusPolicy::Block,
+                    RelativeCursorPosition::default(),
+                    InheritedVisibility::VISIBLE,
+                    ViewerUiPanel::Discover,
+                    ChildOf(panel),
+                ))
+                .id();
+            let button = commands
+                .spawn((
+                    Button,
+                    Node {
+                        width: Val::Px(40.0),
+                        height: Val::Px(20.0),
+                        ..default()
+                    },
+                    FocusPolicy::Block,
+                    RelativeCursorPosition::default(),
+                    InheritedVisibility::VISIBLE,
+                    ChildOf(panel_body),
+                ))
+                .id();
+            world.flush();
+            (camera, panel_body, button)
+        };
+        // Propagate the target camera and lay out the test nodes.
+        for _ in 0..4 {
+            app.update();
+        }
+        (app, camera, panel, button)
+    }
+
+    #[test]
+    fn in_world_pointer_maps_and_drives_offscreen_ui_interactions() {
+        let (mut app, camera, panel, button) = pointer_apply_app();
+        {
+            let mut pause = app.world_mut().resource_mut::<PauseMenuState>();
+            pause.open_discovery();
+            assert!(!pause.paused);
+            let mut world = app.world_mut().resource_mut::<crate::DiscoverInWorld>();
+            world.enabled = true;
+            world.camera = Some(camera);
+            world.size = UVec2::new(1600, 900);
+        }
+        app.update();
+        let button_center = logical_rect(app.world(), button).center();
+        let panel_corner = logical_rect(app.world(), panel).min + Vec2::new(5.0, 5.0);
+        assert!(
+            button_center.x > 1.0 && button_center.y > 1.0,
+            "test UI laid out: {button_center:?}"
+        );
+        {
+            let mut pointer = app.world_mut().resource_mut::<crate::DiscoverUiPointer>();
+            pointer.cursor = Some(button_center);
+            pointer.pressed = None;
+            pointer.over_ui = false;
+            pointer.ui_click = false;
+        }
+        use bevy::input::{mouse::MouseButtonInput, ButtonState};
+        let win = {
+            let world = app.world_mut();
+            let mut windows = world.query_filtered::<Entity, With<PrimaryWindow>>();
+            windows.single(world).unwrap()
+        };
+        app.world_mut().write_message(MouseButtonInput {
+            button: MouseButton::Left,
+            state: ButtonState::Pressed,
+            window: win,
+        });
+        app.update();
+        {
+            let world = app.world();
+            let pointer = world.resource::<crate::DiscoverUiPointer>();
+            assert_eq!(
+                world.get::<Interaction>(button).copied(),
+                Some(Interaction::Pressed)
+            );
+            assert_eq!(pointer.pressed, Some(button), "pressed node is remembered");
+            assert!(pointer.over_ui, "an interactive button owns the pointer");
+            let relative = world.get::<RelativeCursorPosition>(button).unwrap();
+            assert!(relative.cursor_over);
+            assert!(relative
+                .normalized
+                .is_some_and(|p| p.abs().max_element() < 0.02));
+        }
+
+        // Held press: Interaction stays Hovered on offscreen nodes (focus resets
+        // Pressed), while the pressed-node memory carries drag controls.
+        app.update();
+        {
+            let world = app.world();
+            let pointer = world.resource::<crate::DiscoverUiPointer>();
+            assert_eq!(
+                world.get::<Interaction>(button).copied(),
+                Some(Interaction::Hovered)
+            );
+            assert_eq!(pointer.pressed, Some(button));
+            assert!(pointer.over_ui);
+        }
+
+        // Clicking the panel's own background does not claim the pointer for UI
+        // buttons, leaving world selection free to grab the billboard.
+        {
+            let mut pointer = app.world_mut().resource_mut::<crate::DiscoverUiPointer>();
+            pointer.cursor = Some(panel_corner);
+        }
+        app.update();
+        {
+            let world = app.world();
+            let pointer = world.resource::<crate::DiscoverUiPointer>();
+            assert!(
+                !pointer.over_ui,
+                "panel background leaves the pointer to the world billboard"
+            );
+            assert_eq!(
+                pointer.pressed,
+                Some(button),
+                "held press survives moving off its node"
+            );
+            assert_eq!(
+                world.get::<Interaction>(button).copied(),
+                Some(Interaction::None)
+            );
+            assert_eq!(
+                world.get::<Interaction>(panel).copied(),
+                Some(Interaction::Hovered)
+            );
+        }
+
+        app.world_mut().write_message(MouseButtonInput {
+            button: MouseButton::Left,
+            state: ButtonState::Released,
+            window: win,
+        });
+        app.update();
+        assert_eq!(
+            app.world().resource::<crate::DiscoverUiPointer>().pressed,
+            None
+        );
+
+        // A pointer miss clears every offscreen interaction and relative cursor.
+        app.world_mut()
+            .resource_mut::<crate::DiscoverUiPointer>()
+            .cursor = None;
+        app.update();
+        {
+            let world = app.world();
+            let pointer = world.resource::<crate::DiscoverUiPointer>();
+            assert!(!pointer.over_ui);
+            assert_eq!(pointer.pressed, None);
+            assert_eq!(
+                world.get::<Interaction>(panel).copied(),
+                Some(Interaction::None)
+            );
+            assert_eq!(
+                world.get::<Interaction>(button).copied(),
+                Some(Interaction::None)
+            );
+        }
     }
 }
