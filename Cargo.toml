@@ -75,3 +75,12 @@ opt-level = 3
 # runs on the plugin thread for each new scene.
 [profile.dev.package.sha2]
 opt-level = 3
+
+# Optimizing every dependency for interactive use pushed the cold Windows
+# test build past 45 minutes. Keep the specific overrides above for tests
+# that depend on the solver and plugin frame budget.
+[profile.test]
+opt-level = 0
+
+[profile.test.package."*"]
+opt-level = 0
