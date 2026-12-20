@@ -18,14 +18,16 @@ use bevy::{
             AsBindGroup, RenderPipelineDescriptor, ShaderType, SpecializedMeshPipelineError,
             TextureFormat,
         },
-        renderer::RenderDevice,
+        renderer::{RenderAdapterInfo, RenderDevice},
+        settings::WgpuFeatures,
     },
     shader::ShaderRef,
 };
 use spatial_viewer_ui::{
     scenery::{Background, ScenerySettings, SceneryStatus},
-    ExperimentalSettings,
+    ExperimentalSettings, ViewerNotices,
 };
+use wgpu_types::DeviceType;
 
 use super::{
     picture::Backdrop,
@@ -51,25 +53,45 @@ impl Plugin for EnvironmentRenderer {
             MaterialPlugin::<Haze>::default(),
         ))
         .init_resource::<RayLighting>()
-        .add_systems(Startup, detect_renderer)
         .add_systems(
             Update,
             configure_lighting
                 .after(crate::sync_experimental_settings)
                 .before(crate::sync_scene_camera_experimental_pipeline),
         );
+    }
 
-        #[cfg(feature = "solari")]
-        {
-            // Solari defaults *all* opaque materials to deferred. Only the
-            // landscape opts in, preserving forward billboards and gizmos.
-            app.add_plugins(bevy::solari::prelude::SolariPlugins)
-                .add_plugins((
-                    super::raytrace::TracedPictures,
-                    super::radiance::FilterPlugin,
-                ))
-                .insert_resource(bevy::pbr::DefaultOpaqueRendererMethod::forward());
+    fn finish(&self, app: &mut App) {
+        // RenderPlugin publishes the final adapter here, including when DLSS
+        // falls back to automatic device selection.
+        let adapter = app.world().resource::<RenderAdapterInfo>();
+        let features = app.world().resource::<RenderDevice>().features();
+        let kind = adapter.device_type;
+        if kind == DeviceType::IntegratedGpu {
+            // A broken driver may hide the discrete adapter from enumeration.
+            let solari = if cfg!(feature = "solari") {
+                " Solari is disabled."
+            } else {
+                ""
+            };
+            let message = format!(
+                "Using integrated graphics ({}).{solari} If you expected a dedicated GPU, check its driver.",
+                adapter.name
+            );
+            warn!("{message}");
+            if !app
+                .world()
+                .contains_resource::<crate::ui_gallery::UiGalleryRun>()
+            {
+                app.world_mut()
+                    .resource_mut::<ViewerNotices>()
+                    .post(message);
+            }
         }
+        let available = install_solari(app, kind, features);
+        app.world_mut()
+            .resource_mut::<SceneryStatus>()
+            .solari_available = available;
     }
 }
 
@@ -80,17 +102,52 @@ pub(crate) struct Sun;
 #[derive(Resource, Default)]
 pub(crate) struct RayLighting(pub bool);
 
-fn detect_renderer(mut status: ResMut<SceneryStatus>, device: Res<RenderDevice>) {
+fn solari_supported(adapter: DeviceType, features: WgpuFeatures) -> bool {
+    // Some integrated adapters advertise ray queries but lose the device
+    // at desktop resolutions when ray tracing is active.
+    if adapter == DeviceType::IntegratedGpu {
+        return false;
+    }
     #[cfg(feature = "solari")]
-    let available = device
-        .features()
-        .contains(bevy::solari::prelude::SolariPlugins::required_wgpu_features());
+    {
+        features.contains(bevy::solari::prelude::SolariPlugins::required_wgpu_features())
+    }
     #[cfg(not(feature = "solari"))]
-    let available = {
-        let _ = device;
+    {
+        let _ = features;
         false
-    };
-    status.solari_available = available;
+    }
+}
+
+fn install_solari(app: &mut App, adapter: DeviceType, features: WgpuFeatures) -> bool {
+    if !solari_supported(adapter, features) {
+        return false;
+    }
+    #[cfg(feature = "solari")]
+    {
+        use bevy::solari::{realtime::SolariLightingPlugin, scene::RaytracingScenePlugin};
+
+        // Bevy sets up ray pipelines and acceleration structures even with
+        // no ray-lit cameras. Defer the whole group until the adapter is
+        // known. App::finish only visits plugins present when it began.
+        let plugins: &[&dyn Plugin] = &[
+            &RaytracingScenePlugin,
+            &SolariLightingPlugin,
+            &super::raytrace::TracedPictures,
+            &super::radiance::FilterPlugin,
+        ];
+        for plugin in plugins {
+            plugin.build(app);
+        }
+        // Solari defaults all opaque materials to deferred. Only the landscape opts in.
+        app.insert_resource(bevy::pbr::DefaultOpaqueRendererMethod::forward());
+        for plugin in plugins {
+            plugin.finish(app);
+        }
+    }
+    #[cfg(not(feature = "solari"))]
+    let _ = app;
+    true
 }
 
 #[cfg(feature = "solari")]
@@ -180,7 +237,7 @@ fn configure_lighting(
         "Scenery off · default lighting"
     } else if !status.solari_available {
         if cfg!(feature = "solari") {
-            "Solari unavailable · GPU lacks ray queries"
+            "Solari unavailable on this GPU"
         } else {
             "Solari unavailable · built without the 'solari' feature"
         }
@@ -858,6 +915,28 @@ pub(crate) fn shadows() -> bevy::light::CascadeShadowConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "solari")]
+    #[test]
+    fn integrated_gpus_stay_on_raster_even_when_they_support_ray_queries() {
+        let features = bevy::solari::prelude::SolariPlugins::required_wgpu_features();
+        // A bare app has no RenderApp, shaders or mesh allocator. Even the
+        // setup hooks must be skipped on this adapter.
+        let mut app = App::new();
+        assert!(!install_solari(
+            &mut app,
+            DeviceType::IntegratedGpu,
+            features
+        ));
+        assert!(!app
+            .world()
+            .contains_resource::<bevy::pbr::DefaultOpaqueRendererMethod>());
+        assert!(solari_supported(DeviceType::DiscreteGpu, features));
+        assert!(!solari_supported(
+            DeviceType::DiscreteGpu,
+            WgpuFeatures::empty()
+        ));
+    }
 
     #[cfg(feature = "solari")]
     #[test]

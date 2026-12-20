@@ -47,6 +47,8 @@ uuid = { version = "1", optional = true }
 # Matches the wgpu Bevy 0.18.1 resolves, so the device handed to
 # RenderCreation::Manual is the same type Bevy expects.
 wgpu = { version = "27", optional = true }
+# Match Bevy's adapter type even in builds without the DLSS device path.
+wgpu-types = { version = "27", default-features = false }
 image = { version = "0.25", default-features = false, features = ["bmp", "jpeg", "png", "webp"] }
 # BC1/BC7 block compression for billboard textures: the GPU samples BC7 at
 # 1 byte/px for near Hero surfaces and BC1 at 0.5 byte/px for the instanced
