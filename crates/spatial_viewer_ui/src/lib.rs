@@ -20,6 +20,8 @@ pub use ellipsize::{
 mod experimental_panel;
 mod folder_panel;
 pub mod gallery_stamp;
+mod graphics;
+pub use graphics::{GraphicsSettings, GraphicsStatus};
 pub mod hover_tip;
 pub use hover_tip::{hover_tip_rect, spawn_hover_tip, update_hover_tip, HoverTip};
 mod hud_chrome;
