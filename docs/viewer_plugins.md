@@ -91,9 +91,12 @@ when paired with an OS-trusted backend plugin.
 - **Epoch watchdog**: A `Condvar`-parked watchdog increments the
   Wasmtime epoch only while modules are actively executing (`INIT_EPOCH_MS`
   for `init()`, `FRAME_EPOCH_MS` per frame slice), interrupting any
-  host-call-heavy stall. On Linux and macOS only time the module spent running
-  counts, so a busy machine does not get a well-behaved module quarantined;
-  elsewhere all time does.
+  host-call-heavy stall. On Windows the watchdog thread runs at time-critical
+  priority so a busy machine does not leave epoch ticks waiting for another
+  thread's quantum to end. On Linux, macOS, and x86/x86-64 Windows with an
+  invariant TSC, only time the module spent running counts, so a busy machine
+  does not get a well-behaved module quarantined; elsewhere all time counts,
+  and a warning is logged once.
 - **Fair global frame slicing**: Active modules share a `4 ms` round-robin
   execution slice per worker frame (`MAX_ACTIVE_MODULES = 16`). Each batch
   reserves the full slice, so one ready module runs per worker frame. Deferred

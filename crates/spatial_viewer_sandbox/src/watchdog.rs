@@ -3,7 +3,9 @@
 //! Parks completely on a [`Condvar`] when zero modules are active (zero idle
 //! CPU wakeups) and advances the engine epoch according to actual
 //! [`Instant::now`] elapsed milliseconds (1 ms tick resolution while active) so
-//! OS timer coalescing never stretches preemption timeouts.
+//! OS timer coalescing never stretches preemption timeouts. On Windows, the
+//! watchdog thread raises its priority to time-critical so a busy machine does
+//! not leave epoch ticks waiting for another thread's quantum to end.
 
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -121,6 +123,16 @@ impl Drop for EpochWatchdog {
 }
 
 fn watchdog_loop(engine: &Engine, shared: &WatchdogShared) {
+    // On Windows, run ahead of normal-priority threads so a busy machine does
+    // not delay epoch ticks until a running thread's quantum ends. This loop
+    // must never busy-wait: at priority 15 a spin would starve an entire core
+    // (and hang a single-core VM). Every iteration either parks on `wake` or
+    // sleeps in `thread::sleep(TICK)` before doing bounded atomic work.
+    #[cfg(windows)]
+    if let Err(err) = spatial_thread_time::raise_calling_thread_priority() {
+        log::warn!("could not raise sandbox epoch watchdog thread priority: {err}");
+    }
+
     let mut guard = shared
         .inner
         .lock()

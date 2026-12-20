@@ -9,6 +9,7 @@ rust-version.workspace = true
 anyhow = "1"
 crossbeam-channel = "0.5"
 hex = "0.4"
+log = "0.4"
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.11"

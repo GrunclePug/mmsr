@@ -16,11 +16,11 @@ use spatial_viewer_sandbox::{
     SampledPoint, SceneSnapshot,
 };
 use wasm_encoder::{
-    CanonicalOption, CodeSection, ComponentBuilder, ComponentExportKind, ComponentTypeRef,
-    ComponentValType, ConstExpr, DataSection, EntityType, ExportKind, ExportSection, Function,
-    FunctionSection, GlobalSection, GlobalType, ImportSection, InstanceType, Instruction,
-    MemorySection, MemoryType, Module, ModuleArg, PrimitiveValType, TableSection, TableType,
-    TypeSection, ValType,
+    BlockType, CanonicalOption, CodeSection, ComponentBuilder, ComponentExportKind,
+    ComponentTypeRef, ComponentValType, ConstExpr, DataSection, EntityType, ExportKind,
+    ExportSection, Function, FunctionSection, GlobalSection, GlobalType, ImportSection,
+    InstanceType, Instruction, MemorySection, MemoryType, Module, ModuleArg, PrimitiveValType,
+    TableSection, TableType, TypeSection, ValType,
 };
 
 /// Shared WIT component type indices registered inside a [`ComponentBuilder`].
@@ -1869,4 +1869,29 @@ pub fn sample_scene_snapshot(scene_revision: u64, count: usize) -> SceneSnapshot
         hud_hidden: false,
         sampled_points: Arc::from(sampled),
     }
+}
+
+/// A guest whose `on_event` never returns. Each 64 KiB `memory.fill` costs only
+/// ~6 Wasm fuel but takes microseconds, so in 4 ms it burns < 10_000 fuel (out
+/// of 8_000_000): only the time budget can stop it.
+pub fn spinning_component() -> Vec<u8> {
+    let mut on_event = Function::new([]);
+    on_event.instruction(&Instruction::Loop(BlockType::Empty));
+    on_event.instruction(&Instruction::I32Const(0));
+    on_event.instruction(&Instruction::I32Const(0x55));
+    on_event.instruction(&Instruction::I32Const(65_536));
+    on_event.instruction(&Instruction::MemoryFill(0));
+    on_event.instruction(&Instruction::Br(0));
+    on_event.instruction(&Instruction::End);
+    on_event.instruction(&Instruction::End);
+
+    let core = build_core_plugin_module(&[], false, noop_init_fn(), on_event, vec![]);
+    build_test_component(TestComponentSpec {
+        initial_pages: 1,
+        static_data: vec![],
+        host_imports: vec![],
+        core_module: core,
+        extra_component_import: None,
+        omit_on_event: false,
+    })
 }

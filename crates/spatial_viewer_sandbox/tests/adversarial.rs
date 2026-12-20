@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 
 use common::{
     all_viewer_permissions, build_core_plugin_module, build_test_component, make_test_spec,
-    noop_init_fn, noop_on_event_fn, sample_scene_snapshot, HostImportSpec, TestComponentSpec,
+    noop_init_fn, noop_on_event_fn, sample_scene_snapshot, spinning_component, HostImportSpec,
+    TestComponentSpec,
 };
 use spatial_api::ViewerModuleLimits;
 use spatial_viewer_sandbox::{
@@ -502,31 +503,6 @@ fn enforces_infinite_loop_out_of_fuel() {
         "pre-trap log must be preserved in ModuleFault"
     );
     assert_eq!(engine.resources().wasm_bytes_used(), 0);
-}
-
-/// A guest whose `on_event` never returns. Each 64 KiB `memory.fill` costs only
-/// ~6 Wasm fuel but takes microseconds, so in 4 ms it burns < 10_000 fuel (out
-/// of 8_000_000): only the time budget can stop it.
-fn spinning_component() -> Vec<u8> {
-    let mut on_event = Function::new([]);
-    on_event.instruction(&Instruction::Loop(BlockType::Empty));
-    on_event.instruction(&Instruction::I32Const(0));
-    on_event.instruction(&Instruction::I32Const(0x55));
-    on_event.instruction(&Instruction::I32Const(65_536));
-    on_event.instruction(&Instruction::MemoryFill(0));
-    on_event.instruction(&Instruction::Br(0));
-    on_event.instruction(&Instruction::End);
-    on_event.instruction(&Instruction::End);
-
-    let core = build_core_plugin_module(&[], false, noop_init_fn(), on_event, vec![]);
-    build_test_component(TestComponentSpec {
-        initial_pages: 1,
-        static_data: vec![],
-        host_imports: vec![],
-        core_module: core,
-        extra_component_import: None,
-        omit_on_event: false,
-    })
 }
 
 #[test]
