@@ -1326,7 +1326,7 @@ pub(crate) fn handle_input(
     }
     let mut clicked_tile = false;
     if !handled_sub_btn && !panel.review.committing && !combo.is_open() {
-        let shift = controls.pressed(Action::AddToSelection);
+        let shift = controls.pressed(Action::DiscoverRangeSelect);
         for (interaction, slot, computed, transform) in &tile_slots {
             if interaction.is_changed()
                 && *interaction == Interaction::Pressed

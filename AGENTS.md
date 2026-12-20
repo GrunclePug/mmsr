@@ -54,4 +54,3 @@
 - Only fullscreen modal overlays that pause the world (`UiInputCapture::menu_open`,
   such as the pause menu or the 2D Discover overlay) suspend right-drag camera
   look.
-

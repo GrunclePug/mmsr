@@ -2722,6 +2722,22 @@ pub fn discover_modal_open(
     pause_menu.discovering() && !in_world.is_some_and(|world| world.enabled)
 }
 
+/// Opens Discover and immediately sets [`UiInputCapture::menu_open`] when
+/// Discover is configured as the 2D fullscreen modal overlay, so world input
+/// and active camera flights stand down on the opening frame itself.
+pub fn open_discovery_with_capture(
+    pause_menu: &mut PauseMenuState,
+    in_world: Option<&DiscoverInWorld>,
+    ui_capture: Option<&mut UiInputCapture>,
+) {
+    pause_menu.open_discovery();
+    if discover_modal_open(pause_menu, in_world) {
+        if let Some(capture) = ui_capture {
+            capture.menu_open = true;
+        }
+    }
+}
+
 /// Logical width the Discover UI is laid out against: the offscreen texture's
 /// width in world mode, the window's width otherwise.
 pub(crate) fn interface_window_width(

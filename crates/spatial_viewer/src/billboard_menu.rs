@@ -607,10 +607,17 @@ fn billboard_menu_model(
     model
 }
 
+#[derive(bevy::ecs::system::SystemParam)]
+pub(crate) struct BillboardDiscoveryParams<'w> {
+    pause: Option<ResMut<'w, spatial_viewer_ui::PauseMenuState>>,
+    panel: Option<ResMut<'w, spatial_viewer_ui::discovery_panel::Panel>>,
+    in_world: Option<Res<'w, spatial_viewer_ui::DiscoverInWorld>>,
+    ui_capture: Option<ResMut<'w, UiInputCapture>>,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_billboard_menu_commands(
-    mut pause: Option<ResMut<spatial_viewer_ui::PauseMenuState>>,
-    mut discovery: Option<ResMut<spatial_viewer_ui::discovery_panel::Panel>>,
+    mut discovery: BillboardDiscoveryParams,
     controls: Res<VideoControlsState>,
     video_playback: Res<VideoPlaybackState>,
     probes: Res<MediaProbes>,
@@ -634,21 +641,35 @@ pub(crate) fn apply_billboard_menu_commands(
                     point_key: Some(key),
                     ..
                 })),
-            ) = (pause.as_mut(), discovery.as_mut(), target.0.as_ref())
-            {
+            ) = (
+                discovery.pause.as_deref_mut(),
+                discovery.panel.as_deref_mut(),
+                target.0.as_ref(),
+            ) {
                 if panel.can_target(true) {
                     let display = (!path.is_empty()).then(|| file_name(path));
                     panel.open_target_named(key.to_string(), display);
-                    pause.open_discovery();
+                    spatial_viewer_ui::open_discovery_with_capture(
+                        pause,
+                        discovery.in_world.as_deref(),
+                        discovery.ui_capture.as_deref_mut(),
+                    );
                 }
             }
             continue;
         }
         if command == BillboardMenuCommand::Discover {
-            if let (Some(pause), Some(panel)) = (pause.as_mut(), discovery.as_mut()) {
+            if let (Some(pause), Some(panel)) = (
+                discovery.pause.as_deref_mut(),
+                discovery.panel.as_deref_mut(),
+            ) {
                 if panel.available() {
                     panel.open_plain();
-                    pause.open_discovery();
+                    spatial_viewer_ui::open_discovery_with_capture(
+                        pause,
+                        discovery.in_world.as_deref(),
+                        discovery.ui_capture.as_deref_mut(),
+                    );
                 }
             }
             continue;
@@ -1864,6 +1885,131 @@ mod tests {
                 .is_open(),
             "empty space inside a composite Placeable's aggregate bounds must not block right-click"
         );
+    }
+
+    #[test]
+    fn billboard_menu_opening_2d_discover_sets_modal_capture_before_camera_flight() {
+        for command in [
+            BillboardMenuCommand::Discover,
+            BillboardMenuCommand::FindSimilar,
+        ] {
+            let mut app = App::new();
+            app.add_plugins(MinimalPlugins)
+                .add_message::<FolderCommand>()
+                .add_message::<WorldRightClick>()
+                .init_resource::<ButtonInput<KeyCode>>()
+                .init_resource::<ButtonInput<MouseButton>>()
+                .init_resource::<spatial_viewer_ui::ControlBindings>()
+                .init_resource::<spatial_viewer_ui::ControlInputState>()
+                .init_resource::<spatial_viewer_ui::TypingFocus>()
+                .init_resource::<spatial_viewer_ui::AnimationSettings>()
+                .init_resource::<spatial_viewer_ui::PauseMenuState>()
+                .insert_resource(spatial_viewer_ui::DiscoverInWorld {
+                    enabled: false,
+                    ..default()
+                })
+                .init_resource::<UiInputCapture>()
+                .init_resource::<crate::RightDragCursorState>()
+                .insert_resource(spatial_viewer_ui::NavigationSettings::new(20.0, 20.0))
+                .init_resource::<spatial_viewer_ui::AxisGizmoState>()
+                .init_resource::<crate::manual_spacing::SelectionState>()
+                .init_resource::<VideoControlsState>()
+                .init_resource::<VideoPlaybackState>()
+                .init_resource::<MediaProbes>()
+                .insert_resource(MediaSettings::in_memory())
+                .insert_resource(ItemActions::new(false))
+                .init_resource::<spatial_viewer_ui::StartMenuState>()
+                .init_resource::<spatial_viewer_ui::DownloadSettings>()
+                .insert_resource(crate::tests::test_scene())
+                .init_non_send_resource::<ClipboardHandle>()
+                .insert_resource(BillboardMenuTarget(Some(MenuTarget::Billboard(MenuItem {
+                    image_id: 1,
+                    point_key: Some(Arc::from("seed.png")),
+                    primary_rev: 0,
+                    settings_key: Arc::from("seed.png"),
+                    path: Arc::from("seed.png"),
+                    is_video: false,
+                }))))
+                .init_resource::<ContextMenu<BillboardMenuCommand>>()
+                .init_resource::<ImageMorph>()
+                .init_resource::<crate::fit_view::CameraFlight>()
+                .insert_resource({
+                    let mut panel = spatial_viewer_ui::discovery_panel::Panel::default();
+                    panel.offer.crawlers.push(spatial_api::CrawlerOffer {
+                        generation: (1, 1),
+                        plugin_id: "gallery".into(),
+                        label: "Photos".into(),
+                    });
+                    panel.offer.semantic_target = true;
+                    panel
+                })
+                .add_systems(
+                    Update,
+                    (
+                        apply_billboard_menu_commands,
+                        crate::fly_camera_controls,
+                        crate::fit_view::fly_camera_to_fit,
+                    )
+                        .chain(),
+                );
+
+            let start_pose = Transform::from_xyz(0.0, 0.0, 10.0);
+            let camera_entity = app
+                .world_mut()
+                .spawn((
+                    start_pose,
+                    FlyCamera {
+                        yaw: 0.0,
+                        pitch: 0.0,
+                        sensitivity: 0.01,
+                        velocity: Vec3::ZERO,
+                        velocity_response: 6.5,
+                    },
+                ))
+                .id();
+            app.world_mut()
+                .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+                    std::time::Duration::from_millis(50),
+                ));
+            // Warm up one tick with no active flight, then start a flight and open 2D Discover
+            // on the very same frame.
+            app.update();
+            {
+                let mut flight = app
+                    .world_mut()
+                    .resource_mut::<crate::fit_view::CameraFlight>();
+                crate::fit_view::fly_to_pose(
+                    &mut flight,
+                    &start_pose,
+                    Vec3::new(0.0, 0.0, -20.0),
+                    Quat::IDENTITY,
+                );
+            }
+            app.world_mut()
+                .resource_mut::<ContextMenu<BillboardMenuCommand>>()
+                .activate(command.clone(), true);
+
+            app.update();
+
+            assert!(
+                app.world()
+                    .resource::<spatial_viewer_ui::PauseMenuState>()
+                    .discovering(),
+                "{command:?} must open Discover"
+            );
+            assert!(
+                app.world().resource::<UiInputCapture>().menu_open,
+                "{command:?} opening 2D Discover must set UiInputCapture::menu_open immediately"
+            );
+            assert_eq!(
+                app.world()
+                    .get::<Transform>(camera_entity)
+                    .unwrap()
+                    .translation,
+                start_pose.translation,
+                "{command:?} opening 2D Discover must halt active camera flight on the opening frame"
+            );
+        }
     }
 }
 

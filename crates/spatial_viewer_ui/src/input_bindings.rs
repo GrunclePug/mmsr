@@ -743,6 +743,7 @@ actions! {
     DiscoverFocusUp,
     DiscoverFocusDown,
     DiscoverToggleSelect,
+    DiscoverRangeSelect,
     DiscoverSelectAll,
     DiscoverClearSelection,
     DiscoverPreview,
@@ -843,6 +844,7 @@ impl Action {
             | Self::DiscoverFocusUp
             | Self::DiscoverFocusDown
             | Self::DiscoverToggleSelect
+            | Self::DiscoverRangeSelect
             | Self::DiscoverSelectAll
             | Self::DiscoverClearSelection
             | Self::DiscoverPreview
@@ -941,6 +943,7 @@ impl Action {
             Self::DiscoverFocusUp => "Move Review focus up",
             Self::DiscoverFocusDown => "Move Review focus down",
             Self::DiscoverToggleSelect => "Toggle selection on focused tile",
+            Self::DiscoverRangeSelect => "With a click: select a range of Review tiles",
             Self::DiscoverSelectAll => "Select all visible Review tiles",
             Self::DiscoverClearSelection => "Clear Review selection",
             Self::DiscoverPreview => "Open in-modal preview for focused tile",
@@ -1023,6 +1026,7 @@ impl Action {
             | Self::DiscoverFocusUp
             | Self::DiscoverFocusDown
             | Self::DiscoverToggleSelect
+            | Self::DiscoverRangeSelect
             | Self::DiscoverSelectAll
             | Self::DiscoverClearSelection
             | Self::DiscoverPreview
@@ -1045,7 +1049,10 @@ impl Action {
     fn modifies_another(self) -> bool {
         matches!(
             self,
-            Self::MoveFaster | Self::StepThroughDepth | Self::DiscoverRotateFine
+            Self::MoveFaster
+                | Self::StepThroughDepth
+                | Self::DiscoverRotateFine
+                | Self::DiscoverRangeSelect
         )
     }
 
@@ -1206,6 +1213,7 @@ impl Action {
             Self::DiscoverToggleSelect => {
                 own(Press, const { &[key(KeyCode::Space), key(KeyCode::Enter)] })
             }
+            Self::DiscoverRangeSelect => own(Hold, const { &[SHIFT] }),
             Self::DiscoverSelectAll => {
                 own(Press, const { &[with(Modifiers::CTRL, KeyCode::KeyA)] })
             }
@@ -2511,6 +2519,8 @@ mod tests {
             trajectory: bool,
             play_pause: bool,
             undo: bool,
+            add_to_selection: bool,
+            discover_range_select: bool,
             discover_preview: bool,
             pause_menu: bool,
         }
@@ -2519,6 +2529,8 @@ mod tests {
             out.trajectory = input.just_pressed(Action::TrajectoryPlayPause);
             out.play_pause = input.just_pressed(Action::PlayPause);
             out.undo = input.just_pressed(Action::Undo);
+            out.add_to_selection = input.pressed(Action::AddToSelection);
+            out.discover_range_select = input.pressed(Action::DiscoverRangeSelect);
             out.discover_preview = input.just_pressed(Action::DiscoverPreview);
             out.pause_menu = input.just_pressed(Action::PauseMenu);
         }
@@ -2542,6 +2554,7 @@ mod tests {
             keys.press(KeyCode::KeyK);
             keys.press(KeyCode::ControlLeft);
             keys.press(KeyCode::KeyZ);
+            keys.press(KeyCode::ShiftLeft);
             keys.press(KeyCode::KeyI);
             keys.press(KeyCode::Escape);
         }
@@ -2549,11 +2562,11 @@ mod tests {
 
         let snap = app.world().resource::<Snapshot>();
         assert!(
-            !snap.trajectory && !snap.play_pause && !snap.undo,
+            !snap.trajectory && !snap.play_pause && !snap.undo && !snap.add_to_selection,
             "world actions must stay silent while a modal (such as 2D Discover) is open"
         );
         assert!(
-            snap.discover_preview && snap.pause_menu,
+            snap.discover_range_select && snap.discover_preview && snap.pause_menu,
             "Discovery and Everywhere actions must stay active while 2D Discover is open"
         );
     }

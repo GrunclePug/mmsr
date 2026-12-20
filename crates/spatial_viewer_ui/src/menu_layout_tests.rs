@@ -5380,6 +5380,81 @@ mod discover_layout_tests {
     }
 
     #[test]
+    fn review_shift_click_range_selects_three_tiles_in_both_2d_and_3d_modes() {
+        use crate::{Action, ControlBindings, Input};
+
+        for in_world in [false, true] {
+            let mut app = rv_review(UVec2::new(1440, 900), 8);
+            app.add_systems(
+                PreUpdate,
+                crate::update_ui_input_capture.after(bevy::ui::UiSystems::Focus),
+            );
+            set_discover_in_world(&mut app, in_world);
+            settle(&mut app);
+            assert_eq!(
+                app.world().resource::<crate::UiInputCapture>().menu_open,
+                !in_world,
+                "2D overlay sets menu_open while 3D in-world leaves the scene live (in_world={in_world})"
+            );
+
+            let find_tile = |app: &mut App, digest: &str| {
+                let world = app.world_mut();
+                let mut slots = world.query::<(Entity, &ReviewTileSlot)>();
+                slots
+                    .iter(world)
+                    .find(|(_, slot)| slot.digest == digest)
+                    .map(|(entity, _)| entity)
+                    .unwrap()
+            };
+            let tile_0 = find_tile(&mut app, "dig-000");
+            let tile_2 = find_tile(&mut app, "dig-002");
+
+            // Plain click selects tile 0 and anchors the range.
+            rv_click(&mut app, tile_0, 1);
+            {
+                let panel = app.world().resource::<Panel>();
+                assert_eq!(panel.review.selected.len(), 1);
+                assert!(panel.review.selected.contains("dig-000"));
+            }
+
+            // Hold Shift (resolved through ControlBindings for DiscoverRangeSelect)
+            // and click tile 2: must select all three tiles (dig-000, dig-001, dig-002)
+            // in both 2D overlay mode (menu_open == true) and 3D in-world mode.
+            let shift_key = app
+                .world()
+                .resource::<ControlBindings>()
+                .chords(Action::DiscoverRangeSelect)
+                .find_map(|chord| match chord.input {
+                    Input::Modifier(modifier) => Some(modifier.keys()[0]),
+                    Input::Key(code) => Some(code),
+                    _ => None,
+                })
+                .expect("DiscoverRangeSelect must have a keyboard binding");
+            app.world_mut()
+                .resource_mut::<ButtonInput<KeyCode>>()
+                .press(shift_key);
+            rv_click(&mut app, tile_2, 1);
+            app.world_mut()
+                .resource_mut::<ButtonInput<KeyCode>>()
+                .release(shift_key);
+
+            let panel = app.world().resource::<Panel>();
+            assert_eq!(
+                panel.review.selected.len(),
+                3,
+                "Shift-click across three tiles must select the entire range (in_world={in_world}, selected={:?})",
+                panel.review.selected
+            );
+            for digest in ["dig-000", "dig-001", "dig-002"] {
+                assert!(
+                    panel.review.selected.contains(digest),
+                    "expected {digest} in Shift-click range (in_world={in_world})"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn in_world_review_right_click_consumes_world_right_click_not_raw_press() {
         use crate::discovery_panel::DiscoverTileCommand;
         use crate::ContextMenu;

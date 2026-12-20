@@ -4940,6 +4940,48 @@ mod tests {
                 .is_open(),
             "a release-frame look flick must also dismiss any open context menu"
         );
+
+        // 7. Releasing an already-established look-drag with motion arriving on
+        //    the release frame applies that final delta and emits no click.
+        app.world_mut().write_message(MouseButtonInput {
+            button: look_button,
+            state: ButtonState::Pressed,
+            window: window_entity,
+        });
+        app.update();
+        app.world_mut().write_message(MouseMotion {
+            delta: Vec2::new(18.0, 0.0),
+        });
+        app.update();
+        assert!(
+            app.world()
+                .resource::<RightDragCursorState>()
+                .look_dragging(),
+            "look-drag is established before release"
+        );
+        let yaw_before_established_release =
+            app.world().get::<FlyCamera>(camera_entity).unwrap().yaw;
+        app.world_mut().write_message(MouseMotion {
+            delta: Vec2::new(16.0, 0.0),
+        });
+        app.world_mut().write_message(MouseButtonInput {
+            button: look_button,
+            state: ButtonState::Released,
+            window: window_entity,
+        });
+        app.update();
+        assert!(
+            (app.world().get::<FlyCamera>(camera_entity).unwrap().yaw
+                - yaw_before_established_release)
+                .abs()
+                > 0.08,
+            "final motion arriving on an established look-drag release must still rotate the camera"
+        );
+        assert_eq!(
+            app.world().resource::<Messages<WorldRightClick>>().len(),
+            0,
+            "releasing an established look-drag never emits WorldRightClick"
+        );
     }
 
     #[test]

@@ -451,12 +451,11 @@ pub fn input(
         controls.pill_expanded = false;
         entry.cancel();
         panel.open_plain();
-        pause.open_discovery();
-        if crate::discover_modal_open(&pause, in_world.as_deref()) {
-            if let Some(capture) = ui_capture.as_deref_mut() {
-                capture.menu_open = true;
-            }
-        }
+        crate::open_discovery_with_capture(
+            &mut pause,
+            in_world.as_deref(),
+            ui_capture.as_deref_mut(),
+        );
     }
 }
 
