@@ -14,6 +14,7 @@ pub const MAX_TARGET_SIDE: usize = 1024;
 pub struct Target {
     width: usize,
     height: usize,
+    pixel_aspect: f32,
     /// Summed-area table of linear RGB, `(width + 1) * (height + 1)` entries.
     sums: Vec<[f64; 3]>,
 }
@@ -58,12 +59,20 @@ impl Target {
         Some(Self {
             width: kept_width,
             height: kept_height,
+            pixel_aspect: 1.0,
             sums,
         })
     }
 
+    /// Non-square video samples change the displayed shape, not the
+    /// normalized coordinates used to look up colors.
+    pub fn with_pixel_aspect(mut self, aspect: f32) -> Self {
+        self.pixel_aspect = aspect;
+        self
+    }
+
     pub fn aspect(&self) -> f32 {
-        self.width as f32 / self.height as f32
+        self.width as f32 * self.pixel_aspect / self.height as f32
     }
 
     /// Average color of the rectangle from `min` to `max`, in fractions of

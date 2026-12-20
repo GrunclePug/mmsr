@@ -26,8 +26,10 @@ mod solve;
 mod target;
 #[cfg(test)]
 mod testing;
+mod video;
 
 pub use color::{Thumbnail, THUMBNAIL_CELLS, THUMBNAIL_SIDE};
 pub use fit::{Framing, View};
 pub use solve::{solve, Colors, Problem, Progress, Stage};
 pub use target::Target;
+pub use video::VideoFit;
