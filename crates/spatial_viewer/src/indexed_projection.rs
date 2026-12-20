@@ -90,6 +90,11 @@ impl ProjectionIndex {
         self.slots.len()
     }
 
+    #[cfg(test)]
+    pub(crate) fn reserve(&mut self, additional: usize) {
+        self.slots.reserve(additional);
+    }
+
     /// Whether the index still names every keyed point's slot. Linear; for
     /// tests and debug checks.
     #[cfg(test)]
@@ -444,28 +449,51 @@ mod tests {
         // Each run applies the delta to fresh copies, made outside the timed
         // part; a rebuild of the result is timed between runs, so a busy
         // spell slows both alike.
+        //
+        // `Vec::clone` allocates exact capacity (`COUNT`), so without reserve
+        // every run's net +400 inserts hits an O(n) Vec doubling of the whole
+        // points buffer inside the timed delta (cheap via `mremap` on Linux,
+        // full allocate-and-copy on Windows). Reserve headroom outside the
+        // timer so the delta measures amortized O(delta) work, and assign over
+        // `index` so the timed rebuild includes dropping the old index,
+        // matching `session_stream.rs`.
         let (mut best_delta, mut best_rebuild) = (Duration::MAX, Duration::MAX);
         for run in 0..RUNS {
             let mut page = start.clone();
+            page.points.reserve(upserts.len());
             let mut index = start_index.clone();
+            index.reserve(upserts.len());
             let mut stable = StablePositions::default();
             let upserts = upserts.clone();
+            let points_ptr_before = page.points.as_ptr();
 
             let started = Instant::now();
             let report = index.apply_delta(&mut page, upserts, &removals, &mut stable);
             best_delta = best_delta.min(started.elapsed());
 
+            assert_eq!(
+                page.points.as_ptr(),
+                points_ptr_before,
+                "pre-reserved page.points must not reallocate during apply_delta"
+            );
             assert_eq!(report.removed.len(), 100);
             assert_eq!(report.inserted.len(), 500);
+            assert_eq!(report.replaced.len(), 500);
+            assert!(report.caps_only.is_empty());
+            assert_eq!(report.unchanged, 0);
+            assert_eq!(report.skipped, 0);
             if run == 0 {
                 assert_eq!(model(&page), expected);
                 assert!(index.is_coherent_with(&page.points));
             }
 
             let started = Instant::now();
-            // Bound, so it is dropped after the timed part.
-            let _rebuilt = std::hint::black_box(ProjectionIndex::build(&page.points));
+            // Assign over the live index so the timed rebuild includes
+            // dropping the old index, matching `session_stream.rs`, while the
+            // newly built index is dropped after the timer stops.
+            index = std::hint::black_box(ProjectionIndex::build(&page.points));
             best_rebuild = best_rebuild.min(started.elapsed());
+            std::hint::black_box(&index);
         }
         // A rebuild of the index alone costs tens of milliseconds even in a
         // release build; applying the delta must not come near it.
