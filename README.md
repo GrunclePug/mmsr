@@ -302,6 +302,14 @@ jumps straight to where it ends; a strip that does not follow the view stays
 put along its video's bottom edge. Moving the view, and billboards turning to
 face it, are not animations. The settings are kept between sessions.
 
+### Graphics
+
+**Pause → Settings → Graphics** shows the active GPU and lighting mode.
+Adjust **Render scale**, **Raster shadow maps** and **Solari ray-traced
+lighting** here. Solari lights terrain in billboard mode and works with
+shadow maps off. Integrated GPUs use raster lighting. DLSS options remain
+in **Pause → Experimental**.
+
 ### Scenery
 
 In **Pause → Scenery**, pick **Sunset** and try **Horizon** for a low view

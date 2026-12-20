@@ -30,13 +30,13 @@ background. A failed choice keeps the last good picture, or shows the sky if
 there isn't one. The texture is scaled to fit the GPU, at most 8192 pixels
 on a side and about 33.5 megapixels in total.
 
-The five presets also set lighting and physics. **Lagoon** has a turquoise
+The five presets set the sun, colors and physics. **Lagoon** has a turquoise
 lake and Earth gravity. **Sunset** lowers the sun and softens the waves.
 **Alpine** replaces the lake with a dry valley. **Midnight** uses cold
 moonlight and Moon gravity. **Blood Moon** pairs a looming crimson moon
 and gothic night atmosphere with Japanese cherry-blossom groves, a lake
 Torii gate, glowing stone lanterns and drifting sakura petals. Applying a
-preset keeps your last photo, panorama rotation and Solari preference.
+preset keeps your last photo, panorama rotation and graphics preferences.
 **Blood moon** and **Cherry blossoms & shrine** can also be toggled
 independently on any scene.
 
@@ -128,17 +128,30 @@ cannot read the path or the picture.
 Default builds enable both `solari` and `dlss` after running
 `./scripts/setup_sdks.sh` (or `.\scripts\setup_sdks.ps1`). To build without
 the NVIDIA SDK, pass `--no-default-features --features solari` (or
-`--no-default-features` for raster only). With a Vulkan device that
-supports the required ray queries, select **Solari ray-traced lighting** or
-pass `--solari`. Keep **Terrain** and **Cast shadows** on in billboard
-mode. The lighting status shows when the viewer falls back to raster
-lighting.
+`--no-default-features` for raster only).
+
+Open **Pause → Settings → Graphics** to see the GPU in use and the
+current lighting mode. Enable **Solari ray-traced lighting** there, or
+pass `--solari` for one session. The viewer uses Solari when **Terrain**
+is on in **Scenery** and the catalog uses billboards. Turning off
+**Raster shadow maps** leaves ray tracing active. That switch controls
+shadows on raster surfaces such as water.
+
+The viewer keeps your choices when you turn Scenery off or change
+presets. It reads older lighting choices from the saved scenery settings
+and writes them under `graphics` on the next save.
+
+Solari requires a Vulkan device with ray query support. The viewer uses
+raster lighting on integrated GPUs, even if they advertise ray queries.
+If the startup notice shows integrated graphics when you expected a
+dedicated GPU, check the dedicated GPU driver. The lighting readout also
+explains when Solari is unavailable or waiting for terrain.
 
 Solari calculates direct and indirect illumination on the terrain, trees
 and shrine structures. A two-pass filter smooths the lighting on those
 surfaces when Ray Reconstruction is inactive. Up to 256 nearby loaded
 pictures contribute to ray-traced lighting and occlusion. Burning pictures
-are emissive. Water uses an HDR planar reflection and shadow maps. The
+are emissive. Water uses an HDR planar reflection and optional shadow maps. The
 viewer falls back to raster lighting if the resident material textures
 approach Solari's binding limit.
 
