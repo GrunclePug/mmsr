@@ -316,7 +316,7 @@ A viewer plugin can have the catalog rearranged into another image (see
 `spatial_morph` works out where every item goes, on a thread of its own and from
 16 by 16 cell thumbnails alone; the viewer's `image_morph` flies and draws them.
 
-A morph is made for one view, the one the camera has when it starts, and keeps
+A still morph is made for one view, the one the camera has when it starts, and keeps
 to it however the camera moves after. The work goes from cheap to rigorous, and
 every improvement is shown as it is found:
 
@@ -359,8 +359,23 @@ on screen for its picture to show more than the thumbnail.
 The arrangement is never written anywhere, and the layout the items came from is
 what **Restore layout** brings back. Dragging images and the cutaway are off
 meanwhile, since neither means anything in a picture. Items that join the
-catalog during a morph stand where the layout has them until the next one
-starts.
+catalog during a still morph stay in the layout until the next morph starts.
+
+A video morph waits for the thumbnail pass, then matches the mean Oklab color
+of each item to one slot per frame. It keeps the previous assignment and
+tries a fixed number of improving swaps. Each fit is shown directly, with up
+to three more prepared in order. FFmpeg supplies the presentation times.
+The morph owns an independent clock and sound on the viewer's audio output.
+The billboard strip reads that clock and the video's playback settings. Sound
+waits for the first fit, then the picture follows the audio clock. The output
+thread can only play through the buffered fits, so a late fit holds both.
+Without sound, the clock follows elapsed time. Seeking replaces the decoder
+and worker, starting from the keyframe before the requested position.
+
+Moving or turning the camera transforms the current fit immediately. A changed
+projection or catalog cancels the worker and fits the buffered frames again.
+With looping off, the last frame stays paused and can be replayed or scrubbed.
+Stopping leaves the last arrangement in world space.
 
 Thumbnails of the whole catalog are read from the moment a target is chosen,
 smallest file first on two to eight threads, and kept in

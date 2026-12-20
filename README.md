@@ -323,19 +323,30 @@ gravity, Solari and Ray Reconstruction.
 
 ### Image Morph
 
-Enable **Image Morph** in **Plugins** to turn the catalog into another image.
-Choose that image from a file, from the selected image, or by right-clicking one
-and picking **Use as morph target**, then press **Morph** in the panel. The
-images fly to where they make up the target as seen from where the camera is,
-and keep improving on it until that stops paying off. Flying around meanwhile
-changes nothing about the picture they make. **Morph from here** makes it again
-for the current view, starting from where the images are. **Stop** halts
-everything where it is, and **Restore layout** brings everything back: the
-arrangement of the catalog is never changed.
+Enable **Image Morph** in **Plugins**. Choose an image or local video with
+**Choose file…**, **Use selected**, or **Use as morph target** in an item's
+right-click menu. Pick **Whole image** or **Fill screen**, then press **Morph**.
 
-Choosing a target reads every image of the catalog once, which can take minutes
-for a large one on a slow disk. Morphing can start meanwhile, and takes in the
-images as their colors come in. They are kept in a small cache for next time.
+For a still, the images fly into place and keep improving the picture from
+the starting viewpoint. You can fly around the result. **Morph from here**
+fits it again from your new viewpoint.
+
+For a video, the catalog forms each frame in turn and follows the camera as
+you move. Move the pointer to reveal the video strip. Click the speaker to
+mute, hover over it to adjust volume, or drag the timeline to seek. **K**
+plays or pauses the morph. **J** and **L** seek back and forward five seconds.
+Right-click the strip for looping, speed, audio track and audio delay.
+
+Sound waits for the first fit and slows with the picture if a fit runs late.
+A clip loops by default. With **Loop** off, it pauses on the last frame.
+Press **K** to replay or drag the timeline to another frame.
+**Morph from here** restarts the clip. **Stop** silences it and freezes the
+arrangement. **Restore layout** brings everything back. The saved layout
+never changes.
+
+Choosing a target reads the catalog's colors, which can take minutes on a slow
+disk. A still starts matching as colors arrive. Video waits for the colors
+before the first frame. The viewer caches them for next time.
 
 ## Command-line options
 

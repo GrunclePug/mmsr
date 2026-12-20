@@ -200,16 +200,18 @@ buffers (`1..=1024` pixels per side) and present them inside a Surface A
 ### Morphing the catalog (`spatial:viewer/morph`)
 
 Modules with `viewer_morph` can arrange the catalog so that together its images
-look like another image. The viewer does the arranging, the flying and the
-drawing (see [design.md](design.md#morphing)); a module only chooses and
-controls, so it never sees a path or a pixel of the catalog:
+look like another image or a local video. The viewer handles the arrangement,
+animation and drawing (see [design.md](design.md#morphing)). Modules can choose
+a target and control the morph without seeing catalog paths or pixels.
 
 - `choose-target` opens the viewer's own file dialog, and `use-selection` takes
   the one item the user has selected, when `get-status` says there is one.
 - `start(framing)` morphs for the view the camera has right then: the `whole`
   target as large as the screen allows, or cropped to `fill` the screen. It
   starts over if a morph is already running. `stop` halts everything where it
-  is and `restore` brings the layout back.
+  is and `restore` brings the layout back. Video fits follow the camera during
+  playback. The viewer owns the video strip and audio. It applies the file's
+  playback settings and holds the final arrangement when looping is off.
 - `get-status` reports the target's file name and size, what the viewer is
   doing, how alike the result is, and why the last command did nothing.
   `draw-preview(surface-id)` has the viewer draw the target onto one of the
@@ -485,10 +487,11 @@ exceeds its memory/surface limits, or traps at runtime:
 - **How it works**:
   - `panel.rs` turns the morph's status into a widget tree and nothing else:
     the target's preview and name, how to frame it, **Morph**, **Stop** and
-    **Restore layout** as they apply, and a likeness meter.
-  - Every event ends in one `morph::get_status()`; the panel is only rebuilt
-    when what it shows changed. It does without `viewer_scene_read`: whether the
-    selected image can be the target is part of the status.
+    **Restore layout** as they apply, plus a likeness meter for stills.
+    The viewer displays video progress on the playback strip.
+  - Every event reads `morph::get_status()`. The panel
+    only rebuilds when its contents change. The status reports whether the
+    selected item can be the target, so the plugin needs no `viewer_scene_read` permission.
   - Clicks call the matching `morph` command. Errors the viewer meets later,
     such as an unreadable file, come back as the status's notice.
 
