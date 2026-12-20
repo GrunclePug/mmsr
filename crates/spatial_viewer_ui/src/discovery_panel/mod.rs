@@ -488,15 +488,21 @@ pub fn display(
     }
 }
 
-/// Natural aspect ratio (`width / height`) for `handle`, preferring the decoded
-/// GPU `Image` asset's actual pixel dimensions over item metadata, and falling
-/// back to `1.0` if unknown.
+/// Natural aspect ratio (`width / height`) for `handle`, preferring the
+/// recorded unpadded decoded pixel size, then the GPU `Image` asset dimensions,
+/// then item metadata, and falling back to `1.0` if unknown.
 pub(crate) fn image_aspect(
     handle: &Handle<Image>,
+    bank: Option<&PreviewTextureBank>,
     images: Option<&Assets<Image>>,
     fallback_w: u32,
     fallback_h: u32,
 ) -> f32 {
+    if let Some(sz) = bank.and_then(|b| b.image_sizes.get(&handle.id())) {
+        if sz.x > 0 && sz.y > 0 {
+            return sz.x as f32 / sz.y as f32;
+        }
+    }
     if let Some(img) = images.and_then(|assets| assets.get(handle)) {
         let sz = img.size();
         if sz.x > 0 && sz.y > 0 {
@@ -817,12 +823,18 @@ pub fn apply_discover_pointer(
             continue;
         }
         let cursor = cursor.unwrap();
+        let inv_scale = computed.inverse_scale_factor();
+        let physical_cursor = if inv_scale.is_finite() && inv_scale > 0.0 {
+            cursor / inv_scale
+        } else {
+            cursor
+        };
         let visible = visibility.is_none_or(|visibility| visibility.get());
         let contains = visible
             && computed.size() != Vec2::ZERO
-            && computed.contains_point(*transform, cursor)
-            && !clipped_by_ancestor(cursor, entity, &clipping, &child_of);
-        let normalized = computed.normalize_point(*transform, cursor);
+            && computed.contains_point(*transform, physical_cursor)
+            && !clipped_by_ancestor(physical_cursor, entity, &clipping, &child_of);
+        let normalized = computed.normalize_point(*transform, physical_cursor);
         if let Some(mut relative_cursor) = relative_cursor {
             let next = RelativeCursorPosition {
                 cursor_over: contains,

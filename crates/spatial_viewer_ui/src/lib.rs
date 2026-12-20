@@ -2722,15 +2722,17 @@ pub(crate) fn interface_window_width(
     windows.single().ok().map_or(1440.0, Window::width)
 }
 
-/// Scale factor of the Discover UI target: 1.0 on the offscreen texture, the
-/// window's scale factor otherwise.
+/// Scale factor of the Discover UI target: the offscreen target's pixel density
+/// while in world, or the window's scale factor otherwise.
 pub(crate) fn interface_scale_factor(
     windows: &Query<&Window, With<PrimaryWindow>>,
     in_world: Option<&DiscoverInWorld>,
     pause_menu: &PauseMenuState,
 ) -> f32 {
     if discover_in_world_active(in_world, pause_menu) {
-        return 1.0;
+        return in_world
+            .map(DiscoverInWorld::effective_scale_factor)
+            .unwrap_or(1.0);
     }
     windows.single().ok().map_or(1.0, Window::scale_factor)
 }

@@ -1612,7 +1612,7 @@ pub(crate) fn open_preview(panel: &mut Panel, digest: String) {
         .any(|item| item.digest == digest && spatial_api::review_item_is_video(item))
     {
         panel.push_action(DiscoveryUiAction::RequestThumbnails {
-            requests: vec![(digest, 448)],
+            requests: vec![(digest, spatial_api::MAX_THUMBNAIL_SIDE)],
         });
     } else {
         panel.push_action(DiscoveryUiAction::RequestOriginal { digest });
@@ -2179,8 +2179,9 @@ pub(crate) fn sync_tiles_a(
         thumb_box_sizes.insert((tb.0, tb.1), inner);
         let has_ready_thumb = item_for_slot(tb.0, tb.1).is_some_and(|item| {
             tex_bank
-                .thumbnails
-                .contains_key(&(item.digest.clone(), bucket))
+                .best_thumbnail_for(&item.digest, bucket)
+                .0
+                .is_some()
         });
         let needs_placeholder = skeleton_for_slot(tb.0, tb.1)
             || (item_for_slot(tb.0, tb.1).is_some() && !has_ready_thumb);
@@ -2263,8 +2264,12 @@ pub(crate) fn sync_tiles_a(
     for (thumb, mut img, mut node) in &mut tile_a.p2() {
         if let Some(item) = item_for_slot(thumb.0, thumb.1) {
             let key = (item.digest.clone(), bucket);
-            if let Some(handle) = tex_bank.thumbnails.get(&key) {
-                if img.image != *handle {
+            let (ready_handle, needs_upgrade) = tex_bank.best_thumbnail_for(&item.digest, bucket);
+            if needs_upgrade && !tex_bank.failed_thumbnails.contains(&key) {
+                needed_thumbs.push(key);
+            }
+            if let Some(handle) = ready_handle {
+                if img.image != handle {
                     img.image = handle.clone();
                 }
                 let inner = thumb_box_sizes
@@ -2272,8 +2277,13 @@ pub(crate) fn sync_tiles_a(
                     .copied()
                     .filter(|s| s.x > 1.0 && s.y > 1.0)
                     .unwrap_or_else(|| Vec2::splat((cell_width - 16.0).max(1.0)));
-                let aspect =
-                    super::image_aspect(handle, images.as_deref(), item.width, item.height);
+                let aspect = super::image_aspect(
+                    &handle,
+                    Some(&tex_bank),
+                    images.as_deref(),
+                    item.width,
+                    item.height,
+                );
                 let (fit_w, fit_h) =
                     super::math::contain_fit(inner.x.floor(), inner.y.floor(), aspect);
                 node.display = Display::Flex;
@@ -2287,9 +2297,6 @@ pub(crate) fn sync_tiles_a(
                     img.image = Handle::default();
                 }
                 node.display = Display::None;
-                if !tex_bank.failed_thumbnails.contains(&key) {
-                    needed_thumbs.push(key);
-                }
             }
         } else {
             if img.image != Handle::default() {

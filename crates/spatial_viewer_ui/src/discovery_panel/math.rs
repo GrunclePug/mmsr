@@ -1164,16 +1164,19 @@ pub fn format_match_score(match_score: f64, delta_raw: f64) -> (String, String) 
     (format!("{pct}%"), format!("{sign}{:.1}", delta_pp.abs()))
 }
 
-/// Chooses the thumbnail bucket (`256`, `384`, `448`) for a cell width in
-/// logical pixels at `scale_factor` (E7).
+/// Chooses the thumbnail bucket (`256`, `512`, `768`, `1024`) for a cell width
+/// in logical pixels at `scale_factor` (E7), with a 1.5× supersampling margin
+/// so hardware mipmap filtering renders crisp thumbnails without softening.
 pub fn thumbnail_bucket(cell_width_logical: f32, scale_factor: f32) -> u32 {
-    let want = (cell_width_logical * scale_factor.max(1.0)).ceil() as u32;
+    let want = (cell_width_logical * scale_factor.max(1.0) * 1.5).ceil() as u32;
     for &bucket in &spatial_api::THUMBNAIL_BUCKETS {
         if want <= bucket {
             return bucket;
         }
     }
-    *spatial_api::THUMBNAIL_BUCKETS.last().unwrap_or(&448)
+    *spatial_api::THUMBNAIL_BUCKETS
+        .last()
+        .unwrap_or(&spatial_api::MAX_THUMBNAIL_SIDE)
 }
 
 #[cfg(test)]

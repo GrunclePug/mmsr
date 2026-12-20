@@ -735,7 +735,7 @@ fn step_preview(panel: &mut Panel, vis: &[usize], next_pos: usize) {
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn sync_stage(
-    panel: Res<Panel>,
+    mut panel: ResMut<Panel>,
     pause: Res<PauseMenuState>,
     theme: Res<HudTheme>,
     tex_bank: Res<PreviewTextureBank>,
@@ -753,12 +753,16 @@ pub(crate) fn sync_stage(
     )>,
     mut initialized: Local<bool>,
     mut was_open: Local<bool>,
+    mut fallback_requested_for_open: Local<Option<String>>,
 ) {
     let open_digest = if pause.discovering() && panel.workspace == DiscoveryWorkspace::Review {
         panel.review.preview_digest.as_deref()
     } else {
         None
     };
+    if open_digest != fallback_requested_for_open.as_deref() {
+        *fallback_requested_for_open = None;
+    }
     if open_digest.is_none() && *initialized && !*was_open {
         return;
     }
@@ -776,7 +780,7 @@ pub(crate) fn sync_stage(
     let found = open_digest.and_then(|d| {
         vis.iter()
             .position(|&i| panel.review.items[i].digest == d)
-            .map(|pos| (pos, &panel.review.items[vis[pos]]))
+            .map(|pos| (pos, panel.review.items[vis[pos]].clone()))
     });
 
     *initialized = true;
@@ -822,10 +826,23 @@ pub(crate) fn sync_stage(
     let orig_status = tex_bank.original_status.get(&item.digest);
     let orig_note = match orig_status {
         Some(OriginalLoadStatus::TooLarge(msg))
+        | Some(OriginalLoadStatus::BudgetFull(msg))
         | Some(OriginalLoadStatus::Unavailable(msg))
         | Some(OriginalLoadStatus::Failed(msg)) => Some(msg.as_str()),
         _ => None,
     };
+    if orig_note.is_some()
+        && !tex_bank.has_at_least(&item.digest, spatial_api::MAX_THUMBNAIL_SIDE)
+        && !tex_bank
+            .failed_thumbnails
+            .contains(&(item.digest.clone(), spatial_api::MAX_THUMBNAIL_SIDE))
+        && fallback_requested_for_open.as_deref() != Some(item.digest.as_str())
+    {
+        *fallback_requested_for_open = Some(item.digest.clone());
+        panel.push_action(DiscoveryUiAction::RequestThumbnails {
+            requests: vec![(item.digest.clone(), spatial_api::MAX_THUMBNAIL_SIDE)],
+        });
+    }
 
     let box_size = stage_box_q
         .single()
@@ -839,17 +856,16 @@ pub(crate) fn sync_stage(
         .max(1.0);
 
     let best_tex = tex_bank
-        .originals
-        .get(&item.digest)
-        .or_else(|| {
-            spatial_api::THUMBNAIL_BUCKETS
-                .iter()
-                .rev()
-                .find_map(|&b| tex_bank.thumbnails.get(&(item.digest.clone(), b)))
-        })
-        .cloned();
+        .best_available_for(&item.digest)
+        .map(|(handle, _)| handle);
     if let Some(handle) = best_tex {
-        let aspect = super::image_aspect(&handle, images.as_deref(), item.width, item.height);
+        let aspect = super::image_aspect(
+            &handle,
+            Some(&tex_bank),
+            images.as_deref(),
+            item.width,
+            item.height,
+        );
         let (fit_w, fit_h) = super::math::contain_fit(avail_w, avail_h, aspect);
         for (mut img, mut node) in &mut stage_q.p3() {
             if img.image != handle {

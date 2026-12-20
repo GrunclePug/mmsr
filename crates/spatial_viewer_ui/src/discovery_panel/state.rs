@@ -353,6 +353,7 @@ pub enum OriginalLoadStatus {
     Loading,
     Ready,
     TooLarge(String),
+    BudgetFull(String),
     Unavailable(String),
     Failed(String),
 }
@@ -1865,8 +1866,91 @@ pub struct TargetViewportTexture {
 pub struct PreviewTextureBank {
     pub thumbnails: HashMap<(String, u32), Handle<Image>>,
     pub originals: HashMap<String, Handle<Image>>,
+    /// Unpadded source pixel dimensions keyed by GPU `Image` asset id so
+    /// `RenderAssetUsages::RENDER_WORLD` textures keep their exact natural
+    /// aspect ratio and resolution metadata after upload.
+    pub image_sizes: HashMap<AssetId<Image>, UVec2>,
     pub failed_thumbnails: HashSet<(String, u32)>,
     pub original_status: HashMap<String, OriginalLoadStatus>,
+}
+
+impl PreviewTextureBank {
+    /// Returns the exact cached thumbnail bucket that `best_thumbnail_for`
+    /// currently displays for `digest`, or `None` when an original is loaded or
+    /// no thumbnail is cached. Shared between rendering and LRU eviction pinning.
+    pub fn displayed_thumbnail_bucket(&self, digest: &str) -> Option<u32> {
+        if self.originals.contains_key(digest) {
+            return None;
+        }
+        self.thumbnails
+            .keys()
+            .filter(|(item, _)| item == digest)
+            .map(|(_, side)| *side)
+            .max()
+    }
+
+    /// Returns `(handle, needs_upgrade)` for a UI tile wanting at least
+    /// `min_bucket` pixels on the long side. Prefers an already-loaded full
+    /// original, then the highest cached thumbnail `>= min_bucket` (no fetch
+    /// needed because mipmaps cover smaller sizes cleanly), then the highest
+    /// smaller cached thumbnail while requesting `min_bucket`.
+    pub fn best_thumbnail_for(
+        &self,
+        digest: &str,
+        min_bucket: u32,
+    ) -> (Option<Handle<Image>>, bool) {
+        if let Some(orig) = self.originals.get(digest) {
+            return (Some(orig.clone()), false);
+        }
+        if let Some(best_side) = self.displayed_thumbnail_bucket(digest) {
+            let handle = self
+                .thumbnails
+                .get(&(digest.to_owned(), best_side))
+                .cloned();
+            (handle, best_side < min_bucket)
+        } else {
+            (None, true)
+        }
+    }
+
+    /// Returns `(handle, is_original)` preferring a loaded full-resolution
+    /// original and otherwise the highest-resolution cached thumbnail.
+    pub fn best_available_for(&self, digest: &str) -> Option<(Handle<Image>, bool)> {
+        if let Some(orig) = self.originals.get(digest) {
+            return Some((orig.clone(), true));
+        }
+        self.thumbnails
+            .iter()
+            .filter(|((item, _), _)| item == digest)
+            .max_by_key(|((_, side), _)| *side)
+            .map(|(_, handle)| (handle.clone(), false))
+    }
+
+    /// Returns true if a thumbnail at or above `min_bucket` (or the full
+    /// original) is already cached for `digest`.
+    pub fn has_at_least(&self, digest: &str, min_bucket: u32) -> bool {
+        self.originals.contains_key(digest)
+            || self
+                .thumbnails
+                .keys()
+                .any(|(item, side)| item == digest && *side >= min_bucket)
+    }
+
+    /// Records the natural pixel dimensions for `handle`.
+    pub fn record_size(&mut self, handle: &Handle<Image>, size: UVec2) {
+        if size.x > 0 && size.y > 0 {
+            self.image_sizes.insert(handle.id(), size);
+        }
+    }
+
+    /// Removes size metadata for `handle` when no longer referenced by the bank.
+    pub fn prune_unreferenced_size(&mut self, id: AssetId<Image>) {
+        let still_referenced = self.thumbnails.values().any(|h| h.id() == id)
+            || self.originals.values().any(|h| h.id() == id);
+        if !still_referenced {
+            self.image_sizes.remove(&id);
+        }
+    }
 }
 
 /// Live viewer flag: Discover UI renders through an offscreen UI camera and is
@@ -1880,6 +1964,19 @@ pub struct DiscoverInWorld {
     pub root: Option<Entity>,
     /// Logical size of the offscreen UI texture, also the billboard's content.
     pub size: UVec2,
+    /// Physical-to-logical pixel density of the offscreen Discover UI target
+    /// (`>= 1.0`, defaults to `1.0` when unset).
+    pub scale_factor: f32,
+}
+
+impl DiscoverInWorld {
+    pub fn effective_scale_factor(&self) -> f32 {
+        if self.scale_factor.is_finite() && self.scale_factor >= 1.0 {
+            self.scale_factor
+        } else {
+            1.0
+        }
+    }
 }
 
 /// Pointer mapped onto the in-world Discover billboard, in UI logical pixels.

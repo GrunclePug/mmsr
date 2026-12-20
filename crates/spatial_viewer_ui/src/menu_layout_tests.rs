@@ -2379,7 +2379,7 @@ mod discover_layout_tests {
             let h = rv_image(&mut app, iw, ih);
             {
                 let mut b = app.world_mut().resource_mut::<PreviewTextureBank>();
-                for k in [256, 384, 448] {
+                for k in spatial_api::THUMBNAIL_BUCKETS {
                     b.thumbnails.insert(("dig-000".into(), k), h.clone());
                 }
                 b.originals.insert("dig-000".into(), h.clone());
@@ -2440,7 +2440,7 @@ mod discover_layout_tests {
         };
         let mut app = rv_review(UVec2::new(1440, 900), 8);
         let h = rv_image(&mut app, 256, 256);
-        for k in [256, 384, 448] {
+        for k in spatial_api::THUMBNAIL_BUCKETS {
             let mut b = app.world_mut().resource_mut::<PreviewTextureBank>();
             b.thumbnails.insert(("dig-000".into(), k), h.clone());
             b.failed_thumbnails.insert(("dig-001".into(), k));
@@ -4677,7 +4677,7 @@ mod discover_layout_tests {
                 matches!(
                     panel.world_commands.front(),
                     Some(DiscoverWorldCommand::SpawnBillboard { digest, bucket, tile_rect })
-                        if digest == "dig-000" && *bucket == 256 && tile_rect.width() > 1.0
+                        if digest == "dig-000" && *bucket == 512 && tile_rect.width() > 1.0
                 ),
                 "pop-out button queues SpawnBillboard in front of the player: {:?}",
                 panel.world_commands
@@ -5327,5 +5327,180 @@ mod discover_layout_tests {
                 Some(Interaction::None)
             );
         }
+    }
+
+    #[test]
+    fn apply_discover_pointer_maps_logical_cursor_into_supersampled_2x_nodes() {
+        use bevy::app::{HierarchyPropagatePlugin, PropagateSet};
+        use bevy::camera::{RenderTargetInfo, Viewport};
+        use bevy::input::InputPlugin;
+        use bevy::text::CosmicFontSystem;
+        use bevy::ui::ui_surface::UiSurface;
+        use bevy::ui::{
+            ui_layout_system, ComputedUiRenderTargetInfo, ComputedUiTargetCamera,
+            RelativeCursorPosition, UiScale, UiSystems,
+        };
+
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            InputPlugin,
+            HierarchyPropagatePlugin::<ComputedUiTargetCamera>::new(PostUpdate),
+            HierarchyPropagatePlugin::<ComputedUiRenderTargetInfo>::new(PostUpdate),
+        ))
+        .init_resource::<UiScale>()
+        .init_resource::<CosmicFontSystem>()
+        .init_resource::<UiSurface>()
+        .init_resource::<PauseMenuState>()
+        .init_resource::<crate::DiscoverInWorld>()
+        .init_resource::<crate::DiscoverUiPointer>()
+        .configure_sets(
+            PostUpdate,
+            (
+                UiSystems::Prepare,
+                PropagateSet::<ComputedUiTargetCamera>::default(),
+                PropagateSet::<ComputedUiRenderTargetInfo>::default(),
+                UiSystems::Layout,
+            )
+                .chain(),
+        )
+        .add_systems(Update, crate::discovery_panel::apply_discover_pointer)
+        .add_systems(
+            PostUpdate,
+            (
+                bevy::ui::update::propagate_ui_target_cameras.in_set(UiSystems::Prepare),
+                ui_layout_system.in_set(UiSystems::Layout),
+            ),
+        );
+
+        let cam = app
+            .world_mut()
+            .spawn((
+                Camera2d,
+                Camera {
+                    viewport: Some(Viewport {
+                        physical_size: UVec2::new(3200, 1800),
+                        ..default()
+                    }),
+                    ..default()
+                },
+            ))
+            .id();
+        app.world_mut()
+            .get_mut::<Camera>(cam)
+            .unwrap()
+            .computed
+            .target_info = Some(RenderTargetInfo {
+            physical_size: UVec2::new(3200, 1800),
+            scale_factor: 2.0,
+        });
+        {
+            let mut in_world = app.world_mut().resource_mut::<crate::DiscoverInWorld>();
+            in_world.enabled = true;
+            in_world.camera = Some(cam);
+            in_world.size = UVec2::new(1600, 900);
+            in_world.scale_factor = 2.0;
+        }
+        app.world_mut()
+            .resource_mut::<PauseMenuState>()
+            .open_discovery();
+
+        // Button occupies logical [100..200, 50..100], laid out by real Bevy
+        // UI layout at scale_factor = 2.0 (physical [200..400, 100..200]).
+        let root = app
+            .world_mut()
+            .spawn((
+                Node {
+                    width: Val::Percent(100.0),
+                    height: Val::Percent(100.0),
+                    ..default()
+                },
+                UiTargetCamera(cam),
+                InheritedVisibility::VISIBLE,
+            ))
+            .id();
+        let btn = app
+            .world_mut()
+            .spawn((
+                Node {
+                    position_type: PositionType::Absolute,
+                    left: Val::Px(100.0),
+                    top: Val::Px(50.0),
+                    width: Val::Px(100.0),
+                    height: Val::Px(50.0),
+                    ..default()
+                },
+                InheritedVisibility::VISIBLE,
+                Interaction::None,
+                RelativeCursorPosition::default(),
+                ChildOf(root),
+            ))
+            .id();
+
+        app.update();
+        let computed = app.world().get::<ComputedNode>(btn).unwrap();
+        assert_eq!(computed.size(), Vec2::new(200.0, 100.0));
+        assert!((computed.inverse_scale_factor() - 0.5).abs() < 1e-4);
+
+        app.world_mut()
+            .resource_mut::<crate::DiscoverUiPointer>()
+            .cursor = Some(Vec2::new(150.0, 75.0));
+        app.update();
+        assert_eq!(
+            *app.world().get::<Interaction>(btn).unwrap(),
+            Interaction::Hovered,
+            "logical cursor must hit a 2x supersampled node via inverse_scale_factor"
+        );
+        let rel = app.world().get::<RelativeCursorPosition>(btn).unwrap();
+        assert!(rel.cursor_over);
+        assert!(rel
+            .normalized
+            .is_some_and(|p| p.abs_diff_eq(Vec2::ZERO, 1e-3)));
+
+        app.world_mut()
+            .resource_mut::<crate::DiscoverUiPointer>()
+            .cursor = Some(Vec2::new(300.0, 150.0));
+        app.update();
+        assert_eq!(
+            *app.world().get::<Interaction>(btn).unwrap(),
+            Interaction::None,
+            "cursor outside logical bounds must not falsely hit at 2x scale"
+        );
+    }
+
+    #[test]
+    fn budget_full_status_keeps_open_in_default_app_enabled() {
+        let mut app = rv_review(UVec2::new(1600, 1000), 4);
+        app.world_mut()
+            .resource_mut::<Panel>()
+            .review
+            .preview_digest = Some("dig-000".into());
+        app.world_mut()
+            .resource_mut::<crate::PreviewTextureBank>()
+            .original_status
+            .insert(
+                "dig-000".into(),
+                crate::OriginalLoadStatus::BudgetFull("Texture budget full".into()),
+            );
+        settle(&mut app);
+
+        let open_btn = rv_one::<PreviewOpenAppButton>(&mut app);
+        assert!(
+            !app.world().get::<HudKey>(open_btn).unwrap().disabled,
+            "BudgetFull must keep 'Open in default app' enabled"
+        );
+
+        app.world_mut()
+            .resource_mut::<crate::PreviewTextureBank>()
+            .original_status
+            .insert(
+                "dig-000".into(),
+                crate::OriginalLoadStatus::Unavailable("No longer staged".into()),
+            );
+        settle(&mut app);
+        assert!(
+            app.world().get::<HudKey>(open_btn).unwrap().disabled,
+            "Unavailable must still disable 'Open in default app'"
+        );
     }
 }

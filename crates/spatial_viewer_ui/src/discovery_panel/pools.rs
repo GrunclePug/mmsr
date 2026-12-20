@@ -1908,12 +1908,21 @@ pub(crate) fn sync_run_latest(
     for (cell_img, mut img, mut node) in &mut run_b.p3() {
         if let Some(item) = panel.pools.latest_staged.get(cell_img.0) {
             let key = (item.digest.clone(), 256u32);
-            if let Some(handle) = tex_bank.thumbnails.get(&key) {
-                if img.image != *handle {
+            let (ready_handle, needs_upgrade) = tex_bank.best_thumbnail_for(&item.digest, 256);
+            if needs_upgrade && !tex_bank.failed_thumbnails.contains(&key) {
+                missing_thumbs.push(key);
+            }
+            if let Some(handle) = ready_handle {
+                if img.image != handle {
                     img.image = handle.clone();
                 }
-                let aspect =
-                    super::image_aspect(handle, images.as_deref(), item.width, item.height);
+                let aspect = super::image_aspect(
+                    &handle,
+                    Some(&tex_bank),
+                    images.as_deref(),
+                    item.width,
+                    item.height,
+                );
                 // RunLatestCell is 72x72 with 4px padding on each side -> 64x64 inner box.
                 let (fit_w, fit_h) = super::math::contain_fit(64.0, 64.0, aspect);
                 node.display = Display::Flex;
@@ -1927,9 +1936,6 @@ pub(crate) fn sync_run_latest(
                     img.image = Handle::default();
                 }
                 node.display = Display::None;
-                if !tex_bank.failed_thumbnails.contains(&key) {
-                    missing_thumbs.push(key);
-                }
             }
         } else {
             if img.image != Handle::default() {
