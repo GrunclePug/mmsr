@@ -2,6 +2,7 @@
 //! them for streaming (their details and a thumbnail, no video), and
 //! resolving where one streams from right now.
 
+use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -106,6 +107,19 @@ struct RunOutput {
 }
 
 const PROGRESS_PREFIX: &str = "spatial-download ";
+// yt-dlp can skip archived items before any print hooks run. Record only
+// completed paths, scoped to the input URL (which can be a playlist).
+fn saved_files(lines: &[String], directory: &Path) -> Vec<PathBuf> {
+    let Ok(root) = directory.canonicalize() else {
+        return Vec::new();
+    };
+    let mut seen = std::collections::HashSet::new();
+    lines
+        .iter()
+        .filter_map(|line| Path::new(line).canonicalize().ok())
+        .filter(|path| path.starts_with(&root) && path.is_file() && seen.insert(path.clone()))
+        .collect()
+}
 
 struct ProcessControl<'a> {
     cancelled: &'a dyn Fn() -> bool,
@@ -269,12 +283,7 @@ impl YtDlp<'_> {
         let Some(output) = self.run(command, url, control)? else {
             return Ok(None);
         };
-        let files = output
-            .lines
-            .iter()
-            .map(PathBuf::from)
-            .filter(|path| path.is_file())
-            .collect();
+        let files = saved_files(&output.lines, directory);
         Ok(Some(SavedFiles {
             files,
             error: Self::failure(url, &output),
@@ -289,12 +298,38 @@ impl YtDlp<'_> {
         max_video_height: Option<u32>,
         cancelled: &dyn Fn() -> bool,
     ) -> VideoOutcome {
+        let key = crate::download::url_file_stem(&target.url);
+        let archive = directory.join(format!("{key}.archive"));
+        let index = directory.join(format!("{key}.paths"));
+        let read_paths = || {
+            fs::read_to_string(&index)
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        if archive.is_file() {
+            let previous = read_paths();
+            if previous.is_empty() || previous.iter().any(|path| !Path::new(path).is_file()) {
+                // A deleted download must be eligible again. --no-overwrites
+                // preserves other completed files when the index is rebuilt.
+                let _ = fs::remove_file(&archive);
+                let _ = fs::remove_file(&index);
+            }
+        }
         let run = self.save_url(
             target.url.as_str(),
             directory,
             CACHE_OUTPUT_TEMPLATE,
             max_video_height,
-            |command| Self::add_target(command, target),
+            |command| {
+                Self::add_target(command, target);
+                command
+                    .arg("--download-archive")
+                    .arg(&archive)
+                    .args(["--print-to-file", "after_move:filepath"])
+                    .arg(&index);
+            },
             ProcessControl {
                 cancelled,
                 progress: None,
@@ -302,8 +337,13 @@ impl YtDlp<'_> {
         );
         match run {
             Ok(Some(SavedFiles { files, error })) => VideoOutcome {
-                found: files
+                found: saved_files(&read_paths(), directory)
                     .into_iter()
+                    .chain(files)
+                    .filter({
+                        let mut seen = std::collections::HashSet::new();
+                        move |path| seen.insert(path.clone())
+                    })
                     .map(|path| FoundMedia { path, stream: None })
                     .collect(),
                 error,
@@ -582,6 +622,96 @@ mod tests {
         ));
         assert!(streaming.contains("/b[height<=1080][protocol!*=dash]/"));
         assert!(streaming.ends_with("/b"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_videos_records_the_download_archive() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("fake-yt-dlp");
+        let args_path = dir.path().join("args.txt");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n",
+                args_path.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script, perms).unwrap();
+        let target = VideoTarget {
+            url: Url::parse("https://example.test/video").unwrap(),
+            extractors: Extractors::All,
+            referrer: None,
+        };
+        let outcome = YtDlp {
+            executable: &script,
+            cookies: None,
+        }
+        .save(&target, dir.path(), Some(720), &|| false);
+        assert!(outcome.error.is_none(), "{:?}", outcome.error);
+        let recorded = fs::read_to_string(&args_path).unwrap();
+        let lines: Vec<&str> = recorded.lines().collect();
+        let flag = lines
+            .iter()
+            .position(|line| *line == "--download-archive")
+            .and_then(|at| lines.get(at + 1).copied());
+        let archive = dir.path().join(format!(
+            "{}.archive",
+            crate::download::url_file_stem(&target.url)
+        ));
+        assert_eq!(flag, archive.to_str());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archived_videos_survive_a_silent_repeat_import() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("fake-yt-dlp");
+        fs::write(
+            &script,
+            r#"#!/bin/sh
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --paths) out=$2; shift 2 ;;
+        --download-archive) archive=$2; shift 2 ;;
+        --print-to-file) index=$3; shift 3 ;;
+        --) shift; break ;;
+        *) shift ;;
+    esac
+done
+[ -f "$archive" ] && exit 0
+touch "$archive" "$out/Generic-clip.mp4" "$out/Generic-clip.mp4.part"
+echo "$out/Generic-clip.mp4"
+if [ -n "$index" ]; then echo "$out/Generic-clip.mp4" >> "$index"; fi
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let target = VideoTarget {
+            url: Url::parse("https://example.test/video").unwrap(),
+            extractors: Extractors::All,
+            referrer: None,
+        };
+        let downloader = YtDlp {
+            executable: &script,
+            cookies: None,
+        };
+        let existing = dir.path().join("Generic-clip.mp4");
+        for pass in 1..=3 {
+            let outcome = downloader.save(&target, dir.path(), None, &|| false);
+            assert_eq!(outcome.found.len(), 1, "import {pass}");
+            assert_eq!(outcome.found[0].path, existing.canonicalize().unwrap());
+            assert!(existing.is_file());
+            if pass == 2 {
+                fs::remove_file(&existing).unwrap();
+            }
+        }
     }
 }
 

@@ -73,7 +73,10 @@ fn manifest_parses_cleanly_and_matches_declared_actions_and_permissions() {
     assert_eq!(manifest.permissions.network, vec!["*"]);
     assert!(manifest.permissions.browser_cookies);
     assert_eq!(manifest.permissions.filesystem, vec!["read", "write"]);
-    assert_eq!(manifest.permissions.subprocesses, vec!["yt-dlp"]);
+    assert_eq!(
+        manifest.permissions.subprocesses,
+        vec!["yt-dlp", "gallery-dl"]
+    );
 }
 
 #[test]
@@ -116,6 +119,10 @@ fn source_schema_gates_paging_widgets_on_star_and_config_panel_round_trips() {
         ControlValue::Text("/usr/local/bin/yt-dlp".to_owned()),
     );
     settings.insert(
+        "gallery_dl_path".to_owned(),
+        ControlValue::Text("/usr/local/bin/gallery-dl".to_owned()),
+    );
+    settings.insert(
         "cache_dir".to_owned(),
         ControlValue::Text("/tmp/custom-cache".to_owned()),
     );
@@ -140,6 +147,15 @@ fn source_schema_gates_paging_widgets_on_star_and_config_panel_round_trips() {
             .unwrap()
             .as_text(),
         "/usr/local/bin/yt-dlp"
+    );
+    assert_eq!(
+        panel
+            .find("gallery_dl_path")
+            .unwrap()
+            .value()
+            .unwrap()
+            .as_text(),
+        "/usr/local/bin/gallery-dl"
     );
     assert_eq!(
         panel.find("cache_dir").unwrap().value().unwrap().as_text(),
@@ -854,6 +870,7 @@ fi
                 "settings": {
                     "default_cookie_browser": "none",
                     "yt_dlp_path": fake_yt_dlp.to_string_lossy(),
+                    "gallery_dl_path": temp.path().join("no-gallery-dl").to_string_lossy(),
                     "max_fetch_bytes": 1024
                 }
             }),

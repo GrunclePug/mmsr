@@ -52,6 +52,7 @@ OPTIONS:
     --catalog-dir <DIR>          The `directory` of the catalog the item is from
     --destination <DIR>          Where `save` puts its copy
     --yt-dlp <PATH>              yt-dlp executable [default: yt-dlp]
+    --gallery-dl <PATH>          gallery-dl executable [default: gallery-dl]
     --cookies-from-browser <B>   Browser whose cookies to use: `zen`, any value of
                                  yt-dlp's --cookies-from-browser, or `none` [default: zen]
     -h, --help                   Print help
@@ -83,6 +84,7 @@ struct Arguments {
     catalog_dir: Option<PathBuf>,
     destination: Option<PathBuf>,
     yt_dlp: Option<PathBuf>,
+    gallery_dl: Option<PathBuf>,
     cookies_from_browser: Option<String>,
 }
 
@@ -91,6 +93,9 @@ impl Arguments {
         let mut options = FetchOptions::new(cache_dir);
         if let Some(yt_dlp) = &self.yt_dlp {
             options.yt_dlp = yt_dlp.clone();
+        }
+        if let Some(gallery_dl) = &self.gallery_dl {
+            options.gallery_dl = gallery_dl.clone();
         }
         options.cookies_from_browser = self.cookies_from_browser.clone();
         options
@@ -140,6 +145,7 @@ fn parse_arguments() -> (Mode, Arguments) {
             "--catalog-dir" => parsed.catalog_dir = Some(PathBuf::from(value)),
             "--destination" => parsed.destination = Some(PathBuf::from(value)),
             "--yt-dlp" => parsed.yt_dlp = Some(PathBuf::from(value)),
+            "--gallery-dl" => parsed.gallery_dl = Some(PathBuf::from(value)),
             "--cookies-from-browser" => {
                 parsed.cookies_from_browser = (value != "none").then_some(value);
             }
@@ -202,5 +208,24 @@ fn main() {
                 Err(error) => fail(&error),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gallery_dl_option_reaches_fetch_options() {
+        let defaults = Arguments::default().options(PathBuf::from("cache"));
+        assert_eq!(defaults.gallery_dl, PathBuf::from("gallery-dl"));
+        let args = Arguments {
+            gallery_dl: Some(PathBuf::from("/opt/gallery-dl")),
+            ..Default::default()
+        };
+        assert_eq!(
+            args.options(PathBuf::from("cache")).gallery_dl,
+            PathBuf::from("/opt/gallery-dl")
+        );
     }
 }

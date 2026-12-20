@@ -43,6 +43,7 @@ const COOKIE_BROWSER_OPTIONS: &[(&str, &str)] = &[
 pub struct PluginSettings {
     pub default_cookie_browser: Option<String>,
     pub yt_dlp_path: PathBuf,
+    pub gallery_dl_path: PathBuf,
     pub cache_dir: Option<PathBuf>,
     pub max_cache_mib: u64,
     pub max_fetch_bytes: u64,
@@ -53,6 +54,7 @@ impl Default for PluginSettings {
         Self {
             default_cookie_browser: Some(DEFAULT_COOKIE_BROWSER.to_owned()),
             yt_dlp_path: PathBuf::from("yt-dlp"),
+            gallery_dl_path: PathBuf::from("gallery-dl"),
             cache_dir: None,
             max_cache_mib: DEFAULT_MAX_CACHE_MIB,
             max_fetch_bytes: DEFAULT_MAX_FETCH_BYTES,
@@ -77,6 +79,13 @@ impl PluginSettings {
             let trimmed = trimmed.trim();
             if !trimmed.is_empty() {
                 settings.yt_dlp_path = PathBuf::from(trimmed);
+            }
+        }
+        if let Some(path) = values.get("gallery_dl_path") {
+            let trimmed = path.as_text();
+            let trimmed = trimmed.trim();
+            if !trimmed.is_empty() {
+                settings.gallery_dl_path = PathBuf::from(trimmed);
             }
         }
         if let Some(dir) = values.get("cache_dir") {
@@ -115,6 +124,7 @@ impl PluginSettings {
         let payload = serde_json::json!({
             "default_cookie_browser": self.default_cookie_browser,
             "yt_dlp_path": self.yt_dlp_path.to_string_lossy(),
+            "gallery_dl_path": self.gallery_dl_path.to_string_lossy(),
             "cache_dir": self.cache_dir.as_ref().map(|p| p.to_string_lossy().into_owned()),
             "max_cache_mib": self.max_cache_mib,
             "max_fetch_bytes": self.max_fetch_bytes,
@@ -196,6 +206,23 @@ pub fn config_panel(settings: &ControlValues) -> ControlPanel {
                             disabled: false,
                             submits: true,
                             placeholder: Some("yt-dlp".to_owned()),
+                            prefix: None,
+                            clearable: false,
+                            submit_on_enter: true,
+                            commit_mode: Default::default(),
+                            submit_action: None,
+                            persist: Default::default(),
+                        },
+                        ControlWidget::Text {
+                            id: "gallery_dl_path".to_owned(),
+                            label: "gallery-dl executable".to_owned(),
+                            detail: Some(
+                                "Executable name on PATH or absolute path to gallery-dl".to_owned(),
+                            ),
+                            value: parsed.gallery_dl_path.to_string_lossy().into_owned(),
+                            disabled: false,
+                            submits: true,
+                            placeholder: Some("gallery-dl".to_owned()),
                             prefix: None,
                             clearable: false,
                             submit_on_enter: true,
@@ -324,7 +351,7 @@ pub fn source_schema(plugin_id: &str, alias: &str) -> SourceSchema {
         },
         label: "Web URL".to_owned(),
         description:
-            "Images, videos, and streams from a web page or numbered gallery (* marks the page number)."
+            "Images, videos, and streams from a web page or numbered gallery (* marks the page number). gallery-dl and yt-dlp handle sites they know; other pages are read directly."
                 .to_owned(),
         widgets: vec![
             ControlWidget::Text {

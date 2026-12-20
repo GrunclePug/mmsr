@@ -3,9 +3,10 @@
 //!
 //! [`fetch_catalog`] reads each page (scrolling it in a headless browser when
 //! the catalog says pages grow as they scroll), follows same-site links up to
-//! the catalog's search depth, downloads the images it finds, and hands
-//! videos, stream playlists, embedded players and the pages themselves to
-//! yt-dlp, several at a time. Links that preview the page they open, with a
+//! the catalog's search depth, asks gallery-dl for images a site extractor
+//! knows, downloads the images the page itself shows, and hands videos,
+//! stream playlists, embedded players and the pages themselves to yt-dlp,
+//! several at a time. Links that preview the page they open, with a
 //! thumbnail or a hover clip, become one item each, kept apart from the
 //! page's own media. Every item carries where it came from as a three-level
 //! [`UrlHierarchy`] — catalog, page, linked page — which servers lay out as
@@ -18,6 +19,7 @@
 
 mod cookies;
 mod download;
+mod gallery_dl;
 pub use html::{gallery_page, GalleryPage};
 mod html;
 mod page_source;
@@ -43,6 +45,7 @@ use download::{
     is_image_file, parallel_map, DirectKind, FileOutcome, FileStore, DIRECT_VIDEO_EXTENSIONS,
     VIDEO_DOWNLOAD_WORKERS,
 };
+use gallery_dl::{GalleryDl, DEFAULT_IMAGE_LIMIT};
 use html::{link_kind, page_links, safe_to_follow, same_site, LinkKind, LinkPreview, PageLinks};
 use page_source::{fetch_html, http_client, PageSource, ScrollingBrowser};
 use yt_dlp::{Extractors, VideoOutcome, VideoTarget, YtDlp};
@@ -218,6 +221,8 @@ pub struct FetchOptions {
     pub fallback_cache_dirs: Vec<PathBuf>,
     /// The yt-dlp executable; a bare name is looked up on `PATH`.
     pub yt_dlp: PathBuf,
+    /// The gallery-dl executable; a bare name is looked up on `PATH`.
+    pub gallery_dl: PathBuf,
     /// The browser whose cookies requests carry, read through yt-dlp; `None`
     /// fetches signed out.
     pub cookies_from_browser: Option<String>,
@@ -229,6 +234,7 @@ impl FetchOptions {
             cache_dir: cache_dir.into(),
             fallback_cache_dirs: Vec::new(),
             yt_dlp: PathBuf::from("yt-dlp"),
+            gallery_dl: PathBuf::from("gallery-dl"),
             cookies_from_browser: Some(DEFAULT_COOKIE_BROWSER.to_owned()),
         }
     }
@@ -332,6 +338,9 @@ struct Fetch<'a> {
     /// Link preview thumbnails and clips.
     previews: FileStore,
     video_directory: PathBuf,
+    /// One folder per page of gallery-dl downloads.
+    gallery_directory: PathBuf,
+    gallery_dl_missing_reported: bool,
     /// The catalog's folder, where saved copies are recorded.
     directory: PathBuf,
     catalog_label: String,
@@ -472,10 +481,22 @@ impl Fetch<'_> {
                     (links, page_url.clone(), false)
                 }
                 Err(error) => {
-                    if depth == 0 {
-                        outcome.start_failed = true;
-                    }
                     self.warn(format!("Could not read {page_url}: {error}"));
+                    // A site's API may still be available to a site extractor.
+                    let before = self.items.len();
+                    self.collect_page_media(
+                        &page_url,
+                        &PageLinks::default(),
+                        &hierarchy,
+                        start.number,
+                        true,
+                    )?;
+                    let added = self.items.len() - before;
+                    self.reached_any_page |= added > 0;
+                    if depth == 0 {
+                        outcome.start_page_items = added;
+                        outcome.start_failed = added == 0;
+                    }
                     continue;
                 }
             };
@@ -510,6 +531,11 @@ impl Fetch<'_> {
         page_number: Option<u32>,
         is_page: bool,
     ) -> Result<(), FetchError> {
+        let gallery_found = if is_page {
+            self.collect_gallery_images(page_url, hierarchy, page_number)?
+        } else {
+            false
+        };
         let seen = &mut self.seen_media;
         let mut fresh = |urls: &[Url]| -> Vec<Url> {
             urls.iter()
@@ -517,7 +543,14 @@ impl Fetch<'_> {
                 .cloned()
                 .collect()
         };
-        let images = fresh(&links.images);
+        // gallery-dl already saved the originals a site extractor knows.
+        // The HTML image list would only add the same pictures again, often
+        // as smaller copies.
+        let images = if gallery_found {
+            Vec::new()
+        } else {
+            fresh(&links.images)
+        };
         let videos = fresh(&links.videos);
         let embeds = fresh(&links.embeds);
         let previewed = &mut self.previewed_pages;
@@ -698,6 +731,76 @@ impl Fetch<'_> {
             outcomes[at] = outcome;
         }
         outcomes
+    }
+
+    /// Saves images gallery-dl's site extractors find at `page_url`. True
+    /// when at least one image joined the catalog.
+    fn collect_gallery_images(
+        &mut self,
+        page_url: &Url,
+        hierarchy: &UrlHierarchy,
+        page_number: Option<u32>,
+    ) -> Result<bool, FetchError> {
+        self.check_cancelled()?;
+        let remaining = self.remaining_item_slots();
+        if remaining == 0 {
+            return Ok(false);
+        }
+        let directory = self
+            .gallery_directory
+            .join(download::url_file_stem(page_url));
+        let gallery_dl = GalleryDl {
+            executable: &self.options.gallery_dl,
+            cookies: self.cookies.as_ref(),
+        };
+        let cancel = self.cancel;
+        let cancelled = || cancel.load(Ordering::Relaxed);
+        let outcome = gallery_dl.save(
+            page_url,
+            &directory,
+            &directory.join("archive.sqlite"),
+            remaining,
+            &cancelled,
+        );
+        self.check_cancelled()?;
+        if outcome.missing {
+            if !self.gallery_dl_missing_reported {
+                self.gallery_dl_missing_reported = true;
+                if let Some(error) = outcome.error {
+                    self.warn(format!("{error}; reading images from the page instead."));
+                }
+            }
+            return Ok(false);
+        }
+        if let Some(error) = outcome.error {
+            self.warn(error);
+        }
+        let found_any = !outcome.found.is_empty();
+        for image in outcome.found {
+            if !self.seen_media.insert(image.media_url.clone()) {
+                continue;
+            }
+            self.add_item(
+                NewItem {
+                    path: image.path,
+                    media_kind: MediaKind::Image,
+                    media_url: image.media_url,
+                    stream: None,
+                },
+                page_url,
+                None,
+                hierarchy,
+                page_number,
+            );
+        }
+        Ok(found_any)
+    }
+
+    fn remaining_item_slots(&self) -> u32 {
+        match self.catalog.max_items {
+            Some(limit) => limit.saturating_sub(self.items.len() as u32),
+            None => DEFAULT_IMAGE_LIMIT,
+        }
     }
 
     /// Runs yt-dlp on every job, several at a time: saving the videos when
@@ -950,7 +1053,7 @@ fn write_manifest(directory: &Path, items: &[FetchedItem]) -> std::io::Result<()
 /// Fetches `catalog`'s media into its folder under the cache directory.
 ///
 /// Blocks until done; `cancel` stops it between steps, killing a running
-/// yt-dlp. Events arrive through `on_event` as the fetch goes.
+/// yt-dlp or gallery-dl. Events arrive through `on_event` as the fetch goes.
 pub fn fetch_catalog(
     catalog: &UrlCatalog,
     options: &FetchOptions,
@@ -989,6 +1092,8 @@ pub fn fetch_catalog_stepped(
     }
     let video_directory = directory.join("videos");
     fs::create_dir_all(&video_directory)?;
+    let gallery_directory = directory.join("galleries");
+    fs::create_dir_all(&gallery_directory)?;
     let images = FileStore::open(directory.join("images"))?;
     let previews = FileStore::open(directory.join("previews"))?;
 
@@ -1023,6 +1128,8 @@ pub fn fetch_catalog_stepped(
         images,
         previews,
         video_directory,
+        gallery_directory,
+        gallery_dl_missing_reported: false,
         directory: directory.clone(),
         catalog_label: catalog_label(catalog.url.trim()),
         visited_pages: HashSet::new(),
@@ -1382,6 +1489,7 @@ mod tests {
         let cache = tempfile::tempdir().unwrap();
         let mut options = FetchOptions::new(cache.path());
         options.yt_dlp = cache.path().join("missing-yt-dlp");
+        options.gallery_dl = cache.path().join("missing-gallery-dl");
         options.cookies_from_browser = None;
         let mut catalog = UrlCatalog::new(format!("{address}/gallery/*"));
         catalog.max_items = Some(1);
@@ -1436,6 +1544,7 @@ mod tests {
             // No video can be found on these pages; a missing yt-dlp only
             // warns.
             yt_dlp: cache.path().join("no-yt-dlp"),
+            gallery_dl: cache.path().join("no-gallery-dl"),
             cookies_from_browser: None,
         };
         let catalog = UrlCatalog {
@@ -1472,6 +1581,7 @@ mod tests {
             cache_dir: cache.path().to_owned(),
             fallback_cache_dirs: Vec::new(),
             yt_dlp: cache.path().join("no-yt-dlp"),
+            gallery_dl: cache.path().join("no-gallery-dl"),
             cookies_from_browser: None,
         };
         let catalog = UrlCatalog::new(format!("{address}/watch"));
@@ -1527,6 +1637,7 @@ mod tests {
             cache_dir: cache.path().to_owned(),
             fallback_cache_dirs: Vec::new(),
             yt_dlp: cache.path().join("no-yt-dlp"),
+            gallery_dl: cache.path().join("no-gallery-dl"),
             cookies_from_browser: None,
         };
         let catalog = UrlCatalog::new(format!("{address}/watch"));
@@ -1615,6 +1726,7 @@ mod tests {
             cache_dir: cache.path().to_owned(),
             fallback_cache_dirs: Vec::new(),
             yt_dlp: cache.path().join("no-yt-dlp"),
+            gallery_dl: cache.path().join("no-gallery-dl"),
             cookies_from_browser: None,
         };
         let catalog = UrlCatalog {
@@ -1652,6 +1764,7 @@ mod tests {
             cache_dir: cache.path().to_owned(),
             fallback_cache_dirs: Vec::new(),
             yt_dlp: fake_yt_dlp,
+            gallery_dl: cache.path().join("no-gallery-dl"),
             cookies_from_browser: None,
         };
         let catalog = UrlCatalog::new(format!("{address}/gallery/1"));
@@ -1685,5 +1798,133 @@ mod tests {
         let reloaded = read_manifest(&fetched.directory);
         let reloaded_streams = reloaded.iter().filter(|item| item.stream.is_some()).count();
         assert_eq!(reloaded_streams, 2);
+    }
+
+    #[cfg(unix)]
+    fn executable_script(path: &Path, script: &str) {
+        use std::os::unix::fs::PermissionsExt;
+
+        fs::write(path, script).unwrap();
+        let mut perms = fs::metadata(path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(path, perms).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gallery_dl_images_replace_the_page_thumbnails() {
+        let address = serve_gallery(1);
+        let cache = tempfile::tempdir().unwrap();
+        let fake_gallery_dl = cache.path().join("fake-gallery-dl");
+        executable_script(
+            &fake_gallery_dl,
+            "#!/bin/sh\n\
+             directory=\n\
+             while [ $# -gt 0 ]; do\n\
+               case \"$1\" in\n\
+                 --directory) directory=$2; shift 2 ;;\n\
+                 --) shift; break ;;\n\
+                 *) shift ;;\n\
+               esac\n\
+             done\n\
+             mkdir -p \"$directory\"\n\
+             printf 'original' > \"$directory/site_1.jpg\"\n\
+             printf '%s\\t%s\\n' \"$directory/site_1.jpg\" \"http://cdn.example.test/1.jpg\"\n",
+        );
+
+        let options = FetchOptions {
+            cache_dir: cache.path().to_owned(),
+            fallback_cache_dirs: Vec::new(),
+            yt_dlp: cache.path().join("no-yt-dlp"),
+            gallery_dl: fake_gallery_dl,
+            cookies_from_browser: None,
+        };
+        let catalog = UrlCatalog::new(format!("{address}/gallery/1"));
+        let fetched =
+            fetch_catalog(&catalog, &options, &AtomicBool::new(false), &mut |_| {}).unwrap();
+
+        assert_eq!(fetched.items.len(), 1);
+        assert_eq!(fetched.items[0].media_kind, MediaKind::Image);
+        assert_eq!(fetched.items[0].media_url, "http://cdn.example.test/1.jpg");
+        assert!(fetched.items[0].path.ends_with("site_1.jpg"));
+        assert!(fetched.items[0].path.is_file());
+    }
+
+    #[test]
+    fn missing_gallery_dl_warns_once_and_falls_back_to_page_images() {
+        let address = serve_gallery(3);
+        let cache = tempfile::tempdir().unwrap();
+        let options = FetchOptions {
+            cache_dir: cache.path().to_owned(),
+            fallback_cache_dirs: Vec::new(),
+            yt_dlp: cache.path().join("no-yt-dlp"),
+            gallery_dl: cache.path().join("no-gallery-dl"),
+            cookies_from_browser: None,
+        };
+        let catalog = UrlCatalog::new(format!("{address}/gallery/*"));
+        let mut warnings = Vec::new();
+        let fetched = fetch_catalog(&catalog, &options, &AtomicBool::new(false), &mut |event| {
+            if let FetchEvent::Warning(message) = event {
+                warnings.push(message);
+            }
+        })
+        .unwrap();
+
+        let gallery_warnings: Vec<&String> = warnings
+            .iter()
+            .filter(|warning| warning.contains("gallery-dl"))
+            .collect();
+        assert_eq!(gallery_warnings.len(), 1, "{warnings:?}");
+        assert!(
+            gallery_warnings[0].contains("reading images from the page instead"),
+            "{gallery_warnings:?}"
+        );
+        assert_eq!(fetched.items.len(), 3);
+        assert!(fetched
+            .items
+            .iter()
+            .all(|item| item.media_kind == MediaKind::Image && item.path.is_file()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn yt_dlp_save_fetch_records_a_download_archive() {
+        let address = serve_gallery(1);
+        let cache = tempfile::tempdir().unwrap();
+        let fake_yt_dlp = cache.path().join("fake-yt-dlp");
+        let args_path = cache.path().join("yt-dlp-args.txt");
+        executable_script(
+            &fake_yt_dlp,
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n",
+                args_path.display()
+            ),
+        );
+
+        let options = FetchOptions {
+            cache_dir: cache.path().to_owned(),
+            fallback_cache_dirs: Vec::new(),
+            yt_dlp: fake_yt_dlp,
+            gallery_dl: cache.path().join("no-gallery-dl"),
+            cookies_from_browser: None,
+        };
+        let catalog = UrlCatalog {
+            save_videos_to_disk: true,
+            ..UrlCatalog::new(format!("{address}/gallery/1"))
+        };
+        let fetched =
+            fetch_catalog(&catalog, &options, &AtomicBool::new(false), &mut |_| {}).unwrap();
+
+        let archive = fetched.directory.join("videos").join(format!(
+            "{}.archive",
+            download::url_file_stem(&Url::parse(&catalog.url).unwrap())
+        ));
+        let recorded = fs::read_to_string(&args_path).unwrap();
+        let lines: Vec<&str> = recorded.lines().collect();
+        let flag = lines
+            .iter()
+            .position(|line| *line == "--download-archive")
+            .and_then(|at| lines.get(at + 1).copied());
+        assert_eq!(flag, archive.to_str(), "{recorded}");
     }
 }

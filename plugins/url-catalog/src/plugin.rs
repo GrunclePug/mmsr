@@ -613,6 +613,7 @@ impl SourceHandler for UrlCatalogPlugin {
                 },
                 fallback_cache_dirs: vec![cache.catalogs_dir.clone(), legacy_cache_dir()],
                 yt_dlp: settings.yt_dlp_path.clone(),
+                gallery_dl: settings.gallery_dl_path.clone(),
                 cookies_from_browser: parsed.cookies_from_browser.clone(),
             };
             let catalog_dir =

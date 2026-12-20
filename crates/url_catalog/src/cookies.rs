@@ -52,8 +52,8 @@ impl Cookie {
 /// temporary directory (only the current user may open it) that is deleted
 /// when this is dropped: it holds live sign-in sessions.
 pub(crate) struct BrowserCookies {
-    directory: TempDir,
-    cookies: Vec<Cookie>,
+    pub(crate) directory: TempDir,
+    pub(crate) cookies: Vec<Cookie>,
 }
 
 const COOKIE_FILE_NAME: &str = "cookies.txt";

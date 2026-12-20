@@ -37,7 +37,7 @@ const REJECTED_EXTENSION: &str = "rejected";
 const PARTIAL_EXTENSION: &str = "partial";
 
 /// The file name a URL's download is stored under, stable across fetches.
-fn url_file_stem(url: &Url) -> String {
+pub(crate) fn url_file_stem(url: &Url) -> String {
     let digest = Sha256::digest(url.as_str().as_bytes());
     digest[..12]
         .iter()

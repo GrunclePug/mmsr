@@ -2,7 +2,7 @@ schema_version = 1
 id = "url-catalog"
 name = "URL Catalog"
 version = "0.1.0"
-description = "Fetch images, videos, and streams from web pages and numbered galleries."
+description = "Fetch images, videos, and streams from web pages and numbered galleries, using gallery-dl and yt-dlp when those tools know the site."
 runtime = "rust"
 entry = "spatial-plugin-url-catalog"
 host_api = "^1"
@@ -12,7 +12,7 @@ cache_version = "1"
 [[sources]]
 id = "url-catalog"
 label = "Web URL"
-description = "Images, videos, and streams from a web page or numbered gallery (* marks the page number)."
+description = "Images, videos, and streams from a web page or numbered gallery (* marks the page number). gallery-dl and yt-dlp handle sites they know; other pages are read directly."
 uses_browser_cookies = true
 
 [[actions]]
@@ -56,4 +56,4 @@ effects = ["open_sources", "toast"]
 network = ["*"]
 browser_cookies = true
 filesystem = ["read", "write"]
-subprocesses = ["yt-dlp"]
+subprocesses = ["yt-dlp", "gallery-dl"]
