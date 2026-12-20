@@ -526,6 +526,31 @@ fn capture_reports_when_the_window_closes() {
     ));
 }
 
+/// Stopping the last active capture drops `windows-capture`'s per-thread MTA
+/// guard; repeating active start/stop cycles with a quiet pause exercises the
+/// asynchronous WGC teardown window that previously crashed with
+/// `STATUS_ACCESS_VIOLATION`.
+#[test]
+fn repeated_capture_start_and_stop_survives_teardown() {
+    let _serial = ONE_FIXTURE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let fixture = Fixture::open();
+    let window = fixture.id();
+    for _ in 0..5 {
+        let capture =
+            WindowCapture::start(window, &CaptureOptions::default()).expect("capture starts");
+        assert!(
+            wait_until(|| capture.take_frame().is_some()),
+            "a frame arrives"
+        );
+        drop(capture);
+        // Leave the process with no active capture so any asynchronous WGC
+        // teardown runs while the capture thread is already gone.
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// A window of this process whose thread is busy (not handling messages),
 /// as a game engine's window is while its main thread waits for systems
 /// running on other threads: listing must neither wait on it nor skip it.

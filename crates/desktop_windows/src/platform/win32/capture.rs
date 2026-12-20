@@ -1,7 +1,8 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::{RedrawWindow, RDW_ALLCHILDREN, RDW_FRAME, RDW_INVALIDATE};
+use windows::Win32::System::Com::CoIncrementMTAUsage;
 use windows::Win32::UI::WindowsAndMessaging::IsWindow;
 use windows_capture::capture::{
     CaptureControl, Context, GraphicsCaptureApiError, GraphicsCaptureApiHandler,
@@ -40,6 +41,7 @@ impl CaptureSession {
         if !unsafe { IsWindow(Some(window)) }.as_bool() {
             return Err(Error::WindowClosed);
         }
+        ensure_mta_alive()?;
         let settings = Settings::new(
             Window::from_raw_hwnd(window.0),
             if options.include_pointer {
@@ -92,6 +94,31 @@ impl Drop for CaptureSession {
             let _ = control.stop();
         }
     }
+}
+
+/// Keeps the process's COM multi-threaded apartment alive once a capture has
+/// started.
+///
+/// `windows-capture` 2.0.1 wraps `CoIncrementMTAUsage` in a per-thread guard
+/// that calls `CoDecrementMTAUsage` when the capture thread exits. When no
+/// other thread holds an MTA reference, stopping the last capture drops the
+/// process MTA count to zero while asynchronous Windows.Graphics.Capture and
+/// CoreMessaging teardown is still in flight, crashing the process with
+/// `STATUS_ACCESS_VIOLATION` (`0xc0000005`). Holding one process-lifetime
+/// reference keeps the MTA alive without putting the caller's thread into it.
+fn ensure_mta_alive() -> Result<(), Error> {
+    static MTA_ALIVE: Mutex<bool> = Mutex::new(false);
+    let mut alive = MTA_ALIVE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !*alive {
+        // Intentionally kept for the lifetime of the process without calling
+        // `CoDecrementMTAUsage`; `CO_MTA_USAGE_COOKIE` has no `Drop` impl.
+        let _cookie = unsafe { CoIncrementMTAUsage() }
+            .map_err(|error| platform_error("initializing the COM MTA", error))?;
+        *alive = true;
+    }
+    Ok(())
 }
 
 fn start_error(error: GraphicsCaptureApiError<windows_capture::frame::Error>) -> Error {
