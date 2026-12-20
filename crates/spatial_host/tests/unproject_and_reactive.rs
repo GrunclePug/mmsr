@@ -1,5 +1,6 @@
 #![cfg(unix)]
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -370,6 +371,97 @@ impl Drop for StreamSession {
     }
 }
 
+/// A session whose dimensions layout has placed every item.
+struct Placed {
+    session_id: String,
+    stream_epoch: u64,
+    coord_revision: u64,
+}
+
+/// Waits until the initial load is complete and the dimensions layout places
+/// all `count` items with real facet values on every active axis (at least two).
+///
+/// `complete` alone is not enough. It does not wait for image probes, so it
+/// can arrive while the layout still falls back to a grid or while an unprobed
+/// item still carries `"(unset)"`. When the last probe lands, the layout can
+/// pick new default axes and advance `coord_revision`, making any revision read
+/// earlier stale.
+fn wait_dimensions_placed(stream: &StreamSession, count: usize) -> Placed {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut session_id = None;
+    let mut current = (0, 0);
+    let mut complete = false;
+    // Each point's axis labels, by point key, as the stream last showed them.
+    let mut labels: HashMap<String, [Option<String>; 3]> = HashMap::new();
+    let has_value = |label: &Option<String>| label.as_deref().is_some_and(|text| text != "(unset)");
+    let placed = |labels: &HashMap<String, [Option<String>; 3]>| {
+        labels.len() == count
+            && labels.values().all(|labels| {
+                has_value(&labels[0])
+                    && has_value(&labels[1])
+                    && labels[2].as_deref() != Some("(unset)")
+            })
+    };
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "the dimensions layout did not place all {count} items: {labels:?}"
+        );
+        match stream.wait_event(remaining, |_| true) {
+            CatalogStreamEvent::Snapshot {
+                session_id: sid,
+                stream_epoch,
+                coord_revision,
+                projection,
+                complete: snapshot_complete,
+                ..
+            } => {
+                session_id = sid.or(session_id);
+                current = (stream_epoch, coord_revision);
+                complete = snapshot_complete;
+                labels = projection
+                    .points
+                    .into_iter()
+                    .map(|point| {
+                        let key = point.point_key.expect("points carry keys");
+                        (key, point.coordinate_labels)
+                    })
+                    .collect();
+            }
+            CatalogStreamEvent::Delta {
+                session_id: sid,
+                stream_epoch,
+                coord_revision,
+                upserts,
+                removals,
+                complete: delta_complete,
+                ..
+            } => {
+                session_id.get_or_insert(sid);
+                current = (stream_epoch, coord_revision);
+                complete |= delta_complete == Some(true);
+                for key in removals {
+                    labels.remove(&key);
+                }
+                for point in upserts {
+                    let key = point.point_key.expect("upserts carry keys");
+                    labels.insert(key, point.coordinate_labels);
+                }
+            }
+            _ => {}
+        }
+        if complete && placed(&labels) {
+            let (stream_epoch, coord_revision) = current;
+            return Placed {
+                session_id: session_id.expect("a snapshot names the session"),
+                stream_epoch,
+                coord_revision,
+            };
+        }
+    }
+}
+
 #[test]
 fn embeddings_worker() {
     if std::env::var("SPATIAL_HOST_FD").is_err() {
@@ -695,59 +787,11 @@ fn dimensions_layout_unproject_host_enrichment_and_stale_coord_revision() {
         ]);
     let stream = StreamSession::open(&harness.api, req);
 
-    // Wait for dimensions::axes layout to settle with all 3 items placed.
-    let mut session_id = String::new();
-    let mut coord_revision = 0u64;
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let mut settled = false;
-    while Instant::now() < deadline {
-        let ev = stream.wait_event(Duration::from_secs(8), |_| true);
-        match ev {
-            CatalogStreamEvent::Snapshot {
-                session_id: sid,
-                coord_revision: rev,
-                projection,
-                complete,
-                ..
-            } => {
-                if let Some(sid) = sid {
-                    session_id = sid;
-                }
-                coord_revision = rev;
-                if complete
-                    && projection.total == 3
-                    && projection
-                        .points
-                        .iter()
-                        .any(|p| p.position[0] != 0.0 || p.position[1] != 0.0)
-                {
-                    settled = true;
-                    break;
-                }
-            }
-            CatalogStreamEvent::Delta {
-                coord_revision: rev,
-                total,
-                complete,
-                upserts,
-                ..
-            } => {
-                coord_revision = rev;
-                if complete == Some(true)
-                    && total.unwrap_or(3) == 3
-                    && (!upserts.is_empty() || rev > 1)
-                {
-                    settled = true;
-                    break;
-                }
-            }
-            _ => {}
-        }
-    }
-    assert!(
-        settled && !session_id.is_empty(),
-        "dimensions session did not settle"
-    );
+    let Placed {
+        session_id,
+        coord_revision,
+        ..
+    } = wait_dimensions_placed(&stream, 3);
 
     let mut reader = WorkerDriver::new(&state, "builtin:reader_agent");
     let mut restricted = WorkerDriver::new(&state, "builtin:restricted_agent");
@@ -1190,39 +1234,11 @@ session_points = true
     let open_ev = agent.wait_event(Duration::from_secs(8), |e| e["event"] == "session_open");
     let session_id = open_ev["params"]["session_id"].as_str().unwrap().to_owned();
 
-    // Capture current coord_revision & stream_epoch from settled stream.
-    let (stream_epoch, coord_revision) = {
-        let mut epoch = 0u64;
-        let mut rev = 0u64;
-        let deadline = Instant::now() + Duration::from_secs(8);
-        while Instant::now() < deadline {
-            let ev = stream.wait_event(Duration::from_secs(6), |_| true);
-            match ev {
-                CatalogStreamEvent::Snapshot {
-                    stream_epoch: e,
-                    coord_revision: r,
-                    complete: true,
-                    ..
-                } => {
-                    epoch = e;
-                    rev = r;
-                    break;
-                }
-                CatalogStreamEvent::Delta {
-                    stream_epoch: e,
-                    coord_revision: r,
-                    complete: Some(true),
-                    ..
-                } => {
-                    epoch = e;
-                    rev = r;
-                    break;
-                }
-                _ => {}
-            }
-        }
-        (epoch, rev)
-    };
+    let Placed {
+        stream_epoch,
+        coord_revision,
+        ..
+    } = wait_dimensions_placed(&stream, 2);
     assert!(stream_epoch >= 1 && coord_revision >= 1);
 
     // 1. Stale coord_revision POST /viewport is ignored and NEVER dispatches dwell.
