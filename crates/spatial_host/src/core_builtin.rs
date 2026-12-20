@@ -561,8 +561,19 @@ pub(crate) fn video_poster(
     cache: &Path,
     cancelled: &impl Fn() -> bool,
 ) -> Option<Representation> {
+    video_poster_sized(path, cache, 512, cancelled)
+}
+
+pub(crate) fn video_poster_sized(
+    path: &Path,
+    cache: &Path,
+    max_side: u32,
+    cancelled: &impl Fn() -> bool,
+) -> Option<Representation> {
+    let max_side = max_side.max(1);
     let stamp = file_stamp(path).ok()?;
-    let fingerprint = serde_json::to_vec(&("first-video-stream", path, &stamp)).ok()?;
+    let fingerprint =
+        serde_json::to_vec(&("first-video-stream-hq", max_side, path, &stamp)).ok()?;
     let key = hex::encode(Sha256::digest(fingerprint));
     fs::create_dir_all(cache).ok()?;
     let poster = cache.join(format!("{key}.jpg"));
@@ -571,6 +582,9 @@ pub(crate) fn video_poster(
             .suffix(".jpg")
             .tempfile_in(cache)
             .ok()?;
+        let scale_filter = format!(
+            "scale='min({max_side},iw)':'min({max_side},ih)':force_original_aspect_ratio=decrease:flags=lanczos"
+        );
         let mut child = Command::new("ffmpeg")
             .args([
                 "-nostdin",
@@ -592,7 +606,9 @@ pub(crate) fn video_poster(
                 "-frames:v",
                 "1",
                 "-vf",
-                "scale=512:512:force_original_aspect_ratio=decrease",
+                &scale_filter,
+                "-q:v",
+                "2",
             ])
             .arg(temp.path())
             .stdin(Stdio::null())

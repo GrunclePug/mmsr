@@ -19,7 +19,8 @@ fn default_commit_grace_ms() -> u64 {
 }
 
 pub const DEFAULT_COMMIT_GRACE_MS: u64 = 60_000;
-pub const THUMBNAIL_BUCKETS: [u32; 3] = [256, 384, 448];
+pub const THUMBNAIL_BUCKETS: [u32; 4] = [256, 512, 768, 1024];
+pub const MAX_THUMBNAIL_SIDE: u32 = THUMBNAIL_BUCKETS[THUMBNAIL_BUCKETS.len() - 1];
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscoveryOffer {

@@ -334,11 +334,20 @@ impl Host {
                     digest,
                     max_side,
                 ) {
-                    Ok(bytes) => request.respond(
-                        Response::from_data(bytes.as_slice())
-                            .with_header(content_type("image/jpeg"))
-                            .with_header(Header::from_bytes("Cache-Control", "no-store").unwrap()),
-                    ),
+                    Ok(bytes) => {
+                        let mime = match image::guess_format(&bytes) {
+                            Ok(image::ImageFormat::Png) => "image/png",
+                            Ok(image::ImageFormat::WebP) => "image/webp",
+                            _ => "image/jpeg",
+                        };
+                        request.respond(
+                            Response::from_data(bytes.as_slice())
+                                .with_header(content_type(mime))
+                                .with_header(
+                                    Header::from_bytes("Cache-Control", "no-store").unwrap(),
+                                ),
+                        )
+                    }
                     Err(e) => respond(request, 404, error(&e.to_string())),
                 };
             }

@@ -181,6 +181,9 @@ pub(crate) struct Discovery {
     /// before the review index.
     committing: Mutex<()>,
     thumbnails: Mutex<staging::Thumbnails>,
+    /// Digests already verified/upgraded against legacy on-disk thumbnail formats
+    /// (prevents duplicate or failed legacy upgrades on subsequent requests).
+    checked_legacy_thumbs: Mutex<BTreeSet<String>>,
     metadata: metadata::Metadata,
     pools: Mutex<()>,
     runs: Mutex<jobs::Runs>,
@@ -207,7 +210,8 @@ impl Discovery {
             decisions: Mutex::default(),
             review_index: Mutex::new(index),
             committing: Mutex::default(),
-            thumbnails: Mutex::new(lru::Lru::new(512, 32 << 20)),
+            thumbnails: Mutex::new(lru::Lru::new(512, 64 << 20)),
+            checked_legacy_thumbs: Mutex::default(),
             metadata: Default::default(),
             pools: Mutex::new(()),
             runs: Mutex::default(),
