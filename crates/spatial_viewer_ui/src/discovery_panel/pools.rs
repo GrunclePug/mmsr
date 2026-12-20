@@ -5,10 +5,17 @@
 //! read-only `Latest staged` strip), and Pools action bar.
 
 use bevy::prelude::*;
-use spatial_api::{CrawlBudget, CrawlPool, PoolEnd, PoolProgress, PoolRow};
+use bevy::ui::RelativeCursorPosition;
+use spatial_api::{
+    format_image_short_side, format_megapixels, format_video_resolution, fraction_for_f64_stops,
+    fraction_for_u32_stops, stop_f64_from_fraction, stop_u32_from_fraction, CrawlBudget, CrawlPool,
+    PoolEnd, PoolProgress, PoolRow, DEFAULT_MIN_MEGAPIXELS, DEFAULT_MIN_SHORT_SIDE,
+    DEFAULT_MIN_VIDEO_SHORT_SIDE, IMAGE_SHORT_SIDE_STOPS, MIN_MEGAPIXELS_STOPS,
+    VIDEO_RESOLUTION_STOPS,
+};
 
 use super::state::{
-    pool_with_shared_short_sides, DiscoveryUiAction, DiscoveryWorkspace, Panel, PreviewKey,
+    DiscoverUiPointer, DiscoveryFilters, DiscoveryUiAction, DiscoveryWorkspace, Panel, PreviewKey,
     PreviewTextureBank,
 };
 use crate::ellipsize::{ellipsize_for_fonts, EllipsisMode};
@@ -18,8 +25,8 @@ use crate::hud_style::{
     LabelInk, LampAnimation, LampTone, StatusLamp, TextRole,
 };
 use crate::menu_style::{
-    key_node, spawn_key, spawn_menu_body, spawn_tray, FocusRing, MenuInk, MenuText,
-    SMALL_KEY_HEIGHT, TOGGLE_SIZE,
+    key_node, slider_drag_fraction, spawn_key, spawn_labeled_slider, spawn_menu_body, spawn_tray,
+    ActiveMenuSlider, FocusRing, MenuInk, MenuSlider, MenuText, SMALL_KEY_HEIGHT, TOGGLE_SIZE,
 };
 use crate::sources_panel::{self, FormPurpose, SourcesForm};
 use crate::text_entry::{TextEntry, TextEntryBox, TextEntryTarget};
@@ -30,6 +37,8 @@ use crate::{display_if, PauseMenuState, PauseScreen};
 pub const LATEST_STAGED_CAP: usize = 24;
 /// Debounce duration for `discovery_preview` (§7.2).
 pub const PREVIEW_DEBOUNCE_SECS: f64 = 0.40;
+const POOLS_EMPTY_HINT: &str =
+    "No pools yet. Describe one above: a gallery or search page to fetch images or videos from.";
 
 // ---------------------------------------------------------------------------
 // Markers
@@ -116,18 +125,29 @@ pub struct PoolRowLiveLamp {
 #[derive(Component)]
 pub struct PoolRowRemoveButton(pub usize);
 
-#[derive(Component)]
-pub struct PoolsSharedShortSideTrack;
-
-#[derive(Component)]
-pub struct PoolsSharedShortSideValue {
-    pub video: bool,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PoolsSharedFilterKind {
+    ImageShortSide,
+    ImageMegapixels,
+    VideoResolution,
 }
 
 #[derive(Component)]
-pub struct PoolsSharedShortSideStep {
-    pub video: bool,
-    pub delta: i32,
+pub struct PoolsSharedFiltersTrack;
+
+#[derive(Component)]
+pub struct PoolsSharedFilterSlider {
+    pub kind: PoolsSharedFilterKind,
+}
+
+#[derive(Component)]
+pub struct PoolsSharedFilterValue {
+    pub kind: PoolsSharedFilterKind,
+}
+
+#[derive(Component)]
+pub struct PoolsSharedFilterFill {
+    pub kind: PoolsSharedFilterKind,
 }
 
 #[derive(Component)]
@@ -319,24 +339,45 @@ fn spawn_pools_tray(parent: &mut ChildSpawnerCommands) {
                 );
             });
 
-            // One shared image/video short-side pair for every saved pool.
+            // Shared minimum-quality filter sliders applied to every pool and catalog source.
             tray.spawn((
                 Node {
                     width: Val::Percent(100.0),
-                    align_items: AlignItems::Center,
-                    column_gap: Val::Px(12.0),
+                    align_items: AlignItems::FlexStart,
+                    column_gap: Val::Px(20.0),
                     flex_wrap: FlexWrap::Wrap,
-                    row_gap: Val::Px(6.0),
+                    row_gap: Val::Px(8.0),
                     ..default()
                 },
-                PoolsSharedShortSideTrack,
+                PoolsSharedFiltersTrack,
             ))
             .with_children(|shared| {
-                spawn_shared_short_side(shared, false, "Image short side (px)");
-                spawn_shared_short_side(shared, true, "Video short side (px)");
+                spawn_shared_filter_slider(
+                    shared,
+                    PoolsSharedFilterKind::ImageShortSide,
+                    "Image short side",
+                    format_image_short_side(DEFAULT_MIN_SHORT_SIDE),
+                    "Shared minimum image short side (Off–6144 px) for every pool and catalog source. Locked while a search is running.",
+                );
+                spawn_shared_filter_slider(
+                    shared,
+                    PoolsSharedFilterKind::ImageMegapixels,
+                    "Image megapixels",
+                    format_megapixels(DEFAULT_MIN_MEGAPIXELS),
+                    "Shared minimum image megapixels (Off–50 MP) for every pool and catalog source. Locked while a search is running.",
+                );
+                spawn_shared_filter_slider(
+                    shared,
+                    PoolsSharedFilterKind::VideoResolution,
+                    "Video resolution",
+                    format_video_resolution(DEFAULT_MIN_VIDEO_SHORT_SIDE),
+                    "Shared minimum video resolution (Off–16K) for every pool and catalog source. Locked while a search is running.",
+                );
             });
 
             // Shared SourcesForm Add-pool drawer (`FormPurpose::Discovery`, §7.1).
+            // Uses a plain panel surface (not `Chassis::well()`) so the nested sunken
+            // text inputs keep a crisp contrasting border.
             tray.spawn((
                 Node {
                     display: Display::None,
@@ -344,11 +385,12 @@ fn spawn_pools_tray(parent: &mut ChildSpawnerCommands) {
                     flex_direction: FlexDirection::Column,
                     padding: UiRect::all(Val::Px(12.0)),
                     row_gap: Val::Px(7.0),
-                    border: UiRect::all(Val::Px(1.0)),
-                    border_radius: BorderRadius::all(Val::Px(12.0)),
                     ..default()
                 },
-                BorderColor::all(Color::NONE),
+                Chassis::panel()
+                    .with_chamfer(None)
+                    .with_glow(false)
+                    .with_radius(10.0),
                 PoolsAddDrawer,
             ))
             .with_children(|drawer| {
@@ -366,9 +408,7 @@ fn spawn_pools_tray(parent: &mut ChildSpawnerCommands) {
                 PoolsSavedList,
             ));
             tray.spawn((
-                Text::new(
-                    "No pools yet. Describe one above: a gallery or search page to fetch images from.",
-                ),
+                Text::new(POOLS_EMPTY_HINT),
                 MenuText::body(MenuInk::MUTED),
                 PoolsSavedEmptyHint,
             ));
@@ -394,7 +434,7 @@ fn spawn_pools_tray(parent: &mut ChildSpawnerCommands) {
             ));
             tray.spawn((
                 Text::new(
-                    "Enable a source to include it in a search. Edit it in Sources.",
+                    "Enable a source to include it in a search. Shared quality filters apply; edit sources in Sources.",
                 ),
                 MenuText::body(MenuInk::MUTED),
                 Node {
@@ -406,51 +446,33 @@ fn spawn_pools_tray(parent: &mut ChildSpawnerCommands) {
         });
 }
 
-fn spawn_shared_short_side(parent: &mut ChildSpawnerCommands, video: bool, label: &str) {
+fn spawn_shared_filter_slider(
+    parent: &mut ChildSpawnerCommands,
+    kind: PoolsSharedFilterKind,
+    label: &str,
+    initial_value: String,
+    tooltip: &'static str,
+) {
     parent
-        .spawn(Node {
-            align_items: AlignItems::Center,
-            column_gap: Val::Px(4.0),
-            flex_shrink: 0.0,
-            ..default()
-        })
-        .with_children(|side| {
-            side.spawn((
-                Text::new(label),
-                MenuText::new(TextRole::Control, MenuInk::SECONDARY),
-            ));
-            side.spawn((
-                Text::new(if video { "480" } else { "1024" }),
-                TextLayout::new_with_no_wrap(),
-                MenuText::new(TextRole::Label, MenuInk::Readout),
-                Node {
-                    min_width: Val::Px(36.0),
-                    justify_content: JustifyContent::End,
-                    ..default()
-                },
-                PoolsSharedShortSideValue { video },
-            ));
-            for (delta, step_label) in [(-1, "\u{2212}"), (1, "+")] {
-                spawn_key(
-                    side,
-                    HudKey::raised(),
-                    Node {
-                        width: Val::Px(SMALL_KEY_HEIGHT),
-                        height: Val::Px(SMALL_KEY_HEIGHT),
-                        padding: UiRect::ZERO,
-                        ..key_node()
-                    },
-                    (
-                        PoolsSharedShortSideStep { video, delta },
-                        HoverTip::new(if video {
-                            "Shared minimum short side for videos in every pool"
-                        } else {
-                            "Shared minimum short side for images in every pool"
-                        }),
-                    ),
-                    Text::new(step_label),
-                );
-            }
+        .spawn((
+            Node {
+                flex_grow: 1.0,
+                flex_shrink: 1.0,
+                flex_basis: Val::Px(156.0),
+                min_width: Val::Px(156.0),
+                ..default()
+            },
+            HoverTip::new(tooltip),
+        ))
+        .with_children(|slot| {
+            spawn_labeled_slider(
+                slot,
+                label,
+                initial_value,
+                PoolsSharedFilterValue { kind },
+                PoolsSharedFilterSlider { kind },
+                PoolsSharedFilterFill { kind },
+            );
         });
 }
 
@@ -1022,14 +1044,23 @@ pub(crate) fn spawn_footer(foot: &mut ChildSpawnerCommands) {
 pub(crate) fn handle_input(
     mut panel: ResMut<Panel>,
     pause: Res<PauseMenuState>,
+    discover_pointer: Option<Res<DiscoverUiPointer>>,
+    active_slider: Option<Res<ActiveMenuSlider>>,
+    mouse_buttons: Res<ButtonInput<MouseButton>>,
     time: Option<Res<Time<Real>>>,
     mut text_entry: ResMut<TextEntry>,
     mut sources_form: Option<ResMut<SourcesForm>>,
+    filter_sliders: Query<(
+        Entity,
+        &Interaction,
+        &MenuSlider,
+        &RelativeCursorPosition,
+        &PoolsSharedFilterSlider,
+    )>,
     buttons: (
         Query<&Interaction, (Changed<Interaction>, With<PoolsAddToggleButton>)>,
         Query<(&Interaction, &PoolRowToggle), Changed<Interaction>>,
         Query<(&Interaction, &PoolRowRemoveButton), Changed<Interaction>>,
-        Query<(&Interaction, &PoolsSharedShortSideStep), Changed<Interaction>>,
         Query<&Interaction, (Changed<Interaction>, With<SearchQueryWell>)>,
         Query<&Interaction, (Changed<Interaction>, With<RunLatestSection>)>,
         Query<&Interaction, (Changed<Interaction>, With<PoolsFooterRankToggle>)>,
@@ -1053,21 +1084,20 @@ pub(crate) fn handle_input(
                     .map(|r| r.pool.clone())
                     .collect();
                 for entry in added {
-                    saved.push(pool_with_shared_short_sides(entry, panel.short_sides));
+                    saved.push(CrawlPool {
+                        entry,
+                        enabled: true,
+                    });
                 }
-                let rev = panel.pools.state_revision;
                 panel.pools.add_drawer_open = false;
                 panel.pools.preview_dirty_since = Some(now);
-                panel.push_action(DiscoveryUiAction::SavePools {
-                    revision: rev,
-                    pools: saved,
-                    remove_id: None,
-                });
+                panel.save_pools_list(saved, None);
             }
         }
     }
 
     if !pause.discovering() || panel.workspace != DiscoveryWorkspace::Pools {
+        panel.flush_shared_filter_drag(now);
         return;
     }
 
@@ -1075,7 +1105,6 @@ pub(crate) fn handle_input(
         add_toggle,
         pool_toggles,
         pool_removes,
-        shared_short_sides,
         query_wells,
         latest_btns,
         rank_togs,
@@ -1120,19 +1149,7 @@ pub(crate) fn handle_input(
             }
             panel.pools.preview_dirty_since = Some(now);
             if is_saved {
-                let saved: Vec<CrawlPool> = panel
-                    .pools
-                    .pools
-                    .iter()
-                    .filter(|r| !r.from_catalog)
-                    .map(|r| r.pool.clone())
-                    .collect();
-                let rev = panel.pools.state_revision;
-                panel.push_action(DiscoveryUiAction::SavePools {
-                    revision: rev,
-                    pools: saved,
-                    remove_id: None,
-                });
+                panel.save_current_pools(None);
             } else if next_enabled {
                 panel.pools.catalog_pool_ticks.insert(id);
             } else {
@@ -1152,31 +1169,63 @@ pub(crate) fn handle_input(
         }
         if let Some(rm_id) = remove_id {
             panel.pools.pools.retain(|r| r.pool.entry.entry_id != rm_id);
-            let saved: Vec<CrawlPool> = panel
-                .pools
-                .pools
-                .iter()
-                .filter(|r| !r.from_catalog)
-                .map(|r| r.pool.clone())
-                .collect();
-            let rev = panel.pools.state_revision;
             panel.pools.preview_dirty_since = Some(now);
-            panel.push_action(DiscoveryUiAction::SavePools {
-                revision: rev,
-                pools: saved,
-                remove_id: Some(rm_id),
-            });
+            panel.save_current_pools(Some(rm_id));
         }
 
-        for (interaction, step) in &shared_short_sides {
-            if *interaction != Interaction::Pressed {
+        let mut any_dragging = false;
+        let mut next = panel.shared_filters();
+        let mut changed = false;
+        for (entity, interaction, menu_slider, cursor, filter) in &filter_sliders {
+            let Some(fraction) = slider_drag_fraction(
+                entity,
+                interaction,
+                menu_slider,
+                Some(cursor),
+                Some(&mouse_buttons),
+                active_slider.as_deref(),
+                discover_pointer.as_deref(),
+            ) else {
                 continue;
-            }
-            let floors = panel.short_sides.with_step(step.video, step.delta);
-            if floors != panel.short_sides {
-                panel.change_shared_short_sides(floors, now);
+            };
+            any_dragging = true;
+            match filter.kind {
+                PoolsSharedFilterKind::ImageShortSide => {
+                    let value = stop_u32_from_fraction(IMAGE_SHORT_SIDE_STOPS, fraction);
+                    if next.image_short_side != value {
+                        next.image_short_side = value;
+                        changed = true;
+                    }
+                }
+                PoolsSharedFilterKind::ImageMegapixels => {
+                    let value = stop_f64_from_fraction(MIN_MEGAPIXELS_STOPS, fraction);
+                    if (next.min_megapixels - value).abs() > 1e-6 {
+                        next.min_megapixels = value;
+                        changed = true;
+                    }
+                }
+                PoolsSharedFilterKind::VideoResolution => {
+                    let value = stop_u32_from_fraction(VIDEO_RESOLUTION_STOPS, fraction);
+                    if next.video_short_side != value {
+                        next.video_short_side = value;
+                        changed = true;
+                    }
+                }
             }
         }
+        if changed {
+            panel.set_shared_filters_local(next);
+            panel.pools.filter_drag_dirty = true;
+        }
+        if any_dragging && mouse_buttons.pressed(MouseButton::Left) {
+            panel.pools.filter_drag_active = true;
+        } else if !mouse_buttons.pressed(MouseButton::Left)
+            && (any_dragging || panel.pools.filter_drag_active || panel.pools.filter_drag_dirty)
+        {
+            panel.flush_shared_filter_drag(now);
+        }
+    } else {
+        panel.flush_shared_filter_drag(now);
     }
 
     // 3. Search query field (`TextEntryTarget::DiscoveryQuery`, Enter starts search, §7.2).
@@ -1288,8 +1337,18 @@ pub(crate) fn handle_input(
     }
 }
 
-/// Flushes final `target_set` if needed, checks `preview_key`, and kicks off search (§5.7, §7.2).
+/// Flushes pending pool/filter saves and `target_set` if needed, checks `preview_key`,
+/// and kicks off search (§5.7, §7.2).
 pub fn request_start_search(panel: &mut Panel) {
+    if panel.pools.filter_drag_dirty {
+        panel.flush_shared_filter_drag(0.0);
+        // Immediate search handles preview explicitly below; don't schedule a stale debounce.
+        panel.pools.preview_dirty_since = None;
+    }
+    if panel.pools.pools_save_in_flight || panel.has_queued_pools_save() {
+        panel.pools.pending_start_after_flush = true;
+        return;
+    }
     let want_target = if panel.pools.rank_by_target && panel.target_usable_for_search() {
         // Flush latest target state if not yet acknowledged.
         if panel.target.target_set_in_flight
@@ -1307,7 +1366,7 @@ pub fn request_start_search(panel: &mut Panel) {
     };
 
     let want_key = PreviewKey {
-        short_sides: panel.short_sides,
+        filters: panel.filters,
         target: want_target.clone(),
         query: panel.pools.query.clone(),
         pool_ids: panel.pools.ticked_pool_ids(),
@@ -1442,12 +1501,11 @@ pub(crate) fn sync_layout_b(
     mut commands: Commands,
     panel: Res<Panel>,
     pause: Res<PauseMenuState>,
-    theme: Res<HudTheme>,
     saved_list_q: Query<(Entity, Option<&Children>), With<PoolsSavedList>>,
     cat_list_q: Query<(Entity, Option<&Children>), With<PoolsCatalogList>>,
     mut layout_b: ParamSet<(
         Query<&mut Text, With<PoolsAddToggleLabel>>,
-        Query<(&mut Node, &mut BorderColor), With<PoolsAddDrawer>>,
+        Query<&mut Node, With<PoolsAddDrawer>>,
         Query<(&mut Node, &mut Text), With<PoolsSavedEmptyHint>>,
         Query<&mut Node, With<PoolsCatalogHeading>>,
         Query<&mut Node, With<PoolsCatalogFootnote>>,
@@ -1468,10 +1526,8 @@ pub(crate) fn sync_layout_b(
             text.0 = toggle_lbl.to_owned();
         }
     }
-    let drawer_border = crate::hud_style::ui_color(theme.border.specular);
-    for (mut node, mut border) in &mut layout_b.p1() {
+    for mut node in &mut layout_b.p1() {
         node.display = display_if(drawer_open);
-        *border = BorderColor::all(drawer_border);
     }
 
     let saved_count = panel.pools.pools.iter().filter(|r| !r.from_catalog).count();
@@ -1501,7 +1557,7 @@ pub(crate) fn sync_layout_b(
     for (mut node, mut text) in &mut layout_b.p2() {
         node.display = display_if(saved_count == 0);
         let msg = if total_pools == 0 {
-            "No pools yet. Describe one above: a gallery or search page to fetch images from."
+            POOLS_EMPTY_HINT
         } else {
             "No saved pools yet."
         };
@@ -1663,24 +1719,53 @@ pub(crate) fn sync_pool_rows(
     }
 }
 
-pub(crate) fn sync_shared_short_sides(
+pub(crate) fn sync_shared_filters(
     panel: Res<Panel>,
     pause: Res<PauseMenuState>,
-    mut values: Query<(&PoolsSharedShortSideValue, &mut Text)>,
-    mut keys: Query<(&PoolsSharedShortSideStep, &mut HudKey)>,
+    mut values: Query<(&PoolsSharedFilterValue, &mut Text)>,
+    mut fills: Query<(&PoolsSharedFilterFill, &mut Node)>,
+    mut sliders: Query<(&PoolsSharedFilterSlider, &mut MenuSlider)>,
 ) {
     if !pause.discovering() || panel.workspace != DiscoveryWorkspace::Pools {
         return;
     }
     let running = panel.pools.job_running();
+    let filters: DiscoveryFilters = panel.shared_filters();
     for (marker, mut text) in &mut values {
-        let shown = panel.short_sides.floor_for(marker.video).to_string();
+        let shown = match marker.kind {
+            PoolsSharedFilterKind::ImageShortSide => {
+                format_image_short_side(filters.image_short_side)
+            }
+            PoolsSharedFilterKind::ImageMegapixels => format_megapixels(filters.min_megapixels),
+            PoolsSharedFilterKind::VideoResolution => {
+                format_video_resolution(filters.video_short_side)
+            }
+        };
         if text.0 != shown {
             text.0 = shown;
         }
     }
-    for (_, mut key) in &mut keys {
-        key.disabled = running;
+    for (marker, mut node) in &mut fills {
+        let fraction = match marker.kind {
+            PoolsSharedFilterKind::ImageShortSide => {
+                fraction_for_u32_stops(IMAGE_SHORT_SIDE_STOPS, filters.image_short_side)
+            }
+            PoolsSharedFilterKind::ImageMegapixels => {
+                fraction_for_f64_stops(MIN_MEGAPIXELS_STOPS, filters.min_megapixels)
+            }
+            PoolsSharedFilterKind::VideoResolution => {
+                fraction_for_u32_stops(VIDEO_RESOLUTION_STOPS, filters.video_short_side)
+            }
+        };
+        let width = Val::Percent(fraction * 100.0);
+        if node.width != width {
+            node.width = width;
+        }
+    }
+    for (_, mut slider) in &mut sliders {
+        if slider.disabled != running {
+            slider.disabled = running;
+        }
     }
 }
 
@@ -1803,7 +1888,7 @@ pub(crate) fn sync_run_meters(
             };
             if job.skipped > 0 {
                 msg.push_str(&format!(
-                    " \u{00b7} {} skipped (seen before or below the pool's quality bar)",
+                    " \u{00b7} {} skipped (seen before or below the quality filters)",
                     job.skipped
                 ));
             }

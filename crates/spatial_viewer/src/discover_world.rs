@@ -1398,6 +1398,7 @@ fn route_discover_pointer(
     pointer_input: UiPointerInput,
     mut panel: ResMut<Panel>,
 ) {
+    let prev_cursor = pointer.cursor;
     pointer.cursor = None;
     pointer.over_ui = false;
     pointer.over_bar = false;
@@ -1421,10 +1422,13 @@ fn route_discover_pointer(
         return;
     }
     let camera_entity = in_world.camera;
-    // A window-space HUD control under the pointer keeps its own click.
-    if main_ui.iter().any(|(target, interaction)| {
-        target.get() != camera_entity && *interaction != Interaction::None
-    }) {
+    // A window-space HUD control under the pointer keeps its own click unless
+    // an in-world UI control (e.g. a slider drag) already holds capture.
+    if pointer.pressed.is_none()
+        && main_ui.iter().any(|(target, interaction)| {
+            target.get() != camera_entity && *interaction != Interaction::None
+        })
+    {
         return;
     }
     // While a selection drag (including dragging a card, gallery bar, or gizmo)
@@ -1456,6 +1460,21 @@ fn route_discover_pointer(
     else {
         return;
     };
+    // Keep an active in-world UI press (such as a slider drag) projected onto
+    // the gallery plane through the release frame even if the ray leaves the
+    // gallery rect or crosses an occluder.
+    let pointer_engaged = pointer_input.primary_pressed() || pointer_input.primary_just_released();
+    if pointer.pressed.is_some() && pointer_engaged && gallery_active {
+        if let Ok((transform, visibility)) = world_scene.surfaces.single() {
+            if visibility.get() {
+                pointer.over_ui = true;
+                pointer.cursor = ray_plane_hit(origin, direction, transform)
+                    .map(|local| gallery_surface_local_to_ui_cursor(local, in_world.size.as_vec2()))
+                    .or(prev_cursor);
+                return;
+            }
+        }
+    }
     // The translate gizmo renders on top of the scene; yield when the ray aims
     // at a visible gizmo arrow so the user can grab it right over the gallery.
     if world_scene
@@ -5382,5 +5401,136 @@ mod tests {
         // Low-limit device falls back cleanly to 1x logical resolution.
         assert_eq!(discover_ui_scale_factor(2048), 1.0);
         assert_eq!(discover_ui_scale_factor(3200), 2.0);
+    }
+
+    #[test]
+    fn held_and_release_frame_rays_project_onto_gallery_plane_past_occluder_and_bounds() {
+        use bevy::input::{mouse::MouseButtonInput, ButtonState};
+        use spatial_viewer_ui::{Action, ControlBindings, Input};
+
+        let select_button = ControlBindings::default()
+            .chords(Action::Select)
+            .find_map(|chord| match chord.input {
+                Input::Mouse(button) => Some(button),
+                _ => None,
+            })
+            .expect("select action bound to mouse button");
+
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, InputPlugin))
+            .init_resource::<DiscoverGalleryBarHover>()
+            .init_resource::<DiscoverCardReturnHover>()
+            .init_resource::<DiscoverInWorld>()
+            .init_resource::<DiscoverUiPointer>()
+            .init_resource::<PauseMenuState>()
+            .init_resource::<Panel>()
+            .init_resource::<RenderResolutionSettings>()
+            .add_systems(Update, route_discover_pointer);
+
+        let mut window = Window {
+            resolution: WindowResolution::new(800, 600),
+            ..default()
+        };
+        window.set_cursor_position(Some(Vec2::new(400.0, 300.0)));
+        let win = app.world_mut().spawn((window, PrimaryWindow)).id();
+        let camera_pose = Transform::from_xyz(0.0, 0.0, 10.0).looking_at(Vec3::ZERO, Vec3::Y);
+        let projection = Projection::Perspective(PerspectiveProjection::default());
+        let mut camera_component = Camera::default();
+        camera_component.computed.target_info = Some(RenderTargetInfo {
+            physical_size: UVec2::new(800, 600),
+            scale_factor: 1.0,
+        });
+        camera_component.computed.clip_from_view = projection.get_clip_from_view();
+        let camera = app
+            .world_mut()
+            .spawn((
+                camera_component,
+                projection,
+                camera_pose,
+                GlobalTransform::from(camera_pose),
+                FlyCamera {
+                    yaw: 0.0,
+                    pitch: 0.0,
+                    sensitivity: 0.0025,
+                    velocity: Vec3::ZERO,
+                    velocity_response: 6.5,
+                },
+            ))
+            .id();
+        let geometry = gallery_geometry(DISCOVER_UI_LOGICAL_SIZE, BILLBOARD_WORLD_SIZE);
+        let root_pose = Transform::from_xyz(0.0, -geometry.bar_drop, 0.0);
+        let surface_pose = root_pose * geometry.content_pose();
+        app.world_mut().spawn((
+            DiscoverGallerySurface,
+            surface_pose,
+            GlobalTransform::from(surface_pose),
+            InheritedVisibility::VISIBLE,
+        ));
+        // Place a large occluder video strip closer to the camera (z = 5.0) right in front of the gallery.
+        let occluder_pose = Transform::from_xyz(0.0, 0.0, 5.0).with_scale(Vec3::splat(20.0));
+        app.world_mut().spawn((
+            crate::video_strip::VideoStripPart::PlayPauseButton,
+            crate::video_controls::VideoControlsOwner::Billboard(99),
+            occluder_pose,
+            GlobalTransform::from(occluder_pose),
+            InheritedVisibility::VISIBLE,
+        ));
+        let slider_entity = app.world_mut().spawn_empty().id();
+        {
+            let mut in_world = app.world_mut().resource_mut::<DiscoverInWorld>();
+            in_world.enabled = true;
+            in_world.camera = Some(camera);
+            in_world.size = DISCOVER_UI_LOGICAL_SIZE;
+        }
+        app.world_mut()
+            .resource_mut::<PauseMenuState>()
+            .open_discovery();
+
+        // Without an active press, the occluder blocks the gallery ray.
+        app.update();
+        assert!(
+            app.world().resource::<DiscoverUiPointer>().cursor.is_none(),
+            "occluder must block ordinary hover rays"
+        );
+
+        // With an active slider press, held rays project onto the gallery plane past both
+        // the occluder AND outside the gallery rectangle.
+        app.world_mut().resource_mut::<DiscoverUiPointer>().pressed = Some(slider_entity);
+        app.world_mut().write_message(MouseButtonInput {
+            button: select_button,
+            state: ButtonState::Pressed,
+            window: win,
+        });
+        app.world_mut()
+            .get_mut::<Window>(win)
+            .unwrap()
+            .set_cursor_position(Some(Vec2::new(650.0, 120.0)));
+        app.update();
+        let held_cursor = app
+            .world()
+            .resource::<DiscoverUiPointer>()
+            .cursor
+            .expect("held slider drag must project onto the gallery plane past occluders");
+        assert!(held_cursor.x > DISCOVER_UI_LOGICAL_SIZE.x as f32 * 0.5);
+
+        // Moving further right and releasing in the SAME frame still projects the release-frame
+        // ray onto the gallery plane so sliders consume the final sample before clearing capture.
+        app.world_mut()
+            .get_mut::<Window>(win)
+            .unwrap()
+            .set_cursor_position(Some(Vec2::new(760.0, 100.0)));
+        app.world_mut().write_message(MouseButtonInput {
+            button: select_button,
+            state: ButtonState::Released,
+            window: win,
+        });
+        app.update();
+        let release_cursor = app.world().resource::<DiscoverUiPointer>().cursor.expect(
+            "release-frame slider motion must project onto the gallery plane past occluders",
+        );
+        assert!(
+            release_cursor.x > held_cursor.x,
+            "release-frame cursor ({release_cursor:?}) must advance beyond held sample ({held_cursor:?})"
+        );
     }
 }

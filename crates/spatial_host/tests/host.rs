@@ -3390,7 +3390,7 @@ mod discovery {
             if ctx.plugin_id().ends_with("broken-gallery") {
                 anyhow::bail!("Schema unavailable")
             }
-            fixture_crawler::Crawler.schema(ctx, cancel)
+            fixture_crawler::Crawler::default().schema(ctx, cancel)
         }
         fn validate(
             &self,
@@ -4013,9 +4013,10 @@ label = "Map""#,
         api.restart_plugin("builtin:axes").unwrap();
         let http = Server::http("127.0.0.1:0").unwrap();
         api.discovery_pools(&SavePools {
+            filters: None,
             session_id: id.clone(),
             revision: 0,
-            pools: vec![pool(format!("http://{}/images", http.server_addr()))],
+            pools: Some(vec![pool(format!("http://{}/images", http.server_addr()))]),
             remove_id: None,
         })
         .unwrap();
@@ -4220,6 +4221,7 @@ label = "Map""#,
     fn run(id: &str) -> DiscoveryRun {
         DiscoveryRun {
             short_sides: None,
+            min_megapixels: None,
             session_id: id.into(),
             pool_ids: vec!["test".into()],
             query: "sea & sky".into(),
@@ -4313,7 +4315,8 @@ label = "Map""#,
         assert!(row.from_catalog);
         let request = serde_json::from_value(serde_json::json!({
             "session_id": catalog, "pool_ids": [row.pool.entry.entry_id], "query": "",
-            "short_sides": {"image": 12, "video": 480}
+            "short_sides": {"image": 12, "video": 480},
+            "min_megapixels": 0.0
         }))
         .unwrap();
         let server = serve(
@@ -4344,10 +4347,11 @@ label = "Map""#,
         run.pool_ids.push("two".into());
         let state = api
             .discovery_pools(&SavePools {
+                filters: None,
                 remove_id: None,
                 session_id: id.clone(),
                 revision: 0,
-                pools: vec![first.clone(), second.clone()],
+                pools: Some(vec![first.clone(), second.clone()]),
             })
             .unwrap();
         let start = |request: &str| {
@@ -4437,10 +4441,11 @@ label = "Map""#,
         server.join().unwrap();
         let updated = api
             .discovery_pools(&SavePools {
+                filters: None,
                 remove_id: Some("two".into()),
                 session_id: id.clone(),
                 revision: 1,
-                pools: vec![first],
+                pools: Some(vec![first]),
             })
             .unwrap();
         assert_eq!(updated.pools.len(), 1);
@@ -4458,10 +4463,11 @@ label = "Map""#,
             .insert("wait_after_keep".into(), ControlValue::Bool(true));
         let api = &h.api;
         api.discovery_pools(&SavePools {
+            filters: None,
             remove_id: None,
             session_id: id.clone(),
             revision: 0,
-            pools: vec![row],
+            pools: Some(vec![row]),
         })
         .unwrap();
         let preview = api.discovery_preview(&run(&id)).unwrap();
@@ -4525,10 +4531,11 @@ label = "Map""#,
             .insert("padding".into(), ControlValue::Text("a".repeat(2048)));
         let save = |revision, pools| {
             api.discovery_pools(&SavePools {
+                filters: None,
                 remove_id: None,
                 session_id: id.clone(),
                 revision,
-                pools,
+                pools: Some(pools),
             })
         };
         save(0, vec![unavailable]).unwrap();
@@ -4561,10 +4568,11 @@ label = "Map""#,
         let url = format!("http://{}/gallery?q={{query}}", http.server_addr());
         let state = api
             .discovery_pools(&SavePools {
+                filters: None,
                 remove_id: None,
                 session_id: id.clone(),
                 revision: 0,
-                pools: vec![pool(url)],
+                pools: Some(vec![pool(url)]),
             })
             .unwrap();
         assert_eq!(state.revision, 1);
@@ -4573,10 +4581,11 @@ label = "Map""#,
         derived.entry.entry_id = "catalog:0:derived".into();
         assert!(api
             .discovery_pools(&SavePools {
+                filters: None,
                 remove_id: None,
                 session_id: id.clone(),
                 revision: state.revision,
-                pools: vec![derived],
+                pools: Some(vec![derived]),
             })
             .is_err());
         let saved: serde_json::Value = serde_json::from_slice(
@@ -4702,10 +4711,11 @@ label = "Map""#,
             .config
             .insert("wait".into(), ControlValue::Bool(true));
         api.discovery_pools(&SavePools {
+            filters: None,
             remove_id: None,
             session_id: id.clone(),
             revision: 0,
-            pools: vec![entry],
+            pools: Some(vec![entry]),
         })
         .unwrap();
         let preview = api.discovery_preview(&run(&id)).unwrap();
@@ -4726,10 +4736,11 @@ label = "Map""#,
         wait(&rx, false, 0);
         assert_eq!(
             api.discovery_pools(&SavePools {
+                filters: None,
                 remove_id: None,
                 session_id: id.clone(),
                 revision: 1,
-                pools: vec![]
+                pools: Some(vec![])
             })
             .unwrap()
             .pools
@@ -4773,10 +4784,11 @@ label = "Map""#,
             .config
             .insert("wait_after_keep".into(), ControlValue::Bool(true));
         api.discovery_pools(&SavePools {
+            filters: None,
             remove_id: None,
             session_id: id.clone(),
             revision: 0,
-            pools: vec![pool(format!("{base}/gallery")), held],
+            pools: Some(vec![pool(format!("{base}/gallery")), held]),
         })
         .unwrap();
         let mut both = run(&id);
@@ -4898,10 +4910,11 @@ label = "Map""#,
         let http = Server::http("127.0.0.1:0").unwrap();
         let base = format!("http://{}", http.server_addr());
         api.discovery_pools(&SavePools {
+            filters: None,
             remove_id: None,
             session_id: id.clone(),
             revision: 0,
-            pools: vec![pool(format!("{base}/gallery"))],
+            pools: Some(vec![pool(format!("{base}/gallery"))]),
         })
         .unwrap();
         let preview = api.discovery_preview(&run(&id)).unwrap();
@@ -4956,10 +4969,11 @@ label = "Map""#,
         let http = Server::http("127.0.0.1:0").unwrap();
         let state = api
             .discovery_pools(&SavePools {
+                filters: None,
                 remove_id: None,
                 session_id: id.clone(),
                 revision: 0,
-                pools: vec![pool(format!("http://{}/gallery", http.server_addr()))],
+                pools: Some(vec![pool(format!("http://{}/gallery", http.server_addr()))]),
             })
             .unwrap();
         let server = serve(
@@ -5110,10 +5124,11 @@ label = "Map""#,
             })
             .collect();
         api.discovery_pools(&SavePools {
+            filters: None,
             remove_id: None,
             session_id: id.clone(),
             revision: 0,
-            pools,
+            pools: Some(pools),
         })
         .unwrap();
         let server = thread::spawn(move || {
@@ -5169,10 +5184,11 @@ label = "Map""#,
             .config
             .insert("evict".into(), ControlValue::Bool(true));
         api.discovery_pools(&SavePools {
+            filters: None,
             remove_id: None,
             session_id: id.clone(),
             revision: 0,
-            pools: vec![row],
+            pools: Some(vec![row]),
         })
         .unwrap();
         let images = [
@@ -5207,10 +5223,11 @@ label = "Map""#,
             .config
             .insert(key.into(), ControlValue::Bool(true));
         api.discovery_pools(&SavePools {
+            filters: None,
             remove_id: None,
             session_id: id.into(),
             revision: 0,
-            pools: vec![row],
+            pools: Some(vec![row]),
         })
         .unwrap();
     }
@@ -5315,9 +5332,10 @@ label = "Map""#,
         .unwrap();
         let http = Server::http("127.0.0.1:0").unwrap();
         api.discovery_pools(&SavePools {
+            filters: None,
             session_id: id.clone(),
             revision: 0,
-            pools: vec![pool(format!("http://{}/one.png", http.server_addr()))],
+            pools: Some(vec![pool(format!("http://{}/one.png", http.server_addr()))]),
             remove_id: None,
         })
         .unwrap();
@@ -5409,9 +5427,10 @@ label = "Map""#,
         .unwrap();
         let http = Server::http("127.0.0.1:0").unwrap();
         api.discovery_pools(&SavePools {
+            filters: None,
             session_id: id.clone(),
             revision: 0,
-            pools: vec![pool(format!("http://{}/one.png", http.server_addr()))],
+            pools: Some(vec![pool(format!("http://{}/one.png", http.server_addr()))]),
             remove_id: None,
         })
         .unwrap();
@@ -5496,10 +5515,11 @@ label = "Map""#,
             .config
             .insert("broken_fetch".into(), ControlValue::Bool(true));
         api.discovery_pools(&SavePools {
+            filters: None,
             remove_id: None,
             session_id: id.clone(),
             revision: 0,
-            pools: vec![row],
+            pools: Some(vec![row]),
         })
         .unwrap();
         let server = serve(http, [("/gallery", 200, gallery(0..60))]);
@@ -5518,10 +5538,11 @@ label = "Map""#,
         let api = &h.api;
         let http = Server::http("127.0.0.1:0").unwrap();
         api.discovery_pools(&SavePools {
+            filters: None,
             remove_id: None,
             session_id: id.clone(),
             revision: 0,
-            pools: vec![pool(format!("http://{}/gallery", http.server_addr()))],
+            pools: Some(vec![pool(format!("http://{}/gallery", http.server_addr()))]),
         })
         .unwrap();
         let task = start(api, &run(&id), "lost");
@@ -5590,19 +5611,17 @@ label = "Map""#,
         let url = "https://gallery.example/night/{query}";
         let saved = api
             .discovery_pools(&SavePools {
+                filters: None,
                 remove_id: None,
                 session_id: id.clone(),
                 revision: 0,
-                pools: vec![pool(url.into())],
+                pools: Some(vec![pool(url.into())]),
             })
             .unwrap();
         let row = &saved.pools[0];
         assert_eq!(row.label, "gallery.example · night");
         assert_eq!(row.display_identity, url);
-        assert_eq!(
-            row.summary,
-            "follows \"next page\" links · image ≥ 8 px · video ≥ 480 px"
-        );
+        assert_eq!(row.summary, "follows \"next page\" links · all");
         assert!(row.uses_query && row.provider_available);
         // The same source in a catalog is described the same way.
         let catalog = crawlable_catalog(scratch.path(), api, url);
@@ -5682,6 +5701,151 @@ label = "Map""#,
         assert_eq!(next.frame_revision, 3);
         let samplers: Vec<_> = next.recipe.frames.iter().map(|f| &*f.sampler).collect();
         assert_eq!(samplers, ["", "UMAP", "PCA"]);
+        api.cancel_catalog(&id).unwrap();
+    }
+
+    #[test]
+    fn discovery_shared_filters_persist_without_pools_and_filter_only_save_keeps_pools() {
+        let (_scratch, h, id, _rx) = fixture();
+        let api = &h.api;
+
+        // 1. Persisting shared filters works even with zero saved pools.
+        let custom = DiscoveryFilters {
+            image_short_side: 2048,
+            video_short_side: 2160,
+            min_megapixels: 1.004,
+        };
+        let empty_saved = api
+            .discovery_pools(&SavePools {
+                remove_id: None,
+                filters: Some(custom),
+                session_id: id.clone(),
+                revision: 0,
+                pools: None,
+            })
+            .unwrap();
+        assert_eq!(empty_saved.revision, 1);
+        assert!(empty_saved.pools.is_empty());
+        assert_eq!(empty_saved.filters, custom);
+        assert_eq!(api.discovery_state(&id).unwrap().filters, custom);
+
+        // 2. Adding pools with differing legacy configs and disabling the first pool
+        //    never causes host-owned `filters` to drift.
+        let mut p1 = pool("https://gallery.example/one".into());
+        p1.entry.entry_id = "p1".into();
+        p1.entry
+            .config
+            .insert("min_megapixels".into(), ControlValue::Number(1.0));
+        let mut p2 = pool("https://gallery.example/two".into());
+        p2.entry.entry_id = "p2".into();
+        p2.entry
+            .config
+            .insert("min_megapixels".into(), ControlValue::Number(4.0));
+        let saved = api
+            .discovery_pools(&SavePools {
+                remove_id: None,
+                filters: None,
+                session_id: id.clone(),
+                revision: 1,
+                pools: Some(vec![p1.clone(), p2.clone()]),
+            })
+            .unwrap();
+        assert_eq!(saved.filters, custom);
+        assert_eq!(saved.pools.len(), 2);
+
+        // 3. Filter-only save (`pools: None`) updates filters without touching pool membership.
+        let updated = DiscoveryFilters {
+            image_short_side: 3072,
+            video_short_side: 4320,
+            min_megapixels: 6.0,
+        };
+        let filters_only = api
+            .discovery_pools(&SavePools {
+                remove_id: None,
+                filters: Some(updated),
+                session_id: id.clone(),
+                revision: saved.revision,
+                pools: None,
+            })
+            .unwrap();
+        assert_eq!(filters_only.filters, updated);
+        assert_eq!(filters_only.pools.len(), 2);
+        assert_eq!(filters_only.pools[0].pool.entry.entry_id, "p1");
+        assert_eq!(filters_only.pools[1].pool.entry.entry_id, "p2");
+
+        p1.enabled = false;
+        let toggled = api
+            .discovery_pools(&SavePools {
+                remove_id: None,
+                filters: None,
+                session_id: id.clone(),
+                revision: filters_only.revision,
+                pools: Some(vec![p1, p2]),
+            })
+            .unwrap();
+        assert_eq!(toggled.filters, updated);
+        assert_eq!(api.discovery_state(&id).unwrap().filters, updated);
+        api.cancel_catalog(&id).unwrap();
+    }
+
+    #[test]
+    fn discovery_first_legacy_toggle_migrates_from_saved_snapshot() {
+        let (scratch, h, id, _rx) = fixture();
+        let api = &h.api;
+
+        let mut p1 = pool("https://gallery.example/one".into());
+        p1.entry.entry_id = "p1".into();
+        p1.entry
+            .config
+            .insert("min_short_side".into(), ControlValue::Number(1024.0));
+        p1.entry
+            .config
+            .insert("min_video_short_side".into(), ControlValue::Number(720.0));
+        p1.entry
+            .config
+            .insert("min_megapixels".into(), ControlValue::Number(1.0));
+        let mut p2 = pool("https://gallery.example/two".into());
+        p2.entry.entry_id = "p2".into();
+        p2.entry
+            .config
+            .insert("min_short_side".into(), ControlValue::Number(2048.0));
+        p2.entry
+            .config
+            .insert("min_video_short_side".into(), ControlValue::Number(2160.0));
+        p2.entry
+            .config
+            .insert("min_megapixels".into(), ControlValue::Number(4.0));
+
+        // Write a legacy pools.json that predates the top-level `filters` field.
+        let pools_path = scratch.path().join("state/discovery/pools.json");
+        fs::create_dir_all(pools_path.parent().unwrap()).unwrap();
+        let legacy_json = serde_json::json!({
+            "revision": 3,
+            "pools": [p1, p2],
+        });
+        fs::write(&pools_path, serde_json::to_vec(&legacy_json).unwrap()).unwrap();
+
+        // State reports p1's filters.
+        let before = api.discovery_state(&id).unwrap();
+        assert_eq!(before.filters.image_short_side, 1024);
+        assert_eq!(before.filters.video_short_side, 720);
+        assert_eq!(before.filters.min_megapixels, 1.0);
+
+        // Disabling p1 without passing `filters` must migrate from the saved snapshot (p1),
+        // not jump to p2's 2048 / 2160 / 4.0 values.
+        p1.enabled = false;
+        let after = api
+            .discovery_pools(&SavePools {
+                remove_id: None,
+                filters: None,
+                session_id: id.clone(),
+                revision: 3,
+                pools: Some(vec![p1, p2]),
+            })
+            .unwrap();
+        assert_eq!(after.filters.image_short_side, 1024);
+        assert_eq!(after.filters.video_short_side, 720);
+        assert_eq!(after.filters.min_megapixels, 1.0);
         api.cancel_catalog(&id).unwrap();
     }
 }

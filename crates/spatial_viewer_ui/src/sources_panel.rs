@@ -381,6 +381,7 @@ impl SourcesForm {
             return;
         };
         if let Some(next) = choice_press(field, &self.effective(field), key) {
+            self.editing_field = None;
             self.set_draft(field, next);
         }
     }
@@ -395,6 +396,7 @@ impl SourcesForm {
             return;
         };
         if options.iter().any(|option| option.value == value) {
+            self.editing_field = None;
             self.set_draft(field, ControlValue::Text(value));
         }
     }
@@ -813,7 +815,7 @@ pub(crate) fn spawn_form(parent: &mut ChildSpawnerCommands, add_label: &str) {
             width: Val::Percent(100.0),
             align_items: AlignItems::Center,
             justify_content: JustifyContent::SpaceBetween,
-            column_gap: Val::Px(8.0),
+            column_gap: Val::Px(10.0),
             ..default()
         })
         .with_children(|row| {
@@ -821,13 +823,18 @@ pub(crate) fn spawn_form(parent: &mut ChildSpawnerCommands, add_label: &str) {
                 Text::new("Source type"),
                 MenuText::body(MenuInk::PRIMARY),
                 Node {
-                    flex_shrink: 1.0,
+                    min_width: Val::Px(96.0),
+                    flex_shrink: 0.0,
                     ..default()
                 },
             ));
             row.spawn(Node {
+                flex_grow: 1.0,
+                justify_content: JustifyContent::FlexStart,
                 align_items: AlignItems::Center,
                 column_gap: Val::Px(4.0),
+                min_width: Val::Px(0.0),
+                flex_shrink: 1.0,
                 ..default()
             })
             .with_children(|controls| {
@@ -880,90 +887,117 @@ fn spawn_source_field(parent: &mut ChildSpawnerCommands, field_index: usize) {
             Node {
                 display: Display::None,
                 width: Val::Percent(100.0),
-                align_items: AlignItems::Center,
-                justify_content: JustifyContent::SpaceBetween,
-                column_gap: Val::Px(8.0),
+                flex_direction: FlexDirection::Column,
+                row_gap: Val::Px(2.0),
                 ..default()
             },
             ViewerUiPanel::SourceField(field_index),
         ))
-        .with_children(|row| {
-            row.spawn((
-                Text::default(),
-                MenuText::body(MenuInk::PRIMARY),
-                Node {
-                    flex_shrink: 1.0,
+        .with_children(|field| {
+            field
+                .spawn(Node {
+                    width: Val::Percent(100.0),
+                    align_items: AlignItems::Center,
+                    justify_content: JustifyContent::SpaceBetween,
+                    column_gap: Val::Px(10.0),
                     ..default()
-                },
-                ViewerUiText::SourceFieldLabel(field_index),
-            ));
-            row.spawn(Node {
-                align_items: AlignItems::Center,
-                column_gap: Val::Px(4.0),
-                min_width: Val::Px(0.0),
-                flex_shrink: 1.0,
-                ..default()
-            })
-            .with_children(|controls| {
-                controls
-                    .spawn((
-                        Button,
+                })
+                .with_children(|row| {
+                    row.spawn((
+                        Text::default(),
+                        MenuText::body(MenuInk::PRIMARY),
                         Node {
-                            display: Display::None,
-                            width: Val::Px(200.0),
-                            min_width: Val::Px(140.0),
-                            flex_shrink: 1.0,
-                            min_height: Val::Px(SMALL_KEY_HEIGHT),
-                            padding: UiRect::horizontal(Val::Px(10.0)),
-                            align_items: AlignItems::Center,
-                            overflow: Overflow::clip(),
+                            min_width: Val::Px(96.0),
+                            flex_shrink: 0.0,
                             ..default()
                         },
-                        Chassis::well(),
-                        ViewerUiButton::SourceFieldEdit(field_index),
-                        TextEntryBox(TextEntryTarget::SourceField),
-                        ViewerUiPanel::SourceFieldPart(field_index, FieldPart::Well),
-                    ))
-                    .with_children(|well| {
-                        spawn_text_field_viewport(
-                            well,
-                            TextFieldBinding::SourceField(field_index),
-                            (
-                                Text::default(),
-                                MenuText::new(TextRole::Mono, MenuInk::PRIMARY),
-                                ViewerUiText::SourceFieldValue(field_index),
-                            ),
+                        ViewerUiText::SourceFieldLabel(field_index),
+                    ));
+                    row.spawn(Node {
+                        flex_grow: 1.0,
+                        justify_content: JustifyContent::FlexStart,
+                        align_items: AlignItems::Center,
+                        column_gap: Val::Px(4.0),
+                        min_width: Val::Px(0.0),
+                        flex_shrink: 1.0,
+                        ..default()
+                    })
+                    .with_children(|controls| {
+                        controls
+                            .spawn((
+                                Button,
+                                Node {
+                                    display: Display::None,
+                                    flex_grow: 1.0,
+                                    min_width: Val::Px(160.0),
+                                    flex_shrink: 1.0,
+                                    min_height: Val::Px(SMALL_KEY_HEIGHT),
+                                    padding: UiRect::horizontal(Val::Px(10.0)),
+                                    align_items: AlignItems::Center,
+                                    overflow: Overflow::clip(),
+                                    ..default()
+                                },
+                                Chassis::well(),
+                                ViewerUiButton::SourceFieldEdit(field_index),
+                                TextEntryBox(TextEntryTarget::SourceField),
+                                ViewerUiPanel::SourceFieldPart(field_index, FieldPart::Well),
+                            ))
+                            .with_children(|well| {
+                                spawn_text_field_viewport(
+                                    well,
+                                    TextFieldBinding::SourceField(field_index),
+                                    (
+                                        Text::default(),
+                                        MenuText::new(TextRole::Mono, MenuInk::PRIMARY),
+                                        ViewerUiText::SourceFieldValue(field_index),
+                                    ),
+                                );
+                            });
+                        controls
+                            .spawn((
+                                Node {
+                                    display: Display::None,
+                                    column_gap: Val::Px(4.0),
+                                    ..default()
+                                },
+                                ViewerUiPanel::SourceFieldPart(field_index, FieldPart::Steps),
+                            ))
+                            .with_children(|steppers| {
+                                for (step, label) in
+                                    [(Step::Lower, "\u{2212}"), (Step::Higher, "+")]
+                                {
+                                    spawn_small_key(
+                                        steppers,
+                                        ViewerUiButton::SourceFieldStep(field_index, step),
+                                        label,
+                                    );
+                                }
+                            });
+                        spawn_choice_parts(
+                            controls,
+                            &ChoiceKeys {
+                                pick: &|key| ViewerUiButton::SourceFieldPick(field_index, key),
+                                open: ViewerUiButton::SourceFieldOpen(field_index),
+                                part: &|part| ViewerUiPanel::SourceFieldPart(field_index, part),
+                                option_text: &|key| {
+                                    ViewerUiText::SourceFieldOption(field_index, key)
+                                },
+                                choice_text: ViewerUiText::SourceFieldChoice(field_index),
+                            },
                         );
                     });
-                controls
-                    .spawn((
-                        Node {
-                            display: Display::None,
-                            column_gap: Val::Px(4.0),
-                            ..default()
-                        },
-                        ViewerUiPanel::SourceFieldPart(field_index, FieldPart::Steps),
-                    ))
-                    .with_children(|steppers| {
-                        for (step, label) in [(Step::Lower, "\u{2212}"), (Step::Higher, "+")] {
-                            spawn_small_key(
-                                steppers,
-                                ViewerUiButton::SourceFieldStep(field_index, step),
-                                label,
-                            );
-                        }
-                    });
-                spawn_choice_parts(
-                    controls,
-                    &ChoiceKeys {
-                        pick: &|key| ViewerUiButton::SourceFieldPick(field_index, key),
-                        open: ViewerUiButton::SourceFieldOpen(field_index),
-                        part: &|part| ViewerUiPanel::SourceFieldPart(field_index, part),
-                        option_text: &|key| ViewerUiText::SourceFieldOption(field_index, key),
-                        choice_text: ViewerUiText::SourceFieldChoice(field_index),
-                    },
-                );
-            });
+                });
+            field.spawn((
+                Text::default(),
+                MenuText::new(TextRole::Control, MenuInk::MUTED),
+                Node {
+                    display: Display::None,
+                    width: Val::Percent(100.0),
+                    ..default()
+                },
+                ViewerUiText::SourceFieldDetail(field_index),
+                ViewerUiPanel::SourceFieldDetail(field_index),
+            ));
         });
 }
 
@@ -985,7 +1019,12 @@ pub(crate) fn handle_source_press(
                 combo.toggle(ComboOwner::SourceType, form.type_choices());
             }
         }
-        ViewerUiButton::SourceFieldPick(index, key) => form.press_field_choice(index, key),
+        ViewerUiButton::SourceFieldPick(index, key) => {
+            if form.editing_field.is_some() {
+                text_entry.cancel();
+            }
+            form.press_field_choice(index, key);
+        }
         ViewerUiButton::SourceFieldOpen(index) => {
             if let Some(choices) = form.field_choices(index) {
                 text_entry.cancel();
@@ -1132,6 +1171,11 @@ pub(crate) fn source_form_text(
             .get(index)
             .map(|field| field.label.clone())
             .unwrap_or_default(),
+        ViewerUiText::SourceFieldDetail(index) => form
+            .visible_fields()
+            .get(index)
+            .map(|field| field.detail.clone())
+            .unwrap_or_default(),
         ViewerUiText::SourceFieldValue(index) => {
             let visible = form.visible_fields();
             match visible.get(index) {
@@ -1147,7 +1191,10 @@ pub(crate) fn source_form_text(
                 Some(field) => {
                     let text = field_text(field, &form.effective(field));
                     if text.is_empty() && field.kind == FieldKind::Text {
-                        "Click, then type or paste".to_owned()
+                        field
+                            .placeholder
+                            .clone()
+                            .unwrap_or_else(|| "Type or paste\u{2026}".to_owned())
                     } else if field.kind == FieldKind::Text {
                         text
                     } else {
@@ -1161,6 +1208,22 @@ pub(crate) fn source_form_text(
     })
 }
 
+/// Whether `SourceFieldValue(index)` is currently showing muted placeholder copy.
+pub(crate) fn source_field_is_placeholder(
+    index: usize,
+    form: &SourcesForm,
+    text_entry: &TextEntry,
+) -> bool {
+    if form.editing_field == Some(index)
+        && text_entry.editing() == Some(TextEntryTarget::SourceField)
+    {
+        return false;
+    }
+    form.visible_fields().get(index).is_some_and(|field| {
+        field.kind == FieldKind::Text && field_text(field, &form.effective(field)).is_empty()
+    })
+}
+
 /// Shows the rows with a source to list and the fields that are visible.
 pub(crate) fn source_form_panel_display(
     panel: ViewerUiPanel,
@@ -1170,6 +1233,11 @@ pub(crate) fn source_form_panel_display(
     match panel {
         ViewerUiPanel::SourceRow(index) => Some(display_if(index < start_menu.sources.len())),
         ViewerUiPanel::SourceField(index) => Some(display_if(index < form.field_count())),
+        ViewerUiPanel::SourceFieldDetail(index) => Some(display_if(
+            form.visible_fields()
+                .get(index)
+                .is_some_and(|field| !field.detail.is_empty()),
+        )),
         ViewerUiPanel::SourceTypePart(part) => {
             Some(display_if(FieldForm::Choice(form.type_form()).shows(part)))
         }

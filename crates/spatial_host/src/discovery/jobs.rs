@@ -16,6 +16,7 @@ const KNOWN: &str = "Already reviewed or pending";
 #[derive(Clone)]
 pub(super) struct Plan {
     pub run: DiscoveryRun,
+    pub filters: DiscoveryFilters,
     pub revision: u64,
     pub pools: Vec<(String, SourceEntry, Provider)>,
 }
@@ -463,7 +464,7 @@ impl Discovery {
             )
             .map_err(skip)?;
         let image = image.ok_or_else(|| Resolved::Skipped(KNOWN.into()))?;
-        if let Some(reason) = below_short_side(entry, &image.item) {
+        if let Some(reason) = below_minimum(run.plan.filters, &image.item) {
             return Err(Resolved::Skipped(reason));
         }
         Ok(image)
@@ -573,22 +574,11 @@ impl Discovery {
         }
     }
 }
-/// The pool's minimum short side for `item`'s media type, when the item falls
-/// below it.
-fn below_short_side(entry: &SourceEntry, item: &ReviewItem) -> Option<String> {
+/// Checks `item` against the run's authoritative shared quality filters.
+fn below_minimum(filters: DiscoveryFilters, item: &ReviewItem) -> Option<String> {
     let video = spatial_api::review_item_is_video(item);
-    let (key, default) = if video {
-        ("min_video_short_side", 480.0)
-    } else {
-        ("min_short_side", 1024.0)
-    };
-    let floor = entry
-        .config
-        .get(key)
-        .and_then(spatial_api::ControlValue::as_number)
-        .filter(|value| value.is_finite() && *value >= 0.0)
-        .unwrap_or(default);
-    (floor > 0.0 && f64::from(item.width.min(item.height)) < floor)
+    filters
+        .below_minimum(video, item.width, item.height)
         .then(|| format!("{} × {} below pool minimum", item.width, item.height))
 }
 
@@ -646,31 +636,48 @@ fn discovery_short_side_floor_follows_each_media_type() {
         perceptual_duplicate: false,
         media_type: if video { "video" } else { "image" }.into(),
     };
-    let entry = |config: &[(&str, f64)]| SourceEntry {
-        plugin_id: "test".into(),
-        entry_id: "pool".into(),
-        config: config
+    let filters = |config: &[(&str, f64)]| {
+        let map: ControlValues = config
             .iter()
             .map(|(key, value)| ((*key).into(), spatial_api::ControlValue::Number(*value)))
-            .collect(),
+            .collect();
+        DiscoveryFilters::from_config(&map)
     };
-    let floors = entry(&[("min_short_side", 1000.), ("min_video_short_side", 480.)]);
-    assert_eq!(below_short_side(&floors, &item(1000, 1000, false)), None);
-    assert!(below_short_side(&floors, &item(1000, 800, false))
+    let floors = filters(&[
+        ("min_short_side", 1000.),
+        ("min_video_short_side", 480.),
+        ("min_megapixels", 0.),
+    ]);
+    assert_eq!(below_minimum(floors, &item(1000, 1000, false)), None);
+    assert!(below_minimum(floors, &item(1000, 800, false))
         .is_some_and(|reason| reason.contains("below pool minimum")));
-    assert_eq!(below_short_side(&floors, &item(1280, 720, true)), None);
-    assert!(below_short_side(&floors, &item(640, 360, true))
+    assert_eq!(below_minimum(floors, &item(1280, 720, true)), None);
+    assert!(below_minimum(floors, &item(640, 360, true))
         .is_some_and(|reason| reason.contains("below pool minimum")));
-    // A missing video floor defaults to 480 px; a missing image floor to 1024.
-    let bare = entry(&[]);
-    assert!(below_short_side(&bare, &item(640, 360, true)).is_some());
-    assert_eq!(below_short_side(&bare, &item(1280, 720, true)), None);
-    assert_eq!(below_short_side(&bare, &item(1024, 1024, false)), None);
-    assert!(below_short_side(&bare, &item(1000, 1000, false)).is_some());
+    // Missing floors use canonical DiscoveryFilters defaults (1024 px, 480p, 1.5 MP).
+    let bare = filters(&[]);
+    assert!(below_minimum(bare, &item(640, 360, true)).is_some());
+    assert_eq!(below_minimum(bare, &item(1280, 720, true)), None);
+    assert!(below_minimum(bare, &item(1024, 1024, false)).is_some());
+    assert_eq!(below_minimum(bare, &item(1600, 1024, false)), None);
+    assert!(below_minimum(bare, &item(1000, 1000, false)).is_some());
     // Zero turns the floor off for that media type.
-    let off = entry(&[("min_short_side", 0.), ("min_video_short_side", 0.)]);
-    assert_eq!(below_short_side(&off, &item(1, 1, false)), None);
-    assert_eq!(below_short_side(&off, &item(1, 1, true)), None);
+    let off = filters(&[
+        ("min_short_side", 0.),
+        ("min_video_short_side", 0.),
+        ("min_megapixels", 0.),
+    ]);
+    assert_eq!(below_minimum(off, &item(1, 1, false)), None);
+    assert_eq!(below_minimum(off, &item(1, 1, true)), None);
+    // Minimum megapixels applies to images only, preserving exact precision.
+    let mp = filters(&[
+        ("min_short_side", 0.),
+        ("min_video_short_side", 0.),
+        ("min_megapixels", 2.0),
+    ]);
+    assert!(below_minimum(mp, &item(1200, 1200, false)).is_some());
+    assert_eq!(below_minimum(mp, &item(2000, 1200, false)), None);
+    assert_eq!(below_minimum(mp, &item(640, 360, true)), None);
 }
 
 #[test]

@@ -159,7 +159,7 @@ impl Plugin for DiscoverPanelPlugin {
                         pools::sync_layout_a,
                         pools::sync_layout_b,
                         pools::sync_pool_rows,
-                        pools::sync_shared_short_sides,
+                        pools::sync_shared_filters,
                         pools::sync_search,
                         pools::sync_run_meters,
                         pools::sync_run_latest,
@@ -775,10 +775,15 @@ pub fn apply_discover_pointer(
         .is_some_and(|mouse| mouse.just_released(MouseButton::Left));
 
     if let Some(pointer) = pointer.as_deref_mut() {
-        if mouse_released || !mouse_held || !active {
+        pointer.released = None;
+        if camera.is_none() || !pause.discovering() {
+            pointer.pressed = None;
+        } else if mouse_released {
+            pointer.released = pointer.pressed.take();
+        } else if !mouse_held {
             pointer.pressed = None;
         }
-        if !active && !pointer.ui_click {
+        if !active && !pointer.ui_click && pointer.pressed.is_none() && pointer.released.is_none() {
             pointer.over_ui = false;
         }
     }
@@ -866,7 +871,9 @@ pub fn apply_discover_pointer(
     let mut prefix_len = hovered.len();
     let mut pressed_target = None;
     for (index, hit) in hovered.iter().enumerate() {
-        if hit.has_interaction && pressed_target.is_none() {
+        if hit.has_interaction
+            && (pressed_target.is_none() || hit.focus_policy == FocusPolicy::Block)
+        {
             pressed_target = Some(hit.entity);
         }
         if hit.focus_policy == FocusPolicy::Block {

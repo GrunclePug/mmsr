@@ -113,12 +113,18 @@ also send `{"kind": "progress", "message": "..."}` to say what it is doing
 before anything can show; the viewer puts the message in the catalog screen's
 status line.
 
-**Discover.** A `POST /discovery/preview` request can include
-`"short_sides": {"image": 1024, "video": 480}`. These minimums apply to
-the shorter dimension in pixels for every selected pool, including catalog
-sources. Each value accepts 0 through 16384. Zero disables that minimum.
-Omit the pair to use the pool settings. Pass the resulting `preview_id` to
-`POST /discovery/jobs` to run the same search.
+**Discover.** `GET /discovery/state` returns the host-owned shared `filters`
+(`{"image_short_side": 1024, "video_short_side": 480, "min_megapixels": 1.5}`),
+and `POST /discovery/pools` accepts an optional `filters` object (and may omit
+`pools` to update shared filters without altering saved pool membership). A `POST /discovery/preview` request can also
+override them for a run via `"short_sides": {"image": 1024, "video": 480}` and
+`"min_megapixels": 1.5`. These minimums apply to every selected pool, including
+catalog sources. `short_sides` accepts 0 through 16384 pixels (for videos,
+common resolution floors such as 480, 720, 1080, 1440, 2160 (`4K`), 4320
+(`8K`), and 8640 (`16K`)), and `min_megapixels` accepts 0 through 50 for
+images. Zero disables that minimum. Omit a field to use the saved shared
+filters. Pass the resulting `preview_id` to `POST /discovery/jobs` to run the
+same search.
 
 Items returned by `GET /discovery/review` include `media_type` with the
 value `image` or `video`. Older review records default to `image`. A video

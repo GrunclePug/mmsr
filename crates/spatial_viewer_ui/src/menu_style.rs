@@ -49,12 +49,47 @@ pub(crate) const MENU_AREA_PADDING: UiRect = UiRect {
     bottom: Val::Px(HUD_INSET + HUD_DOCK_HEIGHT + HUD_GAP),
 };
 
+/// Tracks the slider entity captured by an active 2D mouse drag so dragging
+/// continues smoothly even when the pointer drifts vertically off the track,
+/// and preserves capture through the release frame so final motion is applied.
+#[derive(Resource, Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActiveMenuSlider {
+    pub entity: Option<Entity>,
+    pub released: bool,
+}
+
+impl ActiveMenuSlider {
+    /// Entity currently held during an active drag (excluding the release frame).
+    pub fn held_entity(self) -> Option<Entity> {
+        (!self.released).then_some(self.entity).flatten()
+    }
+
+    /// True while `entity` is actively held or delivering its release-frame sample.
+    pub fn captures(self, entity: Entity) -> bool {
+        self.entity == Some(entity)
+    }
+
+    /// True only on the frame `entity` was released after an active drag.
+    pub fn released_entity(self, entity: Entity) -> bool {
+        self.released && self.entity == Some(entity)
+    }
+
+    fn clear(&mut self) {
+        if self.entity.is_some() || self.released {
+            self.entity = None;
+            self.released = false;
+        }
+    }
+}
+
 /// Restyles the menus' text, scrims, sliders, focus rings, tooltips, and cursor.
 pub struct MenuStylePlugin;
 
 impl Plugin for MenuStylePlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<UiCursor>()
+            .init_resource::<ActiveMenuSlider>()
+            .add_systems(PreUpdate, sync_active_menu_slider.after(UiSystems::Focus))
             .add_systems(
                 Update,
                 (scroll_menu_bodies, crate::hover_tip::update_hover_tip),
@@ -1131,7 +1166,7 @@ pub(crate) fn spawn_small_key_content(
 /// pointer's position across it is the value the slider shows there.
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[require(Node)]
-pub(crate) struct MenuSlider {
+pub struct MenuSlider {
     /// Takes no input: the display dims and shows no hover.
     pub(crate) disabled: bool,
 }
@@ -1195,6 +1230,226 @@ pub(crate) fn spawn_compact_slider_with_head(
     spawn_slider_with_glass_height(parent, head, slider, fill, COMPACT_SLIDER_GLASS_HEIGHT);
 }
 
+/// A standard dot-matrix slider with a left label and an inline monospaced value readout.
+pub(crate) fn spawn_labeled_slider(
+    parent: &mut ChildSpawnerCommands,
+    label: impl Into<String>,
+    initial_value: impl Into<String>,
+    value_marker: impl Bundle,
+    slider: impl Bundle,
+    fill: impl Bundle,
+) {
+    let label = label.into();
+    let initial_value = initial_value.into();
+    spawn_slider_with_head(
+        parent,
+        |column| {
+            column
+                .spawn(Node {
+                    width: Val::Percent(100.0),
+                    align_items: AlignItems::Baseline,
+                    justify_content: JustifyContent::SpaceBetween,
+                    column_gap: Val::Px(8.0),
+                    ..default()
+                })
+                .with_children(|head| {
+                    head.spawn((
+                        Text::new(label),
+                        MenuText::new(TextRole::Control, MenuInk::SECONDARY),
+                    ));
+                    head.spawn((
+                        Text::new(initial_value),
+                        TextLayout::new_with_no_wrap(),
+                        MenuText::new(TextRole::Label, MenuInk::Readout),
+                        value_marker,
+                    ));
+                });
+        },
+        slider,
+        fill,
+    );
+}
+
+/// Spawns a standalone dot-matrix slider track (no stacked header) for inline
+/// toolbar rows such as Review's `Tile size` control.
+pub(crate) fn spawn_inline_slider_track(
+    parent: &mut ChildSpawnerCommands,
+    slider: impl Bundle,
+    fill: impl Bundle,
+) {
+    spawn_slider_track(parent, slider, fill, 16.0);
+}
+
+/// Captures a 2D `MenuSlider` on left-button press and retains ownership until
+/// release (including the release frame's final cursor sample) even if the
+/// pointer leaves the slider track vertically or horizontally.
+fn sync_active_menu_slider(
+    mouse_buttons: Option<Res<ButtonInput<MouseButton>>>,
+    discover_pointer: Option<Res<crate::DiscoverUiPointer>>,
+    mut active: ResMut<ActiveMenuSlider>,
+    sliders: Query<(Entity, &Interaction, &MenuSlider)>,
+) {
+    let left_held = mouse_buttons
+        .as_deref()
+        .is_some_and(|buttons| buttons.pressed(MouseButton::Left));
+    let left_released = mouse_buttons
+        .as_deref()
+        .is_some_and(|buttons| buttons.just_released(MouseButton::Left));
+    let in_world_active = discover_pointer
+        .as_deref()
+        .is_some_and(|pointer| pointer.pressed.is_some() || pointer.released.is_some());
+    if in_world_active {
+        active.clear();
+        return;
+    }
+    if left_released {
+        if let Some(entity) = active.entity.filter(|_| !active.released) {
+            let valid = sliders
+                .get(entity)
+                .is_ok_and(|(_, _, slider)| !slider.disabled);
+            if valid {
+                active.released = true;
+                return;
+            }
+        }
+        active.clear();
+        return;
+    }
+    if !left_held {
+        active.clear();
+        return;
+    }
+    if active.released {
+        active.clear();
+    }
+    if let Some(entity) = active.entity {
+        let valid = sliders
+            .get(entity)
+            .is_ok_and(|(_, _, slider)| !slider.disabled);
+        if !valid {
+            active.entity = None;
+        }
+        return;
+    }
+    for (entity, interaction, slider) in &sliders {
+        if !slider.disabled && *interaction == Interaction::Pressed {
+            active.entity = Some(entity);
+            active.released = false;
+            break;
+        }
+    }
+}
+
+/// True when `entity` is actively pressed or captured in either 2D or in-world UI.
+pub(crate) fn is_slider_captured(
+    entity: Entity,
+    interaction: &Interaction,
+    active_slider: Option<&ActiveMenuSlider>,
+    discover_pointer: Option<&crate::DiscoverUiPointer>,
+) -> bool {
+    *interaction == Interaction::Pressed
+        || active_slider.is_some_and(|active| active.captures(entity))
+        || discover_pointer.is_some_and(|pointer| {
+            pointer.pressed == Some(entity) || pointer.released == Some(entity)
+        })
+}
+
+/// Returns the clamped `0.0..=1.0` horizontal drag fraction for a `MenuSlider`
+/// while pressed in 2D window UI (including off-track held drags and release-frame
+/// motion) or via the in-world Discover pointer.
+pub(crate) fn slider_drag_fraction(
+    entity: Entity,
+    interaction: &Interaction,
+    slider: &MenuSlider,
+    cursor: Option<&RelativeCursorPosition>,
+    mouse_buttons: Option<&ButtonInput<MouseButton>>,
+    active_slider: Option<&ActiveMenuSlider>,
+    discover_pointer: Option<&crate::DiscoverUiPointer>,
+) -> Option<f32> {
+    if slider.disabled {
+        return None;
+    }
+    let released_here = active_slider.is_some_and(|active| active.released_entity(entity))
+        || discover_pointer.is_some_and(|pointer| pointer.released == Some(entity));
+    let left_held = mouse_buttons.is_none_or(|buttons| buttons.pressed(MouseButton::Left));
+    if !left_held && !released_here {
+        return None;
+    }
+    let captured =
+        released_here || is_slider_captured(entity, interaction, active_slider, discover_pointer);
+    captured
+        .then(|| {
+            cursor
+                .and_then(crate::cursor_fraction)
+                .map(|position| position.x.clamp(0.0, 1.0))
+        })
+        .flatten()
+}
+
+fn spawn_slider_track(
+    parent: &mut ChildSpawnerCommands,
+    slider: impl Bundle,
+    fill: impl Bundle,
+    glass_height: f32,
+) {
+    parent
+        .spawn((
+            Button,
+            Node {
+                height: Val::Px(glass_height + 2.0 * NEEDLE_OVERHANG_PX),
+                margin: UiRect::horizontal(Val::Px(MATRIX_PAD.x)),
+                ..default()
+            },
+            RelativeCursorPosition::default(),
+            MenuSlider::default(),
+            slider,
+        ))
+        .with_children(|slider| {
+            // Purely visual LED display: remove the `Button`/`Interaction`
+            // required by `HudInteraction` so pointer capture stays on the
+            // parent `MenuSlider` in both 2D and in-world Discover UI.
+            slider
+                .spawn((
+                    Node {
+                        position_type: PositionType::Absolute,
+                        left: Val::Px(-MATRIX_PAD.x),
+                        right: Val::Px(-MATRIX_PAD.x),
+                        top: Val::Px(0.0),
+                        bottom: Val::Px(0.0),
+                        ..default()
+                    },
+                    FocusPolicy::Pass,
+                    DotMatrix::slider(0.0),
+                    HudInteraction::default(),
+                    SliderDisplay,
+                ))
+                .remove::<(Button, Interaction)>();
+            // After the display, so it draws over it.
+            slider.spawn((
+                Node {
+                    display: Display::None,
+                    position_type: PositionType::Absolute,
+                    left: Val::Px(-MATRIX_PAD.x),
+                    right: Val::Px(-MATRIX_PAD.x),
+                    top: Val::Px(0.0),
+                    bottom: Val::Px(0.0),
+                    ..default()
+                },
+                FocusPolicy::Pass,
+                SliderCover,
+            ));
+            slider.spawn((
+                Node {
+                    display: Display::None,
+                    ..default()
+                },
+                FocusPolicy::Pass,
+                SliderFill,
+                fill,
+            ));
+        });
+}
+
 fn spawn_slider_with_glass_height(
     parent: &mut ChildSpawnerCommands,
     head: impl FnOnce(&mut ChildSpawnerCommands),
@@ -1211,54 +1466,7 @@ fn spawn_slider_with_glass_height(
         })
         .with_children(|column| {
             head(column);
-            column
-                .spawn((
-                    Button,
-                    Node {
-                        height: Val::Px(glass_height + 2.0 * NEEDLE_OVERHANG_PX),
-                        margin: UiRect::horizontal(Val::Px(MATRIX_PAD.x)),
-                        ..default()
-                    },
-                    RelativeCursorPosition::default(),
-                    MenuSlider::default(),
-                    slider,
-                ))
-                .with_children(|slider| {
-                    slider.spawn((
-                        Node {
-                            position_type: PositionType::Absolute,
-                            left: Val::Px(-MATRIX_PAD.x),
-                            right: Val::Px(-MATRIX_PAD.x),
-                            top: Val::Px(0.0),
-                            bottom: Val::Px(0.0),
-                            ..default()
-                        },
-                        DotMatrix::slider(0.0),
-                        HudInteraction::default(),
-                        SliderDisplay,
-                    ));
-                    // After the display, so it draws over it.
-                    slider.spawn((
-                        Node {
-                            display: Display::None,
-                            position_type: PositionType::Absolute,
-                            left: Val::Px(-MATRIX_PAD.x),
-                            right: Val::Px(-MATRIX_PAD.x),
-                            top: Val::Px(0.0),
-                            bottom: Val::Px(0.0),
-                            ..default()
-                        },
-                        SliderCover,
-                    ));
-                    slider.spawn((
-                        Node {
-                            display: Display::None,
-                            ..default()
-                        },
-                        SliderFill,
-                        fill,
-                    ));
-                });
+            spawn_slider_track(column, slider, fill, glass_height);
         });
 }
 
@@ -1281,16 +1489,24 @@ type SliderCoverQuery<'w, 's> = Query<
 /// one, which shows no hover.
 fn sync_menu_sliders(
     theme: Res<HudTheme>,
+    active_slider: Option<Res<ActiveMenuSlider>>,
+    discover_pointer: Option<Res<crate::DiscoverUiPointer>>,
     fills: ChangedFillQuery,
-    sliders: Query<(Ref<Interaction>, Ref<MenuSlider>, &Children)>,
+    sliders: Query<(Entity, Ref<Interaction>, Ref<MenuSlider>, &Children)>,
     mut displays: SliderDisplayQuery,
     mut covers: SliderCoverQuery,
 ) {
+    let active_2d = active_slider
+        .as_deref()
+        .and_then(|active| active.held_entity());
+    let active_2d_changed = active_slider.as_ref().is_some_and(|a| a.is_changed());
+    let pointer_pressed = discover_pointer.as_deref().and_then(|p| p.pressed);
+    let pointer_changed = discover_pointer.as_ref().is_some_and(|p| p.is_changed());
     for (fill, parent) in &fills {
         let Val::Percent(percent) = fill.width else {
             continue;
         };
-        let Ok((_, _, children)) = sliders.get(parent.parent()) else {
+        let Ok((_, _, _, children)) = sliders.get(parent.parent()) else {
             continue;
         };
         for child in children.iter() {
@@ -1300,12 +1516,22 @@ fn sync_menu_sliders(
         }
     }
     let fade = ui_color(theme.surface.tray.bottom.with_alpha(DISABLED_SLIDER_FADE));
-    for (interaction, slider, children) in &sliders {
-        if !interaction.is_changed() && !slider.is_changed() && !theme.is_changed() {
+    for (entity, interaction, slider, children) in &sliders {
+        if !interaction.is_changed()
+            && !slider.is_changed()
+            && !theme.is_changed()
+            && !active_2d_changed
+            && !pointer_changed
+        {
             continue;
         }
         let state = if slider.disabled {
             HudInteraction::default()
+        } else if active_2d == Some(entity) || pointer_pressed == Some(entity) {
+            HudInteraction {
+                hovered: true,
+                pressed: true,
+            }
         } else {
             HudInteraction::from_interaction(*interaction)
         };

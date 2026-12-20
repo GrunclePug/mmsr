@@ -30,6 +30,8 @@ pub(crate) struct TargetWorldPointer<'w, 's> {
     windows: Query<'w, 's, &'static Window, With<PrimaryWindow>>,
     in_world: Option<Res<'w, DiscoverInWorld>>,
     discover_pointer: Option<Res<'w, DiscoverUiPointer>>,
+    active_slider: Option<Res<'w, crate::menu_style::ActiveMenuSlider>>,
+    mouse_buttons: Option<Res<'w, ButtonInput<MouseButton>>>,
 }
 use crate::choice_control::{
     logical_rect, ComboChoices, ComboOwner, DiscoverComboState, MenuCombobox,
@@ -43,13 +45,14 @@ use crate::hud_style::{
 };
 use crate::input_bindings::{Action, ControlInput, UiPointerInput};
 use crate::menu_style::{
-    key_node, spawn_chip_with, spawn_key, spawn_menu_body, spawn_segmented_with,
-    spawn_slider_with_head, spawn_tray, FocusRing, MenuInk, MenuScrollBody, MenuSlider, MenuText,
-    UiCursor, WheelCaptureArea, SMALL_KEY_HEIGHT, TOGGLE_SIZE,
+    is_slider_captured, key_node, slider_drag_fraction, spawn_chip_with, spawn_key,
+    spawn_menu_body, spawn_segmented_with, spawn_slider_with_head, spawn_tray, FocusRing, MenuInk,
+    MenuScrollBody, MenuSlider, MenuText, UiCursor, WheelCaptureArea, SMALL_KEY_HEIGHT,
+    TOGGLE_SIZE,
 };
 use crate::text_entry::{TextEntry, TextEntryBox, TextEntryTarget, TARGET_POLE_COUNT};
 use crate::text_field_view::{spawn_text_field_viewport_with_extra, TextFieldBinding};
-use crate::{cursor_fraction, display_if, PauseMenuState, PauseScreen, ViewerUiButton};
+use crate::{display_if, PauseMenuState, PauseScreen, ViewerUiButton};
 
 const MAX_SAMPLER_SEGMENTS: usize = 5;
 const POLE_PLACEHOLDERS: [[&str; 2]; 3] = [
@@ -1794,18 +1797,21 @@ pub(crate) fn handle_input(
         Query<(
             Entity,
             &Interaction,
+            &MenuSlider,
             Option<&RelativeCursorPosition>,
             &TargetDirectionSlider,
         )>,
         Query<(
             Entity,
             &Interaction,
+            &MenuSlider,
             Option<&RelativeCursorPosition>,
             &TargetForceSlider,
         )>,
         Query<(
             Entity,
             &Interaction,
+            &MenuSlider,
             Option<&RelativeCursorPosition>,
             &TargetMixWeightSlider,
         )>,
@@ -2073,12 +2079,10 @@ pub(crate) fn handle_input(
                 panel.emit_target_set();
             }
         } else {
-            let pressed_by_pointer = world_pointer
-                .discover_pointer
-                .as_deref()
-                .and_then(|pointer| pointer.pressed);
+            let discover_pointer = world_pointer.discover_pointer.as_deref();
+            let active_slider = world_pointer.active_slider.as_deref();
             let weight_pressed = sliders.2.iter().any(|(entity, i, ..)| {
-                *i == Interaction::Pressed || pressed_by_pointer == Some(entity)
+                is_slider_captured(entity, i, active_slider, discover_pointer)
             });
             if !weight_pressed {
                 for (interaction, row) in &mix_rows {
@@ -2094,45 +2098,62 @@ pub(crate) fn handle_input(
     // 6. Sliders (Direction X/Y/Z, Force, Mix weights).
     if interactive {
         let mut target_changed = false;
-        let pressed_by_pointer = world_pointer
-            .discover_pointer
-            .as_deref()
-            .and_then(|pointer| pointer.pressed);
-        for (entity, interaction, rel, slider) in &sliders.0 {
-            if *interaction == Interaction::Pressed || pressed_by_pointer == Some(entity) {
-                if let Some(pos) = rel.and_then(cursor_fraction) {
-                    let frac = (pos.x.clamp(0.0, 1.0) * 200.0).round() / 200.0;
-                    let val = (frac as f64) * 2.0 - 1.0;
-                    if panel.target.set_live_component(slider.0, val) {
+        let discover_pointer = world_pointer.discover_pointer.as_deref();
+        let active_slider = world_pointer.active_slider.as_deref();
+        let mouse_buttons = world_pointer.mouse_buttons.as_deref();
+        for (entity, interaction, menu_slider, rel, slider) in &sliders.0 {
+            if let Some(pos_x) = slider_drag_fraction(
+                entity,
+                interaction,
+                menu_slider,
+                rel,
+                mouse_buttons,
+                active_slider,
+                discover_pointer,
+            ) {
+                let frac = (pos_x * 200.0).round() / 200.0;
+                let val = (frac as f64) * 2.0 - 1.0;
+                if panel.target.set_live_component(slider.0, val) {
+                    target_changed = true;
+                }
+            }
+        }
+        if panel.target.mean_neighbor_angle() > 0.0 {
+            for (entity, interaction, menu_slider, rel, _) in &sliders.1 {
+                if let Some(pos_x) = slider_drag_fraction(
+                    entity,
+                    interaction,
+                    menu_slider,
+                    rel,
+                    mouse_buttons,
+                    active_slider,
+                    discover_pointer,
+                ) {
+                    let frac = (pos_x * 200.0).round() / 200.0;
+                    let next_force = (frac as f64) * MAX_FORCE;
+                    if (panel.target.force - next_force).abs() > 1e-6 {
+                        panel.target.force = next_force;
                         target_changed = true;
                     }
                 }
             }
         }
-        if panel.target.mean_neighbor_angle() > 0.0 {
-            for (entity, interaction, rel, _) in &sliders.1 {
-                if *interaction == Interaction::Pressed || pressed_by_pointer == Some(entity) {
-                    if let Some(pos) = rel.and_then(cursor_fraction) {
-                        let frac = (pos.x.clamp(0.0, 1.0) * 200.0).round() / 200.0;
-                        let next_force = (frac as f64) * MAX_FORCE;
-                        if (panel.target.force - next_force).abs() > 1e-6 {
-                            panel.target.force = next_force;
-                            target_changed = true;
-                        }
-                    }
-                }
-            }
-        }
-        for (entity, interaction, rel, slider) in &sliders.2 {
-            if *interaction == Interaction::Pressed || pressed_by_pointer == Some(entity) {
-                if let Some(pos) = rel.and_then(cursor_fraction) {
-                    let frac = (pos.x.clamp(0.0, 1.0) * 200.0).round() / 200.0;
-                    if let Some(row) = panel.target.directions.get_mut(slider.0) {
-                        let next_w = frac as f64;
-                        if (row.weight - next_w).abs() > 1e-6 {
-                            row.weight = next_w;
-                            target_changed = true;
-                        }
+        for (entity, interaction, menu_slider, rel, slider) in &sliders.2 {
+            if let Some(pos_x) = slider_drag_fraction(
+                entity,
+                interaction,
+                menu_slider,
+                rel,
+                mouse_buttons,
+                active_slider,
+                discover_pointer,
+            ) {
+                let frac = (pos_x * 200.0).round() / 200.0;
+                if let Some(row) = panel.target.directions.get_mut(slider.0) {
+                    let next_w = frac as f64;
+                    if (row.weight - next_w).abs() > 1e-6 {
+                        row.weight = next_w;
+                        target_changed = true;
                     }
                 }
             }

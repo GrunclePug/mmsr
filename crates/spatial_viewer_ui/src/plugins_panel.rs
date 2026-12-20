@@ -671,6 +671,8 @@ pub enum FieldKind {
 pub struct ConfigField {
     pub id: String,
     pub label: String,
+    pub detail: String,
+    pub placeholder: Option<String>,
     pub kind: FieldKind,
     pub disabled: bool,
     pub submit_on_enter: bool,
@@ -685,16 +687,25 @@ pub fn config_fields(panel: &ControlPanel) -> Vec<ConfigField> {
         .walk()
         .into_iter()
         .filter_map(|(widget, _)| {
-            let (id, label, kind, disabled) = match widget {
+            let (id, label, detail, placeholder, kind, disabled) = match widget {
                 ControlWidget::Toggle {
                     id,
                     label,
+                    detail,
                     disabled,
                     ..
-                } => (id, label, FieldKind::Toggle, *disabled),
+                } => (
+                    id,
+                    label,
+                    detail.as_deref(),
+                    None,
+                    FieldKind::Toggle,
+                    *disabled,
+                ),
                 ControlWidget::Select {
                     id,
                     label,
+                    detail,
                     options,
                     disabled,
                     ..
@@ -702,13 +713,22 @@ pub fn config_fields(panel: &ControlPanel) -> Vec<ConfigField> {
                 | ControlWidget::Segmented {
                     id,
                     label,
+                    detail,
                     options,
                     disabled,
                     ..
-                } => (id, label, FieldKind::Choice(options.clone()), *disabled),
+                } => (
+                    id,
+                    label,
+                    detail.as_deref(),
+                    None,
+                    FieldKind::Choice(options.clone()),
+                    *disabled,
+                ),
                 ControlWidget::Slider {
                     id,
                     label,
+                    detail,
                     minimum,
                     maximum,
                     step,
@@ -718,6 +738,8 @@ pub fn config_fields(panel: &ControlPanel) -> Vec<ConfigField> {
                 } => (
                     id,
                     label,
+                    detail.as_deref(),
+                    None,
                     FieldKind::Number {
                         minimum: *minimum,
                         maximum: *maximum,
@@ -733,9 +755,18 @@ pub fn config_fields(panel: &ControlPanel) -> Vec<ConfigField> {
                 ControlWidget::Text {
                     id,
                     label,
+                    detail,
+                    placeholder,
                     disabled,
                     ..
-                } => (id, label, FieldKind::Text, *disabled),
+                } => (
+                    id,
+                    label,
+                    detail.as_deref(),
+                    placeholder.clone(),
+                    FieldKind::Text,
+                    *disabled,
+                ),
                 _ => return None,
             };
             Some(ConfigField {
@@ -745,6 +776,11 @@ pub fn config_fields(panel: &ControlPanel) -> Vec<ConfigField> {
                 } else {
                     label.clone()
                 },
+                detail: detail.unwrap_or_default().trim().to_owned(),
+                placeholder: placeholder.and_then(|p| {
+                    let trimmed = p.trim();
+                    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+                }),
                 kind,
                 disabled,
                 submit_on_enter: matches!(

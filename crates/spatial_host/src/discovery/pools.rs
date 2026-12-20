@@ -3,6 +3,25 @@ use super::*;
 struct Saved {
     revision: u64,
     pools: Vec<CrawlPool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    filters: Option<DiscoveryFilters>,
+}
+impl Saved {
+    fn resolved_filters(&self) -> DiscoveryFilters {
+        self.resolved_filters_with(&[])
+    }
+
+    fn resolved_filters_with(&self, fallback: &[CrawlPool]) -> DiscoveryFilters {
+        self.filters
+            .map(DiscoveryFilters::sanitized)
+            .unwrap_or_else(|| {
+                if !self.pools.is_empty() {
+                    DiscoveryFilters::from_legacy_pools(&self.pools)
+                } else {
+                    DiscoveryFilters::from_legacy_pools(fallback)
+                }
+            })
+    }
 }
 /// Catalog sources that can be crawled, whether or not their provider runs.
 fn derived(
@@ -104,9 +123,11 @@ impl Discovery {
             })
             .map(|p| p.to_string_lossy().into_owned())
             .collect();
+        let filters = saved.resolved_filters();
         Ok(DiscoveryState {
             revision: saved.revision,
             pools: self.rows(saved.pools, ctx.sources, &providers)?,
+            filters,
             destinations,
             jobs: self.runs.lock().unwrap().jobs(id),
             held: self.held(),
@@ -121,37 +142,47 @@ impl Discovery {
                 req.revision == saved.revision,
                 "Pools changed. Reload before saving."
             );
-            let mut ids = BTreeSet::new();
-            let mut pools = req.pools;
-            ensure!(pools.len() <= 256, "Too many pools");
-            for pool in &pools {
-                let id = &pool.entry.entry_id;
-                ensure!(
-                    !id.is_empty() && !id.starts_with("catalog:") && ids.insert(id.clone()),
-                    "Invalid or duplicate pool id"
-                );
-            }
-            let providers = self.providers()?;
-            for old in saved.pools.into_iter().filter(|p| {
-                !providers.contains_key(&p.entry.plugin_id)
-                    && req.remove_id.as_ref() != Some(&p.entry.entry_id)
-            }) {
-                if let Some(pool) = pools
-                    .iter_mut()
-                    .find(|p| p.entry.entry_id == old.entry.entry_id)
-                {
-                    *pool = old
-                } else {
-                    pools.push(old)
+            let filters = match req.filters {
+                Some(explicit) => explicit.validate().map_err(|msg| anyhow::anyhow!(msg))?,
+                None => saved.resolved_filters_with(req.pools.as_deref().unwrap_or(&[])),
+            };
+            let pools = match req.pools {
+                Some(mut pools) => {
+                    let mut ids = BTreeSet::new();
+                    ensure!(pools.len() <= 256, "Too many pools");
+                    for pool in &pools {
+                        let id = &pool.entry.entry_id;
+                        ensure!(
+                            !id.is_empty() && !id.starts_with("catalog:") && ids.insert(id.clone()),
+                            "Invalid or duplicate pool id"
+                        );
+                    }
+                    let providers = self.providers()?;
+                    for old in saved.pools.into_iter().filter(|p| {
+                        !providers.contains_key(&p.entry.plugin_id)
+                            && req.remove_id.as_ref() != Some(&p.entry.entry_id)
+                    }) {
+                        if let Some(pool) = pools
+                            .iter_mut()
+                            .find(|p| p.entry.entry_id == old.entry.entry_id)
+                        {
+                            *pool = old
+                        } else {
+                            pools.push(old)
+                        }
+                    }
+                    ensure!(
+                        pools.len() <= 256,
+                        "Too many pools after retaining unavailable providers"
+                    );
+                    pools
                 }
-            }
-            ensure!(
-                pools.len() <= 256,
-                "Too many pools after retaining unavailable providers"
-            );
+                None => saved.pools,
+            };
             let bytes = serde_json::to_vec(&Saved {
                 revision: saved.revision + 1,
                 pools,
+                filters: Some(filters),
             })?;
             ensure!(bytes.len() <= 4 << 20, "Saved pools exceed 4 MiB");
             atomic(&self.root.join("pools.json"), &bytes)?;
@@ -164,6 +195,15 @@ impl Discovery {
         }
         run.query = run.query.trim().to_owned();
         let state = self.state(sessions, &run.session_id)?;
+        let mut run_filters = state.filters;
+        if let Some(floors) = run.short_sides {
+            run_filters.image_short_side = floors.image;
+            run_filters.video_short_side = floors.video;
+        }
+        if let Some(min_mp) = run.min_megapixels {
+            run_filters.min_megapixels = min_mp;
+        }
+        run_filters = run_filters.validate().map_err(|msg| anyhow::anyhow!(msg))?;
         let providers = self.providers()?;
         let deadline = Instant::now() + Duration::from_secs(12);
         let mut plans = vec![];
@@ -175,17 +215,7 @@ impl Discovery {
             .filter(|r| selected.contains(&r.pool.entry.entry_id))
         {
             let mut entry = row.pool.entry;
-            if let Some(floors) = run.short_sides {
-                for (name, side) in [
-                    ("min_short_side", floors.image),
-                    ("min_video_short_side", floors.video),
-                ] {
-                    ensure!(side <= MIN_SHORT_SIDE_MAX, "Invalid minimum short side");
-                    entry
-                        .config
-                        .insert(name.into(), ControlValue::Number(side.into()));
-                }
-            }
+            run_filters.apply_to_config(&mut entry.config);
             let mut preview = PoolPreview {
                 pool_id: entry.entry_id.clone(),
                 resolved_urls: vec![],
@@ -264,6 +294,7 @@ impl Discovery {
             preview_id.clone(),
             jobs::Plan {
                 run,
+                filters: run_filters,
                 revision: state.revision,
                 pools: plans,
             },
@@ -291,6 +322,7 @@ fn discovery_derived_rows_are_never_saved() {
             enabled: true,
             entry: source.clone(),
         }],
+        filters: None,
     };
     let bytes = serde_json::to_vec(&saved).unwrap();
     let metadata = metadata::Metadata::default();

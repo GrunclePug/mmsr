@@ -188,16 +188,18 @@ Always use `--release`. Debug builds are unoptimized and run far slower.
 ### Discover
 
 Open **Discover** to review media on a billboard in the scene. In **Pools &
-Search**, choose **Add pool**, enter a public URL, and choose images, direct
-videos, or both under **Crawler**. Discover reads pages anonymously. Browser
-cookies and external downloaders apply only to Web URL imports.
+Search**, choose **Add pool**, enter a public URL, and pick a **Crawler**
+source (**All**, **gallery-dl**, **yt-dlp**, **Direct HTML**, or **Custom**,
+using the local command configured in **Plugins → URL Catalog → Settings**).
+Discover runs anonymously without browser cookies.
 
-**Image short side** and **Video short side** apply to all pools in a search
-and filter the Review grid. Set a minimum to zero to disable it. The minimum
-megapixel setting applies only to images.
+**Image short side**, **Image megapixels**, and **Video resolution** (`144p`
+up to `16K`) are shared draggable sliders in **Pools & Search** that apply to
+all pools in a search and filter the Review grid. Drag a slider to **Off** to
+disable that minimum. Image megapixels applies only to images.
 
-In **Review**, drag **Tiles** to resize the grid. Hover over a tile for file
-details, expand it into the scene, or double-click to bring it in front of
+In **Review**, drag **Tile size** to resize the grid. Hover over a tile for
+file details, expand it into the scene, or double-click to bring it in front of
 the camera. Minimize returns the card to the gallery. Video cards show a
 poster frame. Use **Open in default app** to play the original.
 

@@ -16,11 +16,11 @@ use bevy::prelude::*;
 use bevy::winit::{EventLoopProxy, EventLoopProxyWrapper, WinitUserEvent};
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use spatial_api::{
-    ApproveRequest, CommitFailure, CommitResult, CommitSelection, CrawlPool, DiscoveryJob,
-    DiscoveryPreview, DiscoveryRun, DiscoveryState, RejectRequest, ReviewDecision, ReviewItem,
-    ReviewOrder, ReviewPage, SavePools, SpatialApiClient, StartDiscovery, TargetAxes, TargetClose,
-    TargetDirectionSpec, TargetFit, TargetOpen, TargetRunRef, TargetSessionInfo, TargetSet,
-    TargetStateSummary, TargetUpdateAxes, TaskControlAction, TaskControlRequest,
+    ApproveRequest, CommitFailure, CommitResult, CommitSelection, CrawlPool, DiscoveryFilters,
+    DiscoveryJob, DiscoveryPreview, DiscoveryRun, DiscoveryState, RejectRequest, ReviewDecision,
+    ReviewItem, ReviewOrder, ReviewPage, SavePools, SpatialApiClient, StartDiscovery, TargetAxes,
+    TargetClose, TargetDirectionSpec, TargetFit, TargetOpen, TargetRunRef, TargetSessionInfo,
+    TargetSet, TargetStateSummary, TargetUpdateAxes, TaskControlAction, TaskControlRequest,
     UndoDiscardRequest,
 };
 use spatial_viewer_ui::discovery_panel::pools::request_start_search;
@@ -201,7 +201,8 @@ struct PendingTargetSet {
 
 #[derive(Clone)]
 struct PendingPoolsSave {
-    pools: Vec<CrawlPool>,
+    pools: Option<Vec<CrawlPool>>,
+    filters: Option<DiscoveryFilters>,
     remove_id: Option<String>,
 }
 
@@ -219,7 +220,6 @@ pub(crate) struct DiscoveryClientTask {
     host_frame: Option<(String, u64)>,
     set_in_flight: bool,
     pending_set: Option<PendingTargetSet>,
-    pools_save_in_flight: bool,
     pending_pools_saves: VecDeque<PendingPoolsSave>,
     fit_poll_in_flight: bool,
     last_fit_poll_secs: f64,
@@ -242,7 +242,6 @@ impl Default for DiscoveryClientTask {
             host_frame: None,
             set_in_flight: false,
             pending_set: None,
-            pools_save_in_flight: false,
             pending_pools_saves: VecDeque::new(),
             fit_poll_in_flight: false,
             last_fit_poll_secs: 0.0,
@@ -256,14 +255,15 @@ impl Default for DiscoveryClientTask {
 }
 
 impl DiscoveryClientTask {
-    fn reset_for_session(&mut self, session_id: Option<&str>) {
+    fn reset_for_session(&mut self, session_id: Option<&str>, panel: &mut Panel) {
         self.active_session = session_id.map(str::to_owned);
         self.axis_in_flight = false;
         self.pending_axis = None;
         self.host_frame = None;
         self.set_in_flight = false;
         self.pending_set = None;
-        self.pools_save_in_flight = false;
+        panel.pools.pools_save_in_flight = false;
+        panel.pools.pending_start_after_flush = false;
         self.pending_pools_saves.clear();
         self.fit_poll_in_flight = false;
         self.state_poll_in_flight = false;
@@ -412,7 +412,7 @@ fn drive_actions(
         .map(str::to_owned);
 
     if task.active_session != session_id {
-        task.reset_for_session(session_id.as_deref());
+        task.reset_for_session(session_id.as_deref(), &mut panel);
     }
 
     let client = scene.as_deref().map(|s| s.client.clone());
@@ -522,6 +522,7 @@ fn drive_actions(
             }
             other => {
                 let (Some(client), Some(sid)) = (client.as_ref(), session_id.as_deref()) else {
+                    panel.pools.pending_start_after_flush = false;
                     continue;
                 };
                 dispatch_api_action(
@@ -693,22 +694,27 @@ fn dispatch_api_action(
             }
         }
         DiscoveryUiAction::SavePools {
-            revision,
             pools,
+            filters,
             remove_id,
         } => {
-            if task.pools_save_in_flight {
-                // Serialize pool edits so rapid toggles/removes never collide on revision (M9).
-                task.pending_pools_saves
-                    .push_back(PendingPoolsSave { pools, remove_id });
+            if panel.pools.pools_save_in_flight {
+                // Serialize pool and filter edits so rapid changes never collide on revision (M9).
+                task.pending_pools_saves.push_back(PendingPoolsSave {
+                    pools,
+                    filters,
+                    remove_id,
+                });
             } else {
-                task.pools_save_in_flight = true;
+                let revision = panel.pools.state_revision;
+                panel.pools.pools_save_in_flight = true;
                 spawn_save_pools(
                     &task.tx,
                     client.clone(),
                     sid.to_owned(),
                     revision,
                     pools,
+                    filters,
                     remove_id,
                     wake,
                 );
@@ -720,7 +726,7 @@ fn dispatch_api_action(
             target,
         } => {
             let key = PreviewKey {
-                short_sides: panel.short_sides,
+                filters: panel.filters,
                 target: target.clone(),
                 query: query.clone(),
                 pool_ids: pool_ids.clone(),
@@ -731,7 +737,8 @@ fn dispatch_api_action(
             let session_id = sid.to_owned();
             thread::spawn(move || {
                 let result = client.discovery_preview(&DiscoveryRun {
-                    short_sides: Some(key.short_sides),
+                    short_sides: Some(key.filters.short_sides()),
+                    min_megapixels: Some(key.filters.min_megapixels),
                     session_id: session_id.clone(),
                     pool_ids,
                     query,
@@ -1303,18 +1310,24 @@ fn handle_reply(
                 return;
             }
             if let Ok(mut state) = result {
-                if task.pools_save_in_flight || !task.pending_pools_saves.is_empty() {
-                    // Keep optimistic pool edits while SavePools mutations are in flight (M9).
+                let stale_revision = state.revision < panel.pools.state_revision;
+                if panel.pools.pools_save_in_flight
+                    || !task.pending_pools_saves.is_empty()
+                    || stale_revision
+                {
+                    // Keep optimistic or already-acknowledged pool and filter edits when
+                    // SavePools mutations are in flight or a late poll carries an older revision.
                     state.revision = panel.pools.state_revision;
                     state.pools = panel.pools.pools.clone();
+                    state.filters = panel.filters;
                 }
                 panel.apply_discovery_state(state, now);
             }
         }
         ClientReply::PoolsSaved { session_id, result } => {
-            task.pools_save_in_flight = false;
             if current_sid != Some(session_id.as_str()) {
                 task.pending_pools_saves.clear();
+                panel.pools.pools_save_in_flight = false;
                 return;
             }
             match result {
@@ -1322,25 +1335,36 @@ fn handle_reply(
                     if let Some(next_save) = task.pending_pools_saves.pop_front() {
                         panel.pools.state_revision = state.revision;
                         if let Some(client) = client {
-                            task.pools_save_in_flight = true;
+                            panel.pools.pools_save_in_flight = true;
                             spawn_save_pools(
                                 &task.tx,
                                 client.clone(),
                                 session_id,
                                 state.revision,
                                 next_save.pools,
+                                next_save.filters,
                                 next_save.remove_id,
                                 wake.cloned(),
                             );
                         } else {
+                            panel.pools.pools_save_in_flight = false;
                             panel.apply_discovery_state(state, now);
+                            if panel.pools.pending_start_after_flush {
+                                request_start_search(panel);
+                            }
                         }
                     } else {
+                        panel.pools.pools_save_in_flight = false;
                         panel.apply_discovery_state(state, now);
+                        if panel.pools.pending_start_after_flush {
+                            request_start_search(panel);
+                        }
                     }
                 }
                 Err(err) => {
                     task.pending_pools_saves.clear();
+                    panel.pools.pools_save_in_flight = false;
+                    panel.pools.pending_start_after_flush = false;
                     panel.review.toast = Some((err, now + 3.5));
                     panel.push_action(DiscoveryUiAction::RefreshState);
                 }
@@ -1552,12 +1576,14 @@ fn spawn_target_fit_cancel(client: SpatialApiClient, session_id: String, target_
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_save_pools(
     tx: &Sender<ClientReply>,
     client: SpatialApiClient,
     session_id: String,
     revision: u64,
-    pools: Vec<CrawlPool>,
+    pools: Option<Vec<CrawlPool>>,
+    filters: Option<DiscoveryFilters>,
     remove_id: Option<String>,
     wake: Option<EventLoopProxy<WinitUserEvent>>,
 ) {
@@ -1567,6 +1593,7 @@ fn spawn_save_pools(
             session_id: session_id.clone(),
             revision,
             pools,
+            filters,
             remove_id,
         });
         let _ = tx.send(ClientReply::PoolsSaved { session_id, result });
@@ -1875,9 +1902,10 @@ mod tests {
     fn rv_quick_pool_edits_serialize_without_revision_conflict() {
         let (mut p, mut t) = (Panel::default(), DiscoveryClientTask::default());
         // Simulate first save already in flight and second queued.
-        t.pools_save_in_flight = true;
+        p.pools.pools_save_in_flight = true;
         t.pending_pools_saves.push_back(PendingPoolsSave {
-            pools: Vec::new(),
+            pools: Some(Vec::new()),
+            filters: None,
             remove_id: Some("pool-b".into()),
         });
         // While save is in flight, a 1 Hz StateFetched must not clobber optimistic pools.
@@ -1885,6 +1913,7 @@ mod tests {
         let saved_state = DiscoveryState {
             revision: 6,
             pools: Vec::new(),
+            filters: DiscoveryFilters::default(),
             destinations: Vec::new(),
             jobs: Vec::new(),
             held: None,
@@ -1909,6 +1938,301 @@ mod tests {
         );
         assert_eq!(p.pools.state_revision, 6);
         assert!(t.pending_pools_saves.is_empty());
+
+        // Starting search while a filter save is in flight waits for PoolsSaved
+        // so RequestPreview runs against the new pool revision without racing.
+        p.pools.pools_save_in_flight = true;
+        p.pools.pools = vec![spatial_api::PoolRow {
+            from_catalog: false,
+            label: "P".into(),
+            summary: String::new(),
+            display_identity: "https://example.org".into(),
+            uses_query: false,
+            provider_available: true,
+            pool: CrawlPool {
+                entry: spatial_api::SourceEntry {
+                    plugin_id: "builtin:url-catalog".into(),
+                    entry_id: "p1".into(),
+                    config: Default::default(),
+                },
+                enabled: true,
+            },
+        }];
+        p.drain_actions();
+        request_start_search(&mut p);
+        assert!(p.pools.pending_start_after_flush);
+        assert!(
+            p.drain_actions().is_empty(),
+            "must wait for SavePools before requesting preview"
+        );
+        let updated_filters = DiscoveryFilters {
+            image_short_side: 2048,
+            video_short_side: 1080,
+            min_megapixels: 4.0,
+        };
+        let pools_snapshot = p.pools.pools.clone();
+        reply(
+            &mut p,
+            &mut t,
+            ClientReply::PoolsSaved {
+                session_id: "s".into(),
+                result: Ok(DiscoveryState {
+                    revision: 7,
+                    pools: pools_snapshot,
+                    filters: updated_filters,
+                    destinations: Vec::new(),
+                    jobs: Vec::new(),
+                    held: None,
+                }),
+            },
+        );
+        assert!(!p.pools.pools_save_in_flight);
+        assert_eq!(p.pools.state_revision, 7);
+        assert_eq!(p.filters, updated_filters);
+        assert!(
+            p.drain_actions()
+                .iter()
+                .any(|action| matches!(action, DiscoveryUiAction::RequestPreview { .. })),
+            "PoolsSaved must resume deferred search preview on the fresh revision"
+        );
+    }
+
+    #[test]
+    fn rv_slider_release_during_add_pool_never_overwrites_new_pool() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        // Exercise the exact `poll_discovery_client` ordering:
+        // 1. Add Pool save is in flight at revision 2.
+        // 2. Slider release queues a filter-only SavePools in `panel.actions`.
+        // 3. Add Pool's `PoolsSaved` (revision 3, containing `p-new`) arrives BEFORE
+        //    `panel.actions` is drained, advancing `state_revision` to 3 and clearing
+        //    `pools_save_in_flight`.
+        // 4. Draining `panel.actions` must dispatch the filter save at the FRESH
+        //    revision 3 with `"pools"` omitted so the host accepts it and keeps `p-new`.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let next_filters = DiscoveryFilters {
+            image_short_side: 2048,
+            video_short_side: 2160,
+            min_megapixels: 6.0,
+        };
+        let added_row = spatial_api::PoolRow {
+            from_catalog: false,
+            label: "Added".into(),
+            summary: "page 1 · all".into(),
+            display_identity: "https://example.org/new".into(),
+            uses_query: false,
+            provider_available: true,
+            pool: CrawlPool {
+                entry: spatial_api::SourceEntry {
+                    plugin_id: "builtin:url-catalog".into(),
+                    entry_id: "p-new".into(),
+                    config: Default::default(),
+                },
+                enabled: true,
+            },
+        };
+        let reply_state = DiscoveryState {
+            revision: 4,
+            pools: vec![added_row.clone()],
+            filters: next_filters,
+            destinations: Vec::new(),
+            jobs: Vec::new(),
+            held: None,
+        };
+        let reply_body = serde_json::to_string(&reply_state).unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&raw[..pos]);
+                    let content_len = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    if raw.len() >= pos + 4 + content_len {
+                        let body = raw[pos + 4..pos + 4 + content_len].to_vec();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            reply_body.len(),
+                            reply_body
+                        );
+                        stream.write_all(resp.as_bytes()).unwrap();
+                        return serde_json::from_slice::<serde_json::Value>(&body).unwrap();
+                    }
+                }
+            }
+            panic!("incomplete HTTP request");
+        });
+
+        let (mut p, mut t) = (Panel::default(), DiscoveryClientTask::default());
+        p.pools.state_revision = 2;
+        p.pools.pools_save_in_flight = true;
+
+        // Slider release while Add Pool is still in flight.
+        p.change_shared_filters(next_filters, 1.0);
+
+        // Add Pool reply lands BEFORE `panel.actions` is drained.
+        reply(
+            &mut p,
+            &mut t,
+            ClientReply::PoolsSaved {
+                session_id: "s".into(),
+                result: Ok(DiscoveryState {
+                    revision: 3,
+                    pools: vec![added_row],
+                    filters: DiscoveryFilters::default(),
+                    destinations: Vec::new(),
+                    jobs: Vec::new(),
+                    held: None,
+                }),
+            },
+        );
+        assert!(!p.pools.pools_save_in_flight);
+        assert_eq!(p.pools.state_revision, 3);
+        assert_eq!(p.pools.pools.len(), 1);
+        assert_eq!(
+            p.filters, next_filters,
+            "Add Pool acknowledgement must not roll back the queued slider value before dispatch"
+        );
+
+        // Now dispatch the queued slider save through the real `dispatch_api_action` path.
+        let client = SpatialApiClient::new(format!("http://{addr}"));
+        let mut preview_loader = DiscoveryPreviewLoader::default();
+        let temp_dir = DiscoveryTempDir::default();
+        let mut tex_bank = PreviewTextureBank::default();
+        for action in p.drain_actions() {
+            dispatch_api_action(
+                action,
+                &mut p,
+                &mut t,
+                &mut preview_loader,
+                &temp_dir,
+                &mut tex_bank,
+                &client,
+                "s",
+                None,
+            );
+        }
+        assert!(p.pools.pools_save_in_flight);
+        let sent_json = server.join().unwrap();
+        assert_eq!(
+            sent_json["revision"].as_u64(),
+            Some(3),
+            "dispatched filter save must use the post-acknowledgement revision 3, got {sent_json}"
+        );
+        assert!(
+            sent_json.get("pools").is_none(),
+            "filter-only save must omit `pools` so the newly added pool is preserved: {sent_json}"
+        );
+        let msg =
+            t.rx.recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap();
+        reply(&mut p, &mut t, msg);
+        assert!(!p.pools.pools_save_in_flight);
+        assert_eq!(p.pools.state_revision, 4);
+        assert_eq!(p.filters, next_filters);
+        assert_eq!(p.pools.pools.len(), 1);
+        assert_eq!(p.pools.pools[0].pool.entry.entry_id, "p-new");
+
+        // Session reset clears the single pools_save_in_flight flag and deferred start.
+        p.pools.pools_save_in_flight = true;
+        p.pools.pending_start_after_flush = true;
+        t.reset_for_session(Some("new-session"), &mut p);
+        assert!(!p.pools.pools_save_in_flight);
+        assert!(!p.pools.pending_start_after_flush);
+        assert!(t.pending_pools_saves.is_empty());
+    }
+
+    #[test]
+    fn rv_late_state_poll_never_reverts_acknowledged_filters_in_either_order() {
+        let updated = DiscoveryFilters {
+            image_short_side: 3072,
+            video_short_side: 4320,
+            min_megapixels: 8.0,
+        };
+        let old_state = DiscoveryState {
+            revision: 5,
+            pools: Vec::new(),
+            filters: DiscoveryFilters::default(),
+            destinations: Vec::new(),
+            jobs: Vec::new(),
+            held: None,
+        };
+        let ack_state = DiscoveryState {
+            revision: 6,
+            pools: Vec::new(),
+            filters: updated,
+            destinations: Vec::new(),
+            jobs: Vec::new(),
+            held: None,
+        };
+
+        // Order A: PoolsSaved lands first (rev 6), then a stale StateFetched (rev 5) arrives late.
+        let (mut p, mut t) = (Panel::default(), DiscoveryClientTask::default());
+        p.pools.state_revision = 5;
+        p.pools.pools_save_in_flight = true;
+        p.set_shared_filters_local(updated);
+        reply(
+            &mut p,
+            &mut t,
+            ClientReply::PoolsSaved {
+                session_id: "s".into(),
+                result: Ok(ack_state.clone()),
+            },
+        );
+        assert!(!p.pools.pools_save_in_flight);
+        assert_eq!((p.pools.state_revision, p.filters), (6, updated));
+        reply(
+            &mut p,
+            &mut t,
+            ClientReply::StateFetched {
+                session_id: "s".into(),
+                result: Ok(old_state.clone()),
+            },
+        );
+        assert_eq!(
+            (p.pools.state_revision, p.filters),
+            (6, updated),
+            "stale StateFetched after PoolsSaved must not revert acknowledged filters"
+        );
+
+        // Order B: StateFetched (rev 5) arrives while save is still in flight, then PoolsSaved (rev 6).
+        let (mut p2, mut t2) = (Panel::default(), DiscoveryClientTask::default());
+        p2.pools.state_revision = 5;
+        p2.pools.pools_save_in_flight = true;
+        p2.set_shared_filters_local(updated);
+        reply(
+            &mut p2,
+            &mut t2,
+            ClientReply::StateFetched {
+                session_id: "s".into(),
+                result: Ok(old_state),
+            },
+        );
+        assert_eq!((p2.pools.state_revision, p2.filters), (5, updated));
+        reply(
+            &mut p2,
+            &mut t2,
+            ClientReply::PoolsSaved {
+                session_id: "s".into(),
+                result: Ok(ack_state),
+            },
+        );
+        assert_eq!((p2.pools.state_revision, p2.filters), (6, updated));
     }
 
     #[test]

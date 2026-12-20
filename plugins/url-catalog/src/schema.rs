@@ -44,6 +44,7 @@ pub struct PluginSettings {
     pub default_cookie_browser: Option<String>,
     pub yt_dlp_path: PathBuf,
     pub gallery_dl_path: PathBuf,
+    pub custom_crawler_command: Option<String>,
     pub cache_dir: Option<PathBuf>,
     pub max_cache_mib: u64,
     pub max_fetch_bytes: u64,
@@ -55,6 +56,7 @@ impl Default for PluginSettings {
             default_cookie_browser: Some(DEFAULT_COOKIE_BROWSER.to_owned()),
             yt_dlp_path: PathBuf::from("yt-dlp"),
             gallery_dl_path: PathBuf::from("gallery-dl"),
+            custom_crawler_command: None,
             cache_dir: None,
             max_cache_mib: DEFAULT_MAX_CACHE_MIB,
             max_fetch_bytes: DEFAULT_MAX_FETCH_BYTES,
@@ -87,6 +89,11 @@ impl PluginSettings {
             if !trimmed.is_empty() {
                 settings.gallery_dl_path = PathBuf::from(trimmed);
             }
+        }
+        if let Some(command) = values.get("custom_crawler_command") {
+            let trimmed = command.as_text();
+            let trimmed = trimmed.trim();
+            settings.custom_crawler_command = (!trimmed.is_empty()).then(|| trimmed.to_owned());
         }
         if let Some(dir) = values.get("cache_dir") {
             let trimmed = dir.as_text();
@@ -125,6 +132,7 @@ impl PluginSettings {
             "default_cookie_browser": self.default_cookie_browser,
             "yt_dlp_path": self.yt_dlp_path.to_string_lossy(),
             "gallery_dl_path": self.gallery_dl_path.to_string_lossy(),
+            "custom_crawler_command": self.custom_crawler_command,
             "cache_dir": self.cache_dir.as_ref().map(|p| p.to_string_lossy().into_owned()),
             "max_cache_mib": self.max_cache_mib,
             "max_fetch_bytes": self.max_fetch_bytes,
@@ -225,6 +233,24 @@ pub fn config_panel(settings: &ControlValues) -> ControlPanel {
                             placeholder: Some("gallery-dl".to_owned()),
                             prefix: None,
                             clearable: false,
+                            submit_on_enter: true,
+                            commit_mode: Default::default(),
+                            submit_action: None,
+                            persist: Default::default(),
+                        },
+                        ControlWidget::Text {
+                            id: "custom_crawler_command".to_owned(),
+                            label: "Custom crawler command".to_owned(),
+                            detail: Some(
+                                "Local command template run when a Discover pool selects Custom. Prints one media URL per line; {url} is replaced or appended."
+                                    .to_owned(),
+                            ),
+                            value: parsed.custom_crawler_command.unwrap_or_default(),
+                            disabled: false,
+                            submits: true,
+                            placeholder: Some("e.g. gallery-dl -G {url}".to_owned()),
+                            prefix: None,
+                            clearable: true,
                             submit_on_enter: true,
                             commit_mode: Default::default(),
                             submit_action: None,

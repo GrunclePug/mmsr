@@ -852,7 +852,7 @@ fn seed_fixtures(
             },
             from_catalog: false,
             label: "Editorial Photography".into(),
-            summary: "gallery.example · paginated · min 1024px".into(),
+            summary: "pages 1–6 · gallery-dl".into(),
             display_identity: "gallery.example/search".into(),
             uses_query: true,
             provider_available: true,

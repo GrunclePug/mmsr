@@ -4,10 +4,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use bevy::prelude::*;
 use spatial_api::{
-    CommitResult, ControlValue, CrawlPool, DiscoveryJob, DiscoveryOffer, DiscoveryPreview,
-    DiscoveryState, DisplayCoord, FitProgress, HeldDiscard, PoolRow, ReviewItem, ReviewOrder,
-    ReviewPage, SamplerOption, SamplerState, TargetAxes, TargetDirectionSpec, TargetDisplay,
-    TargetRunRef, TargetSessionInfo, TargetStateSummary, DEFAULT_COMMIT_GRACE_MS,
+    CommitResult, CrawlPool, DiscoveryJob, DiscoveryOffer, DiscoveryPreview, DiscoveryState,
+    DisplayCoord, FitProgress, HeldDiscard, PoolRow, ReviewItem, ReviewOrder, ReviewPage,
+    SamplerOption, SamplerState, TargetAxes, TargetDirectionSpec, TargetDisplay, TargetRunRef,
+    TargetSessionInfo, TargetStateSummary, DEFAULT_COMMIT_GRACE_MS,
 };
 
 use super::math::{
@@ -17,93 +17,7 @@ use super::math::{
 };
 use crate::text_entry::{PoleDraftState, TARGET_POLE_COUNT};
 
-pub use spatial_api::{
-    ShortSideFloors, DEFAULT_MIN_SHORT_SIDE, DEFAULT_MIN_VIDEO_SHORT_SIDE, MIN_SHORT_SIDE_MAX,
-    MIN_SHORT_SIDE_STEP,
-};
-
-fn config_short_side(pool: &CrawlPool, key: &str, default: u32) -> u32 {
-    pool.entry
-        .config
-        .get(key)
-        .and_then(ControlValue::as_number)
-        .filter(|value| value.is_finite() && *value >= 0.0)
-        .map(|value| value.round() as u32)
-        .unwrap_or(default)
-        .min(MIN_SHORT_SIDE_MAX)
-}
-
-/// Reads a pool's stored image minimum short side.
-pub fn pool_min_short_side(pool: &CrawlPool) -> u32 {
-    config_short_side(pool, "min_short_side", DEFAULT_MIN_SHORT_SIDE)
-}
-
-/// Reads a pool's stored video minimum short side.
-pub fn pool_min_video_short_side(pool: &CrawlPool) -> u32 {
-    config_short_side(pool, "min_video_short_side", DEFAULT_MIN_VIDEO_SHORT_SIDE)
-}
-
-fn shared_saved_short_side(pools: &[PoolRow], read: fn(&CrawlPool) -> u32, default: u32) -> u32 {
-    let saved = || pools.iter().filter(|row| !row.from_catalog);
-    saved()
-        .filter(|row| row.pool.enabled)
-        .map(|row| read(&row.pool))
-        .next()
-        .or_else(|| saved().map(|row| read(&row.pool)).next())
-        .unwrap_or(default)
-}
-
-/// Shared image floor read from the saved pools, else the default.
-pub fn shared_pool_min_short_side(pools: &[PoolRow]) -> u32 {
-    shared_saved_short_side(pools, pool_min_short_side, DEFAULT_MIN_SHORT_SIDE)
-}
-
-/// Shared video floor read from the saved pools, else the default.
-pub fn shared_pool_min_video_short_side(pools: &[PoolRow]) -> u32 {
-    shared_saved_short_side(
-        pools,
-        pool_min_video_short_side,
-        DEFAULT_MIN_VIDEO_SHORT_SIDE,
-    )
-}
-
-/// Writes one pool's image minimum short side.
-pub fn set_pool_min_short_side(pool: &mut CrawlPool, value: u32) {
-    pool.entry.config.insert(
-        "min_short_side".into(),
-        ControlValue::Number(f64::from(value.min(MIN_SHORT_SIDE_MAX))),
-    );
-}
-
-/// Writes one pool's video minimum short side.
-pub fn set_pool_min_video_short_side(pool: &mut CrawlPool, value: u32) {
-    pool.entry.config.insert(
-        "min_video_short_side".into(),
-        ControlValue::Number(f64::from(value.min(MIN_SHORT_SIDE_MAX))),
-    );
-}
-
-/// Copies the shared floors onto every saved pool.
-pub fn apply_shared_short_sides(pools: &mut [PoolRow], floors: ShortSideFloors) {
-    for row in pools.iter_mut().filter(|row| !row.from_catalog) {
-        set_pool_min_short_side(&mut row.pool, floors.image);
-        set_pool_min_video_short_side(&mut row.pool, floors.video);
-    }
-}
-
-/// A new saved pool carries the shared floors when added.
-pub fn pool_with_shared_short_sides(
-    entry: spatial_api::SourceEntry,
-    floors: ShortSideFloors,
-) -> CrawlPool {
-    let mut pool = CrawlPool {
-        entry,
-        enabled: true,
-    };
-    set_pool_min_short_side(&mut pool, floors.image);
-    set_pool_min_video_short_side(&mut pool, floors.video);
-    pool
-}
+pub use spatial_api::DiscoveryFilters;
 
 /// Generates `DiscoveryWorkspace` and its exhaustive `ALL` list from one
 /// declaration so UI gallery registration cannot fall out of sync.
@@ -304,7 +218,7 @@ pub enum ViewportDrag {
 /// Key uniquely identifying the inputs of a `discovery_preview` response (§7.2).
 #[derive(Clone, Debug, PartialEq)]
 pub struct PreviewKey {
-    pub short_sides: ShortSideFloors,
+    pub filters: DiscoveryFilters,
     pub target: Option<TargetRunRef>,
     pub query: String,
     pub pool_ids: Vec<String>,
@@ -1073,11 +987,16 @@ pub struct PoolsUiState {
     pub preview: Option<DiscoveryPreview>,
     pub preview_key: Option<PreviewKey>,
     pub preview_dirty_since: Option<f64>,
+    pub pools_save_in_flight: bool,
     pub pending_start_after_flush: bool,
     pub job: Option<DiscoveryJob>,
     pub cancelling_task_id: Option<String>,
     /// Unscoped newest staged items (up to 24), read-only preview strip.
     /// NEVER merges into Review's listed set (§7.3).
+    /// True while a Pools shared-filter slider is being actively dragged.
+    pub filter_drag_active: bool,
+    /// True once a slider drag changed the shared filters and awaits release to save.
+    pub filter_drag_dirty: bool,
     pub latest_staged: Vec<ReviewItem>,
     pub latest_staged_last_fetch: f64,
     pub latest_staged_last_count: u32,
@@ -1096,9 +1015,12 @@ impl Default for PoolsUiState {
             preview: None,
             preview_key: None,
             preview_dirty_since: None,
+            pools_save_in_flight: false,
             pending_start_after_flush: false,
             job: None,
             cancelling_task_id: None,
+            filter_drag_active: false,
+            filter_drag_dirty: false,
             latest_staged: Vec::new(),
             latest_staged_last_fetch: -10.0,
             latest_staged_last_count: 0,
@@ -1321,20 +1243,20 @@ impl ReviewUiState {
         &self,
         item: &ReviewItem,
         semantic_target: bool,
-        floors: ShortSideFloors,
+        filters: DiscoveryFilters,
     ) -> bool {
-        let floor = floors.floor_for(spatial_api::review_item_is_video(item));
+        let is_video = spatial_api::review_item_is_video(item);
         (self.hide_near_duplicates && Self::is_near_duplicate(item, semantic_target))
-            || (floor > 0 && item.width.min(item.height) < floor)
+            || filters.below_minimum(is_video, item.width, item.height)
     }
 
     /// Returns indices into `self.items` in current display order after filtering.
-    pub fn visible_indices(&self, semantic_target: bool, floors: ShortSideFloors) -> Vec<usize> {
+    pub fn visible_indices(&self, semantic_target: bool, filters: DiscoveryFilters) -> Vec<usize> {
         let mut indices: Vec<usize> = self
             .items
             .iter()
             .enumerate()
-            .filter(|(_, item)| !self.is_hidden(item, semantic_target, floors))
+            .filter(|(_, item)| !self.is_hidden(item, semantic_target, filters))
             .map(|(i, _)| i)
             .collect();
         self.sort_indices(&mut indices, semantic_target);
@@ -1378,7 +1300,7 @@ impl ReviewUiState {
     pub fn counts(
         &self,
         semantic_target: bool,
-        floors: ShortSideFloors,
+        filters: DiscoveryFilters,
     ) -> super::math::ReviewCounts {
         let mut selected = 0usize;
         let mut selected_hidden = 0usize;
@@ -1388,7 +1310,7 @@ impl ReviewUiState {
             if is_sel {
                 selected += 1;
             }
-            if self.is_hidden(item, semantic_target, floors) {
+            if self.is_hidden(item, semantic_target, filters) {
                 if is_sel {
                     selected_hidden += 1;
                 } else {
@@ -1410,9 +1332,9 @@ impl ReviewUiState {
         }
     }
 
-    pub fn select_all_visible(&mut self, semantic_target: bool, floors: ShortSideFloors) {
+    pub fn select_all_visible(&mut self, semantic_target: bool, filters: DiscoveryFilters) {
         self.last_tile_click = None;
-        for idx in self.visible_indices(semantic_target, floors) {
+        for idx in self.visible_indices(semantic_target, filters) {
             self.selected.insert(self.items[idx].digest.clone());
         }
     }
@@ -1426,14 +1348,14 @@ impl ReviewUiState {
         &mut self,
         target_digest: &str,
         semantic_target: bool,
-        floors: ShortSideFloors,
+        filters: DiscoveryFilters,
     ) {
         let Some(anchor) = self.selection_anchor.clone() else {
             self.toggle_select(target_digest);
             self.selection_anchor = Some(target_digest.to_owned());
             return;
         };
-        let vis = self.visible_indices(semantic_target, floors);
+        let vis = self.visible_indices(semantic_target, filters);
         let a = vis.iter().position(|&i| self.items[i].digest == anchor);
         let b = vis
             .iter()
@@ -1775,8 +1697,11 @@ pub enum DiscoveryUiAction {
         force: f64,
     },
     SavePools {
-        revision: u64,
-        pools: Vec<CrawlPool>,
+        /// `None` updates only `filters` without overwriting host pool membership.
+        /// Revision is assigned at dispatch time in `discovery_client` so a queued
+        /// edit never sends a stale revision after an earlier save is acknowledged.
+        pools: Option<Vec<CrawlPool>>,
+        filters: Option<DiscoveryFilters>,
         remove_id: Option<String>,
     },
     RequestPreview {
@@ -1992,6 +1917,8 @@ pub struct DiscoverUiPointer {
     pub ui_click: bool,
     /// The UI node held by the current press across frames.
     pub pressed: Option<Entity>,
+    /// The UI node released on this frame, so sliders consume release-frame motion.
+    pub released: Option<Entity>,
 }
 
 /// Commands that spawn, place, or retire Discover images in the 3D world.
@@ -2018,8 +1945,8 @@ pub struct Panel {
     pub target: TargetUiState,
     pub pools: PoolsUiState,
     pub review: ReviewUiState,
-    /// One shared image/video short-side pair for every saved pool and Review.
-    pub short_sides: ShortSideFloors,
+    /// Authoritative shared Discover quality filters synced with host `pools.json`.
+    pub filters: DiscoveryFilters,
     pub scene_selection: SceneSeedSelection,
     pub compact: bool,
     pub was_open: bool,
@@ -2050,7 +1977,7 @@ impl Default for Panel {
             target: TargetUiState::default(),
             pools: PoolsUiState::default(),
             review: ReviewUiState::default(),
-            short_sides: ShortSideFloors::default(),
+            filters: DiscoveryFilters::default(),
             scene_selection: SceneSeedSelection::default(),
             compact: false,
             was_open: false,
@@ -2071,15 +1998,53 @@ impl Panel {
         !self.offer.crawlers.is_empty()
     }
 
-    /// Changes the one shared short-side pair: writes both floors onto every
-    /// saved pool, drops any preview made with the old floors, and saves the
-    /// pools so the next crawl uses them.
-    pub fn change_shared_short_sides(&mut self, floors: ShortSideFloors, now: f64) {
-        self.short_sides = floors;
-        apply_shared_short_sides(&mut self.pools.pools, floors);
+    /// The shared minimum-quality filters currently active in Pools & Search and Review.
+    pub fn shared_filters(&self) -> DiscoveryFilters {
+        self.filters
+    }
+
+    /// Updates the shared filters locally during an interactive slider drag without
+    /// emitting a host `SavePools` request until drag release.
+    pub fn set_shared_filters_local(&mut self, filters: DiscoveryFilters) {
+        self.filters = filters.sanitized();
+    }
+
+    /// Ends any active filter drag and persists dirty shared filters on the host.
+    pub fn flush_shared_filter_drag(&mut self, now: f64) {
+        self.pools.filter_drag_active = false;
+        if self.pools.filter_drag_dirty {
+            self.pools.filter_drag_dirty = false;
+            self.commit_shared_filters(now);
+        }
+    }
+
+    /// Persists the authoritative shared filters on the host (leaving saved pool
+    /// membership untouched even if an Add Pool save is concurrently in flight)
+    /// and marks the live preview stale.
+    pub fn commit_shared_filters(&mut self, now: f64) {
         self.pools.preview = None;
         self.pools.preview_key = None;
         self.pools.preview_dirty_since = Some(now);
+        let filters = self.filters;
+        self.push_action(DiscoveryUiAction::SavePools {
+            pools: None,
+            filters: Some(filters),
+            remove_id: None,
+        });
+    }
+
+    /// Persists an updated saved-pool list while leaving host-owned shared
+    /// filters untouched.
+    pub fn save_pools_list(&mut self, saved: Vec<CrawlPool>, remove_id: Option<String>) {
+        self.push_action(DiscoveryUiAction::SavePools {
+            pools: Some(saved),
+            filters: None,
+            remove_id,
+        });
+    }
+
+    /// Persists the current non-catalog saved pools on the host.
+    pub fn save_current_pools(&mut self, remove_id: Option<String>) {
         let saved: Vec<CrawlPool> = self
             .pools
             .pools
@@ -2087,25 +2052,13 @@ impl Panel {
             .filter(|row| !row.from_catalog)
             .map(|row| row.pool.clone())
             .collect();
-        if !saved.is_empty() {
-            let revision = self.pools.state_revision;
-            self.push_action(DiscoveryUiAction::SavePools {
-                revision,
-                pools: saved,
-                remove_id: None,
-            });
-        }
+        self.save_pools_list(saved, remove_id);
     }
 
-    /// Existing saved pools keep their stored floors; the shared pair follows
-    /// them. A pool without a stored video floor defaults to 480 px.
-    pub fn sync_shared_short_sides_from_pools(&mut self) {
-        if self.pools.pools.iter().any(|row| !row.from_catalog) {
-            self.short_sides = ShortSideFloors {
-                image: shared_pool_min_short_side(&self.pools.pools),
-                video: shared_pool_min_video_short_side(&self.pools.pools),
-            };
-        }
+    /// Changes the shared filters immediately and persists them on the host.
+    pub fn change_shared_filters(&mut self, filters: DiscoveryFilters, now: f64) {
+        self.set_shared_filters_local(filters);
+        self.commit_shared_filters(now);
     }
 
     pub fn can_target(&self, eligible: bool) -> bool {
@@ -2148,6 +2101,23 @@ impl Panel {
 
     pub fn push_action(&mut self, action: DiscoveryUiAction) {
         self.actions.push_back(action);
+    }
+
+    pub fn has_queued_pools_save(&self) -> bool {
+        self.actions
+            .iter()
+            .any(|action| matches!(action, DiscoveryUiAction::SavePools { .. }))
+    }
+
+    /// Returns the most recent unsent filter update still queued in `self.actions`.
+    pub fn latest_queued_filters(&self) -> Option<DiscoveryFilters> {
+        self.actions.iter().rev().find_map(|action| match action {
+            DiscoveryUiAction::SavePools {
+                filters: Some(filters),
+                ..
+            } => Some(*filters),
+            _ => None,
+        })
     }
 
     pub fn drain_actions(&mut self) -> Vec<DiscoveryUiAction> {
@@ -2272,7 +2242,12 @@ impl Panel {
                 row.pool.enabled = true;
             }
         }
-        self.sync_shared_short_sides_from_pools();
+        if !self.pools.filter_drag_active
+            && !self.pools.filter_drag_dirty
+            && self.latest_queued_filters().is_none()
+        {
+            self.filters = state.filters.sanitized();
+        }
         self.pools.destinations = state.destinations;
         if self.review.destination_id.is_none() {
             self.review.destination_id = self.review.selected_destination(&self.pools.destinations);
@@ -2368,6 +2343,7 @@ impl Panel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use spatial_api::ControlValue;
 
     fn sample_session(
         sampler: &str,
@@ -2591,114 +2567,68 @@ mod tests {
     }
 
     #[test]
-    fn shared_short_sides_follow_existing_pools_and_default_video() {
+    fn shared_filters_sync_from_host_state_without_drifting_across_pools() {
         let mut panel = Panel::default();
-        panel.pools.pools = vec![
-            pool_row("a", true, 1536, None),
-            pool_row("b", true, 1536, None),
-            pool_row("c", false, 2048, Some(1024)),
-        ];
-        panel.sync_shared_short_sides_from_pools();
-        assert_eq!(
-            panel.short_sides,
-            ShortSideFloors {
-                image: 1536,
-                video: 480,
-            }
-        );
-        // Stored floors stay as they were; only the shared pair reads them.
-        assert_eq!(pool_min_short_side(&panel.pools.pools[0].pool), 1536);
-        assert_eq!(pool_min_video_short_side(&panel.pools.pools[0].pool), 480);
-        assert!(!panel.pools.pools[0]
-            .pool
-            .entry
-            .config
-            .contains_key("min_video_short_side"));
-
-        // With no saved pools, the current pair is kept, not overwritten by
-        // catalog-derived rows.
-        let mut empty = Panel {
-            short_sides: ShortSideFloors {
-                image: 2048,
-                video: 768,
-            },
-            ..Default::default()
+        let host_filters = DiscoveryFilters {
+            image_short_side: 1536,
+            video_short_side: 1080,
+            min_megapixels: 1.004,
         };
-        let mut catalog = pool_row("cat", true, 512, Some(256));
-        catalog.from_catalog = true;
-        empty.pools.pools = vec![catalog];
-        empty.sync_shared_short_sides_from_pools();
-        assert_eq!(
-            empty.short_sides,
-            ShortSideFloors {
-                image: 2048,
-                video: 768,
-            }
+        panel.apply_discovery_state(
+            DiscoveryState {
+                revision: 4,
+                pools: vec![
+                    pool_row("a", false, 512, Some(240)),
+                    pool_row("b", true, 4096, Some(2160)),
+                ],
+                filters: host_filters,
+                destinations: vec![],
+                jobs: vec![],
+                held: None,
+            },
+            1.0,
         );
+        assert_eq!(panel.shared_filters(), host_filters);
+        // Preserves sub-0.01 MP precision without rounding.
+        assert!((panel.filters.min_megapixels - 1.004).abs() < 1e-12);
     }
 
     #[test]
-    fn shared_short_side_changes_write_every_saved_pool_and_new_pools() {
+    fn shared_short_side_changes_persist_host_filters_even_without_saved_pools() {
         let mut panel = Panel::default();
-        panel.pools.pools = vec![
-            pool_row("a", true, 1536, None),
-            pool_row("b", false, 1536, Some(512)),
-        ];
-        let mut catalog = pool_row("cat", true, 4096, Some(4096));
-        catalog.from_catalog = true;
-        panel.pools.pools.push(catalog);
-        panel.pools.preview_dirty_since = None;
-        panel.pools.state_revision = 7;
-        let floors = ShortSideFloors {
-            image: 2048,
-            video: 1024,
+        panel.pools.state_revision = 3;
+        let filters = DiscoveryFilters {
+            image_short_side: 2048,
+            video_short_side: 1080,
+            min_megapixels: 4.0,
         };
-        panel.change_shared_short_sides(floors, 3.5);
-
-        assert_eq!(panel.short_sides, floors);
-        for row in &panel.pools.pools[..2] {
-            assert_eq!(pool_min_short_side(&row.pool), 2048);
-            assert_eq!(pool_min_video_short_side(&row.pool), 1024);
-        }
-        // Catalog-derived rows are not saved pools.
-        assert_eq!(pool_min_short_side(&panel.pools.pools[2].pool), 4096);
-        assert_eq!(panel.pools.preview_dirty_since, Some(3.5));
+        panel.change_shared_filters(filters, 3.5);
+        assert_eq!(panel.shared_filters(), filters);
         match panel.actions.back() {
             Some(DiscoveryUiAction::SavePools {
-                revision,
                 pools,
+                filters: saved_filters,
                 remove_id,
             }) => {
-                assert_eq!((*revision, remove_id.as_deref()), (7, None));
-                assert_eq!(pools.len(), 2);
-                assert!(pools.iter().all(|pool| {
-                    pool.entry.config["min_short_side"].as_number() == Some(2048.)
-                        && pool.entry.config["min_video_short_side"].as_number() == Some(1024.)
-                }));
+                assert_eq!(remove_id.as_deref(), None);
+                assert!(
+                    pools.is_none(),
+                    "filter-only saves must leave pool membership untouched"
+                );
+                assert_eq!(*saved_filters, Some(filters));
             }
             other => panic!("expected SavePools, got {other:?}"),
         }
-
-        let added = pool_with_shared_short_sides(
-            spatial_api::SourceEntry {
-                plugin_id: "builtin:url-catalog".into(),
-                entry_id: "new".into(),
-                config: spatial_api::ControlValues::new(),
-            },
-            panel.short_sides,
-        );
-        assert_eq!(pool_min_short_side(&added), 2048);
-        assert_eq!(pool_min_video_short_side(&added), 1024);
     }
 
     #[test]
     fn review_filters_each_media_type_by_the_shared_floor() {
-        let floors = ShortSideFloors {
-            image: 1536,
-            video: 480,
-        };
         let mut panel = Panel {
-            short_sides: floors,
+            filters: DiscoveryFilters {
+                image_short_side: 1536,
+                video_short_side: 480,
+                min_megapixels: 1.5,
+            },
             ..Default::default()
         };
         panel.review.items = vec![
@@ -2707,25 +2637,27 @@ mod tests {
             review_item(1280, 720, true),
             review_item(640, 360, true),
             review_item(640, 480, true),
+            review_item(1100, 1100, false),
         ];
-        let mut shown = panel.review.visible_indices(false, panel.short_sides);
+        let mut shown = panel.review.visible_indices(false, panel.shared_filters());
         shown.sort_unstable();
         assert_eq!(shown, vec![0, 2, 4]);
-        let counts = panel.review.counts(false, panel.short_sides);
-        assert_eq!((counts.total, counts.discard_hidden), (5, 2));
+        let counts = panel.review.counts(false, panel.shared_filters());
+        assert_eq!((counts.total, counts.discard_hidden), (6, 3));
 
-        // Editing the one shared pair changes what Review shows without a
-        // separate Review copy to keep in sync.
-        panel.change_shared_short_sides(
-            ShortSideFloors {
-                image: 1024,
-                video: 608,
+        // Lowering image short side to 1024 and min_megapixels to 1.0 reveals 1100x1100 (1.21 MP),
+        // while raising video resolution to 720p hides 640x480.
+        panel.change_shared_filters(
+            DiscoveryFilters {
+                image_short_side: 1024,
+                video_short_side: 720,
+                min_megapixels: 1.0,
             },
             1.0,
         );
-        let mut shown = panel.review.visible_indices(false, panel.short_sides);
+        let mut shown = panel.review.visible_indices(false, panel.shared_filters());
         shown.sort_unstable();
-        assert_eq!(shown, vec![0, 2]);
+        assert_eq!(shown, vec![0, 2, 5]);
     }
 
     #[test]

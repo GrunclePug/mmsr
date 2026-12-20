@@ -1,6 +1,7 @@
 //! Capability-negotiated discovery and host-owned review.
 use crate::{
-    encode_path_segment, ControlValues, SourceEntry, SourceSchema, SpatialApiClient, READ_TIMEOUT,
+    encode_path_segment, ControlValue, ControlValues, SourceEntry, SourceSchema, SpatialApiClient,
+    READ_TIMEOUT,
 };
 use serde::{Deserialize, Serialize};
 
@@ -385,6 +386,8 @@ pub struct HeldDiscard {
 pub struct DiscoveryState {
     pub revision: u64,
     pub pools: Vec<PoolRow>,
+    #[serde(default)]
+    pub filters: DiscoveryFilters,
     pub destinations: Vec<String>,
     pub jobs: Vec<DiscoveryJob>,
     #[serde(default)]
@@ -395,9 +398,16 @@ pub struct SavePools {
     /// Explicit removal also applies to a currently unavailable provider.
     #[serde(default)]
     pub remove_id: Option<String>,
+    /// Authoritative shared Discover quality filters. When omitted by legacy callers,
+    /// the host preserves its stored filters (or migrates once from legacy pool configs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filters: Option<DiscoveryFilters>,
     pub session_id: String,
     pub revision: u64,
-    pub pools: Vec<CrawlPool>,
+    /// Updated saved pool list. When omitted (`None`), pool membership is left
+    /// untouched so shared-filter updates never overwrite concurrent pool edits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pools: Option<Vec<CrawlPool>>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ValidatePool {
@@ -405,17 +415,326 @@ pub struct ValidatePool {
     pub plugin_id: String,
     pub config: ControlValues,
 }
-/// Default image crawl floor when a pool has no stored minimum short side.
+/// Default image crawl floor when no stored minimum short side exists.
 pub const DEFAULT_MIN_SHORT_SIDE: u32 = 1024;
-/// Default video crawl floor when a pool has no stored minimum video short side.
+/// Default video crawl floor when no stored minimum video short side exists.
 pub const DEFAULT_MIN_VIDEO_SHORT_SIDE: u32 = 480;
-/// Step used by the shared and Review minimum-short-side controls.
-pub const MIN_SHORT_SIDE_STEP: u32 = 128;
-/// Upper bound matching the crawler schema.
+/// Default minimum image megapixels when no stored value exists.
+pub const DEFAULT_MIN_MEGAPIXELS: f64 = 1.5;
+/// Upper bound matching the crawler schema (covers video up to 16K and legacy configs).
 pub const MIN_SHORT_SIDE_MAX: u32 = 16_384;
+/// Upper bound for minimum image megapixels (matches host 50 MP image decode limit).
+pub const MIN_MEGAPIXELS_MAX: f64 = 50.0;
 
-/// The one shared short-side pair for every saved pool and Review: images and
-/// videos have their own floors, both written into every saved pool.
+/// Draggable slider stops for minimum image short side (px), starting with 0 (Off).
+/// Capped at 6144 px so every stop is reachable under the host's 50 MP image staging limit.
+pub const IMAGE_SHORT_SIDE_STOPS: &[u32] = &[
+    0, 128, 256, 384, 512, 640, 768, 896, 1024, 1280, 1536, 1792, 2048, 2560, 3072, 4096, 5120,
+    6144,
+];
+
+/// Draggable slider stops for minimum video resolution (common p / K increments up to 16K).
+pub const VIDEO_RESOLUTION_STOPS: &[u32] =
+    &[0, 144, 240, 360, 480, 720, 1080, 1440, 2160, 4320, 8640];
+
+/// Draggable slider stops for minimum image megapixels, starting with 0 (Off).
+pub const MIN_MEGAPIXELS_STOPS: &[f64] = &[
+    0.0, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0, 16.0,
+    20.0, 25.0, 32.0, 40.0, 50.0,
+];
+
+/// Maps a `0.0..=1.0` slider fraction onto the nearest stop index in a table of length `len`.
+fn stop_index_from_fraction(len: usize, fraction: f32) -> usize {
+    if len <= 1 || !fraction.is_finite() {
+        return 0;
+    }
+    let last = (len - 1) as f32;
+    (fraction.clamp(0.0, 1.0) * last).round() as usize
+}
+
+/// Piecewise-linear `0.0..=1.0` slider position for `value` within monotonically ascending `stops`.
+fn fraction_in_slice<T: Copy>(stops: &[T], value: f64, as_f64: impl Fn(T) -> f64) -> f32 {
+    if stops.len() <= 1 || !value.is_finite() || value <= as_f64(stops[0]) {
+        return 0.0;
+    }
+    let last = stops.len() - 1;
+    if value >= as_f64(stops[last]) {
+        return 1.0;
+    }
+    for (idx, pair) in stops.windows(2).enumerate() {
+        let (lo, hi) = (as_f64(pair[0]), as_f64(pair[1]));
+        if value <= hi {
+            let t = if hi > lo {
+                (value - lo) / (hi - lo)
+            } else {
+                0.0
+            };
+            return ((idx as f64 + t) / last as f64) as f32;
+        }
+    }
+    1.0
+}
+
+/// Selects a `u32` stop from `stops` for a `0.0..=1.0` slider fraction.
+pub fn stop_u32_from_fraction(stops: &[u32], fraction: f32) -> u32 {
+    stops
+        .get(stop_index_from_fraction(stops.len(), fraction))
+        .copied()
+        .unwrap_or(0)
+}
+
+/// Maps a `u32` value onto its `0.0..=1.0` position along `stops`.
+pub fn fraction_for_u32_stops(stops: &[u32], value: u32) -> f32 {
+    fraction_in_slice(stops, f64::from(value), f64::from)
+}
+
+/// Selects an `f64` stop from `stops` for a `0.0..=1.0` slider fraction.
+pub fn stop_f64_from_fraction(stops: &[f64], fraction: f32) -> f64 {
+    stops
+        .get(stop_index_from_fraction(stops.len(), fraction))
+        .copied()
+        .unwrap_or(0.0)
+}
+
+/// Maps an `f64` value onto its `0.0..=1.0` position along `stops`.
+pub fn fraction_for_f64_stops(stops: &[f64], value: f64) -> f32 {
+    fraction_in_slice(stops, value, |stop| stop)
+}
+
+/// Inline readout for minimum image short side (`Off` or `1024 px`).
+pub fn format_image_short_side(px: u32) -> String {
+    if px == 0 {
+        "Off".into()
+    } else {
+        format!("{px} px")
+    }
+}
+
+/// Inline readout for minimum video resolution (`Off`, `144p`..`1440p`, `4K`, `8K`, `16K`).
+pub fn format_video_resolution(short_side: u32) -> String {
+    match short_side {
+        0 => "Off".into(),
+        2160 => "4K".into(),
+        4320 => "8K".into(),
+        8640 => "16K".into(),
+        n => format!("{n}p"),
+    }
+}
+
+/// Inline readout for minimum image megapixels (`Off`, `0.25 MP`, `1.5 MP`, `2 MP`).
+pub fn format_megapixels(mp: f64) -> String {
+    if !mp.is_finite() || mp <= 0.0 {
+        return "Off".into();
+    }
+    if mp < 0.01 {
+        return "<0.01 MP".into();
+    }
+    let rounded = (mp * 100.0).round() / 100.0;
+    let mut text = format!("{rounded:.2}");
+    while text.contains('.') && text.ends_with('0') {
+        text.pop();
+    }
+    if text.ends_with('.') {
+        text.pop();
+    }
+    format!("{text} MP")
+}
+
+fn default_min_short_side() -> u32 {
+    DEFAULT_MIN_SHORT_SIDE
+}
+
+fn default_min_video_short_side() -> u32 {
+    DEFAULT_MIN_VIDEO_SHORT_SIDE
+}
+
+fn default_min_megapixels() -> f64 {
+    DEFAULT_MIN_MEGAPIXELS
+}
+
+/// Authoritative shared minimum-quality filters for Discover searches,
+/// crawler runs, host staging, and Review visibility.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DiscoveryFilters {
+    #[serde(default = "default_min_short_side")]
+    pub image_short_side: u32,
+    #[serde(default = "default_min_video_short_side")]
+    pub video_short_side: u32,
+    #[serde(default = "default_min_megapixels")]
+    pub min_megapixels: f64,
+}
+
+impl Default for DiscoveryFilters {
+    fn default() -> Self {
+        Self {
+            image_short_side: DEFAULT_MIN_SHORT_SIDE,
+            video_short_side: DEFAULT_MIN_VIDEO_SHORT_SIDE,
+            min_megapixels: DEFAULT_MIN_MEGAPIXELS,
+        }
+    }
+}
+
+impl DiscoveryFilters {
+    pub fn short_sides(self) -> ShortSideFloors {
+        ShortSideFloors {
+            image: self.image_short_side,
+            video: self.video_short_side,
+        }
+    }
+
+    pub fn from_parts(short_sides: ShortSideFloors, min_megapixels: f64) -> Self {
+        Self {
+            image_short_side: short_sides.image,
+            video_short_side: short_sides.video,
+            min_megapixels,
+        }
+        .sanitized()
+    }
+
+    /// Clamps finite fields to supported ranges and turns negative/non-finite
+    /// megapixels into `0.0` (Off) without rounding away sub-0.01 MP precision.
+    pub fn sanitized(self) -> Self {
+        Self {
+            image_short_side: self.image_short_side.min(MIN_SHORT_SIDE_MAX),
+            video_short_side: self.video_short_side.min(MIN_SHORT_SIDE_MAX),
+            min_megapixels: if self.min_megapixels.is_finite() && self.min_megapixels > 0.0 {
+                self.min_megapixels.min(MIN_MEGAPIXELS_MAX)
+            } else {
+                0.0
+            },
+        }
+    }
+
+    /// Validates explicit filter values coming from an API caller.
+    pub fn validate(self) -> Result<Self, &'static str> {
+        if self.image_short_side > MIN_SHORT_SIDE_MAX || self.video_short_side > MIN_SHORT_SIDE_MAX
+        {
+            return Err("Invalid minimum short side");
+        }
+        if !self.min_megapixels.is_finite()
+            || !(0.0..=MIN_MEGAPIXELS_MAX).contains(&self.min_megapixels)
+        {
+            return Err("Invalid minimum image megapixels");
+        }
+        Ok(self)
+    }
+
+    /// Validates and normalizes the filter keys inside a crawler config map
+    /// (`min_short_side`, `min_video_short_side`, `min_megapixels`) using the
+    /// single canonical defaults and bounds.
+    pub fn validate_and_normalize_config(config: &mut ControlValues) -> Result<Self, &'static str> {
+        let mut read = |key: &str, default: f64, max: f64| -> Result<f64, &'static str> {
+            let value = match config.get(key) {
+                None => default,
+                Some(raw) => raw
+                    .as_number()
+                    .filter(|n| n.is_finite() && *n >= 0.0 && *n <= max)
+                    .ok_or("Invalid numeric field")?,
+            };
+            config.insert(key.into(), ControlValue::Number(value));
+            Ok(value)
+        };
+        let image_short_side = read(
+            "min_short_side",
+            f64::from(DEFAULT_MIN_SHORT_SIDE),
+            f64::from(MIN_SHORT_SIDE_MAX),
+        )?
+        .round() as u32;
+        let video_short_side = read(
+            "min_video_short_side",
+            f64::from(DEFAULT_MIN_VIDEO_SHORT_SIDE),
+            f64::from(MIN_SHORT_SIDE_MAX),
+        )?
+        .round() as u32;
+        let min_megapixels = read("min_megapixels", DEFAULT_MIN_MEGAPIXELS, MIN_MEGAPIXELS_MAX)?;
+        Self {
+            image_short_side,
+            video_short_side,
+            min_megapixels,
+        }
+        .validate()
+    }
+
+    /// Decodes filter fields from a pool's config map using the single canonical
+    /// defaults and bounds, preserving exact floating-point megapixel precision.
+    pub fn from_config(config: &ControlValues) -> Self {
+        let read_side = |key: &str, default: u32| -> u32 {
+            config
+                .get(key)
+                .and_then(ControlValue::as_number)
+                .filter(|value| value.is_finite() && *value >= 0.0)
+                .map(|value| value.round() as u32)
+                .unwrap_or(default)
+                .min(MIN_SHORT_SIDE_MAX)
+        };
+        let min_megapixels = config
+            .get("min_megapixels")
+            .and_then(ControlValue::as_number)
+            .filter(|value| value.is_finite() && *value >= 0.0)
+            .map(|value| value.min(MIN_MEGAPIXELS_MAX))
+            .unwrap_or(DEFAULT_MIN_MEGAPIXELS);
+        Self {
+            image_short_side: read_side("min_short_side", DEFAULT_MIN_SHORT_SIDE),
+            video_short_side: read_side("min_video_short_side", DEFAULT_MIN_VIDEO_SHORT_SIDE),
+            min_megapixels,
+        }
+    }
+
+    /// One-time migration from legacy `pools.json` files that stored per-pool filter
+    /// values without a top-level `filters` record.
+    pub fn from_legacy_pools(pools: &[CrawlPool]) -> Self {
+        pools
+            .iter()
+            .find(|pool| pool.enabled)
+            .or_else(|| pools.first())
+            .map(|pool| Self::from_config(&pool.entry.config))
+            .unwrap_or_default()
+    }
+
+    /// Projects these shared filters into a crawler config map for provider validation
+    /// and early rejection during enumeration.
+    pub fn apply_to_config(self, config: &mut ControlValues) {
+        let clean = self.sanitized();
+        config.insert(
+            "min_short_side".into(),
+            ControlValue::Number(f64::from(clean.image_short_side)),
+        );
+        config.insert(
+            "min_video_short_side".into(),
+            ControlValue::Number(f64::from(clean.video_short_side)),
+        );
+        config.insert(
+            "min_megapixels".into(),
+            ControlValue::Number(clean.min_megapixels),
+        );
+    }
+
+    /// Returns `true` when an image or video with `width × height` falls below
+    /// these filters. Used identically by crawler early rejection, host staging,
+    /// and Review grid/empty-state filtering.
+    pub fn below_minimum(self, is_video: bool, width: u32, height: u32) -> bool {
+        if width == 0 || height == 0 {
+            return false;
+        }
+        let short_side_floor = if is_video {
+            self.video_short_side
+        } else {
+            self.image_short_side
+        };
+        if short_side_floor > 0 && width.min(height) < short_side_floor {
+            return true;
+        }
+        if !is_video && self.min_megapixels.is_finite() && self.min_megapixels > 0.0 {
+            let pixels = f64::from(width) * f64::from(height);
+            if pixels < self.min_megapixels * 1e6 {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// The one shared short-side pair for images and videos.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShortSideFloors {
     pub image: u32,
@@ -440,26 +759,6 @@ impl ShortSideFloors {
             self.image
         }
     }
-
-    /// One stepper press on the image or video floor.
-    pub fn with_step(&self, video: bool, delta: i32) -> Self {
-        let mut next = *self;
-        let stepped = |current: u32| {
-            if delta < 0 {
-                current.saturating_sub(MIN_SHORT_SIDE_STEP)
-            } else {
-                current
-                    .saturating_add(MIN_SHORT_SIDE_STEP)
-                    .min(MIN_SHORT_SIDE_MAX)
-            }
-        };
-        if video {
-            next.video = stepped(self.video);
-        } else {
-            next.image = stepped(self.image);
-        }
-        next
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -467,6 +766,9 @@ pub struct DiscoveryRun {
     /// Override the pool defaults for this run, including read-only catalog sources.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub short_sides: Option<ShortSideFloors>,
+    /// Override the minimum image megapixels for this run, including read-only catalog sources.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_megapixels: Option<f64>,
     pub session_id: String,
     pub pool_ids: Vec<String>,
     pub query: String,
@@ -706,6 +1008,97 @@ fn discovery_distinguishes_stills_and_video_containers() {
         discovery_video_format(b"\x1a\x45\xdf\xa3\x42\x82\x84webm"),
         Some("webm")
     );
+}
+
+#[test]
+fn discovery_filter_formatters_render_inline_units() {
+    assert_eq!(format_image_short_side(0), "Off");
+    assert_eq!(format_image_short_side(1024), "1024 px");
+    assert_eq!(format_image_short_side(4096), "4096 px");
+
+    assert_eq!(format_video_resolution(0), "Off");
+    assert_eq!(format_video_resolution(144), "144p");
+    assert_eq!(format_video_resolution(240), "240p");
+    assert_eq!(format_video_resolution(360), "360p");
+    assert_eq!(format_video_resolution(480), "480p");
+    assert_eq!(format_video_resolution(720), "720p");
+    assert_eq!(format_video_resolution(1080), "1080p");
+    assert_eq!(format_video_resolution(1440), "1440p");
+    assert_eq!(format_video_resolution(2160), "4K");
+    assert_eq!(format_video_resolution(4320), "8K");
+    assert_eq!(format_video_resolution(8640), "16K");
+
+    assert_eq!(format_megapixels(0.0), "Off");
+    assert_eq!(format_megapixels(-1.0), "Off");
+    assert_eq!(format_megapixels(f64::NAN), "Off");
+    assert_eq!(format_megapixels(0.004), "<0.01 MP");
+    assert_eq!(format_megapixels(0.25), "0.25 MP");
+    assert_eq!(format_megapixels(1.5), "1.5 MP");
+    assert_eq!(format_megapixels(2.0), "2 MP");
+    assert_eq!(format_megapixels(50.0), "50 MP");
+}
+
+#[test]
+fn discovery_filters_preserve_precision_and_evaluate_shared_predicate() {
+    let mut cfg = ControlValues::new();
+    cfg.insert("min_short_side".into(), ControlValue::Number(0.0));
+    cfg.insert("min_video_short_side".into(), ControlValue::Number(2160.0));
+    cfg.insert("min_megapixels".into(), ControlValue::Number(1.004));
+    let filters = DiscoveryFilters::from_config(&cfg);
+    assert_eq!(filters.image_short_side, 0);
+    assert_eq!(filters.video_short_side, 2160);
+    assert!((filters.min_megapixels - 1.004).abs() < 1e-12);
+    // Exact 1.004 MP predicate matches across viewer, host, and plugin.
+    assert!(filters.below_minimum(false, 1000, 1002));
+    assert!(!filters.below_minimum(false, 1000, 1005));
+    // Video uses video_short_side only (not image megapixels).
+    assert!(filters.below_minimum(true, 1920, 1080));
+    assert!(!filters.below_minimum(true, 3840, 2160));
+    // Every image short-side stop fits within the 50 MP image staging ceiling.
+    let max_image_stop = u64::from(*IMAGE_SHORT_SIDE_STOPS.last().unwrap());
+    assert!(max_image_stop * max_image_stop <= 50_000_000);
+}
+
+#[test]
+fn discovery_filter_slider_stops_round_trip_and_interpolate() {
+    for &stop in IMAGE_SHORT_SIDE_STOPS {
+        let fraction = fraction_for_u32_stops(IMAGE_SHORT_SIDE_STOPS, stop);
+        assert_eq!(
+            stop_u32_from_fraction(IMAGE_SHORT_SIDE_STOPS, fraction),
+            stop
+        );
+    }
+    for &stop in VIDEO_RESOLUTION_STOPS {
+        let fraction = fraction_for_u32_stops(VIDEO_RESOLUTION_STOPS, stop);
+        assert_eq!(
+            stop_u32_from_fraction(VIDEO_RESOLUTION_STOPS, fraction),
+            stop
+        );
+    }
+    for &stop in MIN_MEGAPIXELS_STOPS {
+        let fraction = fraction_for_f64_stops(MIN_MEGAPIXELS_STOPS, stop);
+        assert_eq!(stop_f64_from_fraction(MIN_MEGAPIXELS_STOPS, fraction), stop);
+    }
+
+    assert_eq!(VIDEO_RESOLUTION_STOPS.first(), Some(&0));
+    assert_eq!(VIDEO_RESOLUTION_STOPS.last(), Some(&8640));
+    assert_eq!(
+        format_video_resolution(*VIDEO_RESOLUTION_STOPS.last().unwrap()),
+        "16K"
+    );
+
+    // Non-stop values interpolate monotonically between neighboring stops.
+    let f_720 = fraction_for_u32_stops(VIDEO_RESOLUTION_STOPS, 720);
+    let f_900 = fraction_for_u32_stops(VIDEO_RESOLUTION_STOPS, 900);
+    let f_1080 = fraction_for_u32_stops(VIDEO_RESOLUTION_STOPS, 1080);
+    assert!(f_720 < f_900 && f_900 < f_1080);
+
+    // Out-of-range and non-finite inputs clamp cleanly.
+    assert_eq!(stop_u32_from_fraction(VIDEO_RESOLUTION_STOPS, -0.5), 0);
+    assert_eq!(stop_u32_from_fraction(VIDEO_RESOLUTION_STOPS, 2.0), 8640);
+    assert_eq!(stop_f64_from_fraction(MIN_MEGAPIXELS_STOPS, f32::NAN), 0.0);
+    assert_eq!(fraction_for_f64_stops(MIN_MEGAPIXELS_STOPS, f64::NAN), 0.0);
+    assert_eq!(fraction_for_f64_stops(MIN_MEGAPIXELS_STOPS, 100.0), 1.0);
 }
 
 pub fn sniff_image_extension(bytes: &[u8], content_type: Option<&str>) -> &'static str {

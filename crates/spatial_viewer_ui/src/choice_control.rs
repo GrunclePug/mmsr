@@ -1929,6 +1929,8 @@ mod tests {
         ConfigField {
             id: "pick".to_owned(),
             label: "Pick".to_owned(),
+            detail: String::new(),
+            placeholder: None,
             kind: FieldKind::Choice(options(count)),
             disabled: false,
             submit_on_enter: false,

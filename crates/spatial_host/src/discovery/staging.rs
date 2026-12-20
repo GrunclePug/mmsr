@@ -3,6 +3,10 @@ use image::{codecs::jpeg::JpegEncoder, imageops::FilterType, ImageFormat, ImageR
 use std::{io::Cursor, sync::Condvar};
 const MEMORY: u64 = 256 << 20;
 const MAX_PIXELS: u64 = 50_000_000;
+/// Videos are probed with ffprobe and posterized to <= 512x512 in a bounded
+/// single-threaded ffmpeg subprocess rather than decoded full-frame into host
+/// RAM, so admit up to 16K video resolutions (DCI 16K 16384x9216 = 151 MP).
+const MAX_VIDEO_PIXELS: u64 = 16_384 * 9_216;
 static DECODE: DecodeGate = DecodeGate(Mutex::new(0), Condvar::new());
 struct DecodeGate(Mutex<u64>, Condvar);
 struct Reservation<'a> {
@@ -217,6 +221,16 @@ fn bounded_video_poster(
     encode_thumbnail(decoded, MAX_THUMBNAIL_SIDE)
 }
 
+fn check_video_pixels(width: u32, height: u32) -> Result<()> {
+    let pixels = u64::from(width)
+        .checked_mul(u64::from(height))
+        .context("Video pixel overflow")?;
+    ensure!(
+        (1..=MAX_VIDEO_PIXELS).contains(&pixels),
+        "Video exceeds 16K resolution limit"
+    );
+    Ok(())
+}
 fn verify(bytes: &[u8], cancel: impl Fn() -> bool) -> Result<Verified> {
     let Some(format) = spatial_api::discovery_video_format(bytes) else {
         return verify_image_inner(bytes, cancel, true, true);
@@ -240,8 +254,7 @@ fn verify(bytes: &[u8], cancel: impl Fn() -> bool) -> Result<Verified> {
     };
     let width = dimension("std.width")?;
     let height = dimension("std.height")?;
-    let pixels = u64::from(width) * u64::from(height);
-    ensure!((1..=MAX_PIXELS).contains(&pixels), "Video exceeds 50 MP");
+    check_video_pixels(width, height)?;
     ensure!(!cancel(), "Cancelled");
     let thumb = bounded_video_poster(&path, dir.path(), &cancel)?;
     let decoded = image::load_from_memory(&thumb)?;
@@ -2353,5 +2366,54 @@ pub(super) mod tests {
         fs::write(orphan.join("lost"), b"data").unwrap();
         sweep_transfers(tmp.path()).unwrap();
         assert!(!orphan.exists());
+    }
+    #[test]
+    fn discovery_video_staging_admits_16k_and_rejects_oversize() {
+        check_video_pixels(3840, 2160).unwrap();
+        check_video_pixels(7680, 4320).unwrap();
+        check_video_pixels(8640, 8640).unwrap();
+        check_video_pixels(15_360, 8640).unwrap();
+        check_video_pixels(16_384, 8640).unwrap();
+        assert!(check_video_pixels(0, 8640).is_err());
+        assert!(check_video_pixels(20_000, 10_000).is_err());
+
+        // Exercise real ffprobe + poster verification on a tiny synthetic 16K clip
+        // when ffmpeg/ffprobe are available on the machine.
+        let dir = tempfile::tempdir().unwrap();
+        let clip = dir.path().join("16k.mkv");
+        let generated = std::process::Command::new("ffmpeg")
+            .args([
+                "-nostdin",
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=black:s=15360x8640:r=1:d=1",
+                "-frames:v",
+                "1",
+                "-c:v",
+                "libvpx-vp9",
+                "-lossless",
+                "0",
+                "-crf",
+                "63",
+                "-b:v",
+                "0",
+                "-cpu-used",
+                "8",
+                "-threads",
+                "1",
+            ])
+            .arg(&clip)
+            .status()
+            .is_ok_and(|s| s.success());
+        if generated {
+            let bytes = fs::read(&clip).unwrap();
+            let (w, h, fmt, thumb, _) = verify(&bytes, || false).expect("16K video verifies");
+            assert_eq!((w, h, fmt), (15_360, 8640, "mkv"));
+            assert!(!thumb.is_empty());
+        }
     }
 }

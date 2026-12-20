@@ -1063,8 +1063,8 @@ mod discover_layout_tests {
     use crate::discovery_panel::pools::{
         PoolsAddDrawer, PoolsAddToggleButton, PoolsFooterAgainButton, PoolsFooterPrimaryButton,
         PoolsFooterPrimaryLabel, PoolsFooterRankRow, PoolsFooterSummary, PoolsRightCol,
-        PoolsSharedShortSideStep, PoolsSharedShortSideTrack, PoolsSharedShortSideValue,
-        PoolsTrayRoot,
+        PoolsSharedFilterKind, PoolsSharedFilterSlider, PoolsSharedFilterValue,
+        PoolsSharedFiltersTrack, PoolsTrayRoot,
     };
     use crate::discovery_panel::preview::{
         PreviewCompactScoreRow, PreviewOpenAppButton, PreviewOverlayRoot, PreviewRail,
@@ -1072,11 +1072,9 @@ mod discover_layout_tests {
     };
     use crate::discovery_panel::review::{
         ReviewFooterDiscardAllButton, ReviewFooterDiscardText, ReviewFooterHintText,
-        ReviewFooterPrimaryButton, ReviewFooterSelectedText, ReviewShortSideStep,
-        ReviewShortSideTrack, ReviewShortSideValue, ReviewSizeSlider, ReviewSortTrack,
-        ReviewTileLine2Row, ReviewTileSlot,
+        ReviewFooterPrimaryButton, ReviewFooterSelectedText, ReviewSizeLabel, ReviewSizeSlider,
+        ReviewSortTrack, ReviewTileLine2Row, ReviewTileSlot, ReviewWorkspaceRoot,
     };
-    use crate::discovery_panel::state::ShortSideFloors;
     use crate::discovery_panel::target::{
         TargetControlsColumn, TargetNoSeedView, TargetPoleOverlayButton, TargetStatusChip,
         TargetTagOverlay, TargetViewportContainer, TargetViewportOverlayLayout,
@@ -2317,7 +2315,7 @@ mod discover_layout_tests {
                 pools: Vec::new(),
             });
             p.pools.preview_key = Some(crate::discovery_panel::PreviewKey {
-                short_sides: p.short_sides,
+                filters: p.filters,
                 target: None,
                 query: String::new(),
                 pool_ids: vec!["a".into()],
@@ -2628,6 +2626,7 @@ mod discover_layout_tests {
             spatial_api::DiscoveryState {
                 revision: 1,
                 pools: vec![sample_pool("catalog:1", true, false, false)],
+                filters: spatial_api::DiscoveryFilters::default(),
                 destinations: Vec::new(),
                 jobs: Vec::new(),
                 held: None,
@@ -3838,18 +3837,35 @@ mod discover_layout_tests {
             "plugin_id": "builtin:url-catalog",
             "alias": "url-catalog",
             "label": "Web URL",
-            "description": "Images and videos from a web page.",
+            "description": "Crawl public pages anonymously using gallery-dl, yt-dlp, direct HTML, or a custom command.",
             "widgets": [
-                {"kind": "text", "id": "url", "label": "URL", "value": ""},
+                {
+                    "kind": "text",
+                    "id": "url",
+                    "label": "URL",
+                    "placeholder": "https://example.com/gallery/*",
+                    "value": ""
+                },
                 {
                     "kind": "select",
                     "id": "crawler",
                     "label": "Crawler",
-                    "value": "auto",
-                    "options": [{
-                        "value": "auto",
-                        "label": "Images and videos"
-                    }]
+                    "value": "all",
+                    "options": [
+                        {"value": "all", "label": "All"},
+                        {"value": "gallery-dl", "label": "gallery-dl"},
+                        {"value": "yt-dlp", "label": "yt-dlp"},
+                        {"value": "html", "label": "Direct HTML"},
+                        {"value": "custom", "label": "Custom"}
+                    ]
+                },
+                {
+                    "kind": "text",
+                    "id": "custom_crawler",
+                    "label": "Custom crawler",
+                    "detail": "Prints one media URL per line. Use {url} for the page URL, or it is appended.",
+                    "placeholder": "e.g. gallery-dl -G {url}",
+                    "value": ""
                 },
                 {
                     "kind": "slider",
@@ -3859,18 +3875,10 @@ mod discover_layout_tests {
                     "minimum": 0.0,
                     "maximum": 10000.0,
                     "step": 1.0
-                },
-                {
-                    "kind": "slider",
-                    "id": "min_megapixels",
-                    "label": "Minimum image megapixels",
-                    "value": 1.5,
-                    "minimum": 0.0,
-                    "maximum": 50.0,
-                    "step": 0.25
                 }
             ],
             "visible_when": {
+                "custom_crawler": {"op": "equals", "field": "crawler", "value": "custom"},
                 "page_start": {"op": "contains", "field": "url", "value": "*"}
             },
             "uses_browser_cookies": false
@@ -3935,9 +3943,10 @@ mod discover_layout_tests {
             panel.offer = sample_offer(false);
             panel.workspace = crate::discovery_panel::DiscoveryWorkspace::Pools;
             panel.pools.pools.clear();
-            panel.short_sides = ShortSideFloors {
-                image: 1536,
-                video: 768,
+            panel.filters = spatial_api::DiscoveryFilters {
+                image_short_side: 1536,
+                video_short_side: 720,
+                min_megapixels: 2.5,
             };
         }
         {
@@ -3975,8 +3984,8 @@ mod discover_layout_tests {
             shown.sort_unstable();
             assert_eq!(
                 shown,
-                vec![0, 1, 2],
-                "URL, crawler and min megapixels fields"
+                vec![0, 1],
+                "URL and Crawler fields only; minimum image megapixels is shared"
             );
             let mut labels = world.query::<(Entity, &Text, &ViewerUiText)>();
             let mut label = |index: usize| {
@@ -3993,7 +4002,6 @@ mod discover_layout_tests {
             };
             assert_eq!(label(0), Some("URL"));
             assert_eq!(label(1), Some("Crawler"));
-            assert_eq!(label(2), Some("Minimum image megapixels"));
             let type_label = labels
                 .iter(world)
                 .find_map(|(entity, text, kind)| match kind {
@@ -4003,14 +4011,78 @@ mod discover_layout_tests {
                     _ => None,
                 });
             assert_eq!(type_label, Some("Web URL"));
-            // Page fields stay hidden until the URL names pages with `*`.
-            let page_shown = fields.iter(world).any(|(entity, node, panel)| {
-                matches!(panel, ViewerUiPanel::SourceField(3))
+            // Page and custom-crawler fields stay hidden until triggered.
+            let extra_shown = fields.iter(world).any(|(entity, node, panel)| {
+                matches!(panel, ViewerUiPanel::SourceField(2))
                     && node.display == Display::Flex
                     && descendant_of(world, entity, drawer)
             });
-            assert!(!page_shown, "page fields hide without *");
+            assert!(
+                !extra_shown,
+                "page and custom crawler fields hide by default"
+            );
         }
+
+        // Choosing Custom crawler reveals the Custom crawler command field.
+        {
+            let mut form = app.world_mut().resource_mut::<SourcesForm>();
+            form.pick_field_value(1, "custom".into());
+        }
+        settle(&mut app);
+        {
+            let world = app.world_mut();
+            let drawer = world
+                .query_filtered::<Entity, With<PoolsAddDrawer>>()
+                .single(world)
+                .unwrap();
+            let mut labels = world.query::<(Entity, &Text, &ViewerUiText)>();
+            let custom_label = labels
+                .iter(world)
+                .find_map(|(entity, text, kind)| match kind {
+                    ViewerUiText::SourceFieldLabel(2) if descendant_of(world, entity, drawer) => {
+                        Some(text.0.as_str())
+                    }
+                    _ => None,
+                });
+            assert_eq!(custom_label, Some("Custom crawler"));
+            let custom_detail = labels
+                .iter(world)
+                .find_map(|(entity, text, kind)| match kind {
+                    ViewerUiText::SourceFieldDetail(2) if descendant_of(world, entity, drawer) => {
+                        Some(text.0.as_str())
+                    }
+                    _ => None,
+                });
+            assert!(
+                custom_detail.is_some_and(|detail| detail.contains("{url}")),
+                "Custom crawler must surface its detail caption: {custom_detail:?}"
+            );
+            let mut value_styles =
+                world.query::<(Entity, &Text, &crate::menu_style::MenuText, &ViewerUiText)>();
+            let custom_placeholder =
+                value_styles
+                    .iter(world)
+                    .find_map(|(entity, text, style, kind)| match kind {
+                        ViewerUiText::SourceFieldValue(2)
+                            if descendant_of(world, entity, drawer) =>
+                        {
+                            Some((text.0.clone(), style.ink))
+                        }
+                        _ => None,
+                    });
+            assert_eq!(
+                custom_placeholder,
+                Some((
+                    "e.g. gallery-dl -G {url}".to_owned(),
+                    Some(crate::menu_style::MenuInk::MUTED),
+                ))
+            );
+        }
+        {
+            let mut form = app.world_mut().resource_mut::<SourcesForm>();
+            form.pick_field_value(1, "gallery-dl".into());
+        }
+        settle(&mut app);
 
         let status_text = |app: &mut App| -> Option<String> {
             let world = app.world_mut();
@@ -4089,7 +4161,6 @@ mod discover_layout_tests {
                     })
             };
             assert_eq!(label(2), Some("First page"));
-            assert_eq!(label(3), Some("Minimum image megapixels"));
             let mut fields = world.query::<(Entity, &Node, &ViewerUiPanel)>();
             let page_shown = fields.iter(world).any(|(entity, node, panel)| {
                 matches!(panel, ViewerUiPanel::SourceField(2))
@@ -4099,7 +4170,7 @@ mod discover_layout_tests {
             assert!(page_shown, "page fields show once the URL has *");
         }
 
-        // Submitting a valid pool saves it with the shared floors.
+        // Submitting a valid pool saves its membership without stamping per-pool filter copies.
         let (ticket, sent) = {
             let mut form = app.world_mut().resource_mut::<SourcesForm>();
             form.begin_add();
@@ -4126,19 +4197,19 @@ mod discover_layout_tests {
             .actions
             .iter()
             .find_map(|action| match action {
-                DiscoveryUiAction::SavePools { pools, .. } => Some(pools),
+                DiscoveryUiAction::SavePools {
+                    pools: Some(pools),
+                    filters: None,
+                    ..
+                } => Some(pools),
                 _ => None,
             })
-            .expect("submitting the Add pool form must save the pool");
+            .expect("submitting the Add pool form must save pool membership without overriding shared filters");
         assert_eq!(saved.len(), 1);
-        assert_eq!(
-            saved[0].entry.config["min_short_side"].as_number(),
-            Some(1536.)
-        );
-        assert_eq!(
-            saved[0].entry.config["min_video_short_side"].as_number(),
-            Some(768.)
-        );
+        assert!(!saved[0].entry.config.contains_key("min_short_side"));
+        assert!(!saved[0].entry.config.contains_key("min_video_short_side"));
+        assert!(!saved[0].entry.config.contains_key("min_megapixels"));
+        assert_eq!(saved[0].entry.config["crawler"].as_text(), "gallery-dl");
         assert_eq!(
             status_text(&mut app).as_deref(),
             Some("Pool validated."),
@@ -4189,7 +4260,9 @@ mod discover_layout_tests {
     }
 
     #[test]
-    fn discover_shared_short_sides_are_one_pair_for_pools_and_review() {
+    fn discover_shared_filters_live_in_pools_only_with_inline_units_and_draggable_sliders() {
+        use bevy::input::{mouse::MouseButtonInput, ButtonState};
+
         let mut app = discover_app(UVec2::new(1440, 900), 1.0);
         app.init_resource::<crate::StartMenuState>()
             .add_systems(Update, (update_start_panels, update_start_text));
@@ -4203,103 +4276,441 @@ mod discover_layout_tests {
             panel.workspace = DiscoveryWorkspace::Pools;
             panel.pools.pools = vec![saved_pool_row("saved", 1536, 480)];
             panel.pools.state_revision = 3;
-            panel.short_sides = ShortSideFloors {
-                image: 1536,
-                video: 480,
+            panel.filters = spatial_api::DiscoveryFilters {
+                image_short_side: 1536,
+                video_short_side: 480,
+                min_megapixels: 1.5,
             };
         }
         settle(&mut app);
-        let image_plus = {
+
+        let slider_for = |app: &mut App, kind: PoolsSharedFilterKind| -> Entity {
+            let world = app.world_mut();
+            world
+                .query::<(Entity, &PoolsSharedFilterSlider)>()
+                .iter(world)
+                .find(|(_, slider)| slider.kind == kind)
+                .map(|(entity, _)| entity)
+                .expect("shared filter slider")
+        };
+        let value_for = |app: &mut App, kind: PoolsSharedFilterKind| -> String {
+            let world = app.world_mut();
+            world
+                .query::<(&PoolsSharedFilterValue, &Text)>()
+                .iter(world)
+                .find(|(marker, _)| marker.kind == kind)
+                .map(|(_, text)| text.0.clone())
+                .expect("shared filter readout")
+        };
+
+        // Pools renders inline units (no parenthesized "(px)" anywhere in Discover).
+        {
             let world = app.world_mut();
             let track = world
-                .query_filtered::<Entity, With<PoolsSharedShortSideTrack>>()
+                .query_filtered::<Entity, With<PoolsSharedFiltersTrack>>()
                 .single(world)
                 .unwrap();
             assert_eq!(world.get::<Node>(track).unwrap().display, Display::Flex);
-            let mut values = world.query::<(&PoolsSharedShortSideValue, &Text)>();
-            let pairs: Vec<(bool, String)> = values
-                .iter(world)
-                .map(|(marker, text)| (marker.video, text.0.clone()))
-                .collect();
+            let mut all_text = world.query::<&Text>();
             assert!(
-                pairs.contains(&(false, "1536".into())) && pairs.contains(&(true, "480".into())),
-                "{pairs:?}"
+                !all_text.iter(world).any(|text| text.0.contains("(px)")),
+                "Discover labels must never use parenthesized (px) units"
             );
-            let image_plus = world
-                .query::<(Entity, &PoolsSharedShortSideStep)>()
-                .iter(world)
-                .find(|(_, step)| !step.video && step.delta > 0)
-                .map(|(entity, _)| entity)
-                .unwrap();
-            image_plus
+        }
+        assert_eq!(
+            value_for(&mut app, PoolsSharedFilterKind::ImageShortSide),
+            "1536 px"
+        );
+        assert_eq!(
+            value_for(&mut app, PoolsSharedFilterKind::ImageMegapixels),
+            "1.5 MP"
+        );
+        assert_eq!(
+            value_for(&mut app, PoolsSharedFilterKind::VideoResolution),
+            "480p"
+        );
+
+        // Drag the Video resolution slider across common p and K increments up to 16K,
+        // including dragging well off the track vertically (dy = +48 px) in 2D mode.
+        let video_slider = slider_for(&mut app, PoolsSharedFilterKind::VideoResolution);
+        let video_rect = logical_rect(app.world(), video_slider);
+        let at_fraction = |rect: Rect, fraction: f32, dy: f32| {
+            Vec2::new(rect.min.x + fraction * rect.width(), rect.center().y + dy)
         };
-        rv_click(&mut app, image_plus, 2);
+        let mut win = set_primary_window_cursor(&mut app, at_fraction(video_rect, 0.5, 0.0));
+        app.update();
+        app.world_mut().resource_mut::<Panel>().actions.clear();
+        app.world_mut().write_message(MouseButtonInput {
+            button: MouseButton::Left,
+            state: ButtonState::Pressed,
+            window: win,
+        });
+        app.update();
+
+        let video_stops = spatial_api::VIDEO_RESOLUTION_STOPS;
+        let last_idx = (video_stops.len() - 1) as f32;
+        for (idx, expected_label, dy) in [
+            (0usize, "Off", 0.0_f32),
+            (1, "144p", 48.0),
+            (5, "720p", -42.0),
+            (6, "1080p", 55.0),
+            (8, "4K", -36.0),
+            (9, "8K", 40.0),
+            (10, "16K", 60.0),
+        ] {
+            let fraction = idx as f32 / last_idx;
+            win = set_primary_window_cursor(&mut app, at_fraction(video_rect, fraction, dy));
+            app.update();
+            app.update();
+            assert_eq!(
+                value_for(&mut app, PoolsSharedFilterKind::VideoResolution),
+                expected_label
+            );
+            assert_eq!(
+                app.world().resource::<Panel>().filters.video_short_side,
+                video_stops[idx]
+            );
+            assert!(
+                !app.world()
+                    .resource::<Panel>()
+                    .actions
+                    .iter()
+                    .any(|a| matches!(a, DiscoveryUiAction::SavePools { .. })),
+                "slider drag must not spam SavePools before mouse release"
+            );
+        }
+        app.world_mut().write_message(MouseButtonInput {
+            button: MouseButton::Left,
+            state: ButtonState::Released,
+            window: win,
+        });
+        app.update();
+        app.update();
         {
             let panel = app.world().resource::<Panel>();
-            assert_eq!(panel.short_sides.image, 1664);
-            assert_eq!(panel.short_sides.video, 480);
-            assert_eq!(
-                panel.pools.pools[0].pool.entry.config["min_short_side"].as_number(),
-                Some(1664.)
-            );
-            assert_eq!(
-                panel.pools.pools[0].pool.entry.config["min_video_short_side"].as_number(),
-                Some(480.)
-            );
-            assert!(panel
+            assert_eq!(panel.filters.video_short_side, 8640);
+            let saves: Vec<_> = panel
                 .actions
                 .iter()
-                .any(|action| matches!(action, DiscoveryUiAction::SavePools { pools, .. } if pools.len() == 1 && pools[0].entry.config["min_short_side"].as_number() == Some(1664.))));
+                .filter_map(|action| match action {
+                    DiscoveryUiAction::SavePools { pools, filters, .. } => Some((pools, *filters)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(saves.len(), 1, "release flushes exactly one SavePools");
+            assert!(
+                saves[0].0.is_none(),
+                "filter-only saves must leave pool membership untouched"
+            );
+            assert_eq!(saves[0].1.map(|f| f.video_short_side), Some(8640));
         }
 
-        // The same shared pair appears in Review and edits the same pools.
+        // Drag the shared Image megapixels slider from near max, then move to 0 (Off)
+        // and release in the EXACT SAME frame to verify release-frame motion is applied.
+        let mp_slider = slider_for(&mut app, PoolsSharedFilterKind::ImageMegapixels);
+        let mp_rect = logical_rect(app.world(), mp_slider);
+        app.world_mut().resource_mut::<Panel>().actions.clear();
+        win = set_primary_window_cursor(&mut app, at_fraction(mp_rect, 0.99, 0.0));
+        app.update();
+        app.world_mut().write_message(MouseButtonInput {
+            button: MouseButton::Left,
+            state: ButtonState::Pressed,
+            window: win,
+        });
+        app.update();
+        app.update();
+        assert_eq!(
+            value_for(&mut app, PoolsSharedFilterKind::ImageMegapixels),
+            "50 MP"
+        );
+        // Move off-track to fraction 0.0 AND release Left in the same frame!
+        win = set_primary_window_cursor(&mut app, at_fraction(mp_rect, 0.0, 48.0));
+        app.world_mut().write_message(MouseButtonInput {
+            button: MouseButton::Left,
+            state: ButtonState::Released,
+            window: win,
+        });
+        app.update();
+        app.update();
+        assert_eq!(
+            value_for(&mut app, PoolsSharedFilterKind::ImageMegapixels),
+            "Off"
+        );
+        {
+            let panel = app.world().resource::<Panel>();
+            assert_eq!(panel.filters.min_megapixels, 0.0);
+            let mp_saves: Vec<_> = panel
+                .actions
+                .iter()
+                .filter_map(|action| match action {
+                    DiscoveryUiAction::SavePools {
+                        pools: None,
+                        filters: Some(f),
+                        ..
+                    } => Some(f.min_megapixels),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                mp_saves,
+                vec![0.0],
+                "same-frame move + release must persist the release-frame stop once"
+            );
+        }
+
+        // Review has the renamed "Tile size" slider (inline left of the track, zero overlap)
+        // and NO duplicated short-side controls.
         app.world_mut().resource_mut::<Panel>().workspace = DiscoveryWorkspace::Review;
+        // Also verify empty state when a duplicate item ALSO fails size filters directs
+        // to Pools & Search instead of claiming unhiding duplicates would show it.
+        {
+            let mut panel = app.world_mut().resource_mut::<Panel>();
+            panel.filters.image_short_side = 2048;
+            panel.review.hide_near_duplicates = true;
+            panel.review.items = vec![spatial_api::ReviewItem {
+                digest: "small-dup".into(),
+                source_url: "https://example.org/small.jpg".into(),
+                plugin_id: "builtin:url-catalog".into(),
+                width: 640,
+                height: 480,
+                format: "jpg".into(),
+                bytes: 1000,
+                staged_seq: 1,
+                score: None,
+                dhash: None,
+                perceptual_duplicate: true,
+                media_type: "image".into(),
+            }];
+        }
         settle(&mut app);
-        let video_plus = {
+        {
             let world = app.world_mut();
-            let track = world
-                .query_filtered::<Entity, With<ReviewShortSideTrack>>()
+            let review_root = world
+                .query_filtered::<Entity, With<ReviewWorkspaceRoot>>()
                 .single(world)
                 .unwrap();
-            assert_eq!(world.get::<Node>(track).unwrap().display, Display::Flex);
-            let mut values = world.query::<(&ReviewShortSideValue, &Text)>();
-            let pairs: Vec<(bool, String)> = values
+            let (label_entity, size_label) = world
+                .query_filtered::<(Entity, &Text), With<ReviewSizeLabel>>()
+                .single(world)
+                .unwrap();
+            assert_eq!(size_label.0, "Tile size");
+            let tile_slider = world
+                .query_filtered::<Entity, With<ReviewSizeSlider>>()
+                .single(world)
+                .unwrap();
+            let label_rect = logical_rect(world, label_entity);
+            let slider_rect = logical_rect(world, tile_slider);
+            assert!(
+                label_rect.max.x <= slider_rect.min.x + 1.0,
+                "Tile size label ({label_rect:?}) must sit cleanly left of slider ({slider_rect:?})"
+            );
+            let mut texts = world.query::<(Entity, &Text)>();
+            let review_texts: Vec<String> = texts
                 .iter(world)
-                .map(|(marker, text)| (marker.video, text.0.clone()))
+                .filter(|(entity, _)| descendant_of(world, *entity, review_root))
+                .map(|(_, text)| text.0.clone())
                 .collect();
             assert!(
-                pairs.contains(&(false, "1664".into())) && pairs.contains(&(true, "480".into())),
-                "Review must show the pools' shared pair: {pairs:?}"
+                review_texts
+                    .iter()
+                    .any(|t| t == "All items hidden by size filters"),
+                "duplicate item below size filter must direct user to size filters: {review_texts:?}"
             );
-            world
-                .query::<(Entity, &ReviewShortSideStep)>()
+            assert!(
+                !review_texts.iter().any(|t| {
+                    t == "Image short side"
+                        || t == "Video short side"
+                        || t == "Min short side"
+                        || t == "Tiles"
+                }),
+                "Review must not duplicate short-side controls or keep the old 'Tiles' label: {review_texts:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn discover_in_world_sliders_drag_continuously_through_offscreen_pointer() {
+        use bevy::input::{mouse::MouseButtonInput, ButtonState};
+
+        let mut app = rv_review(UVec2::new(1600, 900), 8);
+        {
+            let world = app.world_mut();
+            let camera = world
+                .query_filtered::<Entity, With<Camera2d>>()
+                .single(world)
+                .unwrap();
+            let discover = world
+                .query::<(Entity, &ViewerUiPanel)>()
                 .iter(world)
-                .find(|(_, step)| step.video && step.delta > 0)
+                .find(|(_, panel)| matches!(panel, ViewerUiPanel::Discover))
+                .map(|(entity, _)| entity)
+                .expect("Discover panel");
+            // Mirror `DiscoverWorldPlugin`: mount Discover on its own dedicated
+            // offscreen UI root so unrelated window HUD nodes (`spawn_entry`) do
+            // not share a flex row with the in-world panel.
+            let in_world_root = world
+                .spawn((
+                    Node {
+                        width: Val::Percent(100.0),
+                        height: Val::Percent(100.0),
+                        ..default()
+                    },
+                    UiTargetCamera(camera),
+                ))
+                .id();
+            world.entity_mut(discover).insert(ChildOf(in_world_root));
+            let mut in_world = world.resource_mut::<crate::DiscoverInWorld>();
+            in_world.enabled = true;
+            in_world.camera = Some(camera);
+            in_world.root = Some(in_world_root);
+            in_world.size = UVec2::new(1600, 900);
+        }
+        settle(&mut app);
+
+        let win = {
+            let world = app.world_mut();
+            let mut windows = world.query_filtered::<Entity, With<PrimaryWindow>>();
+            windows.single(world).unwrap()
+        };
+
+        // 1. Drag "Tile size" slider in-world across multiple held frames (including moving off the track vertically).
+        let tile_slider = rv_one::<ReviewSizeSlider>(&mut app);
+        let tile_rect = logical_rect(app.world(), tile_slider);
+        assert!(
+            tile_rect.width() > 20.0,
+            "Tile size slider laid out: {tile_rect:?}"
+        );
+        let start = Vec2::new(
+            tile_rect.min.x + 0.2 * tile_rect.width(),
+            tile_rect.center().y,
+        );
+        app.world_mut()
+            .resource_mut::<crate::DiscoverUiPointer>()
+            .cursor = Some(start);
+        app.world_mut().write_message(MouseButtonInput {
+            button: MouseButton::Left,
+            state: ButtonState::Pressed,
+            window: win,
+        });
+        app.update();
+        assert_eq!(
+            app.world().resource::<crate::DiscoverUiPointer>().pressed,
+            Some(tile_slider),
+            "in-world pointer must capture the MenuSlider itself, never its decorative SliderDisplay child"
+        );
+        for (fraction, y_offset) in [(0.35_f32, 0.0_f32), (0.7, 28.0), (0.95, -24.0), (0.1, 12.0)] {
+            app.world_mut()
+                .resource_mut::<crate::DiscoverUiPointer>()
+                .cursor = Some(Vec2::new(
+                tile_rect.min.x + fraction * tile_rect.width(),
+                tile_rect.center().y + y_offset,
+            ));
+            app.update();
+            let got = app.world().resource::<Panel>().review.tile_size.fraction();
+            assert!(
+                (got - fraction).abs() < 0.05,
+                "in-world Tile size drag at fraction {fraction} (dy={y_offset}): got {got}"
+            );
+        }
+        app.world_mut().write_message(MouseButtonInput {
+            button: MouseButton::Left,
+            state: ButtonState::Released,
+            window: win,
+        });
+        app.update();
+
+        // 2. Switch to Pools & Search in-world and drag Video resolution slider smoothly to 16K.
+        {
+            let mut panel = app.world_mut().resource_mut::<Panel>();
+            panel.workspace = DiscoveryWorkspace::Pools;
+            panel.pools.pools = vec![saved_pool_row("saved", 1024, 480)];
+            panel.actions.clear();
+        }
+        settle(&mut app);
+
+        let video_slider = {
+            let world = app.world_mut();
+            world
+                .query::<(Entity, &PoolsSharedFilterSlider)>()
+                .iter(world)
+                .find(|(_, slider)| slider.kind == PoolsSharedFilterKind::VideoResolution)
                 .map(|(entity, _)| entity)
                 .unwrap()
         };
-        rv_click(&mut app, video_plus, 2);
-        {
-            let panel = app.world().resource::<Panel>();
-            assert_eq!(panel.short_sides.image, 1664);
-            assert_eq!(panel.short_sides.video, 608);
-            assert_eq!(
-                panel.pools.pools[0].pool.entry.config["min_short_side"].as_number(),
-                Some(1664.)
-            );
-            assert_eq!(
-                panel.pools.pools[0].pool.entry.config["min_video_short_side"].as_number(),
-                Some(608.)
-            );
-            let last_save = panel.actions.iter().rev().find_map(|action| match action {
-                DiscoveryUiAction::SavePools { pools, .. } => Some(pools),
+        let video_rect = logical_rect(app.world(), video_slider);
+        assert!(
+            video_rect.width() > 20.0,
+            "Video slider laid out: {video_rect:?}"
+        );
+        app.world_mut()
+            .resource_mut::<crate::DiscoverUiPointer>()
+            .cursor = Some(Vec2::new(
+            video_rect.min.x + 0.5 * video_rect.width(),
+            video_rect.center().y,
+        ));
+        app.world_mut().write_message(MouseButtonInput {
+            button: MouseButton::Left,
+            state: ButtonState::Pressed,
+            window: win,
+        });
+        app.update();
+        assert_eq!(
+            app.world().resource::<crate::DiscoverUiPointer>().pressed,
+            Some(video_slider)
+        );
+        // Brief loss of pointer hit (e.g. cursor leaves gallery rect briefly while held)
+        // must NOT release capture or flush SavePools prematurely.
+        app.world_mut()
+            .resource_mut::<crate::DiscoverUiPointer>()
+            .cursor = None;
+        app.update();
+        assert_eq!(
+            app.world().resource::<crate::DiscoverUiPointer>().pressed,
+            Some(video_slider),
+            "held in-world slider capture must survive a frame without a direct surface hit"
+        );
+        assert!(
+            !app.world()
+                .resource::<Panel>()
+                .actions
+                .iter()
+                .any(|action| matches!(action, DiscoveryUiAction::SavePools { .. })),
+            "held slider must not commit SavePools while left mouse is still pressed"
+        );
+        // Move in-world cursor to 16K (off-track vertically) AND release in the SAME frame!
+        app.world_mut()
+            .resource_mut::<crate::DiscoverUiPointer>()
+            .cursor = Some(Vec2::new(video_rect.max.x, video_rect.center().y + 18.0));
+        app.world_mut().write_message(MouseButtonInput {
+            button: MouseButton::Left,
+            state: ButtonState::Released,
+            window: win,
+        });
+        app.update();
+        assert_eq!(
+            app.world().resource::<Panel>().filters.video_short_side,
+            8640,
+            "same-frame in-world move + release must apply release-frame cursor motion"
+        );
+        let in_world_saves: Vec<_> = app
+            .world()
+            .resource::<Panel>()
+            .actions
+            .iter()
+            .filter_map(|action| match action {
+                DiscoveryUiAction::SavePools {
+                    pools: None,
+                    filters: Some(f),
+                    ..
+                } => Some(f.video_short_side),
                 _ => None,
-            });
-            assert!(last_save.is_some_and(|pools| {
-                pools.len() == 1
-                    && pools[0].entry.config["min_video_short_side"].as_number() == Some(608.)
-            }));
-        }
+            })
+            .collect();
+        assert_eq!(
+            in_world_saves,
+            vec![8640],
+            "releasing an in-world Pools slider drag persists the release-frame filter once"
+        );
     }
 
     fn set_primary_window_cursor(app: &mut App, position: Vec2) -> Entity {

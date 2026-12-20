@@ -1269,6 +1269,7 @@ pub enum ViewerUiText {
     SourceTypeLabel,
     SourceTypeDetail,
     SourceFieldLabel(usize),
+    SourceFieldDetail(usize),
     SourceFieldValue(usize),
     /// A segment's label of the two-type switch.
     SourceTypeOption(usize),
@@ -1364,6 +1365,7 @@ pub enum ViewerUiPanel {
     /// A part of the source type picker.
     SourceTypePart(FieldPart),
     SourceField(usize),
+    SourceFieldDetail(usize),
     /// A part of a source field's controls.
     SourceFieldPart(usize, FieldPart),
     PauseWindows,
@@ -2500,57 +2502,70 @@ pub fn handle_navigation_buttons(
     }
 }
 
+pub type SliderButtonQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static Interaction,
+        Option<&'static menu_style::MenuSlider>,
+        &'static ViewerUiButton,
+        Option<&'static RelativeCursorPosition>,
+    ),
+    With<Button>,
+>;
+
 pub fn handle_billboard_buttons(
     mut billboard_facing: ResMut<BillboardFacingSettings>,
     mut billboard_controls: ResMut<BillboardControls>,
     scores: Res<ScoreHudState>,
     mouse_buttons: Res<ButtonInput<MouseButton>>,
-    slider_query: Query<
-        (
-            &Interaction,
-            &ViewerUiButton,
-            Option<&RelativeCursorPosition>,
-        ),
-        With<Button>,
-    >,
+    active_slider: Option<Res<menu_style::ActiveMenuSlider>>,
+    slider_query: SliderButtonQuery,
     interaction_query: ButtonInteractionQuery,
 ) {
-    // A slider follows the held cursor rather than discrete presses, so it is
-    // read before the press-driven buttons below.
-    if mouse_buttons.pressed(MouseButton::Left) {
-        for (interaction, button, cursor_position) in &slider_query {
-            if *interaction != Interaction::Pressed {
-                continue;
-            }
-            let Some(position) = cursor_position.and_then(cursor_fraction) else {
+    // A slider follows the held cursor (and release-frame motion) rather than
+    // discrete presses, so it is read before the press-driven buttons below.
+    let default_slider = menu_style::MenuSlider::default();
+    if mouse_buttons.pressed(MouseButton::Left) || mouse_buttons.just_released(MouseButton::Left) {
+        for (entity, interaction, slider, button, cursor_position) in &slider_query {
+            let Some(fraction) = menu_style::slider_drag_fraction(
+                entity,
+                interaction,
+                slider.unwrap_or(&default_slider),
+                cursor_position,
+                Some(&mouse_buttons),
+                active_slider.as_deref(),
+                None,
+            ) else {
                 continue;
             };
             // Both percentage sliders snap to 5% increments.
-            let stepped = || (position.x.clamp(0.0, 1.0) * 20.0).round() / 20.0;
+            let stepped = || (fraction * 20.0).round() / 20.0;
             match button {
                 ViewerUiButton::SetScoreStrengthFromSlider
                     if scores.has_scores
                         && billboard_controls.billboards_pill_expanded
-                        && position.x.is_finite() =>
+                        && fraction.is_finite() =>
                 {
                     let strength = stepped();
                     if billboard_controls.score_strength != strength {
                         billboard_controls.score_strength = strength;
                     }
                 }
-                ViewerUiButton::SetTextureSharpnessFromSlider if position.x.is_finite() => {
+                ViewerUiButton::SetTextureSharpnessFromSlider if fraction.is_finite() => {
                     let sharpness = stepped();
                     if billboard_controls.texture_sharpness != sharpness {
                         billboard_controls.texture_sharpness = sharpness;
                     }
                 }
                 ViewerUiButton::SetTextureBudgetFromSlider => {
-                    billboard_controls.set_texture_budget_from_slider(position.x);
+                    billboard_controls.set_texture_budget_from_slider(fraction);
                 }
                 ViewerUiButton::SetTileCacheBudgetFromSlider
                     if billboard_controls.tile_cache_enabled =>
                 {
-                    billboard_controls.set_tile_cache_budget_from_slider(position.x);
+                    billboard_controls.set_tile_cache_budget_from_slider(fraction);
                 }
                 _ => {}
             }
@@ -2756,28 +2771,26 @@ pub(crate) fn interface_cursor_position(
 pub fn handle_resolution_buttons(
     mut render_resolution: ResMut<RenderResolutionSettings>,
     mouse_buttons: Res<ButtonInput<MouseButton>>,
-    slider_query: Query<
-        (
-            &Interaction,
-            &ViewerUiButton,
-            Option<&RelativeCursorPosition>,
-        ),
-        With<Button>,
-    >,
+    active_slider: Option<Res<menu_style::ActiveMenuSlider>>,
+    slider_query: SliderButtonQuery,
 ) {
-    if !mouse_buttons.pressed(MouseButton::Left) {
-        return;
-    }
-    for (interaction, button, cursor_position) in &slider_query {
-        if *interaction != Interaction::Pressed
-            || !matches!(button, ViewerUiButton::SetResolutionScaleFromSlider)
-        {
+    let default_slider = menu_style::MenuSlider::default();
+    for (entity, interaction, slider, button, cursor_position) in &slider_query {
+        if !matches!(button, ViewerUiButton::SetResolutionScaleFromSlider) {
             continue;
         }
-        let Some(position) = cursor_position.and_then(cursor_fraction) else {
+        let Some(fraction) = menu_style::slider_drag_fraction(
+            entity,
+            interaction,
+            slider.unwrap_or(&default_slider),
+            cursor_position,
+            Some(&mouse_buttons),
+            active_slider.as_deref(),
+            None,
+        ) else {
             continue;
         };
-        render_resolution.set_scale_from_slider(position.x);
+        render_resolution.set_scale_from_slider(fraction);
     }
 }
 
@@ -2846,28 +2859,26 @@ pub fn update_font_settings_ui(
 pub fn handle_audio_buttons(
     mut audio_settings: ResMut<AudioSettings>,
     mouse_buttons: Res<ButtonInput<MouseButton>>,
-    slider_query: Query<
-        (
-            &Interaction,
-            &ViewerUiButton,
-            Option<&RelativeCursorPosition>,
-        ),
-        With<Button>,
-    >,
+    active_slider: Option<Res<menu_style::ActiveMenuSlider>>,
+    slider_query: SliderButtonQuery,
 ) {
-    if !mouse_buttons.pressed(MouseButton::Left) {
-        return;
-    }
-    for (interaction, button, cursor_position) in &slider_query {
-        if *interaction != Interaction::Pressed
-            || !matches!(button, ViewerUiButton::SetAudioVolumeFromSlider)
-        {
+    let default_slider = menu_style::MenuSlider::default();
+    for (entity, interaction, slider, button, cursor_position) in &slider_query {
+        if !matches!(button, ViewerUiButton::SetAudioVolumeFromSlider) {
             continue;
         }
-        let Some(position) = cursor_position.and_then(cursor_fraction) else {
+        let Some(fraction) = menu_style::slider_drag_fraction(
+            entity,
+            interaction,
+            slider.unwrap_or(&default_slider),
+            cursor_position,
+            Some(&mouse_buttons),
+            active_slider.as_deref(),
+            None,
+        ) else {
             continue;
         };
-        audio_settings.set_volume_from_slider(position.x);
+        audio_settings.set_volume_from_slider(fraction);
     }
 }
 
@@ -3265,7 +3276,7 @@ pub fn update_start_text(
     added: Query<(), Added<ViewerUiText>>,
     mut initialized: Local<bool>,
     mut was_open: Local<bool>,
-    mut text_query: UiTextQuery,
+    mut text_query: Query<(&mut Text, Option<&mut menu_style::MenuText>, &ViewerUiText)>,
 ) {
     let open = pause_menu
         .as_deref()
@@ -3282,11 +3293,25 @@ pub fn update_start_text(
     *initialized = true;
     *was_open = true;
 
-    for (mut text, text_kind) in &mut text_query {
+    for (mut text, mut style, text_kind) in &mut text_query {
         if let Some(form_text) =
             sources_panel::source_form_text(*text_kind, &start_menu, &form, &text_entry)
         {
             set_text_if_neq(&mut text, form_text);
+            if let (ViewerUiText::SourceFieldValue(index), Some(menu_text)) =
+                (*text_kind, style.as_deref_mut())
+            {
+                let want_ink = Some(
+                    if sources_panel::source_field_is_placeholder(index, &form, &text_entry) {
+                        menu_style::MenuInk::MUTED
+                    } else {
+                        menu_style::MenuInk::PRIMARY
+                    },
+                );
+                if menu_text.ink != want_ink {
+                    menu_text.ink = want_ink;
+                }
+            }
             continue;
         }
         if let ViewerUiText::StartStatus = text_kind {
