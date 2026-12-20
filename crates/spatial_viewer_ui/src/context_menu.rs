@@ -278,6 +278,11 @@ struct ContextMenuRoot<C> {
     marker: PhantomData<C>,
 }
 
+/// Marker on every context menu root so the viewer can move it onto the
+/// in-world Discover UI layer while that billboard is active.
+#[derive(Component)]
+pub struct ContextMenuRootMarker;
+
 /// A submenu's panel, fitted inside the window like the menu itself.
 #[derive(Component)]
 struct ContextMenuSubmenu<C>(PhantomData<C>);
@@ -368,6 +373,8 @@ fn handle_context_menu_input<C: Clone + PartialEq + Send + Sync + 'static>(
 fn sync_context_menu_widget<C: Clone + PartialEq + Send + Sync + 'static>(
     mut commands: Commands,
     menu: Res<ContextMenu<C>>,
+    pause_menu: Option<Res<crate::PauseMenuState>>,
+    in_world: Option<Res<crate::DiscoverInWorld>>,
     roots: Query<(Entity, &ContextMenuRoot<C>)>,
     windows: Query<&Window, With<PrimaryWindow>>,
 ) {
@@ -382,10 +389,30 @@ fn sync_context_menu_widget<C: Clone + PartialEq + Send + Sync + 'static>(
     if current {
         return;
     }
-    let (Some(open), Ok(window)) = (menu.open.as_ref(), windows.single()) else {
+    let Some(open) = menu.open.as_ref() else {
         return;
     };
-    spawn_menu_widget(&mut commands, open, menu.revision, window.size());
+    let active = crate::discover_in_world_active(
+        in_world.as_deref(),
+        pause_menu
+            .as_deref()
+            .unwrap_or(&crate::PauseMenuState::default()),
+    );
+    let size = if active {
+        in_world
+            .as_deref()
+            .map(|world| world.size.as_vec2())
+            .unwrap_or(Vec2::new(1640.0, 900.0))
+    } else {
+        let Some(window) = windows.single().ok() else {
+            return;
+        };
+        window.size()
+    };
+    let parent = active
+        .then(|| in_world.as_deref().and_then(|world| world.root))
+        .flatten();
+    spawn_menu_widget(&mut commands, open, menu.revision, size, parent);
 }
 
 type SubmenuPlacementQuery<'w, 's, C> = Query<
@@ -404,11 +431,30 @@ type SubmenuPlacementQuery<'w, 's, C> = Query<
 /// are known. Each stays hidden until it stands where it will be shown.
 fn place_context_menu<C: Clone + PartialEq + Send + Sync + 'static>(
     mut menu: ResMut<ContextMenu<C>>,
+    pause_menu: Option<Res<crate::PauseMenuState>>,
+    in_world: Option<Res<crate::DiscoverInWorld>>,
     windows: Query<&Window, With<PrimaryWindow>>,
     mut roots: Query<(&ComputedNode, &mut Node, &mut Visibility), With<ContextMenuRoot<C>>>,
     mut submenus: SubmenuPlacementQuery<C>,
 ) {
-    let (Some(open), Ok(window)) = (menu.open.as_mut(), windows.single()) else {
+    let active = crate::discover_in_world_active(
+        in_world.as_deref(),
+        pause_menu
+            .as_deref()
+            .unwrap_or(&crate::PauseMenuState::default()),
+    );
+    let window_size = if active {
+        in_world
+            .as_deref()
+            .map(|world| world.size.as_vec2())
+            .unwrap_or(Vec2::new(1640.0, 900.0))
+    } else {
+        let Some(window) = windows.single().ok() else {
+            return;
+        };
+        window.size()
+    };
+    let Some(open) = menu.open.as_mut() else {
         return;
     };
     for (computed, mut node, mut visibility) in &mut roots {
@@ -416,7 +462,7 @@ fn place_context_menu<C: Clone + PartialEq + Send + Sync + 'static>(
         if size == Vec2::ZERO {
             continue;
         }
-        let limit = (window.size() - size - WINDOW_MARGIN).max(Vec2::splat(WINDOW_MARGIN));
+        let limit = (window_size - size - WINDOW_MARGIN).max(Vec2::splat(WINDOW_MARGIN));
         let placed = open.anchor.clamp(Vec2::splat(WINDOW_MARGIN), limit);
         if node.left == Val::Px(placed.x) && node.top == Val::Px(placed.y) {
             open.placed_at = Some(placed);
@@ -436,7 +482,7 @@ fn place_context_menu<C: Clone + PartialEq + Send + Sync + 'static>(
             continue;
         }
         let top = transform.translation().y * scale - height * 0.5;
-        let lowest_top = (window.height() - WINDOW_MARGIN - height).max(WINDOW_MARGIN);
+        let lowest_top = (window_size.y - WINDOW_MARGIN - height).max(WINDOW_MARGIN);
         let shift = top.clamp(WINDOW_MARGIN, lowest_top) - top;
         let offset = match node.top {
             Val::Px(offset) => offset,
@@ -456,6 +502,7 @@ fn spawn_menu_widget<C: Clone + PartialEq + Send + Sync + 'static>(
     open: &OpenContextMenu<C>,
     revision: u64,
     window_size: Vec2,
+    parent: Option<Entity>,
 ) {
     let (position, visibility) = match open.placed_at {
         Some(placed) => (placed, Visibility::Inherited),
@@ -466,7 +513,7 @@ fn spawn_menu_widget<C: Clone + PartialEq + Send + Sync + 'static>(
         open_left: position.x + MENU_WIDTH + SUBMENU_WIDTH > window_size.x,
         fitted_offset: open.submenu_offset,
     };
-    commands
+    let root = commands
         .spawn((
             Node {
                 position_type: PositionType::Absolute,
@@ -486,62 +533,67 @@ fn spawn_menu_widget<C: Clone + PartialEq + Send + Sync + 'static>(
                 revision,
                 marker: PhantomData,
             },
+            ContextMenuRootMarker,
         ))
-        .with_children(|panel| {
-            panel
-                .spawn(Node {
-                    width: Val::Percent(100.0),
-                    padding: UiRect::new(Val::Px(8.0), Val::Px(4.0), Val::Px(2.0), Val::Px(4.0)),
-                    align_items: AlignItems::Center,
-                    column_gap: Val::Px(10.0),
-                    overflow: Overflow::clip_x(),
-                    ..default()
-                })
-                .with_children(|title| {
-                    title.spawn((
-                        Text::new(crate::truncate_middle_label(
-                            &open.model.title,
-                            MENU_TITLE_MAX_CHARS,
-                        )),
-                        MenuText::new(TextRole::Control, TEXT_INK),
-                        Node {
-                            flex_shrink: 0.0,
-                            ..default()
-                        },
-                    ));
-                    title.spawn((
-                        Node {
-                            flex_grow: 1.0,
-                            height: Val::Px(10.0),
-                            ..default()
-                        },
-                        GrilleSlot { edge_fade: 0.2 },
-                    ));
-                });
-            for (section_index, section) in open.model.sections.iter().enumerate() {
-                if let Some(heading) = &section.heading {
-                    panel.spawn((
-                        EngravedLabel::new(heading.as_str()).with_ink(LabelInk::Header),
-                        Node {
-                            padding: UiRect::new(
-                                Val::Px(8.0),
-                                Val::Px(8.0),
-                                Val::Px(8.0),
-                                Val::Px(3.0),
-                            ),
-                            ..default()
-                        },
-                    ));
-                }
-                for (item_index, item) in section.items.iter().enumerate() {
-                    let address = ItemAddress {
-                        section: section_index,
-                        item: item_index,
-                    };
-                    spawn_item(panel, item, address, open.submenu, submenu_placement);
-                }
+        .id();
+    if let Some(parent) = parent {
+        commands.entity(root).insert(ChildOf(parent));
+    }
+    commands.entity(root).with_children(|panel| {
+        panel
+            .spawn(Node {
+                width: Val::Percent(100.0),
+                padding: UiRect::new(Val::Px(8.0), Val::Px(4.0), Val::Px(2.0), Val::Px(4.0)),
+                align_items: AlignItems::Center,
+                column_gap: Val::Px(10.0),
+                overflow: Overflow::clip_x(),
+                ..default()
+            })
+            .with_children(|title| {
+                title.spawn((
+                    Text::new(crate::truncate_middle_label(
+                        &open.model.title,
+                        MENU_TITLE_MAX_CHARS,
+                    )),
+                    MenuText::new(TextRole::Control, TEXT_INK),
+                    Node {
+                        flex_shrink: 0.0,
+                        ..default()
+                    },
+                ));
+                title.spawn((
+                    Node {
+                        flex_grow: 1.0,
+                        height: Val::Px(10.0),
+                        ..default()
+                    },
+                    GrilleSlot { edge_fade: 0.2 },
+                ));
+            });
+        for (section_index, section) in open.model.sections.iter().enumerate() {
+            if let Some(heading) = &section.heading {
+                panel.spawn((
+                    EngravedLabel::new(heading.as_str()).with_ink(LabelInk::Header),
+                    Node {
+                        padding: UiRect::new(
+                            Val::Px(8.0),
+                            Val::Px(8.0),
+                            Val::Px(8.0),
+                            Val::Px(3.0),
+                        ),
+                        ..default()
+                    },
+                ));
             }
-        });
+            for (item_index, item) in section.items.iter().enumerate() {
+                let address = ItemAddress {
+                    section: section_index,
+                    item: item_index,
+                };
+                spawn_item(panel, item, address, open.submenu, submenu_placement);
+            }
+        }
+    });
 }
 
 /// The node a menu panel and its submenus share.
@@ -899,7 +951,7 @@ mod tests {
         };
         {
             let mut commands = world.commands();
-            spawn_menu_widget(&mut commands, &open, 1, Vec2::new(1920.0, 1080.0));
+            spawn_menu_widget(&mut commands, &open, 1, Vec2::new(1920.0, 1080.0), None);
         }
         world.flush();
 

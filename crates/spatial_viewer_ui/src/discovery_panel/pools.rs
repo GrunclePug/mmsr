@@ -7,7 +7,10 @@
 use bevy::prelude::*;
 use spatial_api::{CrawlBudget, CrawlPool, PoolEnd, PoolProgress, PoolRow};
 
-use super::state::{DiscoveryUiAction, DiscoveryWorkspace, Panel, PreviewKey, PreviewTextureBank};
+use super::state::{
+    pool_with_shared_short_sides, DiscoveryUiAction, DiscoveryWorkspace, Panel, PreviewKey,
+    PreviewTextureBank,
+};
 use crate::ellipsize::{ellipsize_for_fonts, EllipsisMode};
 use crate::hover_tip::HoverTip;
 use crate::hud_style::{
@@ -112,6 +115,20 @@ pub struct PoolRowLiveLamp {
 
 #[derive(Component)]
 pub struct PoolRowRemoveButton(pub usize);
+
+#[derive(Component)]
+pub struct PoolsSharedShortSideTrack;
+
+#[derive(Component)]
+pub struct PoolsSharedShortSideValue {
+    pub video: bool,
+}
+
+#[derive(Component)]
+pub struct PoolsSharedShortSideStep {
+    pub video: bool,
+    pub delta: i32,
+}
 
 #[derive(Component)]
 pub struct SearchTrayRoot;
@@ -302,6 +319,23 @@ fn spawn_pools_tray(parent: &mut ChildSpawnerCommands) {
                 );
             });
 
+            // One shared image/video short-side pair for every saved pool.
+            tray.spawn((
+                Node {
+                    width: Val::Percent(100.0),
+                    align_items: AlignItems::Center,
+                    column_gap: Val::Px(12.0),
+                    flex_wrap: FlexWrap::Wrap,
+                    row_gap: Val::Px(6.0),
+                    ..default()
+                },
+                PoolsSharedShortSideTrack,
+            ))
+            .with_children(|shared| {
+                spawn_shared_short_side(shared, false, "Image short side (px)");
+                spawn_shared_short_side(shared, true, "Video short side (px)");
+            });
+
             // Shared SourcesForm Add-pool drawer (`FormPurpose::Discovery`, §7.1).
             tray.spawn((
                 Node {
@@ -360,7 +394,7 @@ fn spawn_pools_tray(parent: &mut ChildSpawnerCommands) {
             ));
             tray.spawn((
                 Text::new(
-                    "Derived from this catalog's sources. Tick to include one in a search; edit it in Sources.",
+                    "Enable a source to include it in a search. Edit it in Sources.",
                 ),
                 MenuText::body(MenuInk::MUTED),
                 Node {
@@ -369,6 +403,54 @@ fn spawn_pools_tray(parent: &mut ChildSpawnerCommands) {
                 },
                 PoolsCatalogFootnote,
             ));
+        });
+}
+
+fn spawn_shared_short_side(parent: &mut ChildSpawnerCommands, video: bool, label: &str) {
+    parent
+        .spawn(Node {
+            align_items: AlignItems::Center,
+            column_gap: Val::Px(4.0),
+            flex_shrink: 0.0,
+            ..default()
+        })
+        .with_children(|side| {
+            side.spawn((
+                Text::new(label),
+                MenuText::new(TextRole::Control, MenuInk::SECONDARY),
+            ));
+            side.spawn((
+                Text::new(if video { "480" } else { "1024" }),
+                TextLayout::new_with_no_wrap(),
+                MenuText::new(TextRole::Label, MenuInk::Readout),
+                Node {
+                    min_width: Val::Px(36.0),
+                    justify_content: JustifyContent::End,
+                    ..default()
+                },
+                PoolsSharedShortSideValue { video },
+            ));
+            for (delta, step_label) in [(-1, "\u{2212}"), (1, "+")] {
+                spawn_key(
+                    side,
+                    HudKey::raised(),
+                    Node {
+                        width: Val::Px(SMALL_KEY_HEIGHT),
+                        height: Val::Px(SMALL_KEY_HEIGHT),
+                        padding: UiRect::ZERO,
+                        ..key_node()
+                    },
+                    (
+                        PoolsSharedShortSideStep { video, delta },
+                        HoverTip::new(if video {
+                            "Shared minimum short side for videos in every pool"
+                        } else {
+                            "Shared minimum short side for images in every pool"
+                        }),
+                    ),
+                    Text::new(step_label),
+                );
+            }
         });
 }
 
@@ -587,7 +669,7 @@ fn spawn_search_tray(parent: &mut ChildSpawnerCommands) {
 
             // Live preview lead + resolved URLs well.
             tray.spawn((
-                Text::new("Tick a pool to see what a search will fetch."),
+                Text::new("Enable a pool to see what a search will fetch."),
                 MenuText::body(MenuInk::MUTED),
                 SearchPreviewLead,
             ));
@@ -947,6 +1029,7 @@ pub(crate) fn handle_input(
         Query<&Interaction, (Changed<Interaction>, With<PoolsAddToggleButton>)>,
         Query<(&Interaction, &PoolRowToggle), Changed<Interaction>>,
         Query<(&Interaction, &PoolRowRemoveButton), Changed<Interaction>>,
+        Query<(&Interaction, &PoolsSharedShortSideStep), Changed<Interaction>>,
         Query<&Interaction, (Changed<Interaction>, With<SearchQueryWell>)>,
         Query<&Interaction, (Changed<Interaction>, With<RunLatestSection>)>,
         Query<&Interaction, (Changed<Interaction>, With<PoolsFooterRankToggle>)>,
@@ -970,10 +1053,7 @@ pub(crate) fn handle_input(
                     .map(|r| r.pool.clone())
                     .collect();
                 for entry in added {
-                    saved.push(CrawlPool {
-                        entry,
-                        enabled: true,
-                    });
+                    saved.push(pool_with_shared_short_sides(entry, panel.short_sides));
                 }
                 let rev = panel.pools.state_revision;
                 panel.pools.add_drawer_open = false;
@@ -995,6 +1075,7 @@ pub(crate) fn handle_input(
         add_toggle,
         pool_toggles,
         pool_removes,
+        shared_short_sides,
         query_wells,
         latest_btns,
         rank_togs,
@@ -1085,6 +1166,16 @@ pub(crate) fn handle_input(
                 pools: saved,
                 remove_id: Some(rm_id),
             });
+        }
+
+        for (interaction, step) in &shared_short_sides {
+            if *interaction != Interaction::Pressed {
+                continue;
+            }
+            let floors = panel.short_sides.with_step(step.video, step.delta);
+            if floors != panel.short_sides {
+                panel.change_shared_short_sides(floors, now);
+            }
         }
     }
 
@@ -1216,6 +1307,7 @@ pub fn request_start_search(panel: &mut Panel) {
     };
 
     let want_key = PreviewKey {
+        short_sides: panel.short_sides,
         target: want_target.clone(),
         query: panel.pools.query.clone(),
         pool_ids: panel.pools.ticked_pool_ids(),
@@ -1571,6 +1663,27 @@ pub(crate) fn sync_pool_rows(
     }
 }
 
+pub(crate) fn sync_shared_short_sides(
+    panel: Res<Panel>,
+    pause: Res<PauseMenuState>,
+    mut values: Query<(&PoolsSharedShortSideValue, &mut Text)>,
+    mut keys: Query<(&PoolsSharedShortSideStep, &mut HudKey)>,
+) {
+    if !pause.discovering() || panel.workspace != DiscoveryWorkspace::Pools {
+        return;
+    }
+    let running = panel.pools.job_running();
+    for (marker, mut text) in &mut values {
+        let shown = panel.short_sides.floor_for(marker.video).to_string();
+        if text.0 != shown {
+            text.0 = shown;
+        }
+    }
+    for (_, mut key) in &mut keys {
+        key.disabled = running;
+    }
+}
+
 #[allow(clippy::type_complexity)]
 pub(crate) fn sync_search(
     panel: Res<Panel>,
@@ -1786,7 +1899,7 @@ pub(crate) fn sync_run_latest(
     }
     let latest_len = panel.pools.latest_staged.len().min(LATEST_STAGED_CAP);
     for mut node in &mut run_b.p1() {
-        node.display = display_if(latest_len == 0);
+        node.display = display_if(latest_len == 0 && panel.effective_pending_count() == 0);
     }
     for (cell, mut node) in &mut run_b.p2() {
         node.display = display_if(cell.0 < latest_len);
@@ -1987,14 +2100,14 @@ fn build_search_preview_copy(pools: &super::state::PoolsUiState) -> (String, Vec
     let ticked = pools.ticked_count();
     if ticked == 0 {
         return (
-            "Tick a pool to see what a search will fetch.".to_owned(),
+            "Enable a pool to see what a search will fetch.".to_owned(),
             Vec::new(),
         );
     }
     let runnable = pools.runnable_count();
     if runnable == 0 {
         return (
-            "Every ticked pool needs search terms.".to_owned(),
+            "Every enabled pool needs search terms.".to_owned(),
             Vec::new(),
         );
     }
@@ -2016,7 +2129,7 @@ fn build_search_preview_copy(pools: &super::state::PoolsUiState) -> (String, Vec
         }
     }
     let prefix = if !pools.any_ticked_uses_query() && !pools.query.trim().is_empty() {
-        "No ticked pool uses {query}; the terms are ignored. "
+        "No enabled pool uses {query}. Search terms will be ignored. "
     } else {
         ""
     };

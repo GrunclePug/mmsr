@@ -5,7 +5,7 @@
 //! counts, armed Discard all, and E4 batch-commit / fallback confirmation.
 
 use bevy::prelude::*;
-use bevy::ui::UiGlobalTransform;
+use bevy::ui::{RelativeCursorPosition, UiGlobalTransform};
 use bevy::window::PrimaryWindow;
 use spatial_api::{ControlOption, ReviewItem, ReviewOrder, DEFAULT_COMMIT_GRACE_MS};
 
@@ -13,8 +13,9 @@ use super::math::{
     format_tile_dims, format_tile_match, review_summary, thumbnail_bucket, ReviewSummary,
 };
 use super::state::{
-    destination_leaf, DiscoverTileCommand, DiscoveryUiAction, DiscoveryWorkspace, Panel,
-    PreviewTextureBank, ReviewTileSize,
+    destination_leaf, DiscoverInWorld, DiscoverTileCommand, DiscoverUiPointer,
+    DiscoverWorldCommand, DiscoveryUiAction, DiscoveryWorkspace, Panel, PreviewTextureBank,
+    ReviewTileSize,
 };
 use crate::choice_control::{
     choice_form, logical_rect, ChoiceForm, ComboChoices, ComboOwner, DiscoverComboState,
@@ -30,8 +31,9 @@ use crate::hud_style::{
 };
 use crate::input_bindings::{Action, ControlInput, UiPointerInput, DOUBLE_TAP_SECONDS};
 use crate::menu_style::{
-    key_node, spawn_chip_with, spawn_key, spawn_menu_body, spawn_segmented, spawn_segmented_with,
-    FocusRing, MenuInk, MenuScrollBody, MenuText, SMALL_KEY_HEIGHT, TOGGLE_SIZE,
+    key_node, spawn_chip_with, spawn_compact_slider_with_head, spawn_key, spawn_menu_body,
+    spawn_segmented, spawn_segmented_with, FocusRing, MenuInk, MenuScrollBody, MenuText,
+    SMALL_KEY_HEIGHT, TOGGLE_SIZE,
 };
 use crate::tile_grid::{pool_item_for_slot, TileGrid, TileVirtualWindow};
 use crate::{display_if, PauseMenuState, PauseScreen, ViewerUiButton};
@@ -39,8 +41,7 @@ use crate::{display_if, PauseMenuState, PauseScreen, ViewerUiButton};
 const TILE_GAP_PX: f32 = 8.0;
 const GRID_PAD_PX: f32 = 10.0;
 const TOOLBAR_GROUP_GAP_PX: f32 = 8.0;
-const CAPTION_H_UNTARGETED: f32 = 24.0;
-const CAPTION_H_TARGETED: f32 = 38.0;
+const TILE_SIZE_SLIDER_WIDTH: f32 = 148.0;
 const DISCARD_ARM_SECS: f64 = 3.5;
 const FALLBACK_CONFIRM_SECS: f64 = 4.0;
 const MAX_PILLS_PER_TILE: usize = 3;
@@ -71,13 +72,30 @@ pub struct ReviewSortSegment(pub usize);
 pub struct ReviewHideDupToggle;
 
 #[derive(Component)]
+pub struct ReviewShortSideTrack;
+
+#[derive(Component)]
+pub struct ReviewShortSideValue {
+    pub video: bool,
+}
+
+#[derive(Component)]
+pub struct ReviewShortSideStep {
+    pub video: bool,
+    pub delta: i32,
+}
+
+#[derive(Component)]
 pub struct ReviewSizeLabel;
 
 #[derive(Component)]
 pub struct ReviewSizeTrack;
 
 #[derive(Component)]
-pub struct ReviewSizeSegment(pub usize);
+pub struct ReviewSizeSlider;
+
+#[derive(Component)]
+pub struct ReviewSizeFill;
 
 #[derive(Component)]
 pub struct ReviewGridViewport;
@@ -143,6 +161,9 @@ pub struct ReviewTileActionsRow(pub usize, pub usize);
 
 #[derive(Component)]
 pub struct ReviewTilePreviewButton(pub usize, pub usize);
+
+#[derive(Component)]
+pub struct ReviewTilePreviewIcon(pub usize, pub usize);
 
 #[derive(Component)]
 pub struct ReviewTileOpenButton(pub usize, pub usize);
@@ -288,6 +309,8 @@ pub(crate) fn spawn(body: &mut ChildSpawnerCommands) {
         ws.spawn(Node {
             width: Val::Percent(100.0),
             min_height: Val::Px(26.0),
+            flex_wrap: FlexWrap::Wrap,
+            row_gap: Val::Px(6.0),
             align_items: AlignItems::Center,
             column_gap: Val::Px(10.0),
             flex_shrink: 0.0,
@@ -299,24 +322,18 @@ pub(crate) fn spawn(body: &mut ChildSpawnerCommands) {
                 ReviewWaitingCount,
             ));
             bar.spawn((
-                Text::new(
-                    "Click an image to keep it. Double-click to preview. Everything else is discarded when you save.",
-                ),
+                Text::default(),
                 TextLayout::new_with_no_wrap(),
                 MenuText::body(MenuInk::MUTED),
                 Node {
-                    flex_shrink: 1.0,
+                    flex_basis: Val::Px(0.0),
+                    flex_grow: 1.0,
                     min_width: Val::Px(0.0),
                     overflow: Overflow::clip(),
                     ..default()
                 },
                 ReviewToolbarHint,
             ));
-            bar.spawn(Node {
-                flex_grow: 1.0,
-                min_width: Val::Px(0.0),
-                ..default()
-            });
 
             // Sort (targeted only).
             // Each label sits closer to its own control than to the previous group.
@@ -369,24 +386,50 @@ pub(crate) fn spawn(body: &mut ChildSpawnerCommands) {
                 ));
             });
 
-            // Tile size S | M | L (hidden in compact).
+            // Shared image and video short sides, the same pair every pool uses.
             bar.spawn((
-                Text::new("Tiles"),
-                MenuText::new(TextRole::Control, MenuInk::SECONDARY),
                 Node {
+                    align_items: AlignItems::Center,
+                    column_gap: Val::Px(10.0),
                     flex_shrink: 0.0,
                     margin: UiRect::left(Val::Px(TOOLBAR_GROUP_GAP_PX)),
                     ..default()
                 },
-                ReviewSizeLabel,
-            ));
-            let size_track = spawn_segmented(
-                bar,
-                &["S", "M", "L"],
-                HudAccent::Hardware,
-                ReviewSizeSegment,
-            );
-            bar.commands().entity(size_track).insert(ReviewSizeTrack);
+                ReviewShortSideTrack,
+            ))
+            .with_children(|track| {
+                track.spawn((
+                    Text::new("Min short side (px)"),
+                    MenuText::new(TextRole::Control, MenuInk::SECONDARY),
+                ));
+                spawn_review_short_side(track, false, "Image");
+                spawn_review_short_side(track, true, "Video");
+            });
+
+            // Continuous tile size slider (hidden in compact).
+            bar.spawn((
+                Node {
+                    width: Val::Px(TILE_SIZE_SLIDER_WIDTH),
+                    flex_shrink: 0.0,
+                    margin: UiRect::left(Val::Px(TOOLBAR_GROUP_GAP_PX)),
+                    ..default()
+                },
+                ReviewSizeTrack,
+            ))
+            .with_children(|size| {
+                spawn_compact_slider_with_head(
+                    size,
+                    |head| {
+                        head.spawn((
+                            Text::new("Tiles"),
+                            MenuText::new(TextRole::Control, MenuInk::SECONDARY),
+                            ReviewSizeLabel,
+                        ));
+                    },
+                    ReviewSizeSlider,
+                    ReviewSizeFill,
+                );
+            });
         });
 
         // Grid well (`Chassis::tray()`) with virtualized `TileGrid` + floating `N new · Show` chip.
@@ -401,7 +444,7 @@ pub(crate) fn spawn(body: &mut ChildSpawnerCommands) {
                 ..default()
             },
             Chassis::tray(),
-            TileGrid::new(ReviewTileSize::Medium.min_width(), TILE_GAP_PX),
+            TileGrid::new(ReviewTileSize::MEDIUM.min_width(), TILE_GAP_PX),
             ReviewGridViewport,
         ))
         .with_children(|wrap| {
@@ -507,13 +550,61 @@ pub(crate) fn spawn(body: &mut ChildSpawnerCommands) {
     });
 }
 
+fn spawn_review_short_side(parent: &mut ChildSpawnerCommands, video: bool, label: &str) {
+    parent
+        .spawn(Node {
+            align_items: AlignItems::Center,
+            column_gap: Val::Px(4.0),
+            flex_shrink: 0.0,
+            ..default()
+        })
+        .with_children(|side| {
+            side.spawn((
+                Text::new(label),
+                MenuText::new(TextRole::Control, MenuInk::SECONDARY),
+            ));
+            side.spawn((
+                Text::new(if video { "480" } else { "1024" }),
+                TextLayout::new_with_no_wrap(),
+                MenuText::new(TextRole::Label, MenuInk::Readout),
+                Node {
+                    min_width: Val::Px(36.0),
+                    justify_content: JustifyContent::End,
+                    ..default()
+                },
+                ReviewShortSideValue { video },
+            ));
+            for (delta, step_label) in [(-1, "\u{2212}"), (1, "+")] {
+                spawn_key(
+                    side,
+                    HudKey::raised(),
+                    Node {
+                        width: Val::Px(SMALL_KEY_HEIGHT),
+                        height: Val::Px(SMALL_KEY_HEIGHT),
+                        padding: UiRect::ZERO,
+                        ..key_node()
+                    },
+                    (
+                        ReviewShortSideStep { video, delta },
+                        HoverTip::new(if video {
+                            "Shared minimum short side for videos in every pool and Review"
+                        } else {
+                            "Shared minimum short side for images in every pool and Review"
+                        }),
+                    ),
+                    Text::new(step_label),
+                );
+            }
+        });
+}
+
 fn spawn_pooled_row(parent: &mut ChildSpawnerCommands, row_idx: usize, columns: usize) {
     parent
         .spawn((
             Node {
                 display: Display::None,
                 width: Val::Percent(100.0),
-                grid_template_columns: RepeatedGridTrack::flex(columns.max(1) as u16, 1.0),
+                justify_content: JustifyContent::Center,
                 column_gap: Val::Px(TILE_GAP_PX),
                 flex_shrink: 0.0,
                 ..default()
@@ -638,6 +729,7 @@ fn spawn_pooled_tile(parent: &mut ChildSpawnerCommands, row: usize, col: usize) 
                         ))
                         .with_child((
                             ImageNode::new(HudIcon::Expand.handle()),
+                            ReviewTilePreviewIcon(row, col),
                             Node {
                                 width: Val::Px(13.0),
                                 height: Val::Px(13.0),
@@ -703,9 +795,11 @@ fn spawn_pooled_tile(parent: &mut ChildSpawnerCommands, row: usize, col: usize) 
                     });
             });
 
-            // Caption area (Line 1 always, Line 2 targeted only).
+            // Caption area stays spawned for layout queries, but is hidden:
+            // tile facts live on hover info only.
             tile.spawn((
                 Node {
+                    display: Display::None,
                     width: Val::Percent(100.0),
                     padding: UiRect::new(Val::Px(8.0), Val::Px(8.0), Val::Px(5.0), Val::Px(6.0)),
                     flex_direction: FlexDirection::Column,
@@ -730,6 +824,7 @@ fn spawn_pooled_tile(parent: &mut ChildSpawnerCommands, row: usize, col: usize) 
                 ));
                 cap.spawn((
                     Node {
+                        display: Display::None,
                         width: Val::Percent(100.0),
                         align_items: AlignItems::Baseline,
                         column_gap: Val::Px(6.0),
@@ -1047,17 +1142,21 @@ pub(crate) fn spawn_footer(foot: &mut ChildSpawnerCommands) {
 pub(crate) fn handle_input(
     mut panel: ResMut<Panel>,
     pause: Res<PauseMenuState>,
+    in_world: Option<Res<DiscoverInWorld>>,
+    discover_pointer: Option<Res<DiscoverUiPointer>>,
     time: Option<Res<Time<Real>>>,
     controls: ControlInput,
     pointer: UiPointerInput,
+    mouse_buttons: Res<ButtonInput<MouseButton>>,
     mut combo: ResMut<MenuCombobox>,
     mut combo_state: ResMut<DiscoverComboState>,
     mut tile_menu: ResMut<ContextMenu<DiscoverTileCommand>>,
     windows: Query<&Window, With<PrimaryWindow>>,
+    size_slider: Query<(Entity, &Interaction, &RelativeCursorPosition), With<ReviewSizeSlider>>,
     toolbar_and_footer: (
         Query<(&Interaction, &ReviewSortSegment), Changed<Interaction>>,
         Query<&Interaction, (Changed<Interaction>, With<ReviewHideDupToggle>)>,
-        Query<(&Interaction, &ReviewSizeSegment), Changed<Interaction>>,
+        Query<(&Interaction, &ReviewShortSideStep), Changed<Interaction>>,
         Query<&Interaction, (Changed<Interaction>, With<ReviewNewArrivalsChip>)>,
         Query<&Interaction, (Changed<Interaction>, With<ReviewEmptyActionButton>)>,
         Query<&Interaction, (Changed<Interaction>, With<ReviewDestComboButton>)>,
@@ -1122,10 +1221,11 @@ pub(crate) fn handle_input(
     }
 
     let sem = panel.semantic_active();
+    let mut floors = panel.short_sides;
     let (
         sort_segs,
         hide_dup,
-        size_segs,
+        short_sides,
         new_chip,
         empty_btn,
         dest_combo,
@@ -1155,11 +1255,29 @@ pub(crate) fn handle_input(
     if hide_dup.iter().any(|i| *i == Interaction::Pressed) {
         panel.review.hide_near_duplicates = !panel.review.hide_near_duplicates;
     }
-    if !panel.compact {
-        for (interaction, seg) in &size_segs {
-            if *interaction == Interaction::Pressed {
-                panel.review.tile_size = ReviewTileSize::from_index(seg.0);
+    if !panel.compact && mouse_buttons.pressed(MouseButton::Left) {
+        let pressed_by_pointer = discover_pointer
+            .as_deref()
+            .and_then(|pointer| pointer.pressed);
+        for (entity, interaction, cursor) in &size_slider {
+            let pressed =
+                *interaction == Interaction::Pressed || pressed_by_pointer == Some(entity);
+            if !pressed {
+                continue;
             }
+            if let Some(position) = cursor.normalized {
+                panel.review.tile_size = ReviewTileSize::new(position.x + 0.5);
+            }
+        }
+    }
+    for (interaction, step) in &short_sides {
+        if *interaction != Interaction::Pressed {
+            continue;
+        }
+        let next = panel.short_sides.with_step(step.video, step.delta);
+        if next != panel.short_sides {
+            floors = next;
+            panel.change_shared_short_sides(next, now);
         }
     }
     if new_chip.iter().any(|i| *i == Interaction::Pressed) {
@@ -1190,7 +1308,7 @@ pub(crate) fn handle_input(
 
     // 3. Footer actions (Select all, Clear, Discard all, Save N selected).
     if sel_all.iter().any(|i| *i == Interaction::Pressed) {
-        panel.review.select_all_visible(sem);
+        panel.review.select_all_visible(sem, floors);
     }
     if sel_clear.iter().any(|i| *i == Interaction::Pressed) {
         panel.review.clear_selection();
@@ -1221,12 +1339,35 @@ pub(crate) fn handle_input(
     let mut handled_sub_btn = false;
     for (interaction, pb) in &preview_btns {
         if *interaction == Interaction::Pressed {
-            if let Some(digest) = tile_slots
-                .iter()
-                .find(|(_, s, ..)| s.row == pb.0 && s.col == pb.1 && !s.digest.is_empty())
-                .map(|(_, s, ..)| s.digest.clone())
+            if let Some((digest, tile_rect, bucket)) =
+                tile_slots
+                    .iter()
+                    .find_map(|(_, slot, computed, transform)| {
+                        (slot.row == pb.0 && slot.col == pb.1 && !slot.digest.is_empty()).then(
+                            || {
+                                (
+                                    slot.digest.clone(),
+                                    logical_rect(computed, transform),
+                                    slot.bucket,
+                                )
+                            },
+                        )
+                    })
             {
-                open_preview(&mut panel, digest);
+                if panel.world_cards.contains(&digest) {
+                    panel
+                        .world_commands
+                        .push_back(DiscoverWorldCommand::Minimize { digest, tile_rect });
+                } else {
+                    panel.world_cards.insert(digest.clone());
+                    panel
+                        .world_commands
+                        .push_back(DiscoverWorldCommand::Expand {
+                            digest,
+                            tile_rect,
+                            bucket,
+                        });
+                }
                 handled_sub_btn = true;
                 break;
             }
@@ -1249,7 +1390,7 @@ pub(crate) fn handle_input(
     }
     if !handled_sub_btn && !panel.review.committing && !combo.is_open() {
         let shift = controls.pressed(Action::AddToSelection);
-        for (interaction, slot, ..) in &tile_slots {
+        for (interaction, slot, computed, transform) in &tile_slots {
             if interaction.is_changed()
                 && *interaction == Interaction::Pressed
                 && !slot.digest.is_empty()
@@ -1257,15 +1398,26 @@ pub(crate) fn handle_input(
                 let digest = slot.digest.clone();
                 panel.review.focused_digest = Some(digest.clone());
                 if shift {
-                    panel.review.select_range_to(&digest, sem);
+                    panel.review.select_range_to(&digest, sem, floors);
                 } else {
                     panel.review.toggle_select(&digest);
                     panel.review.selection_anchor = Some(digest.clone());
-                    // Double-click toggles twice (leaving selection unchanged) and opens Preview (§8.3).
+                    // Double-click toggles twice (leaving selection unchanged) and spawns the
+                    // image as a billboard in front of the camera, keeping its tile icon/image.
                     if let Some((prev_digest, prev_t)) = &panel.review.last_tile_click {
                         if prev_digest == &digest && now - *prev_t <= DOUBLE_TAP_SECONDS {
                             panel.review.last_tile_click = None;
-                            open_preview(&mut panel, digest);
+                            let tile_rect = logical_rect(computed, transform);
+                            if !panel.world_cards.contains(&digest) {
+                                panel.world_cards.insert(digest.clone());
+                            }
+                            panel
+                                .world_commands
+                                .push_back(DiscoverWorldCommand::SpawnBillboard {
+                                    digest: digest.clone(),
+                                    tile_rect,
+                                    bucket: slot.bucket,
+                                });
                             break;
                         }
                     }
@@ -1278,7 +1430,12 @@ pub(crate) fn handle_input(
 
     // Right-click on any visible tile -> ContextMenu<DiscoverTileCommand> (§8.3).
     if pointer.secondary_just_pressed() && !combo.is_open() {
-        if let Some(cursor_pos) = windows.single().ok().and_then(Window::cursor_position) {
+        if let Some(cursor_pos) = crate::interface_cursor_position(
+            &windows,
+            in_world.as_deref(),
+            discover_pointer.as_deref(),
+            &pause,
+        ) {
             if let Some((_, slot, ..)) = tile_slots.iter().find(|(_, slot, computed, transform)| {
                 !slot.digest.is_empty()
                     && computed.size().x > 0.0
@@ -1333,7 +1490,7 @@ pub(crate) fn handle_input(
     // 5. Keyboard actions in `DiscoveryReview` context (§8.3, §12).
     if !controls.typing() && !combo.is_open() && !tile_menu.is_open() {
         if controls.just_pressed(Action::DiscoverSelectAll) {
-            panel.review.select_all_visible(sem);
+            panel.review.select_all_visible(sem, floors);
         }
         if controls.just_pressed(Action::DiscoverClearSelection) {
             panel.review.clear_selection();
@@ -1342,10 +1499,10 @@ pub(crate) fn handle_input(
             handle_save_pressed(&mut panel, now);
         }
 
-        let vis = panel.review.visible_indices(sem);
+        let vis = panel.review.visible_indices(sem, floors);
         if !vis.is_empty() {
             let eff_size = if panel.compact {
-                ReviewTileSize::Small
+                ReviewTileSize::SMALL
             } else {
                 panel.review.tile_size
             };
@@ -1393,7 +1550,18 @@ pub(crate) fn handle_input(
 pub(crate) fn open_preview(panel: &mut Panel, digest: String) {
     panel.review.preview_digest = Some(digest.clone());
     panel.preview_source_focused = false;
-    panel.push_action(DiscoveryUiAction::RequestOriginal { digest });
+    if panel
+        .review
+        .items
+        .iter()
+        .any(|item| item.digest == digest && spatial_api::review_item_is_video(item))
+    {
+        panel.push_action(DiscoveryUiAction::RequestThumbnails {
+            requests: vec![(digest, 448)],
+        });
+    } else {
+        panel.push_action(DiscoveryUiAction::RequestOriginal { digest });
+    }
 }
 
 pub(crate) fn set_destination(panel: &mut Panel, destination: String) {
@@ -1457,7 +1625,8 @@ pub(crate) fn handle_save_pressed(panel: &mut Panel, now_secs: f64) {
         panel.review.clear_retry_state();
     }
 
-    let counts = panel.review.counts(panel.semantic_active());
+    let floors = panel.short_sides;
+    let counts = panel.review.counts(panel.semantic_active(), floors);
     if counts.selected == 0 {
         return;
     }
@@ -1528,16 +1697,30 @@ fn start_commit(panel: &mut Panel, save_selected: bool, _now_secs: f64) {
 #[allow(clippy::type_complexity)]
 pub(crate) fn sync_toolbar(
     panel: Res<Panel>,
+    theme: Res<HudTheme>,
+    fonts: Option<Res<HudFonts>>,
     pause: Res<PauseMenuState>,
     mut tb_q: ParamSet<(
         Query<&mut Node, With<ReviewWorkspaceRoot>>,
         Query<&mut EngravedLabel, With<ReviewWaitingCount>>,
-        Query<&mut Node, With<ReviewToolbarHint>>,
+        Query<(&mut Node, &ComputedNode, &mut Text), With<ReviewToolbarHint>>,
         Query<&mut Node, With<ReviewSortLabel>>,
         Query<(&mut Node, &mut HudSegmented), With<ReviewSortTrack>>,
         Query<&mut HudToggle, With<ReviewHideDupToggle>>,
-        Query<&mut Node, With<ReviewSizeLabel>>,
-        Query<(&mut Node, &mut HudSegmented), With<ReviewSizeTrack>>,
+        Query<
+            (
+                &mut Node,
+                Option<&ReviewSizeLabel>,
+                Option<&ReviewSizeTrack>,
+                Option<&ReviewSizeFill>,
+            ),
+            Or<(
+                With<ReviewSizeLabel>,
+                With<ReviewSizeTrack>,
+                With<ReviewSizeFill>,
+            )>,
+        >,
+        Query<(&ReviewShortSideValue, &mut Text)>,
     )>,
     mut initialized: Local<bool>,
     mut was_shown: Local<bool>,
@@ -1569,8 +1752,25 @@ pub(crate) fn sync_toolbar(
             lbl.text = waiting_label.clone();
         }
     }
-    for mut node in &mut tb_q.p2() {
+    for (mut node, computed, mut text) in &mut tb_q.p2() {
         node.display = display_if(!compact);
+        if !compact {
+            let width = computed.size().x * computed.inverse_scale_factor() - 6.0;
+            let hint = [
+                "Click to keep. Double-click to bring forward. Saving discards the rest.",
+                "Click to keep. Saving discards the rest.",
+                "Click to keep.",
+            ]
+            .into_iter()
+            .find(|hint| {
+                measure_text_width_with_fonts(hint, TextRole::Body, &theme, fonts.as_deref())
+                    <= width
+            })
+            .unwrap_or_default();
+            if text.0 != hint {
+                text.0 = hint.to_owned();
+            }
+        }
     }
     for mut node in &mut tb_q.p3() {
         node.display = display_if(sem);
@@ -1585,12 +1785,20 @@ pub(crate) fn sync_toolbar(
     for mut tog in &mut tb_q.p5() {
         tog.on = panel.review.hide_near_duplicates;
     }
-    for mut node in &mut tb_q.p6() {
-        node.display = display_if(!compact);
+    let fill = Val::Percent(panel.review.tile_size.fraction() * 100.0);
+    for (mut node, label, track, fill_node) in &mut tb_q.p6() {
+        if label.is_some() || track.is_some() {
+            node.display = display_if(!compact);
+        }
+        if fill_node.is_some() && node.width != fill {
+            node.width = fill;
+        }
     }
-    for (mut node, mut seg) in &mut tb_q.p7() {
-        node.display = display_if(!compact);
-        seg.selected = panel.review.tile_size.index();
+    for (marker, mut text) in &mut tb_q.p7() {
+        let shown = panel.short_sides.floor_for(marker.video).to_string();
+        if text.0 != shown {
+            text.0 = shown;
+        }
     }
 }
 
@@ -1634,7 +1842,7 @@ pub(crate) fn sync_grid_layout(
     }
 
     let eff_size = if compact {
-        ReviewTileSize::Small
+        ReviewTileSize::SMALL
     } else {
         panel.review.tile_size
     };
@@ -1665,18 +1873,13 @@ pub(crate) fn sync_grid_layout(
     panel.review.grid_height = view_h;
     panel.review.grid_scroll_y = scroll_y;
 
-    let visible = panel.review.visible_indices(sem);
-    let caption_h = if sem {
-        CAPTION_H_TARGETED
-    } else {
-        CAPTION_H_UNTARGETED
-    };
+    let visible = panel.review.visible_indices(sem, panel.short_sides);
     let grid = TileGrid::new(eff_size.min_width(), TILE_GAP_PX);
     let show_skeletons =
         panel.review.loading && panel.review.items.is_empty() && panel.review.index_error.is_none();
     let skeleton_count = if show_skeletons {
         let cols = grid.columns(avail_w);
-        let est_row_h = grid.cell_width(avail_w) + caption_h;
+        let est_row_h = grid.cell_min.min(avail_w);
         let vis_rows = grid.required_pool_rows(view_h, est_row_h).clamp(1, 3);
         (vis_rows * cols).clamp(cols, 24)
     } else {
@@ -1687,7 +1890,7 @@ pub(crate) fn sync_grid_layout(
     } else {
         visible.len()
     };
-    let layout = grid.layout(avail_w, grid_item_count, caption_h);
+    let layout = grid.fixed_layout(avail_w, grid_item_count);
     let vwin = grid.virtual_window(&layout, grid_item_count, scroll_y, view_h);
 
     if !show_skeletons
@@ -1825,6 +2028,7 @@ pub(crate) fn sync_empty_view(
 pub(crate) fn sync_tiles_a(
     mut panel: ResMut<Panel>,
     pause: Res<PauseMenuState>,
+    in_world: Option<Res<DiscoverInWorld>>,
     theme: Res<HudTheme>,
     tex_bank: Res<PreviewTextureBank>,
     images: Option<Res<Assets<Image>>>,
@@ -1860,7 +2064,7 @@ pub(crate) fn sync_tiles_a(
     }
 
     let sem = panel.semantic_active();
-    let visible = panel.review.visible_indices(sem);
+    let visible = panel.review.visible_indices(sem, panel.short_sides);
     let show_empty = pool_meta.show_empty;
     let show_skeletons = pool_meta.show_skeletons;
     let skeleton_count = pool_meta.skeleton_count;
@@ -1868,7 +2072,7 @@ pub(crate) fn sync_tiles_a(
     let cell_width = pool_meta.cell_width.max(120.0);
     let pool_rows = pool_meta.pool_rows.max(1);
     let cols = pool_meta.columns.max(1);
-    let scale_factor = windows.single().ok().map_or(1.0, Window::scale_factor);
+    let scale_factor = crate::interface_scale_factor(&windows, in_world.as_deref(), &pause);
     let bucket = thumbnail_bucket(cell_width, scale_factor);
 
     let item_for_slot = |slot_r: usize, slot_c: usize| -> Option<&ReviewItem> {
@@ -1886,6 +2090,10 @@ pub(crate) fn sync_tiles_a(
 
     for (pr, mut node) in &mut tile_a.p0() {
         let active_row = !show_empty && pr.0 < vwin.materialized_rows();
+        if active_row && node.height != Val::Px(cell_width) {
+            node.grid_template_columns = RepeatedGridTrack::px(cols as u16, cell_width);
+            node.height = Val::Px(cell_width);
+        }
         node.display = if active_row {
             Display::Grid
         } else {
@@ -1963,7 +2171,7 @@ pub(crate) fn sync_tiles_a(
                 *border = BorderColor::all(if hovered { hover_border } else { subtle_border });
             }
             if grid_active {
-                tip.0 = format_tile_dims(
+                let mut hover = format_tile_dims(
                     item.width,
                     item.height,
                     &item.format,
@@ -1971,6 +2179,14 @@ pub(crate) fn sync_tiles_a(
                     cell_width,
                 )
                 .1;
+                if sem {
+                    if let Some(score) = &item.score {
+                        let (match_label, delta_label) =
+                            format_tile_match(score.match_score, score.delta, cell_width);
+                        hover = format!("{hover} \u{00b7} {match_label} \u{00b7} {delta_label}");
+                    }
+                }
+                tip.0 = hover;
             } else {
                 tip.0.clear();
             }
@@ -2110,12 +2326,12 @@ fn tile_pills(
 pub(crate) fn sync_tiles_b(
     panel: Res<Panel>,
     pause: Res<PauseMenuState>,
-    theme: Res<HudTheme>,
     pool_meta: Res<ReviewGridPoolMeta>,
     mut action_tips: Query<
         (&mut HoverTip, Has<ReviewTilePreviewButton>),
         Or<(With<ReviewTilePreviewButton>, With<ReviewTileOpenButton>)>,
     >,
+    mut preview_icons: Query<(&ReviewTilePreviewIcon, &mut ImageNode)>,
     mut tile_b: ParamSet<(
         Query<(&ReviewTilePillLamp, &mut StatusLamp)>,
         Query<(&ReviewTilePillText, &mut Text)>,
@@ -2136,7 +2352,7 @@ pub(crate) fn sync_tiles_b(
             tip.0.clear();
         } else if tip.0.is_empty() {
             tip.0.push_str(if preview {
-                "Preview (I)"
+                "Show in world"
             } else {
                 "Open in default app (O)"
             });
@@ -2144,15 +2360,13 @@ pub(crate) fn sync_tiles_b(
     }
 
     let sem = panel.semantic_active();
-    let visible = panel.review.visible_indices(sem);
+    let visible = panel.review.visible_indices(sem, panel.short_sides);
     let show_empty = pool_meta.show_empty;
     let show_skeletons = pool_meta.show_skeletons;
     let vwin = &pool_meta.vwin;
     let cell_width = pool_meta.cell_width.max(120.0);
     let pool_rows = pool_meta.pool_rows.max(1);
     let cols = pool_meta.columns.max(1);
-    // The check's gold, not the orange-brown tint of the Save action.
-    let sel_wash = ui_color(theme.search.highlight.with_alpha(0.07));
     let current_scope = panel.review.scope.clone();
     let failed_map = &panel.review.failed_digests;
 
@@ -2164,6 +2378,19 @@ pub(crate) fn sync_tiles_b(
         let item_idx = *visible.get(vis_idx)?;
         panel.review.items.get(item_idx)
     };
+
+    for (icon, mut image) in &mut preview_icons {
+        let in_world = item_for_slot(icon.0, icon.1)
+            .is_some_and(|item| panel.world_cards.contains(&item.digest));
+        let handle = if in_world {
+            HudIcon::Minimize.handle()
+        } else {
+            HudIcon::Expand.handle()
+        };
+        if image.image != handle {
+            image.image = handle;
+        }
+    }
 
     for (p, mut lamp) in &mut tile_b.p0() {
         if let Some(item) = item_for_slot(p.0, p.1) {
@@ -2187,23 +2414,9 @@ pub(crate) fn sync_tiles_b(
         }
     }
 
-    let side_pad = if cell_width < 150.0 { 4.0 } else { 8.0 };
-    for (cap, mut node, mut bg) in &mut tile_b.p2() {
-        if let Some(item) = item_for_slot(cap.0, cap.1) {
-            node.padding = UiRect::new(
-                Val::Px(side_pad),
-                Val::Px(side_pad),
-                Val::Px(5.0),
-                Val::Px(6.0),
-            );
-            bg.0 = if panel.review.selected.contains(&item.digest) {
-                sel_wash
-            } else {
-                Color::NONE
-            };
-        } else {
-            bg.0 = Color::NONE;
-        }
+    for (_cap, mut node, mut bg) in &mut tile_b.p2() {
+        node.display = Display::None;
+        bg.0 = Color::NONE;
     }
     for (dims, mut text) in &mut tile_b.p3() {
         if let Some(item) = item_for_slot(dims.0, dims.1) {
@@ -2221,9 +2434,8 @@ pub(crate) fn sync_tiles_b(
             text.0.clear();
         }
     }
-    for (l2, mut node) in &mut tile_b.p4() {
-        let has_score = item_for_slot(l2.0, l2.1).is_some_and(|i| i.score.is_some());
-        node.display = display_if(sem && has_score);
+    for (_l2, mut node) in &mut tile_b.p4() {
+        node.display = Display::None;
     }
     for (m, mut text, mut style) in &mut tile_b.p5() {
         if let Some(item) = item_for_slot(m.0, m.1) {
@@ -2265,7 +2477,7 @@ fn footer_shedding(
     win_w: f32,
 ) -> (f32, bool, bool, f32, String) {
     let sem = panel.semantic_active();
-    let counts = panel.review.counts(sem);
+    let counts = panel.review.counts(sem, panel.short_sides);
     let summary = review_summary(counts);
     let bar_w = (win_w - 36.0 - 32.0).min(1608.0) - 22.0;
     let cta_w = if panel.compact {
@@ -2321,6 +2533,7 @@ fn footer_shedding(
 pub(crate) fn sync_footer_dest(
     panel: Res<Panel>,
     pause: Res<PauseMenuState>,
+    in_world: Option<Res<DiscoverInWorld>>,
     theme: Res<HudTheme>,
     fonts: Option<Res<HudFonts>>,
     mut combo_state: ResMut<DiscoverComboState>,
@@ -2365,7 +2578,7 @@ pub(crate) fn sync_footer_dest(
         combo_state.destination = None;
     }
 
-    let win_w = windows.single().ok().map_or(1440.0, Window::width);
+    let win_w = crate::interface_window_width(&windows, in_world.as_deref(), &pause);
     let (picker_w, _show_sel, show_save_to, _cta_w, _disc_lbl) =
         footer_shedding(&panel, &theme, fonts.as_deref(), win_w);
 
@@ -2425,6 +2638,7 @@ pub(crate) fn sync_footer_dest(
 pub(crate) fn sync_footer_summary(
     panel: Res<Panel>,
     pause: Res<PauseMenuState>,
+    in_world: Option<Res<DiscoverInWorld>>,
     theme: Res<HudTheme>,
     fonts: Option<Res<HudFonts>>,
     windows: Query<&Window, With<PrimaryWindow>>,
@@ -2440,10 +2654,10 @@ pub(crate) fn sync_footer_summary(
         return;
     }
     let sem = panel.semantic_active();
-    let counts = panel.review.counts(sem);
+    let counts = panel.review.counts(sem, panel.short_sides);
     let summary = review_summary(counts);
     let form = choice_form(panel.pools.destinations.len(), false);
-    let win_w = windows.single().ok().map_or(1440.0, Window::width);
+    let win_w = crate::interface_window_width(&windows, in_world.as_deref(), &pause);
     let (_, show_sel_keys, _, _, _) = footer_shedding(&panel, &theme, fonts.as_deref(), win_w);
 
     for mut n in &mut summary_q.p0() {
@@ -2509,6 +2723,7 @@ pub(crate) fn sync_footer_summary(
 pub(crate) fn sync_footer_keys(
     panel: Res<Panel>,
     pause: Res<PauseMenuState>,
+    in_world: Option<Res<DiscoverInWorld>>,
     theme: Res<HudTheme>,
     fonts: Option<Res<HudFonts>>,
     windows: Query<&Window, With<PrimaryWindow>>,
@@ -2525,9 +2740,9 @@ pub(crate) fn sync_footer_keys(
         return;
     }
     let sem = panel.semantic_active();
-    let counts = panel.review.counts(sem);
+    let counts = panel.review.counts(sem, panel.short_sides);
     let dests = &panel.pools.destinations;
-    let win_w = windows.single().ok().map_or(1440.0, Window::width);
+    let win_w = crate::interface_window_width(&windows, in_world.as_deref(), &pause);
     let (_, _, _, cta_w, discard_label) = footer_shedding(&panel, &theme, fonts.as_deref(), win_w);
 
     for mut k in &mut keys_q.p0() {

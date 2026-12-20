@@ -543,6 +543,7 @@ mod tests {
         app.insert_resource(PauseMenuState {
             paused: true,
             screen: PauseScreen::Windows,
+            ..default()
         });
         app.init_resource::<WindowPicker>();
         let mut entry = TextEntry::default();

@@ -164,10 +164,22 @@ fn style_menu_text(
 #[require(Node)]
 pub(crate) struct MenuScrim;
 
-fn style_scrims(theme: Res<HudTheme>, mut scrims: Query<(Ref<MenuScrim>, &mut BackgroundColor)>) {
+fn style_scrims(
+    theme: Res<HudTheme>,
+    pause_menu: Res<PauseMenuState>,
+    in_world: Option<Res<crate::DiscoverInWorld>>,
+    mut scrims: Query<(Ref<MenuScrim>, &mut BackgroundColor)>,
+) {
+    let in_world_enabled = in_world.as_deref().is_some_and(|world| world.enabled);
+    let shown = pause_menu.paused || (pause_menu.discovering() && !in_world_enabled);
     for (scrim, mut color) in &mut scrims {
-        if theme.is_changed() || scrim.is_added() {
-            let shade = theme.void.background.bottom.with_alpha(SCRIM_ALPHA);
+        if theme.is_changed() || scrim.is_added() || pause_menu.is_changed() {
+            let shade =
+                theme
+                    .void
+                    .background
+                    .bottom
+                    .with_alpha(if shown { SCRIM_ALPHA } else { 0.0 });
             color.set_if_neq(BackgroundColor(ui_color(shade)));
         }
     }
@@ -394,8 +406,8 @@ pub fn spawn_menu_head_slots(
 
 /// Pixels one line of a mouse wheel scrolls a menu body.
 const WHEEL_LINE_PIXELS: f32 = 28.0;
-/// Width of a menu body's scroll thumb.
-const SCROLL_THUMB_WIDTH: f32 = 4.0;
+/// Width of a menu body's scroll thumb. Wide enough to grab and drag.
+const SCROLL_THUMB_WIDTH: f32 = 8.0;
 
 /// Marks a UI region (such as a 3D target viewport) that captures mouse-wheel
 /// input itself: when the pointer is over any visible `WheelCaptureArea`,
@@ -470,6 +482,9 @@ pub(crate) fn spawn_menu_body(
                         ..default()
                     },
                     Chassis::well().with_radius(SCROLL_THUMB_WIDTH * 0.5),
+                    Interaction::default(),
+                    FocusPolicy::Block,
+                    RelativeCursorPosition::default(),
                     MenuScrollBar::Track,
                 ))
                 .with_child((
@@ -479,6 +494,7 @@ pub(crate) fn spawn_menu_body(
                         ..default()
                     },
                     Chassis::raised().with_radius(SCROLL_THUMB_WIDTH * 0.5),
+                    FocusPolicy::Pass,
                     MenuScrollBar::Thumb,
                 ));
         });
@@ -521,6 +537,33 @@ type MenuScrollBarQuery<'w, 's> = Query<
     Without<MenuScrollContent>,
 >;
 
+type MenuScrollTrackDragQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static MenuScrollBar,
+        &'static Interaction,
+        &'static RelativeCursorPosition,
+        &'static ChildOf,
+    ),
+>;
+
+/// Scroll offset that puts the thumb under `cursor_y` on a track, matching
+/// the controls-sheet scrollbar.
+fn menu_scroll_offset_at(cursor_y: f32, view: f32, full: f32, max_offset: f32) -> f32 {
+    if max_offset <= 0.0 || full <= 0.0 {
+        return 0.0;
+    }
+    let thumb_fraction = (view / full).clamp(0.0, 1.0);
+    let travel = (1.0 - thumb_fraction).max(0.0);
+    if travel <= 0.0 {
+        return 0.0;
+    }
+    let top = cursor_y.clamp(0.0, 1.0) - thumb_fraction * 0.5;
+    (top / travel).clamp(0.0, 1.0) * max_offset
+}
+
 fn is_visible_rect(computed: &ComputedNode, inherited_vis: Option<&InheritedVisibility>) -> bool {
     computed.size().x > 0.0 && computed.size().y > 0.0 && inherited_vis.is_none_or(|vis| vis.get())
 }
@@ -536,12 +579,31 @@ fn scroll_menu_bodies(
     pause_menu: Res<PauseMenuState>,
     combo: Option<Res<crate::choice_control::MenuCombobox>>,
     windows: Query<&Window, With<PrimaryWindow>>,
+    in_world: Option<Res<crate::DiscoverInWorld>>,
+    discover_pointer: Option<Res<crate::DiscoverUiPointer>>,
     captures: WheelCaptureQuery,
     mut bodies: MenuBodyQuery,
     contents: Query<&ComputedNode, With<MenuScrollContent>>,
     frames: Query<&Children>,
     mut bars: MenuScrollBarQuery,
+    track_drags: MenuScrollTrackDragQuery,
 ) {
+    let discover_pointer_ref = discover_pointer.as_deref();
+    let dragged_track =
+        track_drags
+            .iter()
+            .find_map(|(entity, part, interaction, cursor, child_of)| {
+                let pressed = *part == MenuScrollBar::Track
+                    && (*interaction == Interaction::Pressed
+                        || discover_pointer_ref
+                            .is_some_and(|pointer| pointer.pressed == Some(entity)));
+                pressed
+                    .then(|| {
+                        crate::cursor_fraction(cursor)
+                            .map(|fraction| (child_of.parent(), fraction.y))
+                    })
+                    .flatten()
+            });
     let raw_pixels: f32 = wheel
         .read()
         .map(|event| match event.unit {
@@ -549,7 +611,12 @@ fn scroll_menu_bodies(
             MouseScrollUnit::Pixel => event.y,
         })
         .sum();
-    let cursor = windows.single().ok().and_then(Window::cursor_position);
+    let cursor = crate::interface_cursor_position(
+        &windows,
+        in_world.as_deref(),
+        discover_pointer_ref,
+        &pause_menu,
+    );
     let top_capture_stack = cursor.and_then(|pos| {
         captures
             .iter()
@@ -575,9 +642,11 @@ fn scroll_menu_bodies(
             bodies
                 .iter()
                 .filter(|(_, body, viewport, transform, vis, ..)| {
-                    pause_menu.paused
-                        && pause_menu.screen == body.0
-                        && is_visible_rect(viewport, *vis)
+                    (if body.0 == PauseScreen::Discover {
+                        pause_menu.discovering()
+                    } else {
+                        pause_menu.paused && pause_menu.screen == body.0
+                    }) && is_visible_rect(viewport, *vis)
                         && logical_rect(viewport, transform).contains(pos)
                         && top_capture_stack.is_none_or(|cap_idx| viewport.stack_index > cap_idx)
                 })
@@ -589,7 +658,11 @@ fn scroll_menu_bodies(
     };
 
     for (entity, body, viewport, _transform, vis, mut scroll, children, frame) in &mut bodies {
-        let shown = pause_menu.paused && pause_menu.screen == body.0;
+        let shown = if body.0 == PauseScreen::Discover {
+            pause_menu.discovering()
+        } else {
+            pause_menu.paused && pause_menu.screen == body.0
+        };
         if !shown {
             if scroll.y != 0.0 {
                 scroll.y = 0.0;
@@ -623,7 +696,12 @@ fn scroll_menu_bodies(
         } else {
             0.0
         };
-        let offset = (scroll.y - delta).clamp(0.0, max_offset);
+        let offset = match dragged_track {
+            Some((frame_entity, cursor_y)) if frame_entity == frame.parent() => {
+                menu_scroll_offset_at(cursor_y, view, full, max_offset)
+            }
+            _ => (scroll.y - delta).clamp(0.0, max_offset),
+        };
         if scroll.y != offset {
             scroll.y = offset;
         }
@@ -1696,7 +1774,9 @@ mod tests {
         assert_eq!(app.world().get::<ScrollPosition>(body_b).unwrap().y, 80.0);
 
         // 4. Closing the Discover screen resets both bodies to 0.
-        app.world_mut().resource_mut::<PauseMenuState>().paused = false;
+        app.world_mut()
+            .resource_mut::<PauseMenuState>()
+            .close_discovery();
         app.update();
         assert_eq!(app.world().get::<ScrollPosition>(body_a).unwrap().y, 0.0);
         assert_eq!(app.world().get::<ScrollPosition>(body_b).unwrap().y, 0.0);
@@ -1807,5 +1887,106 @@ mod tests {
         assert_eq!(world.query::<&CustomFill>().iter(&world).count(), 1);
         // Header lamp + 1 lit chip lamp = 2 lamps (chip without tone has none).
         assert_eq!(world.query::<&StatusLamp>().iter(&world).count(), 2);
+    }
+
+    #[test]
+    fn menu_scroll_offset_at_puts_the_thumb_under_the_cursor() {
+        // 300 visible of 900 full: thumb is 1/3 tall, travel is 2/3.
+        let offset = |y: f32| menu_scroll_offset_at(y, 300.0, 900.0, 600.0);
+        assert_eq!(offset(0.0), 0.0);
+        assert_eq!(offset(1.0), 600.0);
+        assert!((offset(0.5) - 300.0).abs() < 1e-3);
+        assert!((offset(0.75) - 525.0).abs() < 1e-3);
+        assert_eq!(offset(-2.0), 0.0);
+        assert_eq!(offset(4.0), 600.0);
+        assert_eq!(menu_scroll_offset_at(0.5, 300.0, 300.0, 600.0), 0.0);
+        assert_eq!(menu_scroll_offset_at(0.5, 300.0, 900.0, 0.0), 0.0);
+    }
+
+    #[test]
+    fn menu_scroll_track_drag_grabs_and_moves_the_body_thumb() {
+        fn drag_app() -> (App, Entity, Entity) {
+            let mut app = App::new();
+            app.add_plugins(MinimalPlugins)
+                .add_message::<MouseWheel>()
+                .init_resource::<PauseMenuState>()
+                .init_resource::<crate::DiscoverInWorld>()
+                .init_resource::<crate::DiscoverUiPointer>()
+                .add_systems(Update, scroll_menu_bodies);
+            app.world_mut()
+                .resource_mut::<PauseMenuState>()
+                .open_discovery();
+            let world = app.world_mut();
+            let frame = world.spawn(Node::default()).id();
+            let body = world
+                .spawn((
+                    Node::default(),
+                    ComputedNode {
+                        size: Vec2::new(300.0, 300.0),
+                        inverse_scale_factor: 1.0,
+                        ..default()
+                    },
+                    UiGlobalTransform::from(bevy::math::Affine2::from_translation(Vec2::new(
+                        150.0, 200.0,
+                    ))),
+                    InheritedVisibility::VISIBLE,
+                    ScrollPosition::default(),
+                    MenuScrollBody(PauseScreen::Discover),
+                    ChildOf(frame),
+                ))
+                .id();
+            world.spawn((
+                ComputedNode {
+                    size: Vec2::new(300.0, 900.0),
+                    inverse_scale_factor: 1.0,
+                    ..default()
+                },
+                MenuScrollContent,
+                ChildOf(body),
+            ));
+            let track = world
+                .spawn((
+                    Node::default(),
+                    MenuScrollBar::Track,
+                    Interaction::Pressed,
+                    RelativeCursorPosition {
+                        cursor_over: true,
+                        normalized: Some(Vec2::new(0.0, 0.25)),
+                    },
+                    ChildOf(frame),
+                ))
+                .id();
+            world.spawn((Node::default(), MenuScrollBar::Thumb, ChildOf(track)));
+            (app, body, track)
+        }
+
+        // Direct press-drag: cursor_y 0.75 puts the thumb at 87.5% of travel.
+        let (mut app, body, _) = drag_app();
+        app.update();
+        let scroll = app.world().get::<ScrollPosition>(body).unwrap().y;
+        assert!((scroll - 525.0).abs() < 0.01, "drag scroll {scroll}");
+
+        // Held drag while the pointer mapping keeps the track pressed through
+        // `DiscoverUiPointer.pressed`, even though focus reset Interaction to
+        // Hovered for the offscreen UI camera.
+        let (mut app, body, track) = drag_app();
+        {
+            let world = app.world_mut();
+            *world.get_mut::<Interaction>(track).unwrap() = Interaction::Hovered;
+            *world.get_mut::<RelativeCursorPosition>(track).unwrap() = RelativeCursorPosition {
+                cursor_over: true,
+                normalized: Some(Vec2::new(0.0, 0.5)),
+            };
+            let mut world_resource = world.resource_mut::<crate::DiscoverInWorld>();
+            world_resource.enabled = true;
+            world_resource.camera = Some(Entity::PLACEHOLDER);
+            world_resource.size = UVec2::new(1600, 900);
+            let mut pointer = world.resource_mut::<crate::DiscoverUiPointer>();
+            pointer.cursor = Some(Vec2::new(150.0, 200.0));
+            pointer.pressed = Some(track);
+        }
+        app.update();
+        let scroll = app.world().get::<ScrollPosition>(body).unwrap().y;
+        assert!((scroll - 600.0).abs() < 0.01, "held pointer drag {scroll}");
     }
 }

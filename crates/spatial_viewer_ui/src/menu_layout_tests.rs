@@ -1661,7 +1661,7 @@ mod discover_layout_tests {
             );
         }
 
-        // Unticked catalog-only pool -> summary = "Tick one below or add a pool".
+        // Unticked catalog-only pool -> summary = "Enable a pool or add one".
         app.world_mut().resource_mut::<Panel>().pools.pools =
             vec![sample_pool("cat-1", true, false, false)];
         settle(&mut app);
@@ -1671,7 +1671,7 @@ mod discover_layout_tests {
                 .query_filtered::<&Text, With<PoolsFooterSummary>>()
                 .single(world)
                 .unwrap();
-            assert_eq!(sum.0, "Tick one below or add a pool");
+            assert_eq!(sum.0, "Enable a pool or add one");
         }
 
         // Mid-run with N=12 pending -> Review 12 -> enabled and matches tab badge!
@@ -1774,11 +1774,13 @@ mod discover_layout_tests {
                 assert!(panel.review.selected.is_empty());
             }
 
-            // Check S, M, L tile cells fit cleanly inside their tile bounds.
+            // Check continuous tile sizes (small, middle, large fractions) fit
+            // cleanly inside their tile bounds.
             for tile_size in [
-                ReviewTileSize::Small,
-                ReviewTileSize::Medium,
-                ReviewTileSize::Large,
+                ReviewTileSize::new(0.0),
+                ReviewTileSize::new(0.35),
+                ReviewTileSize::new(0.65),
+                ReviewTileSize::new(1.0),
             ] {
                 app.world_mut().resource_mut::<Panel>().review.tile_size = tile_size;
                 settle(&mut app);
@@ -2227,6 +2229,7 @@ mod discover_layout_tests {
                 pools: Vec::new(),
             });
             p.pools.preview_key = Some(crate::discovery_panel::PreviewKey {
+                short_sides: p.short_sides,
                 target: None,
                 query: String::new(),
                 pool_ids: vec!["a".into()],
@@ -3419,6 +3422,23 @@ mod discover_layout_tests {
             assert!(
                 tile_d.starts_with(&d),
                 "{size}: tile {tile_d:?} vs preview {d:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn review_hint_fits_before_the_sort_controls() {
+        use crate::discovery_panel::review::ReviewToolbarHint;
+        for width in [1600, 1366, 1280] {
+            let mut app = rv_review(UVec2::new(width, 1000), 8);
+            let hint = rv_one::<ReviewToolbarHint>(&mut app);
+            let world = app.world();
+            let bounds = logical_rect(world, hint);
+            let layout = world.get::<TextLayoutInfo>(hint).unwrap();
+            let glyph_width = layout.size.x / layout.scale_factor.max(f32::EPSILON);
+            assert!(
+                glyph_width <= bounds.width() + 1.0,
+                "{width}: {glyph_width}px hint overflowed its {bounds:?} slot"
             );
         }
     }

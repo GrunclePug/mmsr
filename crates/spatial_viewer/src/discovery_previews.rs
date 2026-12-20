@@ -96,8 +96,6 @@ pub struct DiscoveryPreviewLoader {
     wanted_original: Option<String>,
     /// Last fetched original raw bytes (reused by `Open in default app` without re-fetching).
     cached_original_raw: Option<(String, OriginalBytes)>,
-    /// Active preview original GPU handle (freed when preview changes).
-    active_original_handle: Option<Handle<Image>>,
     /// Queried GPU `max_texture_dimension_2d` (or [`DEFAULT_MAX_TEXTURE_DIMENSION`]).
     pub max_texture_dim: u32,
     /// Toast messages produced by async `Open in default app` errors.
@@ -116,7 +114,6 @@ impl Default for DiscoveryPreviewLoader {
             lru_order: VecDeque::new(),
             wanted_original: None,
             cached_original_raw: None,
-            active_original_handle: None,
             max_texture_dim: DEFAULT_MAX_TEXTURE_DIMENSION,
             pending_notices: Vec::new(),
         }
@@ -125,12 +122,7 @@ impl Default for DiscoveryPreviewLoader {
 
 impl DiscoveryPreviewLoader {
     /// Resets session-scoped caches when the session changes.
-    pub fn sync_session(
-        &mut self,
-        session_id: Option<&str>,
-        bank: &mut PreviewTextureBank,
-        images: &mut Assets<Image>,
-    ) {
+    pub fn sync_session(&mut self, session_id: Option<&str>, bank: &mut PreviewTextureBank) {
         if self.active_session.as_deref() == session_id {
             return;
         }
@@ -140,17 +132,11 @@ impl DiscoveryPreviewLoader {
         self.lru_order.clear();
         self.wanted_original = None;
         self.cached_original_raw = None;
-        for (_, h) in bank.thumbnails.drain() {
-            images.remove(h.id());
-        }
+        // Drop cache handles. A world card may still own the same texture.
+        bank.thumbnails.clear();
         bank.failed_thumbnails.clear();
-        for (_, h) in bank.originals.drain() {
-            images.remove(h.id());
-        }
+        bank.originals.clear();
         bank.original_status.clear();
-        if let Some(h) = self.active_original_handle.take() {
-            images.remove(h.id());
-        }
     }
 
     /// Queues bucketed thumbnail requests (`256`/`384`/`448`), respecting the
@@ -446,15 +432,11 @@ fn poll_preview_loader(
                             && decoded.height <= loader.max_texture_dim =>
                     {
                         let handle = images.add(bevy_image_from_rgba(decoded));
-                        if let Some(prev) = bank.thumbnails.insert(key.clone(), handle) {
-                            images.remove(prev.id());
-                        }
+                        bank.thumbnails.insert(key.clone(), handle);
                         loader.lru_order.push_back(key);
                         while loader.lru_order.len() > MAX_CACHED_THUMBS {
                             if let Some(evict) = loader.lru_order.pop_front() {
-                                if let Some(h) = bank.thumbnails.remove(&evict) {
-                                    images.remove(h.id());
-                                }
+                                bank.thumbnails.remove(&evict);
                             }
                         }
                     }
@@ -487,14 +469,8 @@ fn poll_preview_loader(
                                 "Too large to preview here. Open it in the default app.".to_owned(),
                             )
                         } else {
-                            for (_, old) in bank.originals.drain() {
-                                images.remove(old.id());
-                            }
-                            if let Some(old) = loader.active_original_handle.take() {
-                                images.remove(old.id());
-                            }
+                            bank.originals.clear();
                             let handle = images.add(bevy_image_from_rgba(decoded));
-                            loader.active_original_handle = Some(handle.clone());
                             bank.originals.insert(digest.clone(), handle);
                             OriginalLoadStatus::Ready
                         }

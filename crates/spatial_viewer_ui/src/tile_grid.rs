@@ -123,9 +123,33 @@ impl TileGrid {
         total_items: usize,
         caption_height: f32,
     ) -> TileGridLayout {
+        self.layout_with_width(
+            available_width,
+            total_items,
+            caption_height,
+            self.cell_width(available_width),
+        )
+    }
+
+    /// Square tiles at the requested width, leaving any unused space in the row.
+    pub fn fixed_layout(&self, available_width: f32, total_items: usize) -> TileGridLayout {
+        self.layout_with_width(
+            available_width,
+            total_items,
+            0.,
+            self.cell_min.min(available_width).max(1.),
+        )
+    }
+
+    fn layout_with_width(
+        &self,
+        available_width: f32,
+        total_items: usize,
+        caption_height: f32,
+        cell_width: f32,
+    ) -> TileGridLayout {
         let gap = self.gap.max(0.0);
         let columns = self.columns(available_width);
-        let cell_width = self.cell_width(available_width);
         let total_rows = total_items.div_ceil(columns);
         let row_height = cell_width + caption_height.max(0.0);
         let row_stride = row_height + gap;

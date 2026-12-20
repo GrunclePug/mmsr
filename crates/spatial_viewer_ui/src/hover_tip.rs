@@ -154,6 +154,9 @@ type HoverTipLayoutQuery<'w, 's> =
 pub fn update_hover_tip(
     time: Option<Res<Time<Real>>>,
     combo: Option<Res<MenuCombobox>>,
+    pause_menu: Option<Res<crate::PauseMenuState>>,
+    in_world: Option<Res<crate::DiscoverInWorld>>,
+    discover_pointer: Option<Res<crate::DiscoverUiPointer>>,
     windows: Query<&Window, With<PrimaryWindow>>,
     sources: HoverTipSourceQuery,
     mut chips: HoverTipChipQuery,
@@ -163,8 +166,26 @@ pub fn update_hover_tip(
 ) {
     let combo_open = combo.as_deref().is_some_and(MenuCombobox::is_open);
     let window = windows.single().ok();
-    let cursor = window.and_then(Window::cursor_position);
-    let bounds = window.map(|w| combo_bounds(w.resolution.size()));
+    let in_world_active = crate::discover_in_world_active(
+        in_world.as_deref(),
+        pause_menu
+            .as_deref()
+            .unwrap_or(&crate::PauseMenuState::default()),
+    );
+    let cursor = if in_world_active {
+        discover_pointer
+            .as_deref()
+            .and_then(|pointer| pointer.cursor)
+    } else {
+        window.and_then(Window::cursor_position)
+    };
+    let bounds = if in_world_active {
+        in_world
+            .as_deref()
+            .map(|world| combo_bounds(world.size.as_vec2()))
+    } else {
+        window.map(|w| combo_bounds(w.resolution.size()))
+    };
 
     let active = if combo_open {
         None

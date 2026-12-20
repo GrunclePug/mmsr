@@ -4,10 +4,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use bevy::prelude::*;
 use spatial_api::{
-    CommitResult, CrawlPool, DiscoveryJob, DiscoveryOffer, DiscoveryPreview, DiscoveryState,
-    DisplayCoord, FitProgress, HeldDiscard, PoolRow, ReviewItem, ReviewOrder, ReviewPage,
-    SamplerOption, SamplerState, TargetAxes, TargetDirectionSpec, TargetDisplay, TargetRunRef,
-    TargetSessionInfo, TargetStateSummary, DEFAULT_COMMIT_GRACE_MS,
+    CommitResult, ControlValue, CrawlPool, DiscoveryJob, DiscoveryOffer, DiscoveryPreview,
+    DiscoveryState, DisplayCoord, FitProgress, HeldDiscard, PoolRow, ReviewItem, ReviewOrder,
+    ReviewPage, SamplerOption, SamplerState, TargetAxes, TargetDirectionSpec, TargetDisplay,
+    TargetRunRef, TargetSessionInfo, TargetStateSummary, DEFAULT_COMMIT_GRACE_MS,
 };
 
 use super::math::{
@@ -16,6 +16,94 @@ use super::math::{
     DEFAULT_FORCE, MAX_DIRECTIONS, MAX_FORCE,
 };
 use crate::text_entry::{PoleDraftState, TARGET_POLE_COUNT};
+
+pub use spatial_api::{
+    ShortSideFloors, DEFAULT_MIN_SHORT_SIDE, DEFAULT_MIN_VIDEO_SHORT_SIDE, MIN_SHORT_SIDE_MAX,
+    MIN_SHORT_SIDE_STEP,
+};
+
+fn config_short_side(pool: &CrawlPool, key: &str, default: u32) -> u32 {
+    pool.entry
+        .config
+        .get(key)
+        .and_then(ControlValue::as_number)
+        .filter(|value| value.is_finite() && *value >= 0.0)
+        .map(|value| value.round() as u32)
+        .unwrap_or(default)
+        .min(MIN_SHORT_SIDE_MAX)
+}
+
+/// Reads a pool's stored image minimum short side.
+pub fn pool_min_short_side(pool: &CrawlPool) -> u32 {
+    config_short_side(pool, "min_short_side", DEFAULT_MIN_SHORT_SIDE)
+}
+
+/// Reads a pool's stored video minimum short side.
+pub fn pool_min_video_short_side(pool: &CrawlPool) -> u32 {
+    config_short_side(pool, "min_video_short_side", DEFAULT_MIN_VIDEO_SHORT_SIDE)
+}
+
+fn shared_saved_short_side(pools: &[PoolRow], read: fn(&CrawlPool) -> u32, default: u32) -> u32 {
+    let saved = || pools.iter().filter(|row| !row.from_catalog);
+    saved()
+        .filter(|row| row.pool.enabled)
+        .map(|row| read(&row.pool))
+        .next()
+        .or_else(|| saved().map(|row| read(&row.pool)).next())
+        .unwrap_or(default)
+}
+
+/// Shared image floor read from the saved pools, else the default.
+pub fn shared_pool_min_short_side(pools: &[PoolRow]) -> u32 {
+    shared_saved_short_side(pools, pool_min_short_side, DEFAULT_MIN_SHORT_SIDE)
+}
+
+/// Shared video floor read from the saved pools, else the default.
+pub fn shared_pool_min_video_short_side(pools: &[PoolRow]) -> u32 {
+    shared_saved_short_side(
+        pools,
+        pool_min_video_short_side,
+        DEFAULT_MIN_VIDEO_SHORT_SIDE,
+    )
+}
+
+/// Writes one pool's image minimum short side.
+pub fn set_pool_min_short_side(pool: &mut CrawlPool, value: u32) {
+    pool.entry.config.insert(
+        "min_short_side".into(),
+        ControlValue::Number(f64::from(value.min(MIN_SHORT_SIDE_MAX))),
+    );
+}
+
+/// Writes one pool's video minimum short side.
+pub fn set_pool_min_video_short_side(pool: &mut CrawlPool, value: u32) {
+    pool.entry.config.insert(
+        "min_video_short_side".into(),
+        ControlValue::Number(f64::from(value.min(MIN_SHORT_SIDE_MAX))),
+    );
+}
+
+/// Copies the shared floors onto every saved pool.
+pub fn apply_shared_short_sides(pools: &mut [PoolRow], floors: ShortSideFloors) {
+    for row in pools.iter_mut().filter(|row| !row.from_catalog) {
+        set_pool_min_short_side(&mut row.pool, floors.image);
+        set_pool_min_video_short_side(&mut row.pool, floors.video);
+    }
+}
+
+/// A new saved pool carries the shared floors when added.
+pub fn pool_with_shared_short_sides(
+    entry: spatial_api::SourceEntry,
+    floors: ShortSideFloors,
+) -> CrawlPool {
+    let mut pool = CrawlPool {
+        entry,
+        enabled: true,
+    };
+    set_pool_min_short_side(&mut pool, floors.image);
+    set_pool_min_video_short_side(&mut pool, floors.video);
+    pool
+}
 
 /// Generates `DiscoveryWorkspace` and its exhaustive `ALL` list from one
 /// declaration so UI gallery registration cannot fall out of sync.
@@ -55,38 +143,35 @@ define_discovery_workspaces! {
     }
 }
 
-/// Review grid tile size preset.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum ReviewTileSize {
-    Small,
-    #[default]
-    Medium,
-    Large,
+/// Continuous Review grid tile size. `0.0` is the smallest cell and `1.0`
+/// the largest; the old Small/Medium/Large landmarks stay as fractions.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ReviewTileSize(pub f32);
+
+impl Default for ReviewTileSize {
+    fn default() -> Self {
+        Self::MEDIUM
+    }
 }
 
 impl ReviewTileSize {
-    pub const fn min_width(self) -> f32 {
-        match self {
-            Self::Small => 132.0,
-            Self::Medium => 176.0,
-            Self::Large => 236.0,
-        }
+    pub const MIN_WIDTH: f32 = 132.0;
+    pub const MAX_WIDTH: f32 = 280.0;
+    /// Previous Small / Medium / Large presets, kept as slider landmarks.
+    pub const SMALL: Self = Self(0.0);
+    pub const MEDIUM: Self = Self((176.0 - Self::MIN_WIDTH) / (Self::MAX_WIDTH - Self::MIN_WIDTH));
+    pub const LARGE: Self = Self((236.0 - Self::MIN_WIDTH) / (Self::MAX_WIDTH - Self::MIN_WIDTH));
+
+    pub fn new(value: f32) -> Self {
+        Self(value.clamp(0.0, 1.0))
     }
 
-    pub const fn index(self) -> usize {
-        match self {
-            Self::Small => 0,
-            Self::Medium => 1,
-            Self::Large => 2,
-        }
+    pub fn min_width(self) -> f32 {
+        Self::MIN_WIDTH + (Self::MAX_WIDTH - Self::MIN_WIDTH) * self.0.clamp(0.0, 1.0)
     }
 
-    pub const fn from_index(index: usize) -> Self {
-        match index {
-            0 => Self::Small,
-            2 => Self::Large,
-            _ => Self::Medium,
-        }
+    pub fn fraction(self) -> f32 {
+        self.0.clamp(0.0, 1.0)
     }
 }
 
@@ -219,6 +304,7 @@ pub enum ViewportDrag {
 /// Key uniquely identifying the inputs of a `discovery_preview` response (§7.2).
 #[derive(Clone, Debug, PartialEq)]
 pub struct PreviewKey {
+    pub short_sides: ShortSideFloors,
     pub target: Option<TargetRunRef>,
     pub query: String,
     pub pool_ids: Vec<String>,
@@ -1093,16 +1179,16 @@ impl PoolsUiState {
         }
         let ticked = self.ticked_count();
         if ticked == 0 {
-            return "Tick one below or add a pool".to_owned();
+            return "Enable a pool or add one".to_owned();
         }
         let runnable = self.runnable_count();
         if runnable == 0 {
-            return "Enter search terms to use the ticked pools".to_owned();
+            return "Enter search terms to use the enabled pools".to_owned();
         }
         if runnable == 1 {
-            "1 pool ticked".to_owned()
+            "1 pool enabled".to_owned()
         } else {
-            format!("{runnable} pools ticked")
+            format!("{runnable} pools enabled")
         }
     }
 
@@ -1189,7 +1275,7 @@ impl Default for ReviewUiState {
             order: ReviewOrder::BestMatch,
             scope: None,
             hide_near_duplicates: false,
-            tile_size: ReviewTileSize::Medium,
+            tile_size: ReviewTileSize::MEDIUM,
             selected: BTreeSet::new(),
             selection_anchor: None,
             focused_digest: None,
@@ -1230,17 +1316,24 @@ impl ReviewUiState {
                     .is_some())
     }
 
-    pub fn is_hidden(&self, item: &ReviewItem, semantic_target: bool) -> bool {
-        self.hide_near_duplicates && Self::is_near_duplicate(item, semantic_target)
+    pub fn is_hidden(
+        &self,
+        item: &ReviewItem,
+        semantic_target: bool,
+        floors: ShortSideFloors,
+    ) -> bool {
+        let floor = floors.floor_for(spatial_api::review_item_is_video(item));
+        (self.hide_near_duplicates && Self::is_near_duplicate(item, semantic_target))
+            || (floor > 0 && item.width.min(item.height) < floor)
     }
 
     /// Returns indices into `self.items` in current display order after filtering.
-    pub fn visible_indices(&self, semantic_target: bool) -> Vec<usize> {
+    pub fn visible_indices(&self, semantic_target: bool, floors: ShortSideFloors) -> Vec<usize> {
         let mut indices: Vec<usize> = self
             .items
             .iter()
             .enumerate()
-            .filter(|(_, item)| !self.is_hidden(item, semantic_target))
+            .filter(|(_, item)| !self.is_hidden(item, semantic_target, floors))
             .map(|(i, _)| i)
             .collect();
         self.sort_indices(&mut indices, semantic_target);
@@ -1281,7 +1374,11 @@ impl ReviewUiState {
         }
     }
 
-    pub fn counts(&self, semantic_target: bool) -> super::math::ReviewCounts {
+    pub fn counts(
+        &self,
+        semantic_target: bool,
+        floors: ShortSideFloors,
+    ) -> super::math::ReviewCounts {
         let mut selected = 0usize;
         let mut selected_hidden = 0usize;
         let mut discard_hidden = 0usize;
@@ -1290,7 +1387,7 @@ impl ReviewUiState {
             if is_sel {
                 selected += 1;
             }
-            if self.is_hidden(item, semantic_target) {
+            if self.is_hidden(item, semantic_target, floors) {
                 if is_sel {
                     selected_hidden += 1;
                 } else {
@@ -1312,8 +1409,8 @@ impl ReviewUiState {
         }
     }
 
-    pub fn select_all_visible(&mut self, semantic_target: bool) {
-        for idx in self.visible_indices(semantic_target) {
+    pub fn select_all_visible(&mut self, semantic_target: bool, floors: ShortSideFloors) {
+        for idx in self.visible_indices(semantic_target, floors) {
             self.selected.insert(self.items[idx].digest.clone());
         }
     }
@@ -1322,13 +1419,18 @@ impl ReviewUiState {
         self.selected.clear();
     }
 
-    pub fn select_range_to(&mut self, target_digest: &str, semantic_target: bool) {
+    pub fn select_range_to(
+        &mut self,
+        target_digest: &str,
+        semantic_target: bool,
+        floors: ShortSideFloors,
+    ) {
         let Some(anchor) = self.selection_anchor.clone() else {
             self.toggle_select(target_digest);
             self.selection_anchor = Some(target_digest.to_owned());
             return;
         };
-        let vis = self.visible_indices(semantic_target);
+        let vis = self.visible_indices(semantic_target, floors);
         let a = vis.iter().position(|&i| self.items[i].digest == anchor);
         let b = vis
             .iter()
@@ -1765,6 +1867,51 @@ pub struct PreviewTextureBank {
     pub original_status: HashMap<String, OriginalLoadStatus>,
 }
 
+/// Live viewer flag: Discover UI renders through an offscreen UI camera and is
+/// shown on the world gallery billboard instead of the pause overlay.
+#[derive(Resource, Clone, Debug, Default)]
+pub struct DiscoverInWorld {
+    pub enabled: bool,
+    pub camera: Option<Entity>,
+    pub image: Option<Handle<Image>>,
+    /// UI root that carries the Discover panel and floating UI while in world.
+    pub root: Option<Entity>,
+    /// Logical size of the offscreen UI texture, also the billboard's content.
+    pub size: UVec2,
+}
+
+/// Pointer mapped onto the in-world Discover billboard, in UI logical pixels.
+#[derive(Resource, Clone, Copy, Debug, Default)]
+pub struct DiscoverUiPointer {
+    /// UI cursor mapped from the gallery billboard UV, when the ray hits it.
+    pub cursor: Option<Vec2>,
+    /// Whether this frame's pointer belongs to the in-world Discover UI.
+    pub over_ui: bool,
+    /// The pointer is over a world card's icon and owns the click itself.
+    pub ui_click: bool,
+    /// The UI node held by the current press across frames.
+    pub pressed: Option<Entity>,
+}
+
+/// Commands that spawn, place, or retire Discover images in the 3D world.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DiscoverWorldCommand {
+    Expand {
+        digest: String,
+        tile_rect: Rect,
+        bucket: u32,
+    },
+    Minimize {
+        digest: String,
+        tile_rect: Rect,
+    },
+    SpawnBillboard {
+        digest: String,
+        tile_rect: Rect,
+        bucket: u32,
+    },
+}
+
 /// Main Discover modal state resource.
 #[derive(Resource)]
 pub struct Panel {
@@ -1775,12 +1922,18 @@ pub struct Panel {
     pub target: TargetUiState,
     pub pools: PoolsUiState,
     pub review: ReviewUiState,
+    /// One shared image/video short-side pair for every saved pool and Review.
+    pub short_sides: ShortSideFloors,
     pub scene_selection: SceneSeedSelection,
     pub compact: bool,
     pub was_open: bool,
     pub next_request_seq: u64,
     pub next_target_open_seq: u64,
     pub actions: VecDeque<DiscoveryUiAction>,
+    /// Digests currently spawned as world cards.
+    pub world_cards: BTreeSet<String>,
+    /// Viewer-side world commands drained by the Discover world plugin.
+    pub world_commands: VecDeque<DiscoverWorldCommand>,
     /// Preserves the Target tab disabled while provider is temporarily offline (§9).
     pub target_tab_latched_during_open: bool,
     /// Tracks whether the preview's read-only Source field currently has focus.
@@ -1801,12 +1954,15 @@ impl Default for Panel {
             target: TargetUiState::default(),
             pools: PoolsUiState::default(),
             review: ReviewUiState::default(),
+            short_sides: ShortSideFloors::default(),
             scene_selection: SceneSeedSelection::default(),
             compact: false,
             was_open: false,
             next_request_seq: 1,
             next_target_open_seq: 1,
             actions: VecDeque::new(),
+            world_cards: BTreeSet::new(),
+            world_commands: VecDeque::new(),
             target_tab_latched_during_open: false,
             preview_source_focused: false,
             last_stream_pending: None,
@@ -1817,6 +1973,43 @@ impl Default for Panel {
 impl Panel {
     pub fn available(&self) -> bool {
         !self.offer.crawlers.is_empty()
+    }
+
+    /// Changes the one shared short-side pair: writes both floors onto every
+    /// saved pool, drops any preview made with the old floors, and saves the
+    /// pools so the next crawl uses them.
+    pub fn change_shared_short_sides(&mut self, floors: ShortSideFloors, now: f64) {
+        self.short_sides = floors;
+        apply_shared_short_sides(&mut self.pools.pools, floors);
+        self.pools.preview = None;
+        self.pools.preview_key = None;
+        self.pools.preview_dirty_since = Some(now);
+        let saved: Vec<CrawlPool> = self
+            .pools
+            .pools
+            .iter()
+            .filter(|row| !row.from_catalog)
+            .map(|row| row.pool.clone())
+            .collect();
+        if !saved.is_empty() {
+            let revision = self.pools.state_revision;
+            self.push_action(DiscoveryUiAction::SavePools {
+                revision,
+                pools: saved,
+                remove_id: None,
+            });
+        }
+    }
+
+    /// Existing saved pools keep their stored floors; the shared pair follows
+    /// them. A pool without a stored video floor defaults to 480 px.
+    pub fn sync_shared_short_sides_from_pools(&mut self) {
+        if self.pools.pools.iter().any(|row| !row.from_catalog) {
+            self.short_sides = ShortSideFloors {
+                image: shared_pool_min_short_side(&self.pools.pools),
+                video: shared_pool_min_video_short_side(&self.pools.pools),
+            };
+        }
     }
 
     pub fn can_target(&self, eligible: bool) -> bool {
@@ -1983,6 +2176,7 @@ impl Panel {
                 row.pool.enabled = true;
             }
         }
+        self.sync_shared_short_sides_from_pools();
         self.pools.destinations = state.destinations;
         if self.review.destination_id.is_none() {
             self.review.destination_id = self.review.selected_destination(&self.pools.destinations);
@@ -2251,5 +2445,212 @@ mod tests {
             "unchanged direction must not trigger redundant target/set writes"
         );
         assert!(target.set_live_direction([0.0, 1.0, 0.0]));
+    }
+
+    fn pool_row(id: &str, enabled: bool, image: u32, video: Option<u32>) -> PoolRow {
+        let mut config = spatial_api::ControlValues::new();
+        config.insert(
+            "min_short_side".into(),
+            ControlValue::Number(f64::from(image)),
+        );
+        if let Some(video) = video {
+            config.insert(
+                "min_video_short_side".into(),
+                ControlValue::Number(f64::from(video)),
+            );
+        }
+        PoolRow {
+            pool: CrawlPool {
+                entry: spatial_api::SourceEntry {
+                    entry_id: id.into(),
+                    plugin_id: "builtin:url-catalog".into(),
+                    config,
+                },
+                enabled,
+            },
+            from_catalog: false,
+            label: id.into(),
+            summary: String::new(),
+            display_identity: id.into(),
+            uses_query: false,
+            provider_available: true,
+        }
+    }
+
+    fn review_item(width: u32, height: u32, video: bool) -> ReviewItem {
+        ReviewItem {
+            digest: format!("{width}x{height}"),
+            source_url: "https://example.org/a".into(),
+            plugin_id: "builtin:url-catalog".into(),
+            width,
+            height,
+            format: if video { "mp4" } else { "jpg" }.into(),
+            bytes: 1,
+            staged_seq: 0,
+            score: None,
+            dhash: None,
+            perceptual_duplicate: false,
+            media_type: if video { "video" } else { "image" }.into(),
+        }
+    }
+
+    #[test]
+    fn shared_short_sides_follow_existing_pools_and_default_video() {
+        let mut panel = Panel::default();
+        panel.pools.pools = vec![
+            pool_row("a", true, 1536, None),
+            pool_row("b", true, 1536, None),
+            pool_row("c", false, 2048, Some(1024)),
+        ];
+        panel.sync_shared_short_sides_from_pools();
+        assert_eq!(
+            panel.short_sides,
+            ShortSideFloors {
+                image: 1536,
+                video: 480,
+            }
+        );
+        // Stored floors stay as they were; only the shared pair reads them.
+        assert_eq!(pool_min_short_side(&panel.pools.pools[0].pool), 1536);
+        assert_eq!(pool_min_video_short_side(&panel.pools.pools[0].pool), 480);
+        assert!(!panel.pools.pools[0]
+            .pool
+            .entry
+            .config
+            .contains_key("min_video_short_side"));
+
+        // With no saved pools, the current pair is kept, not overwritten by
+        // catalog-derived rows.
+        let mut empty = Panel {
+            short_sides: ShortSideFloors {
+                image: 2048,
+                video: 768,
+            },
+            ..Default::default()
+        };
+        let mut catalog = pool_row("cat", true, 512, Some(256));
+        catalog.from_catalog = true;
+        empty.pools.pools = vec![catalog];
+        empty.sync_shared_short_sides_from_pools();
+        assert_eq!(
+            empty.short_sides,
+            ShortSideFloors {
+                image: 2048,
+                video: 768,
+            }
+        );
+    }
+
+    #[test]
+    fn shared_short_side_changes_write_every_saved_pool_and_new_pools() {
+        let mut panel = Panel::default();
+        panel.pools.pools = vec![
+            pool_row("a", true, 1536, None),
+            pool_row("b", false, 1536, Some(512)),
+        ];
+        let mut catalog = pool_row("cat", true, 4096, Some(4096));
+        catalog.from_catalog = true;
+        panel.pools.pools.push(catalog);
+        panel.pools.preview_dirty_since = None;
+        panel.pools.state_revision = 7;
+        let floors = ShortSideFloors {
+            image: 2048,
+            video: 1024,
+        };
+        panel.change_shared_short_sides(floors, 3.5);
+
+        assert_eq!(panel.short_sides, floors);
+        for row in &panel.pools.pools[..2] {
+            assert_eq!(pool_min_short_side(&row.pool), 2048);
+            assert_eq!(pool_min_video_short_side(&row.pool), 1024);
+        }
+        // Catalog-derived rows are not saved pools.
+        assert_eq!(pool_min_short_side(&panel.pools.pools[2].pool), 4096);
+        assert_eq!(panel.pools.preview_dirty_since, Some(3.5));
+        match panel.actions.back() {
+            Some(DiscoveryUiAction::SavePools {
+                revision,
+                pools,
+                remove_id,
+            }) => {
+                assert_eq!((*revision, remove_id.as_deref()), (7, None));
+                assert_eq!(pools.len(), 2);
+                assert!(pools.iter().all(|pool| {
+                    pool.entry.config["min_short_side"].as_number() == Some(2048.)
+                        && pool.entry.config["min_video_short_side"].as_number() == Some(1024.)
+                }));
+            }
+            other => panic!("expected SavePools, got {other:?}"),
+        }
+
+        let added = pool_with_shared_short_sides(
+            spatial_api::SourceEntry {
+                plugin_id: "builtin:url-catalog".into(),
+                entry_id: "new".into(),
+                config: spatial_api::ControlValues::new(),
+            },
+            panel.short_sides,
+        );
+        assert_eq!(pool_min_short_side(&added), 2048);
+        assert_eq!(pool_min_video_short_side(&added), 1024);
+    }
+
+    #[test]
+    fn review_filters_each_media_type_by_the_shared_floor() {
+        let floors = ShortSideFloors {
+            image: 1536,
+            video: 480,
+        };
+        let mut panel = Panel {
+            short_sides: floors,
+            ..Default::default()
+        };
+        panel.review.items = vec![
+            review_item(2000, 1600, false),
+            review_item(1200, 900, false),
+            review_item(1280, 720, true),
+            review_item(640, 360, true),
+            review_item(640, 480, true),
+        ];
+        let mut shown = panel.review.visible_indices(false, panel.short_sides);
+        shown.sort_unstable();
+        assert_eq!(shown, vec![0, 2, 4]);
+        let counts = panel.review.counts(false, panel.short_sides);
+        assert_eq!((counts.total, counts.discard_hidden), (5, 2));
+
+        // Editing the one shared pair changes what Review shows without a
+        // separate Review copy to keep in sync.
+        panel.change_shared_short_sides(
+            ShortSideFloors {
+                image: 1024,
+                video: 608,
+            },
+            1.0,
+        );
+        let mut shown = panel.review.visible_indices(false, panel.short_sides);
+        shown.sort_unstable();
+        assert_eq!(shown, vec![0, 2]);
+    }
+
+    #[test]
+    fn review_tile_size_is_continuous_and_keeps_preset_landmarks() {
+        let small = ReviewTileSize::SMALL;
+        let medium = ReviewTileSize::MEDIUM;
+        let large = ReviewTileSize::LARGE;
+        assert_eq!(small.min_width(), 132.0);
+        assert!((medium.min_width() - 176.0).abs() < 0.01);
+        assert!((large.min_width() - 236.0).abs() < 0.01);
+        assert_eq!(ReviewTileSize::default(), medium);
+        assert!((ReviewTileSize::new(0.5).min_width() - 206.0).abs() < 0.01);
+        assert_eq!(ReviewTileSize::new(0.5).fraction(), 0.5);
+        assert_eq!(ReviewTileSize::new(-3.0).fraction(), 0.0);
+        assert_eq!(ReviewTileSize::new(9.0).fraction(), 1.0);
+        let samples = [0.0, 0.2, 0.4, 0.6, 0.8, 1.0];
+        for pair in samples.windows(2) {
+            assert!(
+                ReviewTileSize::new(pair[0]).min_width() < ReviewTileSize::new(pair[1]).min_width(),
+                "tile width must rise continuously with the slider fraction"
+            );
+        }
     }
 }

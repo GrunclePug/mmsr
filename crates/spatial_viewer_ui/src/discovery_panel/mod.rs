@@ -11,10 +11,15 @@ pub mod state;
 pub mod target;
 
 use bevy::prelude::*;
+use bevy::ui::{
+    ComputedUiTargetCamera, FocusPolicy, OverrideClip, RelativeCursorPosition, UiGlobalTransform,
+    UiSystems,
+};
 use bevy::window::PrimaryWindow;
 
 pub use state::{
-    destination_leaf, DiscoverTileCommand, DiscoveryUiAction, DiscoveryWorkspace, HeldDiscardState,
+    destination_leaf, DiscoverInWorld, DiscoverTileCommand, DiscoverUiPointer,
+    DiscoverWorldCommand, DiscoveryUiAction, DiscoveryWorkspace, HeldDiscardState,
     OriginalLoadStatus, Panel, PoolsUiState, PreviewKey, PreviewTextureBank, RetrySnapshot,
     ReviewTileSize, ReviewUiState, SceneSeedSelection, TargetDirectionRow, TargetPhase,
     TargetUiState, TargetViewportTexture, ViewportDrag,
@@ -109,9 +114,12 @@ impl Plugin for DiscoverPanelPlugin {
             .init_resource::<Panel>()
             .init_resource::<TargetViewportTexture>()
             .init_resource::<PreviewTextureBank>()
+            .init_resource::<DiscoverInWorld>()
+            .init_resource::<DiscoverUiPointer>()
             .init_resource::<target::TargetViewportOverlayLayout>()
             .init_resource::<review::ReviewGridPoolMeta>()
             .add_plugins(ContextMenuPlugin::<DiscoverTileCommand>::default())
+            .add_systems(PreUpdate, apply_discover_pointer.after(UiSystems::Focus))
             .add_systems(
                 Update,
                 (
@@ -150,6 +158,7 @@ impl Plugin for DiscoverPanelPlugin {
                         pools::sync_layout_a,
                         pools::sync_layout_b,
                         pools::sync_pool_rows,
+                        pools::sync_shared_short_sides,
                         pools::sync_search,
                         pools::sync_run_meters,
                         pools::sync_run_latest,
@@ -434,6 +443,9 @@ pub fn input(
     });
     if pressed_open && panel.available() {
         controls.blur_text();
+        // The catalog control panel opens this key; collapse it so its tray
+        // does not cover the in-world gallery billboard.
+        controls.pill_expanded = false;
         entry.cancel();
         panel.open_plain();
         pause.open_discovery();
@@ -494,6 +506,7 @@ pub(crate) fn image_aspect(
 fn handle_shell_input(
     mut panel: ResMut<Panel>,
     pause: Res<PauseMenuState>,
+    in_world: Option<Res<DiscoverInWorld>>,
     time: Option<Res<Time<Real>>>,
     controls: ControlInput,
     mut combo: ResMut<MenuCombobox>,
@@ -527,6 +540,11 @@ fn handle_shell_input(
     let open = pause.discovering();
     if open && !panel.was_open {
         panel.was_open = true;
+        if in_world.as_deref().is_some_and(|world| world.enabled)
+            && panel.workspace != DiscoveryWorkspace::Review
+        {
+            panel.workspace = DiscoveryWorkspace::Review;
+        }
         if panel.offer.semantic_target {
             panel.target_tab_latched_during_open = true;
         }
@@ -661,10 +679,219 @@ fn switch_workspace(panel: &mut Panel, next: DiscoveryWorkspace, combo: &mut Men
     }
 }
 
+/// True when `point` lies outside any ancestor clip rectangle.
+fn clipped_by_ancestor(
+    point: Vec2,
+    entity: Entity,
+    clipping: &Query<(&ComputedNode, &UiGlobalTransform, &Node)>,
+    child_of: &Query<&ChildOf, Without<OverrideClip>>,
+) -> bool {
+    let Ok(child_of_component) = child_of.get(entity) else {
+        return false;
+    };
+    let parent = child_of_component.parent();
+    if let Ok((computed_node, transform, node)) = clipping.get(parent) {
+        if !computed_node
+            .resolve_clip_rect(node.overflow, node.overflow_clip_margin)
+            .contains(transform.inverse().transform_point2(point))
+        {
+            return true;
+        }
+    }
+    clipped_by_ancestor(point, parent, clipping, child_of)
+}
+
+type DiscoverPointerNodeQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static ComputedNode,
+        &'static UiGlobalTransform,
+        &'static ComputedUiTargetCamera,
+        Option<&'static InheritedVisibility>,
+        Option<&'static FocusPolicy>,
+        Option<&'static mut Interaction>,
+        Option<&'static mut RelativeCursorPosition>,
+        Option<&'static ViewerUiPanel>,
+    ),
+>;
+
+#[derive(Clone, Copy)]
+struct DiscoverPointerHit {
+    entity: Entity,
+    stack_index: u32,
+    has_interaction: bool,
+    focus_policy: FocusPolicy,
+    is_panel_root: bool,
+}
+
+/// Feeds the in-world Discover UI the pointer mapped from the gallery billboard.
+///
+/// Bevy's focus system only supports cameras rendering to a window, so this
+/// mirrors its hover/press rules for the offscreen UI camera: relative cursor
+/// positions for sliders and scrollbar tracks, hover/press edges for buttons,
+/// and a pressed-node memory across held frames for drag controls.
+pub fn apply_discover_pointer(
+    pause: Res<PauseMenuState>,
+    in_world: Option<Res<DiscoverInWorld>>,
+    mut pointer: Option<ResMut<DiscoverUiPointer>>,
+    mouse: Option<Res<ButtonInput<MouseButton>>>,
+    mut nodes: DiscoverPointerNodeQuery,
+    clipping: Query<(&ComputedNode, &UiGlobalTransform, &Node)>,
+    child_of: Query<&ChildOf, Without<OverrideClip>>,
+) {
+    let world = in_world.as_deref();
+    let camera = world
+        .filter(|world| world.enabled)
+        .and_then(|world| world.camera);
+    let cursor = pointer
+        .as_deref()
+        .filter(|_| pause.discovering())
+        .and_then(|pointer| pointer.cursor);
+    let active = camera.is_some() && cursor.is_some();
+    let mouse_clicked = mouse
+        .as_deref()
+        .is_some_and(|mouse| mouse.just_pressed(MouseButton::Left));
+    let mouse_held = mouse
+        .as_deref()
+        .is_some_and(|mouse| mouse.pressed(MouseButton::Left));
+    let mouse_released = mouse
+        .as_deref()
+        .is_some_and(|mouse| mouse.just_released(MouseButton::Left));
+
+    if let Some(pointer) = pointer.as_deref_mut() {
+        if mouse_released || !mouse_held || !active {
+            pointer.pressed = None;
+        }
+        if !active && !pointer.ui_click {
+            pointer.over_ui = false;
+        }
+    }
+
+    let Some(pointer) = pointer.as_deref_mut() else {
+        return;
+    };
+    let Some(camera) = camera else {
+        return;
+    };
+
+    let mut hovered: Vec<DiscoverPointerHit> = Vec::new();
+    for (
+        entity,
+        computed,
+        transform,
+        target_camera,
+        visibility,
+        focus_policy,
+        interaction,
+        relative_cursor,
+        panel,
+    ) in &mut nodes
+    {
+        if target_camera.get() != Some(camera) {
+            continue;
+        }
+        if !active {
+            if let Some(mut relative_cursor) = relative_cursor {
+                let next = RelativeCursorPosition {
+                    cursor_over: false,
+                    normalized: None,
+                };
+                if *relative_cursor != next {
+                    *relative_cursor = next;
+                }
+            }
+            if let Some(mut interaction) = interaction {
+                if *interaction != Interaction::None {
+                    *interaction = Interaction::None;
+                }
+            }
+            continue;
+        }
+        let cursor = cursor.unwrap();
+        let visible = visibility.is_none_or(|visibility| visibility.get());
+        let contains = visible
+            && computed.size() != Vec2::ZERO
+            && computed.contains_point(*transform, cursor)
+            && !clipped_by_ancestor(cursor, entity, &clipping, &child_of);
+        let normalized = computed.normalize_point(*transform, cursor);
+        if let Some(mut relative_cursor) = relative_cursor {
+            let next = RelativeCursorPosition {
+                cursor_over: contains,
+                normalized,
+            };
+            if *relative_cursor != next {
+                *relative_cursor = next;
+            }
+        }
+        if contains {
+            hovered.push(DiscoverPointerHit {
+                entity,
+                stack_index: computed.stack_index,
+                has_interaction: interaction.is_some(),
+                focus_policy: focus_policy.copied().unwrap_or(FocusPolicy::Block),
+                is_panel_root: matches!(panel, Some(ViewerUiPanel::Discover)),
+            });
+        } else if let Some(mut interaction) = interaction {
+            if *interaction != Interaction::None {
+                *interaction = Interaction::None;
+            }
+        }
+    }
+
+    if !active {
+        return;
+    }
+
+    hovered.sort_by(|left, right| right.stack_index.cmp(&left.stack_index));
+    let mut prefix_len = hovered.len();
+    let mut pressed_target = None;
+    let mut pressed_is_panel_root = false;
+    for (index, hit) in hovered.iter().enumerate() {
+        if hit.has_interaction && pressed_target.is_none() {
+            pressed_target = Some(hit.entity);
+            pressed_is_panel_root = hit.is_panel_root;
+        }
+        if hit.focus_policy == FocusPolicy::Block {
+            prefix_len = index + 1;
+            break;
+        }
+    }
+    if mouse_clicked {
+        pointer.pressed = pressed_target;
+    }
+    if let Some(entity) = pointer.pressed {
+        if nodes.get(entity).is_err() {
+            pointer.pressed = None;
+        }
+    }
+    pointer.over_ui = pressed_target.is_some() && !pressed_is_panel_root;
+
+    for (index, hit) in hovered.iter().enumerate() {
+        if !hit.has_interaction {
+            continue;
+        }
+        let next = if index >= prefix_len {
+            Interaction::None
+        } else if mouse_clicked {
+            Interaction::Pressed
+        } else {
+            Interaction::Hovered
+        };
+        if let Ok((_, _, _, _, _, _, Some(mut interaction), _, _)) = nodes.get_mut(hit.entity) {
+            if *interaction != next {
+                *interaction = next;
+            }
+        }
+    }
+}
+
 #[allow(clippy::type_complexity)]
 fn sync_shell_header(
     mut panel: ResMut<Panel>,
     pause: Res<PauseMenuState>,
+    in_world: Option<Res<DiscoverInWorld>>,
     theme: Res<HudTheme>,
     windows: Query<&Window, With<PrimaryWindow>>,
     mut header_q: ParamSet<(
@@ -679,7 +906,7 @@ fn sync_shell_header(
     if !pause.discovering() {
         return;
     }
-    let win_w = windows.single().ok().map_or(1440.0, Window::width);
+    let win_w = crate::interface_window_width(&windows, in_world.as_deref(), &pause);
     let compact = win_w <= theme.responsive.compact_max_width_px;
     if panel.compact != compact {
         panel.compact = compact;

@@ -949,6 +949,9 @@ struct LastFieldClick {
 
 #[derive(SystemParam)]
 pub struct TextFieldPointerInput<'w, 's> {
+    pause: Option<Res<'w, crate::PauseMenuState>>,
+    in_world: Option<Res<'w, crate::DiscoverInWorld>>,
+    discover_pointer: Option<Res<'w, crate::DiscoverUiPointer>>,
     real_time: Option<Res<'w, Time<Real>>>,
     bindings: Option<Res<'w, ControlBindings>>,
     keys: Option<Res<'w, ButtonInput<KeyCode>>>,
@@ -1012,7 +1015,16 @@ pub fn handle_text_field_pointer(
         }
     }
 
-    let Some(cursor_pos) = windows.single().ok().and_then(Window::cursor_position) else {
+    let cursor = match input.pause.as_deref() {
+        Some(pause) => crate::interface_cursor_position(
+            &windows,
+            input.in_world.as_deref(),
+            input.discover_pointer.as_deref(),
+            pause,
+        ),
+        None => windows.single().ok().and_then(Window::cursor_position),
+    };
+    let Some(cursor_pos) = cursor else {
         if !input.pointer.primary_pressed() {
             input.state.dragging = None;
         }

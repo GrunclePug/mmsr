@@ -1,8 +1,8 @@
 mod animations_panel;
 mod choice_control;
 pub use choice_control::{
-    choice_form, ChoiceForm, ComboChoices, ComboList, ComboOwner, ComboboxPlugin,
-    DiscoverComboState, FieldForm, FieldPart, MenuCombobox,
+    choice_form, ChoiceForm, ComboChoices, ComboList, ComboOwner, ComboScrim, ComboTip,
+    ComboboxPlugin, DiscoverComboState, FieldForm, FieldPart, MenuCombobox,
 };
 mod context_menu;
 mod control_panel;
@@ -55,8 +55,9 @@ mod session_hud;
 pub use session_hud::{handle_session_hud_buttons, update_session_hud, SessionHudState};
 pub mod discovery_panel;
 pub use discovery_panel::{
-    DiscoverPanelPlugin, DiscoverTileCommand, DiscoveryUiAction, DiscoveryWorkspace,
-    OriginalLoadStatus, PreviewTextureBank, SceneSeedSelection, TargetViewportTexture,
+    DiscoverInWorld, DiscoverPanelPlugin, DiscoverTileCommand, DiscoverUiPointer,
+    DiscoverWorldCommand, DiscoveryUiAction, DiscoveryWorkspace, OriginalLoadStatus,
+    PreviewTextureBank, SceneSeedSelection, TargetViewportTexture,
 };
 mod search_panel;
 mod selection_box;
@@ -79,7 +80,7 @@ pub use animations_panel::{
 };
 pub use context_menu::{
     ContextMenu, ContextMenuItem, ContextMenuModel, ContextMenuOption, ContextMenuPlugin,
-    ContextMenuSection, ContextMenuSystems,
+    ContextMenuRootMarker, ContextMenuSection, ContextMenuSystems,
 };
 
 pub use control_panel::{
@@ -172,6 +173,7 @@ use std::collections::{HashMap, VecDeque};
 
 use bevy::prelude::*;
 use bevy::ui::{FocusPolicy, RelativeCursorPosition};
+use bevy::window::PrimaryWindow;
 use spatial_api::SourceEntry;
 
 use animations_panel::spawn_animations_screen;
@@ -705,6 +707,10 @@ define_pause_screens! {
 pub struct PauseMenuState {
     pub paused: bool,
     pub screen: PauseScreen,
+    /// Discover is open in the world without pausing flight, independent of
+    /// the pause overlay (`paused`). Kept separate so opening Discover from the
+    /// world or the catalog sources overlay never leaves a pause screen behind.
+    pub discover_open: bool,
 }
 
 /// Snapshot of where this frame's pointer input belongs, sampled after
@@ -764,25 +770,43 @@ impl UiInputCapture {
 /// Short-circuits the full `&Interaction` scan on steady-state frames where no
 /// `Interaction` component changed or was removed, while always clearing
 /// per-frame world/menu overlay flags cleanly without spurious change marking.
+#[allow(clippy::too_many_arguments)]
 pub fn update_ui_input_capture(
     mut capture: ResMut<UiInputCapture>,
     pause_menu: Res<PauseMenuState>,
+    in_world: Option<Res<DiscoverInWorld>>,
+    discover_pointer: Option<Res<DiscoverUiPointer>>,
     interactions: Query<&Interaction>,
     changed_interactions: Query<(), Changed<Interaction>>,
     mut removed_interactions: RemovedComponents<Interaction>,
     mut cached_over_ui: Local<Option<bool>>,
 ) {
-    let any_removed = removed_interactions.read().next().is_some();
-    let pointer_over_ui =
-        if cached_over_ui.is_none() || !changed_interactions.is_empty() || any_removed {
-            let over = interactions
-                .iter()
-                .any(|interaction| *interaction != Interaction::None);
-            *cached_over_ui = Some(over);
-            over
-        } else {
-            cached_over_ui.unwrap_or(false)
-        };
+    // In-world Discover maps its pointer from the gallery billboard UV: the
+    // pointer owns UI clicks when it hits interactive UI, but clicking the
+    // panel's own background can still select or move the billboard itself.
+    let world_pointer = in_world
+        .as_deref()
+        .filter(|world| world.enabled)
+        .and(discover_pointer.as_deref())
+        .filter(|pointer| {
+            (pause_menu.discovering() && pointer.cursor.is_some()) || pointer.ui_click
+        })
+        .map(|pointer| pointer.over_ui);
+    let pointer_over_ui = match world_pointer {
+        Some(over) => over,
+        None => {
+            let any_removed = removed_interactions.read().next().is_some();
+            if cached_over_ui.is_none() || !changed_interactions.is_empty() || any_removed {
+                let over = interactions
+                    .iter()
+                    .any(|interaction| *interaction != Interaction::None);
+                *cached_over_ui = Some(over);
+                over
+            } else {
+                cached_over_ui.unwrap_or(false)
+            }
+        }
+    };
     // The catalog options screen only opens with the pause menu, so `paused`
     // alone covers every menu level. Per-frame overlay flags (`context_menu_open`,
     // `pointer_over_live_window*`, `pointer_over_plugin_surface`) reset here
@@ -1855,12 +1879,16 @@ impl Default for PerformanceMetrics {
 }
 
 impl PauseMenuState {
-    /// `Escape`: opens the menu at the top level if it's closed, otherwise
-    /// steps back one level, same as the on-screen back controls.
+    /// `Escape`: closes Discover when it is open in the world, otherwise opens
+    /// the menu at the top level if it's closed, or steps back one level.
     pub fn escape_pressed(&mut self) {
         if !self.paused {
-            self.paused = true;
-            self.screen = PauseScreen::Main;
+            if self.discover_open {
+                self.close_discovery();
+            } else {
+                self.paused = true;
+                self.screen = PauseScreen::Main;
+            }
             return;
         }
         self.back();
@@ -1881,7 +1909,8 @@ impl PauseMenuState {
             | PauseScreen::Scenery => self.screen = PauseScreen::Main,
             // Opened from the catalog panel's Sources key, not from a menu,
             // so leaving it returns straight to the scene.
-            PauseScreen::CatalogOptions | PauseScreen::Discover => self.resume(),
+            PauseScreen::CatalogOptions => self.resume(),
+            PauseScreen::Discover => self.close_discovery(),
         }
     }
 
@@ -1891,6 +1920,7 @@ impl PauseMenuState {
         if self.paused && self.screen == PauseScreen::Controls {
             self.resume();
         } else {
+            self.discover_open = false;
             self.paused = true;
             self.screen = PauseScreen::Controls;
         }
@@ -1899,31 +1929,50 @@ impl PauseMenuState {
     pub fn resume(&mut self) {
         self.paused = false;
         self.screen = PauseScreen::Main;
+        self.discover_open = false;
     }
 
     fn open_settings(&mut self) {
+        self.discover_open = false;
         self.screen = PauseScreen::Settings;
     }
 
     pub(crate) fn open_windows(&mut self) {
+        self.discover_open = false;
         self.screen = PauseScreen::Windows;
     }
 
     pub(crate) fn open_plugins(&mut self) {
+        self.discover_open = false;
         self.screen = PauseScreen::Plugins;
     }
 
+    /// Opens Discover in the world (or over the centered pause overlay when
+    /// [`crate::DiscoverInWorld`] is disabled), without pausing flight.
     pub fn open_discovery(&mut self) {
-        self.paused = true;
+        self.paused = false;
+        self.discover_open = true;
         self.screen = PauseScreen::Discover;
     }
-    pub fn discovering(&self) -> bool {
-        self.paused && self.screen == PauseScreen::Discover
+
+    /// Closes Discover and returns to the scene.
+    pub fn close_discovery(&mut self) {
+        self.discover_open = false;
+        if self.screen == PauseScreen::Discover {
+            self.screen = PauseScreen::Main;
+            self.paused = false;
+        }
     }
+
+    pub fn discovering(&self) -> bool {
+        self.discover_open
+    }
+
     /// Opens the menu on the catalog's sources screen: from the catalog
     /// panel's Sources key, or while the last session's catalog is being
     /// restored at startup.
     pub fn open_catalog_options_screen(&mut self) {
+        self.discover_open = false;
         self.paused = true;
         self.screen = PauseScreen::CatalogOptions;
     }
@@ -1931,7 +1980,13 @@ impl PauseMenuState {
     /// True while the catalog's sources screen is on screen; only reachable
     /// while paused.
     pub fn catalog_options_open(&self) -> bool {
-        self.paused && self.screen == PauseScreen::CatalogOptions
+        self.paused && self.screen == PauseScreen::CatalogOptions && !self.discover_open
+    }
+
+    /// True while the shared source form is on screen: Catalog sources, or
+    /// Discover's Add pool drawer, which reuses that form.
+    pub fn source_form_open(&self) -> bool {
+        self.catalog_options_open() || self.discovering()
     }
 }
 
@@ -2564,6 +2619,58 @@ pub(crate) fn cursor_fraction(cursor: &RelativeCursorPosition) -> Option<Vec2> {
         .map(|position| position + Vec2::splat(0.5))
 }
 
+/// Whether the in-world Discover billboard currently owns the UI layout.
+pub(crate) fn discover_in_world_active(
+    in_world: Option<&DiscoverInWorld>,
+    pause_menu: &PauseMenuState,
+) -> bool {
+    in_world.is_some_and(|world| world.enabled) && pause_menu.discovering()
+}
+
+/// Logical width the Discover UI is laid out against: the offscreen texture's
+/// width in world mode, the window's width otherwise.
+pub(crate) fn interface_window_width(
+    windows: &Query<&Window, With<PrimaryWindow>>,
+    in_world: Option<&DiscoverInWorld>,
+    pause_menu: &PauseMenuState,
+) -> f32 {
+    if discover_in_world_active(in_world, pause_menu) {
+        if let Some(world) = in_world {
+            return world.size.x.max(1) as f32;
+        }
+    }
+    windows.single().ok().map_or(1440.0, Window::width)
+}
+
+/// Scale factor of the Discover UI target: 1.0 on the offscreen texture, the
+/// window's scale factor otherwise.
+pub(crate) fn interface_scale_factor(
+    windows: &Query<&Window, With<PrimaryWindow>>,
+    in_world: Option<&DiscoverInWorld>,
+    pause_menu: &PauseMenuState,
+) -> f32 {
+    if discover_in_world_active(in_world, pause_menu) {
+        return 1.0;
+    }
+    windows.single().ok().map_or(1.0, Window::scale_factor)
+}
+
+/// Pointer position in the UI that owns the current frame: the mapped cursor
+/// from the gallery billboard UV while Discover is in the world, the window
+/// cursor otherwise. In world mode a miss returns `None` so window-space
+/// controls never respond to a pointer that is not over the billboard.
+pub(crate) fn interface_cursor_position(
+    windows: &Query<&Window, With<PrimaryWindow>>,
+    in_world: Option<&DiscoverInWorld>,
+    discover_pointer: Option<&DiscoverUiPointer>,
+    pause_menu: &PauseMenuState,
+) -> Option<Vec2> {
+    if discover_in_world_active(in_world, pause_menu) {
+        return discover_pointer.and_then(|pointer| pointer.cursor);
+    }
+    windows.single().ok().and_then(Window::cursor_position)
+}
+
 pub fn handle_resolution_buttons(
     mut render_resolution: ResMut<RenderResolutionSettings>,
     mouse_buttons: Res<ButtonInput<MouseButton>>,
@@ -3077,7 +3184,7 @@ pub fn update_start_text(
 ) {
     let open = pause_menu
         .as_deref()
-        .is_none_or(PauseMenuState::catalog_options_open);
+        .is_none_or(PauseMenuState::source_form_open);
     if !open {
         *was_open = false;
         return;
@@ -3267,6 +3374,7 @@ pub fn update_performance_panels(
 #[allow(clippy::too_many_arguments)]
 pub fn update_pause_panels(
     pause_menu: Res<PauseMenuState>,
+    in_world: Option<Res<DiscoverInWorld>>,
     render_resolution: Res<RenderResolutionSettings>,
     audio_settings: Res<AudioSettings>,
     added: Query<(), Added<ViewerUiPanel>>,
@@ -3276,6 +3384,7 @@ pub fn update_pause_panels(
 ) {
     let settings_open = pause_menu.paused && pause_menu.screen == PauseScreen::Settings;
     let settings_just_opened = settings_open && !*was_settings_open;
+    let in_world_enabled = in_world.as_deref().is_some_and(|world| world.enabled);
     let changed = pause_menu.is_changed()
         || (settings_open && (render_resolution.is_changed() || audio_settings.is_changed()));
     if *initialized && !changed && !settings_just_opened && added.is_empty() {
@@ -3288,10 +3397,16 @@ pub fn update_pause_panels(
     for (mut node, panel) in &mut panel_query {
         match panel {
             ViewerUiPanel::PauseOverlay => {
+                // Discover without a pause renders over the centered overlay
+                // when no in-world billboard is active; in live billboard mode
+                // the overlay stays hidden and the Discover panel lives on the
+                // world billboard instead.
                 set_field(
                     &mut node,
                     |node| &mut node.display,
-                    display_if(pause_menu.paused),
+                    display_if(
+                        pause_menu.paused || (pause_menu.discovering() && !in_world_enabled),
+                    ),
                 );
             }
             ViewerUiPanel::PauseMain => {
@@ -3372,7 +3487,7 @@ pub fn update_start_panels(
     mut was_open: Local<bool>,
     mut panel_query: UiPanelQuery,
 ) {
-    let open = pause_menu.catalog_options_open();
+    let open = pause_menu.source_form_open();
     if !open {
         let needs_hide = !*initialized || *was_open || !added.is_empty();
         *initialized = true;
@@ -3398,7 +3513,11 @@ pub fn update_start_panels(
     for (mut node, panel) in &mut panel_query {
         match panel {
             ViewerUiPanel::StartOverlay => {
-                set_field(&mut node, |node| &mut node.display, Display::Flex);
+                set_field(
+                    &mut node,
+                    |node| &mut node.display,
+                    display_if(pause_menu.catalog_options_open() && !pause_menu.discovering()),
+                );
             }
             other => {
                 if let Some(display) =
@@ -5241,6 +5360,69 @@ mod tests {
     }
 
     #[test]
+    fn discover_open_is_separate_from_pause_and_closes_cleanly() {
+        let mut pause = PauseMenuState::default();
+        pause.open_discovery();
+        assert!(pause.discovering(), "Discover is open");
+        assert!(!pause.paused, "Discover does not pause flight");
+        assert_eq!(pause.screen, PauseScreen::Discover);
+        assert!(
+            pause.source_form_open(),
+            "Discover owns the shared source form"
+        );
+        assert!(!pause.catalog_options_open());
+
+        // Opening the catalog sources screen clears Discover rather than
+        // leaving both overlays active.
+        pause.open_catalog_options_screen();
+        assert!(!pause.discovering());
+        assert!(pause.catalog_options_open());
+        assert!(pause.source_form_open());
+
+        // Opening Discover clears the CatalogOptions overlay.
+        pause.open_discovery();
+        assert!(pause.discovering());
+        assert!(!pause.catalog_options_open());
+        assert!(!pause.paused);
+
+        // Escape closes in-world Discover without opening the pause menu.
+        pause.escape_pressed();
+        assert!(!pause.discovering());
+        assert!(!pause.paused);
+        assert_eq!(pause.screen, PauseScreen::Main);
+
+        // Back and resume close Discover as well.
+        pause.open_discovery();
+        pause.back();
+        assert!(!pause.discovering());
+        assert!(!pause.paused);
+
+        pause.open_discovery();
+        pause.resume();
+        assert!(!pause.discovering());
+        assert!(!pause.paused);
+
+        // PauseResume button handler closes Discover.
+        let mut app = App::new();
+        app.init_resource::<PlaybackSettings>()
+            .init_resource::<ViewSettings>()
+            .init_resource::<DownloadSettings>()
+            .init_resource::<ControlPanelState>()
+            .add_message::<AppExit>()
+            .insert_resource(PauseMenuState::default())
+            .add_systems(Update, handle_pause_menu_buttons);
+        app.world_mut()
+            .resource_mut::<PauseMenuState>()
+            .open_discovery();
+        app.world_mut()
+            .spawn((Button, Interaction::Pressed, ViewerUiButton::PauseResume));
+        app.update();
+        let pause = app.world().resource::<PauseMenuState>();
+        assert!(!pause.discovering());
+        assert!(!pause.paused);
+    }
+
+    #[test]
     fn escape_steps_back_one_level_at_a_time() {
         let mut pause = PauseMenuState::default();
 
@@ -5867,7 +6049,9 @@ mod tests {
         );
 
         // Close Discover back into 3D flight and settle for 3 frames.
-        app.world_mut().resource_mut::<PauseMenuState>().paused = false;
+        app.world_mut()
+            .resource_mut::<PauseMenuState>()
+            .close_discovery();
         for _ in 0..3 {
             app.world_mut()
                 .resource_mut::<PerformanceMetrics>()
@@ -6284,7 +6468,9 @@ mod tests {
             lamp_shadow_reopen_2, lamp_shadow_reopen_1,
             "Discover job lamp BoxShadow glow must pulse across manual time steps"
         );
-        app.world_mut().resource_mut::<PauseMenuState>().paused = false;
+        app.world_mut()
+            .resource_mut::<PauseMenuState>()
+            .close_discovery();
         step_ms(&mut app, 16);
 
         // Live HudTheme change must propagate through style_ink immediately.

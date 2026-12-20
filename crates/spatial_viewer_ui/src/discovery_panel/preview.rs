@@ -651,7 +651,8 @@ pub(crate) fn handle_input(
     };
 
     let sem = panel.semantic_active();
-    let vis = panel.review.visible_indices(sem);
+    let floors = panel.short_sides;
+    let vis = panel.review.visible_indices(sem, floors);
     let Some(pos) = vis
         .iter()
         .position(|&i| panel.review.items[i].digest == digest)
@@ -725,11 +726,7 @@ pub(crate) fn handle_input(
 
 fn step_preview(panel: &mut Panel, vis: &[usize], next_pos: usize) {
     let next_digest = panel.review.items[vis[next_pos]].digest.clone();
-    panel.review.preview_digest = Some(next_digest.clone());
-    panel.preview_source_focused = false;
-    panel.push_action(DiscoveryUiAction::RequestOriginal {
-        digest: next_digest,
-    });
+    super::review::open_preview(panel, next_digest);
 }
 
 // ---------------------------------------------------------------------------
@@ -772,7 +769,7 @@ pub(crate) fn sync_stage(
     let edge_col = ui_color(theme.border.subtle);
     let sem = panel.semantic_active();
     let vis = if open_digest.is_some() {
-        panel.review.visible_indices(sem)
+        panel.review.visible_indices(sem, panel.short_sides)
     } else {
         Vec::new()
     };
@@ -916,7 +913,7 @@ pub(crate) fn sync_score(
         None
     };
     let sem = panel.semantic_active();
-    let vis = panel.review.visible_indices(sem);
+    let vis = panel.review.visible_indices(sem, panel.short_sides);
     let Some(item) = open_digest.and_then(|d| {
         vis.iter()
             .find_map(|&i| (panel.review.items[i].digest == d).then_some(&panel.review.items[i]))
@@ -986,7 +983,7 @@ pub(crate) fn sync_details_facts(
         None
     };
     let sem = panel.semantic_active();
-    let vis = panel.review.visible_indices(sem);
+    let vis = panel.review.visible_indices(sem, panel.short_sides);
     let Some(item) = open_digest.and_then(|d| {
         vis.iter()
             .find(|&&i| panel.review.items[i].digest == d)
@@ -1068,7 +1065,7 @@ pub(crate) fn sync_details_actions(
         None
     };
     let sem = panel.semantic_active();
-    let vis = panel.review.visible_indices(sem);
+    let vis = panel.review.visible_indices(sem, panel.short_sides);
     let Some(item) = open_digest.and_then(|d| {
         vis.iter()
             .find_map(|&i| (panel.review.items[i].digest == d).then_some(&panel.review.items[i]))

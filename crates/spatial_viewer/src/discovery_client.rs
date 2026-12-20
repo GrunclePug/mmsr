@@ -307,7 +307,6 @@ fn sync_scene_selection_and_catalog(
     session: Option<Res<SessionStreamTask>>,
     mut preview_loader: ResMut<DiscoveryPreviewLoader>,
     mut tex_bank: ResMut<PreviewTextureBank>,
-    mut images: ResMut<Assets<Image>>,
     time: Option<Res<Time<Real>>>,
 ) {
     let now = time.as_deref().map_or(0.0, Time::elapsed_secs_f64);
@@ -347,7 +346,7 @@ fn sync_scene_selection_and_catalog(
             panel.review.current_catalog_key = s.clone();
         }
     }
-    preview_loader.sync_session(sid.as_deref(), &mut tex_bank, &mut images);
+    preview_loader.sync_session(sid.as_deref(), &mut tex_bank);
 
     // 3. Surface any async `Open in default app` notices as modal toasts.
     if let Some(msg) = preview_loader.pending_notices.pop() {
@@ -721,6 +720,7 @@ fn dispatch_api_action(
             target,
         } => {
             let key = PreviewKey {
+                short_sides: panel.short_sides,
                 target: target.clone(),
                 query: query.clone(),
                 pool_ids: pool_ids.clone(),
@@ -731,7 +731,7 @@ fn dispatch_api_action(
             let session_id = sid.to_owned();
             thread::spawn(move || {
                 let result = client.discovery_preview(&DiscoveryRun {
-                    short_sides: None,
+                    short_sides: Some(key.short_sides),
                     session_id: session_id.clone(),
                     pool_ids,
                     query,

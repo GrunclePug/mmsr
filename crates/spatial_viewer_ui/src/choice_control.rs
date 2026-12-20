@@ -837,6 +837,8 @@ pub fn update_combo_tip(
     control: Option<Res<ControlPanelState>>,
     menu: Option<Res<MenuCombobox>>,
     hud: Option<Res<HudVisibility>>,
+    pause_menu: Option<Res<PauseMenuState>>,
+    in_world: Option<Res<crate::DiscoverInWorld>>,
     windows: Query<&Window, With<PrimaryWindow>>,
     rows: Query<(&ComboRow, &Interaction, &ComputedNode, &UiGlobalTransform)>,
     viewports: Query<(&ComboRowViewport, &ComputedNode)>,
@@ -1037,10 +1039,22 @@ pub fn update_combo_tip(
             }
         }
     }
-    let bounds = windows
-        .single()
-        .ok()
-        .map(|window| combo_bounds(window.resolution.size()));
+    let in_world_size = in_world
+        .as_deref()
+        .filter(|world| {
+            crate::discover_in_world_active(
+                Some(world),
+                pause_menu.as_deref().unwrap_or(&PauseMenuState::default()),
+            )
+        })
+        .map(|world| world.size);
+    let bounds = match in_world_size {
+        Some(size) => Some(combo_bounds(size.as_vec2())),
+        None => windows
+            .single()
+            .ok()
+            .map(|window| combo_bounds(window.resolution.size())),
+    };
     for (mut node, mut visibility, computed, _) in &mut tips {
         // Laid out as it is now: shown in the last layout, with these lines.
         let laid_out = node.display == Display::Flex && !retexted && computed.size().y > 0.0;
@@ -1395,6 +1409,9 @@ pub fn handle_menu_combobox_input(
     mut text_input: TextShortcutInput,
     mut wheel: MessageReader<MouseWheel>,
     mouse: Option<Res<ButtonInput<MouseButton>>>,
+    pause_menu: Option<Res<PauseMenuState>>,
+    in_world: Option<Res<crate::DiscoverInWorld>>,
+    discover_pointer: Option<Res<crate::DiscoverUiPointer>>,
     windows: Query<&Window, With<PrimaryWindow>>,
     popups: Query<(&ComboPopup, &ComputedNode, &UiGlobalTransform)>,
     anchors: Query<(&ViewerUiButton, &ComputedNode, &UiGlobalTransform)>,
@@ -1416,7 +1433,12 @@ pub fn handle_menu_combobox_input(
     let on_scrim = scrims
         .iter()
         .any(|interaction| *interaction == Interaction::Pressed);
-    let cursor = windows.single().ok().and_then(Window::cursor_position);
+    let cursor = crate::interface_cursor_position(
+        &windows,
+        in_world.as_deref(),
+        discover_pointer.as_deref(),
+        pause_menu.as_deref().unwrap_or(&PauseMenuState::default()),
+    );
     let beside = match (cursor, combo.owner()) {
         (Some(cursor), Some(owner)) => {
             let on_popup = popups.iter().any(|(popup, node, transform)| {
@@ -1537,6 +1559,7 @@ pub struct PopupReveal {
 pub fn update_menu_combobox(
     mut combo: ResMut<MenuCombobox>,
     pause_menu: Option<Res<PauseMenuState>>,
+    in_world: Option<Res<crate::DiscoverInWorld>>,
     windows: Query<&Window, With<PrimaryWindow>>,
     anchors: Query<(&ViewerUiButton, &ComputedNode, &UiGlobalTransform)>,
     measures: Query<(&ComboSource, &ComputedNode), With<OptionMeasure>>,
@@ -1586,10 +1609,22 @@ pub fn update_menu_combobox(
         .find(|(source, _)| **source == ComboSource::Menu)
         .map_or(0.0, |(_, node)| logical_width(node));
     let measured = widest > 0.0 || combo.options().iter().all(|o| o.label.is_empty());
-    let bounds = windows
-        .single()
-        .ok()
-        .map(|window| combo_bounds(window.resolution.size()));
+    let in_world_size = in_world
+        .as_deref()
+        .filter(|world| {
+            crate::discover_in_world_active(
+                Some(world),
+                pause_menu.as_deref().unwrap_or(&PauseMenuState::default()),
+            )
+        })
+        .map(|world| world.size);
+    let bounds = match in_world_size {
+        Some(size) => Some(combo_bounds(size.as_vec2())),
+        None => windows
+            .single()
+            .ok()
+            .map(|window| combo_bounds(window.resolution.size())),
+    };
     let mut next_layout = None;
     for (mut node, mut visibility, panel, computed) in &mut panels {
         match *panel {

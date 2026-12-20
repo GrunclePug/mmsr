@@ -21,8 +21,16 @@ use super::math::{
     PITCH_LIMIT_RAD, POLE_ANCHOR_RADIUS, ZOOM_MIN,
 };
 use super::state::{
-    DiscoveryUiAction, DiscoveryWorkspace, Panel, TargetPhase, TargetViewportTexture, ViewportDrag,
+    DiscoverInWorld, DiscoverUiPointer, DiscoveryUiAction, DiscoveryWorkspace, Panel, TargetPhase,
+    TargetViewportTexture, ViewportDrag,
 };
+
+#[derive(bevy::ecs::system::SystemParam)]
+pub(crate) struct TargetWorldPointer<'w, 's> {
+    windows: Query<'w, 's, &'static Window, With<PrimaryWindow>>,
+    in_world: Option<Res<'w, DiscoverInWorld>>,
+    discover_pointer: Option<Res<'w, DiscoverUiPointer>>,
+}
 use crate::choice_control::{
     logical_rect, ComboChoices, ComboOwner, DiscoverComboState, MenuCombobox,
 };
@@ -1456,6 +1464,7 @@ fn spawn_mix_row(parent: &mut ChildSpawnerCommands, index: usize) {
                     MenuText::body(MenuInk::PRIMARY),
                     Node {
                         flex_grow: 1.0,
+                        flex_basis: Val::Px(0.0),
                         min_width: Val::Px(0.0),
                         overflow: Overflow::clip(),
                         ..default()
@@ -1749,6 +1758,7 @@ pub(crate) fn spawn_footer(foot: &mut ChildSpawnerCommands) {
 pub(crate) fn handle_input(
     mut panel: ResMut<Panel>,
     pause: Res<PauseMenuState>,
+    world_pointer: TargetWorldPointer,
     time: Option<Res<Time<Real>>>,
     mut text_entry: ResMut<TextEntry>,
     mut combo: ResMut<MenuCombobox>,
@@ -1757,7 +1767,6 @@ pub(crate) fn handle_input(
     controls: ControlInput,
     mut wheel: MessageReader<MouseWheel>,
     mut cursor: ResMut<UiCursor>,
-    windows: Query<&Window, With<PrimaryWindow>>,
     viewport_q: Query<
         (&ComputedNode, &UiGlobalTransform, &Interaction),
         With<TargetViewportContainer>,
@@ -1783,16 +1792,19 @@ pub(crate) fn handle_input(
     ),
     sliders: (
         Query<(
+            Entity,
             &Interaction,
             Option<&RelativeCursorPosition>,
             &TargetDirectionSlider,
         )>,
         Query<(
+            Entity,
             &Interaction,
             Option<&RelativeCursorPosition>,
             &TargetForceSlider,
         )>,
         Query<(
+            Entity,
             &Interaction,
             Option<&RelativeCursorPosition>,
             &TargetMixWeightSlider,
@@ -2061,7 +2073,13 @@ pub(crate) fn handle_input(
                 panel.emit_target_set();
             }
         } else {
-            let weight_pressed = sliders.2.iter().any(|(i, ..)| *i == Interaction::Pressed);
+            let pressed_by_pointer = world_pointer
+                .discover_pointer
+                .as_deref()
+                .and_then(|pointer| pointer.pressed);
+            let weight_pressed = sliders.2.iter().any(|(entity, i, ..)| {
+                *i == Interaction::Pressed || pressed_by_pointer == Some(entity)
+            });
             if !weight_pressed {
                 for (interaction, row) in &mix_rows {
                     if *interaction == Interaction::Pressed && row.0 != panel.target.live_index {
@@ -2076,8 +2094,12 @@ pub(crate) fn handle_input(
     // 6. Sliders (Direction X/Y/Z, Force, Mix weights).
     if interactive {
         let mut target_changed = false;
-        for (interaction, rel, slider) in &sliders.0 {
-            if *interaction == Interaction::Pressed {
+        let pressed_by_pointer = world_pointer
+            .discover_pointer
+            .as_deref()
+            .and_then(|pointer| pointer.pressed);
+        for (entity, interaction, rel, slider) in &sliders.0 {
+            if *interaction == Interaction::Pressed || pressed_by_pointer == Some(entity) {
                 if let Some(pos) = rel.and_then(cursor_fraction) {
                     let frac = (pos.x.clamp(0.0, 1.0) * 200.0).round() / 200.0;
                     let val = (frac as f64) * 2.0 - 1.0;
@@ -2088,8 +2110,8 @@ pub(crate) fn handle_input(
             }
         }
         if panel.target.mean_neighbor_angle() > 0.0 {
-            for (interaction, rel, _) in &sliders.1 {
-                if *interaction == Interaction::Pressed {
+            for (entity, interaction, rel, _) in &sliders.1 {
+                if *interaction == Interaction::Pressed || pressed_by_pointer == Some(entity) {
                     if let Some(pos) = rel.and_then(cursor_fraction) {
                         let frac = (pos.x.clamp(0.0, 1.0) * 200.0).round() / 200.0;
                         let next_force = (frac as f64) * MAX_FORCE;
@@ -2101,8 +2123,8 @@ pub(crate) fn handle_input(
                 }
             }
         }
-        for (interaction, rel, slider) in &sliders.2 {
-            if *interaction == Interaction::Pressed {
+        for (entity, interaction, rel, slider) in &sliders.2 {
+            if *interaction == Interaction::Pressed || pressed_by_pointer == Some(entity) {
                 if let Some(pos) = rel.and_then(cursor_fraction) {
                     let frac = (pos.x.clamp(0.0, 1.0) * 200.0).round() / 200.0;
                     if let Some(row) = panel.target.directions.get_mut(slider.0) {
@@ -2145,7 +2167,11 @@ pub(crate) fn handle_input(
         let w = vp_rect.width() as f64;
         let h = vp_rect.height() as f64;
         if w > 1.0 && h > 1.0 && panel.target.is_seeded_ready_view() {
-            let scale_factor = windows.single().ok().map_or(1.0, Window::scale_factor);
+            let scale_factor = crate::interface_scale_factor(
+                &world_pointer.windows,
+                world_pointer.in_world.as_deref(),
+                &pause,
+            );
             let logical_size = Vec2::new(w as f32, h as f32);
             if (viewport_tex.logical_size - logical_size).length_squared() > 0.25
                 || (viewport_tex.scale_factor - scale_factor).abs() > 0.01
@@ -2156,7 +2182,12 @@ pub(crate) fn handle_input(
                 });
             }
 
-            let cursor_pos = windows.single().ok().and_then(Window::cursor_position);
+            let cursor_pos = crate::interface_cursor_position(
+                &world_pointer.windows,
+                world_pointer.in_world.as_deref(),
+                world_pointer.discover_pointer.as_deref(),
+                &pause,
+            );
             let local_pt = cursor_pos
                 .map(|p| Point2::new((p.x - vp_rect.min.x) as f64, (p.y - vp_rect.min.y) as f64));
             let over_vp = cursor_pos.is_some_and(|p| vp_rect.contains(p));
@@ -2598,6 +2629,7 @@ pub(crate) fn build_sampler_combo_choices(target: &super::state::TargetUiState) 
 pub(crate) fn sync_root_and_viewport(
     mut panel: ResMut<Panel>,
     pause: Res<PauseMenuState>,
+    in_world: Option<Res<DiscoverInWorld>>,
     theme: Res<HudTheme>,
     time: Option<Res<Time<Real>>>,
     text_entry: Res<TextEntry>,
@@ -2649,7 +2681,7 @@ pub(crate) fn sync_root_and_viewport(
     let phase = panel.target.phase.clone();
     let seeded_view = panel.target.is_seeded_ready_view();
 
-    let win_w = windows.single().ok().map_or(1440.0, Window::width);
+    let win_w = crate::interface_window_width(&windows, in_world.as_deref(), &pause);
     let body_w = (win_w - 36.0 - 32.0).clamp(320.0, 1608.0);
     let mut vp_w = 0.0_f32;
     let mut vp_h = 0.0_f32;
@@ -2982,9 +3014,11 @@ pub(crate) fn sync_bottom_and_phase(
 }
 
 #[allow(clippy::type_complexity)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn sync_samplers(
     panel: Res<Panel>,
     pause: Res<PauseMenuState>,
+    in_world: Option<Res<DiscoverInWorld>>,
     theme: Res<HudTheme>,
     fonts: Option<Res<HudFonts>>,
     mut combo_state: ResMut<DiscoverComboState>,
@@ -3014,7 +3048,7 @@ pub(crate) fn sync_samplers(
 
     let compact = panel.compact;
     let interactive = panel.target.is_interactive();
-    let win_w = windows.single().ok().map_or(1440.0, Window::width);
+    let win_w = crate::interface_window_width(&windows, in_world.as_deref(), &pause);
     let body_w = (win_w - 36.0 - 32.0).clamp(320.0, 1608.0);
 
     let samplers = panel.target.samplers().to_vec();
@@ -3186,6 +3220,7 @@ pub(crate) fn sync_poles(
 pub(crate) fn sync_direction(
     panel: Res<Panel>,
     pause: Res<PauseMenuState>,
+    in_world: Option<Res<DiscoverInWorld>>,
     theme: Res<HudTheme>,
     fonts: Res<HudFonts>,
     windows: Query<&Window, With<PrimaryWindow>>,
@@ -3202,7 +3237,7 @@ pub(crate) fn sync_direction(
     }
     let compact = panel.compact;
     let interactive = panel.target.is_interactive();
-    let win_w = windows.single().ok().map_or(1440.0, Window::width);
+    let win_w = crate::interface_window_width(&windows, in_world.as_deref(), &pause);
     let body_w = (win_w - 36.0 - 32.0).clamp(320.0, 1608.0);
     let ctl_w = if compact {
         (body_w - 310.0).max(260.0)
@@ -3320,14 +3355,19 @@ pub(crate) fn sync_mix_a(
     pause: Res<PauseMenuState>,
     theme: Res<HudTheme>,
     fonts: Option<Res<HudFonts>>,
-    windows: Query<&Window, With<PrimaryWindow>>,
     mix_container_q: Query<(Entity, Option<&Children>), With<TargetMixListContainer>>,
     mut scroll_bodies: Query<(&MenuScrollBody, &mut ScrollPosition, &ComputedNode)>,
     mut mix_a: ParamSet<(
         Query<(&TargetMixRow, &mut Node, &mut BorderColor, &mut HoverTip)>,
         Query<(&TargetMixBadge, &mut BackgroundColor)>,
         Query<(&TargetMixBadgeText, &mut TextColor)>,
-        Query<(&TargetMixSummary, &mut Text, &mut MenuText, &mut HoverTip)>,
+        Query<(
+            &TargetMixSummary,
+            &ComputedNode,
+            &mut Text,
+            &mut MenuText,
+            &mut HoverTip,
+        )>,
         Query<(&TargetMixLiveTag, &mut Node)>,
         Query<(&TargetMixUnavailPill, &mut Node)>,
     )>,
@@ -3335,17 +3375,8 @@ pub(crate) fn sync_mix_a(
     if !pause.discovering() || panel.workspace != DiscoveryWorkspace::Target {
         return;
     }
-    let compact = panel.compact;
     let multi = panel.target.multi();
     let axis_titles = panel.target.current_axis_titles();
-    let win_w = windows.single().ok().map_or(1440.0, Window::width);
-    let body_w = (win_w - 36.0 - 32.0).clamp(320.0, 1608.0);
-    let ctl_w = if compact {
-        (body_w - 310.0).max(260.0)
-    } else {
-        (body_w * 0.30).clamp(380.0, 460.0)
-    };
-
     if multi {
         if let Ok((container, children)) = mix_container_q.single() {
             let current_count = children.map_or(0, |c| c.len());
@@ -3411,11 +3442,11 @@ pub(crate) fn sync_mix_a(
     for (_, mut tc) in &mut mix_a.p2() {
         tc.0 = badge_ink;
     }
-    for (sum, mut text, mut style, mut tip) in &mut mix_a.p3() {
+    for (sum, node, mut text, mut style, mut tip) in &mut mix_a.p3() {
         if let Some(d) = panel.target.directions.get(sum.0) {
             let is_live = sum.0 == panel.target.live_index;
             let full = d.summary_text(is_live, &axis_titles);
-            let max_px = (ctl_w - 130.0).max(80.0);
+            let max_px = (node.size().x * node.inverse_scale_factor() - 6.0).max(1.0);
             let (shown, cut) = ellipsize_for_fonts(
                 &full,
                 max_px,
