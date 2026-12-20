@@ -3667,6 +3667,24 @@ impl Pipeline {
             })
     }
 
+    fn enrichment_settled(
+        &self,
+        plugin: &Plugin,
+        eligible: &[&Item],
+        catalog_complete: bool,
+    ) -> bool {
+        catalog_complete
+            && plugin.manifest.enrichers.iter().all(|decl| {
+                let target = enricher(plugin, decl);
+                eligible.iter().all(|item| {
+                    !matches!(
+                        item.worker_state(&target, plugin.worker_gen),
+                        None | Some(EnricherItemState::Pending)
+                    )
+                })
+            })
+    }
+
     fn poll_layout(&mut self) {
         let id = self.active_layout();
         let task_id = layout_task(&id);
@@ -3873,6 +3891,7 @@ impl Pipeline {
             .filter(|item| !filtered.contains_key(&item.id))
             .collect();
         let item_ids: Vec<_> = eligible.iter().map(|item| item.id).collect();
+        let enrichment_settled = self.enrichment_settled(plugin, &eligible, catalog_complete);
         let fixed = match &decl.facet_inputs {
             Some(LayoutFacetInputs::Fixed(keys)) => Some(keys.as_slice()),
             _ => None,
@@ -3894,6 +3913,7 @@ impl Pipeline {
         );
         let signature = signature(&(
             &request_inputs,
+            enrichment_settled,
             &bindings.filters,
             &item_ids,
             facets_revision,
@@ -3931,6 +3951,7 @@ impl Pipeline {
             session: self.session,
             projection_seq,
             catalog_complete,
+            enrichment_settled,
             source_warnings,
             facet_columns,
             control_values: view_controls,
@@ -7859,6 +7880,7 @@ role = "primary"
                 session: 1,
                 projection_seq: 0,
                 catalog_complete: true,
+                enrichment_settled: true,
                 source_warnings: BTreeMap::new(),
                 facet_columns: Vec::new(),
                 control_values: ControlValues::new(),
@@ -10299,6 +10321,87 @@ label = "Example"
             Some(1),
             "active layout owning the enricher must consume its plugin enrichment update"
         );
+    }
+
+    #[test]
+    fn a_layout_learns_when_its_enrichers_have_settled_every_listed_item() {
+        let scratch = scratch_dir();
+        let (mut pipeline, ids) = camera_fixture(scratch.path(), 2, 2, ControlValues::new(), 2);
+        let embeddings = test_layout_plugin(
+            scratch.path(),
+            "embeddings",
+            "id = \"embeddings\"\nname = \"Embeddings\"\ndescription = \"test\"\nversion = \"0.1.0\"\n\
+             runtime = \"rust\"\nentry = \"worker\"\nhost_api = \"^1\"\ncache_version = \"1\"\n\
+             [[enrichers]]\nid = \"embeddings\"\n\
+             [[enrichers.accepts]]\nrole = \"primary\"\nmime = [\"image/*\"]\naccess = [\"file_path\"]\n\
+             [[layouts]]\nid = \"embeddings\"\nlabel = \"Embeddings\"\nfacet_inputs = []\n",
+        );
+        let layout = embeddings.layout_id(&embeddings.manifest.layouts[0].id);
+        let decl = embeddings.manifest.enrichers[0].clone();
+        let target = enricher(&embeddings, &decl);
+        pipeline.plugins.clear();
+        pipeline
+            .plugins
+            .insert(embeddings.id.to_string(), embeddings.clone());
+        pipeline
+            .values
+            .insert(LAYOUT.into(), ControlValue::Text(layout.clone()));
+        pipeline.scan_started = true;
+        pipeline.initial_scan_complete = true;
+        let controls = pipeline.enrich_controls(&embeddings, None);
+        let fences: Vec<_> = ids
+            .iter()
+            .map(|&id| {
+                let item = pipeline.catalog.item(id).unwrap();
+                let (gen, _) = input_gens(&embeddings, &decl, &target, item, &controls);
+                let fence = Fence {
+                    request_id: 1,
+                    worker_gen: embeddings.worker_gen,
+                    gen,
+                    repr_index: 0,
+                    stamp: None,
+                };
+                assert!(pipeline.catalog.begin(id, &target, fence.clone()));
+                fence
+            })
+            .collect();
+        let project = |pipeline: &mut Pipeline| {
+            pipeline.poll_layout();
+            let work = pipeline.pending_layout.take()?;
+            pipeline
+                .scheduler
+                .finished(pipeline.session, &layout_task(&layout));
+            Some(work.slices.expect("first page").params.enrichment_settled)
+        };
+
+        // One item has its embedding, the other is still with the enricher.
+        assert!(pipeline.catalog.settle(
+            &target,
+            failure_output(ids[0], &fences[0], EnricherItemState::Done)
+        ));
+        assert_eq!(project(&mut pipeline), Some(false));
+        // The enricher turns out not to apply to the other one. Nothing else
+        // changes, so the flag alone has to start a new projection.
+        let not_applicable = EnricherItemState::NotApplicable {
+            reason: "No supported representation".into(),
+        };
+        assert!(pipeline
+            .catalog
+            .settle(&target, failure_output(ids[1], &fences[1], not_applicable)));
+        assert_eq!(project(&mut pipeline), Some(true));
+        assert_eq!(project(&mut pipeline), None);
+        // An incomplete catalog keeps the flag false even when current items are settled.
+        pipeline.scan_started = false;
+        assert_eq!(project(&mut pipeline), Some(false));
+        pipeline.scan_started = true;
+        assert_eq!(project(&mut pipeline), Some(true));
+        // A new worker has answered for none of them yet.
+        pipeline
+            .plugins
+            .get_mut(&embeddings.id.to_string())
+            .unwrap()
+            .worker_gen += 1;
+        assert_eq!(project(&mut pipeline), Some(false));
     }
 
     #[test]

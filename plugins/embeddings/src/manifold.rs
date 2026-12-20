@@ -302,7 +302,7 @@ pub(crate) type FitOutcome = std::result::Result<Manifold, FitFailure>;
 pub(crate) struct Requested {
     pub count: usize,
     pub catalog_complete: bool,
-    /// Whether every listed item had its embedding.
+    /// Whether every listed item's enrichment had settled.
     pub loaded: bool,
     /// Per-kind counts when modality balancing is active; empty otherwise.
     pub kind_counts: KindCounts,

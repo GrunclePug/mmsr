@@ -721,9 +721,18 @@ pub struct LayoutProjectParams {
     /// (shared across slices of that projection and echoed to `layout.unproject`).
     #[serde(default, skip_serializing_if = "session_is_unset")]
     pub projection_seq: u64,
-    /// Whether the host's initial collection and enrichment have settled.
+    /// Whether the host's initial collection and fetches have finished.
+    /// Enrichers can still be working: see `enrichment_settled`.
     #[serde(default)]
     pub catalog_complete: bool,
+    /// Whether the layout plugin's own enrichers have settled every listed
+    /// item in the current worker: answered it, or found it not to apply,
+    /// as with a file that no `accepts` selector matches, which the host never
+    /// sends. Implies `catalog_complete`. An item counts by its last answer
+    /// until the host plans it again. Hosts that predate the field omit it,
+    /// which reads as false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub enrichment_settled: bool,
     /// Requested source plugin IDs and their warning counts, including sources still loading.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub source_warnings: BTreeMap<String, usize>,

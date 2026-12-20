@@ -457,6 +457,15 @@ and bundled reference plugins.
 Out-of-process backend plugins communicate with `spatial_host` using the
 following protocol methods:
 
+- **Layout Enrichment Settled (`enrichment_settled` in `layout.project` params)**:
+  An optional boolean (omitted when `false`; older hosts omit it) that is `true`
+  once `catalog_complete` is `true` and every enricher declared by the layout's
+  plugin has reached a non-pending state (`done`, `n/a`, or `failed`) in the
+  current worker for every listed item. Because files that no `accepts` selector
+  matches are settled as `n/a` host-side without being sent to the worker, a
+  layout plugin can use this flag to distinguish a settled catalog from one with
+  enrichments still in flight. An item counts by its last answer in the current
+  worker until the host plans it again.
 - **Layout Retry (`retry_after_ms` in a `layout.project` result)**: A layout
   that waits on work longer than a request may take, such as a model that is
   still loading, sets `retry_after_ms` in its result. The host projects the

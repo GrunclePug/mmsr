@@ -195,6 +195,20 @@ impl Session {
         self.result(id)
     }
 
+    /// Projects as a host does once its enrichers have settled every item.
+    fn project_settled(&mut self, id: u64, items: &[u64], controls: Value) -> LayoutProjectResult {
+        self.send_request(
+            id,
+            LAYOUT_PROJECT,
+            json!({
+                "layout_id": "embeddings", "item_ids": items, "control_values": controls,
+                "offset": 0, "limit": 100, "catalog_id": "fixture",
+                "catalog_complete": true, "enrichment_settled": true
+            }),
+        );
+        self.result(id)
+    }
+
     fn finish(mut self) {
         self.send_request(900, PLUGIN_SHUTDOWN, Value::Null);
         self.result::<Value>(900);
@@ -2096,6 +2110,35 @@ fn a_text_request_the_daemon_drops_is_sent_again() {
     assert_eq!(placed.error, None);
     assert_eq!(x_positions(&placed).len(), 12);
     assert_eq!(daemon.calls("score_texts").len(), 2);
+    session.finish();
+}
+
+#[test]
+fn a_text_axis_recalibrates_once_the_host_has_settled_unenrichable_items() {
+    let folder = tempfile::tempdir().unwrap();
+    let (_daemon, mut session, items) = maxsim_catalog(folder.path(), |_| None);
+    session.enrich(3, &items[..9], json!({}));
+    // Item 13 is a file the enricher does not accept, so the host lists it
+    // but never sends it.
+    let ids: Vec<u64> = (1..=13).collect();
+    let controls = json!({"mode":"text_axes","text_axis_x_pos":"feet","even_grid":false});
+    let early = session.project(4, &ids, controls.clone(), false);
+    assert_eq!(early.error, None);
+    assert_eq!(x_positions(&early).len(), 9);
+    let mean = |result: &LayoutProjectResult| {
+        let x = x_positions(result);
+        assert_eq!(x.len(), 12);
+        x.values().sum::<f32>() / 12.0
+    };
+    // The last three images arrive. Item 13 could still be on its way, so
+    // the axis keeps its calibration on the first nine.
+    session.enrich(5, &items[9..], json!({}));
+    let waiting = session.project(6, &ids, controls.clone(), false);
+    assert!(mean(&waiting).abs() > 1e-3);
+    // Once the host reports that its enrichers have settled every item, the
+    // axis is centred on the mean score of the twelve images.
+    let settled = session.project_settled(7, &ids, controls);
+    assert!(mean(&settled).abs() < 1e-4, "{:?}", x_positions(&settled));
     session.finish();
 }
 

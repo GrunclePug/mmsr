@@ -41,6 +41,7 @@ fn params(count: usize) -> LayoutProjectParams {
         session: 0,
         projection_seq: 0,
         catalog_complete: true,
+        enrichment_settled: true,
         source_warnings: Default::default(),
         layout_id: "shapes".into(),
         item_ids: (0..count as u64).collect(),

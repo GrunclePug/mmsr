@@ -192,7 +192,7 @@ struct Baseline {
     balance_media: bool,
     primary: bool,
     fitted_complete: bool,
-    /// Whether every listed item had its embedding when the basis was fitted.
+    /// Whether every listed item's enrichment had settled when the basis was fitted.
     fitted_loaded: bool,
     fit: Arc<Fitted>,
 }
@@ -566,7 +566,8 @@ fn project(
     let mut groups = BTreeMap::<Space, Cohort>::new();
     let mut kinds = BTreeMap::<u64, MediaKind>::new();
     // Listed items whose embedding has yet to arrive. Items the enricher has
-    // not been sent count, though some of them it will never accept.
+    // not been sent count, though some of them it will never accept: only the
+    // host can say, with `enrichment_settled`.
     let mut waiting = 0;
     #[cfg(unix)]
     let mut search_paths = BTreeMap::new();
@@ -902,7 +903,7 @@ fn project(
         }
     }
     let refit = matches!(params.activated.as_deref(), Some("refit" | "refit_pca"));
-    let loaded = params.catalog_complete && waiting == 0;
+    let loaded = params.catalog_complete && (params.enrichment_settled || waiting == 0);
     let preferred_space = native_poles.as_ref().map(|poles| &poles.space).or_else(|| {
         (provisional.search_mode != SearchMode::Highlight)
             .then_some(query_embedding.as_ref())

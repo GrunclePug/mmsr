@@ -253,6 +253,7 @@ impl Views {
         (
             &params.catalog_id,
             params.catalog_complete,
+            params.enrichment_settled,
             &params.item_ids,
         )
             .hash(&mut hash);
@@ -317,7 +318,7 @@ pub(crate) struct Fitter<'a> {
     pub kinds: &'a BTreeMap<u64, MediaKind>,
     pub paths: &'a SearchPaths,
     pub deadline: Instant,
-    /// Whether every listed item had its embedding.
+    /// Whether every listed item's enrichment had settled.
     pub loaded: bool,
 }
 
