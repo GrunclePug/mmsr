@@ -407,6 +407,27 @@ fn viewer_default_plugins(
         .disable::<bevy::audio::AudioPlugin>()
 }
 
+/// Creates the viewer's video-audio playback state, skipping host audio
+/// device discovery during `--ui-gallery` runs.
+fn viewer_audio_playback(gallery_mode: bool) -> AudioPlaybackState {
+    viewer_audio_playback_with(gallery_mode, AudioPlaybackState::new)
+}
+
+fn viewer_audio_playback_with(
+    gallery_mode: bool,
+    open_output: impl FnOnce() -> AudioPlaybackState,
+) -> AudioPlaybackState {
+    if gallery_mode {
+        AudioPlaybackState::without_output()
+    } else {
+        open_output()
+    }
+}
+
+fn setup_audio_playback(mut commands: Commands, ui_gallery: Option<Res<ui_gallery::UiGalleryRun>>) {
+    commands.insert_resource(viewer_audio_playback(ui_gallery.is_some()));
+}
+
 /// Sizes Bevy's task pools so the async-compute pool can actually run
 /// `decode_budget` concurrent decodes without preempting render/ECS threads.
 ///
@@ -949,7 +970,10 @@ fn main() -> Result<()> {
             bevy::render::diagnostic::RenderDiagnosticsPlugin,
         ))
         .init_resource::<benchmark::BenchmarkRun>()
-        .add_systems(Startup, (setup_scene, disable_camera_msaa).chain())
+        .add_systems(
+            Startup,
+            (setup_scene, disable_camera_msaa, setup_audio_playback).chain(),
+        )
         .add_systems(PostUpdate, (disable_camera_msaa, sync_billboard_mip_bias))
         // Between the menu reading this frame's presses and redrawing, so a
         // command's effect shows the frame it is picked.
@@ -1658,7 +1682,6 @@ fn setup_scene(
     commands.insert_resource(BillboardLabelFont(label_font.clone()));
     commands.insert_resource(VideoControlsFont(label_font));
     commands.insert_resource(VideoStripAssets::new(&mut meshes, &mut materials));
-    commands.insert_resource(AudioPlaybackState::new());
     // Images keep their configured worker ceiling when no videos play; the
     // headroom is what simultaneous video playback may add on top.
     commands.insert_resource(DecodeBudget::new(scene.image_concurrency));
@@ -3980,6 +4003,40 @@ mod tests {
         assert!(plugins.contains::<bevy::audio::AudioPlugin>());
         assert!(!plugins.enabled::<bevy::audio::AudioPlugin>());
         assert!(plugins.enabled::<WindowPlugin>());
+    }
+
+    #[test]
+    fn gallery_mode_skips_opening_host_audio_output() {
+        let mut opened = false;
+        let gallery_state = viewer_audio_playback_with(true, || {
+            opened = true;
+            AudioPlaybackState::without_output()
+        });
+        assert!(
+            !opened,
+            "gallery mode must not probe or open a host audio device"
+        );
+        assert!(!gallery_state.has_output());
+
+        let _normal_state = viewer_audio_playback_with(false, || {
+            opened = true;
+            AudioPlaybackState::without_output()
+        });
+        assert!(
+            opened,
+            "normal viewer runs must still open the host audio output"
+        );
+
+        let mut app = App::new();
+        app.insert_resource(ui_gallery::UiGalleryRun::new(std::path::PathBuf::from(
+            "unused-gallery-out",
+        )));
+        app.add_systems(Startup, setup_audio_playback);
+        app.update();
+        assert!(
+            !app.world().resource::<AudioPlaybackState>().has_output(),
+            "Startup audio setup must stay silent when UiGalleryRun is active"
+        );
     }
 
     #[test]

@@ -180,10 +180,15 @@ impl AudioPlaybackState {
         Self::with_output(output)
     }
 
-    /// Playback state for tests, which must not open the audio device.
-    #[cfg(test)]
+    /// Playback state without a host audio output device, for tests and
+    /// headless `--ui-gallery` runs.
     pub fn without_output() -> Self {
         Self::with_output(None)
+    }
+
+    #[cfg(test)]
+    pub fn has_output(&self) -> bool {
+        self.output.is_some()
     }
 
     fn with_output(output: Option<OutputStreamHandle>) -> Self {
