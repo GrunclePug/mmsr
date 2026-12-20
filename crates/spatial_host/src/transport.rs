@@ -500,10 +500,11 @@ fn logs(mut reader: impl Read + Send + 'static, level: &'static str, emit: Emit)
 }
 
 /// Opens the regular file at the absolute `path` for reading without
-/// following a link at any component. Refuses `.` and `..` components and
-/// relative paths with `InvalidInput`, and a leaf that is not a regular file
-/// (a directory, FIFO, socket or device) with `PermissionDenied`, the same
-/// on Unix and Windows.
+/// following a link at any component. Refuses `..` components, relative paths
+/// and root-only paths with `InvalidInput` (matching [`Path::components`],
+/// which drops non-leading `.` and trailing separators), and refuses a leaf
+/// that is not a regular file (a directory, FIFO, socket or device;
+/// `PermissionDenied` on Unix).
 pub fn open_approved(path: &Path) -> io::Result<std::fs::File> {
     #[cfg(unix)]
     {

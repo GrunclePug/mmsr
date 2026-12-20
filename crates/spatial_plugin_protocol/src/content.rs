@@ -192,12 +192,13 @@ pub mod methods {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ContentStamp {
     /// A local file. The host compares every field with its own stamp of
-    /// the file, from `spatial_sdk::file_stamp`; Python's `os.stat` fills
-    /// the same values on Unix and Windows.
+    /// the file, from `spatial_sdk::file_stamp`.
     File {
-        /// The device on Unix; the volume serial number on Windows.
+        /// The device on Unix; on Windows the 32-bit volume serial number
+        /// from `GetFileInformationByHandle`.
         dev: u64,
-        /// The inode on Unix; the file index on Windows.
+        /// The inode on Unix; on Windows the 64-bit file index from
+        /// `GetFileInformationByHandle`.
         ino: u64,
         size: u64,
         /// Modification time in nanoseconds since the Unix epoch.

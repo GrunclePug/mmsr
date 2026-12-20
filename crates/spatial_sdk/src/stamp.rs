@@ -50,7 +50,15 @@ pub fn file_identity(file: &File) -> io::Result<(u64, u64)> {
 
 /// Stamps an open file: its identity, size and modification time.
 pub fn stamp_of(file: &File) -> io::Result<ContentStamp> {
-    stamp(&file.metadata()?, file_identity(file)?)
+    let metadata = file.metadata()?;
+    #[cfg(unix)]
+    let identity = {
+        use std::os::unix::fs::MetadataExt;
+        (metadata.dev(), metadata.ino())
+    };
+    #[cfg(not(unix))]
+    let identity = file_identity(file)?;
+    stamp(&metadata, identity)
 }
 
 /// Stamps the file at `path`, following links as `fs::metadata` does.

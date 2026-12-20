@@ -113,7 +113,7 @@ mod unix {
     use std::collections::{BTreeMap, BTreeSet};
     use std::fs;
     use std::io::Read;
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::unix::fs::OpenOptionsExt;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::time::{Duration, Instant, SystemTime};
@@ -338,7 +338,9 @@ mod unix {
                 .to_owned();
             let local_primary = item.repr.role == RepresentationRole::Primary
                 && item.item_key.as_str().strip_prefix("file:") == Some(owned_path.as_str());
-            let stamp = file_stamp(disk_path).or_else(|| item.repr.stamp.clone());
+            let stamp = spatial_sdk::file_stamp(disk_path)
+                .ok()
+                .or_else(|| item.repr.stamp.clone());
             Self {
                 index,
                 path: owned_path,
@@ -346,19 +348,6 @@ mod unix {
                 stamp,
             }
         }
-    }
-
-    fn file_stamp(path: &Path) -> Option<ContentStamp> {
-        let metadata = fs::metadata(path).ok()?;
-        Some(ContentStamp::File {
-            dev: metadata.dev(),
-            ino: metadata.ino(),
-            size: metadata.size(),
-            mtime_ns: metadata
-                .mtime()
-                .saturating_mul(1_000_000_000)
-                .saturating_add(metadata.mtime_nsec()),
-        })
     }
 
     fn approved_roots(roots: impl IntoIterator<Item = String>) -> Vec<PathBuf> {
