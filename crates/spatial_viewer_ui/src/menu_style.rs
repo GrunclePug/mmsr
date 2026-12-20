@@ -1005,12 +1005,12 @@ pub fn spawn_chip_with<M: Bundle, L: Bundle, T: Bundle>(
         .id()
 }
 
-/// A labelled on/off switch. The switch is the button; `mark` stays as a
-/// hidden text so the systems that write it find it.
+/// A labelled on/off switch. The switch is the button. When supplied, `mark`
+/// is hidden text for systems that write the switch's text value.
 pub(crate) fn spawn_toggle_row(
     parent: &mut ChildSpawnerCommands,
     action: ViewerUiButton,
-    mark: ViewerUiText,
+    mark: impl Into<Option<ViewerUiText>>,
     label: &str,
     label_bundle: impl Bundle,
 ) {
@@ -1033,7 +1033,7 @@ pub(crate) fn spawn_toggle_row(
                 },
                 label_bundle,
             ));
-            row.spawn((
+            let mut switch = row.spawn((
                 Button,
                 Node {
                     width: Val::Px(TOGGLE_SIZE.x),
@@ -1043,15 +1043,17 @@ pub(crate) fn spawn_toggle_row(
                 },
                 HudToggle::default(),
                 action,
-            ))
-            .with_child((
-                Text::default(),
-                Node {
-                    display: Display::None,
-                    ..default()
-                },
-                mark,
             ));
+            if let Some(mark) = mark.into() {
+                switch.with_child((
+                    Text::default(),
+                    Node {
+                        display: Display::None,
+                        ..default()
+                    },
+                    mark,
+                ));
+            }
         });
 }
 

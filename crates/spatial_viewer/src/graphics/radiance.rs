@@ -196,7 +196,7 @@ fn init(
             vertex: fullscreen.to_vertex_state(),
             fragment: Some(FragmentState {
                 entry_point: Some(entry.into()),
-                shader: assets.load("embedded://spatial_viewer/scenery/radiance.wgsl"),
+                shader: assets.load("embedded://spatial_viewer/graphics/radiance.wgsl"),
                 targets: vec![Some(ViewTarget::TEXTURE_FORMAT_HDR.into())],
                 ..default()
             }),

@@ -7,8 +7,6 @@ mod physics;
 mod picture;
 mod plugin;
 #[cfg(feature = "solari")]
-mod radiance;
-#[cfg(feature = "solari")]
 mod raytrace;
 mod relief;
 mod render;
@@ -17,7 +15,6 @@ pub(crate) use simulation::Simulation;
 mod surface;
 mod terrain;
 mod view;
-pub(crate) use render::{shadows, RayLighting, Sun};
 
 use std::time::Duration;
 
@@ -28,7 +25,10 @@ use bevy::render::{
 };
 use spatial_viewer_ui::scenery::{SceneryRequest, ScenerySettings, SceneryStatus};
 
-use crate::{session_stream::report_session_viewport, ExplorerScene};
+use crate::{
+    graphics::ResolveLighting, session_stream::report_session_viewport,
+    viewer_plugins::bridge::collect_and_apply_sandbox_outputs, ExplorerScene,
+};
 use surface::{Basin, Ground, Waves};
 
 pub(crate) struct SceneryPlugin;
@@ -41,15 +41,29 @@ pub(crate) struct SceneryTime(pub Option<f32>);
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct SceneryUpdate;
 
+/// Apply quick-access presets before the viewer chooses this frame's
+/// lighting. Physics and drawing still follow the final billboard poses.
+pub(crate) fn add_controls(app: &mut App) {
+    app.init_resource::<ScenerySettings>()
+        .init_resource::<SceneryStatus>()
+        .add_message::<SceneryRequest>()
+        .configure_sets(Update, SceneryUpdate.after(ResolveLighting))
+        .add_systems(
+            Update,
+            plugin::exchange
+                .after(collect_and_apply_sandbox_outputs)
+                .after(crate::sync_experimental_settings)
+                .before(ResolveLighting),
+        );
+}
+
 impl Plugin for SceneryPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<ScenerySettings>()
-            .init_resource::<SceneryStatus>()
-            .init_resource::<picture::Backdrop>()
+        add_controls(app);
+        app.init_resource::<picture::Backdrop>()
             .init_resource::<Surface>()
             .init_resource::<Simulation>()
             .init_resource::<SceneryTime>()
-            .add_message::<SceneryRequest>()
             .add_plugins((
                 render::EnvironmentRenderer,
                 fire::FirePlugin,
@@ -59,7 +73,6 @@ impl Plugin for SceneryPlugin {
             .add_systems(
                 Update,
                 (
-                    plugin::exchange,
                     picture::load,
                     prepare_surface,
                     simulation::simulate,
@@ -70,6 +83,9 @@ impl Plugin for SceneryPlugin {
                     .in_set(SceneryUpdate)
                     .before(report_session_viewport),
             );
+        #[cfg(feature = "solari")]
+        raytrace::register(app);
+
         // The sky, fire and petal shaders animate on `globals.time`, which
         // Bevy fills from the render world's `Time` in `PrepareResources`.
         // Nothing else in the render world reads that `Time`.

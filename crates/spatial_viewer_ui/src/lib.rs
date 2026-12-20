@@ -22,6 +22,8 @@ mod folder_panel;
 pub mod gallery_stamp;
 mod graphics;
 pub use graphics::{GraphicsSettings, GraphicsStatus};
+mod graphics_panel;
+pub use graphics_panel::{handle_graphics_buttons, update_graphics_ui};
 pub mod hover_tip;
 pub use hover_tip::{hover_tip_rect, spawn_hover_tip, update_hover_tip, HoverTip};
 mod hud_chrome;
@@ -1058,6 +1060,8 @@ pub enum ViewerUiButton {
     ToggleExperimentalHdr,
     CycleExperimentalTonemapping,
     SetResolutionScaleFromSlider,
+    ToggleRasterShadowMaps,
+    ToggleSolariLighting,
     /// Opens the Settings > Display > Font combobox.
     SettingsFontOpen,
     SetAudioVolumeFromSlider,
@@ -4049,13 +4053,8 @@ fn spawn_pause_overlay_at(parent: &mut ChildSpawnerCommands, global_z: Option<i3
 
 /// The settings screen's sections.
 fn spawn_settings_trays(settings: &mut ChildSpawnerCommands) {
+    graphics_panel::spawn_graphics_tray(settings);
     spawn_tray(settings, Some("Display")).with_children(|tray| {
-        spawn_settings_slider(
-            tray,
-            ViewerUiText::ResolutionSummary,
-            ViewerUiButton::SetResolutionScaleFromSlider,
-            ViewerUiPanel::ResolutionScaleFill,
-        );
         spawn_settings_font_row(tray);
     });
     spawn_tray(settings, Some("Sound")).with_children(|tray| {

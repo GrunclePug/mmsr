@@ -274,8 +274,6 @@ impl Dial {
 /// An on/off setting of the Scenery screen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Switch {
-    Shadows,
-    Solari,
     BloodMoon,
     Water,
     Terrain,
@@ -285,9 +283,7 @@ pub enum Switch {
 }
 
 impl Switch {
-    pub const ALL: [Self; 8] = [
-        Self::Shadows,
-        Self::Solari,
+    pub const ALL: [Self; 6] = [
         Self::BloodMoon,
         Self::Water,
         Self::Terrain,
@@ -298,8 +294,6 @@ impl Switch {
 
     fn label(self) -> &'static str {
         match self {
-            Self::Shadows => "Cast shadows",
-            Self::Solari => "Solari ray-traced lighting",
             Self::BloodMoon => "Blood moon",
             Self::Water => "Water",
             Self::Terrain => "Terrain",
@@ -311,8 +305,6 @@ impl Switch {
 
     fn slot(self, scene: &mut ScenerySettings) -> &mut bool {
         match self {
-            Self::Shadows => &mut scene.shadows,
-            Self::Solari => &mut scene.solari,
             Self::BloodMoon => &mut scene.blood_moon,
             Self::Water => &mut scene.water,
             Self::Terrain => &mut scene.terrain,
@@ -324,8 +316,6 @@ impl Switch {
 
     pub fn get(self, scene: &ScenerySettings) -> bool {
         match self {
-            Self::Shadows => scene.shadows,
-            Self::Solari => scene.solari,
             Self::BloodMoon => scene.blood_moon,
             Self::Water => scene.water,
             Self::Terrain => scene.terrain,
@@ -402,7 +392,6 @@ pub enum SceneryReadout {
     ChooseLabel,
     /// The color the red, green and blue sliders edit.
     SwatchValue,
-    Lighting,
     Simulation,
 }
 
@@ -444,7 +433,6 @@ fn control_enabled(
         SceneryControl::Slider(Dial::Gravity)
         | SceneryControl::Toggle(Switch::Collisions)
         | SceneryControl::Tool(SceneryTool::Toss) => on && scene.physics,
-        SceneryControl::Toggle(Switch::Solari) => on && status.solari_available,
         SceneryControl::Swatch(_)
         | SceneryControl::Slider(_)
         | SceneryControl::Toggle(_)
@@ -595,7 +583,6 @@ fn spawn_scene_tray(body: &mut ChildSpawnerCommands) {
 
 fn spawn_light_tray(body: &mut ChildSpawnerCommands) {
     spawn_tray(body, Some("Light & color")).with_children(|tray| {
-        spawn_menu_text(tray, readout(SceneryReadout::Lighting), MenuInk::SECONDARY);
         spawn_swatch_row(tray);
         tray.spawn((
             Text::default(),
@@ -610,8 +597,6 @@ fn spawn_light_tray(body: &mut ChildSpawnerCommands) {
             HALF_CELL,
         );
         spawn_switch(tray, Switch::BloodMoon);
-        spawn_switch(tray, Switch::Shadows);
-        spawn_switch(tray, Switch::Solari);
     });
 }
 
@@ -837,19 +822,6 @@ fn scene_line(scene: &ScenerySettings, status: &SceneryStatus) -> String {
     .to_owned()
 }
 
-fn lighting_line(scene: &ScenerySettings, status: &SceneryStatus) -> String {
-    if !status.lighting.is_empty() {
-        return status.lighting.clone();
-    }
-    if !scene.enabled() {
-        return "The viewer's own lighting while scenery is off.".to_owned();
-    }
-    if scene.solari && !status.solari_available {
-        return "Raster lighting · Solari unavailable on this build or GPU".to_owned();
-    }
-    "Raster sun and sky lighting.".to_owned()
-}
-
 fn simulation_line(scene: &ScenerySettings, status: &SceneryStatus) -> String {
     if !status.simulation.is_empty() {
         return status.simulation.clone();
@@ -909,7 +881,6 @@ fn update_scenery_text(
             }
             .to_owned(),
             SceneryReadout::SwatchValue => swatch_line(&scene, ui.swatch),
-            SceneryReadout::Lighting => lighting_line(&scene, &status),
             SceneryReadout::Simulation => simulation_line(&scene, &status),
         };
         if **text != next {
@@ -1120,10 +1091,7 @@ mod tests {
     #[test]
     fn off_leaves_only_the_background_and_presets_enabled() {
         let scene = ScenerySettings::default();
-        let status = SceneryStatus {
-            solari_available: true,
-            ..default()
-        };
+        let status = SceneryStatus::default();
         assert!(!scene.enabled(), "scenery starts off");
         for control in all_controls() {
             let expected = matches!(
@@ -1158,13 +1126,6 @@ mod tests {
     fn dependent_controls_follow_what_they_need() {
         let mut scene = sky();
         let status = SceneryStatus::default();
-        let solari = SceneryControl::Toggle(Switch::Solari);
-        assert!(!control_enabled(solari, &scene, &status));
-        let available = SceneryStatus {
-            solari_available: true,
-            ..default()
-        };
-        assert!(control_enabled(solari, &scene, &available));
 
         scene.water = false;
         scene.physics = false;
@@ -1340,19 +1301,13 @@ mod tests {
     }
 
     #[test]
-    fn an_unavailable_solari_switch_is_disabled_but_shows_its_saved_setting() {
-        let mut world = world(
-            ScenerySettings {
-                solari: true,
-                ..sky()
-            },
-            SceneryStatus::default(),
-        );
+    fn a_terrain_switch_is_dimmed_but_shows_its_saved_setting_when_scenery_is_off() {
+        let mut world = world(ScenerySettings::default(), SceneryStatus::default());
         let switch = world
             .spawn((
                 Button,
                 Interaction::None,
-                ViewerUiButton::Scenery(SceneryControl::Toggle(Switch::Solari)),
+                ViewerUiButton::Scenery(SceneryControl::Toggle(Switch::Terrain)),
                 HudToggle::default(),
                 BackgroundColor::default(),
             ))
@@ -1377,18 +1332,21 @@ mod tests {
     #[test]
     fn status_lines_prefer_the_renderer_and_stay_readable_without_it() {
         let mut world = world(sky(), SceneryStatus::default());
-        let lighting = world
-            .spawn((Text::default(), readout(SceneryReadout::Lighting)))
+        let simulation = world
+            .spawn((Text::default(), readout(SceneryReadout::Simulation)))
             .id();
         let scene_text = world
             .spawn((Text::default(), readout(SceneryReadout::Scene)))
             .id();
         world.run_system_once(update_scenery_text).expect("runs");
-        assert!(!world.get::<Text>(lighting).unwrap().0.is_empty());
+        assert!(!world.get::<Text>(simulation).unwrap().0.is_empty());
         assert!(!world.get::<Text>(scene_text).unwrap().0.is_empty());
 
-        world.resource_mut::<SceneryStatus>().lighting = "Solari: 1 bounce".to_owned();
+        world.resource_mut::<SceneryStatus>().simulation = "Physics is paused.".to_owned();
         world.run_system_once(update_scenery_text).expect("runs");
-        assert_eq!(world.get::<Text>(lighting).unwrap().0, "Solari: 1 bounce");
+        assert_eq!(
+            world.get::<Text>(simulation).unwrap().0,
+            "Physics is paused."
+        );
     }
 }

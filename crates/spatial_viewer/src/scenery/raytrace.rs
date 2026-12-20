@@ -1,7 +1,7 @@
 //! A loaded picture participates in indirect light and casts a ray-traced
 //! shadow without changing the unlit material used to show the photograph.
 
-use crate::{image_loading::MediaBillboard, ExplorerScene, FlyCamera};
+use crate::{graphics::Lighting, image_loading::MediaBillboard, ExplorerScene, FlyCamera};
 use bevy::{
     light::SunDisk, platform::collections::HashMap, prelude::*, solari::prelude::RaytracingMesh3d,
 };
@@ -9,7 +9,7 @@ use spatial_viewer_ui::scenery::ScenerySettings;
 
 use super::{
     render::{sun_direction, tint},
-    terrain, RayLighting, Simulation,
+    terrain, Simulation,
 };
 
 const MAX_PICTURES: usize = 256;
@@ -24,12 +24,14 @@ struct AssetsForRays {
     fill: Option<Entity>,
 }
 
-pub(super) struct TracedPictures;
-
-impl Plugin for TracedPictures {
-    fn build(&self, app: &mut App) {
-        app.add_systems(Update, prepare.after(crate::apply_billboard_visibility));
-    }
+pub(super) fn register(app: &mut App) {
+    // After switching to raster, run once more to retire the scene proxies.
+    app.add_systems(
+        Update,
+        prepare
+            .after(crate::apply_billboard_visibility)
+            .run_if(|lighting: Res<Lighting>| lighting.ray_traced || lighting.is_changed()),
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -37,7 +39,7 @@ fn prepare(
     mut commands: Commands,
     scene: Res<ExplorerScene>,
     settings: Res<ScenerySettings>,
-    rays: Res<RayLighting>,
+    lighting: Res<Lighting>,
     simulation: Res<Simulation>,
     mut cache: Local<AssetsForRays>,
     mut meshes: ResMut<Assets<Mesh>>,
@@ -54,7 +56,7 @@ fn prepare(
         With<RayPicture>,
     >,
 ) {
-    if !rays.0 {
+    if !lighting.ray_traced {
         if let Some(fill) = cache.fill.take() {
             commands.entity(fill).despawn();
         }

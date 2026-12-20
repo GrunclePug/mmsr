@@ -54,7 +54,7 @@ impl std::str::FromStr for RendererKind {
 pub struct ViewerArgs {
     scenery: Option<SceneChoice>,
     gravity: Option<f32>,
-    solari: bool,
+    pub solari: bool,
     /// Holds the scenery's animation (clouds, water, fire, petals) at this
     /// many seconds, from `--scenery-time`, so captures repeat.
     pub scenery_time: Option<f32>,
@@ -168,7 +168,6 @@ impl ViewerArgs {
             scene.gravity = gravity;
             scene.physics = true;
         }
-        scene.solari |= self.solari;
         scene
     }
 
@@ -609,7 +608,9 @@ SCENERY OPTIONS (also available in Pause -> Scenery):
     --background-image <PATH>  Fill the background with a stationary image
     --panorama <PATH>     Wrap an equirectangular image around the camera
     --gravity <VALUE>     Enable physics, -20 to 40 world units/s² (positive falls)
-    --solari              Raytrace terrain on supported GPUs (solari or dlss build)
+
+GRAPHICS OPTIONS (also available in Pause -> Settings -> Graphics):
+    --solari              Request ray-traced terrain (integrated GPUs use raster)
 
 CAPTURE OPTIONS (for repeatable screenshots):
     --camera <X,Y,Z,YAW,PITCH>
@@ -680,7 +681,11 @@ mod tests {
         let a = parse_scene(&["--gravity", "-2", "--scenery", "sunset", "--solari"]);
         let b = parse_scene(&["--solari", "--scenery", "sunset", "--gravity", "-2"]);
         assert_eq!(a, b);
-        assert!(a.solari && a.physics && a.water && a.terrain);
+        assert!(a.physics && a.water && a.terrain);
+        let rays = parse(&["--solari"]).unwrap();
+        assert!(rays.solari);
+        assert_eq!(rays.scenery(&saved).current_preset(), Some(Preset::Lagoon));
+        assert!(!parse_scene(&["--scenery", "off", "--solari"]).enabled());
         assert_eq!(a.gravity, -2.0);
         assert!(!saved.enabled());
         let photo = parse_scene(&["--panorama", "lake.jpg"]);

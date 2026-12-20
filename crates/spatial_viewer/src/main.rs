@@ -92,6 +92,7 @@ mod file_dialog;
 mod fit_view;
 mod folder_labels;
 mod folders;
+mod graphics;
 mod image_loading;
 #[cfg(test)]
 mod image_loading_bench;
@@ -819,6 +820,7 @@ fn main() -> Result<()> {
         .insert_resource(settings.view)
         .insert_resource(settings.downloads)
         .insert_resource(settings.font)
+        .insert_resource(settings.media.graphics().with_launch_solari(args.solari))
         .insert_resource(args.scenery(settings.media.scenery()))
         .init_resource::<HudVisibility>()
         .insert_resource(settings.media)
@@ -954,6 +956,7 @@ fn main() -> Result<()> {
         .add_plugins(FolderWallPlugin)
         .add_plugins(distance_indicator::DistanceIndicatorPlugin)
         .add_plugins(ImageMorphPlugin)
+        .add_plugins(graphics::GraphicsPlugin)
         .add_plugins(scenery::SceneryPlugin)
         .add_plugins(spatial_viewer_ui::SceneryPanelPlugin)
         .add_plugins(PointCloudPlugin)
@@ -1059,6 +1062,7 @@ fn main() -> Result<()> {
                     ),
                     (
                         handle_resolution_buttons,
+                        spatial_viewer_ui::handle_graphics_buttons,
                         handle_font_settings_buttons,
                         handle_audio_buttons,
                     ),
@@ -1299,6 +1303,7 @@ fn main() -> Result<()> {
                 update_debug_text,
                 update_performance_text,
                 update_resolution_text,
+                spatial_viewer_ui::update_graphics_ui,
                 update_font_settings_ui,
                 update_audio_text,
                 update_animation_text,
@@ -1772,8 +1777,8 @@ fn setup_scene(
     apply_experimental_camera_pipeline_on_spawn(&mut commands, scene_camera, &experimental);
 
     commands.spawn((
-        scenery::Sun,
-        scenery::shadows(),
+        graphics::Sun,
+        graphics::shadows(),
         DirectionalLight {
             illuminance: 8_000.0,
             shadows_enabled: false,
@@ -2456,7 +2461,7 @@ type ExperimentalCameraQuery<'w, 's> = Query<
 fn sync_scene_camera_experimental_pipeline(
     mut commands: Commands,
     experimental: Res<ExperimentalSettings>,
-    rays: Option<Res<scenery::RayLighting>>,
+    lighting: Option<Res<graphics::Lighting>>,
     cameras: ExperimentalCameraQuery,
     mut hero_readiness: Option<ResMut<HeroSurfaceReadinessBridge>>,
 ) {
@@ -2465,7 +2470,7 @@ fn sync_scene_camera_experimental_pipeline(
     let want_view_upscaling = effective.view_upscaling;
     let want_dlss5 = experimental.dlss5_active();
     let want_prepass = want_view_upscaling
-        || rays.is_some_and(|r| r.0)
+        || lighting.is_some_and(|lighting| lighting.ray_traced)
         || (want_dlss5 && experimental.dlss5_temporal);
     let want_hdr = experimental.hdr || want_prepass || want_dlss5;
     let want_tonemapping = if want_hdr {

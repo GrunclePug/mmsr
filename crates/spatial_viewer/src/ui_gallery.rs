@@ -560,6 +560,13 @@ fn seed_fixtures(
     notices: &mut ViewerNotices,
     images: &mut Assets<Image>,
 ) {
+    commands.insert_resource(spatial_viewer_ui::GraphicsSettings::default());
+    commands.insert_resource(spatial_viewer_ui::GraphicsStatus {
+        gpu_name: "Example discrete GPU".to_owned(),
+        solari_unavailable: None,
+        lighting: "Raster · default lighting",
+    });
+
     // Live HUD controls + UTF-8 sample notice (verifies real UTF-8 fallback visually).
     let sample_panel: ControlPanel = serde_json::from_value(serde_json::json!({
         "revision": 1,
@@ -967,6 +974,21 @@ mod tests {
     use super::*;
     use spatial_viewer_ui::gallery_stamp::compute_ui_stamp;
     use std::collections::HashSet;
+
+    #[test]
+    fn gallery_landscape_keeps_the_viewers_default_raster_shadows() {
+        let mut app = App::new();
+        app.add_plugins(crate::graphics::GraphicsPlugin)
+            .insert_resource(UiGalleryRun::new(PathBuf::new()))
+            .insert_resource(page_scenery(GalleryPage::Pause(PauseScreen::Scenery)))
+            .init_resource::<spatial_viewer_ui::ExperimentalSettings>()
+            .init_resource::<Assets<StandardMaterial>>()
+            .add_message::<AssetEvent<StandardMaterial>>();
+        app.update();
+        let lighting = app.world().resource::<crate::graphics::Lighting>();
+        assert!(!lighting.ray_traced);
+        assert!(lighting.shadow_maps);
+    }
 
     #[test]
     fn gallery_covers_every_pause_screen_and_discover_workspace_uniquely() {

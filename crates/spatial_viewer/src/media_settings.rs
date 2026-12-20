@@ -24,9 +24,9 @@ use serde::{Deserialize, Serialize};
 use spatial_viewer_ui::scenery::ScenerySettings;
 use spatial_viewer_ui::{
     Animation, AnimationSettings, AudioSettings, BillboardControls, DownloadDestination,
-    DownloadSettings, ExperimentalSettings, FontSettings, PlaybackSettings, SplatQualityMode,
-    ViewSettings, DEFAULT_TILE_CACHE_ENABLED, DEFAULT_TILE_CACHE_MIB, MAX_TILE_CACHE_MIB,
-    MIN_TILE_CACHE_MIB,
+    DownloadSettings, ExperimentalSettings, FontSettings, GraphicsSettings, PlaybackSettings,
+    SplatQualityMode, ViewSettings, DEFAULT_TILE_CACHE_ENABLED, DEFAULT_TILE_CACHE_MIB,
+    MAX_TILE_CACHE_MIB, MIN_TILE_CACHE_MIB,
 };
 
 use crate::catalog_session::user_state_directory;
@@ -193,12 +193,23 @@ pub fn volume_gain(volume: f32) -> f32 {
     (full_range.powf(volume) - 1.0) / (full_range - 1.0)
 }
 
+/// Older viewers wrote the two lighting choices inside `scenery`. Read
+/// those keys at the file boundary and only write the viewer's `graphics`.
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct SavedScenery {
+    #[serde(flatten)]
+    scene: ScenerySettings,
+    #[serde(flatten, skip_serializing)]
+    legacy_graphics: GraphicsSettings,
+}
+
 /// What the settings file holds. Files are sorted by path, so a save
 /// changes only the lines whose settings changed.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 struct SettingsFile {
-    scenery: ScenerySettings,
+    scenery: SavedScenery,
+    graphics: Option<GraphicsSettings>,
     remember_playback_position: bool,
     remember_camera_position: bool,
     master_volume: f32,
@@ -251,7 +262,8 @@ impl SavedDownloadDestination {
 impl Default for SettingsFile {
     fn default() -> Self {
         Self {
-            scenery: ScenerySettings::default(),
+            scenery: SavedScenery::default(),
+            graphics: None,
             remember_playback_position: PlaybackSettings::default().remember_position,
             remember_camera_position: ViewSettings::default().remember_camera,
             master_volume: AudioSettings::default().volume(),
@@ -356,6 +368,7 @@ pub struct MediaSettings {
     /// The last saved scenery preferences. One-off CLI overrides are local
     /// to the running scene until the user edits it.
     scenery: ScenerySettings,
+    graphics: GraphicsSettings,
     videos: HashMap<Arc<str>, VideoFileSettings>,
     /// Whether billboards grow on hover. It lives in [`BillboardControls`],
     /// which also holds state that is not saved, so this copy is how a change
@@ -419,9 +432,10 @@ impl MediaSettings {
     }
 
     fn from_file(mut saved: SettingsFile, file: Option<PathBuf>) -> Self {
-        saved.scenery.sanitize();
+        saved.scenery.scene.sanitize();
         Self {
-            scenery: saved.scenery,
+            scenery: saved.scenery.scene,
+            graphics: saved.graphics.unwrap_or(saved.scenery.legacy_graphics),
             grow_on_hover: saved.billboard_grow_on_hover,
             texture_sharpness: saved.billboard_texture_sharpness.clamp(0.0, 1.0),
             tile_cache_enabled: saved.tile_cache_enabled,
@@ -446,9 +460,21 @@ impl MediaSettings {
         &self.scenery
     }
 
-    fn follow_scenery(&mut self, settings: &Res<ScenerySettings>) {
+    pub fn graphics(&self) -> GraphicsSettings {
+        self.graphics
+    }
+
+    fn follow_render_settings(
+        &mut self,
+        settings: &Res<ScenerySettings>,
+        graphics: &Res<GraphicsSettings>,
+    ) {
         if settings.is_changed() && !settings.is_added() && self.scenery != **settings {
             self.scenery.clone_from(settings);
+            self.mark_changed();
+        }
+        if graphics.is_changed() && !graphics.is_added() && self.graphics != **graphics {
+            self.graphics = **graphics;
             self.mark_changed();
         }
     }
@@ -603,7 +629,11 @@ impl MediaSettings {
 
     fn snapshot(&self, app: AppSettings) -> SettingsFile {
         SettingsFile {
-            scenery: self.scenery.clone(),
+            scenery: SavedScenery {
+                scene: self.scenery.clone(),
+                ..default()
+            },
+            graphics: Some(self.graphics),
             remember_playback_position: app.remember_playback_position,
             remember_camera_position: app.remember_camera_position,
             master_volume: app.master_volume,
@@ -770,6 +800,7 @@ fn write_replacing(file: &Path, contents: &str) -> std::io::Result<()> {
 #[allow(clippy::too_many_arguments)]
 pub fn save_media_settings(
     scenery: Res<ScenerySettings>,
+    graphics: Res<GraphicsSettings>,
     playback_settings: Res<PlaybackSettings>,
     audio_settings: Res<AudioSettings>,
     animation_settings: Res<AnimationSettings>,
@@ -780,7 +811,7 @@ pub fn save_media_settings(
     experimental_settings: Option<Res<ExperimentalSettings>>,
     mut media_settings: ResMut<MediaSettings>,
 ) {
-    media_settings.follow_scenery(&scenery);
+    media_settings.follow_render_settings(&scenery, &graphics);
     media_settings.follow_billboard_controls(&billboard_controls);
     media_settings.follow_splat_quality(experimental_settings.as_deref());
     let edited = |changed: bool, added: bool| changed && !added;
@@ -813,6 +844,7 @@ pub fn save_media_settings(
 #[allow(clippy::too_many_arguments)]
 pub fn save_media_settings_on_exit(
     scenery: Res<ScenerySettings>,
+    graphics: Res<GraphicsSettings>,
     mut exit: MessageReader<AppExit>,
     playback_settings: Res<PlaybackSettings>,
     audio_settings: Res<AudioSettings>,
@@ -825,7 +857,7 @@ pub fn save_media_settings_on_exit(
     mut media_settings: ResMut<MediaSettings>,
 ) {
     if exit.read().count() > 0 {
-        media_settings.follow_scenery(&scenery);
+        media_settings.follow_render_settings(&scenery, &graphics);
         media_settings.follow_billboard_controls(&billboard_controls);
         media_settings.follow_splat_quality(experimental_settings.as_deref());
         media_settings.save(
@@ -895,6 +927,46 @@ mod tests {
             .map(|step| volume_gain(step as f32 / 10.0))
             .collect();
         assert!(steps.windows(2).all(|pair| pair[1] > pair[0]));
+    }
+
+    #[test]
+    fn lighting_migrates_out_of_scenery_and_viewer_preferences_win() {
+        use serde_json::json;
+
+        let old = json!({
+            "scenery": {"shadows": false, "solari": true, "terrain": false, "gravity": 4.5},
+            "videos": {"clip.mp4": {"speed": 1.5}}
+        });
+        let rewrite = |value| {
+            let saved = serde_json::from_value(value).unwrap();
+            let settings = MediaSettings::from_file(saved, None);
+            let app = AppSettings::of(
+                &PlaybackSettings::default(),
+                &AudioSettings::default(),
+                &AnimationSettings::default(),
+                &ViewSettings::default(),
+                &DownloadSettings::default(),
+                &FontSettings::from_option_value("Geist"),
+            );
+            serde_json::to_value(settings.snapshot(app)).unwrap()
+        };
+        let migrated = rewrite(old.clone());
+        assert_eq!(
+            migrated["graphics"],
+            json!({"shadows": false, "solari": true})
+        );
+        assert!(migrated["scenery"].get("shadows").is_none());
+        assert!(migrated["scenery"].get("solari").is_none());
+        assert_eq!(migrated["scenery"]["terrain"], false);
+        assert_eq!(migrated["scenery"]["gravity"], 4.5);
+        assert_eq!(migrated["videos"]["clip.mp4"]["speed"], 1.5);
+        assert_eq!(rewrite(migrated.clone()), migrated);
+
+        let defaults = json!({"shadows": true, "solari": false});
+        assert_eq!(rewrite(json!({}))["graphics"], defaults);
+        let mut mixed = old;
+        mixed["graphics"] = defaults.clone();
+        assert_eq!(rewrite(mixed)["graphics"], defaults);
     }
 
     #[test]

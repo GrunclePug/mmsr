@@ -9,32 +9,27 @@ use bevy::{
     },
     core_pipeline::tonemapping::Tonemapping,
     ecs::system::SystemParam,
-    light::{CascadeShadowConfigBuilder, NotShadowCaster},
+    light::NotShadowCaster,
     mesh::MeshVertexBufferLayoutRef,
     pbr::{MaterialPipeline, MaterialPipelineKey, OpaqueRendererMethod},
     prelude::*,
-    render::{
-        render_resource::{
-            AsBindGroup, RenderPipelineDescriptor, ShaderType, SpecializedMeshPipelineError,
-            TextureFormat,
-        },
-        renderer::{RenderAdapterInfo, RenderDevice},
-        settings::WgpuFeatures,
+    render::render_resource::{
+        AsBindGroup, RenderPipelineDescriptor, ShaderType, SpecializedMeshPipelineError,
+        TextureFormat,
     },
     shader::ShaderRef,
 };
-use spatial_viewer_ui::{
-    scenery::{Background, ScenerySettings, SceneryStatus},
-    ExperimentalSettings, ViewerNotices,
-};
-use wgpu_types::DeviceType;
+use spatial_viewer_ui::scenery::{Background, ScenerySettings};
 
 use super::{
     picture::Backdrop,
     surface::{Basin, MAX_RIPPLES},
     terrain, Surface,
 };
-use crate::{ExplorerScene, FlyCamera, SceneRenderTarget};
+use crate::{
+    graphics::{Lighting, Sun},
+    ExplorerScene, FlyCamera, SceneRenderTarget,
+};
 
 const WATER_LAYER: usize = 5;
 const SKY_SHADER: &str = "embedded://spatial_viewer/scenery/sky.wgsl";
@@ -51,260 +46,8 @@ impl Plugin for EnvironmentRenderer {
             MaterialPlugin::<Sky>::default(),
             MaterialPlugin::<Ocean>::default(),
             MaterialPlugin::<Haze>::default(),
-        ))
-        .init_resource::<RayLighting>()
-        .add_systems(
-            Update,
-            configure_lighting
-                .after(crate::sync_experimental_settings)
-                .before(crate::sync_scene_camera_experimental_pipeline),
-        );
+        ));
     }
-
-    fn finish(&self, app: &mut App) {
-        // RenderPlugin publishes the final adapter here, including when DLSS
-        // falls back to automatic device selection.
-        let adapter = app.world().resource::<RenderAdapterInfo>();
-        let features = app.world().resource::<RenderDevice>().features();
-        let kind = adapter.device_type;
-        if kind == DeviceType::IntegratedGpu {
-            // A broken driver may hide the discrete adapter from enumeration.
-            let solari = if cfg!(feature = "solari") {
-                " Solari is disabled."
-            } else {
-                ""
-            };
-            let message = format!(
-                "Using integrated graphics ({}).{solari} If you expected a dedicated GPU, check its driver.",
-                adapter.name
-            );
-            warn!("{message}");
-            if !app
-                .world()
-                .contains_resource::<crate::ui_gallery::UiGalleryRun>()
-            {
-                app.world_mut()
-                    .resource_mut::<ViewerNotices>()
-                    .post(message);
-            }
-        }
-        let available = install_solari(app, kind, features);
-        app.world_mut()
-            .resource_mut::<SceneryStatus>()
-            .solari_available = available;
-    }
-}
-
-/// Marks only the original scene light, never a gizmo or a plugin's light.
-#[derive(Component)]
-pub(crate) struct Sun;
-
-#[derive(Resource, Default)]
-pub(crate) struct RayLighting(pub bool);
-
-fn solari_supported(adapter: DeviceType, features: WgpuFeatures) -> bool {
-    // Some integrated adapters advertise ray queries but lose the device
-    // at desktop resolutions when ray tracing is active.
-    if adapter == DeviceType::IntegratedGpu {
-        return false;
-    }
-    #[cfg(feature = "solari")]
-    {
-        features.contains(bevy::solari::prelude::SolariPlugins::required_wgpu_features())
-    }
-    #[cfg(not(feature = "solari"))]
-    {
-        let _ = features;
-        false
-    }
-}
-
-fn install_solari(app: &mut App, adapter: DeviceType, features: WgpuFeatures) -> bool {
-    if !solari_supported(adapter, features) {
-        return false;
-    }
-    #[cfg(feature = "solari")]
-    {
-        use bevy::solari::{realtime::SolariLightingPlugin, scene::RaytracingScenePlugin};
-
-        // Bevy sets up ray pipelines and acceleration structures even with
-        // no ray-lit cameras. Defer the whole group until the adapter is
-        // known. App::finish only visits plugins present when it began.
-        let plugins: &[&dyn Plugin] = &[
-            &RaytracingScenePlugin,
-            &SolariLightingPlugin,
-            &super::raytrace::TracedPictures,
-            &super::radiance::FilterPlugin,
-        ];
-        for plugin in plugins {
-            plugin.build(app);
-        }
-        // Solari defaults all opaque materials to deferred. Only the landscape opts in.
-        app.insert_resource(bevy::pbr::DefaultOpaqueRendererMethod::forward());
-        for plugin in plugins {
-            plugin.finish(app);
-        }
-    }
-    #[cfg(not(feature = "solari"))]
-    let _ = app;
-    true
-}
-
-#[cfg(feature = "solari")]
-#[derive(SystemParam)]
-struct TextureBudget<'w, 's> {
-    materials: Res<'w, Assets<StandardMaterial>>,
-    changes: MessageReader<'w, 's, AssetEvent<StandardMaterial>>,
-    last: Local<'s, Option<(usize, bool)>>,
-}
-
-#[cfg(feature = "solari")]
-impl TextureBudget<'_, '_> {
-    fn exceeded(&mut self, requested: bool) -> bool {
-        if !requested {
-            *self.last = None;
-            return false;
-        }
-        let count = self.materials.len();
-        if let Some((previous, exceeded)) = *self.last {
-            if previous == count && self.changes.is_empty() {
-                return exceeded;
-            }
-        }
-        self.changes.clear();
-        let exceeded =
-            texture_budget_exceeded(&self.materials, self.last.is_some_and(|(_, full)| full));
-        *self.last = Some((count, exceeded));
-        exceeded
-    }
-}
-
-#[cfg(feature = "solari")]
-fn texture_budget_exceeded(materials: &Assets<StandardMaterial>, was_full: bool) -> bool {
-    // Bevy Solari 0.18's scene binder includes *all* standard materials,
-    // even on pictures without a ray mesh. Allow room for the pending
-    // billboard uploads and the landscape between Update and extraction.
-    // Wait for an additional batch to leave before rebuilding the traced
-    // landscape. Streaming a few pictures at the limit mustn't flip modes.
-    let limit = 5_000 - 64 - if was_full { 256 } else { 0 };
-    if materials.len() <= limit / 4 {
-        return false;
-    }
-    let mut textures = bevy::platform::collections::HashSet::<AssetId<Image>>::default();
-    for (_, material) in materials.iter() {
-        for handle in [
-            &material.base_color_texture,
-            &material.normal_map_texture,
-            &material.emissive_texture,
-            &material.metallic_roughness_texture,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            textures.insert(handle.id());
-        }
-        if textures.len() > limit {
-            return true;
-        }
-    }
-    false
-}
-
-fn configure_lighting(
-    settings: Res<ScenerySettings>,
-    experimental: Res<ExperimentalSettings>,
-    mut status: ResMut<SceneryStatus>,
-    mut rays: ResMut<RayLighting>,
-    #[cfg(feature = "solari")] mut commands: Commands,
-    #[cfg(feature = "solari")] mut camera: Query<
-        (Entity, Option<&mut bevy::solari::prelude::SolariLighting>),
-        With<FlyCamera>,
-    >,
-    #[cfg(feature = "solari")] mut budget: TextureBudget,
-) {
-    let requested = settings.enabled()
-        && settings.solari
-        && status.solari_available
-        && settings.terrain
-        && settings.shadows
-        && !experimental.splats_active();
-    #[cfg(feature = "solari")]
-    let over_budget = budget.exceeded(requested);
-    #[cfg(not(feature = "solari"))]
-    let over_budget = false;
-    let active = requested && !over_budget;
-    let description = if !settings.enabled() {
-        "Scenery off · default lighting"
-    } else if !status.solari_available {
-        if cfg!(feature = "solari") {
-            "Solari unavailable on this GPU"
-        } else {
-            "Solari unavailable · built without the 'solari' feature"
-        }
-    } else if !settings.solari {
-        if settings.shadows {
-            "Raster · shadow maps"
-        } else {
-            "Raster · shadows off"
-        }
-    } else if !settings.terrain || !settings.shadows {
-        "Solari needs terrain and shadows"
-    } else if experimental.splats_active() {
-        "Raster · Solari needs billboards"
-    } else if over_budget {
-        "Raster · too many textures for Solari"
-    } else if experimental
-        .status
-        .dlss_active
-        .is_some_and(|(_, _, f)| f == spatial_viewer_ui::DlssFeature::RayReconstruction)
-    {
-        "Solari + DLSS Ray Reconstruction"
-    } else {
-        "Solari · native ray tracing"
-    };
-    if status.lighting != description {
-        status.lighting = description.into();
-    }
-    if rays.0 == active {
-        #[cfg(feature = "solari")]
-        if active && settings.is_changed() {
-            if let Ok((_, Some(mut lighting))) = camera.single_mut() {
-                lighting.reset = true;
-            }
-        }
-        return;
-    }
-    #[cfg(feature = "solari")]
-    {
-        use bevy::{
-            camera::CameraMainTextureUsages,
-            core_pipeline::prepass::{
-                DeferredPrepass, DeferredPrepassDoubleBuffer, DepthPrepassDoubleBuffer,
-            },
-            render::render_resource::TextureUsages,
-            solari::prelude::SolariLighting,
-        };
-        let Ok((camera, _)) = camera.single_mut() else {
-            return;
-        };
-        let mut entity = commands.entity(camera);
-        if active {
-            entity.insert((
-                SolariLighting::default(),
-                CameraMainTextureUsages::default().with(TextureUsages::STORAGE_BINDING),
-            ));
-        } else {
-            entity
-                .remove::<(
-                    SolariLighting,
-                    DeferredPrepass,
-                    DeferredPrepassDoubleBuffer,
-                    DepthPrepassDoubleBuffer,
-                )>()
-                .insert(CameraMainTextureUsages::default());
-        }
-    }
-    rays.0 = active;
 }
 
 pub(super) fn sun_direction(settings: &ScenerySettings) -> Vec3 {
@@ -561,7 +304,7 @@ pub(super) fn draw(
     settings: Res<ScenerySettings>,
     surface: Res<Surface>,
     picture: Res<Backdrop>,
-    rays: Res<RayLighting>,
+    lighting: Res<Lighting>,
     view: Query<(Entity, &Transform, &Projection), MainView>,
     mut sun: Query<(&mut DirectionalLight, &mut Transform), With<Sun>>,
 ) {
@@ -578,7 +321,10 @@ pub(super) fn draw(
         .get(&target.image)
         .map_or(UVec2::ONE, |i| mirror_size(i.size()));
     if drawn.lake.as_ref().is_some_and(|lake| {
-        !enabled || !settings.water || lake.resolution != resolution || lake.traced != rays.0
+        !enabled
+            || !settings.water
+            || lake.resolution != resolution
+            || lake.traced != lighting.ray_traced
     }) {
         let lake = drawn.lake.take().unwrap();
         commands.entity(lake.plane).despawn();
@@ -589,7 +335,7 @@ pub(super) fn draw(
     let landscape = surface.ground.as_ref().map(|ground| Landscape {
         basin,
         wet: ground.wet,
-        traced: rays.0,
+        traced: lighting.ray_traced,
         sakura: settings.sakura,
     });
     if drawn.landscape.as_ref().map(|land| &land.key) != landscape.as_ref() {
@@ -603,13 +349,17 @@ pub(super) fn draw(
                 .get_or_insert_with(|| art.images.add(terrain::ground_texture(ground.wet)))
                 .clone();
             let (trees, foliage) = if settings.sakura {
-                terrain::sakura_forest(ground, rays.0)
+                terrain::sakura_forest(ground, lighting.ray_traced)
             } else {
-                terrain::forest(ground, rays.0)
+                terrain::forest(ground, lighting.ray_traced)
             };
             let haze = art.haze.add(Haze::new(basin, &settings));
             let entities = [
-                (terrain::landscape(ground, rays.0), ground_texture, 0.87),
+                (
+                    terrain::landscape(ground, lighting.ray_traced),
+                    ground_texture,
+                    0.87,
+                ),
                 (
                     trees,
                     art.images.add(foliage),
@@ -623,7 +373,7 @@ pub(super) fn draw(
                     // The main deferred lighting pass uses id 1. Solari
                     // owns these pixels. Only the mirror lights id 2 with PBR.
                     deferred_lighting_pass_id: 2,
-                    opaque_render_method: if rays.0 {
+                    opaque_render_method: if lighting.ray_traced {
                         OpaqueRendererMethod::Deferred
                     } else {
                         OpaqueRendererMethod::Forward
@@ -640,7 +390,7 @@ pub(super) fn draw(
                     NotShadowCaster,
                 ));
                 #[cfg(feature = "solari")]
-                if rays.0 {
+                if lighting.ray_traced {
                     commands
                         .entity(entity)
                         .insert(bevy::solari::prelude::RaytracingMesh3d(mesh));
@@ -673,7 +423,7 @@ pub(super) fn draw(
         .filter(|_| settings.sakura)
         .map(|_| ShrineKey {
             basin,
-            traced: rays.0,
+            traced: lighting.ray_traced,
             waterline_bits: (waterline * 20.0).round().to_bits(),
         });
     if drawn.shrine.as_ref().map(|s| &s.key) != shrine_key.as_ref() {
@@ -684,13 +434,13 @@ pub(super) fn draw(
         }
         if let (Some(key), Some(ground)) = (shrine_key, &surface.ground) {
             let (shrine_mesh, mut shrine_tex, glow_mesh) =
-                terrain::shrine(ground, waterline, rays.0);
+                terrain::shrine(ground, waterline, lighting.ray_traced);
             shrine_tex.sampler = bevy::image::ImageSampler::nearest();
             let shrine_mat = art.materials.add(StandardMaterial {
                 base_color_texture: Some(art.images.add(shrine_tex)),
                 perceptual_roughness: 0.42,
                 deferred_lighting_pass_id: 2,
-                opaque_render_method: if rays.0 {
+                opaque_render_method: if lighting.ray_traced {
                     OpaqueRendererMethod::Deferred
                 } else {
                     OpaqueRendererMethod::Forward
@@ -709,7 +459,7 @@ pub(super) fn draw(
                 ));
             }
             #[cfg(feature = "solari")]
-            if rays.0 {
+            if lighting.ray_traced {
                 commands
                     .entity(shrine_entity)
                     .insert(bevy::solari::prelude::RaytracingMesh3d(mesh));
@@ -747,15 +497,19 @@ pub(super) fn draw(
         return;
     }
     let direction = sun_direction(&settings);
-    if drawn.original_light.is_none() || settings.is_changed() || rays.is_changed() {
+    if drawn.original_light.is_none() || settings.is_changed() || lighting.is_changed() {
         drawn
             .original_light
             .get_or_insert_with(|| (*light, *orientation));
         light.color = tint(settings.sun);
         // The viewer leaves photos ungraded. Keep direct illumination
         // within that range even with Solari's additional indirect bounce.
-        light.illuminance = if rays.0 { 5_500.0 } else { 12_000.0 } * settings.sunlight;
-        light.shadows_enabled = settings.shadows && (settings.terrain && !rays.0 || settings.water);
+        light.illuminance = if lighting.ray_traced {
+            5_500.0
+        } else {
+            12_000.0
+        } * settings.sunlight;
+        light.shadows_enabled = lighting.shadow_maps;
         *orientation = Transform::IDENTITY.looking_to(-direction, Vec3::Y);
         commands.entity(camera).insert(AmbientLight {
             color: tint(settings.shadow),
@@ -826,7 +580,7 @@ pub(super) fn draw(
             waves.time,
             basin.extent(),
             settings.waves,
-            f32::from(settings.shadows),
+            f32::from(lighting.shadow_maps),
         ),
         style,
         swell: waves.swell,
@@ -863,7 +617,7 @@ pub(super) fn draw(
             ))
             .id();
         #[cfg(feature = "solari")]
-        if rays.0 {
+        if lighting.ray_traced {
             use bevy::{
                 core_pipeline::prepass::{DeferredPrepass, DepthPrepass},
                 pbr::deferred::PbrDeferredLightingDepthId,
@@ -896,69 +650,14 @@ pub(super) fn draw(
             camera: mirror,
             material,
             resolution,
-            traced: rays.0,
+            traced: lighting.ray_traced,
         });
     }
-}
-
-/// Keep the first cascade detailed around floating pictures, but cover the
-/// shoreline too. The light is shared with the normal viewer scene.
-pub(crate) fn shadows() -> bevy::light::CascadeShadowConfig {
-    CascadeShadowConfigBuilder {
-        first_cascade_far_bound: 16.0,
-        maximum_distance: 320.0,
-        ..default()
-    }
-    .build()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[cfg(feature = "solari")]
-    #[test]
-    fn integrated_gpus_stay_on_raster_even_when_they_support_ray_queries() {
-        let features = bevy::solari::prelude::SolariPlugins::required_wgpu_features();
-        // A bare app has no RenderApp, shaders or mesh allocator. Even the
-        // setup hooks must be skipped on this adapter.
-        let mut app = App::new();
-        assert!(!install_solari(
-            &mut app,
-            DeviceType::IntegratedGpu,
-            features
-        ));
-        assert!(!app
-            .world()
-            .contains_resource::<bevy::pbr::DefaultOpaqueRendererMethod>());
-        assert!(solari_supported(DeviceType::DiscreteGpu, features));
-        assert!(!solari_supported(
-            DeviceType::DiscreteGpu,
-            WgpuFeatures::empty()
-        ));
-    }
-
-    #[cfg(feature = "solari")]
-    #[test]
-    fn tracing_resumes_only_after_texture_pressure_drops() {
-        let mut materials = Assets::default();
-        let mut images = Assets::<Image>::default();
-        let mut handles = Vec::new();
-        for _ in 0..4_937 {
-            handles.push(materials.add(StandardMaterial {
-                base_color_texture: Some(images.add(Image::default())),
-                ..default()
-            }));
-        }
-        assert!(texture_budget_exceeded(&materials, false));
-        materials.remove(handles.pop().unwrap().id());
-        assert!(!texture_budget_exceeded(&materials, false));
-        assert!(texture_budget_exceeded(&materials, true));
-        for handle in &handles[..256] {
-            materials.remove(handle.id());
-        }
-        assert!(!texture_budget_exceeded(&materials, true));
-    }
 
     #[test]
     fn reflections_exclude_the_submerged_part_of_a_picture() {

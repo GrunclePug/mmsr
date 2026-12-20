@@ -56,7 +56,6 @@ pub struct ScenerySettings {
     pub elevation: f32,
     pub sunlight: f32,
     pub clouds: f32,
-    pub shadows: bool,
     pub terrain: bool,
     pub water: bool,
     /// Offset from the bottom of the layout, in billboard widths.
@@ -66,7 +65,6 @@ pub struct ScenerySettings {
     /// Acceleration in world units / s². Positive pulls down.
     pub gravity: f32,
     pub collisions: bool,
-    pub solari: bool,
     /// Enlarged cratered crimson blood moon with dark gothic night aura.
     pub blood_moon: bool,
     /// Japanese sakura trees, lake Torii gate, glowing lanterns and drifting petals.
@@ -87,7 +85,6 @@ impl Default for ScenerySettings {
             elevation: 30.0,
             sunlight: 1.0,
             clouds: 0.48,
-            shadows: true,
             terrain: true,
             water: true,
             tide: 0.0,
@@ -95,7 +92,6 @@ impl Default for ScenerySettings {
             physics: false,
             gravity: 9.81,
             collisions: true,
-            solari: false,
             blood_moon: false,
             sakura: false,
         }
@@ -115,13 +111,12 @@ impl ScenerySettings {
         })
     }
 
-    /// Change the scene without losing the last file choice or renderer.
+    /// Change the scene without losing the last file choice or panorama rotation.
     pub fn apply_preset(&mut self, preset: Preset) {
         *self = Self {
             background: Background::Sky,
             image: self.image.take(),
             rotation: self.rotation,
-            solari: self.solari,
             physics: true,
             ..default()
         };
@@ -218,8 +213,6 @@ pub struct SceneryStatus {
     pub choosing: bool,
     pub can_return: bool,
     pub tools_paused: bool,
-    pub solari_available: bool,
-    pub lighting: String,
     pub simulation: String,
     pub image: String,
 }
@@ -233,7 +226,6 @@ mod tests {
         let mut scene: ScenerySettings = serde_json::from_str("{}").unwrap();
         assert!(!scene.enabled());
         scene.image = Some("horizon.png".into());
-        scene.solari = true;
         for preset in [
             Preset::Sunset,
             Preset::Alpine,
@@ -242,7 +234,7 @@ mod tests {
             Preset::Lagoon,
         ] {
             scene.apply_preset(preset);
-            assert!(scene.enabled() && scene.physics && scene.solari);
+            assert!(scene.enabled() && scene.physics);
             assert_eq!(scene.image, Some("horizon.png".into()));
             let mut loaded: ScenerySettings =
                 serde_json::from_str(&serde_json::to_string(&scene).unwrap()).unwrap();
