@@ -1,0 +1,40 @@
+<!-- cargo-recast -->
+## Live Rust development
+
+- Run `cargo recast status --json` before editing. Use the same Git
+  repository as the session owner. A separate clone has its own session.
+  With no session, run the usual scoped Cargo checks.
+- One owner launches the viewer from a clean `main` checkout with
+  `python3 scripts/launch_viewer.py host --recast --follow main` from
+  this directory. For a standalone checkout, add `--poll-remote origin`
+  to fetch trusted merges every five seconds. Omit both follow and
+  polling options for local edits on save.
+- The launcher starts Spatial Host and runs
+  `cargo recast --locked -p spatial_viewer --bin spatial_viewer`
+  with the viewer's connection arguments. Only the viewer binary is
+  live. Changes to linked crates such as `spatial_viewer_ui` need an
+  explicit rebuild. Host and plugin updates also need a separate build.
+- Edit named function and ordinary method bodies, including concrete
+  trait implementations on local types. Add free helpers in existing
+  modules. Pass state as an argument. New methods need a fresh
+  name on a local non-generic type. Prefer full paths or function-local
+  `use`. Keep host types, signatures and module boundaries stable.
+- Keep state in the host and update behavior in small named functions.
+  Keep field IDs stable and document defaults on accessors. Supply a
+  migration or fallback for changed types and removed pages.
+- Run `cargo recast check --json` in your worktree before handoff and
+  again if main advances. Read the result even on failure. Correct the
+  reported source or retry after an activation. Report the attempted and
+  running revisions, error and suggestion if blocked.
+- When safe, exercise the change with
+  `cargo recast preview --timeout-ms 5000 -- ARGS`. The viewer has no
+  live checkpoint. Use an isolated display, audio, data directory
+  and test host. Previews share the filesystem and external services.
+  Never point a preview at a user's live catalogs or saves.
+- Do not start a second watcher or restart the live app on a failed
+  check. Report a rebuild boundary to the session owner. Keep running
+  the project's required tests before delivery.
+- After a merge, confirm the running commit and PID with
+  `cargo recast status --json`. Verify the behavior and relevant state
+  in that same process. Keep the latest result or a bounded log.
+<!-- /cargo-recast -->
