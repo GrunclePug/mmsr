@@ -384,6 +384,114 @@ fn footer_keys_fit_their_panels_above_the_dock_in_a_large_window() {
 }
 
 #[test]
+fn graphics_controls_and_wrapped_readouts_live_only_in_settings() {
+    use crate::graphics_panel::GraphicsReadout;
+    use crate::hud_style::EngravedLabel;
+    use crate::menu_style::MenuScrollBody;
+    use crate::{update_graphics_ui, GraphicsSettings, GraphicsStatus, PauseScreen};
+
+    let gpu = "AMD Ryzen 9 9950X3D 16-Core Processor (RADV RAPHAEL_MENDOCINO)";
+    let lighting = "Raster · Solari disabled on integrated GPUs";
+    let mut app = layout_app(UVec2::new(960, 540));
+    app.init_resource::<GraphicsSettings>()
+        .insert_resource(GraphicsStatus {
+            gpu_name: gpu.to_owned(),
+            solari_unavailable: Some("Solari disabled on integrated GPUs"),
+            lighting,
+        })
+        .add_systems(Update, update_graphics_ui);
+    show(&mut app, ViewerUiPanel::PauseSettings);
+
+    let world = app.world_mut();
+    let body = world
+        .query::<(Entity, &MenuScrollBody)>()
+        .iter(world)
+        .find_map(|(entity, body)| (body.0 == PauseScreen::Settings).then_some(entity))
+        .expect("Settings scroll body");
+    let viewport = rect(world, body);
+    let mut tray = |title| {
+        let headings: Vec<_> = world
+            .query::<(Entity, &EngravedLabel)>()
+            .iter(world)
+            .filter_map(|(entity, label)| (label.text == title).then_some(entity))
+            .filter(|entity| inside(world, *entity, body))
+            .collect();
+        assert_eq!(headings.len(), 1, "{title}");
+        world.get::<ChildOf>(headings[0]).unwrap().parent()
+    };
+    let graphics = tray("Graphics");
+    let display = tray("Display");
+
+    for (action, section) in [
+        (ViewerUiButton::SetResolutionScaleFromSlider, graphics),
+        (ViewerUiButton::ToggleRasterShadowMaps, graphics),
+        (ViewerUiButton::ToggleSolariLighting, graphics),
+        (ViewerUiButton::SettingsFontOpen, display),
+    ] {
+        let entities: Vec<_> = world
+            .query::<(Entity, &ViewerUiButton)>()
+            .iter(world)
+            .filter_map(|(entity, button)| same(button, &action).then_some(entity))
+            .collect();
+        assert_eq!(entities.len(), 1);
+        assert!(inside(world, entities[0], section));
+    }
+
+    for (readout, expected) in [
+        (GraphicsReadout::Gpu, format!("GPU: {gpu}")),
+        (GraphicsReadout::Lighting, format!("Lighting: {lighting}")),
+    ] {
+        let entities: Vec<_> = world
+            .query::<(Entity, &GraphicsReadout, &Text, &TextLayout)>()
+            .iter(world)
+            .filter(|(_, kind, _, _)| **kind == readout)
+            .collect();
+        assert_eq!(entities.len(), 1, "{readout:?}");
+        let (entity, _, text, layout) = entities[0];
+        assert_eq!(text.0, expected);
+        assert_eq!(layout.linebreak, LineBreak::WordOrCharacter);
+        assert!(inside(world, entity, graphics));
+        let bounds = rect(world, entity);
+        let measured = world.get::<TextLayoutInfo>(entity).unwrap().size;
+        assert!(measured.x > 0.0 && measured.x <= bounds.width() + 0.5);
+        assert!(measured.y > 0.0 && measured.y <= bounds.height() + 0.5);
+        assert!(bounds.min.x >= viewport.min.x - 0.5 && bounds.max.x <= viewport.max.x + 0.5);
+        assert!(bounds.min.y >= viewport.min.y - 0.5 && bounds.max.y <= viewport.max.y + 0.5);
+    }
+
+    let experimental = world
+        .query::<(Entity, &ViewerUiPanel)>()
+        .iter(world)
+        .find_map(|(entity, panel)| {
+            matches!(panel, ViewerUiPanel::PauseExperimental).then_some(entity)
+        })
+        .unwrap();
+    let dlss_buttons: Vec<_> = world
+        .query::<(Entity, &ViewerUiButton)>()
+        .iter(world)
+        .filter_map(|(entity, button)| {
+            matches!(
+                button,
+                ViewerUiButton::SetDlssQuality(_)
+                    | ViewerUiButton::SetDlssFeature(_)
+                    | ViewerUiButton::ToggleDlss5
+                    | ViewerUiButton::SetDlss5Style(_)
+                    | ViewerUiButton::LowerDlss5Passes
+                    | ViewerUiButton::RaiseDlss5Passes
+                    | ViewerUiButton::LowerDlss5Intensity
+                    | ViewerUiButton::RaiseDlss5Intensity
+                    | ViewerUiButton::ToggleDlss5Temporal
+            )
+            .then_some(entity)
+        })
+        .collect();
+    assert!(!dlss_buttons.is_empty());
+    assert!(dlss_buttons
+        .into_iter()
+        .all(|entity| inside(world, entity, experimental)));
+}
+
+#[test]
 fn approval_text_wraps_a_long_unspaced_permission_inside_its_column() {
     let host = format!("{}.example", "a".repeat(112));
     assert_eq!(host.len(), 120);
@@ -512,32 +620,6 @@ fn the_scenery_screen_keeps_every_control_inside_its_panel_from_small_to_large_w
         assert_eq!(row(Dial::Sunlight), row(Dial::Clouds), "at {size}");
         assert_eq!(row(Dial::Tide), row(Dial::Waves), "at {size}");
         assert_ne!(row(Dial::Azimuth), row(Dial::Sunlight), "at {size}");
-
-        // DLSS controls are viewer-owned and live exclusively in Experimental,
-        // never inside the Scenery screen.
-        let dlss_in_scenery_count = world
-            .query::<(Entity, &ViewerUiButton)>()
-            .iter(world)
-            .filter(|(entity, button)| {
-                let is_dlss = matches!(
-                    button,
-                    ViewerUiButton::SetDlssQuality(_)
-                        | ViewerUiButton::SetDlssFeature(_)
-                        | ViewerUiButton::ToggleDlss5
-                        | ViewerUiButton::SetDlss5Style(_)
-                        | ViewerUiButton::LowerDlss5Passes
-                        | ViewerUiButton::RaiseDlss5Passes
-                        | ViewerUiButton::LowerDlss5Intensity
-                        | ViewerUiButton::RaiseDlss5Intensity
-                        | ViewerUiButton::ToggleDlss5Temporal
-                );
-                is_dlss && inside(world, *entity, panel)
-            })
-            .count();
-        assert_eq!(
-            dlss_in_scenery_count, 0,
-            "DLSS controls must stay in Experimental, not Scenery"
-        );
     }
 }
 

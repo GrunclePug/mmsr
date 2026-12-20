@@ -2302,6 +2302,32 @@ mod tests {
     }
 
     #[test]
+    fn guest_presets_update_shadow_maps_in_the_same_frame() {
+        use crate::graphics::{GraphicsPlugin, Lighting};
+        use spatial_viewer_sandbox::SceneryCommand;
+        use spatial_viewer_ui::ExperimentalSettings;
+
+        let mut app = App::new();
+        app.add_plugins(GraphicsPlugin)
+            .init_resource::<ExperimentalSettings>()
+            .init_resource::<Assets<StandardMaterial>>()
+            .add_message::<AssetEvent<StandardMaterial>>()
+            .init_resource::<crate::image_morph::ImageMorph>()
+            .init_resource::<crate::splat::SplatActive>()
+            .init_resource::<PauseMenuState>()
+            .insert_resource(ViewerPluginsRuntime::new_sync().unwrap());
+        crate::scenery::add_controls(&mut app);
+        for (command, shadows) in [(SceneryCommand::Lagoon, true), (SceneryCommand::Off, false)] {
+            app.world_mut()
+                .resource_mut::<ViewerPluginsRuntime>()
+                .scenery_commands
+                .push(command);
+            app.update();
+            assert_eq!(app.world().resource::<Lighting>().shadow_maps, shadows);
+        }
+    }
+
+    #[test]
     fn bundled_spatial_minimap_wasm_end_to_end_surfaces_interaction_and_teardown() {
         let wasm_bytes =
             bundled_wasm_bytes("../../plugins/spatial-minimap/viewer/spatial-minimap.wasm");
