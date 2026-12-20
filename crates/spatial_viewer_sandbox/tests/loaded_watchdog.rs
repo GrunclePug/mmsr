@@ -84,7 +84,7 @@ fn spinning_guest_is_stopped_on_time_while_every_core_is_busy() {
             &format!("spin-{i}"),
             bytes.clone(),
             all_viewer_permissions(),
-            limits.clone(),
+            limits,
         );
         instances.push(
             engine
