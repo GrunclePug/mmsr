@@ -44,6 +44,7 @@ fn apply(
     let state = available(scene, blocked);
     match command {
         Action::Settings => {
+            menu.close_discovery();
             menu.paused = true;
             menu.screen = PauseScreen::Scenery;
         }
@@ -106,6 +107,21 @@ pub(super) fn exchange(
 mod tests {
     use super::*;
     use SceneryCommand as Action;
+
+    #[test]
+    fn scenery_shortcut_closes_discover_before_pausing() {
+        let mut menu = PauseMenuState::default();
+        menu.open_discovery();
+        apply(
+            Action::Settings,
+            &mut ScenerySettings::default(),
+            &mut menu,
+            false,
+        );
+        assert!(menu.paused);
+        assert_eq!(menu.screen, PauseScreen::Scenery);
+        assert!(!menu.discovering());
+    }
 
     #[test]
     fn click_commands_use_current_viewer_state_and_never_choose_a_file() {

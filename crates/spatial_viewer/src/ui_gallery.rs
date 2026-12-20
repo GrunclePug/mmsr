@@ -386,6 +386,7 @@ fn apply_page(page: GalleryPage, pause: &mut PauseMenuState, panel: &mut Panel) 
             pause.resume();
         }
         GalleryPage::Pause(screen) => {
+            pause.close_discovery();
             pause.paused = true;
             pause.screen = screen;
         }
@@ -988,6 +989,24 @@ mod tests {
         let lighting = app.world().resource::<crate::graphics::Lighting>();
         assert!(!lighting.ray_traced);
         assert!(lighting.shadow_maps);
+    }
+
+    #[test]
+    fn gallery_pages_leave_discover_before_showing_pause_screens() {
+        let mut pause = PauseMenuState::default();
+        let mut panel = Panel::default();
+        for page in GalleryPage::all() {
+            apply_page(page, &mut pause, &mut panel);
+            let discover = matches!(
+                page,
+                GalleryPage::DiscoverWorkspace(_) | GalleryPage::DiscoverPreview
+            );
+            assert_eq!(pause.discovering(), discover, "{}", page.id());
+            if let GalleryPage::Pause(screen) = page {
+                assert!(pause.paused);
+                assert_eq!(pause.screen, screen);
+            }
+        }
     }
 
     #[test]
