@@ -317,6 +317,8 @@ pub(crate) struct Fitter<'a> {
     pub kinds: &'a BTreeMap<u64, MediaKind>,
     pub paths: &'a SearchPaths,
     pub deadline: Instant,
+    /// Whether every listed item had its embedding.
+    pub loaded: bool,
 }
 
 impl Fitter<'_> {
@@ -358,6 +360,7 @@ impl Fitter<'_> {
         let requested = Requested {
             count,
             catalog_complete,
+            loaded: self.loaded,
             kind_counts: if align_modalities {
                 modality::kind_counts(self.cohort, self.kinds)
             } else {
@@ -727,6 +730,7 @@ mod tests {
             kinds: &kinds,
             paths: &SearchPaths::new(),
             deadline: Instant::now(),
+            loaded: true,
         };
         let key = ManifoldKey {
             catalog: "folder".into(),
@@ -738,6 +742,7 @@ mod tests {
         let requested = Requested {
             count: 8,
             catalog_complete: true,
+            loaded: true,
             kind_counts: KindCounts::new(),
         };
         let mut unanswered = None;

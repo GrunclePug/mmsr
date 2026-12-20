@@ -302,24 +302,30 @@ pub(crate) type FitOutcome = std::result::Result<Manifold, FitFailure>;
 pub(crate) struct Requested {
     pub count: usize,
     pub catalog_complete: bool,
+    /// Whether every listed item had its embedding.
+    pub loaded: bool,
     /// Per-kind counts when modality balancing is active; empty otherwise.
     pub kind_counts: KindCounts,
 }
 
 impl Requested {
+    /// Embeddings keep arriving after the host has listed a catalog, so a fit
+    /// or failure from before they all did is outgrown once they have and the
+    /// cohort is larger, as a linear basis is.
     fn is_outgrown_by(&self, other: &Self, check_modalities: bool) -> bool {
         is_outgrown(
             self.count,
             self.catalog_complete,
             other.count,
             other.catalog_complete,
-        ) || (check_modalities
-            && is_modality_outgrown(
-                &self.kind_counts,
-                self.catalog_complete,
-                &other.kind_counts,
-                other.catalog_complete,
-            ))
+        ) || (other.loaded && !self.loaded && other.count > self.count)
+            || (check_modalities
+                && is_modality_outgrown(
+                    &self.kind_counts,
+                    self.catalog_complete,
+                    &other.kind_counts,
+                    other.catalog_complete,
+                ))
     }
 }
 
@@ -456,9 +462,11 @@ impl Manifolds {
                 (None, Some((fitted, fit))) => {
                     // A daemon that is still indexing leaves items out of a fit,
                     // so growth counts from those that are in it. It takes more
-                    // items, or the end of the catalog, to expect another result.
+                    // items, the end of the catalog, or a settled cohort to
+                    // expect another result.
                     let has_more = requested.count > fitted.count
                         || (requested.catalog_complete && !fitted.catalog_complete)
+                        || (requested.loaded && !fitted.loaded)
                         || (check_modalities
                             && is_modality_outgrown(
                                 &fitted.kind_counts,
@@ -469,6 +477,7 @@ impl Manifolds {
                     let placed = Requested {
                         count: fit.len(),
                         catalog_complete: fitted.catalog_complete,
+                        loaded: fitted.loaded,
                         kind_counts: if check_modalities {
                             fitted.kind_counts.clone()
                         } else {
@@ -683,6 +692,7 @@ mod tests {
             let requested = Requested {
                 count,
                 catalog_complete,
+                loaded: false,
                 kind_counts: KindCounts::new(),
             };
             let jobs = &mut self.jobs;
@@ -700,6 +710,28 @@ mod tests {
 
         fn show(&mut self, count: usize, catalog_complete: bool, refit: bool) -> Progress {
             self.ask(1, "tsne_3d", (count, catalog_complete, refit))
+        }
+
+        /// Shows a complete catalog of `count` embedded items, `loaded` once
+        /// every listed item has its embedding.
+        fn load(&mut self, count: usize, loaded: bool) -> Progress {
+            let requested = Requested {
+                count,
+                catalog_complete: true,
+                loaded,
+                kind_counts: KindCounts::new(),
+            };
+            let jobs = &mut self.jobs;
+            self.manifolds.advance(
+                &key("tsne_3d"),
+                1,
+                &requested,
+                true,
+                false,
+                |id, cancel, reply| {
+                    jobs.push((id, cancel, reply));
+                },
+            )
         }
 
         /// Finishes the last job with a layout of `count` items.
@@ -792,6 +824,47 @@ mod tests {
     }
 
     #[test]
+    fn a_fit_on_a_partial_cohort_refits_once_the_cohort_has_loaded() {
+        // The host has listed the whole catalog, but some items still wait
+        // for their embeddings.
+        let mut catalog = Catalog::default();
+        assert_eq!(shown(&catalog.load(64, false)), (None, Some(1)));
+        catalog.finish(64);
+        assert_eq!(shown(&catalog.load(64, false)), (Some(1), None));
+        // The rest arrive. A quarter more would not refit on growth alone.
+        assert_eq!(shown(&catalog.load(80, true)), (Some(1), Some(2)));
+        catalog.finish(80);
+        assert_eq!(shown(&catalog.load(80, true)), (Some(2), None));
+        // A fit on the loaded cohort keeps the growth rules.
+        assert_eq!(shown(&catalog.load(81, true)), (Some(2), None));
+
+        // A cohort that loads without growing keeps its fit.
+        let mut same = Catalog::default();
+        same.load(64, false);
+        same.finish(64);
+        assert_eq!(shown(&same.load(64, true)), (Some(1), None));
+
+        // If the partial fit left unindexed items out, loading refits them
+        // even when no more embeddings arrive.
+        let mut omitted = Catalog::default();
+        omitted.load(64, false);
+        omitted.finish(40);
+        assert_eq!(shown(&omitted.load(64, false)), (Some(1), None));
+        assert_eq!(shown(&omitted.load(64, true)), (Some(1), Some(2)));
+        omitted.finish(40);
+        assert_eq!(shown(&omitted.load(64, true)), (Some(2), None));
+
+        // A failed fit on a partial cohort is tried once more on the whole.
+        let mut failed = Catalog::default();
+        failed.load(64, false);
+        failed.fail("missing dependency");
+        assert_eq!(shown(&failed.load(64, false)), (None, None));
+        assert_eq!(shown(&failed.load(80, true)), (None, Some(2)));
+        failed.fail("missing dependency");
+        assert_eq!(shown(&failed.load(80, true)), (None, None));
+    }
+
+    #[test]
     fn a_fit_runs_while_any_session_waits_for_it() {
         let mut catalog = Catalog::default();
         let view = (64, true, false);
@@ -853,6 +926,7 @@ mod tests {
         let req = |imgs: usize, vids: usize| Requested {
             count: imgs + vids,
             catalog_complete: true,
+            loaded: false,
             kind_counts: KindCounts::from([(MediaKind::Image, imgs), (MediaKind::Video, vids)]),
         };
         // Initial request has 40 images + 3 videos, but daemon only indexed the 40 images.

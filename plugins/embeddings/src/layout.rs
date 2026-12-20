@@ -978,6 +978,7 @@ fn project(
             kinds: &kinds,
             paths: &search_paths,
             deadline,
+            loaded,
         };
         if controls.active_manifold_method().is_some() {
             let progress = fitter.manifold(&controls, refit)?;
