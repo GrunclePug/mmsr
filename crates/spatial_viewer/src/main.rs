@@ -107,6 +107,7 @@ mod media_decode;
 mod media_probe;
 mod media_settings;
 use media_decode::{BillboardTextureEncoding, BillboardTextureFormat};
+mod discover_world;
 mod discovery_client;
 mod discovery_previews;
 mod performance;
@@ -523,7 +524,8 @@ struct RenderedSceneCanvas;
 #[derive(Component)]
 struct PresentationCamera;
 
-type BillboardEntitiesQuery<'w, 's> = Query<'w, 's, (Entity, &'static MediaBillboard)>;
+type BillboardEntitiesQuery<'w, 's> =
+    Query<'w, 's, (Entity, &'static MediaBillboard), Without<discover_world::DiscoverBillboard>>;
 type FlyCameraTransformQuery<'w, 's> =
     Query<'w, 's, (&'static mut Transform, &'static mut FlyCamera)>;
 #[derive(SystemParam)]
@@ -962,6 +964,7 @@ fn main() -> Result<()> {
         .init_resource::<FrameUploadBudget>()
         .add_plugins(video_texture::VideoTexturePlugin)
         .add_plugins(live_windows::LiveWindowsPlugin)
+        .add_plugins(discover_world::DiscoverWorldPlugin)
         .add_plugins(performance::PerformanceHarnessPlugin)
         // Feeds the in-app catalog benchmark's hardware section. Sampling is
         // throttled internally and runs off the main thread.
@@ -1012,7 +1015,9 @@ fn main() -> Result<()> {
         // consistent picture of whether the pointer belongs to the UI.
         .add_systems(
             PreUpdate,
-            update_ui_input_capture.after(bevy::ui::UiSystems::Focus),
+            update_ui_input_capture
+                .after(bevy::ui::UiSystems::Focus)
+                .after(spatial_viewer_ui::discovery_panel::apply_discover_pointer),
         )
         // Before anything reads input as actions, so double-taps and the
         // actions that toggle are current for the whole frame.
@@ -2782,6 +2787,8 @@ fn toggle_pause_menu(
         );
         if pause_menu.paused {
             pause_menu.resume();
+        } else if pause_menu.discovering() {
+            pause_menu.close_discovery();
         } else {
             pause_menu.escape_pressed();
         }
@@ -2828,6 +2835,10 @@ fn toggle_pause_menu(
             );
         }
         text_entry.cancel();
+        return;
+    }
+    if pause_menu.discovering() && !pause_menu.paused {
+        pause_menu.close_discovery();
         return;
     }
     if !pause_menu.paused
@@ -3362,6 +3373,17 @@ fn apply_axis_gizmo_requests(
     camera.velocity = Vec3::ZERO;
 }
 
+type SliceBillboards<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Ref<'static, MediaBillboard>,
+        Ref<'static, Transform>,
+        &'static mut Visibility,
+    ),
+    Without<discover_world::DiscoverBillboard>,
+>;
+
 /// Applies the dims-menu cutaway slice: billboards closer to the camera than
 /// the slice depth (in coordinate cells) are hidden — their coordinate labels
 /// hide with them as children — so the interior of a dense block of images
@@ -3373,7 +3395,7 @@ fn apply_billboard_visibility(
     scene: Res<ExplorerScene>,
     morph: Res<ImageMorph>,
     camera_query: Query<&Transform, (With<FlyCamera>, Without<MediaBillboard>)>,
-    mut billboards: Query<(Ref<MediaBillboard>, Ref<Transform>, &mut Visibility)>,
+    mut billboards: SliceBillboards,
     mut last_applied: Local<Option<(Vec3, Quat, f32, usize)>>,
 ) {
     let radius = if morph.is_displacing() {
@@ -4270,6 +4292,60 @@ mod tests {
             .press(pause_key);
         app.update();
         assert!(app.world().resource::<PauseMenuState>().paused);
+    }
+
+    #[test]
+    fn pause_menu_button_and_escape_close_in_world_discover_without_pausing() {
+        use spatial_viewer_ui::{ControlBindings, Input, ViewerUiButton};
+
+        let mut app = App::new();
+        app.init_resource::<ControlBindings>()
+            .init_resource::<ControlInputState>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<TypingFocus>()
+            .init_resource::<UiInputCapture>()
+            .init_resource::<PauseMenuState>()
+            .init_resource::<ControlPanelState>()
+            .init_resource::<MenuCombobox>()
+            .init_resource::<TextEntry>()
+            .init_resource::<SelectionState>()
+            .add_systems(Update, toggle_pause_menu);
+        let world = app.world_mut();
+        let cap = world
+            .spawn((Button, Interaction::None, ViewerUiButton::PauseMenu))
+            .id();
+        world.resource_mut::<PauseMenuState>().open_discovery();
+        world.entity_mut(cap).insert(Interaction::Pressed);
+        app.update();
+        {
+            let pause = app.world().resource::<PauseMenuState>();
+            assert!(!pause.discovering(), "PauseMenu button closes Discover");
+            assert!(!pause.paused, "closing Discover does not pause flight");
+        }
+
+        // Escape closes Discover directly, leaving the pause menu closed.
+        let world = app.world_mut();
+        world.entity_mut(cap).insert(Interaction::None);
+        world.resource_mut::<PauseMenuState>().open_discovery();
+        let Input::Key(pause_key) = world
+            .resource::<ControlBindings>()
+            .chords(Action::PauseMenu)
+            .next()
+            .unwrap()
+            .input
+        else {
+            panic!("the default pause binding is a keyboard key");
+        };
+        world
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(pause_key);
+        app.update();
+        {
+            let pause = app.world().resource::<PauseMenuState>();
+            assert!(!pause.discovering());
+            assert!(!pause.paused);
+        }
     }
 
     /// Scrolling a HUD panel scrolls only the panel, not the fly speed too.

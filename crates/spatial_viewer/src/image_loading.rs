@@ -8096,6 +8096,7 @@ mod tests {
         let menu = PauseMenuState {
             paused: true,
             screen: PauseScreen::CatalogOptions,
+            ..default()
         };
         let mut app = scheduler_app(state, 256, 1, menu);
         app.init_resource::<StartMenuState>();

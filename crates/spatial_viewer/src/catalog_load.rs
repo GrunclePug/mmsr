@@ -504,7 +504,10 @@ type BillboardMotionQuery<'w, 's> = Query<
         &'static BillboardGrowth,
         Option<&'static mut BillboardMotion>,
     ),
-    Without<FlyCamera>,
+    (
+        Without<FlyCamera>,
+        Without<crate::discover_world::DiscoverBillboard>,
+    ),
 >;
 
 #[derive(SystemParam)]
