@@ -16,6 +16,7 @@ pub(crate) enum FolderPickOutcome {
 enum DialogKind {
     Folder,
     Image,
+    Morph,
 }
 
 impl DialogKind {
@@ -24,6 +25,7 @@ impl DialogKind {
         match self {
             Self::Folder => "Select media folder",
             Self::Image => "Choose an image",
+            Self::Morph => "Choose an image or video",
         }
     }
 
@@ -32,7 +34,7 @@ impl DialogKind {
     fn min_portal_version(self) -> u32 {
         match self {
             Self::Folder => 3,
-            Self::Image => 1,
+            Self::Image | Self::Morph => 1,
         }
     }
 }
@@ -303,14 +305,16 @@ async fn pick_via_portal_async(
         .title(kind.title())
         .directory(kind == DialogKind::Folder)
         .connection(Some(connection));
-    if kind == DialogKind::Image {
+    if kind != DialogKind::Folder {
+        let filter = if kind == DialogKind::Morph {
+            ashpd::desktop::file_chooser::FileFilter::new("Images and videos").mimetype("video/*")
+        } else {
+            ashpd::desktop::file_chooser::FileFilter::new("Images")
+        };
         request = request.filter(
             ["image/png", "image/jpeg", "image/webp", "image/bmp"]
                 .into_iter()
-                .fold(
-                    ashpd::desktop::file_chooser::FileFilter::new("Images"),
-                    |filter, mimetype| filter.mimetype(mimetype),
-                ),
+                .fold(filter, |filter, mimetype| filter.mimetype(mimetype)),
         );
     }
     if let Some(dir) = initial_directory {
@@ -370,6 +374,11 @@ pub(crate) fn pick_image_dialog(initial_directory: Option<&str>) -> FolderPickOu
     pick_path_dialog(DialogKind::Image, initial_directory)
 }
 
+/// The scenery picker remains image-only.
+pub(crate) fn pick_morph_dialog(initial_directory: Option<&str>) -> FolderPickOutcome {
+    pick_path_dialog(DialogKind::Morph, initial_directory)
+}
+
 /// On Windows, prefers `pwsh` (PowerShell 7 / .NET Core), where
 /// `FolderBrowserDialog` is the modern Vista-style dialog with an editable
 /// path bar, falling back to legacy `powershell -STA`. On Linux and other
@@ -384,8 +393,13 @@ fn pick_path_dialog(kind: DialogKind, initial_directory: Option<&str>) -> Folder
         let image_script = r#"
 Add-Type -AssemblyName System.Windows.Forms
 $dialog = New-Object System.Windows.Forms.OpenFileDialog
-$dialog.Title = 'Choose an image'
-$dialog.Filter = 'Images|*.png;*.jpg;*.jpeg;*.webp;*.bmp|All files|*.*'
+if ($env:SPATIAL_VIEWER_PICKER_KIND -eq 'morph') {
+    $dialog.Title = 'Choose an image or video'
+    $dialog.Filter = 'Images and videos|*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.avi;*.m4v;*.mp4;*.mkv;*.mov;*.ogv;*.webm|All files|*.*'
+} else {
+    $dialog.Title = 'Choose an image'
+    $dialog.Filter = 'Images|*.png;*.jpg;*.jpeg;*.webp;*.bmp|All files|*.*'
+}
 if ($env:SPATIAL_VIEWER_PICKER_START) {
     $dialog.InitialDirectory = $env:SPATIAL_VIEWER_PICKER_START
 }
@@ -411,13 +425,21 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
 "#;
         let script = match kind {
             DialogKind::Folder => folder_script,
-            DialogKind::Image => image_script,
+            DialogKind::Image | DialogKind::Morph => image_script,
         };
         for (shell, extra_args) in [("pwsh", [].as_slice()), ("powershell", ["-STA"].as_slice())] {
             let mut command = std::process::Command::new(shell);
             command.arg("-NoProfile");
             command.args(extra_args);
             command.args(["-Command", script]);
+            command.env(
+                "SPATIAL_VIEWER_PICKER_KIND",
+                if kind == DialogKind::Morph {
+                    "morph"
+                } else {
+                    "image"
+                },
+            );
             if let Some(initial) = initial_directory.as_deref() {
                 command.env("SPATIAL_VIEWER_PICKER_START", initial);
             }
@@ -446,6 +468,7 @@ if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
         let title = kind.title();
         let choose = match kind {
             DialogKind::Folder => format!("choose folder with prompt \"{title}\""),
+            DialogKind::Morph => format!("choose file of type {{\"public.image\", \"public.movie\"}} with prompt \"{title}\""),
             DialogKind::Image => {
                 format!("choose file of type {{\"public.image\"}} with prompt \"{title}\"")
             }

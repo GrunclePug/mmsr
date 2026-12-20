@@ -113,7 +113,7 @@ pub(crate) struct VideoPlaybackClock {
     settings_key: Arc<str>,
     /// The media revision the clock runs for.
     primary_rev: u64,
-    time_seconds: f32,
+    pub(crate) time_seconds: f32,
     duration_seconds: f32,
     /// Whether `duration_seconds` is the file's, or a stand-in until its
     /// probe tells (see [`VideoControlsState::learn_durations`]). A clock
@@ -126,7 +126,7 @@ pub(crate) struct VideoPlaybackClock {
     playing: bool,
     /// Bumped on every discontinuous time change — a seek, a scrub step or a
     /// loop wrap — so the sound restarts at the new time.
-    seek_generation: u64,
+    pub(crate) seek_generation: u64,
     /// Seconds of playback the clock has waited for its picture since it
     /// last started — creation, a resume, a seek, a loop wrap — until the
     /// picture shows the clock's frame or the wait gives up (see
@@ -167,7 +167,7 @@ impl VideoPlaybackClock {
         }
     }
 
-    fn learn_duration(&mut self, duration_seconds: f32) {
+    pub(crate) fn learn_duration(&mut self, duration_seconds: f32) {
         self.duration_seconds = duration_seconds;
         self.duration_known = true;
         self.time_seconds = self.time_seconds.min(duration_seconds);
@@ -187,7 +187,7 @@ impl VideoPlaybackClock {
 
     /// The video's end, once its length is known; the stand-in length of
     /// an unknown one must not clamp, stop or wrap its clock.
-    fn end_seconds(&self) -> Option<f32> {
+    pub(crate) fn end_seconds(&self) -> Option<f32> {
         self.duration_known.then_some(self.duration_seconds)
     }
 
@@ -200,7 +200,7 @@ impl VideoPlaybackClock {
         self.picture_wait_seconds = Some(0.0);
     }
 
-    fn seek_to(&mut self, time_seconds: f32) {
+    pub(crate) fn seek_to(&mut self, time_seconds: f32) {
         let end = self.end_seconds().unwrap_or(f32::INFINITY);
         self.time_seconds = time_seconds.clamp(0.0, end);
         self.seek_generation += 1;
@@ -349,6 +349,10 @@ pub(crate) struct VideoControlsState {
 }
 
 impl VideoControlsState {
+    pub(crate) fn clock_mut(&mut self, image_id: usize) -> &mut VideoPlaybackClock {
+        self.clocks.get_mut(&image_id).expect("started video")
+    }
+
     pub(crate) fn clock(&self, image_id: usize) -> Option<&VideoPlaybackClock> {
         self.clocks.get(&image_id)
     }
@@ -369,7 +373,7 @@ impl VideoControlsState {
 
     /// [`Self::start_clock`] for an item whose settings are kept under
     /// `settings_key` and whose media is at revision `primary_rev`.
-    fn start_keyed_clock(
+    pub(crate) fn start_keyed_clock(
         &mut self,
         image_id: usize,
         path: &Arc<str>,
@@ -659,7 +663,7 @@ impl VideoControlsState {
         }
     }
 
-    fn tick_reveals(&mut self, delta_seconds: f32) {
+    pub(crate) fn tick_reveals(&mut self, delta_seconds: f32) {
         self.reveal_seconds.retain(|_, remaining| {
             *remaining -= delta_seconds;
             *remaining > 0.0
@@ -1119,7 +1123,10 @@ pub(crate) fn sync_video_audio(
 }
 
 /// The sound a file's settings pick, once its probe says what it holds.
-fn sound_choice(probe: Option<&MediaProbe>, settings: &VideoFileSettings) -> SoundChoice {
+pub(crate) fn sound_choice(
+    probe: Option<&MediaProbe>,
+    settings: &VideoFileSettings,
+) -> SoundChoice {
     let track = |stream_index| {
         SoundChoice::Track(SoundTrack {
             stream_index,

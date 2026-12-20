@@ -15,7 +15,10 @@ use bevy::prelude::*;
 use crossbeam_channel::{Receiver, Sender, TryRecvError};
 use spatial_morph::{solve, Colors, Framing, Problem, Progress, Stage, Target, Thumbnail, View};
 
-use super::thumbnails::{Face, Thumbnails};
+use super::{
+    thumbnails::{Face, Thumbnails},
+    video::Playback,
+};
 use crate::image_loading::{content_half_extents, BillboardPoint};
 
 /// Natural frequency of the springs that carry items, in radians per second.
@@ -32,7 +35,7 @@ const CLEARANCE: f32 = 2.5;
 /// Distance to the goal, in item sizes, that counts as having arrived.
 const ARRIVED: f32 = 2e-3;
 
-/// The view a morph is made for, frozen when it starts.
+/// The view a morph is made for, frozen for stills and live for video.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Viewpoint {
     pub transform: Transform,
@@ -43,7 +46,14 @@ pub(super) struct Viewpoint {
 }
 
 impl Viewpoint {
-    fn to_view(self, position: Vec3) -> Vec3 {
+    pub(super) fn view(self) -> View {
+        View {
+            half_extent: self.half_extent,
+            near: self.near,
+        }
+    }
+
+    pub(super) fn to_view(self, position: Vec3) -> Vec3 {
         let local = self.transform.rotation.inverse() * (position - self.transform.translation);
         Vec3::new(local.x, local.y, -local.z)
     }
@@ -61,7 +71,7 @@ pub(super) struct Item {
     home: Vec3,
     /// Where it last set off from.
     origin: Vec3,
-    position: Vec3,
+    pub(super) position: Vec3,
     pub velocity: Vec3,
     goal: Vec3,
     pub half_extent: Vec2,
@@ -112,6 +122,7 @@ pub(super) struct Run {
     pub shown: Vec<Vec3>,
     world_size: f32,
     solver: Option<Solver>,
+    pub(super) video: Option<Playback>,
     /// The layout the homes were taken from.
     pub generation: u64,
     /// Items are heading home for good.
@@ -140,6 +151,7 @@ impl Run {
             shown: Vec::new(),
             world_size,
             solver: None,
+            video: None,
             generation,
             returning: false,
             moving: false,
@@ -182,6 +194,7 @@ impl Run {
         viewpoint: Viewpoint,
         background: [u8; 3],
     ) {
+        self.video = None;
         self.set_off();
         self.viewpoint = viewpoint;
         self.returning = false;
@@ -196,10 +209,7 @@ impl Run {
         }
         self.solver = Some(Solver::spawn(
             Problem {
-                view: View {
-                    half_extent: viewpoint.half_extent,
-                    near: viewpoint.near,
-                },
+                view: viewpoint.view(),
                 framing,
                 target,
                 background,
@@ -214,6 +224,53 @@ impl Run {
         ));
     }
 
+    pub(super) fn play(&mut self, video: Playback, viewpoint: Viewpoint) {
+        self.stop();
+        self.viewpoint = viewpoint;
+        self.likeness = None;
+        self.moving = true;
+        self.video = Some(video);
+        self.include_all_items();
+    }
+
+    fn include_all_items(&mut self) {
+        for (index, item) in self.items.iter_mut().enumerate() {
+            item.solving = Some(index);
+        }
+    }
+
+    /// Apply the complete fit directly. The much slower springs used for
+    /// stills would blend several seconds of different frames together.
+    pub(super) fn play_frame(
+        &mut self,
+        step: super::video::Step,
+        viewpoint: Viewpoint,
+        thumbnails: &Thumbnails,
+    ) -> Result<(), &'static str> {
+        let Some(video) = &mut self.video else {
+            return Ok(());
+        };
+        self.viewpoint = viewpoint;
+        video.tick(
+            step,
+            viewpoint,
+            self.items_revision,
+            &self.items,
+            thumbnails,
+        )?;
+        if let Some(positions) = video.positions() {
+            for ((item, shown), &position) in
+                self.items.iter_mut().zip(&mut self.shown).zip(positions)
+            {
+                *shown = viewpoint.to_world(position);
+                item.position = *shown;
+                item.goal = *shown;
+                item.velocity = Vec3::ZERO;
+            }
+        }
+        Ok(())
+    }
+
     /// From here on, everything flies from where it is shown now.
     fn set_off(&mut self) {
         for (item, &shown) in self.items.iter_mut().zip(&self.shown) {
@@ -224,6 +281,7 @@ impl Run {
 
     /// Holds everything where it is shown now.
     pub(super) fn stop(&mut self) {
+        self.video = None;
         self.solver = None;
         self.returning = false;
         if !self.moving {
@@ -238,6 +296,7 @@ impl Run {
     }
 
     pub(super) fn go_home(&mut self) {
+        self.video = None;
         self.solver = None;
         self.likeness = None;
         self.set_off();
@@ -302,6 +361,10 @@ impl Run {
             self.likeness = None;
         }
         self.set_items(items);
+        if self.video.is_some() {
+            // Video refits every member, including arrivals still being sampled.
+            self.include_all_items();
+        }
         self.moving = true;
     }
 
@@ -336,7 +399,7 @@ impl Run {
 
     /// Flies on, and returns whether everything has just come to rest.
     pub(super) fn advance(&mut self, seconds: f32) -> bool {
-        if !self.moving {
+        if !self.moving || self.video.is_some() {
             return false;
         }
         let arrived = self.world_size * ARRIVED;
@@ -390,7 +453,10 @@ impl Run {
 
     /// The stage items are flying for, or `None` once all have arrived.
     pub(super) fn stage(&self) -> Option<Stage> {
-        self.solver.as_ref().map(|solver| solver.stage)
+        self.video
+            .as_ref()
+            .map(|_| Stage::Matching)
+            .or_else(|| self.solver.as_ref().map(|solver| solver.stage))
     }
 
     /// Where an item is shown. Passing the viewpoint, it swerves around it at

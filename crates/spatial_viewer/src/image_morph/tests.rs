@@ -485,6 +485,9 @@ fn app_with_plugin(folder: &Folder) -> (App, ModuleKey) {
         .init_resource::<Mosaic>()
         .init_resource::<ViewBounds>()
         .init_resource::<PauseMenuState>()
+        .insert_resource(crate::audio_stream::AudioPlaybackState::without_output())
+        .insert_resource(crate::media_settings::MediaSettings::in_memory())
+        .insert_resource(spatial_viewer_ui::AudioSettings::with_volume(1.0))
         .init_resource::<HudVisibility>()
         .init_resource::<PluginsPanel>()
         .init_resource::<ViewerNotices>()
@@ -998,7 +1001,7 @@ fn the_layout_comes_back_when_the_plugin_goes_away() {
     }
     let texts = panel_texts(&app, &key);
     assert!(
-        texts.contains(&"Choose a picture to morph into first.".to_owned()),
+        texts.contains(&"Choose an image or video first.".to_owned()),
         "{texts:?}"
     );
 
@@ -1016,7 +1019,7 @@ fn the_layout_comes_back_when_the_plugin_goes_away() {
     let status = app.world().resource::<ImageMorph>().status(false);
     assert_eq!(
         status.notice.as_deref(),
-        Some("That picture could not be opened.")
+        Some("That target could not be opened.")
     );
 
     target.path = r"C:\Users\someone\picture.png".into();
@@ -1128,4 +1131,38 @@ fn landed_morph_updates_tier_store_positions_and_metadata_patch_preserves_them()
     update_until(&mut app, "the layout", |morph| !morph.is_displacing());
     assert_eq!(loader_places(&app), homes);
     assert_eq!(tier_places(&app), homes);
+}
+
+#[test]
+fn local_video_targets_reject_playlists_even_with_a_movie_extension() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let dir = crate::ffmpeg_pipe::test_support::TempDirGuard::new("morph-local");
+    let movie = dir.path().join("movie.mp4");
+    let list = dir.path().join("playlist.mp4");
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/morph/variable.mp4"),
+        &movie,
+    )
+    .unwrap();
+    std::fs::write(
+        &list,
+        "ffconcat version 1.0
+file movie.mp4
+",
+    )
+    .unwrap();
+    assert!(crate::media_probe::probe_video_target(&movie).is_ok());
+    assert!(crate::media_probe::probe_video_target(&list).is_err());
+    assert!(crate::media_decode::single_video_preview(&list, 128).is_err());
+}
+
+pub(super) fn ffmpeg_available() -> bool {
+    ["ffmpeg", "ffprobe"].into_iter().all(|program| {
+        std::process::Command::new(program)
+            .arg("-version")
+            .output()
+            .is_ok_and(|output| output.status.success())
+    })
 }

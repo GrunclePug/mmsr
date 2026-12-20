@@ -115,7 +115,7 @@ impl Face {
 }
 
 /// The picture itself, without the square it was letterboxed into.
-fn content_of(image: &DecodedImage) -> (Vec<u8>, UVec2) {
+pub(super) fn content_of(image: &DecodedImage) -> (Vec<u8>, UVec2) {
     let stride = image.side as usize * 4;
     let content = image.content;
     let rgba = (content.min.y..content.max.y)
@@ -232,6 +232,10 @@ impl Thumbnails {
         if let Some(reading) = &self.reading {
             reading.paused.store(paused, Ordering::Relaxed);
         }
+    }
+
+    pub(super) fn shared(&self, key: &str) -> Option<Arc<Thumbnail>> {
+        self.known.get(key)?.clone()
     }
 
     /// The outer `None` means not read yet; the inner one, unreadable.

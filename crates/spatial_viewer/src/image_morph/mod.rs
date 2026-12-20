@@ -16,6 +16,8 @@ mod mosaic;
 mod run;
 mod target;
 mod thumbnails;
+mod video;
+pub(crate) use video::{Playback as MorphPlayback, CHANNEL as MORPH_CHANNEL};
 
 use std::{
     collections::HashSet,
@@ -37,7 +39,7 @@ use spatial_viewer_ui::{BillboardFacingAxis, BillboardFacingSettings, ViewerNoti
 use self::{
     mosaic::{Mosaic, MosaicMaterial, MosaicPlugin, MosaicSettings},
     run::{Run, Viewpoint},
-    target::{ChosenTarget, TargetOutcome, TargetSource},
+    target::{ChosenTarget, TargetMedia, TargetOutcome, TargetSource},
     thumbnails::{Face, Thumbnails},
 };
 use crate::{
@@ -53,6 +55,7 @@ use crate::{
     splat::SplatActive,
     tier_classifier::BillboardTierStore,
     video_controls::ray_rect_hit,
+    video_stream::VideoPlaybackState,
     viewer_plugins::bridge::{collect_and_apply_sandbox_outputs, ViewerPluginsRuntime},
     ExplorerScene, FlyCamera, NavigationTargets,
 };
@@ -128,6 +131,14 @@ pub(crate) struct ImageMorph {
 }
 
 impl ImageMorph {
+    pub(crate) fn video(&self) -> Option<&MorphPlayback> {
+        self.run.as_ref()?.video.as_ref()
+    }
+
+    pub(crate) fn video_mut(&mut self) -> Option<&mut MorphPlayback> {
+        self.run.as_mut()?.video.as_mut()
+    }
+
     /// Whether items are somewhere else than their layout has them.
     pub(crate) fn is_displacing(&self) -> bool {
         self.run.is_some()
@@ -289,7 +300,7 @@ fn receive_target(
 ) {
     if let Some(source) = morph.wanted.take() {
         if morph.choosing.is_some() {
-            morph.notice = Some("A picture is already being chosen.".to_owned());
+            morph.notice = Some("A target is already being chosen.".to_owned());
         } else {
             morph.choosing = Some(source.read_in_background(proxy.as_deref()));
         }
@@ -305,7 +316,7 @@ fn receive_target(
     {
         Ok(outcome) => outcome,
         Err(TryRecvError::Empty) => return,
-        Err(TryRecvError::Disconnected) => Err("The picture could not be read.".to_owned()),
+        Err(TryRecvError::Disconnected) => Err("The target could not be read.".to_owned()),
     };
     morph.choosing = None;
     morph.notice = None;
@@ -316,6 +327,9 @@ fn receive_target(
             if target.folder.is_some() {
                 morph.last_folder = target.folder.take();
             }
+            if let Some(run) = morph.run.as_mut().filter(|run| run.video.is_some()) {
+                run.stop();
+            }
             morph.target = Some(target);
             // The morph is likely next, and reading takes the longest.
             morph
@@ -325,7 +339,7 @@ fn receive_target(
         Ok(None) => {}
         Err(message) => {
             notices.post(message);
-            morph.notice = Some("That picture could not be opened.".to_owned());
+            morph.notice = Some("That target could not be opened.".to_owned());
         }
     }
 }
@@ -354,9 +368,32 @@ struct Surroundings<'w, 's> {
     facing: Res<'w, BillboardFacingSettings>,
     background: Res<'w, ClearColor>,
     splats: Option<Res<'w, SplatActive>>,
+    playback: Option<Res<'w, VideoPlaybackState>>,
+    audio: Res<'w, crate::audio_stream::AudioPlaybackState>,
+    settings: Res<'w, crate::media_settings::MediaSettings>,
+    volume: Res<'w, spatial_viewer_ui::AudioSettings>,
+    pause: Res<'w, spatial_viewer_ui::PauseMenuState>,
 }
 
 impl Surroundings<'_, '_> {
+    fn viewpoint(&self) -> Result<Viewpoint, &'static str> {
+        let (camera, projection, _) = self
+            .camera
+            .single()
+            .map_err(|_| "There is no view to morph in.")?;
+        let Projection::Perspective(perspective) = projection else {
+            return Err("Morphing needs a perspective view.");
+        };
+        Ok(Viewpoint {
+            transform: Transform {
+                scale: Vec3::ONE,
+                ..*camera
+            },
+            half_extent: half_extent_of(perspective),
+            near: perspective.near,
+        })
+    }
+
     /// Splats are shown instead of the catalog's images.
     fn splats_active(&self) -> bool {
         self.splats.as_ref().is_some_and(|splats| splats.0)
@@ -409,7 +446,23 @@ fn drive_morph(
         return;
     };
     let seconds = time.delta_secs().min(MAX_STEP_SECONDS);
-    run.exchange(seconds, &morph.thumbnails);
+    if let Some(video) = run.video.as_ref().filter(|_| !over) {
+        let step = video::Step {
+            seconds: time.delta_secs(),
+            settings: surroundings.settings.video(&video.clip.settings_key),
+            master_volume: surroundings.volume.volume(),
+            paused: surroundings.pause.paused,
+        };
+        if let Err(message) = surroundings
+            .viewpoint()
+            .and_then(|viewpoint| run.play_frame(step, viewpoint, &morph.thumbnails))
+        {
+            run.stop();
+            morph.notice = Some(message.to_owned());
+        }
+    } else {
+        run.exchange(seconds, &morph.thumbnails);
+    }
     let mut landed = run.advance(seconds);
     if over {
         run.go_home();
@@ -455,24 +508,22 @@ fn start(
     let target = morph
         .target
         .as_ref()
-        .ok_or("Choose a picture to morph into first.")?;
+        .ok_or("Choose an image or video first.")?;
     if surroundings.splats_active() {
         return Err("Morphing needs the image view; switch off Gaussian splats first.");
     }
-    let (camera, projection, _) = surroundings
-        .camera
-        .single()
-        .map_err(|_| "There is no view to morph in.")?;
-    let Projection::Perspective(perspective) = projection else {
-        return Err("Morphing needs a perspective view.");
-    };
-    let viewpoint = Viewpoint {
-        transform: Transform {
-            scale: Vec3::ONE,
-            ..*camera
-        },
-        half_extent: half_extent_of(perspective),
-        near: perspective.near,
+    let viewpoint = surroundings.viewpoint()?;
+    let video = match &target.media {
+        TargetMedia::Video(clip) => {
+            let cap = surroundings
+                .playback
+                .as_ref()
+                .map_or(crate::media_decode::DEFAULT_MAX_VIDEO_FPS, |state| {
+                    state.max_fps()
+                });
+            Some(clip.play(framing, cap, &surroundings.audio)?)
+        }
+        TargetMedia::Picture(_) => None,
     };
     let run = match &mut morph.run {
         Some(run) => run,
@@ -492,12 +543,16 @@ fn start(
             }
         }
     };
-    run.start(
-        target.picture.clone(),
-        framing,
-        viewpoint,
-        surroundings.background.to_srgba().to_u8_array_no_alpha(),
-    );
+    if let Some(video) = video {
+        run.play(video, viewpoint);
+    } else if let TargetMedia::Picture(picture) = &target.media {
+        run.start(
+            picture.clone(),
+            framing,
+            viewpoint,
+            surroundings.background.to_srgba().to_u8_array_no_alpha(),
+        );
+    }
     morph
         .thumbnails
         .read(run.items.iter().map(|item| item.face.clone()));
