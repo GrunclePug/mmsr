@@ -9,7 +9,7 @@ use bevy::prelude::*;
 use spatial_api::ProjectionPage;
 use spatial_viewer_ui::{SearchControls, SearchRequest};
 
-use crate::fit_view::{fly_to_fit, CameraFlight};
+use crate::fit_view::{billboard_view_corners, fly_to_fit, CameraFlight};
 use crate::folders::FolderViewState;
 use crate::image_morph::ImageMorph;
 use crate::manual_spacing::SelectionState;
@@ -175,16 +175,9 @@ pub(crate) fn focus_match(
     let Some((camera_transform, Projection::Perspective(perspective))) = camera else {
         return true;
     };
-    let half = scene.billboard_world_size * 0.5;
-    let right = camera_transform.rotation * Vec3::X * half;
-    let up = camera_transform.rotation * Vec3::Y * half;
+    let half = Vec2::splat(scene.billboard_world_size * 0.5);
     let place = morph.place_of(point);
-    let corners = [
-        place - right - up,
-        place + right - up,
-        place + right + up,
-        place - right + up,
-    ];
+    let corners = billboard_view_corners(place, camera_transform.rotation, half);
     fly_to_fit(
         flight,
         camera_transform,

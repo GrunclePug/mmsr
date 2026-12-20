@@ -31,6 +31,7 @@ use spatial_viewer_ui::{
 
 use crate::arrangement_history::ArrangementHistory;
 use crate::base_atlas::BasePickContext;
+use crate::discover_world::DiscoverCardSurface;
 use crate::folder_labels::FolderHandles;
 use crate::folders::{new_folder_center, Folder, FolderCommand, FolderKey};
 use crate::image_loading::{BillboardPoint, MediaBillboard};
@@ -42,7 +43,9 @@ use crate::media_probe::{MediaInfo, MediaProbe, MediaProbes};
 use crate::media_settings::{MediaSettings, SubtitleChoice, VideoFileSettings};
 use crate::scenery::Simulation;
 use crate::ui_gallery::UiGalleryRun;
-use crate::video_controls::{format_seconds_mmss, VideoControlsOwner, VideoControlsState};
+use crate::video_controls::{
+    format_seconds_mmss, ray_rect_hit, VideoControlsOwner, VideoControlsState,
+};
 use crate::video_stream::VideoPlaybackState;
 use crate::video_strip::{nearest_strip_hit, VideoStripHitQuery};
 use crate::{ExplorerScene, FlyCamera};
@@ -255,6 +258,7 @@ pub(crate) fn open_billboard_menu(
     camera_query: Query<(&Camera, &GlobalTransform), With<FlyCamera>>,
     strip_parts: VideoStripHitQuery,
     billboards: Query<(&MediaBillboard, &GlobalTransform, &Visibility)>,
+    discover_cards: Query<(&GlobalTransform, &InheritedVisibility), With<DiscoverCardSurface>>,
     handles: Res<FolderHandles>,
     history: Res<ArrangementHistory>,
     folder_controls: Res<FolderControls>,
@@ -295,13 +299,23 @@ pub(crate) fn open_billboard_menu(
     } else {
         base_pick.combine_hit(hero_hit, ray_origin, ray_direction, camera_global)
     };
-    let strip = nearest_strip_hit(
-        ray_origin,
-        ray_direction,
-        &strip_parts,
-        billboard_hit.map(|hit| hit.distance),
-    )
-    .map(|hit| hit.owner);
+    let card_distance = discover_cards
+        .iter()
+        .filter(|(_, visibility)| visibility.get())
+        .filter_map(|(transform, _)| {
+            ray_rect_hit(ray_origin, ray_direction, transform, Vec2::splat(0.5))
+                .map(|(distance, _)| distance)
+        })
+        .min_by(f32::total_cmp)
+        .filter(|distance| billboard_hit.is_none_or(|picture| *distance < picture.distance));
+    let occluder_distance = match (billboard_hit.map(|hit| hit.distance), card_distance) {
+        (Some(b), Some(c)) => Some(b.min(c)),
+        (Some(b), None) => Some(b),
+        (None, Some(c)) => Some(c),
+        (None, None) => None,
+    };
+    let strip = nearest_strip_hit(ray_origin, ray_direction, &strip_parts, occluder_distance)
+        .map(|hit| hit.owner);
     let image_id = match strip {
         Some(VideoControlsOwner::Morph) => {
             if let Some(video) = media.morph.video() {
@@ -313,9 +327,10 @@ pub(crate) fn open_billboard_menu(
         Some(VideoControlsOwner::Billboard(id)) => Some(id),
         None => billboard_hit.map(|hit| hit.image_id),
     };
-    let handle = handles
-        .hit(ray_origin, ray_direction)
-        .filter(|handle| billboard_hit.is_none_or(|hit| handle.distance < hit.distance));
+    let handle = handles.hit(ray_origin, ray_direction).filter(|handle| {
+        billboard_hit.is_none_or(|hit| handle.distance < hit.distance)
+            && card_distance.is_none_or(|distance| handle.distance < distance)
+    });
     let pressed_folder = match &handle {
         Some(handle) => Some(&handle.key),
         None if media.morph.is_displacing() => None,
@@ -323,7 +338,7 @@ pub(crate) fn open_billboard_menu(
             ray_origin,
             ray_direction,
             billboard_hit.map(|hit| (hit.image_id, hit.distance)),
-            None,
+            card_distance,
             |folder| {
                 media
                     .simulation
@@ -348,6 +363,12 @@ pub(crate) fn open_billboard_menu(
             &scene.projection.cap_table,
         ));
         menu.open(cursor, model);
+        return;
+    }
+    if strip.is_none() && card_distance.is_some() {
+        // A foreground popped-out Discover card occludes background catalog
+        // items and empty space on right-click without blocking empty space
+        // beside composite placeable drag handles (such as the Discover bar).
         return;
     }
     let item = image_id.and_then(|image_id| {
@@ -1719,6 +1740,129 @@ mod tests {
                 .resource::<ContextMenu<BillboardMenuCommand>>()
                 .is_open(),
             "right-click menu must close when primary_rev changes"
+        );
+    }
+
+    #[test]
+    fn foreground_placeable_blocks_right_click_menu_for_billboard_behind_it() {
+        use crate::image_loading::BillboardSurfaceAssets;
+        use crate::manual_spacing::Placeable;
+        use bevy::camera::RenderTargetInfo;
+        use bevy::window::WindowResolution;
+
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .add_message::<WorldRightClick>()
+            .init_resource::<UiInputCapture>()
+            .init_resource::<RenderResolutionSettings>()
+            .insert_resource(crate::tests::test_scene())
+            .init_resource::<FolderHandles>()
+            .init_resource::<ArrangementHistory>()
+            .init_resource::<FolderControls>()
+            .init_resource::<MediaProbes>()
+            .insert_resource(MediaSettings::in_memory())
+            .insert_resource(ItemActions::new(false))
+            .init_resource::<ImageMorph>()
+            .init_resource::<BillboardMenuTarget>()
+            .init_resource::<ContextMenu<BillboardMenuCommand>>()
+            .add_systems(Update, open_billboard_menu);
+
+        let mut window = Window {
+            resolution: WindowResolution::new(800, 600),
+            ..default()
+        };
+        window.set_cursor_position(Some(Vec2::new(400.0, 300.0)));
+        app.world_mut().spawn((window, PrimaryWindow));
+        let camera_pose = Transform::from_xyz(0.0, 0.0, 10.0).looking_at(Vec3::ZERO, Vec3::Y);
+        let projection = Projection::Perspective(PerspectiveProjection::default());
+        let mut camera_component = Camera::default();
+        camera_component.computed.target_info = Some(RenderTargetInfo {
+            physical_size: UVec2::new(800, 600),
+            scale_factor: 1.0,
+        });
+        camera_component.computed.clip_from_view = projection.get_clip_from_view();
+        app.world_mut().spawn((
+            camera_component,
+            projection,
+            camera_pose,
+            GlobalTransform::from(camera_pose),
+            FlyCamera {
+                yaw: 0.0,
+                pitch: 0.0,
+                sensitivity: 0.002,
+                velocity: Vec3::ZERO,
+                velocity_response: 6.5,
+            },
+        ));
+
+        // Catalog billboard behind at z = 0.
+        let bg_pose = Transform::from_xyz(0.0, 0.0, 0.0);
+        app.world_mut().spawn((
+            MediaBillboard {
+                image_id: 1,
+                point_key: None,
+                primary_rev: 0,
+                settings_key: Arc::from("bg.png"),
+                path: Arc::from("bg.png"),
+                is_video: false,
+                duration_seconds: None,
+                source_size: Some(UVec2::splat(256)),
+                texture_side: 256,
+                surface_assets: BillboardSurfaceAssets {
+                    entity: None,
+                    texture_handle: None,
+                    material_handle: None,
+                },
+            },
+            bg_pose,
+            GlobalTransform::from(bg_pose),
+            Visibility::Visible,
+        ));
+
+        // Popped-out Discover card surface in front at z = 4.
+        let card_pose = Transform::from_xyz(0.0, 0.0, 4.0).with_scale(Vec3::new(4.68, 4.68, 1.0));
+        let card = app
+            .world_mut()
+            .spawn((
+                DiscoverCardSurface,
+                card_pose,
+                GlobalTransform::from(card_pose),
+                InheritedVisibility::VISIBLE,
+            ))
+            .id();
+
+        app.world_mut().write_message(WorldRightClick);
+        app.update();
+        assert!(
+            !app.world()
+                .resource::<ContextMenu<BillboardMenuCommand>>()
+                .is_open(),
+            "right-clicking a foreground popped-out card must not open a hidden background menu"
+        );
+
+        // Once the foreground card is gone, an unrelated Placeable whose
+        // aggregate bounds include empty space beside a narrow drag bar must
+        // NOT block right-clicking the visible billboard behind it.
+        app.world_mut().despawn(card);
+        let composite_bounds = Rect::from_center_size(Vec2::ZERO, Vec2::splat(6.0));
+        let narrow_bar = Rect::from_center_size(Vec2::new(0.0, -2.5), Vec2::new(1.0, 0.2));
+        let composite_pose = Transform::from_xyz(0.0, 0.0, 4.0);
+        app.world_mut().spawn((
+            Placeable {
+                grab: narrow_bar,
+                bounds: composite_bounds,
+            },
+            composite_pose,
+            GlobalTransform::from(composite_pose),
+            InheritedVisibility::VISIBLE,
+        ));
+        app.world_mut().write_message(WorldRightClick);
+        app.update();
+        assert!(
+            app.world()
+                .resource::<ContextMenu<BillboardMenuCommand>>()
+                .is_open(),
+            "empty space inside a composite Placeable's aggregate bounds must not block right-click"
         );
     }
 }

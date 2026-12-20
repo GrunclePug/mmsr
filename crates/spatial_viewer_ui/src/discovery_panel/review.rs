@@ -29,7 +29,7 @@ use crate::hud_style::{
     HudKeyLabel, HudSegmented, HudTheme, HudToggle, LabelInk, LampAnimation, LampTone, StatusLamp,
     TextRole,
 };
-use crate::input_bindings::{Action, ControlInput, UiPointerInput, DOUBLE_TAP_SECONDS};
+use crate::input_bindings::{Action, ControlInput, UiPointerInput};
 use crate::menu_style::{
     key_node, spawn_chip_with, spawn_compact_slider_with_head, spawn_key, spawn_menu_body,
     spawn_segmented, spawn_segmented_with, FocusRing, MenuInk, MenuScrollBody, MenuText,
@@ -45,6 +45,9 @@ const TILE_SIZE_SLIDER_WIDTH: f32 = 148.0;
 const DISCARD_ARM_SECS: f64 = 3.5;
 const FALLBACK_CONFIRM_SECS: f64 = 4.0;
 const MAX_PILLS_PER_TILE: usize = 3;
+/// Maximum interval between two clicks on the same Review tile to count as a
+/// double-click and pop the item out in front of the camera.
+const REVIEW_DOUBLE_CLICK_SECONDS: f64 = 0.5;
 
 // ---------------------------------------------------------------------------
 // Markers
@@ -1366,6 +1369,7 @@ pub(crate) fn handle_input(
                         )
                     })
             {
+                panel.review.last_tile_click = None;
                 if in_world_active {
                     if panel.world_cards.contains(&digest) {
                         panel
@@ -1375,7 +1379,7 @@ pub(crate) fn handle_input(
                         panel.world_cards.insert(digest.clone());
                         panel
                             .world_commands
-                            .push_back(DiscoverWorldCommand::Expand {
+                            .push_back(DiscoverWorldCommand::SpawnBillboard {
                                 digest,
                                 tile_rect,
                                 bucket,
@@ -1397,6 +1401,7 @@ pub(crate) fn handle_input(
                     .find(|(_, s, ..)| s.row == ob.0 && s.col == ob.1 && !s.digest.is_empty())
                     .map(|(_, s, ..)| s.digest.clone())
                 {
+                    panel.review.last_tile_click = None;
                     panel.push_action(DiscoveryUiAction::OpenInDefaultApp { digest });
                     handled_sub_btn = true;
                     break;
@@ -1404,6 +1409,7 @@ pub(crate) fn handle_input(
             }
         }
     }
+    let mut clicked_tile = false;
     if !handled_sub_btn && !panel.review.committing && !combo.is_open() {
         let shift = controls.pressed(Action::AddToSelection);
         for (interaction, slot, computed, transform) in &tile_slots {
@@ -1411,9 +1417,11 @@ pub(crate) fn handle_input(
                 && *interaction == Interaction::Pressed
                 && !slot.digest.is_empty()
             {
+                clicked_tile = true;
                 let digest = slot.digest.clone();
                 panel.review.focused_digest = Some(digest.clone());
                 if shift {
+                    panel.review.last_tile_click = None;
                     panel.review.select_range_to(&digest, sem, floors);
                 } else {
                     panel.review.toggle_select(&digest);
@@ -1422,7 +1430,7 @@ pub(crate) fn handle_input(
                     // spawns a world billboard in front of the camera; in 2D overlay mode it
                     // opens the in-modal preview.
                     if let Some((prev_digest, prev_t)) = &panel.review.last_tile_click {
-                        if prev_digest == &digest && now - *prev_t <= DOUBLE_TAP_SECONDS {
+                        if prev_digest == &digest && now - *prev_t <= REVIEW_DOUBLE_CLICK_SECONDS {
                             panel.review.last_tile_click = None;
                             if in_world_active {
                                 let tile_rect = logical_rect(computed, transform);
@@ -1448,10 +1456,18 @@ pub(crate) fn handle_input(
             }
         }
     }
+    // Any primary click that missed every tile (e.g. empty grid space, toolbar,
+    // or sub-buttons) breaks a pending double-click sequence.
+    if !clicked_tile && pointer.primary_just_pressed() {
+        panel.review.last_tile_click = None;
+    }
 
     // Right-click on any visible tile -> ContextMenu<DiscoverTileCommand> (§8.3).
     // In 3D in-world mode, never capture raw right-button presses so right-drag
     // camera look always works; open the menu only on a plain right-click release.
+    if pointer.secondary_just_pressed() {
+        panel.review.last_tile_click = None;
+    }
     let tile_right_click = if in_world_active {
         right_clicks.read().count() > 0
             && !world_ctx
@@ -1463,6 +1479,7 @@ pub(crate) fn handle_input(
         pointer.secondary_just_pressed()
     };
     if tile_right_click && !combo.is_open() {
+        panel.review.last_tile_click = None;
         if let Some(cursor_pos) = crate::interface_cursor_position(
             &windows,
             world_ctx.in_world.as_deref(),
@@ -1529,6 +1546,7 @@ pub(crate) fn handle_input(
             panel.review.clear_selection();
         }
         if controls.just_pressed(Action::DiscoverSaveSelected) && !panel.review.committing {
+            panel.review.last_tile_click = None;
             handle_save_pressed(&mut panel, now);
         }
 
@@ -1559,6 +1577,7 @@ pub(crate) fn handle_input(
                 None
             };
             if let Some(d) = delta {
+                panel.review.last_tile_click = None;
                 let next_ix = match cur_ix {
                     Some(ix) => (ix as isize + d).clamp(0, vis.len() as isize - 1) as usize,
                     None => 0,
@@ -1568,11 +1587,14 @@ pub(crate) fn handle_input(
             } else if let Some(ix) = cur_ix {
                 let digest = panel.review.items[vis[ix]].digest.clone();
                 if controls.just_pressed(Action::DiscoverToggleSelect) {
+                    panel.review.last_tile_click = None;
                     panel.review.toggle_select(&digest);
                     panel.review.selection_anchor = Some(digest);
                 } else if controls.just_pressed(Action::DiscoverPreview) {
+                    panel.review.last_tile_click = None;
                     open_preview(&mut panel, digest);
                 } else if controls.just_pressed(Action::DiscoverOpenExternal) {
+                    panel.review.last_tile_click = None;
                     panel.push_action(DiscoveryUiAction::OpenInDefaultApp { digest });
                 }
             }
@@ -2369,7 +2391,7 @@ pub(crate) fn sync_tiles_b(
     in_world: Option<Res<DiscoverInWorld>>,
     pool_meta: Res<ReviewGridPoolMeta>,
     mut action_tips: Query<
-        (&mut HoverTip, Has<ReviewTilePreviewButton>),
+        (&mut HoverTip, Option<&ReviewTilePreviewButton>),
         Or<(With<ReviewTilePreviewButton>, With<ReviewTileOpenButton>)>,
     >,
     mut preview_icons: Query<(&ReviewTilePreviewIcon, &mut ImageNode)>,
@@ -2388,28 +2410,6 @@ pub(crate) fn sync_tiles_b(
     }
 
     let in_world_active = crate::discover_in_world_active(in_world.as_deref(), &pause);
-    let preview_tip = if in_world_active {
-        "Show in world"
-    } else {
-        "Preview (I)"
-    };
-    // The hidden row's children keep their old hit boxes until the next layout.
-    for (mut tip, preview) in &mut action_tips {
-        if panel.preview_open() {
-            tip.0.clear();
-        } else {
-            let wanted = if preview {
-                preview_tip
-            } else {
-                "Open in default app (O)"
-            };
-            if tip.0 != wanted {
-                tip.0.clear();
-                tip.0.push_str(wanted);
-            }
-        }
-    }
-
     let sem = panel.semantic_active();
     let visible = panel.review.visible_indices(sem, panel.short_sides);
     let show_empty = pool_meta.show_empty;
@@ -2429,6 +2429,34 @@ pub(crate) fn sync_tiles_b(
         let item_idx = *visible.get(vis_idx)?;
         panel.review.items.get(item_idx)
     };
+
+    // The hidden row's children keep their old hit boxes until the next layout.
+    for (mut tip, preview_btn) in &mut action_tips {
+        if panel.preview_open() {
+            if !tip.0.is_empty() {
+                tip.0.clear();
+            }
+        } else {
+            let wanted = match preview_btn {
+                Some(btn) => {
+                    if !in_world_active {
+                        "Preview (I)"
+                    } else if item_for_slot(btn.0, btn.1)
+                        .is_some_and(|item| panel.world_cards.contains(&item.digest))
+                    {
+                        "Return to Discover"
+                    } else {
+                        "Show in world"
+                    }
+                }
+                None => "Open in default app (O)",
+            };
+            if tip.0 != wanted {
+                tip.0.clear();
+                tip.0.push_str(wanted);
+            }
+        }
+    }
 
     for (icon, mut image) in &mut preview_icons {
         let in_world = in_world_active

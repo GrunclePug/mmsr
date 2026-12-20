@@ -280,6 +280,7 @@ pub(crate) struct StripHit {
     pub part: VideoStripPart,
     /// Normalized position on the hit part, x rightward and y upward.
     pub normalized: Vec2,
+    pub distance: f32,
 }
 
 #[derive(SystemParam)]
@@ -642,17 +643,14 @@ pub(crate) fn nearest_strip_hit(
             if occluder_distance.is_some_and(|occluder| occluder < distance) {
                 return None;
             }
-            Some((
-                StripHit {
-                    owner: *owner,
-                    part: *part,
-                    normalized: (local + 0.5).clamp(Vec2::ZERO, Vec2::ONE),
-                },
+            Some(StripHit {
+                owner: *owner,
+                part: *part,
+                normalized: (local + 0.5).clamp(Vec2::ZERO, Vec2::ONE),
                 distance,
-            ))
+            })
         })
-        .min_by(|left, right| left.1.total_cmp(&right.1))
-        .map(|(hit, _)| hit)
+        .min_by(|left, right| left.distance.total_cmp(&right.distance))
 }
 
 /// Normalized position on a slider's unit quad where the ray crosses its

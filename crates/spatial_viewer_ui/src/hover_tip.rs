@@ -69,6 +69,18 @@ pub fn widened_tip_width(width: f32, text_h: f32, room_h: f32, bounds_w: f32) ->
 
 /// Spawns the shared [`HoverTip`] floating chip at the window root.
 pub fn spawn_hover_tip(parent: &mut ChildSpawnerCommands) {
+    spawn_hover_tip_with(parent, HoverTipRoot, HoverTipText);
+}
+
+/// Spawns a floating tooltip chip sharing [`HoverTip`]'s exact styling and
+/// layout properties under custom root/text markers (for example, when a
+/// window-space world affordance needs its own chip while the primary
+/// [`HoverTipRoot`] is routed into an offscreen UI tree).
+pub fn spawn_hover_tip_with<R: Bundle, T: Bundle>(
+    parent: &mut ChildSpawnerCommands,
+    root_marker: R,
+    text_marker: T,
+) {
     parent
         .spawn((
             Node {
@@ -85,15 +97,136 @@ pub fn spawn_hover_tip(parent: &mut ChildSpawnerCommands) {
             Chassis::floating(),
             floating_drop_shadow(),
             GlobalZIndex(MENU_COMBOBOX_Z_INDEX + 1),
-            HoverTipRoot,
+            root_marker,
         ))
         .with_child((
             Text::default(),
             // Long addresses have no spaces to wrap at.
             TextLayout::new_with_linebreak(LineBreak::WordOrCharacter),
             MenuText::new(TextRole::Body, MenuInk::PRIMARY),
-            HoverTipText,
+            text_marker,
         ));
+}
+
+/// Active tooltip target for [`present_hover_tip`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct HoverTipTarget {
+    pub entity: Entity,
+    pub text: String,
+    pub keyboard: bool,
+    pub anchor: Rect,
+}
+
+/// Drives dwell timing, text updates, overflow widening, placement, and
+/// visibility for a tooltip chip spawned via [`spawn_hover_tip`] or
+/// [`spawn_hover_tip_with`].
+pub fn present_hover_tip<'a>(
+    active: Option<HoverTipTarget>,
+    bounds: Option<Rect>,
+    dt: f32,
+    dwell: &mut HoverTipDwell,
+    chips: impl Iterator<Item = (Mut<'a, Node>, Mut<'a, Visibility>, &'a ComputedNode)>,
+    texts: impl Iterator<Item = Mut<'a, Text>>,
+    layouts: impl Iterator<Item = &'a bevy::text::TextLayoutInfo>,
+) {
+    let Some(target) = active else {
+        dwell.key = None;
+        dwell.elapsed = 0.0;
+        for (mut node, mut visibility, _) in chips {
+            if node.display != Display::None {
+                node.display = Display::None;
+            }
+            if *visibility != Visibility::Hidden {
+                *visibility = Visibility::Hidden;
+            }
+        }
+        return;
+    };
+
+    let key = HoverTipKey {
+        entity: target.entity,
+        text: target.text,
+        keyboard: target.keyboard,
+    };
+    let anchor = target.anchor;
+
+    if dwell.key.as_ref() != Some(&key) {
+        dwell.key = Some(key.clone());
+        dwell.elapsed = 0.0;
+        dwell.widened = None;
+    } else {
+        dwell.elapsed += dt;
+    }
+
+    let shown = dwell.elapsed >= TIP_DWELL_SECS;
+    let mut retexted = false;
+    if shown {
+        for mut text in texts {
+            if text.0 != key.text {
+                text.0.clone_from(&key.text);
+                retexted = true;
+            }
+        }
+    }
+
+    let text_h = layouts
+        .map(|l| l.size.y / l.scale_factor.max(f32::EPSILON))
+        .fold(0.0_f32, f32::max);
+
+    for (mut node, mut visibility, computed) in chips {
+        let laid_out = node.display == Display::Flex && !retexted && computed.size().y > 0.0;
+        let next_display = display_if(shown);
+        if node.display != next_display {
+            node.display = next_display;
+        }
+        // Text that overran the height cap at this width: widen and lay it
+        // out again before showing it.
+        let overflow = match (shown && laid_out, bounds) {
+            (true, Some(bounds)) => {
+                let (standard_w, max_h) = tip_limits(bounds);
+                let width = dwell.widened.unwrap_or(standard_w);
+                let room_h = max_h - 2.0 * TIP_PAD.y;
+                let grow = text_h > room_h + 0.5 && width < bounds.width() - 0.5;
+                if grow {
+                    dwell.widened = Some(widened_tip_width(width, text_h, room_h, bounds.width()));
+                }
+                grow
+            }
+            _ => false,
+        };
+        let placed = match (shown && laid_out && !overflow, bounds) {
+            (true, Some(bounds)) => {
+                let size = computed.size() * computed.inverse_scale_factor();
+                let rect = hover_tip_rect(anchor, size, bounds);
+                if node.left != Val::Px(rect.min.x) {
+                    node.left = Val::Px(rect.min.x);
+                }
+                if node.top != Val::Px(rect.min.y) {
+                    node.top = Val::Px(rect.min.y);
+                }
+                true
+            }
+            _ => false,
+        };
+        if let Some(bounds) = bounds {
+            let (standard_w, max_h) = tip_limits(bounds);
+            let max_w = dwell.widened.unwrap_or(standard_w).min(bounds.width());
+            if node.max_width != Val::Px(max_w) {
+                node.max_width = Val::Px(max_w);
+            }
+            if node.max_height != Val::Px(max_h) {
+                node.max_height = Val::Px(max_h);
+            }
+        }
+        let next_vis = if placed {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        };
+        if *visibility != next_vis {
+            *visibility = next_vis;
+        }
+    }
 }
 
 /// Places a tooltip of `tip` size for an `anchor` rect inside `bounds`: below
@@ -190,8 +323,8 @@ pub fn update_hover_tip(
     let active = if combo_open {
         None
     } else {
-        let mut best_hover: Option<(u32, HoverTipKey, Rect)> = None;
-        let mut best_focus: Option<(u32, HoverTipKey, Rect)> = None;
+        let mut best_hover: Option<(u32, HoverTipTarget)> = None;
+        let mut best_focus: Option<(u32, HoverTipTarget)> = None;
         for (
             entity,
             tip,
@@ -225,12 +358,12 @@ pub fn update_hover_tip(
                 {
                     best_hover = Some((
                         stack,
-                        HoverTipKey {
+                        HoverTipTarget {
                             entity,
                             text: trimmed.to_owned(),
                             keyboard: false,
+                            anchor: anchor_rect,
                         },
-                        anchor_rect,
                     ));
                 }
             } else if focus.is_some_and(|ring| ring.active)
@@ -240,109 +373,28 @@ pub fn update_hover_tip(
             {
                 best_focus = Some((
                     stack,
-                    HoverTipKey {
+                    HoverTipTarget {
                         entity,
                         text: trimmed.to_owned(),
                         keyboard: true,
+                        anchor: anchor_rect,
                     },
-                    anchor_rect,
                 ));
             }
         }
-        best_hover.or(best_focus).map(|(_, key, rect)| (key, rect))
+        best_hover.or(best_focus).map(|(_, target)| target)
     };
 
-    let Some((key, anchor)) = active else {
-        dwell.key = None;
-        dwell.elapsed = 0.0;
-        for (mut node, mut visibility, _) in &mut chips {
-            if node.display != Display::None {
-                node.display = Display::None;
-            }
-            if *visibility != Visibility::Hidden {
-                *visibility = Visibility::Hidden;
-            }
-        }
-        return;
-    };
-
-    if dwell.key.as_ref() != Some(&key) {
-        dwell.key = Some(key.clone());
-        dwell.elapsed = 0.0;
-        dwell.widened = None;
-    } else if let Some(time) = time.as_deref() {
-        dwell.elapsed += time.delta_secs();
-    }
-
-    let shown = dwell.elapsed >= TIP_DWELL_SECS;
-    let mut retexted = false;
-    if shown {
-        for mut text in &mut texts {
-            if text.0 != key.text {
-                text.0.clone_from(&key.text);
-                retexted = true;
-            }
-        }
-    }
-
-    for (mut node, mut visibility, computed) in &mut chips {
-        let laid_out = node.display == Display::Flex && !retexted && computed.size().y > 0.0;
-        let next_display = display_if(shown);
-        if node.display != next_display {
-            node.display = next_display;
-        }
-        // Text that overran the height cap at this width: widen and lay it
-        // out again before showing it.
-        let overflow = match (shown && laid_out, bounds) {
-            (true, Some(bounds)) => {
-                let (standard_w, max_h) = tip_limits(bounds);
-                let width = dwell.widened.unwrap_or(standard_w);
-                let room_h = max_h - 2.0 * TIP_PAD.y;
-                let text_h = layouts
-                    .iter()
-                    .map(|l| l.size.y / l.scale_factor.max(f32::EPSILON))
-                    .fold(0.0, f32::max);
-                let grow = text_h > room_h + 0.5 && width < bounds.width() - 0.5;
-                if grow {
-                    dwell.widened = Some(widened_tip_width(width, text_h, room_h, bounds.width()));
-                }
-                grow
-            }
-            _ => false,
-        };
-        let placed = match (shown && laid_out && !overflow, bounds) {
-            (true, Some(bounds)) => {
-                let size = computed.size() * computed.inverse_scale_factor();
-                let rect = hover_tip_rect(anchor, size, bounds);
-                if node.left != Val::Px(rect.min.x) {
-                    node.left = Val::Px(rect.min.x);
-                }
-                if node.top != Val::Px(rect.min.y) {
-                    node.top = Val::Px(rect.min.y);
-                }
-                true
-            }
-            _ => false,
-        };
-        if let Some(bounds) = bounds {
-            let (standard_w, max_h) = tip_limits(bounds);
-            let max_w = dwell.widened.unwrap_or(standard_w).min(bounds.width());
-            if node.max_width != Val::Px(max_w) {
-                node.max_width = Val::Px(max_w);
-            }
-            if node.max_height != Val::Px(max_h) {
-                node.max_height = Val::Px(max_h);
-            }
-        }
-        let next_vis = if placed {
-            Visibility::Inherited
-        } else {
-            Visibility::Hidden
-        };
-        if *visibility != next_vis {
-            *visibility = next_vis;
-        }
-    }
+    let dt = time.as_deref().map_or(0.0, |time| time.delta_secs());
+    present_hover_tip(
+        active,
+        bounds,
+        dt,
+        &mut dwell,
+        chips.iter_mut(),
+        texts.iter_mut(),
+        layouts.iter(),
+    );
 }
 
 #[cfg(test)]

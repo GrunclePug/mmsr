@@ -30,6 +30,7 @@ pub enum HudIcon {
     Check,
     Expand,
     Minimize,
+    ReturnArrow,
     OpenExternal,
     ResetView,
     Swap,
@@ -51,15 +52,17 @@ const OPEN_EXTERNAL_HANDLE: Handle<Image> = uuid_handle!("37c91e95-7cb1-43c9-bf5
 const RESET_VIEW_HANDLE: Handle<Image> = uuid_handle!("37c91e95-7cb1-43c9-bf50-c78f8bb90114");
 const SWAP_HANDLE: Handle<Image> = uuid_handle!("37c91e95-7cb1-43c9-bf50-c78f8bb90115");
 const MINIMIZE_HANDLE: Handle<Image> = uuid_handle!("37c91e95-7cb1-43c9-bf50-c78f8bb90116");
+const RETURN_ARROW_HANDLE: Handle<Image> = uuid_handle!("37c91e95-7cb1-43c9-bf50-c78f8bb90117");
 
 const CHECK_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="#ffffff" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5 9.5 17 19 7.5"/></svg>"##;
-const EXPAND_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 4h5v5"/><path d="M9 20H4v-5"/><path d="M20 4l-6 6"/><path d="M4 20l6-6"/></svg>"##;
-const MINIMIZE_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 4H4v5"/><path d="M15 20h5v-5"/><path d="M4 4l6 6"/><path d="M20 20l-6-6"/></svg>"##;
+const EXPAND_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 3.5h6v6"/><path d="M9.5 20.5h-6v-6"/><path d="M20.5 3.5l-6.5 6.5"/><path d="M3.5 20.5l6.5-6.5"/></svg>"##;
+const MINIMIZE_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 3.5l6.5 6.5"/><path d="M10 4.5v5.5H4.5"/><path d="M20.5 20.5l-6.5-6.5"/><path d="M14 19.5V14h5.5"/></svg>"##;
+const RETURN_ARROW_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="M13 6l6 6-6 6"/></svg>"##;
 const OPEN_EXTERNAL_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 4h5v5"/><path d="M10 14 20 4"/><path d="M19 13v5a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h5"/></svg>"##;
 const RESET_VIEW_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>"##;
 const SWAP_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m7 4-4 4 4 4"/><path d="M3 8h18"/><path d="m17 20 4-4-4-4"/><path d="M21 16H3"/></svg>"##;
 
-const EMBEDDED_ICONS: [(HudIcon, Handle<Image>, &str); 16] = [
+const EMBEDDED_ICONS: [(HudIcon, Handle<Image>, &str); 17] = [
     (
         HudIcon::Billboards,
         BILLBOARDS_HANDLE,
@@ -113,6 +116,7 @@ const EMBEDDED_ICONS: [(HudIcon, Handle<Image>, &str); 16] = [
     (HudIcon::Check, CHECK_HANDLE, CHECK_SVG),
     (HudIcon::Expand, EXPAND_HANDLE, EXPAND_SVG),
     (HudIcon::Minimize, MINIMIZE_HANDLE, MINIMIZE_SVG),
+    (HudIcon::ReturnArrow, RETURN_ARROW_HANDLE, RETURN_ARROW_SVG),
     (
         HudIcon::OpenExternal,
         OPEN_EXTERNAL_HANDLE,
@@ -139,6 +143,7 @@ impl HudIcon {
             Self::Check => CHECK_HANDLE,
             Self::Expand => EXPAND_HANDLE,
             Self::Minimize => MINIMIZE_HANDLE,
+            Self::ReturnArrow => RETURN_ARROW_HANDLE,
             Self::OpenExternal => OPEN_EXTERNAL_HANDLE,
             Self::ResetView => RESET_VIEW_HANDLE,
             Self::Swap => SWAP_HANDLE,
@@ -237,5 +242,49 @@ mod tests {
         for (icon, _, _) in EMBEDDED_ICONS {
             assert!(images.get(icon.handle().id()).is_some(), "{icon:?}");
         }
+    }
+
+    #[test]
+    fn minimize_arrows_point_inward_and_return_arrow_points_right() {
+        let sum_alpha = |img: &Image, x0: u32, y0: u32, x1: u32, y1: u32| -> u64 {
+            let data = img.data.as_ref().expect("rgba bytes");
+            let w = img.width();
+            let mut sum = 0u64;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    sum += u64::from(data[((y * w + x) * 4 + 3) as usize]);
+                }
+            }
+            sum
+        };
+        let min_img = rasterize_svg_icon(MINIMIZE_SVG, ICON_RASTER_SIZE_PX).unwrap();
+        // Inward arrowheads sit near the center (18..46), not out along the corner wings.
+        let inner = sum_alpha(&min_img, 18, 18, 46, 46);
+        let top_left_corner_wing = sum_alpha(&min_img, 14, 8, 26, 14);
+        assert!(
+            inner > top_left_corner_wing * 4,
+            "minimize arrowheads should point inward toward center (inner={inner}, outer_wing={top_left_corner_wing})"
+        );
+
+        let arrow_img = rasterize_svg_icon(RETURN_ARROW_SVG, ICON_RASTER_SIZE_PX).unwrap();
+        // Right-pointing (+X) arrow has more ink on the right half (arrowhead) than the left half (tail).
+        let left_half = sum_alpha(
+            &arrow_img,
+            0,
+            0,
+            ICON_RASTER_SIZE_PX / 2,
+            ICON_RASTER_SIZE_PX,
+        );
+        let right_half = sum_alpha(
+            &arrow_img,
+            ICON_RASTER_SIZE_PX / 2,
+            0,
+            ICON_RASTER_SIZE_PX,
+            ICON_RASTER_SIZE_PX,
+        );
+        assert!(
+            right_half > left_half,
+            "return arrow must point +X (left={left_half}, right={right_half})"
+        );
     }
 }

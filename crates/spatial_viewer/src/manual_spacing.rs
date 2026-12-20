@@ -411,7 +411,7 @@ impl SelectionState {
             && !(self.selected.is_empty() && self.folders.is_empty())
     }
 
-    fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.selected.is_empty() && self.folders.is_empty() && self.placeables.is_empty()
     }
 
@@ -570,13 +570,21 @@ impl SelectionState {
         self.press.as_ref().is_some_and(|press| press.moved_any)
     }
 
-    /// A free left-drag of the selection is currently live; the scroll wheel
-    /// then belongs to drag distance, not fly speed. (An axis-gizmo drag
-    /// does not use the wheel, so it leaves fly speed alone.)
+    /// A free left-drag of the selection is currently live.
     pub fn drag_active(&self) -> bool {
         self.press
             .as_ref()
             .is_some_and(|press| matches!(press.kind, PressKind::Item { dragging: true, .. }))
+    }
+
+    /// A left press is currently holding an item (billboard, folder, or
+    /// placeable), before or after crossing the drag motion threshold; the
+    /// scroll wheel then adjusts distance instead of fly speed. (An axis-gizmo
+    /// drag does not use the wheel, so it leaves fly speed alone.)
+    pub fn holds_item(&self) -> bool {
+        self.press
+            .as_ref()
+            .is_some_and(|press| matches!(press.kind, PressKind::Item { .. }))
     }
 
     /// What a drag of the selection moves: the selected folders that show
@@ -1050,6 +1058,7 @@ pub fn handle_selection_and_drag(
     if !input.pressed(Action::Select) {
         if selection.press.is_none() {
             mouse_motion.clear();
+            mouse_wheel.clear();
             return;
         }
         let selection = &mut *selection;
@@ -1065,6 +1074,7 @@ pub fn handle_selection_and_drag(
                     selection.press_empty(extend);
                 }
                 mouse_motion.clear();
+                mouse_wheel.clear();
                 return;
             }
             let moving = selection.moving(&stores.scene.folders);
@@ -1090,6 +1100,11 @@ pub fn handle_selection_and_drag(
                     && !selection.held_by_physics(stores.simulation.as_deref())
                 {
                     snap_images_to_grid(&moving.images, &mut stores, &mut queries, facing.axis);
+                    snap_placeables_to_grid(
+                        &moving.placeables,
+                        stores.scene.billboard_world_size,
+                        &mut queries.placeable_transforms,
+                    );
                 }
             }
             for entity in press.lifted_placeables {
@@ -1138,6 +1153,7 @@ pub fn handle_selection_and_drag(
             }
         }
         mouse_motion.clear();
+        mouse_wheel.clear();
         return;
     }
 
@@ -1148,23 +1164,29 @@ pub fn handle_selection_and_drag(
         // A click the UI owns or a click inside the axis gizmo canvas must
         // neither select nor clear.
         if ui_capture.blocks_world_clicks() {
+            mouse_wheel.clear();
             return;
         }
         let Ok(window) = queries.window.single() else {
+            mouse_wheel.clear();
             return;
         };
         if cursor_over_axis_gizmo(window) {
+            mouse_wheel.clear();
             return;
         }
         let Ok((camera, camera_global, camera_transform)) = queries.camera.single() else {
+            mouse_wheel.clear();
             return;
         };
         let Some(pointer) = GesturePointer::at(window) else {
+            mouse_wheel.clear();
             return;
         };
         let Some((render_position, ray)) =
             pointer.world_ray(camera, camera_global, &render_resolution)
         else {
+            mouse_wheel.clear();
             return;
         };
         // The translate gizmo draws over everything around the selection,
@@ -1180,15 +1202,20 @@ pub fn handle_selection_and_drag(
                     raw_offset: 0.0,
                     applied_offset: 0.0,
                 }));
+                mouse_wheel.clear();
                 return;
             }
         }
         let extend = input.pressed(Action::AddToSelection);
         let grabbed = match selection_hit(ray, camera_global, &facing, &handles, &stores, &queries)
         {
-            SelectionHit::VideoStrip => return,
+            SelectionHit::VideoStrip => {
+                mouse_wheel.clear();
+                return;
+            }
             SelectionHit::Folder { key, .. } if extend => {
                 selection.toggle_folder(key);
+                mouse_wheel.clear();
                 return;
             }
             // A tag selects its folder, ready to drag, and never opens it.
@@ -1212,6 +1239,7 @@ pub fn handle_selection_and_drag(
             }
             SelectionHit::Folder { key, .. } => {
                 stores.folder_view.toggle(&key, real_time.elapsed_secs());
+                mouse_wheel.clear();
                 return;
             }
             SelectionHit::Placeable { entity, local } => Grabbed::Placeable {
@@ -1233,6 +1261,7 @@ pub fn handle_selection_and_drag(
                     accumulated_motion: 0.0,
                     dragging: false,
                 }));
+                mouse_wheel.clear();
                 return;
             }
         };
@@ -1243,6 +1272,7 @@ pub fn handle_selection_and_drag(
             &GlobalTransform::from(*camera_transform),
             &render_resolution,
         ) else {
+            mouse_wheel.clear();
             return;
         };
         let anchor_direction = *anchor_ray.direction;
@@ -1259,7 +1289,12 @@ pub fn handle_selection_and_drag(
                 .as_deref()
                 .is_some_and(crate::RightDragCursorState::look_dragging),
         }));
-        return;
+        // If no wheel tick arrived on the grab frame itself, finish here; if
+        // one did, fall straight through so it adjusts distance immediately
+        // (`apply_fly_speed_wheel` runs after selection and sees the hold).
+        if mouse_wheel.is_empty() {
+            return;
+        }
     }
 
     if selection.press.is_none() {
@@ -1276,6 +1311,7 @@ pub fn handle_selection_and_drag(
             .read()
             .map(|motion| motion.delta.length())
             .sum();
+        mouse_wheel.clear();
         box_select(selection, motion, &stores, &queries, &mut selection_box);
         return;
     }
@@ -1313,6 +1349,7 @@ pub fn handle_selection_and_drag(
             let look_dragging = right_drag
                 .as_deref()
                 .is_some_and(crate::RightDragCursorState::look_dragging);
+            let scroll_steps: f32 = mouse_wheel.read().map(|wheel| wheel.y).sum();
             if !*dragging {
                 // Flight or camera look before the drag threshold is crossed
                 // must not later count as a carry displacement or turn, so
@@ -1324,7 +1361,7 @@ pub fn handle_selection_and_drag(
                     .read()
                     .map(|motion| motion.delta.length())
                     .sum::<f32>();
-                if *accumulated_motion < SELECTION_DRAG_MOTION_THRESHOLD {
+                if scroll_steps == 0.0 && *accumulated_motion < SELECTION_DRAG_MOTION_THRESHOLD {
                     return;
                 }
                 *dragging = true;
@@ -1336,7 +1373,6 @@ pub fn handle_selection_and_drag(
             // The mouse's contribution comes from the cursor ray, not
             // motion deltas.
             mouse_motion.clear();
-            let scroll_steps: f32 = mouse_wheel.read().map(|wheel| wheel.y).sum();
             let distance_scale = DRAG_DISTANCE_SCROLL_FACTOR.powf(scroll_steps);
             // Flying while dragging carries the selection: every item keeps
             // its camera-relative offset, which adds the player's velocity
@@ -1524,6 +1560,7 @@ pub fn handle_selection_and_drag(
             applied_offset,
         } => {
             mouse_motion.clear();
+            mouse_wheel.clear();
             if moving.is_empty() {
                 return;
             }
@@ -1870,6 +1907,26 @@ fn shift_folder(
         };
         if folders.is_within(folder, index) {
             shell.place_at(&mut transform, folders.folders[folder].center);
+        }
+    }
+}
+
+/// Snaps dropped placeables (such as popped-out Discover billboards) onto the
+/// same layout lattice as catalog billboards without touching catalog
+/// arrangement persistence.
+fn snap_placeables_to_grid(
+    placeables: &HashSet<Entity>,
+    billboard_world_size: f32,
+    transforms: &mut PlaceableTransforms,
+) {
+    let cell = Vec3::splat(billboard_world_size);
+    for &entity in placeables {
+        let Ok(mut transform) = transforms.get_mut(entity) else {
+            continue;
+        };
+        let snapped = snap_position_to_grid(transform.translation, cell);
+        if snapped != transform.translation {
+            transform.translation = snapped;
         }
     }
 }
@@ -2827,6 +2884,391 @@ mod tests {
         assert!(moved_with(ImageMorph::default()));
         let morph = ImageMorph::displacing(&points, Transform::IDENTITY);
         assert!(!moved_with(morph));
+    }
+
+    #[test]
+    fn scrolling_while_holding_moves_placeable_identically_to_billboard() {
+        let mut point = crate::image_morph::tests::scattered(1).remove(0);
+        point.position = Vec3::new(0.0, 0.0, -20.0);
+        let points = vec![point.clone()];
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .add_message::<MouseMotion>()
+            .add_message::<MouseWheel>()
+            .add_message::<PlaceableMoved>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<spatial_viewer_ui::ControlBindings>()
+            .init_resource::<spatial_viewer_ui::ControlInputState>()
+            .init_resource::<spatial_viewer_ui::TypingFocus>()
+            .init_resource::<Assets<Image>>()
+            .init_resource::<PauseMenuState>()
+            .init_resource::<UiInputCapture>()
+            .init_resource::<RenderResolutionSettings>()
+            .insert_resource(BillboardFacingSettings {
+                axis: BillboardFacingAxis::All,
+            })
+            .insert_resource(BillboardControls {
+                grow_on_hover: false,
+                score_strength: 0.0,
+                ..BillboardControls::new(1, 0)
+            })
+            .init_resource::<TranslateGizmo>()
+            .init_resource::<FolderHandles>()
+            .init_resource::<SelectionBox>()
+            .init_resource::<SelectionState>()
+            .insert_resource(crate::tests::test_scene())
+            .insert_resource(ImagePointIndex::new(&points))
+            .insert_resource(ImageLoadingState::new(Vec::new(), 1 << 30, 1, 0))
+            .init_resource::<PointCloud>()
+            .insert_resource(NavigationTargets::from_positions([]))
+            .init_resource::<CatalogLoadTask>()
+            .init_resource::<FolderViewState>()
+            .init_resource::<ImageMorph>()
+            .insert_resource(spatial_viewer_ui::NavigationSettings::new(10.0, 10.0))
+            .init_resource::<BillboardTierStore>()
+            .add_systems(
+                Update,
+                (handle_selection_and_drag, crate::apply_fly_speed_wheel).chain(),
+            );
+        app.world_mut().spawn((
+            FlyCamera {
+                yaw: 0.0,
+                pitch: 0.0,
+                sensitivity: 0.002,
+                velocity: Vec3::ZERO,
+                velocity_response: 6.5,
+            },
+            Camera::default(),
+            Transform::IDENTITY,
+        ));
+        app.world_mut()
+            .resource_mut::<ExplorerScene>()
+            .image_points
+            .clone_from(&points);
+        let (billboard, _) = crate::image_loading::make_test_resident(app.world_mut(), point);
+        let start = Vec3::new(0.0, 0.0, -20.0);
+        let placeable_bounds = Rect::from_center_size(Vec2::ZERO, Vec2::splat(4.68));
+        let placeable = app
+            .world_mut()
+            .spawn((
+                Placeable {
+                    grab: placeable_bounds,
+                    bounds: placeable_bounds,
+                },
+                Transform::from_translation(start),
+                GlobalTransform::from_translation(start),
+                InheritedVisibility::VISIBLE,
+            ))
+            .id();
+        let select = app
+            .world()
+            .resource::<spatial_viewer_ui::ControlBindings>()
+            .chords(Action::Select)
+            .find_map(|chord| match chord.input {
+                spatial_viewer_ui::Input::Mouse(button) => Some(button),
+                _ => None,
+            })
+            .expect("a mouse button selects");
+
+        // A scroll event that arrived while idle must not leak into a later hold.
+        app.world_mut().write_message(MouseWheel {
+            unit: bevy::input::mouse::MouseScrollUnit::Line,
+            x: 0.0,
+            y: 3.0,
+            window: Entity::PLACEHOLDER,
+        });
+        app.update();
+
+        // Hold the placeable with zero mouse motion and verify no stale scroll jumps it.
+        {
+            let mut buttons = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
+            buttons.press(select);
+            buttons.clear();
+            let mut selection = app.world_mut().resource_mut::<SelectionState>();
+            selection.placeables.insert(placeable);
+            selection.press = Some(PressState::new(PressKind::Item {
+                grabbed: Grabbed::Placeable {
+                    entity: placeable,
+                    grab_local: Vec2::ZERO,
+                    release: ClickRelease::Keep,
+                },
+                pressed_at_seconds: 0.0,
+                accumulated_motion: 0.0,
+                dragging: false,
+                drag_anchor_direction: Vec3::NEG_Z,
+                last_cursor_direction: Vec3::NEG_Z,
+                last_camera_position: Vec3::ZERO,
+                last_camera_rotation: Quat::IDENTITY,
+                was_look_dragging: false,
+            }));
+        }
+        assert!(app.world().resource::<SelectionState>().holds_item());
+        app.update();
+        assert_eq!(
+            app.world().get::<Transform>(placeable).unwrap().translation,
+            start,
+            "idle scroll before holding must not move the placeable"
+        );
+
+        // Scrolling while holding (still 0px mouse motion, dragging=false) adjusts
+        // the placeable's distance immediately by DRAG_DISTANCE_SCROLL_FACTOR^y.
+        app.world_mut().write_message(MouseWheel {
+            unit: bevy::input::mouse::MouseScrollUnit::Line,
+            x: 0.0,
+            y: 2.0,
+            window: Entity::PLACEHOLDER,
+        });
+        app.update();
+        let placeable_after = app.world().get::<Transform>(placeable).unwrap().translation;
+
+        // Repeat with the exact same starting pose and wheel tick on a normal billboard.
+        {
+            let mut selection = app.world_mut().resource_mut::<SelectionState>();
+            selection.clear();
+            selection.selected.insert(1);
+            selection.press = Some(PressState::new(PressKind::Item {
+                grabbed: Grabbed::Billboard {
+                    image_id: 1,
+                    release: ClickRelease::Keep,
+                },
+                pressed_at_seconds: 0.0,
+                accumulated_motion: 0.0,
+                dragging: false,
+                drag_anchor_direction: Vec3::NEG_Z,
+                last_cursor_direction: Vec3::NEG_Z,
+                last_camera_position: Vec3::ZERO,
+                last_camera_rotation: Quat::IDENTITY,
+                was_look_dragging: false,
+            }));
+        }
+        app.world_mut().write_message(MouseWheel {
+            unit: bevy::input::mouse::MouseScrollUnit::Line,
+            x: 0.0,
+            y: 2.0,
+            window: Entity::PLACEHOLDER,
+        });
+        app.update();
+        let billboard_after = app.world().get::<Transform>(billboard).unwrap().translation;
+
+        let expected_z = -20.0 * DRAG_DISTANCE_SCROLL_FACTOR.powf(2.0);
+        assert!(
+            (placeable_after.z - expected_z).abs() < 1e-4,
+            "placeable moved to {placeable_after:?}, expected z={expected_z}"
+        );
+        assert!(
+            placeable_after.abs_diff_eq(billboard_after, 1e-4),
+            "placeable {placeable_after:?} must move identically to billboard {billboard_after:?}"
+        );
+
+        // With snap-to-grid enabled, releasing a free drag snaps placeables onto
+        // the same layout lattice as catalog billboards without touching catalog
+        // arrangement history.
+        {
+            let mut controls = app.world_mut().resource_mut::<BillboardControls>();
+            controls.snap_to_grid = true;
+            let mut selection = app.world_mut().resource_mut::<SelectionState>();
+            selection.clear();
+            selection.placeables.insert(placeable);
+            let mut press = PressState::new(PressKind::Item {
+                grabbed: Grabbed::Placeable {
+                    entity: placeable,
+                    grab_local: Vec2::ZERO,
+                    release: ClickRelease::Keep,
+                },
+                pressed_at_seconds: 0.0,
+                accumulated_motion: 10.0,
+                dragging: true,
+                drag_anchor_direction: Vec3::NEG_Z,
+                last_cursor_direction: Vec3::NEG_Z,
+                last_camera_position: Vec3::ZERO,
+                last_camera_rotation: Quat::IDENTITY,
+                was_look_dragging: false,
+            });
+            press.moved_any = true;
+            selection.press = Some(press);
+            app.world_mut()
+                .get_mut::<Transform>(placeable)
+                .unwrap()
+                .translation = Vec3::new(3.0, 1.5, -10.0);
+            let mut buttons = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
+            buttons.release(select);
+        }
+        app.update();
+        let snapped = app.world().get::<Transform>(placeable).unwrap().translation;
+        let expected_snap = snap_position_to_grid(
+            Vec3::new(3.0, 1.5, -10.0),
+            Vec3::splat(app.world().resource::<ExplorerScene>().billboard_world_size),
+        );
+        assert!(
+            snapped.abs_diff_eq(expected_snap, 1e-4),
+            "free-drag release with snap_to_grid must snap placeable: got {snapped:?}, expected {expected_snap:?}"
+        );
+
+        // Same-frame press + wheel tick on a Placeable must move it immediately
+        // instead of discarding the wheel tick on the grab frame.
+        {
+            use bevy::camera::RenderTargetInfo;
+            use bevy::window::WindowResolution;
+
+            let mut window = Window {
+                resolution: WindowResolution::new(800, 600),
+                ..default()
+            };
+            window.set_cursor_position(Some(Vec2::new(400.0, 300.0)));
+            app.world_mut().spawn((window, PrimaryWindow));
+            let projection = Projection::Perspective(PerspectiveProjection::default());
+            let mut cam_q = app
+                .world_mut()
+                .query_filtered::<&mut Camera, With<FlyCamera>>();
+            let mut cam = cam_q.single_mut(app.world_mut()).unwrap();
+            cam.computed.target_info = Some(RenderTargetInfo {
+                physical_size: UVec2::new(800, 600),
+                scale_factor: 1.0,
+            });
+            cam.computed.clip_from_view = projection.get_clip_from_view();
+            let cam_entity = app
+                .world_mut()
+                .query_filtered::<Entity, With<FlyCamera>>()
+                .single(app.world())
+                .unwrap();
+            app.world_mut()
+                .entity_mut(cam_entity)
+                .insert((projection, GlobalTransform::IDENTITY));
+            app.world_mut().entity_mut(placeable).insert((
+                Transform::from_xyz(0.0, 0.0, -10.0),
+                GlobalTransform::from_xyz(0.0, 0.0, -10.0),
+            ));
+            app.world_mut().resource_mut::<SelectionState>().clear();
+            app.world_mut()
+                .resource_mut::<ButtonInput<MouseButton>>()
+                .press(select);
+            app.world_mut().write_message(MouseWheel {
+                unit: bevy::input::mouse::MouseScrollUnit::Line,
+                x: 0.0,
+                y: 1.0,
+                window: Entity::PLACEHOLDER,
+            });
+        }
+        let speed_before_grab = app
+            .world()
+            .resource::<spatial_viewer_ui::NavigationSettings>()
+            .base_speed;
+        app.update();
+        let same_frame_z = app
+            .world()
+            .get::<Transform>(placeable)
+            .unwrap()
+            .translation
+            .z;
+        let expected_same_frame = -10.0 * DRAG_DISTANCE_SCROLL_FACTOR;
+        assert!(
+            (same_frame_z - expected_same_frame).abs() < 1e-4,
+            "same-frame grab + wheel must adjust distance immediately: got z={same_frame_z}, expected {expected_same_frame}"
+        );
+        assert_eq!(
+            app.world()
+                .resource::<spatial_viewer_ui::NavigationSettings>()
+                .base_speed,
+            speed_before_grab,
+            "same-frame grab + wheel must not alter fly speed"
+        );
+
+        // Same-frame empty-space press + wheel must NOT discard the wheel tick:
+        // fly speed still updates.
+        {
+            let mut buttons = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
+            buttons.release(select);
+            buttons.clear_just_released(select);
+        }
+        app.update();
+        {
+            let world = app.world_mut();
+            world
+                .query_filtered::<&mut Window, With<PrimaryWindow>>()
+                .single_mut(world)
+                .unwrap()
+                .set_cursor_position(Some(Vec2::new(50.0, 50.0)));
+            world.resource_mut::<SelectionState>().clear();
+            world
+                .resource_mut::<ButtonInput<MouseButton>>()
+                .press(select);
+            world.write_message(MouseWheel {
+                unit: bevy::input::mouse::MouseScrollUnit::Line,
+                x: 0.0,
+                y: 2.0,
+                window: Entity::PLACEHOLDER,
+            });
+        }
+        app.update();
+        let speed_after_empty = app
+            .world()
+            .resource::<spatial_viewer_ui::NavigationSettings>()
+            .base_speed;
+        assert!(
+            speed_after_empty > speed_before_grab,
+            "same-frame empty-space press + wheel must still update fly speed"
+        );
+
+        // Same-frame translate-gizmo press + wheel must also preserve fly-speed wheel ticks.
+        {
+            let mut buttons = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
+            buttons.release(select);
+            buttons.clear_just_released(select);
+        }
+        app.update();
+        {
+            let gizmo_root = app.world_mut().spawn_empty().id();
+            app.world_mut()
+                .resource_mut::<TranslateGizmo>()
+                .set_for_test(gizmo_root, Vec3::new(0.0, 0.0, -5.0), 2.0);
+            let arrow_screen = {
+                let world = app.world_mut();
+                let mut cam_q =
+                    world.query_filtered::<(&Camera, &GlobalTransform), With<FlyCamera>>();
+                let (cam, cam_pose) = cam_q.single(world).unwrap();
+                cam.world_to_viewport(cam_pose, Vec3::new(1.2, 0.0, -5.0))
+                    .expect("gizmo arrow on screen")
+            };
+            let world = app.world_mut();
+            world
+                .query_filtered::<&mut Window, With<PrimaryWindow>>()
+                .single_mut(world)
+                .unwrap()
+                .set_cursor_position(Some(arrow_screen));
+            world.resource_mut::<SelectionState>().clear();
+            world
+                .resource_mut::<SelectionState>()
+                .placeables
+                .insert(placeable);
+            world
+                .resource_mut::<ButtonInput<MouseButton>>()
+                .press(select);
+            world.write_message(MouseWheel {
+                unit: bevy::input::mouse::MouseScrollUnit::Line,
+                x: 0.0,
+                y: 2.0,
+                window: Entity::PLACEHOLDER,
+            });
+        }
+        app.update();
+        assert!(
+            matches!(
+                app.world().resource::<SelectionState>().press,
+                Some(PressState {
+                    kind: PressKind::GizmoAxis { .. },
+                    ..
+                })
+            ),
+            "expected translate-gizmo press"
+        );
+        assert!(
+            app.world()
+                .resource::<spatial_viewer_ui::NavigationSettings>()
+                .base_speed
+                > speed_after_empty,
+            "same-frame translate-gizmo press + wheel must still update fly speed"
+        );
     }
 
     #[test]

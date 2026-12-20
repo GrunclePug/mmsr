@@ -548,10 +548,9 @@ type BillboardEntitiesQuery<'w, 's> =
 type FlyCameraTransformQuery<'w, 's> =
     Query<'w, 's, (&'static mut Transform, &'static mut FlyCamera)>;
 #[derive(SystemParam)]
-struct FlyCameraInput<'w, 's> {
+struct FlyCameraInput<'w> {
     time: Res<'w, Time>,
     controls: ControlInput<'w>,
-    mouse_wheel: MessageReader<'w, 's, MouseWheel>,
 }
 
 type FlyCameraProjectionQuery<'w, 's> = Query<'w, 's, &'static mut Projection, With<FlyCamera>>;
@@ -1184,6 +1183,7 @@ fn main() -> Result<()> {
                         (
                             forget_vanished_placeables,
                             handle_selection_and_drag,
+                            apply_fly_speed_wheel,
                             select_everything_shown,
                         )
                             .chain(),
@@ -3030,12 +3030,11 @@ fn wheel_sets_fly_speed(typing: bool, dragging: bool, ui_capture: &UiInputCaptur
 
 #[allow(clippy::too_many_arguments)]
 fn fly_camera_controls(
-    mut input: FlyCameraInput,
+    input: FlyCameraInput,
     mut navigation_settings: ResMut<NavigationSettings>,
     right_drag: Res<RightDragCursorState>,
     pause_menu: Res<PauseMenuState>,
     ui_capture: Res<UiInputCapture>,
-    selection: Res<SelectionState>,
     mut axis_gizmo: ResMut<AxisGizmoState>,
     mut query: FlyCameraTransformQuery,
 ) {
@@ -3044,7 +3043,6 @@ fn fly_camera_controls(
     };
 
     if spatial_viewer_ui::pause_menu_captures_input(Some(&pause_menu), Some(&ui_capture)) {
-        input.mouse_wheel.clear();
         camera.velocity = Vec3::ZERO;
         return;
     }
@@ -3052,13 +3050,6 @@ fn fly_camera_controls(
     // Typed characters edit the focused control, so they may not move the
     // camera either.
     let panel_focused = input.controls.typing();
-    if !wheel_sets_fly_speed(panel_focused, selection.drag_active(), &ui_capture) {
-        input.mouse_wheel.clear();
-    } else {
-        for wheel in input.mouse_wheel.read() {
-            navigation_settings.apply_scroll_delta(wheel.y);
-        }
-    }
 
     // Camera look motion is classified by `manage_right_drag_cursor` so
     // live-scene look (everywhere except fullscreen modals) and `WorldRightClick`
@@ -3114,6 +3105,29 @@ fn fly_camera_controls(
         camera.velocity = Vec3::ZERO;
     }
     transform.translation += camera.velocity * input.time.delta_secs();
+}
+
+/// Applies mouse-wheel ticks to fly speed after `handle_selection_and_drag`
+/// has resolved whether this frame's press grabbed a world item, so same-frame
+/// item grabs adjust hold distance without altering fly speed while non-grab
+/// presses (empty space, gizmo) still preserve fly-speed wheel ticks.
+pub(crate) fn apply_fly_speed_wheel(
+    mut mouse_wheel: MessageReader<MouseWheel>,
+    controls: ControlInput,
+    mut navigation_settings: ResMut<NavigationSettings>,
+    pause_menu: Res<PauseMenuState>,
+    ui_capture: Res<UiInputCapture>,
+    selection: Res<SelectionState>,
+) {
+    if spatial_viewer_ui::pause_menu_captures_input(Some(&pause_menu), Some(&ui_capture))
+        || !wheel_sets_fly_speed(controls.typing(), selection.holds_item(), &ui_capture)
+    {
+        mouse_wheel.clear();
+        return;
+    }
+    for wheel in mouse_wheel.read() {
+        navigation_settings.apply_scroll_delta(wheel.y);
+    }
 }
 
 /// Hides the cursor and pins it to the center of the view while the right
@@ -4458,6 +4472,7 @@ mod tests {
         initialize(&mut world, billboard_menu::open_billboard_menu);
         initialize(&mut world, toggle_pause_menu);
         initialize(&mut world, fly_camera_controls);
+        initialize(&mut world, apply_fly_speed_wheel);
         initialize(&mut world, manage_right_drag_cursor);
         initialize(&mut world, teleport_on_arrow_keys);
         initialize(&mut world, fit_selection_to_view);

@@ -9,10 +9,11 @@ use spatial_viewer_ui::{
 };
 
 use crate::folders::BillboardHover;
-use crate::image_loading::{content_half_extents, MediaBillboard};
+use crate::image_loading::{billboard_rotation, content_half_extents, MediaBillboard};
 use crate::image_morph::ImageMorph;
 use crate::manual_spacing::{Placeable, SelectionState};
 use crate::{fly_camera_rotation, yaw_pitch_from_rotation, ExplorerScene, FlyCamera};
+use spatial_viewer_ui::BillboardFacingAxis;
 
 const FLIGHT_SECONDS: f32 = 0.35;
 /// Flying by hand ends a flight.
@@ -148,12 +149,8 @@ pub(crate) fn fit_selection_to_view(
     };
     // Each picture where it rests, square to the view, as it turns to face
     // the camera once it is centered in it.
-    let right = camera_transform.rotation * Vec3::X;
-    let up = camera_transform.rotation * Vec3::Y;
-    let picture = |center: Vec3, half: Vec2| {
-        [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
-            .map(|(x, y)| center + right * (x * half.x) + up * (y * half.y))
-    };
+    let picture =
+        |center: Vec3, half: Vec2| billboard_view_corners(center, camera_transform.rotation, half);
     let picture_corners: Vec<Vec3> = if everything {
         // Every picture the scene shows full size, loaded or not, as large
         // as its cube.
@@ -237,6 +234,64 @@ pub(crate) fn fit_selection_to_view(
     );
 }
 
+/// Four corners of a camera-aligned billboard centered at `center` with
+/// `half_extents` along the view's right and up axes.
+pub(crate) fn billboard_view_corners(
+    center: Vec3,
+    rotation: Quat,
+    half_extents: Vec2,
+) -> [Vec3; 4] {
+    let right = rotation * Vec3::X;
+    let up = rotation * Vec3::Y;
+    [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
+        .map(|(x, y)| center + right * (x * half_extents.x) + up * (y * half_extents.y))
+}
+
+/// Center and camera distance that frame `corners` in `perspective`, clamped
+/// away from the camera by `MIN_FIT_DISTANCE_CUBES * cube_size`.
+pub(crate) fn fit_view_distance(
+    corners: &[Vec3],
+    rotation: Quat,
+    perspective: &PerspectiveProjection,
+    cube_size: f32,
+) -> Option<(Vec3, f32)> {
+    let (center, distance) = fit_view(
+        corners,
+        rotation,
+        (perspective.fov * 0.5).tan(),
+        perspective.aspect_ratio,
+    )?;
+    Some((center, distance.max(MIN_FIT_DISTANCE_CUBES * cube_size)))
+}
+
+/// Pose in front of `camera` where a full-size billboard with `half_extents`
+/// fills the view at the same focused framing used by `FitSelection`, without
+/// moving the camera or changing selection.
+pub(crate) fn focused_billboard_pose(
+    camera: &Transform,
+    perspective: &PerspectiveProjection,
+    half_extents: Vec2,
+    facing: BillboardFacingAxis,
+    cube_size: f32,
+) -> Transform {
+    let to_camera = -*camera.forward();
+    let rotation = billboard_rotation(
+        to_camera,
+        camera.rotation.mul_vec3(Vec3::Z),
+        camera.rotation.mul_vec3(Vec3::Y),
+        facing,
+    );
+    let corners = billboard_view_corners(Vec3::ZERO, rotation, half_extents);
+    let distance = fit_view_distance(&corners, camera.rotation, perspective, cube_size)
+        .map_or(MIN_FIT_DISTANCE_CUBES * cube_size, |(_, distance)| distance);
+    let position = camera.translation + camera.forward() * distance;
+    Transform {
+        translation: position,
+        rotation,
+        scale: Vec3::ONE,
+    }
+}
+
 /// Starts a flight, without turning, to where `corners` fill the view.
 pub(crate) fn fly_to_fit(
     flight: &mut CameraFlight,
@@ -245,15 +300,11 @@ pub(crate) fn fly_to_fit(
     corners: &[Vec3],
     cube_size: f32,
 ) {
-    let Some((center, distance)) = fit_view(
-        corners,
-        camera_transform.rotation,
-        (perspective.fov * 0.5).tan(),
-        perspective.aspect_ratio,
-    ) else {
+    let Some((center, distance)) =
+        fit_view_distance(corners, camera_transform.rotation, perspective, cube_size)
+    else {
         return;
     };
-    let distance = distance.max(MIN_FIT_DISTANCE_CUBES * cube_size);
     flight.flight = Some(Flight {
         from: camera_transform.translation,
         to: center - camera_transform.forward() * distance,
@@ -524,5 +575,86 @@ mod tests {
             Transform::IDENTITY,
             "an active camera flight must not advance behind a fullscreen modal like 2D Discover"
         );
+    }
+
+    #[test]
+    fn focused_billboard_pose_matches_fit_view_distance_in_front_of_rotated_camera() {
+        let camera = Transform::from_xyz(3.0, -2.0, 7.0).with_rotation(Quat::from_euler(
+            EulerRot::YXZ,
+            0.85,
+            -0.35,
+            0.0,
+        ));
+        let perspective = PerspectiveProjection {
+            fov: 45.0_f32.to_radians(),
+            aspect_ratio: 16.0 / 9.0,
+            ..default()
+        };
+        let cube_size = 4.68;
+        for half in [
+            Vec2::splat(cube_size * 0.5),
+            Vec2::new(cube_size * 0.5, cube_size * 0.5 * 9.0 / 16.0),
+            Vec2::new(cube_size * 0.5 * 9.0 / 16.0, cube_size * 0.5),
+        ] {
+            let pose = focused_billboard_pose(
+                &camera,
+                &perspective,
+                half,
+                BillboardFacingAxis::All,
+                cube_size,
+            );
+            assert_eq!(pose.scale, Vec3::ONE);
+            let offset = pose.translation - camera.translation;
+            let expected_dir = *camera.forward();
+            assert!(
+                offset.normalize().dot(expected_dir) > 0.9999,
+                "billboard must lie directly along camera forward"
+            );
+            // Fitting the spawned billboard's corners from the camera must leave
+            // the camera right where it already is (exact inverse of FitSelection).
+            let corners = billboard_view_corners(pose.translation, camera.rotation, half);
+            let mut flight = CameraFlight::default();
+            fly_to_fit(&mut flight, &camera, &perspective, &corners, cube_size);
+            let dest = flight.destination().expect("flight destination");
+            assert!(
+                dest.distance(camera.translation) < 1e-3,
+                "focused pose {pose:?} did not match fly_to_fit destination {dest:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn focused_billboard_pose_fits_rendered_corners_for_axis_locked_facing() {
+        let camera = Transform::from_xyz(0.0, 0.0, 10.0);
+        let perspective = PerspectiveProjection {
+            fov: 45.0_f32.to_radians(),
+            aspect_ratio: 16.0 / 9.0,
+            ..default()
+        };
+        let cube_size = 4.68;
+        // 4:1 panoramic image: with X-axis facing, local +Y becomes +X so the
+        // rendered card stands tall relative to a level camera; every projected
+        // corner must still stay within [-1, 1] NDC.
+        let half_extents = Vec2::new(cube_size * 0.5, cube_size * 0.125);
+        let pose = focused_billboard_pose(
+            &camera,
+            &perspective,
+            half_extents,
+            BillboardFacingAxis::X,
+            cube_size,
+        );
+        let tan_y = (perspective.fov * 0.5).tan();
+        let tan_x = tan_y * perspective.aspect_ratio;
+        for corner in billboard_view_corners(pose.translation, pose.rotation, half_extents) {
+            let local = camera.rotation.inverse() * (corner - camera.translation);
+            let depth = -local.z;
+            assert!(depth > 0.0);
+            let ndc_x = local.x / (depth * tan_x);
+            let ndc_y = local.y / (depth * tan_y);
+            assert!(
+                ndc_x.abs() <= 1.0 + 1e-3 && ndc_y.abs() <= 1.0 + 1e-3,
+                "rendered corner {corner:?} projected outside viewport: ({ndc_x}, {ndc_y})"
+            );
+        }
     }
 }

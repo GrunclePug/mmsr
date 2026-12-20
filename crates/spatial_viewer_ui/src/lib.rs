@@ -1,8 +1,8 @@
 mod animations_panel;
 mod choice_control;
 pub use choice_control::{
-    choice_form, ChoiceForm, ComboChoices, ComboList, ComboOwner, ComboScrim, ComboTip,
-    ComboboxPlugin, DiscoverComboState, FieldForm, FieldPart, MenuCombobox,
+    choice_form, combo_bounds, ChoiceForm, ComboChoices, ComboList, ComboOwner, ComboScrim,
+    ComboTip, ComboboxPlugin, DiscoverComboState, FieldForm, FieldPart, MenuCombobox,
 };
 mod context_menu;
 mod control_panel;

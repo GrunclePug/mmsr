@@ -1410,12 +1410,14 @@ impl ReviewUiState {
     }
 
     pub fn select_all_visible(&mut self, semantic_target: bool, floors: ShortSideFloors) {
+        self.last_tile_click = None;
         for idx in self.visible_indices(semantic_target, floors) {
             self.selected.insert(self.items[idx].digest.clone());
         }
     }
 
     pub fn clear_selection(&mut self) {
+        self.last_tile_click = None;
         self.selected.clear();
     }
 
@@ -1898,11 +1900,6 @@ pub struct DiscoverUiPointer {
 /// Commands that spawn, place, or retire Discover images in the 3D world.
 #[derive(Clone, Debug, PartialEq)]
 pub enum DiscoverWorldCommand {
-    Expand {
-        digest: String,
-        tile_rect: Rect,
-        bucket: u32,
-    },
     Minimize {
         digest: String,
         tile_rect: Rect,

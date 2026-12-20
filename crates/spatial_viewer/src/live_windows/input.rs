@@ -36,7 +36,7 @@ use super::menu::{window_menu_model, LiveWindowMenuCommand, LiveWindowMenuTarget
 use super::scan_codes::{key_code, scan_code};
 use super::{LiveScreen, LiveWindow, LiveWindowBar, LiveWindowContent};
 use crate::billboard_menu::WorldRightClick;
-use crate::discover_world::{DiscoverGalleryBar, DiscoverGallerySurface};
+use crate::discover_world::{DiscoverCardSurface, DiscoverGalleryBar, DiscoverGallerySurface};
 use crate::image_loading::MediaBillboard;
 use crate::manual_spacing::{nearest_billboard_hit, SelectionState};
 use crate::video_controls::ray_rect_hit;
@@ -285,7 +285,11 @@ type DiscoverPartQuery<'w, 's> = Query<
     'w,
     's,
     (&'static GlobalTransform, &'static InheritedVisibility),
-    Or<(With<DiscoverGallerySurface>, With<DiscoverGalleryBar>)>,
+    Or<(
+        With<DiscoverGallerySurface>,
+        With<DiscoverGalleryBar>,
+        With<DiscoverCardSurface>,
+    )>,
 >;
 
 /// Finds the window part under the pointer, before anything in the world

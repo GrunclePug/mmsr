@@ -564,6 +564,7 @@ fn handle_shell_input(
         panel.was_open = false;
         panel.target_tab_latched_during_open = false;
         panel.review.preview_digest = None;
+        panel.review.last_tile_click = None;
         panel.preview_source_focused = false;
         panel.target.drag = None;
         if tile_menu.is_open() {
@@ -681,6 +682,7 @@ fn switch_workspace(panel: &mut Panel, next: DiscoveryWorkspace, combo: &mut Men
     panel.workspace = next;
     if next != DiscoveryWorkspace::Review {
         panel.review.preview_digest = None;
+        panel.review.last_tile_click = None;
         panel.preview_source_focused = false;
     } else if panel.review.items.is_empty() && !panel.review.page_in_flight {
         panel.request_review_reload(true);
@@ -885,7 +887,9 @@ pub fn apply_discover_pointer(
             Interaction::Hovered
         };
         if let Ok((_, _, _, _, _, _, Some(mut interaction), _)) = nodes.get_mut(hit.entity) {
-            if *interaction != next {
+            // Re-mark `Pressed` on every fresh click edge so fast consecutive-frame
+            // double-clicks always trigger `Changed<Interaction>`.
+            if *interaction != next || (mouse_clicked && next == Interaction::Pressed) {
                 *interaction = next;
             }
         }

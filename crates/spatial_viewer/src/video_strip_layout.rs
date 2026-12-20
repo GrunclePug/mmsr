@@ -262,23 +262,35 @@ fn strip_in_area(area: Rect) -> ScreenStrip {
     }
 }
 
-/// Clips a convex polygon to the half-space at least `min_depth` in front
-/// of `eye` along `forward` (Sutherland–Hodgman against one plane).
-fn clip_polygon_to_depth(polygon: &[Vec3], eye: Vec3, forward: Vec3, min_depth: f32) -> Vec<Vec3> {
-    let depth = |point: Vec3| (point - eye).dot(forward) - min_depth;
+/// Clips a convex 3D polygon to the half-space `(p - origin).dot(normal) >= 0`
+/// (Sutherland–Hodgman against one plane).
+pub(crate) fn clip_polygon_plane(polygon: &[Vec3], origin: Vec3, normal: Vec3) -> Vec<Vec3> {
+    if polygon.is_empty() {
+        return Vec::new();
+    }
     let mut clipped = Vec::with_capacity(polygon.len() + 1);
     for (index, &current) in polygon.iter().enumerate() {
         let next = polygon[(index + 1) % polygon.len()];
-        let (current_depth, next_depth) = (depth(current), depth(next));
+        let current_depth = (current - origin).dot(normal);
+        let next_depth = (next - origin).dot(normal);
         if current_depth >= 0.0 {
             clipped.push(current);
         }
         if (current_depth >= 0.0) != (next_depth >= 0.0) {
-            let crossing = current_depth / (current_depth - next_depth);
-            clipped.push(current.lerp(next, crossing));
+            let denom = current_depth - next_depth;
+            if denom.abs() > 1e-12 {
+                let crossing = (current_depth / denom).clamp(0.0, 1.0);
+                clipped.push(current.lerp(next, crossing));
+            }
         }
     }
     clipped
+}
+
+/// Clips a convex polygon to the half-space at least `min_depth` in front
+/// of `eye` along `forward` (Sutherland–Hodgman against one plane).
+fn clip_polygon_to_depth(polygon: &[Vec3], eye: Vec3, forward: Vec3, min_depth: f32) -> Vec<Vec3> {
+    clip_polygon_plane(polygon, eye + forward * min_depth, forward)
 }
 
 /// Which way a slider runs. Its parts are quads scaled, never rotated, so a

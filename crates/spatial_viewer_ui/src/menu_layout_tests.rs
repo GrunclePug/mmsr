@@ -4533,7 +4533,7 @@ mod discover_layout_tests {
         use crate::hud_style::HudIcon;
         let mut app = rv_review(UVec2::new(1440, 900), 8);
         set_discover_in_world(&mut app, true);
-        let icon_for_digest = |app: &mut App, digest: &str| -> Entity {
+        let controls_for_digest = |app: &mut App, digest: &str| -> (Entity, Entity) {
             let world = app.world_mut();
             let mut slots = world.query::<&ReviewTileSlot>();
             let slot = slots
@@ -4542,16 +4542,30 @@ mod discover_layout_tests {
                 .map(|slot| (slot.row, slot.col))
                 .unwrap();
             let mut icons = world.query::<(Entity, &ReviewTilePreviewIcon)>();
-            icons
+            let icon = icons
                 .iter(world)
                 .find(|(_, icon)| icon.0 == slot.0 && icon.1 == slot.1)
                 .map(|(entity, _)| entity)
-                .unwrap()
+                .unwrap();
+            let mut buttons = world.query::<(
+                Entity,
+                &crate::discovery_panel::review::ReviewTilePreviewButton,
+            )>();
+            let button = buttons
+                .iter(world)
+                .find(|(_, button)| button.0 == slot.0 && button.1 == slot.1)
+                .map(|(entity, _)| entity)
+                .unwrap();
+            (icon, button)
         };
-        let icon = icon_for_digest(&mut app, "dig-000");
+        let (icon, button) = controls_for_digest(&mut app, "dig-000");
         assert_eq!(
             app.world().get::<ImageNode>(icon).unwrap().image,
             HudIcon::Expand.handle()
+        );
+        assert_eq!(
+            app.world().get::<HoverTip>(button).unwrap().0,
+            "Show in world"
         );
         app.world_mut()
             .resource_mut::<Panel>()
@@ -4563,12 +4577,22 @@ mod discover_layout_tests {
             HudIcon::Minimize.handle(),
             "a tile whose image is in the world shows the minimize icon"
         );
+        assert_eq!(
+            app.world().get::<HoverTip>(button).unwrap().0,
+            "Return to Discover",
+            "a tile whose image is in the world advertises returning to Discover"
+        );
         set_discover_in_world(&mut app, false);
-        let icon = icon_for_digest(&mut app, "dig-000");
+        let (icon, button) = controls_for_digest(&mut app, "dig-000");
         assert_eq!(
             app.world().get::<ImageNode>(icon).unwrap().image,
             HudIcon::Expand.handle(),
             "switching to 2D overlay mode restores the preview expand icon"
+        );
+        assert_eq!(
+            app.world().get::<HoverTip>(button).unwrap().0,
+            "Preview (I)",
+            "switching to 2D overlay mode advertises the 2D preview"
         );
         set_discover_in_world(&mut app, true);
         app.world_mut()
@@ -4576,11 +4600,15 @@ mod discover_layout_tests {
             .world_cards
             .remove("dig-000");
         settle(&mut app);
-        let icon = icon_for_digest(&mut app, "dig-000");
+        let (icon, button) = controls_for_digest(&mut app, "dig-000");
         assert_eq!(
             app.world().get::<ImageNode>(icon).unwrap().image,
             HudIcon::Expand.handle(),
             "removing the world card restores the expand icon"
+        );
+        assert_eq!(
+            app.world().get::<HoverTip>(button).unwrap().0,
+            "Show in world"
         );
     }
 
@@ -4639,20 +4667,25 @@ mod discover_layout_tests {
             let panel = app.world().resource::<Panel>();
             assert!(
                 panel.world_cards.contains("dig-000"),
-                "expand marks world card"
+                "pop-out button marks world card"
+            );
+            assert!(
+                panel.review.selected.is_empty(),
+                "pop-out button does not select the tile"
             );
             assert!(
                 matches!(
                     panel.world_commands.front(),
-                    Some(DiscoverWorldCommand::Expand { digest, bucket, tile_rect })
+                    Some(DiscoverWorldCommand::SpawnBillboard { digest, bucket, tile_rect })
                         if digest == "dig-000" && *bucket == 256 && tile_rect.width() > 1.0
                 ),
-                "expand queues a world card at its tile rect: {:?}",
+                "pop-out button queues SpawnBillboard in front of the player: {:?}",
                 panel.world_commands
             );
         }
 
-        // Double-click tile: queues SpawnBillboard in front, keeps the icon state.
+        // Double-click tile (including at a 380ms human interval): queues SpawnBillboard
+        // in front without net selection change, keeping the icon state.
         let mut app = rv_review(UVec2::new(1440, 900), 8);
         set_discover_in_world(&mut app, true);
         let tile_entity = {
@@ -4664,15 +4697,19 @@ mod discover_layout_tests {
                 .map(|(entity, _)| entity)
                 .unwrap()
         };
-        // Model two clicks at 60 Hz even when a parallel test delays an update.
+        // Two clicks ~380 ms apart (inside standard double-click window).
         app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
-            std::time::Duration::from_millis(16),
+            std::time::Duration::from_millis(95),
         ));
         rv_click(&mut app, tile_entity, 1);
         rv_click(&mut app, tile_entity, 1);
         {
             let panel = app.world().resource::<Panel>();
             assert!(panel.world_cards.contains("dig-000"));
+            assert!(
+                !panel.review.selected.contains("dig-000"),
+                "double-click toggles selection back so net selection is unchanged"
+            );
             assert!(
                 panel
                     .world_commands
@@ -4686,6 +4723,172 @@ mod discover_layout_tests {
                 "double-click spawns a billboard instead of the modal preview"
             );
         }
+
+        // In-world Discover pointer routing: double-click through `apply_discover_pointer`
+        // (even on consecutive frames at low FPS) reliably emits SpawnBillboard with no
+        // net change to Review selection.
+        let mut app = rv_review(UVec2::new(1440, 900), 8);
+        set_discover_in_world(&mut app, true);
+        let (camera, tile_center, win) = {
+            let world = app.world_mut();
+            let camera = world
+                .query_filtered::<Entity, With<Camera2d>>()
+                .single(world)
+                .unwrap();
+            let tile_entity = world
+                .query::<(Entity, &ReviewTileSlot)>()
+                .iter(world)
+                .find(|(_, slot)| slot.digest == "dig-000")
+                .map(|(entity, _)| entity)
+                .unwrap();
+            let tile_center = logical_rect(world, tile_entity).center();
+            let win = world
+                .query_filtered::<Entity, With<PrimaryWindow>>()
+                .single(world)
+                .unwrap();
+            (camera, tile_center, win)
+        };
+        {
+            let mut in_world = app.world_mut().resource_mut::<crate::DiscoverInWorld>();
+            in_world.enabled = true;
+            in_world.camera = Some(camera);
+            in_world.size = UVec2::new(1440, 900);
+        }
+        // Keep window cursor off-panel so only `DiscoverUiPointer.cursor` drives clicks.
+        set_primary_window_cursor(&mut app, Vec2::new(2.0, 2.0));
+        app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+            std::time::Duration::from_millis(80),
+        ));
+        app.world_mut()
+            .resource_mut::<crate::DiscoverUiPointer>()
+            .cursor = Some(tile_center);
+        app.update();
+        // Click 1 press + release.
+        app.world_mut().write_message(MouseButtonInput {
+            button: MouseButton::Left,
+            state: ButtonState::Pressed,
+            window: win,
+        });
+        app.update();
+        assert!(
+            app.world()
+                .resource::<Panel>()
+                .review
+                .selected
+                .contains("dig-000"),
+            "first in-world click selects the tile"
+        );
+        app.world_mut().write_message(MouseButtonInput {
+            button: MouseButton::Left,
+            state: ButtonState::Released,
+            window: win,
+        });
+        // Immediate click 2 press on the very next frame.
+        app.world_mut().write_message(MouseButtonInput {
+            button: MouseButton::Left,
+            state: ButtonState::Pressed,
+            window: win,
+        });
+        app.update();
+        {
+            let panel = app.world().resource::<Panel>();
+            assert!(
+                !panel.review.selected.contains("dig-000"),
+                "second in-world click restores tile selection"
+            );
+            assert!(
+                panel.world_cards.contains("dig-000"),
+                "in-world double-click marks card as popped out"
+            );
+            assert!(
+                panel.world_commands.iter().any(|command| matches!(
+                    command,
+                    DiscoverWorldCommand::SpawnBillboard { digest, .. } if digest == "dig-000"
+                )),
+                "in-world double-click queues SpawnBillboard: {:?}",
+                panel.world_commands
+            );
+        }
+
+        // Intervening Clear Selection or an empty-space click must invalidate a
+        // pending double-click so a second click on the same tile never pops it
+        // out accidentally.
+        {
+            let mut panel = app.world_mut().resource_mut::<Panel>();
+            panel.world_commands.clear();
+            panel.world_cards.clear();
+            panel.review.clear_selection();
+        }
+        // Release mouse, click tile once, clear selection, click tile again.
+        app.world_mut().write_message(MouseButtonInput {
+            button: MouseButton::Left,
+            state: ButtonState::Released,
+            window: win,
+        });
+        app.update();
+        app.world_mut().write_message(MouseButtonInput {
+            button: MouseButton::Left,
+            state: ButtonState::Pressed,
+            window: win,
+        });
+        app.update();
+        app.world_mut()
+            .resource_mut::<Panel>()
+            .review
+            .clear_selection();
+        app.world_mut().write_message(MouseButtonInput {
+            button: MouseButton::Left,
+            state: ButtonState::Released,
+            window: win,
+        });
+        app.update();
+        app.world_mut().write_message(MouseButtonInput {
+            button: MouseButton::Left,
+            state: ButtonState::Pressed,
+            window: win,
+        });
+        app.update();
+        assert!(
+            app.world().resource::<Panel>().world_commands.is_empty(),
+            "Clear Selection between two clicks must prevent double-click pop-out"
+        );
+
+        // Now move cursor to empty space (top-left corner), click once, then
+        // return to the tile and click again within the double-click window.
+        app.world_mut().write_message(MouseButtonInput {
+            button: MouseButton::Left,
+            state: ButtonState::Released,
+            window: win,
+        });
+        app.world_mut()
+            .resource_mut::<crate::DiscoverUiPointer>()
+            .cursor = Some(Vec2::new(5.0, 5.0));
+        app.update();
+        app.world_mut().write_message(MouseButtonInput {
+            button: MouseButton::Left,
+            state: ButtonState::Pressed,
+            window: win,
+        });
+        app.update();
+        app.world_mut().write_message(MouseButtonInput {
+            button: MouseButton::Left,
+            state: ButtonState::Released,
+            window: win,
+        });
+        app.world_mut()
+            .resource_mut::<crate::DiscoverUiPointer>()
+            .cursor = Some(tile_center);
+        app.update();
+        app.world_mut().write_message(MouseButtonInput {
+            button: MouseButton::Left,
+            state: ButtonState::Pressed,
+            window: win,
+        });
+        app.update();
+        assert!(
+            app.world().resource::<Panel>().world_commands.is_empty(),
+            "clicking empty space between two clicks on a tile must prevent double-click pop-out"
+        );
     }
 
     #[test]
