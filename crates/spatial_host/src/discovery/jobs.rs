@@ -462,7 +462,11 @@ impl Discovery {
                 || crawl.stopped().is_some(),
             )
             .map_err(skip)?;
-        image.ok_or_else(|| Resolved::Skipped(KNOWN.into()))
+        let image = image.ok_or_else(|| Resolved::Skipped(KNOWN.into()))?;
+        if let Some(reason) = below_short_side(entry, &image.item) {
+            return Err(Resolved::Skipped(reason));
+        }
+        Ok(image)
     }
     /// Stages a downloaded image, unless the run was cancelled meanwhile.
     fn deliver(&self, run: &Run, download: Download, counted: u64) {
@@ -569,6 +573,25 @@ impl Discovery {
         }
     }
 }
+/// The pool's minimum short side for `item`'s media type, when the item falls
+/// below it.
+fn below_short_side(entry: &SourceEntry, item: &ReviewItem) -> Option<String> {
+    let video = spatial_api::review_item_is_video(item);
+    let (key, default) = if video {
+        ("min_video_short_side", 480.0)
+    } else {
+        ("min_short_side", 1024.0)
+    };
+    let floor = entry
+        .config
+        .get(key)
+        .and_then(spatial_api::ControlValue::as_number)
+        .filter(|value| value.is_finite() && *value >= 0.0)
+        .unwrap_or(default);
+    (floor > 0.0 && f64::from(item.width.min(item.height)) < floor)
+        .then(|| format!("{} × {} below pool minimum", item.width, item.height))
+}
+
 fn prepare_catalog(crawl: &Crawl, info: CatalogInfo, limit: Duration) -> Result<CatalogHashes> {
     let catalog = info.fingerprints.compare(
         info.files,
@@ -605,6 +628,49 @@ fn discovery_catalog_comparison_is_bounded_before_crawl_deadline() {
     let job = crawl.snapshot(false);
     assert_eq!(job.message, "Partial catalog comparison");
     assert!(job.elapsed_ms < 1_000 && job.budget == CrawlBudget::default());
+}
+
+#[test]
+fn discovery_short_side_floor_follows_each_media_type() {
+    let item = |width: u32, height: u32, video: bool| ReviewItem {
+        digest: format!("{width}x{height}"),
+        source_url: "https://example.org/a".into(),
+        plugin_id: "test".into(),
+        width,
+        height,
+        format: if video { "mp4" } else { "jpg" }.into(),
+        bytes: 1,
+        staged_seq: 0,
+        score: None,
+        dhash: None,
+        perceptual_duplicate: false,
+        media_type: if video { "video" } else { "image" }.into(),
+    };
+    let entry = |config: &[(&str, f64)]| SourceEntry {
+        plugin_id: "test".into(),
+        entry_id: "pool".into(),
+        config: config
+            .iter()
+            .map(|(key, value)| ((*key).into(), spatial_api::ControlValue::Number(*value)))
+            .collect(),
+    };
+    let floors = entry(&[("min_short_side", 1000.), ("min_video_short_side", 480.)]);
+    assert_eq!(below_short_side(&floors, &item(1000, 1000, false)), None);
+    assert!(below_short_side(&floors, &item(1000, 800, false))
+        .is_some_and(|reason| reason.contains("below pool minimum")));
+    assert_eq!(below_short_side(&floors, &item(1280, 720, true)), None);
+    assert!(below_short_side(&floors, &item(640, 360, true))
+        .is_some_and(|reason| reason.contains("below pool minimum")));
+    // A missing video floor defaults to 480 px; a missing image floor to 1024.
+    let bare = entry(&[]);
+    assert!(below_short_side(&bare, &item(640, 360, true)).is_some());
+    assert_eq!(below_short_side(&bare, &item(1280, 720, true)), None);
+    assert_eq!(below_short_side(&bare, &item(1024, 1024, false)), None);
+    assert!(below_short_side(&bare, &item(1000, 1000, false)).is_some());
+    // Zero turns the floor off for that media type.
+    let off = entry(&[("min_short_side", 0.), ("min_video_short_side", 0.)]);
+    assert_eq!(below_short_side(&off, &item(1, 1, false)), None);
+    assert_eq!(below_short_side(&off, &item(1, 1, true)), None);
 }
 
 #[test]

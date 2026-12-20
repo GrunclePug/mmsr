@@ -404,8 +404,68 @@ pub struct ValidatePool {
     pub plugin_id: String,
     pub config: ControlValues,
 }
+/// Default image crawl floor when a pool has no stored minimum short side.
+pub const DEFAULT_MIN_SHORT_SIDE: u32 = 1024;
+/// Default video crawl floor when a pool has no stored minimum video short side.
+pub const DEFAULT_MIN_VIDEO_SHORT_SIDE: u32 = 480;
+/// Step used by the shared and Review minimum-short-side controls.
+pub const MIN_SHORT_SIDE_STEP: u32 = 128;
+/// Upper bound matching the crawler schema.
+pub const MIN_SHORT_SIDE_MAX: u32 = 16_384;
+
+/// The one shared short-side pair for every saved pool and Review: images and
+/// videos have their own floors, both written into every saved pool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShortSideFloors {
+    pub image: u32,
+    pub video: u32,
+}
+
+impl Default for ShortSideFloors {
+    fn default() -> Self {
+        Self {
+            image: DEFAULT_MIN_SHORT_SIDE,
+            video: DEFAULT_MIN_VIDEO_SHORT_SIDE,
+        }
+    }
+}
+
+impl ShortSideFloors {
+    /// The floor that applies to media of this type.
+    pub fn floor_for(&self, video: bool) -> u32 {
+        if video {
+            self.video
+        } else {
+            self.image
+        }
+    }
+
+    /// One stepper press on the image or video floor.
+    pub fn with_step(&self, video: bool, delta: i32) -> Self {
+        let mut next = *self;
+        let stepped = |current: u32| {
+            if delta < 0 {
+                current.saturating_sub(MIN_SHORT_SIDE_STEP)
+            } else {
+                current
+                    .saturating_add(MIN_SHORT_SIDE_STEP)
+                    .min(MIN_SHORT_SIDE_MAX)
+            }
+        };
+        if video {
+            next.video = stepped(self.video);
+        } else {
+            next.image = stepped(self.image);
+        }
+        next
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DiscoveryRun {
+    /// Override the pool defaults for this run, including read-only catalog sources.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short_sides: Option<ShortSideFloors>,
     pub session_id: String,
     pub pool_ids: Vec<String>,
     pub query: String,
@@ -493,6 +553,22 @@ pub struct ReviewItem {
     pub dhash: Option<u64>,
     #[serde(default)]
     pub perceptual_duplicate: bool,
+    /// `image` or `video`. Missing values are images from older review files.
+    #[serde(default = "default_media_type")]
+    pub media_type: String,
+}
+
+fn default_media_type() -> String {
+    "image".into()
+}
+
+/// True when a review item is a video rather than a still image.
+pub fn review_item_is_video(item: &ReviewItem) -> bool {
+    item.media_type == "video"
+        || matches!(
+            item.format.as_str(),
+            "mp4" | "webm" | "mkv" | "mov" | "m4v" | "avi"
+        )
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReviewPage {
@@ -588,7 +664,53 @@ impl std::fmt::Display for OriginalReadError {
 }
 impl std::error::Error for OriginalReadError {}
 
+/// Recognize containers supported by Discover. The host still verifies a
+/// playable video stream and decodes a poster before staging an original.
+pub fn discovery_video_format(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) {
+        let header = &bytes[..bytes.len().min(4096)];
+        return if header.windows(7).any(|s| s == b"\x42\x82\x84webm") {
+            Some("webm")
+        } else if header.windows(11).any(|s| s == b"\x42\x82\x88matroska") {
+            Some("mkv")
+        } else {
+            None
+        };
+    }
+    if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"AVI ") {
+        return Some("avi");
+    }
+    if bytes.get(4..8) != Some(b"ftyp") {
+        return None;
+    }
+    match bytes.get(8..12)? {
+        b"qt  " => Some("mov"),
+        b"M4V " => Some("m4v"),
+        b"isom" | b"mp41" | b"mp42" | b"avc1" | b"dash" | b"MSNV" => Some("mp4"),
+        brand if brand.starts_with(b"iso") && brand[3].is_ascii_digit() => Some("mp4"),
+        _ => None,
+    }
+}
+
+#[test]
+fn discovery_distinguishes_stills_and_video_containers() {
+    assert_eq!(discovery_video_format(b"0000ftypavif"), None);
+    assert_eq!(discovery_video_format(b"0000ftypheic"), None);
+    assert_eq!(discovery_video_format(b"0000ftypisom"), Some("mp4"));
+    assert_eq!(
+        discovery_video_format(b"\x1a\x45\xdf\xa3\x42\x82\x88matroska"),
+        Some("mkv")
+    );
+    assert_eq!(
+        discovery_video_format(b"\x1a\x45\xdf\xa3\x42\x82\x84webm"),
+        Some("webm")
+    );
+}
+
 pub fn sniff_image_extension(bytes: &[u8], content_type: Option<&str>) -> &'static str {
+    if let Some(format) = discovery_video_format(bytes) {
+        return format;
+    }
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         return "png";
     }

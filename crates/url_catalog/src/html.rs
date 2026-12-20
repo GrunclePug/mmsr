@@ -522,6 +522,8 @@ const MAX_ADDRESS_BYTES: usize = 8192;
 pub struct GalleryPage {
     /// The largest known version of every image, in page order without repeats.
     pub originals: Vec<Url>,
+    /// Direct video files linked from the page, in page order without repeats.
+    pub videos: Vec<Url>,
     /// The page that continues this one.
     pub next: Option<Url>,
 }
@@ -534,8 +536,10 @@ pub fn gallery_page(html: &str, page_url: &Url) -> GalleryPage {
     }
     let document = Html::parse_document(html);
     let base = document_base(&document, page_url);
+    let links = page_links(html, page_url);
     GalleryPage {
         originals: gallery_originals(&document, &base),
+        videos: links.videos,
         next: next_page(&document, &base, page_url),
     }
 }

@@ -731,6 +731,7 @@ fn dispatch_api_action(
             let session_id = sid.to_owned();
             thread::spawn(move || {
                 let result = client.discovery_preview(&DiscoveryRun {
+                    short_sides: None,
                     session_id: session_id.clone(),
                     pool_ids,
                     query,

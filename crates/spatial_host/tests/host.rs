@@ -4219,6 +4219,7 @@ label = "Map""#,
     }
     fn run(id: &str) -> DiscoveryRun {
         DiscoveryRun {
+            short_sides: None,
             session_id: id.into(),
             pool_ids: vec!["test".into()],
             query: "sea & sky".into(),
@@ -4300,6 +4301,35 @@ label = "Map""#,
             .write_to(&mut bytes, image::ImageFormat::Png)
             .unwrap();
         bytes.into_inner()
+    }
+    #[test]
+    fn discovery_run_applies_shared_floors_to_catalog_sources() {
+        let (scratch, h, id, _offers) = fixture();
+        let api = &h.api;
+        let http = Server::http("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/page", http.server_addr());
+        let catalog = crawlable_catalog(scratch.path(), api, &url);
+        let row = api.discovery_state(&catalog).unwrap().pools.remove(0);
+        assert!(row.from_catalog);
+        let request = serde_json::from_value(serde_json::json!({
+            "session_id": catalog, "pool_ids": [row.pool.entry.entry_id], "query": "",
+            "short_sides": {"image": 12, "video": 480}
+        }))
+        .unwrap();
+        let server = serve(
+            http,
+            [
+                ("/page", 200, gallery(11..13)),
+                ("/11.png", 200, test_png(11)),
+                ("/12.png", 200, test_png(12)),
+            ],
+        );
+        let task = start(api, &request, "shared-floors");
+        let done = job(api, &catalog, &task.task_id);
+        server.join().unwrap();
+        assert_eq!((done.staged, done.skipped, done.error), (1, 1, None));
+        api.cancel_catalog(&catalog).unwrap();
+        api.cancel_catalog(&id).unwrap();
     }
     #[test]
     fn discovery_two_pools_skip_404_then_advance_past_seen_urls() {
@@ -4829,6 +4859,7 @@ label = "Map""#,
                 score: None,
                 dhash: None,
                 perceptual_duplicate: false,
+                media_type: "image".into(),
             };
             fs::write(
                 pending.join(format!("{id}.json")),
@@ -5570,7 +5601,7 @@ label = "Map""#,
         assert_eq!(row.display_identity, url);
         assert_eq!(
             row.summary,
-            "follows \"next page\" links · short side ≥ 8 px"
+            "follows \"next page\" links · image ≥ 8 px · video ≥ 480 px"
         );
         assert!(row.uses_query && row.provider_available);
         // The same source in a catalog is described the same way.

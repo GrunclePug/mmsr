@@ -19,39 +19,56 @@ pub struct Crawler;
 fn schema(id: &str, alias: &str) -> SourceSchema {
     let mut schema = crate::source_schema(id, alias);
     schema.description =
-        "Image gallery. Use {query} for search terms and * for page numbers. Without *, the crawl follows \"next page\" links.".into();
+        "Crawl public pages anonymously for images and direct video files. Use {query} for search terms and * for page numbers. Without *, the crawl follows \"next page\" links.".into();
     schema.uses_browser_cookies = false;
     schema
         .widgets
         .retain(|w| matches!(w.id(), "url" | "page_start" | "page_end" | "page_step"));
-    schema.numeric_presets.clear();
-    for (id, label, value, maximum, step) in [
-        (
-            "min_short_side",
-            "Minimum short side (px)",
-            1024.,
-            16384.,
-            128.,
-        ),
-        ("min_megapixels", "Minimum megapixels", 1.5, 50., 0.25),
-    ] {
-        schema.widgets.push(ControlWidget::Slider {
-            id: id.into(),
-            label: label.into(),
-            value,
-            minimum: 0.,
-            maximum,
-            step,
-            detail: None,
+    schema.widgets.insert(
+        1,
+        ControlWidget::Select {
+            id: "crawler".into(),
+            label: "Crawler".into(),
+            detail: Some("Choose which media to collect from public pages".into()),
+            value: "auto".into(),
+            options: [
+                ("auto", "Images and videos"),
+                ("images", "Images only"),
+                ("videos", "Videos only"),
+            ]
+            .into_iter()
+            .map(|(value, label)| ControlOption {
+                value: value.into(),
+                label: label.into(),
+                detail: None,
+            })
+            .collect(),
             disabled: false,
             submits: false,
-            editable: true,
-            unit: None,
+            searchable: false,
+            compact: false,
+            placeholder: None,
             submit_action: None,
-            meter_style: None,
             persist: Default::default(),
-        });
-    }
+        },
+    );
+    schema.numeric_presets.clear();
+    schema.widgets.push(ControlWidget::Slider {
+        id: "min_megapixels".into(),
+        label: "Minimum image megapixels".into(),
+        value: 1.5,
+        minimum: 0.,
+        maximum: 50.,
+        step: 0.25,
+        detail: None,
+        disabled: false,
+        submits: false,
+        editable: true,
+        unit: None,
+        submit_action: None,
+        meter_style: None,
+        persist: Default::default(),
+    });
     schema
 }
 fn check_raw(raw: &str) -> Result<()> {
@@ -175,12 +192,23 @@ fn summarize(config: &ControlValues) -> Result<String> {
     } else {
         "follows \"next page\" links".into()
     }];
+    let mode = crawler_mode(config)?;
+    if mode == "images" {
+        parts.push("images only".into());
+    }
+    if mode == "videos" {
+        parts.push("videos only".into());
+    }
     let short_side = num(config, "min_short_side", 1024.)?;
-    if short_side > 0. {
-        parts.push(format!("short side ≥ {short_side} px"));
+    if mode != "videos" && short_side > 0. {
+        parts.push(format!("image ≥ {short_side} px"));
+    }
+    let video_side = num(config, "min_video_short_side", 480.)?;
+    if mode != "images" && video_side > 0. {
+        parts.push(format!("video ≥ {video_side} px"));
     }
     let megapixels = num(config, "min_megapixels", 1.5)?;
-    if megapixels > 0. {
+    if mode != "videos" && megapixels > 0. {
         parts.push(format!("≥ {megapixels} MP"));
     }
     Ok(parts.join(" · "))
@@ -188,7 +216,11 @@ fn summarize(config: &ControlValues) -> Result<String> {
 pub fn validate(mut config: ControlValues) -> CrawlerValidateResult {
     let display_identity = url_template(&config).unwrap_or_default();
     let summary = (|| {
-        for (key, default) in [("min_short_side", 1024.), ("min_megapixels", 1.5)] {
+        for (key, default) in [
+            ("min_short_side", 1024.),
+            ("min_video_short_side", 480.),
+            ("min_megapixels", 1.5),
+        ] {
             let value = num(&config, key, default)?;
             config.insert(key.into(), ControlValue::Number(value));
         }
@@ -214,58 +246,87 @@ pub fn validate(mut config: ControlValues) -> CrawlerValidateResult {
 fn read_page(
     cursor: &Cursor,
     url: &Url,
-    expanded: &[String],
-    numbered: bool,
+    numbered_pages: Option<usize>,
+    mode: &str,
     budget: CrawlBudget,
     usage: &mut CrawlUsage,
     cancel: &CancelToken,
 ) -> Result<Page> {
-    let is_image = matches!(
-        url.path()
-            .rsplit('.')
-            .next()
-            .unwrap_or_default()
-            .to_ascii_lowercase()
-            .as_str(),
-        "jpg" | "jpeg" | "png" | "webp"
-    );
-    let (answered, gallery) = if is_image {
-        (url.clone(), only_image(url))
+    let (answered, gallery) = if is_direct_image_url(url) || is_direct_video_url(url) {
+        (url.clone(), only_media(url))
     } else {
         let deadline = deadline(budget);
         let (answered, bytes) = download(url.clone(), budget, MAX_PAGE_BYTES, usage, cancel)?;
-        if !numbered && cursor.has_visited(&answered) {
+        if numbered_pages.is_none() && cursor.has_visited(&answered) {
             // A site that sends visitors past its end back to an earlier page.
             return Ok(Page::default());
         }
-        let gallery = if imagesize::blob_size(&bytes).is_ok() {
-            only_image(&answered)
-        } else {
-            let page_url = answered.clone();
-            abandonable(&PARSERS, cancel, deadline, move || {
-                url_catalog::gallery_page(&String::from_utf8_lossy(&bytes), &page_url)
-            })?
-        };
+        let gallery =
+            if imagesize::blob_size(&bytes).is_ok() || discovery_video_format(&bytes).is_some() {
+                only_media(&answered)
+            } else {
+                let page_url = answered.clone();
+                abandonable(&PARSERS, cancel, deadline, move || {
+                    url_catalog::gallery_page(&String::from_utf8_lossy(&bytes), &page_url)
+                })?
+            };
         (answered, gallery)
     };
     Ok(Page {
         originals: gallery
             .originals
             .into_iter()
+            .chain(gallery.videos.into_iter().filter(is_direct_video_url))
+            // Skip known mismatches before pagination spends the candidate budget.
+            // Extensionless links still need the byte check in fetch.
+            .filter(|url| match mode {
+                "videos" => !is_direct_image_url(url),
+                "images" => !is_direct_video_url(url),
+                _ => true,
+            })
             .filter(|url| check_url(url).is_ok())
             .map(String::from)
             .collect(),
-        next: if numbered {
-            cursor.numbered_successor(expanded.len())
+        next: if let Some(count) = numbered_pages {
+            cursor.numbered_successor(count)
         } else {
             cursor.followed_successor(url, &answered, gallery.next)
         },
     })
 }
-fn only_image(url: &Url) -> url_catalog::GalleryPage {
+fn only_media(url: &Url) -> url_catalog::GalleryPage {
     url_catalog::GalleryPage {
         originals: vec![url.clone()],
+        videos: Vec::new(),
         next: None,
+    }
+}
+fn extension(url: &Url) -> String {
+    url.path()
+        .rsplit('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+}
+fn is_direct_image_url(url: &Url) -> bool {
+    matches!(extension(url).as_str(), "jpg" | "jpeg" | "png" | "webp")
+}
+fn is_direct_video_url(url: &Url) -> bool {
+    matches!(
+        extension(url).as_str(),
+        "mp4" | "webm" | "mkv" | "mov" | "m4v" | "avi"
+    )
+}
+fn crawler_mode(config: &ControlValues) -> Result<&'static str> {
+    match config.get("crawler") {
+        None => Ok("auto"),
+        Some(ControlValue::Text(mode)) => match mode.as_str() {
+            "auto" => Ok("auto"),
+            "videos" => Ok("videos"),
+            "images" => Ok("images"),
+            _ => anyhow::bail!("Unknown crawler mode"),
+        },
+        _ => anyhow::bail!("Expected a crawler mode"),
     }
 }
 pub fn enumerate(
@@ -304,8 +365,8 @@ pub fn enumerate(
         Arc::new(read_page(
             &cursor,
             &url,
-            &result.resolved_urls,
-            numbered,
+            numbered.then_some(result.resolved_urls.len()),
+            crawler_mode(&p.pool.config)?,
             p.budget,
             &mut result.usage,
             cancel,
@@ -377,16 +438,25 @@ pub fn fetch(
             })
         }
     };
-    if !(bytes.starts_with(b"\xff\xd8\xff")
+    let video = discovery_video_format(&bytes).is_some();
+    let is_image = bytes.starts_with(b"\xff\xd8\xff")
         || bytes.starts_with(b"\x89PNG\r\n\x1a\n")
-        || bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP"))
-    {
+        || (bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP"));
+    if !video && !is_image {
         return Ok(CrawlerFetchResult::Skipped {
-            reason: "Unsupported image format".into(),
+            reason: "Unsupported media format".into(),
             usage,
         });
     }
-    if original {
+    let mode = crawler_mode(&p.pool.config)?;
+    if (video && mode == "images") || (!video && mode == "videos") {
+        return Ok(CrawlerFetchResult::Skipped {
+            reason: "Media type excluded by crawler".into(),
+            usage,
+        });
+    }
+    // The host probes the original and checks the video floor before staging.
+    if original && !video {
         let Ok(size) = imagesize::blob_size(&bytes) else {
             return Ok(CrawlerFetchResult::Skipped {
                 reason: "Unreadable image header".into(),
@@ -486,12 +556,27 @@ mod discovery_tests {
         let form = schema("test", "test");
         assert!(form.widgets.len() <= 12);
         assert!(!form.uses_browser_cookies);
+        let crawler = form.widgets.iter().find(|w| w.id() == "crawler").unwrap();
+        assert_eq!(crawler.label(), "Crawler");
+        assert!(!form.description.contains("gallery-dl"));
+        assert!(matches!(crawler, ControlWidget::Select { options, .. } if options.len() == 3));
+        let mut bad = config("https://example.org/");
+        bad.insert("crawler".into(), ControlValue::Text("unknown".into()));
+        assert!(!validate(bad).valid);
+        assert!(!form.widgets.iter().any(|w| w.id() == "min_short_side"));
+        assert!(!form
+            .widgets
+            .iter()
+            .any(|w| w.id() == "min_video_short_side"));
+        assert!(form.widgets.iter().any(|w| w.id() == "min_megapixels"));
+        assert!(form.visible_when.contains_key("page_start"));
         let mut input = config("https://example.org/*?q={query}");
         input.insert("page_end".into(), ControlValue::Number(5.));
         input.insert("page_step".into(), ControlValue::Number(2.));
         let v = validate(input);
         assert!(v.valid && v.uses_query);
         assert_eq!(v.normalized["min_short_side"].as_number(), Some(1024.));
+        assert_eq!(v.normalized["min_video_short_side"].as_number(), Some(480.));
         assert_eq!(v.normalized["min_megapixels"].as_number(), Some(1.5));
         assert!(expand(&v.normalized, " ").is_err());
         assert_eq!(
@@ -830,6 +915,98 @@ mod discovery_tests {
         assert_eq!(paths(&replies), ["/1.png", "/2.png", "/3.png"]);
         assert!(replies.iter().all(|reply| reply.pages_total == Some(3)));
     }
+    fn mp4_bytes(width: u32, height: u32) -> Option<Vec<u8>> {
+        let dir = tempfile::tempdir().ok()?;
+        let path = dir.path().join("clip.mp4");
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("color=c=red:s={width}x{height}"),
+                "-frames:v",
+                "1",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(&path)
+            .status()
+            .ok()?;
+        if !status.success() {
+            return None;
+        }
+        std::fs::read(&path).ok()
+    }
+    #[test]
+    fn discovery_filters_known_media_before_spending_candidates() {
+        let site = Site::new(|_| {
+            ok("<img src='/one.jpg'><img src='/two.jpg'><video src='/clip.mp4'></video>")
+        });
+        let mut pool = config(&site.url("/mixed"));
+        pool.insert("crawler".into(), ControlValue::Text("videos".into()));
+        let replies = crawl(&pool, 1);
+        assert_eq!(paths(&replies), ["/clip.mp4"]);
+        assert_eq!(replies.len(), 1);
+        pool.insert("crawler".into(), ControlValue::Text("images".into()));
+        assert_eq!(paths(&crawl(&pool, 1)), ["/one.jpg", "/two.jpg"]);
+    }
+    #[test]
+    fn discovery_finds_direct_video_files_and_respects_the_crawler_mode() {
+        let Some(clip) = mp4_bytes(64, 64) else {
+            return;
+        };
+        let served = clip.clone();
+        let site = Site::new(move |path| match path {
+            "/g" => ok("<video src='/clip.mp4'></video>"),
+            "/clip.mp4" => ok(served.clone()),
+            _ => panic!("unexpected {path}"),
+        });
+        let mut listed = config(&site.url("/g"));
+        listed.insert("min_video_short_side".into(), ControlValue::Number(32.));
+        let replies = crawl(&listed, 50);
+        assert_eq!(paths(&replies), ["/clip.mp4"]);
+        // A direct video URL is a candidate without downloading a page.
+        assert_eq!(
+            paths(&crawl(&config(&site.url("/clip.mp4")), 50)),
+            ["/clip.mp4"]
+        );
+
+        let scratch = tempfile::tempdir().unwrap();
+        let cancel = CancelToken::default();
+        let get = |mode: &str| {
+            std::fs::create_dir_all(scratch.path().join(DISCOVERY_TRANSFER).join("fetch-1"))
+                .unwrap();
+            let mut config = config(&site.url("/g"));
+            config.insert("crawler".into(), ControlValue::Text(mode.into()));
+            fetch(
+                scratch.path(),
+                CrawlerFetchParams {
+                    pool: pool(config),
+                    candidate: CrawlCandidate {
+                        url: site.url("/clip.mp4"),
+                        preview_url: None,
+                        provider_data: Default::default(),
+                    },
+                    transfer_id: "fetch-1".into(),
+                    variant: FetchVariant::Original,
+                    budget: Default::default(),
+                },
+                &cancel,
+            )
+            .unwrap()
+        };
+        let CrawlerFetchResult::Fetched { .. } = get("videos") else {
+            panic!("video crawler should transfer video for host verification")
+        };
+        let CrawlerFetchResult::Skipped { reason, .. } = get("images") else {
+            panic!("image crawler must skip a video")
+        };
+        assert!(reason.contains("excluded by crawler"), "{reason}");
+        assert_eq!(site.requests(), 3);
+    }
     #[test]
     fn discovery_preview_downloads_nothing() {
         let site = Site::new(|_| panic!("a preview must not download"));
@@ -1090,17 +1267,24 @@ mod discovery_tests {
         assert!(v.valid && v.uses_query);
         assert_eq!(v.display_identity, url);
         assert_eq!(v.normalized["url"].as_text(), url);
-        assert_eq!(v.summary, "pages 1–5 · short side ≥ 1024 px · ≥ 1.5 MP");
+        assert_eq!(
+            v.summary,
+            "pages 1–5 · image ≥ 1024 px · video ≥ 480 px · ≥ 1.5 MP"
+        );
 
         let v = describe("https://gallery.example/new", &[("page_end", 5.)]);
         assert!(v.valid && !v.uses_query);
         assert_eq!(v.display_identity, "https://gallery.example/new");
         assert_eq!(
             v.summary,
-            "follows \"next page\" links · short side ≥ 1024 px · ≥ 1.5 MP"
+            "follows \"next page\" links · image ≥ 1024 px · video ≥ 480 px · ≥ 1.5 MP"
         );
 
-        let off = [("min_short_side", 0.), ("min_megapixels", 0.)];
+        let off = [
+            ("min_short_side", 0.),
+            ("min_video_short_side", 0.),
+            ("min_megapixels", 0.),
+        ];
         for (range, expected) in [
             (vec![], "page 1"),
             (vec![("page_start", 2.), ("page_end", 3.)], "pages 2–3"),

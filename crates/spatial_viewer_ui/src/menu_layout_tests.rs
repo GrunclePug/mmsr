@@ -1239,6 +1239,7 @@ mod discover_layout_tests {
                 }),
                 dhash: Some(i as u64),
                 perceptual_duplicate: i == count.saturating_sub(1),
+                media_type: "image".into(),
             })
             .collect()
     }

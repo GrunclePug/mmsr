@@ -948,6 +948,7 @@ fn seed_fixtures(
             }),
             dhash: None,
             perceptual_duplicate: false,
+            media_type: "image".into(),
         });
     }
     panel.review.order = ReviewOrder::BestMatch;
@@ -956,6 +957,7 @@ fn seed_fixtures(
     for item in review_items.iter().take(3) {
         panel.review.selected.insert(item.digest.clone());
     }
+    panel.pools.latest_staged = review_items.iter().take(4).cloned().collect();
     panel.review.items = review_items;
     panel.pending = panel.review.items.len();
 }

@@ -490,7 +490,10 @@ fn animation_duration(path: &Path, mime: &str, cancelled: &impl Fn() -> bool) ->
     (milliseconds > 0).then_some(milliseconds as f64 / 1000.0)
 }
 
-fn av_metadata(path: &Path, cancelled: &impl Fn() -> bool) -> Option<BTreeMap<String, FacetValue>> {
+pub(crate) fn av_metadata(
+    path: &Path,
+    cancelled: &impl Fn() -> bool,
+) -> Option<BTreeMap<String, FacetValue>> {
     let entries = format!(
         "stream=width,height:{}:format=duration",
         spatial_api::FFPROBE_DISPLAY_MATRIX_ENTRIES
@@ -553,7 +556,7 @@ fn av_metadata(path: &Path, cancelled: &impl Fn() -> bool) -> Option<BTreeMap<St
     Some(facets)
 }
 
-fn video_poster(
+pub(crate) fn video_poster(
     path: &Path,
     cache: &Path,
     cancelled: &impl Fn() -> bool,

@@ -195,7 +195,43 @@ fn dhash(image: &image::DynamicImage) -> u64 {
 }
 type Verified = (u32, u32, &'static str, Vec<u8>, u64);
 fn verify(bytes: &[u8], cancel: impl Fn() -> bool) -> Result<Verified> {
-    verify_image(bytes, cancel, true)
+    let Some(format) = spatial_api::discovery_video_format(bytes) else {
+        return verify_image(bytes, cancel, true);
+    };
+    use spatial_plugin_protocol::{FacetValue, RepresentationAccess};
+    ensure!(
+        bytes.len() as u64 <= MAX_ORIGINAL_BYTES,
+        "Original exceeds size limit"
+    );
+    ensure!(!cancel(), "Cancelled");
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join(format!("clip.{format}"));
+    fs::write(&path, bytes)?;
+    // Reuse the host's cancellable, time-bounded probe and first-stream poster.
+    let metadata = crate::core_builtin::av_metadata(&path, &cancel).context("Unreadable video")?;
+    let dimension = |name: &str| -> Result<u32> {
+        let Some(FacetValue::Int(value)) = metadata.get(name) else {
+            anyhow::bail!("Missing {name}")
+        };
+        Ok(u32::try_from(*value)?)
+    };
+    let width = dimension("std.width")?;
+    let height = dimension("std.height")?;
+    let pixels = u64::from(width) * u64::from(height);
+    ensure!((1..=MAX_PIXELS).contains(&pixels), "Video exceeds 50 MP");
+    ensure!(!cancel(), "Cancelled");
+    let poster = crate::core_builtin::video_poster(&path, dir.path(), &cancel)
+        .context("Video poster failed")?;
+    let RepresentationAccess::FilePath { path } = poster.access else {
+        anyhow::bail!("Missing poster file")
+    };
+    let thumb = fs::read(path)?;
+    ensure!(
+        thumb.len() as u64 <= MAX_PREVIEW_BYTES,
+        "Thumbnail too large"
+    );
+    let decoded = image::load_from_memory(&thumb)?;
+    Ok((width, height, format, thumb, dhash(&decoded)))
 }
 pub(super) fn verify_image(
     bytes: &[u8],
@@ -560,7 +596,18 @@ impl ReviewIndex {
                     let item: ReviewItem = load(&path)?;
                     ensure!(
                         item.digest == id
-                            && matches!(item.format.as_str(), "jpg" | "png" | "webp")
+                            && matches!(
+                                item.format.as_str(),
+                                "jpg"
+                                    | "png"
+                                    | "webp"
+                                    | "mp4"
+                                    | "webm"
+                                    | "mkv"
+                                    | "mov"
+                                    | "m4v"
+                                    | "avi"
+                            )
                             && item.bytes <= MAX_ORIGINAL_BYTES,
                         "Invalid review metadata"
                     );
@@ -768,6 +815,11 @@ impl Discovery {
             score: None,
             dhash: Some(hash),
             perceptual_duplicate: false,
+            media_type: if matches!(format, "mp4" | "webm" | "mkv" | "mov" | "m4v" | "avi") {
+                "video".into()
+            } else {
+                "image".into()
+            },
         };
         let dir = self.root.join("pending");
         fs::create_dir_all(&dir)?;
@@ -839,7 +891,11 @@ impl Discovery {
         ensure!(valid_digest(id), "Invalid digest");
         let item: ReviewItem = load(&self.pending(id, "json"))?;
         ensure!(
-            item.digest == id && matches!(item.format.as_str(), "jpg" | "png" | "webp"),
+            item.digest == id
+                && matches!(
+                    item.format.as_str(),
+                    "jpg" | "png" | "webp" | "mp4" | "webm" | "mkv" | "mov" | "m4v" | "avi"
+                ),
             "Invalid review metadata"
         );
         Ok(item)
@@ -942,12 +998,8 @@ impl Discovery {
             return Err(decided().into());
         }
         let format = &index.pending[digest].format;
-        let mime = match format.as_str() {
-            "png" => "image/png",
-            "jpg" => "image/jpeg",
-            "webp" => "image/webp",
-            _ => "application/octet-stream",
-        };
+        let mime =
+            crate::core_builtin::mime_for_extension(format).unwrap_or("application/octet-stream");
         let file = approval::Directory::open(&self.root.join("pending"))
             .and_then(|dir| dir.file(&format!("{digest}.{format}"), false))
             .map_err(|error| {
@@ -1081,6 +1133,70 @@ pub(super) mod tests {
         huge[16..24].copy_from_slice(&[0, 0, 40, 0, 0, 0, 40, 0]);
         assert!(verify(&huge, || false).is_err());
     }
+    fn mp4_bytes(width: u32, height: u32) -> Option<Vec<u8>> {
+        let dir = tempfile::tempdir().ok()?;
+        let path = dir.path().join("clip.mp4");
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("color=c=red:s={width}x{height}"),
+                "-frames:v",
+                "1",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(&path)
+            .status()
+            .ok()?;
+        if !status.success() {
+            return None;
+        }
+        fs::read(&path).ok()
+    }
+    #[test]
+    fn discovery_stages_videos_with_a_poster_thumbnail() {
+        let Some(bytes) = mp4_bytes(64, 64) else {
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let service = service(tmp.path());
+        assert!(service
+            .stage(&bytes, "https://example.org/clip.mp4", "test", || false)
+            .unwrap());
+        let page = service
+            .review_index
+            .lock()
+            .unwrap()
+            .page("", 10, None, ReviewOrder::Newest);
+        assert_eq!(page.items.len(), 1);
+        let item = &page.items[0];
+        assert_eq!(
+            (
+                item.width,
+                item.height,
+                item.format.as_str(),
+                item.media_type.as_str()
+            ),
+            (64, 64, "mp4", "video")
+        );
+        let thumb = fs::read(service.root.join("thumbnails").join(&item.digest)).unwrap();
+        assert_eq!(image::guess_format(&thumb).unwrap(), ImageFormat::Jpeg);
+        let (_, _, mime) = service.open_original(&item.digest).unwrap();
+        assert_eq!(mime, "video/mp4");
+        assert_eq!(
+            spatial_api::sniff_image_extension(&bytes, Some(mime)),
+            "mp4"
+        );
+        let mut truncated = bytes;
+        truncated.truncate(truncated.len() / 2);
+        assert!(verify(&truncated, || false).is_err());
+    }
+
     #[test]
     fn discovery_static_container_boundaries() {
         let mut jpeg = encoded(ImageFormat::Jpeg);
@@ -1183,6 +1299,7 @@ pub(super) mod tests {
                 }),
                 dhash: None,
                 perceptual_duplicate: false,
+                media_type: "image".into(),
             });
         }
         let active = TargetRunRef::default();
@@ -1264,6 +1381,7 @@ pub(super) mod tests {
                 score: None,
                 dhash: None,
                 perceptual_duplicate: false,
+                media_type: "image".into(),
             };
             let path = root.join(kind).join(format!("{id}.json"));
             if kind == "pending" {

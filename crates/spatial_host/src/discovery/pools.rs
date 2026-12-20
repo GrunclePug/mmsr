@@ -175,6 +175,17 @@ impl Discovery {
             .filter(|r| selected.contains(&r.pool.entry.entry_id))
         {
             let mut entry = row.pool.entry;
+            if let Some(floors) = run.short_sides {
+                for (name, side) in [
+                    ("min_short_side", floors.image),
+                    ("min_video_short_side", floors.video),
+                ] {
+                    ensure!(side <= MIN_SHORT_SIDE_MAX, "Invalid minimum short side");
+                    entry
+                        .config
+                        .insert(name.into(), ControlValue::Number(side.into()));
+                }
+            }
             let mut preview = PoolPreview {
                 pool_id: entry.entry_id.clone(),
                 resolved_urls: vec![],
