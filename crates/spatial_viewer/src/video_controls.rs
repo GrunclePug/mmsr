@@ -1106,6 +1106,7 @@ pub(crate) fn sync_video_audio(
             seek_generation: clock.seek_generation,
             picture_ready: !clock.awaiting_picture(),
             gain: settings.output_gain(),
+            play_until_seconds: None,
             sound: if clock.path.is_empty()
                 && matches!(probes.get(&clock.settings_key), Some(MediaProbe::Failed))
             {

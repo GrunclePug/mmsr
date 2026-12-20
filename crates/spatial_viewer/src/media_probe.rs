@@ -23,7 +23,7 @@ use serde::Deserialize;
 use spatial_api::SpatialApiClient;
 
 use crate::background_work::{spawn_background, CompletedWork};
-use crate::media_decode::MediaLocation;
+use crate::media_decode::{MediaLocation, VideoStart};
 use crate::stream_relay::StreamRelay;
 
 /// Subtitle codecs libass can draw from their text. Image-based subtitles
@@ -314,15 +314,74 @@ fn probe_stream(
     Ok(info)
 }
 
-fn probe_media(location: &MediaLocation) -> Result<MediaInfo> {
-    let entries = format!(
-        "stream=index,codec_type,codec_name,width,height,avg_frame_rate,r_frame_rate\
+/// A local target must release the file picker even if ffprobe hangs.
+pub(crate) fn probe_video_target(path: &Path) -> Result<(MediaInfo, f32, VideoStart)> {
+    let mut command = Command::new("ffprobe");
+    let entries = probe_entries();
+    command
+        .args(["-v", "error", "-show_entries", &entries, "-of", "json"])
+        .args(MediaLocation::SingleVideo(path.to_owned(), VideoStart::default()).input_arguments());
+    let output = crate::ffmpeg_pipe::run_command_bounded(
+        command,
+        1024 * 1024,
+        std::time::Instant::now() + crate::media_decode::VIDEO_STILL_TIMEOUT,
+    )
+    .context("Could not probe the video with ffprobe")?;
+    anyhow::ensure!(output.status.success(), "ffprobe failed: {}", output.stderr);
+    let report: ProbeReport = serde_json::from_slice(&output.stdout)?;
+    let stream = report
+        .streams
+        .iter()
+        .find(|stream| stream.is_picture())
+        .context("No video track.")?;
+    let pixel_aspect = displayed_pixel_aspect(stream);
+    let micros = |value: &Option<String>| {
+        let seconds = value.as_ref()?.parse::<f64>().ok()?;
+        seconds
+            .is_finite()
+            .then(|| (seconds * 1_000_000.0).round() as i64)
+    };
+    let origin_us = micros(&report.format.start_time).unwrap_or(0);
+    let start = VideoStart {
+        origin_us,
+        picture_us: micros(&stream.start_time).unwrap_or(origin_us),
+    };
+    Ok((media_info_from_report(report), pixel_aspect, start))
+}
+
+fn displayed_pixel_aspect(stream: &ProbeStream) -> f32 {
+    let Some((width, height)) = stream
+        .sample_aspect_ratio
+        .as_deref()
+        .and_then(|ratio| ratio.split_once(':'))
+    else {
+        return 1.0;
+    };
+    let (Ok(width), Ok(height)) = (width.parse::<u32>(), height.parse::<u32>()) else {
+        return 1.0;
+    };
+    if width == 0 || height == 0 {
+        return 1.0;
+    }
+    // Rotate the pixel axes too, even for a square frame.
+    let rotation = spatial_api::display_matrix_rotation(&stream.side_data_list);
+    let (width, height) = spatial_api::displayed_video_dimensions(width, height, rotation);
+    width as f32 / height as f32
+}
+
+fn probe_entries() -> String {
+    format!(
+        "stream=index,codec_type,codec_name,width,height,start_time,sample_aspect_ratio,avg_frame_rate,r_frame_rate\
          :stream_tags=language,title\
          :stream_disposition=default,attached_pic\
          :{}\
          :format=duration,size,start_time",
         spatial_api::FFPROBE_DISPLAY_MATRIX_ENTRIES
-    );
+    )
+}
+
+fn probe_media(location: &MediaLocation) -> Result<MediaInfo> {
+    let entries = probe_entries();
     let output = Command::new("ffprobe")
         .args(["-v", "error", "-show_entries", &entries, "-of", "json"])
         .args(location.input_arguments())
@@ -348,7 +407,7 @@ fn media_info_from_report(report: ProbeReport) -> MediaInfo {
             "audio" => &mut audio_tracks,
             "subtitle" => &mut subtitle_tracks,
             // Cover art rides along as a one-frame video stream.
-            "video" if video.is_none() && stream.disposition.attached_pic == 0 => {
+            "video" if video.is_none() && stream.is_picture() => {
                 let frame_rate = stream
                     .avg_frame_rate
                     .as_deref()
@@ -387,7 +446,8 @@ fn media_info_from_report(report: ProbeReport) -> MediaInfo {
         duration_seconds: report
             .format
             .duration
-            .and_then(|duration| duration.parse().ok()),
+            .and_then(|duration| duration.parse::<f32>().ok())
+            .filter(|duration| duration.is_finite() && *duration > 0.0),
         size_bytes: report.format.size.and_then(|size| size.parse().ok()),
         start_seconds: report
             .format
@@ -451,6 +511,8 @@ struct ProbeStream {
     codec_name: String,
     width: Option<u32>,
     height: Option<u32>,
+    start_time: Option<String>,
+    sample_aspect_ratio: Option<String>,
     avg_frame_rate: Option<String>,
     r_frame_rate: Option<String>,
     #[serde(default)]
@@ -459,6 +521,12 @@ struct ProbeStream {
     disposition: ProbeDisposition,
     #[serde(default)]
     side_data_list: Vec<serde_json::Value>,
+}
+
+impl ProbeStream {
+    fn is_picture(&self) -> bool {
+        self.codec_type == "video" && self.disposition.attached_pic == 0
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -660,6 +728,18 @@ mod tests {
         assert_eq!(info.audio_tracks[1].label(), "Japanese");
         assert!(!info.subtitle_tracks[2].is_text_subtitle());
         assert!(info.subtitle_tracks[0].is_text_subtitle());
+    }
+
+    #[test]
+    fn square_video_frames_also_rotate_their_pixel_axes() {
+        let stream: ProbeStream = serde_json::from_str(
+            r#"{
+            "index": 0, "width": 720, "height": 720, "sample_aspect_ratio": "2:1",
+            "side_data_list": [{"rotation": 90}]
+        }"#,
+        )
+        .unwrap();
+        assert_eq!(displayed_pixel_aspect(&stream), 0.5);
     }
 
     #[test]

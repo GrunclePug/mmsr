@@ -7,8 +7,8 @@
 //! stream would occupy for its whole lifetime — reads fixed-size records off
 //! the pipe into a bounded channel. The bound is the read-ahead: once it
 //! fills, the thread blocks, ffmpeg blocks on the full pipe, and a paused
-//! stream costs no CPU. Dropping the receiver ends the stream: the thread's
-//! next send fails and it kills ffmpeg.
+//! stream costs no CPU. Dropping the player interrupts even a blocked read.
+//! Only the worker waits for the process to exit.
 //!
 //! One-shot decodes (such as video stills) run through
 //! [`run_command_bounded`], which enforces a wall-clock deadline, drains
@@ -21,6 +21,7 @@ use std::{
     fmt,
     io::{self, ErrorKind, Read},
     process::{Child, ChildStderr, Command, ExitStatus, Stdio},
+    sync::{Arc, Mutex, Weak},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -350,6 +351,38 @@ pub enum StreamItem<T> {
     End(StreamEnd),
 }
 
+/// Keep the process handle with the player. In particular the sound
+/// callback only needs the receiver and never has to stop a child.
+#[derive(Debug)]
+pub struct FfmpegStream<T> {
+    pub records: Receiver<StreamItem<T>>,
+    pub process: StreamProcess,
+}
+
+#[cfg(test)]
+impl<T> FfmpegStream<T> {
+    pub fn for_test(records: Receiver<StreamItem<T>>) -> Self {
+        Self {
+            records,
+            process: StreamProcess::default(),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct StreamProcess(Weak<Mutex<ChildGuard>>);
+
+impl Drop for StreamProcess {
+    fn drop(&mut self) {
+        if let Some(owner) = self.0.upgrade() {
+            let mut guard = owner.lock().unwrap_or_else(|err| err.into_inner());
+            if let Some(child) = guard.child.as_mut() {
+                terminate_child(child);
+            }
+        }
+    }
+}
+
 /// Starts `ffmpeg <arguments>` and a thread that splits its stdout into
 /// `record_bytes`-sized records, converts each with `into_record`, and sends
 /// them through a channel holding at most `read_ahead_records`. A trailing
@@ -360,62 +393,115 @@ pub fn spawn_ffmpeg_stream<T, F>(
     record_bytes: usize,
     read_ahead_records: usize,
     into_record: F,
-) -> Result<Receiver<StreamItem<T>>>
+) -> Result<FfmpegStream<T>>
 where
     T: Send + 'static,
     F: Fn(Vec<u8>) -> T + Send + 'static,
 {
-    let mut child = Command::new("ffmpeg")
+    spawn_ffmpeg_stream_with_stderr(
+        thread_name,
+        arguments,
+        record_bytes,
+        read_ahead_records,
+        move |bytes| Some(into_record(bytes)),
+        read_stderr,
+    )
+}
+
+/// Also consume a second output stream (for example, frame timestamps).
+/// Returning None aborts the stream when a record cannot be paired.
+pub(crate) fn spawn_ffmpeg_stream_with_stderr<T, F>(
+    thread_name: String,
+    arguments: Vec<OsString>,
+    record_bytes: usize,
+    read_ahead_records: usize,
+    into_record: F,
+    stderr_reader: impl FnOnce(ChildStderr) -> String + Send + 'static,
+) -> Result<FfmpegStream<T>>
+where
+    T: Send + 'static,
+    F: Fn(Vec<u8>) -> Option<T> + Send + 'static,
+{
+    let mut command = Command::new("ffmpeg");
+    command
         .args(["-hide_banner", "-loglevel", "error", "-nostdin"])
-        .args(arguments)
+        .args(arguments);
+    start_stream(
+        command,
+        thread_name,
+        record_bytes,
+        read_ahead_records,
+        into_record,
+        stderr_reader,
+    )
+}
+
+fn start_stream<T: Send + 'static>(
+    mut command: Command,
+    thread_name: String,
+    record_bytes: usize,
+    read_ahead_records: usize,
+    into_record: impl Fn(Vec<u8>) -> Option<T> + Send + 'static,
+    stderr_reader: impl FnOnce(ChildStderr) -> String + Send + 'static,
+) -> Result<FfmpegStream<T>> {
+    configure_process_group(&mut command);
+    let child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .context("failed to start ffmpeg from PATH")?;
+    let owner = Arc::new(Mutex::new(ChildGuard::new(child)));
+    let process = StreamProcess(Arc::downgrade(&owner));
     let (sender, receiver) = bounded(read_ahead_records.max(1));
     thread::Builder::new()
         .name(thread_name)
-        .spawn(move || pump_records(&mut child, &sender, record_bytes, into_record))
+        .spawn(move || pump_records(&owner, &sender, record_bytes, into_record, stderr_reader))
         .context("failed to start an ffmpeg reader thread")?;
-    Ok(receiver)
+    Ok(FfmpegStream {
+        records: receiver,
+        process,
+    })
 }
 
-fn pump_records<T, F>(
-    child: &mut Child,
+fn pump_records<T>(
+    owner: &Mutex<ChildGuard>,
     sender: &Sender<StreamItem<T>>,
     record_bytes: usize,
-    into_record: F,
-) where
-    F: Fn(Vec<u8>) -> T,
-{
-    let (Some(mut stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
-        // Both pipes were requested at spawn, so they are always present.
-        stop_child(child);
-        return;
+    into_record: impl Fn(Vec<u8>) -> Option<T>,
+    stderr_reader: impl FnOnce(ChildStderr) -> String + Send + 'static,
+) {
+    let (mut stdout, stderr) = {
+        let mut guard = owner.lock().unwrap_or_else(|err| err.into_inner());
+        let child = guard.child_mut();
+        (
+            child.stdout.take().expect("piped stdout"),
+            child.stderr.take().expect("piped stderr"),
+        )
     };
-    let stderr_reader = thread::spawn(move || read_stderr(stderr));
+    let stderr_reader = thread::spawn(move || stderr_reader(stderr));
     loop {
         let mut record = vec![0u8; record_bytes];
         match stdout.read_exact(&mut record) {
             Ok(()) => {}
             Err(error) if error.kind() == ErrorKind::UnexpectedEof => break,
             Err(error) => {
-                stop_child(child);
                 let _ = sender.send(StreamItem::End(StreamEnd::Failed(error.to_string())));
                 return;
             }
         }
-        if sender
-            .send(StreamItem::Record(into_record(record)))
-            .is_err()
-        {
+        let Some(record) = into_record(record) else {
+            let _ = sender.send(StreamItem::End(StreamEnd::Failed(
+                "Incomplete FFmpeg record".into(),
+            )));
+            return;
+        };
+        if sender.send(StreamItem::Record(record)).is_err() {
             // Nobody listens any more.
-            stop_child(child);
             return;
         }
     }
-    let end = stream_end(child, stderr_reader);
+    let end = stream_end(owner, stderr_reader);
     let _ = sender.send(StreamItem::End(end));
 }
 
@@ -428,8 +514,19 @@ fn read_stderr(stderr: ChildStderr) -> String {
 }
 
 /// Classifies how ffmpeg exited once its stdout closed.
-fn stream_end(child: &mut Child, stderr_reader: JoinHandle<String>) -> StreamEnd {
-    let status = child.wait();
+fn stream_end(owner: &Mutex<ChildGuard>, stderr_reader: JoinHandle<String>) -> StreamEnd {
+    // Never hold the cancellation lock across a pipe read or a wait.
+    let status = loop {
+        let exit = owner
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .try_wait();
+        match exit {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) => thread::sleep(WAIT_POLL_MAX),
+            Err(err) => break Err(err),
+        }
+    };
     let message = stderr_reader.join().unwrap_or_default();
     match status {
         Ok(status) if status.success() => StreamEnd::Finished,
@@ -443,11 +540,6 @@ fn stream_end(child: &mut Child, stderr_reader: JoinHandle<String>) -> StreamEnd
         Ok(status) => StreamEnd::Failed(format!("ffmpeg exited with {status}: {message}")),
         Err(error) => StreamEnd::Failed(error.to_string()),
     }
-}
-
-fn stop_child(child: &mut Child) {
-    let _ = child.kill();
-    let _ = child.wait();
 }
 
 #[cfg(test)]
@@ -641,6 +733,34 @@ pub(crate) mod test_support {
 mod tests {
     use super::test_support::{run_with_watchdog, TempDirGuard};
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn dropping_a_player_interrupts_a_decoder_blocked_before_its_first_record() {
+        let dir = TempDirGuard::new("interrupted-stream");
+        let pids = dir.path().join("pid");
+        let (script, _cleanup) = test_support::write_hanging_stand_in(dir.path(), &pids);
+        let stream = start_stream(
+            Command::new(script),
+            "blocked-stream".into(),
+            4,
+            1,
+            Some,
+            read_stderr,
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !pids.exists() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+        let pid = test_support::read_recorded_pids(&pids)[0];
+        drop(stream);
+        assert!(test_support::wait_until_process_gone(
+            pid,
+            Duration::from_secs(3)
+        ));
+    }
 
     #[test]
     fn run_command_bounded_rejects_expired_deadline_without_spawning() {

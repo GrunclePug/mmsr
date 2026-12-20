@@ -1,9 +1,9 @@
 use std::{collections::HashMap, path::PathBuf};
 
 use bevy::prelude::*;
-use crossbeam_channel::{Receiver, TryRecvError};
+use crossbeam_channel::TryRecvError;
 
-use crate::ffmpeg_pipe::{spawn_ffmpeg_stream, StreamEnd, StreamItem};
+use crate::ffmpeg_pipe::{spawn_ffmpeg_stream, FfmpegStream, StreamEnd, StreamItem};
 use crate::media_decode::{
     video_decode_side, video_stream_arguments, DecodedImage, MediaLocation, SubtitleBurn,
     VideoSource, VideoTiming, DEFAULT_MAX_VIDEO_FPS,
@@ -78,7 +78,7 @@ struct ActiveVideoPlayback {
 /// One running ffmpeg frame stream.
 #[derive(Debug)]
 struct FrameStream {
-    records: Receiver<StreamItem<Vec<u8>>>,
+    decoder: FfmpegStream<Vec<u8>>,
     start_frame_index: u64,
     /// Index the next frame read off the stream carries: frames come out one
     /// per playback frame from the start frame on.
@@ -89,9 +89,9 @@ struct FrameStream {
 }
 
 impl FrameStream {
-    fn new(records: Receiver<StreamItem<Vec<u8>>>, start_frame_index: u64) -> Self {
+    fn new(records: FfmpegStream<Vec<u8>>, start_frame_index: u64) -> Self {
         Self {
-            records,
+            decoder: records,
             start_frame_index,
             next_frame_index: start_frame_index,
             pending: None,
@@ -123,7 +123,7 @@ impl FrameStream {
         loop {
             let frame = match self.pending.take() {
                 Some(frame) => frame,
-                None => match self.records.try_recv() {
+                None => match self.decoder.records.try_recv() {
                     Ok(StreamItem::Record(rgba)) => {
                         let index = self.next_frame_index;
                         self.next_frame_index += 1;
@@ -161,6 +161,10 @@ pub struct PlaybackPosition {
 }
 
 impl VideoPlaybackState {
+    pub(crate) fn max_fps(&self) -> f32 {
+        self.max_fps
+    }
+
     pub fn new(max_fps: f32) -> Self {
         Self {
             max_fps,
@@ -541,8 +545,10 @@ mod tests {
         start_frame_index: u64,
     ) -> Sender<StreamItem<Vec<u8>>> {
         let (sender, records) = bounded(16);
-        state.active.get_mut(&VIDEO).expect("registered").stream =
-            Some(FrameStream::new(records, start_frame_index));
+        state.active.get_mut(&VIDEO).expect("registered").stream = Some(FrameStream::new(
+            FfmpegStream::for_test(records),
+            start_frame_index,
+        ));
         sender
     }
 

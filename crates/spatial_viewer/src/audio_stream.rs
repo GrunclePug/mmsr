@@ -13,7 +13,7 @@ use bevy::prelude::*;
 use crossbeam_channel::{Receiver, TryRecvError};
 use rodio::{OutputStream, OutputStreamHandle, Sink, Source};
 
-use crate::ffmpeg_pipe::{spawn_ffmpeg_stream, StreamEnd, StreamItem};
+use crate::ffmpeg_pipe::{spawn_ffmpeg_stream, StreamEnd, StreamItem, StreamProcess};
 use crate::media_decode::MediaLocation;
 
 /// Audio is resampled by ffmpeg to one fixed layout so a sample count
@@ -56,6 +56,9 @@ pub struct AudioClockSample {
     /// The video's own gain (0 while muted), which the master volume scales.
     pub gain: f32,
     pub sound: SoundChoice,
+    /// A frame-by-frame fit may stall indefinitely. Bound how far the
+    /// output thread can run without another picture from the viewer.
+    pub play_until_seconds: Option<f32>,
 }
 
 /// What a video's sound should play, as far as its file is known.
@@ -124,6 +127,7 @@ struct AudioEntry {
 }
 
 struct ActiveAudioStream {
+    _process: StreamProcess,
     sink: Sink,
     progress: Arc<AudioStreamProgress>,
     /// The file time the stream's first sound plays; before the file's
@@ -151,11 +155,11 @@ impl ActiveAudioStream {
             None => AudioClock::Prerolling,
             Some(samples) => {
                 let played_seconds =
-                    samples as f32 / (AUDIO_SAMPLE_RATE as f32 * AUDIO_CHANNELS as f32);
+                    samples as f64 / (f64::from(AUDIO_SAMPLE_RATE) * f64::from(AUDIO_CHANNELS));
                 AudioClock::Playing(
-                    self.start_seconds
-                        + played_seconds * self.track.speed
-                        + self.track.delay_seconds,
+                    (f64::from(self.start_seconds)
+                        + played_seconds * f64::from(self.track.speed)
+                        + f64::from(self.track.delay_seconds)) as f32,
                 )
             }
         }
@@ -189,6 +193,11 @@ impl AudioPlaybackState {
     #[cfg(test)]
     pub fn has_output(&self) -> bool {
         self.output.is_some()
+    }
+
+    /// Independent sinks on the same device, owned by one temporary player.
+    pub(crate) fn independent_player(&self) -> Self {
+        Self::with_output(self.output.clone())
     }
 
     fn with_output(output: Option<OutputStreamHandle>) -> Self {
@@ -343,6 +352,19 @@ impl AudioPlaybackState {
                     }
                     AudioTransition::Keep => {}
                 }
+                if let (Some(stream), Some(until)) = (&entry.stream, clock.play_until_seconds) {
+                    let seconds = (f64::from(until)
+                        - f64::from(stream.start_seconds)
+                        - f64::from(track.delay_seconds))
+                        / f64::from(track.speed);
+                    // Always release whole stereo pairs. Round up so a clock
+                    // waiting for the next frame can reach its timestamp.
+                    let frames = (seconds * f64::from(AUDIO_SAMPLE_RATE)).ceil() as u64;
+                    stream.progress.limit.store(
+                        frames.saturating_mul(u64::from(AUDIO_CHANNELS)),
+                        Ordering::Relaxed,
+                    );
+                }
                 if entry.awaiting_picture && clock.playing && clock.picture_ready {
                     if let Some(stream) = entry.stream.as_ref() {
                         stream.sink.play();
@@ -441,10 +463,21 @@ fn restart_entry(
             return;
         }
     };
+    stream_to_sink(sink, image_id, entry, time_seconds, track, master_volume);
+}
+
+fn stream_to_sink(
+    sink: Sink,
+    image_id: usize,
+    entry: &mut AudioEntry,
+    time_seconds: f32,
+    track: SoundTrack,
+    master_volume: f32,
+) {
     // A delayed sound plays what the file had `delay` earlier; before the
     // file's start that is silence.
     let start_seconds = time_seconds - track.delay_seconds;
-    let records = match spawn_ffmpeg_stream(
+    let decoder = match spawn_ffmpeg_stream(
         format!("audio-{image_id}"),
         audio_stream_arguments(
             &entry
@@ -468,8 +501,12 @@ fn restart_entry(
     };
     let progress = Arc::new(AudioStreamProgress::default());
     sink.set_volume(master_volume * entry.gain);
-    queue_held(&sink, StreamedAudioSource::new(records, progress.clone()));
+    queue_held(
+        &sink,
+        StreamedAudioSource::new(decoder.records, progress.clone()),
+    );
     entry.stream = Some(ActiveAudioStream {
+        _process: decoder.process,
         sink,
         progress,
         start_seconds,
@@ -505,15 +542,27 @@ fn audio_stream_arguments(
     start_seconds: f32,
     track: SoundTrack,
 ) -> Vec<OsString> {
-    let mut arguments: Vec<OsString> = vec![
-        "-ss".into(),
-        format!("{:.6}", start_seconds.max(0.0)).into(),
-    ];
+    let mut arguments: Vec<OsString> = Vec::new();
+    let mut filters = Vec::new();
+    let seek = f64::from(start_seconds.max(0.0));
+    if let MediaLocation::SingleVideo(_, start) = location {
+        // Map both tracks onto the file clock. An input seek (even at
+        // zero) can skip sound preceding the first video keyframe. In that
+        // interval let aresample trim the audio from the beginning instead.
+        let target = start.origin() + seek;
+        arguments.push("-copyts".into());
+        if seek > 0.0 && target >= start.picture_us as f64 / 1_000_000.0 {
+            arguments.extend(["-ss".into(), format!("{seek:.6}").into()]);
+        }
+        filters.push(format!("asetpts=PTS-({target:.6})/TB"));
+    } else {
+        arguments.extend(["-ss".into(), format!("{seek:.6}").into()]);
+    }
     arguments.extend(location.input_arguments());
     if let Some(stream_index) = track.stream_index {
         arguments.extend(["-map".into(), format!("0:{stream_index}").into()]);
     }
-    let mut filters = vec!["aresample=async=1:first_pts=0".to_owned()];
+    filters.push("aresample=async=1:first_pts=0".to_owned());
     if start_seconds < 0.0 {
         filters.push(format!(
             "adelay=delays={:.3}:all=1",
@@ -554,13 +603,24 @@ fn samples_from_le_bytes(bytes: Vec<u8>) -> Vec<i16> {
 }
 
 /// What a stream's source reports back from the audio thread.
-#[derive(Default)]
 struct AudioStreamProgress {
+    limit: AtomicU64,
     started: AtomicBool,
     /// Samples handed to the output since the first decoded one arrived,
     /// including silence played in place of late sound.
     played_samples: AtomicU64,
     end: Mutex<Option<StreamEnd>>,
+}
+
+impl Default for AudioStreamProgress {
+    fn default() -> Self {
+        Self {
+            limit: AtomicU64::new(u64::MAX),
+            started: AtomicBool::default(),
+            played_samples: AtomicU64::default(),
+            end: Mutex::default(),
+        }
+    }
 }
 
 impl AudioStreamProgress {
@@ -596,6 +656,7 @@ struct StreamedAudioSource {
     started: bool,
     played_samples: u64,
     late_samples: u64,
+    held_channels: u16,
 }
 
 impl StreamedAudioSource {
@@ -608,6 +669,7 @@ impl StreamedAudioSource {
             started: false,
             played_samples: 0,
             late_samples: 0,
+            held_channels: 0,
         }
     }
 
@@ -634,6 +696,20 @@ impl Iterator for StreamedAudioSource {
     type Item = i16;
 
     fn next(&mut self) -> Option<i16> {
+        // A release between the left and right sample must finish the
+        // silent pair before resuming the decoded stereo frame.
+        if self.held_channels > 0 {
+            self.held_channels -= 1;
+            return Some(0);
+        }
+        if self
+            .played_samples
+            .is_multiple_of(u64::from(AUDIO_CHANNELS))
+            && self.played_samples >= self.progress.limit.load(Ordering::Relaxed)
+        {
+            self.held_channels = AUDIO_CHANNELS - 1;
+            return Some(0);
+        }
         loop {
             if let Some(&sample) = self.block.get(self.block_position) {
                 self.block_position += 1;
@@ -650,6 +726,8 @@ impl Iterator for StreamedAudioSource {
                     if self.started {
                         self.late_samples += 1;
                         self.count_played_sample();
+                    } else {
+                        self.held_channels = AUDIO_CHANNELS - 1;
                     }
                     return Some(0);
                 }
@@ -683,7 +761,7 @@ impl Source for StreamedAudioSource {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use crossbeam_channel::bounded;
 
     use super::*;
@@ -696,6 +774,7 @@ mod tests {
             has_sound: true,
             unplayable: None,
             stream: streaming.then(|| ActiveAudioStream {
+                _process: StreamProcess::default(),
                 sink,
                 progress: Arc::new(AudioStreamProgress::default()),
                 start_seconds: 0.0,
@@ -707,6 +786,39 @@ mod tests {
             seek_generation,
             gain: 1.0,
         }
+    }
+
+    /// Use the real decoder and sink, pulling samples here instead of on a device.
+    pub(crate) fn play_to_memory(
+        state: &mut AudioPlaybackState,
+        id: usize,
+        location: MediaLocation,
+        track: SoundTrack,
+    ) -> impl Iterator<Item = f32> {
+        let (sink, output) = Sink::new_idle();
+        let mut audio = entry(false, 0, false);
+        audio.location = Some(location);
+        stream_to_sink(sink, id, &mut audio, 0.0, track, 1.0);
+        state.entries.insert(id, audio);
+        output
+    }
+
+    pub(crate) fn first_tone(location: &MediaLocation, seek: f32) -> f32 {
+        let pcm = std::process::Command::new("ffmpeg")
+            .args(["-v", "error"])
+            .args(audio_stream_arguments(location, seek, TRACK))
+            .output()
+            .unwrap();
+        assert!(
+            pcm.status.success(),
+            "{}",
+            String::from_utf8_lossy(&pcm.stderr)
+        );
+        let sample = samples_from_le_bytes(pcm.stdout)
+            .iter()
+            .position(|s| s.unsigned_abs() > 100)
+            .expect("audible tone");
+        sample as f32 / f32::from(AUDIO_CHANNELS) / AUDIO_SAMPLE_RATE as f32
     }
 
     const TRACK: SoundTrack = SoundTrack {
@@ -724,7 +836,31 @@ mod tests {
             picture_ready: true,
             gain: 1.0,
             sound: SoundChoice::Track(TRACK),
+            play_until_seconds: None,
         }
+    }
+
+    #[test]
+    fn the_last_sample_releases_the_frame_even_with_a_track_delay() {
+        let mut audio = AudioPlaybackState::without_output();
+        let mut playing = entry(true, 0, true);
+        let stream = playing.stream.as_mut().unwrap();
+        stream.track.delay_seconds = 0.05;
+        stream.start_seconds = -stream.track.delay_seconds;
+        let sound = SoundChoice::Track(stream.track);
+        let progress = stream.progress.clone();
+        audio.entries.insert(1, playing);
+        let end = 255.97;
+        audio.sync([AudioClockSample {
+            play_until_seconds: Some(end),
+            sound,
+            ..sample(true, 0)
+        }]);
+        progress.started.store(true, Ordering::Release);
+        progress
+            .played_samples
+            .store(progress.limit.load(Ordering::Relaxed), Ordering::Relaxed);
+        assert!(matches!(audio.clock(1, 0), AudioClock::Playing(t) if t >= end));
     }
 
     #[test]
@@ -776,6 +912,7 @@ mod tests {
     fn delayed_and_faster_sound_reports_where_the_picture_belongs() {
         let (sink, _output) = Sink::new_idle();
         let stream = ActiveAudioStream {
+            _process: StreamProcess::default(),
             sink,
             progress: Arc::new(AudioStreamProgress::default()),
             // The picture was at 10 s with the sound 0.5 s behind.
@@ -853,6 +990,7 @@ mod tests {
         sender
             .send(StreamItem::Record(vec![1, 2]))
             .expect("source listening");
+        assert_eq!(source.next(), Some(0));
         assert_eq!(source.next(), Some(1));
         assert_eq!(source.next(), Some(2));
         assert_eq!(progress.played_samples(), Some(2));
@@ -872,6 +1010,20 @@ mod tests {
             .expect("source listening");
         assert_eq!(source.next(), None);
         assert_eq!(progress.end(), Some(StreamEnd::Finished));
+    }
+
+    #[test]
+    fn a_late_fit_holds_sound_without_consuming_or_skipping_samples() {
+        let (sender, records) = bounded(1);
+        sender.send(StreamItem::Record(vec![1, 2, 3, 4])).unwrap();
+        let progress = Arc::new(AudioStreamProgress::default());
+        let mut source = StreamedAudioSource::new(records, progress.clone());
+        progress.limit.store(2, Ordering::Relaxed);
+        assert_eq!(source.by_ref().take(5).collect::<Vec<_>>(), [1, 2, 0, 0, 0]);
+        assert_eq!(progress.played_samples(), Some(2));
+        progress.limit.store(4, Ordering::Relaxed);
+        // Releasing between channels finishes the held stereo pair.
+        assert_eq!(source.take(3).collect::<Vec<_>>(), [0, 3, 4]);
     }
 
     #[test]

@@ -203,7 +203,10 @@ fn video_letterbox_geometry(
 }
 
 /// The crop and the dimensions used to draw that same crop in Base/Mid.
-fn atlas_content_geometry(decoded: &DecodedImage, source_size: Option<UVec2>) -> (URect, UVec2) {
+pub(crate) fn atlas_content_geometry(
+    decoded: &DecodedImage,
+    source_size: Option<UVec2>,
+) -> (URect, UVec2) {
     let crop = decoded.atlas_content.unwrap_or(decoded.content);
     match source_size.filter(|s| s.x > 0 && s.y > 0) {
         Some(size) if decoded.video_letterboxed => {
@@ -994,7 +997,15 @@ fn decode_video_still_with(
     };
 
     if time_seconds > 0.0 {
-        match decode_rgba_video_frame(program, path, side, Some(time_seconds), &filter, deadline) {
+        match decode_rgba_video_frame(
+            program,
+            path,
+            side,
+            Some(time_seconds),
+            &filter,
+            deadline,
+            &[],
+        ) {
             Ok(frame) => return Ok(DecodedImage::video_letterboxed(side, frame)),
             Err(error) if error.downcast_ref::<CommandTimedOut>().is_some() => {
                 return Err(error.context(timeout_context()));
@@ -1006,7 +1017,7 @@ fn decode_video_still_with(
         }
     }
 
-    let frame = match decode_rgba_video_frame(program, path, side, None, &filter, deadline) {
+    let frame = match decode_rgba_video_frame(program, path, side, None, &filter, deadline, &[]) {
         Ok(frame) => frame,
         Err(error) if error.downcast_ref::<CommandTimedOut>().is_some() => {
             return Err(error.context(timeout_context()));
@@ -1124,11 +1135,26 @@ fn subtitle_filters(source: &VideoSource, start_seconds: f32) -> Vec<String> {
     ]
 }
 
+/// File and picture timestamps from the same probe, in microseconds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct VideoStart {
+    pub origin_us: i64,
+    pub picture_us: i64,
+}
+
+impl VideoStart {
+    pub fn origin(self) -> f64 {
+        self.origin_us as f64 / 1_000_000.0
+    }
+}
+
 /// What a decode reads: a file on disk, or a stream on the web with the
 /// HTTP headers its server expects.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum MediaLocation {
     File(PathBuf),
+    /// A user-picked local video, never a playlist or a network input.
+    SingleVideo(PathBuf, VideoStart),
     Web(Arc<MediaInput>),
 }
 
@@ -1154,6 +1180,11 @@ impl MediaLocation {
     pub fn input_arguments(&self) -> Vec<OsString> {
         match self {
             Self::File(path) => vec!["-i".into(), path.as_os_str().to_owned()],
+            Self::SingleVideo(path, _) => SINGLE_VIDEO_OPTIONS
+                .iter()
+                .map(OsString::from)
+                .chain([OsString::from("-i"), path.as_os_str().to_owned()])
+                .collect(),
             Self::Web(input) => {
                 let mut arguments: Vec<OsString> = input
                     .ffmpeg_options()
@@ -1210,10 +1241,33 @@ fn filter_graph_path(path: &Path) -> String {
     format!("'{}'", option_escaped.replace('\'', r"'\''"))
 }
 
-fn letterbox_filter(side: u32) -> String {
+pub(crate) fn letterbox_filter(side: u32) -> String {
     format!(
         "scale={side}:{side}:force_original_aspect_ratio=decrease,pad={side}:{side}:(ow-iw)/2:(oh-ih)/2:color=black@0,format=rgba"
     )
+}
+
+// Autodetection must not interpret a chosen movie as a manifest that
+// names other files. Use the same input restrictions on every open.
+const SINGLE_VIDEO_OPTIONS: [&str; 4] = [
+    "-protocol_whitelist",
+    "file",
+    "-format_whitelist",
+    "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,ogg,mpegts,mpeg,flv,asf",
+];
+
+pub(crate) fn single_video_preview(path: &Path, side: u32) -> Result<DecodedImage> {
+    let side = video_decode_side(side);
+    let frame = decode_rgba_video_frame(
+        OsStr::new("ffmpeg"),
+        path,
+        side,
+        None,
+        &letterbox_filter(side),
+        Instant::now() + VIDEO_STILL_TIMEOUT,
+        &SINGLE_VIDEO_OPTIONS,
+    )?;
+    Ok(DecodedImage::video_letterboxed(side, frame))
 }
 
 /// Runs `program` (normally `ffmpeg`) over `path` and returns one square raw
@@ -1227,6 +1281,7 @@ fn decode_rgba_video_frame(
     input_seek_seconds: Option<f32>,
     filter: &str,
     deadline: Instant,
+    input_options: &[&str],
 ) -> Result<Vec<u8>> {
     let frame_size = (side as usize)
         .checked_mul(side as usize)
@@ -1240,6 +1295,7 @@ fn decode_rgba_video_frame(
         command.args(["-ss".to_owned(), format!("{seconds:.6}")]);
     }
     command
+        .args(input_options)
         .arg("-i")
         .arg(path)
         .args(["-map", "0:V:0", "-frames:v", "1", "-vf", filter])
