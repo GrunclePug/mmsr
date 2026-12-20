@@ -20,8 +20,9 @@ import time
 import tomllib
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from functools import lru_cache, wraps
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, mkdtemp
 from types import FrameType
 from typing import Any
 
@@ -509,6 +510,45 @@ def parse_subtree_spec(spec: str) -> tuple[str, str, str]:
     return parts[0], parts[1], parts[2]
 
 
+def _bounded_poll[**P](poll: Callable[P, bool]) -> Callable[P, bool]:
+    """Keep at most eight distinct warnings per poller until its next successful poll."""
+    seen: set[str] = set()
+
+    @wraps(poll)
+    def run(*args: P.args, **kwargs: P.kwargs) -> bool:
+        try:
+            updated = poll(*args, **kwargs)
+        except (LaunchError, OSError, subprocess.SubprocessError) as error:
+            if isinstance(error, subprocess.TimeoutExpired):
+                # A timeout's argv can include a unique scratch directory on every attempt.
+                line = f"Git poll timed out after {error.timeout}s. Will retry on the next poll."
+            else:
+                line = " ".join(str(error)[:512].split())
+            if line not in seen and len(seen) < 8:
+                seen.add(line)
+                _log(line)
+            return False
+        seen.clear()
+        return updated
+
+    return run
+
+
+def _fetch_branch(root: Path, remote: str, branch: str, *, git_bin: str) -> str:
+    # FETCH_HEAD is shared with other fetches in this checkout. Pin one commit
+    # for the entire poll, including the potentially slow subtree split.
+    ref = f"refs/remotes/{remote}/{branch}"
+    fetch = _run_git(
+        root, ("fetch", "--quiet", "--no-write-fetch-head", remote, f"+refs/heads/{branch}:{ref}"), git_bin=git_bin
+    )
+    if fetch.returncode != 0:
+        raise LaunchError(f"Remote poll fetch failed ({remote}/{branch}): {fetch.stderr.strip() or fetch.returncode}")
+    revision = _run_git(root, ("rev-parse", "--verify", ref), git_bin=git_bin)
+    revision.check_returncode()
+    return revision.stdout.strip()
+
+
+@_bounded_poll
 def poll_remote_branch(
     workspace_root: Path,
     remote: str,
@@ -522,37 +562,94 @@ def poll_remote_branch(
     """
     git_bin = which_fn("git")
     if git_bin is None:
-        _log("Skipping remote poll: `git` is not on PATH.")
+        raise LaunchError("Skipping remote poll: `git` is not on PATH.")
+    if not _is_clean_branch_checkout(workspace_root, branch, git_bin=git_bin):
         return False
+
+    revision = _fetch_branch(workspace_root, remote, branch, git_bin=git_bin)
+    ancestor = _run_git(workspace_root, ("merge-base", "--is-ancestor", revision, "HEAD"), git_bin=git_bin)
+    if ancestor.returncode != 1:
+        return False
+    if not _is_clean_branch_checkout(workspace_root, branch, git_bin=git_bin):
+        return False
+
+    merge = _run_git(workspace_root, ("merge", "--ff-only", "--quiet", revision), git_bin=git_bin)
+    if merge.returncode != 0:
+        raise LaunchError(
+            f"Cannot fast-forward {branch} to {remote}/{branch}: {merge.stderr.strip() or merge.returncode}"
+        )
+
+    _log(f"Fast-forwarded {branch} to {revision[:8]} from {remote}/{branch}.")
+    return True
+
+
+def _head(root: Path, *, git_bin: str) -> str:
+    result = _run_git(root, ("rev-parse", "--verify", "HEAD"), git_bin=git_bin)
+    result.check_returncode()
+    return result.stdout.strip()
+
+
+@contextlib.contextmanager
+def _subtree_checkout(root: Path, base: str, *, git_bin: str) -> Iterator[Path]:
+    """Let Git remove its own worktree and registration together, including on conflicts."""
+    scratch = Path(mkdtemp(prefix="viewer-sync-"))
     try:
-        if not _is_clean_branch_checkout(workspace_root, branch, git_bin=git_bin):
-            return False
+        add = _run_git(root, ("worktree", "add", "--quiet", "--detach", str(scratch), base), git_bin=git_bin)
+        if add.returncode:
+            raise LaunchError(f"Cannot prepare subtree sync: {add.stderr.strip() or add.returncode}")
+        yield scratch
+    finally:
+        failure = sys.exception()
+        try:
+            if (scratch / ".git").is_file():
+                # An interrupted add leaves this private worktree locked as
+                # "initializing". Git requires a second --force for that lock.
+                removed = _run_git(root, ("worktree", "remove", "--force", "--force", str(scratch)), git_bin=git_bin)
+                if removed.returncode:
+                    raise LaunchError(removed.stderr.strip() or str(removed.returncode))
+            elif scratch.exists():
+                scratch.rmdir()  # Git never populated the empty directory.
+        except (LaunchError, OSError, subprocess.SubprocessError) as error:
+            original = f"{str(failure)[:220]}. " if failure else ""
+            raise LaunchError(f"{original}Cannot remove temporary worktree {scratch}: {error}") from error
 
-        fetch = _run_git(workspace_root, ("fetch", "--quiet", remote, branch), git_bin=git_bin)
-        if fetch.returncode != 0:
-            _log(f"Remote poll fetch failed ({remote}/{branch}): {fetch.stderr.strip() or fetch.returncode}")
-            return False
 
-        head_sha = _run_git(workspace_root, ("rev-parse", "HEAD"), git_bin=git_bin)
-        fetch_sha = _run_git(workspace_root, ("rev-parse", "FETCH_HEAD"), git_bin=git_bin)
-        if head_sha.returncode != 0 or fetch_sha.returncode != 0:
-            return False
-        if head_sha.stdout.strip() == fetch_sha.stdout.strip():
-            return False
+@lru_cache(maxsize=1)
+def _subtree_tip(root: Path, prefix: str, base: str, revision: str, *, git_bin: str) -> str | None:
+    """Prepare both commits off-branch. A conflict must never strand a rejoin on the user's branch."""
+    split = _run_git(root, ("subtree", "split", f"--prefix={prefix}", base), git_bin=git_bin)
+    if split.returncode != 0 or not (split_sha := split.stdout.strip()):
+        raise LaunchError(f"Subtree split failed ({prefix}): {split.stderr.strip() or split.returncode}")
+    # A normal subtree push doesn't rejoin. The remote can already be part of
+    # the split history even when it isn't an ancestor of the enclosing repo.
+    included = _run_git(root, ("merge-base", "--is-ancestor", revision, split_sha), git_bin=git_bin)
+    if included.returncode != 1:
+        included.check_returncode()
+        return None
+    joined = _run_git(root, ("merge-base", "--is-ancestor", split_sha, base), git_bin=git_bin)
+    if joined.returncode != 1:
+        joined.check_returncode()
 
-        merge = _run_git(workspace_root, ("merge", "--ff-only", "--quiet", "FETCH_HEAD"), git_bin=git_bin)
+    env = {**os.environ, "GIT_EDITOR": "true"}
+    with _subtree_checkout(root, base, git_bin=git_bin) as scratch:
+        if joined.returncode == 1:
+            rejoin = _run_git(scratch, ("subtree", "split", f"--prefix={prefix}", "--rejoin"), git_bin=git_bin, env=env)
+            if rejoin.returncode != 0:
+                raise LaunchError(f"Subtree rejoin failed ({prefix}): {rejoin.stderr.strip() or rejoin.returncode}")
+        merge = _run_git(scratch, ("subtree", "merge", f"--prefix={prefix}", revision), git_bin=git_bin, env=env)
         if merge.returncode != 0:
-            _log(f"Cannot fast-forward {branch} to {remote}/{branch}: {merge.stderr.strip() or merge.returncode}")
-            return False
+            conflicts = _run_git(scratch, ("diff", "--name-only", "--diff-filter=U"), git_bin=git_bin)
+            if conflicts.returncode == 0 and conflicts.stdout:
+                path = conflicts.stdout.splitlines()[0][:256]
+                _log(f"Subtree merge failed ({prefix}). Conflict in {path}. Retrying when either revision changes.")
+                return None
+            raise LaunchError(
+                f"Subtree merge failed ({prefix}): {merge.stderr.strip() or merge.stdout or merge.returncode}"
+            )
+        return _head(scratch, git_bin=git_bin)
 
-        new_sha = fetch_sha.stdout.strip()[:8]
-        _log(f"Fast-forwarded {branch} to {new_sha} from {remote}/{branch}.")
-        return True
-    except (OSError, subprocess.SubprocessError) as error:
-        _log(f"Remote poll error ({remote}/{branch}): {error}")
-        return False
 
-
+@_bounded_poll
 def poll_subtree_branch(
     workspace_root: Path,
     prefix: str,
@@ -569,74 +666,64 @@ def poll_subtree_branch(
     """
     git_bin = which_fn("git")
     if git_bin is None:
+        raise LaunchError("Skipping subtree poll: `git` is not on PATH.")
+    if not _is_clean_branch_checkout(workspace_root, local_branch, git_bin=git_bin):
         return False
-    try:
-        if not _is_clean_branch_checkout(workspace_root, local_branch, git_bin=git_bin):
-            return False
 
-        fetch = _run_git(workspace_root, ("fetch", "--quiet", subtree_remote, subtree_branch), git_bin=git_bin)
-        if fetch.returncode != 0:
-            _log(
-                f"Subtree poll fetch failed ({subtree_remote}/{subtree_branch}): "
-                f"{fetch.stderr.strip() or fetch.returncode}"
-            )
-            return False
+    revision = _fetch_branch(workspace_root, subtree_remote, subtree_branch, git_bin=git_bin)
 
-        ancestor_fetch = _run_git(
-            workspace_root, ("merge-base", "--is-ancestor", "FETCH_HEAD", "HEAD"), git_bin=git_bin
-        )
-        if ancestor_fetch.returncode == 0:
-            return False
-
-        diff = _run_git(workspace_root, ("diff", "--quiet", f"HEAD:{prefix}", "FETCH_HEAD"), git_bin=git_bin)
-        if diff.returncode == 0:
-            return False
-        if diff.returncode != 1:
-            _log(f"Subtree poll diff failed ({prefix}): {diff.stderr.strip() or diff.returncode}")
-            return False
-
-        non_interactive_env = {**os.environ, "GIT_EDITOR": "true"}
-        split = _run_git(workspace_root, ("subtree", "split", f"--prefix={prefix}", "HEAD"), git_bin=git_bin)
-        if split.returncode == 0 and (split_sha := split.stdout.strip()):
-            ancestor = _run_git(workspace_root, ("merge-base", "--is-ancestor", split_sha, "HEAD"), git_bin=git_bin)
-            if ancestor.returncode != 0:
-                rejoin = _run_git(
-                    workspace_root,
-                    ("subtree", "split", f"--prefix={prefix}", "--rejoin"),
-                    git_bin=git_bin,
-                    env=non_interactive_env,
-                )
-                if rejoin.returncode != 0:
-                    _log(f"Subtree rejoin failed ({prefix}): {rejoin.stderr.strip() or rejoin.returncode}")
-                    return False
-
-        merge = _run_git(
-            workspace_root,
-            ("subtree", "merge", f"--prefix={prefix}", "FETCH_HEAD"),
-            git_bin=git_bin,
-            env=non_interactive_env,
-        )
-        if merge.returncode != 0:
-            _run_git(workspace_root, ("merge", "--abort"), git_bin=git_bin)
-            _log(
-                f"Subtree merge failed ({prefix} <- {subtree_remote}/{subtree_branch}): "
-                f"{merge.stderr.strip() or merge.returncode}"
-            )
-            return False
-
-        fetch_sha = _run_git(workspace_root, ("rev-parse", "FETCH_HEAD"), git_bin=git_bin).stdout.strip()[:8]
-        _log(f"Synced {prefix}/ to {fetch_sha} from {subtree_remote}/{subtree_branch}.")
-
-        if push_remote:
-            push = _run_git(workspace_root, ("push", "--quiet", push_remote, local_branch), git_bin=git_bin)
-            if push.returncode != 0:
-                _log(f"Failed to push synced {local_branch} to {push_remote}: {push.stderr.strip() or push.returncode}")
-            else:
-                _log(f"Pushed synced {local_branch} to {push_remote}.")
-        return True
-    except (OSError, subprocess.SubprocessError) as error:
-        _log(f"Subtree poll error ({prefix} <- {subtree_remote}/{subtree_branch}): {error}")
+    ancestor_fetch = _run_git(workspace_root, ("merge-base", "--is-ancestor", revision, "HEAD"), git_bin=git_bin)
+    if ancestor_fetch.returncode != 1:
         return False
+
+    diff = _run_git(workspace_root, ("diff", "--quiet", f"HEAD:{prefix}", revision), git_bin=git_bin)
+    if diff.returncode == 0:
+        return False
+    if diff.returncode != 1:
+        raise LaunchError(f"Subtree poll diff failed ({prefix}): {diff.stderr.strip() or diff.returncode}")
+
+    base = _head(workspace_root, git_bin=git_bin)
+
+    def unchanged() -> bool:
+        return (
+            _is_clean_branch_checkout(workspace_root, local_branch, git_bin=git_bin)
+            and _head(workspace_root, git_bin=git_bin) == base
+        )
+
+    if not unchanged():
+        return False
+    if push_remote:
+        upstream = _fetch_branch(workspace_root, push_remote, local_branch, git_bin=git_bin)
+        if upstream != base:
+            raise LaunchError(f"Paused subtree sync. {local_branch} does not match {push_remote}/{local_branch}.")
+
+    tip = _subtree_tip(workspace_root, prefix, base, revision, git_bin=git_bin)
+    if not tip:
+        return False
+    # Cache only unchanged history and merge conflicts. A prepared commit
+    # may be unreachable after a failed push, and transient errors must retry.
+    _subtree_tip.cache_clear()
+    if not unchanged():
+        return False
+
+    # Publish the pinned candidate first. A rejected push leaves the
+    # checkout at base so the next poll can fast-forward and try again.
+    if push_remote:
+        push = _run_git(
+            workspace_root, ("push", "--quiet", push_remote, f"{tip}:refs/heads/{local_branch}"), git_bin=git_bin
+        )
+        if push.returncode != 0:
+            raise LaunchError(
+                f"Failed to push synced {local_branch} to {push_remote}: {push.stderr.strip() or push.returncode}"
+            )
+        _log(f"Pushed synced {local_branch} to {push_remote}.")
+        if not unchanged():
+            return False
+    advance = _run_git(workspace_root, ("merge", "--ff-only", "--quiet", tip), git_bin=git_bin)
+    if advance.returncode:
+        raise LaunchError(f"Cannot fast-forward {local_branch} to {tip[:8]}: {advance.stderr.strip()}")
+    _log(f"Synced {prefix}/ to {revision[:8]} from {subtree_remote}/{subtree_branch}.")
+    return True
 
 
 def _poll_once(
@@ -646,11 +733,12 @@ def _poll_once(
     subtree: tuple[str, str, str] | None,
     *,
     push_synced: bool,
+    stop_event: threading.Event | None = None,
 ) -> bool:
     updated = False
     if remote:
         updated = poll_remote_branch(workspace_root, remote, branch) or updated
-    if subtree is not None:
+    if subtree is not None and not (stop_event and stop_event.is_set()):
         prefix, sub_remote, sub_branch = subtree
         updated = (
             poll_subtree_branch(
@@ -678,9 +766,9 @@ def _start_remote_poller(
 ) -> threading.Thread:
     def _loop() -> None:
         while not stop_event.wait(interval_seconds):
-            _poll_once(workspace_root, remote, branch, subtree, push_synced=push_synced)
+            _poll_once(workspace_root, remote, branch, subtree, push_synced=push_synced, stop_event=stop_event)
 
-    thread = threading.Thread(target=_loop, name="viewer-remote-poller", daemon=True)
+    thread = threading.Thread(target=_loop, name="viewer-remote-poller")
     thread.start()
     return thread
 
@@ -1324,9 +1412,13 @@ def _launch(args: argparse.Namespace, workspace_root: Path) -> int:
                 return int(viewer_proc.process.returncode or 0)
             finally:
                 stop_poller.set()
-                if poller_thread is not None:
-                    poller_thread.join(timeout=2.0)
-                terminate_processes(reversed(managed))
+                try:
+                    terminate_processes(reversed(managed))
+                finally:
+                    # Finish the in-flight Git transaction and its temporary checkout
+                    # before releasing the launcher lock. Each Git command has a timeout.
+                    if poller_thread is not None:
+                        poller_thread.join()
     except (OSError, ValueError) as error:
         raise LaunchError(str(error)) from error
     finally:
