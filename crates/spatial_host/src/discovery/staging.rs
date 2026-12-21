@@ -1,42 +1,17 @@
 use super::*;
-use image::{codecs::jpeg::JpegEncoder, imageops::FilterType, ImageFormat, ImageReader};
-use std::{io::Cursor, sync::Condvar};
-const MEMORY: u64 = 256 << 20;
+use crate::core_builtin::DECODE;
+#[cfg(test)]
+use crate::core_builtin::{DecodeGate, DECODE_MEMORY as MEMORY};
+use image::{
+    codecs::png::{CompressionType as PngCompression, FilterType as PngFilter, PngEncoder},
+    ExtendedColorType, ImageDecoder, ImageEncoder, ImageFormat, ImageReader,
+};
+use std::io::Cursor;
 const MAX_PIXELS: u64 = 50_000_000;
-/// Videos are probed with ffprobe and posterized to <= 512x512 in a bounded
-/// single-threaded ffmpeg subprocess rather than decoded full-frame into host
-/// RAM, so admit up to 16K video resolutions (DCI 16K 16384x9216 = 151 MP).
+/// Videos are probed with ffprobe and posterized through the shared bounded
+/// `core_builtin::video_poster_sized` gate (admitting up to DCI 16K
+/// 16384x9216 = 151 MP exclusively while keeping concurrent peak RSS bounded).
 const MAX_VIDEO_PIXELS: u64 = 16_384 * 9_216;
-static DECODE: DecodeGate = DecodeGate(Mutex::new(0), Condvar::new());
-struct DecodeGate(Mutex<u64>, Condvar);
-struct Reservation<'a> {
-    gate: &'a DecodeGate,
-    weight: u64,
-}
-impl DecodeGate {
-    fn acquire(&self, weight: u64, cancel: &impl Fn() -> bool) -> Result<Reservation<'_>> {
-        ensure!(weight <= MEMORY, "Image exceeds decode memory limit");
-        let mut used = self.0.lock().unwrap();
-        loop {
-            ensure!(!cancel(), "Cancelled");
-            if *used <= MEMORY - weight {
-                *used += weight;
-                return Ok(Reservation { gate: self, weight });
-            }
-            used = self
-                .1
-                .wait_timeout(used, Duration::from_millis(50))
-                .unwrap()
-                .0;
-        }
-    }
-}
-impl Drop for Reservation<'_> {
-    fn drop(&mut self) {
-        *self.gate.0.lock().unwrap() -= self.weight;
-        self.gate.1.notify_all();
-    }
-}
 
 // Segment lengths include their own two bytes. Only entropy-coded scans
 // permit literal data, stuffed FF bytes and restart markers.
@@ -203,6 +178,8 @@ fn bounded_video_poster(
     work_dir: &Path,
     cancel: &impl Fn() -> bool,
 ) -> Result<Vec<u8>> {
+    // Shared FFmpeg + PAM + resampler admission is enforced inside
+    // `core_builtin::video_poster_sized` for both catalog probes and staging.
     let poster =
         crate::core_builtin::video_poster_sized(path, work_dir, MAX_THUMBNAIL_SIDE, cancel)
             .context("Video poster failed")?;
@@ -210,15 +187,11 @@ fn bounded_video_poster(
         anyhow::bail!("Missing poster file")
     };
     let thumb = fs::read(path)?;
-    let stamped = stamp_jpeg_version(thumb);
-    if stamped.len() as u64 <= MAX_PREVIEW_BYTES {
+    let stamped = stamp_png_v3(thumb);
+    if is_current_thumbnail_master(&stamped) && stamped.len() as u64 <= MAX_PREVIEW_BYTES {
         return Ok(stamped);
     }
-    // Noisy high-motion video frames at `-q:v 2` can occasionally exceed 2 MiB;
-    // step JPEG quality/size down via the bounded thumbnail encoder instead of
-    // rejecting a valid video.
-    let decoded = image::load_from_memory(&stamped)?;
-    encode_thumbnail(decoded, MAX_THUMBNAIL_SIDE)
+    shrink(stamped, MAX_THUMBNAIL_SIDE)
 }
 
 fn check_video_pixels(width: u32, height: u32) -> Result<()> {
@@ -307,22 +280,12 @@ fn verify_image_inner(
         }
         _ => anyhow::bail!("Expected a complete static JPEG, PNG or WebP"),
     };
-    // Account for Lanczos3 horizontal-intermediate scratch (`dst_w * src_h * 16`)
-    // on opaque `<= 2×` thumbnail resizes; transparent and `> 2×` downscales
-    // use the bounded `<= 4 MiB` single-pass area-box resampler.
-    let resize_scratch = if preview
-        && w.max(h) > u64::from(MAX_THUMBNAIL_SIDE)
-        && w.max(h) <= u64::from(MAX_THUMBNAIL_SIDE) * 2
-    {
-        let (dw, dh) = fit_dimensions(w as u32, h as u32, MAX_THUMBNAIL_SIDE);
-        u64::from(dw)
-            .saturating_mul(h)
-            .saturating_mul(16)
-            .saturating_add(
-                u64::from(dw)
-                    .saturating_mul(u64::from(dh))
-                    .saturating_mul(4),
-            )
+    // Account for the bounded rolling strip buffer of the linear-light
+    // anti-ringed Lanczos3 resampler whenever the image needs downscaling.
+    let resize_scratch = if preview && w.max(h) > u64::from(MAX_THUMBNAIL_SIDE) {
+        let (dw, dh) =
+            spatial_api::resample::fit_dimensions_in_cap(w as u32, h as u32, MAX_THUMBNAIL_SIDE);
+        spatial_api::resample::resample_scratch_bytes(w as u32, h as u32, dw, dh)
     } else {
         0
     };
@@ -348,7 +311,14 @@ fn verify_image_inner(
     );
     let hash = if compute_dhash { dhash(&decoded) } else { 0 };
     let thumb = if preview {
-        encode_thumbnail(decoded, MAX_THUMBNAIL_SIDE)?
+        if format == ImageFormat::Png
+            && w.max(h) <= MAX_THUMBNAIL_SIDE
+            && (bytes.len() + THUMB_PNG_V3_CHUNK.len()) as u64 <= MAX_PREVIEW_BYTES
+        {
+            stamp_png_v3(bytes.to_vec())
+        } else {
+            encode_thumbnail(decoded, MAX_THUMBNAIL_SIDE)?
+        }
     } else {
         Vec::new()
     };
@@ -1027,6 +997,34 @@ impl Discovery {
         {
             return Ok(hit);
         }
+        let target_side = bucket.unwrap_or(MAX_THUMBNAIL_SIDE);
+        // Never downscale or re-encode a static image whose original already
+        // fits the requested size: serve the exact unmodified original bytes.
+        if !spatial_api::review_item_is_video(&item)
+            && item.width > 0
+            && item.height > 0
+            && item.width.max(item.height) <= target_side
+            && item.bytes <= MAX_PREVIEW_BYTES
+        {
+            if let Ok((file, _, _)) = self.open_original_locked(digest) {
+                if let Ok(original) = read_original(file) {
+                    if original.len() as u64 <= MAX_PREVIEW_BYTES {
+                        let passthrough = Arc::new(original);
+                        if let Some(key) = key {
+                            let index = self.review_index.lock().unwrap();
+                            if index.pending.contains_key(digest) {
+                                self.thumbnails.lock().unwrap().insert(
+                                    key,
+                                    passthrough.clone(),
+                                    passthrough.len(),
+                                );
+                            }
+                        }
+                        return Ok(passthrough);
+                    }
+                }
+            }
+        }
         let mut stored = vec![];
         File::open(self.root.join("thumbnails").join(digest))?
             .take(MAX_PREVIEW_BYTES + 1)
@@ -1189,7 +1187,58 @@ fn bucket(max_side: &str) -> Option<u32> {
             .unwrap_or(largest),
     )
 }
-const THUMBNAIL_JPEG_QUALITIES: [u8; 4] = [92, 86, 80, 72];
+const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+const PNG_IEND: &[u8; 12] = b"\0\0\0\0IEND\xaeB\x60\x82";
+
+const fn png_crc32(chunk_type: &[u8; 4], data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    let mut i = 0usize;
+    while i < 4 {
+        crc ^= chunk_type[i] as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xedb8_8320
+            } else {
+                crc >> 1
+            };
+            bit += 1;
+        }
+        i += 1;
+    }
+    let mut j = 0usize;
+    while j < data.len() {
+        crc ^= data[j] as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xedb8_8320
+            } else {
+                crc >> 1
+            };
+            bit += 1;
+        }
+        j += 1;
+    }
+    !crc
+}
+
+const fn make_png_v3_chunk() -> [u8; 21] {
+    let kind = *b"tEXt";
+    let payload = *b"smr-th\0v3";
+    let len = (payload.len() as u32).to_be_bytes();
+    let crc = png_crc32(&kind, &payload).to_be_bytes();
+    [
+        len[0], len[1], len[2], len[3], kind[0], kind[1], kind[2], kind[3], payload[0], payload[1],
+        payload[2], payload[3], payload[4], payload[5], payload[6], payload[7], payload[8], crc[0],
+        crc[1], crc[2], crc[3],
+    ]
+}
+
+/// Ancillary PNG `tEXt` chunk (`smr-th\0v3`) placed directly before `IEND` on
+/// v3 lossless linear-light anti-ringed masters so restarts never re-decode
+/// them while every legacy v1/v2 JPEG or old box-filtered PNG migrates cleanly.
+const THUMB_PNG_V3_CHUNK: [u8; 21] = make_png_v3_chunk();
 
 fn has_transparency(img: &image::DynamicImage) -> bool {
     match img {
@@ -1208,261 +1257,261 @@ fn has_transparency(img: &image::DynamicImage) -> bool {
     }
 }
 
-#[inline]
-fn srgb_f64_to_linear(s: f64) -> f64 {
-    if s <= 0.04045 {
-        s / 12.92
+fn stamp_png_v3(png: Vec<u8>) -> Vec<u8> {
+    if is_current_thumbnail_master(&png) {
+        return png;
+    }
+    if png.len() >= PNG_SIG.len() + PNG_IEND.len()
+        && png.starts_with(PNG_SIG)
+        && png.ends_with(PNG_IEND)
+    {
+        let split = png.len() - PNG_IEND.len();
+        let mut stamped = Vec::with_capacity(png.len() + THUMB_PNG_V3_CHUNK.len());
+        stamped.extend_from_slice(&png[..split]);
+        stamped.extend_from_slice(&THUMB_PNG_V3_CHUNK);
+        stamped.extend_from_slice(PNG_IEND);
+        stamped
     } else {
-        ((s + 0.055) / 1.055).powf(2.4)
+        png
     }
 }
 
-#[inline]
-fn linear_f64_to_srgb_u8(l: f64) -> u8 {
-    let l = l.clamp(0.0, 1.0);
-    let s = if l <= 0.003_130_8 {
-        l * 12.92
-    } else {
-        1.055 * l.powf(1.0 / 2.4) - 0.055
-    };
-    (s * 255.0 + 0.5).clamp(0.0, 255.0) as u8
+fn is_current_thumbnail_master(bytes: &[u8]) -> bool {
+    let min_len = PNG_SIG.len() + THUMB_PNG_V3_CHUNK.len() + PNG_IEND.len();
+    bytes.len() >= min_len
+        && bytes.starts_with(PNG_SIG)
+        && bytes.ends_with(PNG_IEND)
+        && bytes
+            [bytes.len() - PNG_IEND.len() - THUMB_PNG_V3_CHUNK.len()..bytes.len() - PNG_IEND.len()]
+            == THUMB_PNG_V3_CHUNK
 }
 
-/// Computes aspect-preserving fit dimensions inside `max_side x max_side`
-/// (matching `image::DynamicImage::resize`).
-fn fit_dimensions(src_w: u32, src_h: u32, max_side: u32) -> (u32, u32) {
-    let wratio = f64::from(max_side) / f64::from(src_w);
-    let hratio = f64::from(max_side) / f64::from(src_h);
-    let ratio = wratio.min(hratio);
-    let dst_w = (f64::from(src_w) * ratio).round().max(1.0) as u32;
-    let dst_h = (f64::from(src_h) * ratio).round().max(1.0) as u32;
-    (dst_w, dst_h)
-}
-
-/// Single-pass linear-light premultiplied-alpha exact-area box downsampler that
-/// writes directly into an 8-bit `dst_w x dst_h` RGBA image (`<= 4 MiB` at
-/// `1024x1024`) without allocating a full-resolution copy or `Rgba32FImage`
-/// intermediate. Used for `> 2x` downscales (e.g., 48 MP / 16-bit images) so
-/// peak memory stays strictly inside the 256 MiB decode budget while avoiding
-/// both gamma darkening and invisible-RGB edge bleed.
-fn downsample_area_box_rgba8(
+/// Strip-streamed linear-light premultiplied-alpha anti-ringed Lanczos3
+/// downsampler reading directly from `&image::DynamicImage` (preserving full
+/// 16-bit precision without allocating a second full-resolution pixel copy).
+fn downsample_dynamic_linear_antiring(
     decoded: &image::DynamicImage,
     dst_w: u32,
     dst_h: u32,
 ) -> image::RgbaImage {
     let src_w = decoded.width();
     let src_h = decoded.height();
-    let x_scale = f64::from(src_w) / f64::from(dst_w);
-    let y_scale = f64::from(src_h) / f64::from(dst_h);
-    let srgb8_lut: [f64; 256] =
-        std::array::from_fn(|i| srgb_f64_to_linear(f64::from(i as u8) / 255.0));
-    let cols: Vec<(u32, u32, f64, f64)> = (0..dst_w)
-        .map(|dx| {
-            let sx0 = f64::from(dx) * x_scale;
-            let sx1 = f64::from(dx + 1) * x_scale;
-            (sx0.floor() as u32, (sx1.ceil() as u32).min(src_w), sx0, sx1)
-        })
-        .collect();
-
-    let mut out = vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
-    let sample_row = |sy: u32, sx: u32| -> [f64; 4] {
-        match decoded {
+    let lut = spatial_api::resample::srgb_u8_to_linear_lut();
+    let out = spatial_api::resample::downsample_rows_linear_antiring(
+        src_w,
+        src_h,
+        dst_w,
+        dst_h,
+        |sy, dst_row| match decoded {
             image::DynamicImage::ImageRgb8(buf) => {
-                let i = ((sy as usize) * (src_w as usize) + (sx as usize)) * 3;
-                let raw = buf.as_raw();
-                [
-                    srgb8_lut[raw[i] as usize],
-                    srgb8_lut[raw[i + 1] as usize],
-                    srgb8_lut[raw[i + 2] as usize],
-                    1.0,
-                ]
+                let row_start = (sy as usize) * (src_w as usize) * 3;
+                let row = &buf.as_raw()[row_start..row_start + (src_w as usize) * 3];
+                for (out_px, px) in dst_row.iter_mut().zip(row.chunks_exact(3)) {
+                    *out_px = [
+                        lut[px[0] as usize],
+                        lut[px[1] as usize],
+                        lut[px[2] as usize],
+                        1.0,
+                    ];
+                }
             }
             image::DynamicImage::ImageRgba8(buf) => {
-                let i = ((sy as usize) * (src_w as usize) + (sx as usize)) * 4;
-                let raw = buf.as_raw();
-                [
-                    srgb8_lut[raw[i] as usize],
-                    srgb8_lut[raw[i + 1] as usize],
-                    srgb8_lut[raw[i + 2] as usize],
-                    f64::from(raw[i + 3]) / 255.0,
-                ]
+                let row_start = (sy as usize) * (src_w as usize) * 4;
+                let row = &buf.as_raw()[row_start..row_start + (src_w as usize) * 4];
+                for (out_px, px) in dst_row.iter_mut().zip(row.chunks_exact(4)) {
+                    let a = f32::from(px[3]) * (1.0 / 255.0);
+                    *out_px = [
+                        lut[px[0] as usize] * a,
+                        lut[px[1] as usize] * a,
+                        lut[px[2] as usize] * a,
+                        a,
+                    ];
+                }
             }
             image::DynamicImage::ImageRgb16(buf) => {
-                let i = ((sy as usize) * (src_w as usize) + (sx as usize)) * 3;
-                let raw = buf.as_raw();
-                [
-                    srgb_f64_to_linear(f64::from(raw[i]) / 65535.0),
-                    srgb_f64_to_linear(f64::from(raw[i + 1]) / 65535.0),
-                    srgb_f64_to_linear(f64::from(raw[i + 2]) / 65535.0),
-                    1.0,
-                ]
+                let row_start = (sy as usize) * (src_w as usize) * 3;
+                let row = &buf.as_raw()[row_start..row_start + (src_w as usize) * 3];
+                for (out_px, px) in dst_row.iter_mut().zip(row.chunks_exact(3)) {
+                    *out_px = [
+                        spatial_api::resample::srgb_f32_to_linear(
+                            f32::from(px[0]) * (1.0 / 65535.0),
+                        ),
+                        spatial_api::resample::srgb_f32_to_linear(
+                            f32::from(px[1]) * (1.0 / 65535.0),
+                        ),
+                        spatial_api::resample::srgb_f32_to_linear(
+                            f32::from(px[2]) * (1.0 / 65535.0),
+                        ),
+                        1.0,
+                    ];
+                }
             }
             image::DynamicImage::ImageRgba16(buf) => {
-                let i = ((sy as usize) * (src_w as usize) + (sx as usize)) * 4;
-                let raw = buf.as_raw();
-                [
-                    srgb_f64_to_linear(f64::from(raw[i]) / 65535.0),
-                    srgb_f64_to_linear(f64::from(raw[i + 1]) / 65535.0),
-                    srgb_f64_to_linear(f64::from(raw[i + 2]) / 65535.0),
-                    f64::from(raw[i + 3]) / 65535.0,
-                ]
+                let row_start = (sy as usize) * (src_w as usize) * 4;
+                let row = &buf.as_raw()[row_start..row_start + (src_w as usize) * 4];
+                for (out_px, px) in dst_row.iter_mut().zip(row.chunks_exact(4)) {
+                    let a = f32::from(px[3]) * (1.0 / 65535.0);
+                    *out_px = [
+                        spatial_api::resample::srgb_f32_to_linear(
+                            f32::from(px[0]) * (1.0 / 65535.0),
+                        ) * a,
+                        spatial_api::resample::srgb_f32_to_linear(
+                            f32::from(px[1]) * (1.0 / 65535.0),
+                        ) * a,
+                        spatial_api::resample::srgb_f32_to_linear(
+                            f32::from(px[2]) * (1.0 / 65535.0),
+                        ) * a,
+                        a,
+                    ];
+                }
+            }
+            image::DynamicImage::ImageLuma16(buf) => {
+                let row_start = (sy as usize) * (src_w as usize);
+                let row = &buf.as_raw()[row_start..row_start + (src_w as usize)];
+                for (out_px, &y) in dst_row.iter_mut().zip(row.iter()) {
+                    let l =
+                        spatial_api::resample::srgb_f32_to_linear(f32::from(y) * (1.0 / 65535.0));
+                    *out_px = [l, l, l, 1.0];
+                }
+            }
+            image::DynamicImage::ImageLumaA16(buf) => {
+                let row_start = (sy as usize) * (src_w as usize) * 2;
+                let row = &buf.as_raw()[row_start..row_start + (src_w as usize) * 2];
+                for (out_px, px) in dst_row.iter_mut().zip(row.chunks_exact(2)) {
+                    let a = f32::from(px[1]) * (1.0 / 65535.0);
+                    let l = spatial_api::resample::srgb_f32_to_linear(
+                        f32::from(px[0]) * (1.0 / 65535.0),
+                    ) * a;
+                    *out_px = [l, l, l, a];
+                }
             }
             other => {
                 use image::GenericImageView;
-                let px = other.get_pixel(sx, sy);
-                [
-                    srgb8_lut[px[0] as usize],
-                    srgb8_lut[px[1] as usize],
-                    srgb8_lut[px[2] as usize],
-                    f64::from(px[3]) / 255.0,
-                ]
-            }
-        }
-    };
-
-    for dy in 0..dst_h {
-        let sy0 = f64::from(dy) * y_scale;
-        let sy1 = f64::from(dy + 1) * y_scale;
-        let iy0 = sy0.floor() as u32;
-        let iy1 = (sy1.ceil() as u32).min(src_h);
-        for (dx, &(ix0, ix1, sx0, sx1)) in cols.iter().enumerate() {
-            let mut sum_r = 0.0f64;
-            let mut sum_g = 0.0f64;
-            let mut sum_b = 0.0f64;
-            let mut sum_a = 0.0f64;
-            let mut sum_w = 0.0f64;
-            for sy in iy0..iy1 {
-                let wy = f64::from(sy + 1).min(sy1) - f64::from(sy).max(sy0);
-                for sx in ix0..ix1 {
-                    let wx = f64::from(sx + 1).min(sx1) - f64::from(sx).max(sx0);
-                    let w = wx * wy;
-                    let [r, g, b, a] = sample_row(sy, sx);
-                    let wa = w * a;
-                    sum_r += r * wa;
-                    sum_g += g * wa;
-                    sum_b += b * wa;
-                    sum_a += wa;
-                    sum_w += w;
+                for (sx, out_px) in dst_row.iter_mut().enumerate() {
+                    let px = other.get_pixel(sx as u32, sy);
+                    let a = f32::from(px[3]) * (1.0 / 255.0);
+                    *out_px = [
+                        lut[px[0] as usize] * a,
+                        lut[px[1] as usize] * a,
+                        lut[px[2] as usize] * a,
+                        a,
+                    ];
                 }
             }
-            let out_i = ((dy as usize) * (dst_w as usize) + dx) * 4;
-            if sum_w > 0.0 && sum_a > 1e-9 {
-                out[out_i] = linear_f64_to_srgb_u8(sum_r / sum_a);
-                out[out_i + 1] = linear_f64_to_srgb_u8(sum_g / sum_a);
-                out[out_i + 2] = linear_f64_to_srgb_u8(sum_b / sum_a);
-                out[out_i + 3] = ((sum_a / sum_w).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-            }
-        }
-    }
+        },
+    );
     image::RgbaImage::from_raw(dst_w, dst_h, out).expect("rgba dimensions match")
 }
 
-/// Standard JPEG COM segment (`FF FE <len=9> "smr-th2"`) persisted right after
-/// SOI (`FF D8`) on v2 HQ masters so restarts never re-decode opaque PNG/WebP
-/// originals while legacy v1 JPEGs (including same-size 400 px JPEGs) migrate.
-const THUMB_JPEG_VERSION_MARKER: &[u8] = b"\xff\xfe\x00\x09smr-th2";
+fn encode_png_lossless_stamped(
+    width: u32,
+    height: u32,
+    pixels: &[u8],
+    color: ExtendedColorType,
+    compression: PngCompression,
+) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let encoder = PngEncoder::new_with_quality(&mut out, compression, PngFilter::Adaptive);
+    encoder.write_image(pixels, width, height, color)?;
+    Ok(stamp_png_v3(out))
+}
 
-fn stamp_jpeg_version(jpeg: Vec<u8>) -> Vec<u8> {
-    if jpeg.starts_with(&[0xff, 0xd8]) && !jpeg[2..].starts_with(THUMB_JPEG_VERSION_MARKER) {
-        let mut stamped = Vec::with_capacity(jpeg.len() + THUMB_JPEG_VERSION_MARKER.len());
-        stamped.extend_from_slice(&jpeg[..2]);
-        stamped.extend_from_slice(THUMB_JPEG_VERSION_MARKER);
-        stamped.extend_from_slice(&jpeg[2..]);
-        stamped
+fn encode_rgba_bounded_lossless(
+    rgba: &image::RgbaImage,
+    transparent: bool,
+) -> Result<Option<Vec<u8>>> {
+    let (w, h) = rgba.dimensions();
+    let rgb_buf;
+    let (pixels, color) = if transparent {
+        (rgba.as_raw().as_slice(), ExtendedColorType::Rgba8)
     } else {
-        jpeg
-    }
-}
-
-fn is_current_thumbnail_master(bytes: &[u8]) -> bool {
-    bytes.starts_with(b"\x89PNG\r\n\x1a\n")
-        || (bytes.starts_with(&[0xff, 0xd8]) && bytes[2..].starts_with(THUMB_JPEG_VERSION_MARKER))
-}
-
-fn encode_jpeg_bounded(rgb: &image::RgbImage) -> Option<Vec<u8>> {
-    for quality in THUMBNAIL_JPEG_QUALITIES {
-        let mut out = Vec::new();
-        if JpegEncoder::new_with_quality(&mut out, quality)
-            .encode_image(rgb)
-            .is_ok()
-        {
-            let stamped = stamp_jpeg_version(out);
-            if stamped.len() as u64 <= MAX_PREVIEW_BYTES {
-                return Some(stamped);
-            }
+        let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
+        for px in rgba.as_raw().chunks_exact(4) {
+            rgb.extend_from_slice(&px[..3]);
+        }
+        rgb_buf = rgb;
+        (rgb_buf.as_slice(), ExtendedColorType::Rgb8)
+    };
+    for compression in [PngCompression::Fast, PngCompression::Default] {
+        let stamped = encode_png_lossless_stamped(w, h, pixels, color, compression)?;
+        if stamped.len() as u64 <= MAX_PREVIEW_BYTES {
+            return Ok(Some(stamped));
         }
     }
-    None
+    Ok(None)
 }
 
 fn encode_thumbnail(decoded: image::DynamicImage, max_side: u32) -> Result<Vec<u8>> {
     let transparent = has_transparency(&decoded);
-    let mut image = if decoded.width() > max_side || decoded.height() > max_side {
-        let (dst_w, dst_h) = fit_dimensions(decoded.width(), decoded.height(), max_side);
-        if transparent || decoded.width().max(decoded.height()) > max_side.saturating_mul(2) {
-            // Single-pass linear-light premultiplied area-box downsample
-            // straight into an 8-bit buffer (`<= 4 MiB` at 1024 px), freeing
-            // the decoded full-res image immediately and avoiding invisible-RGB
-            // edge bleed or unbounded Lanczos scratch allocations.
-            let reduced = downsample_area_box_rgba8(&decoded, dst_w, dst_h);
-            drop(decoded);
-            image::DynamicImage::ImageRgba8(reduced)
-        } else {
-            decoded.resize(max_side, max_side, FilterType::Lanczos3)
-        }
+    let mut rgba = if decoded.width() > max_side || decoded.height() > max_side {
+        let (dst_w, dst_h) = spatial_api::resample::fit_dimensions_in_cap(
+            decoded.width(),
+            decoded.height(),
+            max_side,
+        );
+        let reduced = downsample_dynamic_linear_antiring(&decoded, dst_w, dst_h);
+        drop(decoded);
+        reduced
     } else {
-        decoded
+        decoded.into_rgba8()
     };
 
-    if transparent && has_transparency(&image) {
-        // Preserve true alpha transparency as lossless PNG, stepping dimensions
-        // down gently if a noisy 1024 px PNG exceeds the 2 MiB preview cap
-        // (never flattening alpha onto an opaque background box).
-        let mut rgba = image.into_rgba8();
-        loop {
-            let mut png = Cursor::new(Vec::new());
-            rgba.write_to(&mut png, ImageFormat::Png)?;
-            if png.get_ref().len() as u64 <= MAX_PREVIEW_BYTES {
-                return Ok(png.into_inner());
-            }
-            let current_max = rgba.width().max(rgba.height());
-            if current_max <= THUMBNAIL_BUCKETS[0] {
-                anyhow::bail!("Thumbnail too large");
-            }
-            let next_side = (current_max * 3 / 4).max(THUMBNAIL_BUCKETS[0]);
-            let (dst_w, dst_h) = fit_dimensions(rgba.width(), rgba.height(), next_side);
-            rgba = downsample_area_box_rgba8(&image::DynamicImage::ImageRgba8(rgba), dst_w, dst_h);
-        }
-    }
-
-    // Encode opaque RGB within `MAX_PREVIEW_BYTES`, stepping down resolution if
-    // an ultra-noisy frame still exceeds 2 MiB at the lowest JPEG quality.
+    // Always encode perceptually identical lossless PNG (RGB8 when opaque,
+    // RGBA8 when transparent) — never lossy 4:2:0 JPEG.
     loop {
-        let encoded = if let image::DynamicImage::ImageRgb8(rgb) = &image {
-            encode_jpeg_bounded(rgb)
-        } else {
-            let rgb = image.to_rgb8();
-            encode_jpeg_bounded(&rgb)
-        };
-        if let Some(bytes) = encoded {
+        let keep_alpha = transparent && rgba.as_raw().chunks_exact(4).any(|px| px[3] < 255);
+        if let Some(bytes) = encode_rgba_bounded_lossless(&rgba, keep_alpha)? {
             return Ok(bytes);
         }
-        let current_max = image.width().max(image.height());
+        let current_max = rgba.width().max(rgba.height());
         if current_max <= THUMBNAIL_BUCKETS[0] {
             anyhow::bail!("Thumbnail too large");
         }
         let next_side = (current_max * 3 / 4).max(THUMBNAIL_BUCKETS[0]);
-        image = image.resize(next_side, next_side, FilterType::Lanczos3);
+        let (dst_w, dst_h) =
+            spatial_api::resample::fit_dimensions_in_cap(rgba.width(), rgba.height(), next_side);
+        let resized = spatial_api::resample::downsample_rgba8_linear_antiring(
+            rgba.as_raw(),
+            rgba.width(),
+            rgba.height(),
+            dst_w,
+            dst_h,
+        );
+        rgba = image::RgbaImage::from_raw(dst_w, dst_h, resized).expect("rgba dimensions match");
     }
 }
 
 fn shrink(stored: Vec<u8>, side: u32) -> Result<Vec<u8>> {
-    if let Ok(size) = imagesize::blob_size(&stored) {
-        if size.width.max(size.height) as u32 <= side {
-            return Ok(stored);
-        }
+    let format = image::guess_format(&stored)?;
+    let (src_w, src_h, output_bytes) = {
+        let mut probe = ImageReader::with_format(Cursor::new(&stored), format);
+        probe.no_limits();
+        let decoder = probe.into_decoder()?;
+        let (w, h) = decoder.dimensions();
+        (w, h, decoder.total_bytes())
+    };
+    ensure!(src_w > 0 && src_h > 0, "Empty stored thumbnail");
+    if src_w.max(src_h) <= side {
+        return Ok(stored);
     }
-    let image = image::load_from_memory(&stored)?;
+    let pixels = u64::from(src_w)
+        .checked_mul(u64::from(src_h))
+        .context("Stored thumbnail pixel overflow")?;
+    ensure!(
+        (1..=MAX_PIXELS).contains(&pixels),
+        "Stored thumbnail exceeds 50 MP"
+    );
+    let (dw, dh) = spatial_api::resample::fit_dimensions_in_cap(src_w, src_h, side);
+    let decode_limit = output_bytes.saturating_add(12 << 20);
+    let scratch = spatial_api::resample::resample_scratch_bytes(src_w, src_h, dw, dh);
+    let _reservation = DECODE.acquire(decode_limit.saturating_add(scratch), &|| false)?;
+    let mut reader = ImageReader::with_format(Cursor::new(&stored), format);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(src_w);
+    limits.max_image_height = Some(src_h);
+    limits.max_alloc = Some(decode_limit);
+    reader.limits(limits);
+    let image = reader.decode()?;
     if image.width().max(image.height()) <= side {
         return Ok(stored);
     }
@@ -1485,7 +1534,8 @@ pub(super) mod tests {
             let mut bytes = encoded(format);
             let (w, h, _, thumb, _) = verify(&bytes, || false).unwrap();
             assert_eq!((w, h), (32, 22));
-            assert_eq!(image::guess_format(&thumb).unwrap(), ImageFormat::Jpeg);
+            assert_eq!(image::guess_format(&thumb).unwrap(), ImageFormat::Png);
+            assert!(is_current_thumbnail_master(&thumb));
             assert!(verify(&bytes, || true).is_err());
             bytes.truncate(bytes.len() / 2);
             assert!(verify(&bytes, || false).is_err());
@@ -1565,7 +1615,8 @@ pub(super) mod tests {
             (64, 64, "mp4", "video")
         );
         let thumb = fs::read(service.root.join("thumbnails").join(&item.digest)).unwrap();
-        assert_eq!(image::guess_format(&thumb).unwrap(), ImageFormat::Jpeg);
+        assert_eq!(image::guess_format(&thumb).unwrap(), ImageFormat::Png);
+        assert!(is_current_thumbnail_master(&thumb));
         let (_, _, mime) = service.open_original(&item.digest).unwrap();
         assert_eq!(mime, "video/mp4");
         assert_eq!(
@@ -1635,17 +1686,17 @@ pub(super) mod tests {
             .to_string()
             .contains("memory limit"));
         eprintln!("JPEG peak {} bytes", peak());
-        assert_eq!(*DECODE.0.lock().unwrap(), 0);
+        assert_eq!(DECODE.used_bytes(), 0);
         let mut invalid = encoded(ImageFormat::Png);
         invalid[32] ^= 1; // bad IHDR checksum, after reservation
         assert!(verify(&invalid, || false).is_err());
-        assert_eq!(*DECODE.0.lock().unwrap(), 0);
+        assert_eq!(DECODE.used_bytes(), 0);
         let webp = include_bytes!("../../tests/data/discovery/still.webp");
         let (w, h, ..) = verify(webp, || false).unwrap();
         assert_eq!((w, h), (8000, 6000));
         eprintln!("WebP peak {} bytes", peak());
         assert!(peak() <= MEMORY);
-        assert_eq!(*DECODE.0.lock().unwrap(), 0);
+        assert_eq!(DECODE.used_bytes(), 0);
     }
     fn ranked(
         index: &ReviewIndex,
@@ -1899,15 +1950,15 @@ pub(super) mod tests {
     #[test]
     fn discovery_thumbnail_buckets_round_up_and_reuse_the_cache() {
         for (asked, side) in [
-            ("1", Some(256)),
-            ("200", Some(256)),
-            ("256", Some(256)),
-            ("300", Some(512)),
+            ("1", Some(512)),
+            ("200", Some(512)),
             ("512", Some(512)),
-            ("600", Some(768)),
-            ("768", Some(768)),
-            ("769", Some(1024)),
-            ("2000", Some(1024)),
+            ("600", Some(1024)),
+            ("1024", Some(1024)),
+            ("1200", Some(1536)),
+            ("1536", Some(1536)),
+            ("1537", Some(2048)),
+            ("4000", Some(2048)),
             ("0", None),
             ("-5", None),
             ("", None),
@@ -1917,8 +1968,10 @@ pub(super) mod tests {
         }
         let tmp = tempfile::tempdir().unwrap();
         let service = service(tmp.path());
+        // Use an image larger than MAX_THUMBNAIL_SIDE (2048) to exercise all 4 buckets,
+        // plus a smaller image to verify unmodified original passthrough.
         let mut wide = Cursor::new(vec![]);
-        image::DynamicImage::new_rgb8(1500, 1000)
+        image::DynamicImage::new_rgb8(3000, 2000)
             .write_to(&mut wide, ImageFormat::Png)
             .unwrap();
         let wide = wide.into_inner();
@@ -1928,25 +1981,52 @@ pub(super) mod tests {
         let id = digest(&wide);
         let size = |side| {
             let bytes = service.sized_thumbnail(&id, side).unwrap();
+            assert_eq!(image::guess_format(&bytes).unwrap(), ImageFormat::Png);
             let image = image::load_from_memory(&bytes).unwrap();
             (image.width(), image.height())
         };
         let stored = fs::read(service.root.join("thumbnails").join(&id)).unwrap();
-        assert_eq!(size(None), (1024, 683));
+        assert!(is_current_thumbnail_master(&stored));
+        assert_eq!(size(None), (2048, 1365));
         assert_eq!(*service.sized_thumbnail(&id, None).unwrap(), stored);
-        assert_eq!(*service.sized_thumbnail(&id, Some(1024)).unwrap(), stored);
-        assert_eq!(size(Some(256)), (256, 171));
-        assert_eq!(size(Some(512)), (512, 342));
-        assert_eq!(size(Some(768)), (768, 512));
+        assert_eq!(*service.sized_thumbnail(&id, Some(2048)).unwrap(), stored);
+        assert_eq!(size(Some(512)), (512, 341));
+        assert_eq!(size(Some(1024)), (1024, 683));
+        assert_eq!(size(Some(1536)), (1536, 1024));
         assert_eq!(service.thumbnails.lock().unwrap().len(), 4);
-        let again = service.sized_thumbnail(&id, Some(256)).unwrap();
+        let again = service.sized_thumbnail(&id, Some(512)).unwrap();
         assert!(Arc::ptr_eq(
             &again,
-            &service.sized_thumbnail(&id, Some(256)).unwrap()
+            &service.sized_thumbnail(&id, Some(512)).unwrap()
         ));
+
+        // Images whose original already fits the requested bucket are served
+        // directly as exact unmodified original bytes (zero re-encoding).
+        let mut exact_jpeg = Cursor::new(vec![]);
+        image::DynamicImage::new_rgb8(900, 600)
+            .write_to(&mut exact_jpeg, ImageFormat::Jpeg)
+            .unwrap();
+        let exact_jpeg = exact_jpeg.into_inner();
+        service
+            .stage(&exact_jpeg, "https://example.org/exact.jpg", "test", || {
+                false
+            })
+            .unwrap();
+        let exact_id = digest(&exact_jpeg);
+        assert_eq!(
+            *service.sized_thumbnail(&exact_id, Some(1024)).unwrap(),
+            exact_jpeg,
+            "static image fitting requested bucket must serve unmodified original bytes"
+        );
+        // Requesting a smaller bucket still downscales losslessly to PNG.
+        let smaller = service.sized_thumbnail(&exact_id, Some(512)).unwrap();
+        assert_eq!(image::guess_format(&smaller).unwrap(), ImageFormat::Png);
+        let smaller_img = image::load_from_memory(&smaller).unwrap();
+        assert_eq!((smaller_img.width(), smaller_img.height()), (512, 341));
+
         let small = staged(&service, &[20]).remove(0);
-        service.sized_thumbnail(&small, Some(256)).unwrap();
-        for id in [id, small] {
+        service.sized_thumbnail(&small, Some(512)).unwrap();
+        for id in [id, exact_id, small] {
             service
                 .reject_one(RejectRequest {
                     session_id: "s".into(),
@@ -1954,7 +2034,7 @@ pub(super) mod tests {
                     request_id: "r".into(),
                 })
                 .unwrap();
-            assert!(service.sized_thumbnail(&id, Some(256)).is_err());
+            assert!(service.sized_thumbnail(&id, Some(512)).is_err());
         }
         assert_eq!(service.thumbnails.lock().unwrap().len(), 0);
     }
@@ -1964,13 +2044,14 @@ pub(super) mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let service = service(tmp.path());
 
-        // Transparent PNG retains alpha in its thumbnail instead of turning opaque black.
-        let mut rgba = image::RgbaImage::new(1200, 800);
+        // Large (> 2048px) transparent PNG retains alpha in its lossless PNG
+        // thumbnail instead of turning opaque black.
+        let mut rgba = image::RgbaImage::new(2400, 1600);
         for (x, y, px) in rgba.enumerate_pixels_mut() {
-            *px = if x < 600 {
+            *px = if x < 1200 {
                 image::Rgba([220, 40, 60, 255])
             } else {
-                image::Rgba([0, 0, 0, if y < 400 { 0 } else { 128 }])
+                image::Rgba([0, 0, 0, if y < 800 { 0 } else { 128 }])
             };
         }
         let mut png_bytes = Cursor::new(Vec::new());
@@ -1987,11 +2068,12 @@ pub(super) mod tests {
         let alpha_thumb = service.sized_thumbnail(&alpha_id, Some(512)).unwrap();
         assert_eq!(image::guess_format(&alpha_thumb).unwrap(), ImageFormat::Png);
         let decoded_alpha = image::load_from_memory(&alpha_thumb).unwrap().to_rgba8();
-        assert_eq!(decoded_alpha.dimensions(), (512, 342));
+        assert_eq!(decoded_alpha.dimensions(), (512, 341));
         assert_eq!(decoded_alpha.get_pixel(500, 10)[3], 0);
 
         // Overwrite the on-disk thumbnail with a legacy 448 px JPEG and verify
-        // requesting a larger bucket upgrades it back to 1024 px from the pending original.
+        // requesting a larger bucket upgrades it back to 2048 px lossless v3 PNG
+        // from the pending original.
         let legacy = {
             let mut buf = Cursor::new(Vec::new());
             image::DynamicImage::new_rgb8(448, 299)
@@ -2002,14 +2084,16 @@ pub(super) mod tests {
         let thumb_path = service.root.join("thumbnails").join(&alpha_id);
         fs::write(&thumb_path, &legacy).unwrap();
         service.forget_thumbnails([&alpha_id]);
-        let upgraded = service.sized_thumbnail(&alpha_id, Some(1024)).unwrap();
+        let upgraded = service.sized_thumbnail(&alpha_id, Some(2048)).unwrap();
+        assert!(is_current_thumbnail_master(&upgraded));
         let upgraded_size = imagesize::blob_size(&upgraded).unwrap();
-        assert_eq!((upgraded_size.width, upgraded_size.height), (1024, 683));
+        assert_eq!((upgraded_size.width, upgraded_size.height), (2048, 1365));
         let persisted = fs::read(&thumb_path).unwrap();
         assert_eq!(persisted, *upgraded);
 
         // Legacy 400 px transparent PNG that kept a 400 px opaque JPEG thumbnail
-        // (same dimensions as source) must still upgrade to a true-alpha PNG.
+        // serves the exact unmodified original PNG directly (bypassing the stale
+        // legacy JPEG altogether).
         let mut small_alpha = image::RgbaImage::new(400, 300);
         for (x, _, px) in small_alpha.enumerate_pixels_mut() {
             *px = if x < 200 {
@@ -2042,16 +2126,15 @@ pub(super) mod tests {
         let small_thumb_path = service.root.join("thumbnails").join(&small_id);
         fs::write(&small_thumb_path, &legacy_same_size).unwrap();
         service.forget_thumbnails([&small_id]);
-        let upgraded_small = service.sized_thumbnail(&small_id, Some(512)).unwrap();
+        let served_small = service.sized_thumbnail(&small_id, Some(512)).unwrap();
         assert_eq!(
-            image::guess_format(&upgraded_small).unwrap(),
-            ImageFormat::Png,
-            "legacy same-dimension JPEG thumbnail of transparent PNG must upgrade to PNG"
+            *served_small, small_png,
+            "small transparent PNG fitting requested bucket serves exact unmodified original"
         );
 
         // Concurrent requests on a legacy 448 px thumbnail must serialize through
         // candidate_lock so no thread can read pre-upgrade bytes and later cache
-        // them under the 1024 px bucket after another thread finishes migration.
+        // them under the 2048 px bucket after another thread finishes migration.
         let legacy_448 = {
             let mut buf = Cursor::new(Vec::new());
             image::DynamicImage::new_rgb8(448, 448)
@@ -2071,7 +2154,7 @@ pub(super) mod tests {
                 let id = alpha_id.as_str();
                 handles.push(scope.spawn(move || {
                     b.wait();
-                    svc.sized_thumbnail(id, Some(1024))
+                    svc.sized_thumbnail(id, Some(2048))
                         .unwrap()
                         .as_ref()
                         .clone()
@@ -2083,40 +2166,34 @@ pub(super) mod tests {
             let dim = imagesize::blob_size(&bytes).unwrap();
             assert_eq!(
                 dim.width.max(dim.height),
-                1024,
-                "concurrent legacy upgrade must return 1024 px to every caller"
+                2048,
+                "concurrent legacy upgrade must return 2048 px to every caller"
             );
-            assert_eq!(image::guess_format(&bytes).unwrap(), ImageFormat::Png);
+            assert!(is_current_thumbnail_master(&bytes));
         }
-        // Cached follow-up hit must also be the upgraded 1024 px PNG, never stale 448 px.
-        let cached = service.sized_thumbnail(&alpha_id, Some(1024)).unwrap();
+        // Cached follow-up hit must also be the upgraded 2048 px v3 PNG, never stale 448 px.
+        let cached = service.sized_thumbnail(&alpha_id, Some(2048)).unwrap();
         let cached_dim = imagesize::blob_size(&cached).unwrap();
-        assert_eq!(cached_dim.width.max(cached_dim.height), 1024);
-        assert_eq!(image::guess_format(&cached).unwrap(), ImageFormat::Png);
+        assert_eq!(cached_dim.width.max(cached_dim.height), 2048);
+        assert!(is_current_thumbnail_master(&cached));
 
-        // Same-size legacy v1 JPEG (no version marker) from a 400x300 JPEG original
-        // must migrate to a v2-stamped master.
-        let mut jpeg_orig = Cursor::new(Vec::new());
-        image::DynamicImage::new_rgb8(400, 300)
-            .write_to(&mut jpeg_orig, ImageFormat::Jpeg)
+        // Legacy v2 JPEG (with smr-th2 COM marker) on a >2048px image must
+        // automatically migrate to a v3 lossless PNG master.
+        let mut legacy_v2 = Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(1024, 683)
+            .write_to(&mut legacy_v2, ImageFormat::Jpeg)
             .unwrap();
-        let jpeg_orig = jpeg_orig.into_inner();
-        service
-            .stage(&jpeg_orig, "https://example.org/small.jpg", "test", || {
-                false
-            })
-            .unwrap();
-        let jpeg_id = digest(&jpeg_orig);
-        let jpeg_thumb_path = service.root.join("thumbnails").join(&jpeg_id);
-        fs::write(&jpeg_thumb_path, &jpeg_orig).unwrap();
-        service.forget_thumbnails([&jpeg_id]);
-        let migrated_jpeg = service.sized_thumbnail(&jpeg_id, Some(512)).unwrap();
+        let mut legacy_v2 = legacy_v2.into_inner();
+        legacy_v2.splice(2..2, b"\xff\xfe\x00\x09smr-th2".iter().copied());
+        fs::write(&thumb_path, &legacy_v2).unwrap();
+        service.forget_thumbnails([&alpha_id]);
+        let migrated_v3 = service.sized_thumbnail(&alpha_id, Some(2048)).unwrap();
         assert!(
-            is_current_thumbnail_master(&migrated_jpeg),
-            "legacy same-size JPEG thumbnail must migrate to v2-stamped master"
+            is_current_thumbnail_master(&migrated_v3),
+            "legacy smr-th2 JPEG master must migrate to v3 lossless PNG"
         );
 
-        // Opaque PNG whose v2 master is stamped JPEG must NOT re-read or
+        // Opaque PNG whose v3 master is stamped PNG must NOT re-read or
         // re-decode its original after a host restart (fresh Discovery instance).
         let mut opaque_png = Cursor::new(Vec::new());
         image::DynamicImage::new_rgb8(400, 300)
@@ -2135,8 +2212,8 @@ pub(super) mod tests {
         let master_bytes = fs::read(service.root.join("thumbnails").join(&opaque_id)).unwrap();
         assert!(is_current_thumbnail_master(&master_bytes));
         // Simulate host restart with an empty in-memory checked set and remove
-        // the pending original: serving the thumbnail must succeed cleanly without
-        // attempting a migration decode.
+        // the pending original: serving the thumbnail must fall back cleanly to
+        // the stamped v3 master without attempting a migration decode.
         fs::remove_file(service.pending(&opaque_id, "png")).unwrap();
         let restarted = super::tests::service(tmp.path());
         let after_restart = restarted.sized_thumbnail(&opaque_id, Some(512)).unwrap();
@@ -2145,7 +2222,8 @@ pub(super) mod tests {
 
     #[test]
     fn discovery_thumbnail_resize_premultiplies_alpha_without_invisible_color_bleed() {
-        // Test BOTH <= 2x (Lanczos3) and > 2x (area-box) downscale paths:
+        // Test BOTH <= 2x and > 2x downscale ratios through the single shared
+        // linear-light premultiplied-alpha anti-ringed Lanczos3 resampler:
         // opaque red beside fully transparent blue must never bleed blue into the edge.
         for (src_w, src_h, target_side) in [(128u32, 128u32, 64u32), (400u32, 400u32, 128u32)] {
             let mut rgba = image::RgbaImage::new(src_w, src_h);
@@ -2159,6 +2237,7 @@ pub(super) mod tests {
             let encoded =
                 encode_thumbnail(image::DynamicImage::ImageRgba8(rgba), target_side).unwrap();
             assert_eq!(image::guess_format(&encoded).unwrap(), ImageFormat::Png);
+            assert!(is_current_thumbnail_master(&encoded));
             let out = image::load_from_memory(&encoded).unwrap().to_rgba8();
             for px in out.pixels() {
                 if px[3] > 0 {
@@ -2170,14 +2249,15 @@ pub(super) mod tests {
             }
         }
 
-        // Linear-light area-box averaging: 50% black / 50% white checkerboard
-        // averages to 0.5 linear (~188 sRGB), not gamma-darkened 128 sRGB.
+        // Linear-light averaging: 50% black / 50% white checkerboard averages
+        // to 0.5 linear (~188 sRGB), not gamma-darkened 128 sRGB.
         let mut checker = image::RgbImage::new(256, 256);
         for (x, y, px) in checker.enumerate_pixels_mut() {
             let v = if (x + y) % 2 == 0 { 255 } else { 0 };
             *px = image::Rgb([v, v, v]);
         }
-        let down = downsample_area_box_rgba8(&image::DynamicImage::ImageRgb8(checker), 64, 64);
+        let down =
+            downsample_dynamic_linear_antiring(&image::DynamicImage::ImageRgb8(checker), 64, 64);
         let mid = down.get_pixel(32, 32)[0];
         assert!(
             (184..=192).contains(&mid),
@@ -2308,7 +2388,7 @@ pub(super) mod tests {
     #[test]
     fn discovery_aggregate_memory_high_water_and_release() {
         use std::sync::{atomic::AtomicU64, Barrier};
-        let gate = DecodeGate(Mutex::new(0), Condvar::new());
+        let gate = DecodeGate::new(MEMORY);
         let barrier = Barrier::new(8);
         let full = Barrier::new(4);
         let high = AtomicU64::new(0);
@@ -2317,7 +2397,7 @@ pub(super) mod tests {
                 s.spawn(|| {
                     barrier.wait();
                     let _guard = gate.acquire(64 << 20, &|| false).unwrap();
-                    let used = *gate.0.lock().unwrap();
+                    let used = gate.used_bytes();
                     assert!(used <= MEMORY);
                     high.fetch_max(used, Ordering::SeqCst);
                     full.wait();
@@ -2325,7 +2405,7 @@ pub(super) mod tests {
             }
         });
         assert_eq!(high.load(Ordering::SeqCst), MEMORY);
-        assert_eq!(*gate.0.lock().unwrap(), 0);
+        assert_eq!(gate.used_bytes(), 0);
         assert!(gate.acquire(MEMORY + 1, &|| false).is_err());
         let _all = gate.acquire(MEMORY, &|| false).unwrap();
         assert!(gate.acquire(1, &|| true).is_err());
@@ -2413,7 +2493,210 @@ pub(super) mod tests {
             let bytes = fs::read(&clip).unwrap();
             let (w, h, fmt, thumb, _) = verify(&bytes, || false).expect("16K video verifies");
             assert_eq!((w, h, fmt), (15_360, 8640, "mkv"));
-            assert!(!thumb.is_empty());
+            assert!(is_current_thumbnail_master(&thumb));
+            let decoded = image::load_from_memory(&thumb).unwrap();
+            assert_eq!((decoded.width(), decoded.height()), (2048, 1152));
         }
+
+        // Verify resized video posters preserve linear-light luminance AND true
+        // alpha (no gamma-space ffmpeg scaling, no alpha stripping).
+        let alpha_png = dir.path().join("alpha_frame.png");
+        let mut rgba_src = image::RgbaImage::new(2400, 1200);
+        for (x, y, px) in rgba_src.enumerate_pixels_mut() {
+            *px = if x < 1200 {
+                let v = if (x + y) % 2 == 0 { 255 } else { 0 };
+                image::Rgba([v, v, v, 255])
+            } else {
+                image::Rgba([0, 0, 255, 0])
+            };
+        }
+        rgba_src.save(&alpha_png).unwrap();
+        let alpha_clip = dir.path().join("alpha_2400.mkv");
+        let alpha_ok = std::process::Command::new("ffmpeg")
+            .args(["-nostdin", "-v", "error", "-y", "-loop", "1", "-i"])
+            .arg(&alpha_png)
+            .args(["-frames:v", "1", "-c:v", "png"])
+            .arg(&alpha_clip)
+            .status()
+            .is_ok_and(|s| s.success());
+        if alpha_ok {
+            let poster =
+                crate::core_builtin::video_poster_sized(&alpha_clip, dir.path(), 600, &|| false)
+                    .expect("resized alpha video poster");
+            let spatial_plugin_protocol::RepresentationAccess::FilePath { path } = poster.access
+            else {
+                panic!("expected poster file path");
+            };
+            let out = image::open(path).unwrap().to_rgba8();
+            assert_eq!(out.dimensions(), (600, 300));
+            // Left half is 50/50 B&W checkerboard -> linear-light average ~188 sRGB (not 128).
+            let mid_lum = out.get_pixel(150, 150)[0];
+            assert!(
+                (184..=192).contains(&mid_lum),
+                "video poster must downscale in linear light (~188 sRGB), got {mid_lum}"
+            );
+            // Right half stays genuinely transparent (alpha preserved).
+            assert_eq!(
+                out.get_pixel(450, 150)[3],
+                0,
+                "resized video poster must preserve alpha transparency"
+            );
+        }
+
+        // Verify transparent VP9 WebM with a huge 120 KiB stream title tag
+        // (> 64 KiB OS pipe buffer) still probes cleanly without deadlocking,
+        // selects `libvpx-vp9`, and preserves alpha == 0.
+        let alpha_webm = dir.path().join("alpha_vp9.webm");
+        let long_title = "T".repeat(120_000);
+        let webm_ok = std::process::Command::new("ffmpeg")
+            .args(["-nostdin", "-v", "error", "-y", "-loop", "1", "-i"])
+            .arg(&alpha_png)
+            .args([
+                "-frames:v",
+                "1",
+                "-c:v",
+                "libvpx-vp9",
+                "-pix_fmt",
+                "yuva420p",
+                "-auto-alt-ref",
+                "0",
+                "-crf",
+                "10",
+                "-b:v",
+                "0",
+                "-threads",
+                "1",
+                "-metadata:s:v:0",
+                &format!("title={long_title}"),
+            ])
+            .arg(&alpha_webm)
+            .status()
+            .is_ok_and(|s| s.success());
+        if webm_ok {
+            let webm_bytes = fs::read(&alpha_webm).unwrap();
+            let (w, h, fmt, thumb, _) =
+                verify(&webm_bytes, || false).expect("transparent VP9 WebM verifies");
+            assert_eq!((w, h, fmt), (2400, 1200, "webm"));
+            assert!(is_current_thumbnail_master(&thumb));
+            let out = image::load_from_memory(&thumb).unwrap().to_rgba8();
+            assert_eq!(out.dimensions(), (2048, 1024));
+            assert_eq!(
+                out.get_pixel(1536, 512)[3],
+                0,
+                "transparent VP9 WebM poster must preserve alpha == 0 via libvpx-vp9 even with >64 KiB stream metadata"
+            );
+            assert!(
+                out.get_pixel(512, 512)[3] >= 250,
+                "opaque half of VP9 WebM poster must stay opaque"
+            );
+        }
+
+        // Unconditionally test the FFmpeg pixel-layout descriptor parser on
+        // fixed input (works even when `ffmpeg` is not installed on PATH).
+        let parsed = crate::core_builtin::parse_ffmpeg_pix_fmts_table(
+            "FLAGS NAME NB_COMPONENTS BITS_PER_PIXEL BIT_DEPTHS\n\
+             -----\n\
+             IO... yuv420p 3 12 8-8-8\n\
+             IO... p410le 3 30 10-10-10\n\
+             IO... p416le 3 48 16-16-16\n\
+             IO... yuv444p9le 3 27 9-9-9\n\
+             IO... rgba64be 4 64 16-16-16-16\n\
+             IO... rgb0 3 24 8-8-8\n\
+             IO... xv48le 3 48 16-16-16\n\
+             I..P. pal8 1 8 8\n\
+             IO... gbrapf32le 4 128 32-32-32-32\n",
+        );
+        assert_eq!(parsed.get("yuv420p"), Some(&2));
+        assert_eq!(parsed.get("p410le"), Some(&6));
+        assert_eq!(parsed.get("p416le"), Some(&6));
+        assert_eq!(parsed.get("yuv444p9le"), Some(&6));
+        assert_eq!(parsed.get("rgba64be"), Some(&8));
+        assert_eq!(parsed.get("rgb0"), Some(&4));
+        assert_eq!(parsed.get("xv48le"), Some(&8));
+        assert_eq!(parsed.get("pal8"), Some(&2));
+        assert_eq!(parsed.get("gbrapf32le"), Some(&16));
+
+        // Live FFmpeg descriptor & RSS estimate checks run only when `ffmpeg`
+        // is available on PATH (otherwise `source_frame_bytes_per_pixel` falls
+        // back conservatively to 8 B/px).
+        if generated {
+            assert_eq!(
+                crate::core_builtin::source_frame_bytes_per_pixel(Some("p410le")),
+                6
+            );
+            assert_eq!(
+                crate::core_builtin::source_frame_bytes_per_pixel(Some("p416le")),
+                6
+            );
+            assert_eq!(
+                crate::core_builtin::source_frame_bytes_per_pixel(Some("yuv444p9le")),
+                6
+            );
+            assert!(
+                crate::core_builtin::estimated_video_poster_bytes(
+                    7680,
+                    4320,
+                    2048,
+                    Some("yuv420p"),
+                    false,
+                ) > MEMORY
+                    && crate::core_builtin::estimated_video_poster_bytes(
+                        16_384,
+                        9_216,
+                        2048,
+                        Some("yuv420p"),
+                        false,
+                    ) <= crate::core_builtin::VIDEO_POSTER_MEMORY
+                    && crate::core_builtin::estimated_video_poster_bytes(
+                        16_384,
+                        9_216,
+                        2048,
+                        Some("rgba64be"),
+                        true,
+                    ) > crate::core_builtin::VIDEO_POSTER_MEMORY,
+                "video poster estimates must admit 16K yuv420p while rejecting 16K rgba64be above VIDEO_POSTER_MEMORY"
+            );
+        }
+    }
+
+    #[test]
+    fn discovery_16bit_png_stage_and_shrink_to_1024_succeeds() {
+        // A 2048x2048 RGBA16 PNG is preserved directly as the v3 master, so a
+        // 1024px Review thumbnail request must reserve the decoder's actual
+        // 32 MiB RGBA16 output buffer instead of assuming 4 bytes/px.
+        let mut img = image::ImageBuffer::<image::Rgba<u16>, Vec<u16>>::new(2048, 2048);
+        for (x, y, px) in img.enumerate_pixels_mut() {
+            *px = if x < 1024 {
+                let v = if (x + y) % 2 == 0 { u16::MAX } else { 0 };
+                image::Rgba([v, v, v, u16::MAX])
+            } else {
+                image::Rgba([0, 0, u16::MAX, 0])
+            };
+        }
+        let mut raw_png = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba16(img)
+            .write_to(&mut raw_png, ImageFormat::Png)
+            .unwrap();
+        let bytes = raw_png.into_inner();
+        let (w, h, ext, master, _) =
+            verify(&bytes, || false).expect("2048x2048 RGBA16 PNG stages cleanly");
+        assert_eq!((w, h, ext), (2048, 2048, "png"));
+        assert!(is_current_thumbnail_master(&master));
+
+        let shrunk = shrink(master, 1024).expect(
+            "shrinking 2048x2048 RGBA16 master to 1024px must succeed without InsufficientMemory",
+        );
+        let decoded = image::load_from_memory(&shrunk).unwrap().to_rgba8();
+        assert_eq!(decoded.dimensions(), (1024, 1024));
+        let mid_lum = decoded.get_pixel(256, 512)[0];
+        assert!(
+            (184..=192).contains(&mid_lum),
+            "16-bit PNG shrink must stay linear-light (~188 sRGB), got {mid_lum}"
+        );
+        assert_eq!(
+            decoded.get_pixel(768, 512)[3],
+            0,
+            "16-bit PNG shrink must preserve transparency"
+        );
     }
 }

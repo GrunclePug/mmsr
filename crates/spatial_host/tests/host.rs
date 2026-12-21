@@ -4678,8 +4678,9 @@ label = "Map""#,
         let thumb = api.discovery_thumbnail(&id, &item.digest).unwrap();
         assert_eq!(
             image::guess_format(&thumb).unwrap(),
-            image::ImageFormat::Jpeg
+            image::ImageFormat::Png
         );
+        assert_eq!(thumb, original);
         let approve = ApproveRequest {
             session_id: id.clone(),
             digest: item.digest.clone(),
@@ -5015,7 +5016,7 @@ label = "Map""#,
             imagesize::blob_size(&bytes).unwrap().width
         };
         let stored = side(None);
-        assert_eq!((side(Some(200)), side(Some(0))), (256, stored));
+        assert_eq!((side(Some(200)), side(Some(0))), (300, stored));
         assert_eq!(side(Some(9999)), stored);
 
         let commit = CommitSelection {

@@ -210,7 +210,7 @@ impl Discovery {
             decisions: Mutex::default(),
             review_index: Mutex::new(index),
             committing: Mutex::default(),
-            thumbnails: Mutex::new(lru::Lru::new(512, 64 << 20)),
+            thumbnails: Mutex::new(lru::Lru::new(512, 256 << 20)),
             checked_legacy_thumbs: Mutex::default(),
             metadata: Default::default(),
             pools: Mutex::new(()),

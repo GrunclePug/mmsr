@@ -54,3 +54,17 @@
 - Only fullscreen modal overlays that pause the world (`UiInputCapture::menu_open`,
   such as the pause menu or the 2D Discover overlay) suspend right-drag camera
   look.
+
+## Image and thumbnail quality rules
+
+- Never degrade images through ad-hoc low-quality thumbnail paths: no box
+  filters, no gamma-space Lanczos/bilinear downscales, no lossy 4:2:0 JPEG
+  re-encoding or double-JPEG generation loss, no `ultra_fast` BC7 compression
+  on preview/review UI tiles, and no 1-tap bilinear surface mipmaps.
+- Serve unmodified originals whenever the source already fits the requested
+  size. When downscaling or mipmap generation is required (oversized originals,
+  video posters, or GPU mip chains), every path must be perceptually identical
+  to the original: use the shared linear-light premultiplied-alpha anti-ringed
+  resampler (`spatial_api::resample`), lossless encoding (`Rgba8UnormSrgb` on
+  GPU, lossless PNG on disk), and linear-light anti-ringed GPU mipmaps with
+  high-anisotropy trilinear sampling.

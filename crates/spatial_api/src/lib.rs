@@ -19,6 +19,7 @@ mod controls;
 pub mod discovery;
 pub use discovery::*;
 mod plugins;
+pub mod resample;
 mod theme;
 mod video_dimensions;
 

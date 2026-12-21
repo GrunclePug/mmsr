@@ -5088,7 +5088,7 @@ mod discover_layout_tests {
                 matches!(
                     panel.world_commands.front(),
                     Some(DiscoverWorldCommand::SpawnBillboard { digest, bucket, tile_rect })
-                        if digest == "dig-000" && *bucket == 512 && tile_rect.width() > 1.0
+                        if digest == "dig-000" && *bucket == 1024 && tile_rect.width() > 1.0
                 ),
                 "pop-out button queues SpawnBillboard in front of the player: {:?}",
                 panel.world_commands

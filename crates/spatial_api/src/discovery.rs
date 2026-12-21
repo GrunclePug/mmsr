@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 pub const CAPABILITY_SEMANTIC_DISCOVERY: &str = "semantic_discovery";
 pub const MAX_PAGE_BYTES: u64 = 4 << 20;
-pub const MAX_PREVIEW_BYTES: u64 = 2 << 20;
+pub const MAX_PREVIEW_BYTES: u64 = 16 << 20;
 pub const MAX_ORIGINAL_BYTES: u64 = 32 << 20;
 pub const DISCOVERY_TRANSFER: &str = "discovery-transfer";
 
@@ -20,7 +20,7 @@ fn default_commit_grace_ms() -> u64 {
 }
 
 pub const DEFAULT_COMMIT_GRACE_MS: u64 = 60_000;
-pub const THUMBNAIL_BUCKETS: [u32; 4] = [256, 512, 768, 1024];
+pub const THUMBNAIL_BUCKETS: [u32; 4] = [512, 1024, 1536, 2048];
 pub const MAX_THUMBNAIL_SIDE: u32 = THUMBNAIL_BUCKETS[THUMBNAIL_BUCKETS.len() - 1];
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

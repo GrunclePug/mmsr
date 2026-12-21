@@ -5,6 +5,7 @@ use std::fs;
 use std::io::{self, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -490,14 +491,21 @@ fn animation_duration(path: &Path, mime: &str, cancelled: &impl Fn() -> bool) ->
     (milliseconds > 0).then_some(milliseconds as f64 / 1000.0)
 }
 
-pub(crate) fn av_metadata(
+/// Maximum JSON payload drained from `ffprobe` stdout (2 MiB) so pathological
+/// container metadata cannot cause unbounded allocations.
+const MAX_FFPROBE_JSON_BYTES: usize = 2 << 20;
+
+/// Runs `ffprobe` while concurrently draining bounded stdout on a worker thread
+/// so containers with large metadata (> 64 KiB OS pipe buffer) can never
+/// deadlock and time out before `ffprobe` exits.
+fn run_ffprobe_json(
     path: &Path,
+    entries: &str,
     cancelled: &impl Fn() -> bool,
-) -> Option<BTreeMap<String, FacetValue>> {
-    let entries = format!(
-        "stream=width,height:{}:format=duration",
-        spatial_api::FFPROBE_DISPLAY_MATRIX_ENTRIES
-    );
+) -> Option<serde_json::Value> {
+    use std::io::Read;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     let mut child = Command::new("ffprobe")
         .args([
             "-v",
@@ -505,7 +513,7 @@ pub(crate) fn av_metadata(
             "-protocol_whitelist",
             "file",
             "-show_entries",
-            &entries,
+            entries,
             "-select_streams",
             "V:0",
             "-of",
@@ -517,22 +525,61 @@ pub(crate) fn av_metadata(
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
+    let stdout = child.stdout.take()?;
+    let overflowed = AtomicBool::new(false);
     let deadline = Instant::now() + Duration::from_secs(3);
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => break,
-            Ok(None) if !cancelled() && Instant::now() < deadline => {
-                thread::sleep(Duration::from_millis(20))
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
+
+    let json_bytes: Option<Vec<u8>> = thread::scope(|scope| {
+        let reader = scope.spawn(|| {
+            let mut buf = Vec::new();
+            let mut limited = stdout.take((MAX_FFPROBE_JSON_BYTES as u64) + 1);
+            if limited.read_to_end(&mut buf).is_err() {
                 return None;
             }
+            if buf.len() > MAX_FFPROBE_JSON_BYTES {
+                overflowed.store(true, Ordering::Release);
+                return None;
+            }
+            Some(buf)
+        });
+        let child_ok = loop {
+            if overflowed.load(Ordering::Acquire) {
+                let _ = child.kill();
+                let _ = child.wait();
+                break false;
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => break status.success(),
+                Ok(None) if !cancelled() && Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break false;
+                }
+            }
+        };
+        let bytes = reader.join().ok().flatten();
+        if child_ok {
+            bytes
+        } else {
+            None
         }
-    }
-    let output = child.wait_with_output().ok()?;
-    let report: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
+    });
+
+    serde_json::from_slice(&json_bytes?).ok()
+}
+
+pub(crate) fn av_metadata(
+    path: &Path,
+    cancelled: &impl Fn() -> bool,
+) -> Option<BTreeMap<String, FacetValue>> {
+    let entries = format!(
+        "stream=width,height:{}:format=duration",
+        spatial_api::FFPROBE_DISPLAY_MATRIX_ENTRIES
+    );
+    let report = run_ffprobe_json(path, &entries, cancelled)?;
     let mut facets = BTreeMap::new();
     if let Some(duration) = report["format"]["duration"]
         .as_str()
@@ -556,12 +603,380 @@ pub(crate) fn av_metadata(
     Some(facets)
 }
 
+/// Process-wide host static-image decode budget (256 MiB).
+pub(crate) const DECODE_MEMORY: u64 = 256 << 20;
+/// Bounded video-poster subprocess decode budget (1.75 GiB), sized so a single
+/// DCI 16K video frame decode + PAM packet + resampler strip fits exclusively
+/// while preventing concurrent 8K/16K FFmpeg subprocesses from stacking RAM.
+pub(crate) const VIDEO_POSTER_MEMORY: u64 = 1792 << 20;
+
+pub(crate) struct DecodeGate {
+    limit: u64,
+    used: Mutex<u64>,
+    ready: Condvar,
+}
+
+pub(crate) struct DecodeReservation<'a> {
+    gate: &'a DecodeGate,
+    weight: u64,
+}
+
+impl DecodeGate {
+    pub(crate) const fn new(limit: u64) -> Self {
+        Self {
+            limit,
+            used: Mutex::new(0),
+            ready: Condvar::new(),
+        }
+    }
+
+    pub(crate) fn acquire(
+        &self,
+        weight: u64,
+        cancel: &impl Fn() -> bool,
+    ) -> anyhow::Result<DecodeReservation<'_>> {
+        anyhow::ensure!(weight <= self.limit, "Image exceeds decode memory limit");
+        let mut used = self.used.lock().unwrap();
+        loop {
+            anyhow::ensure!(!cancel(), "Cancelled");
+            if *used <= self.limit - weight {
+                *used += weight;
+                return Ok(DecodeReservation { gate: self, weight });
+            }
+            used = self
+                .ready
+                .wait_timeout(used, Duration::from_millis(50))
+                .unwrap()
+                .0;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn used_bytes(&self) -> u64 {
+        *self.used.lock().unwrap()
+    }
+}
+
+impl Drop for DecodeReservation<'_> {
+    fn drop(&mut self) {
+        *self.gate.used.lock().unwrap() -= self.weight;
+        self.gate.ready.notify_all();
+    }
+}
+
+pub(crate) static DECODE: DecodeGate = DecodeGate::new(DECODE_MEMORY);
+pub(crate) static VIDEO_POSTER_DECODE: DecodeGate = DecodeGate::new(VIDEO_POSTER_MEMORY);
+
+/// Maximum admitted video poster frame pixel count (DCI 16K = 16384x9216).
+const MAX_VIDEO_POSTER_PIXELS: u64 = 16_384 * 9_216;
+
+struct VideoStreamInfo {
+    width: Option<u32>,
+    height: Option<u32>,
+    codec_name: Option<String>,
+    pix_fmt: Option<String>,
+    alpha_mode: bool,
+}
+
+fn pix_fmt_may_have_alpha(pix_fmt: Option<&str>) -> bool {
+    let Some(fmt) = pix_fmt else {
+        return true;
+    };
+    let lower = fmt.to_ascii_lowercase();
+    lower == "pal8"
+        || lower.starts_with("rgba")
+        || lower.starts_with("bgra")
+        || lower.starts_with("argb")
+        || lower.starts_with("abgr")
+        || lower.starts_with("yuva")
+        || lower.starts_with("gbrap")
+        || lower.starts_with("ya")
+        || lower.starts_with("ayuv")
+        || lower.starts_with("vuya")
+}
+
+/// Parses `ffmpeg -hide_banner -pix_fmts` output into a per-format decoded
+/// frame bytes-per-pixel table (`BITS_PER_PIXEL` scaled by per-component
+/// byte-aligned storage, plus 3-component padded packed formats and `pal8`).
+pub(crate) fn parse_ffmpeg_pix_fmts_table(text: &str) -> BTreeMap<String, u64> {
+    let mut map = BTreeMap::new();
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(flags), Some(name), Some(_nb_comp), Some(bpp_s), Some(depths_s)) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) else {
+            continue;
+        };
+        if flags == "FLAGS" || flags.starts_with('-') || flags.contains('H') {
+            continue;
+        }
+        let Ok(bpp) = bpp_s.parse::<u64>() else {
+            continue;
+        };
+        let mut nominal_bits = 0u64;
+        let mut storage_bits = 0u64;
+        for d_str in depths_s.split('-') {
+            let Ok(d) = d_str.parse::<u64>() else {
+                nominal_bits = 0;
+                break;
+            };
+            nominal_bits = nominal_bits.saturating_add(d);
+            storage_bits = storage_bits.saturating_add(d.div_ceil(8).saturating_mul(8));
+        }
+        if nominal_bits == 0 {
+            continue;
+        }
+        let lower = name.to_ascii_lowercase();
+        let mut bytes = bpp
+            .saturating_mul(storage_bits)
+            .div_ceil(nominal_bits.saturating_mul(8));
+        if matches!(lower.as_str(), "0rgb" | "rgb0" | "0bgr" | "bgr0" | "vuyx") {
+            bytes = bytes.max(4);
+        } else if lower.starts_with("xv36") || lower.starts_with("xv48") {
+            bytes = bytes.max(8);
+        } else if lower == "pal8" {
+            bytes = bytes.max(2);
+        }
+        map.insert(lower, bytes.max(1));
+    }
+    map
+}
+
+fn ffmpeg_pix_fmt_bytes_per_pixel_table() -> &'static BTreeMap<String, u64> {
+    static TABLE: std::sync::OnceLock<BTreeMap<String, u64>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let Ok(output) = Command::new("ffmpeg")
+            .args(["-nostdin", "-hide_banner", "-v", "error", "-pix_fmts"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        else {
+            return BTreeMap::new();
+        };
+        if !output.status.success() {
+            return BTreeMap::new();
+        }
+        parse_ffmpeg_pix_fmts_table(&String::from_utf8_lossy(&output.stdout))
+    })
+}
+
+/// Exact-or-conservative per-pixel decoded source-frame footprint (bytes/pixel)
+/// using FFmpeg's own pixel format descriptors (falling back conservatively to
+/// 8 B/px, or 16 B/px for float formats, if FFmpeg is unavailable).
+pub(crate) fn source_frame_bytes_per_pixel(pix_fmt: Option<&str>) -> u64 {
+    let Some(fmt) = pix_fmt else {
+        return 8;
+    };
+    let lower = fmt.to_ascii_lowercase();
+    if let Some(&bytes) = ffmpeg_pix_fmt_bytes_per_pixel_table().get(&lower) {
+        return bytes;
+    }
+    if lower.contains("f32") || lower.contains("32f") {
+        16
+    } else {
+        8
+    }
+}
+
+fn probe_video_stream_info(path: &Path, cancelled: &impl Fn() -> bool) -> Option<VideoStreamInfo> {
+    // Request ONLY `alpha_mode` stream tags (plus dimensions, codec, pix_fmt,
+    // and display matrix) so unrelated long stream titles/metadata are never
+    // serialized, while `run_ffprobe_json` also drains bounded stdout concurrently.
+    let entries = format!(
+        "stream=width,height,codec_name,pix_fmt:stream_tags=alpha_mode,ALPHA_MODE:{}",
+        spatial_api::FFPROBE_DISPLAY_MATRIX_ENTRIES
+    );
+    let report = run_ffprobe_json(path, &entries, cancelled)?;
+    let stream = report["streams"].get(0)?;
+    let (width, height) =
+        if let Some((w, h)) = spatial_api::ffprobe_stream_displayed_dimensions(stream) {
+            (Some(w), Some(h))
+        } else {
+            (
+                stream["width"].as_u64().and_then(|v| u32::try_from(v).ok()),
+                stream["height"]
+                    .as_u64()
+                    .and_then(|v| u32::try_from(v).ok()),
+            )
+        };
+    let codec_name = stream["codec_name"].as_str().map(str::to_ascii_lowercase);
+    let pix_fmt = stream["pix_fmt"].as_str().map(str::to_owned);
+    let alpha_mode = stream["tags"].as_object().is_some_and(|tags| {
+        tags.iter().any(|(k, v)| {
+            k.eq_ignore_ascii_case("alpha_mode") && v.as_str().is_some_and(|s| s.trim() == "1")
+        })
+    });
+    Some(VideoStreamInfo {
+        width,
+        height,
+        codec_name,
+        pix_fmt,
+        alpha_mode,
+    })
+}
+
+/// Estimates combined FFmpeg subprocess RSS (source pixel layout + codec
+/// reference/scratch buffers + swscale RGB/RGBA frame + PAM packet) plus
+/// host-side streaming resampler memory for a video poster extraction.
+pub(crate) fn estimated_video_poster_bytes(
+    raw_w: u32,
+    raw_h: u32,
+    max_side: u32,
+    pix_fmt: Option<&str>,
+    need_alpha: bool,
+) -> u64 {
+    let pixels = u64::from(raw_w).saturating_mul(u64::from(raw_h));
+    let src_bpp = source_frame_bytes_per_pixel(pix_fmt);
+    let bpp_out = if need_alpha { 4u64 } else { 3u64 };
+    // Charge 2x source frame (decoded frame + reference/decompression scratch)
+    // plus 2x output frame (swscale RGB/RGBA + PAM packet) plus base process RSS.
+    let ffmpeg_bytes = (96 << 20) + pixels.saturating_mul(src_bpp.saturating_mul(2) + 2 * bpp_out);
+    let (dst_w, dst_h) = spatial_api::resample::fit_dimensions_in_cap(raw_w, raw_h, max_side);
+    let host_bytes = if dst_w == raw_w && dst_h == raw_h {
+        pixels.saturating_mul(4)
+    } else {
+        spatial_api::resample::resample_scratch_bytes(raw_w, raw_h, dst_w, dst_h)
+    };
+    ffmpeg_bytes.saturating_add(host_bytes)
+}
+
+/// Maximum single allocation permitted inside FFmpeg (`-max_alloc`), sized so
+/// one DCI 16K `rgba` frame (~576 MiB) succeeds while a single 16K `rgba64`
+/// frame (~1.15 GiB) is rejected inside `av_malloc` on every platform.
+const FFMPEG_MAX_SINGLE_ALLOC_BYTES: u64 = 640 << 20;
+
+#[cfg(target_os = "linux")]
+fn child_rss_bytes(pid: u32) -> Option<u64> {
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            let kb = rest.split_whitespace().next()?.parse::<u64>().ok()?;
+            return kb.checked_mul(1024);
+        }
+    }
+    None
+}
+
+fn encode_bounded_poster_png(
+    mut rgba: Vec<u8>,
+    mut width: u32,
+    mut height: u32,
+) -> Option<Vec<u8>> {
+    use image::{
+        codecs::png::{CompressionType, FilterType, PngEncoder},
+        ExtendedColorType, ImageEncoder,
+    };
+    let min_side = spatial_api::THUMBNAIL_BUCKETS[0];
+    loop {
+        let has_alpha = rgba.chunks_exact(4).any(|px| px[3] < 255);
+        let rgb_buf;
+        let (pixels, color) = if has_alpha {
+            (rgba.as_slice(), ExtendedColorType::Rgba8)
+        } else {
+            let mut rgb = Vec::with_capacity((width as usize) * (height as usize) * 3);
+            for px in rgba.chunks_exact(4) {
+                rgb.extend_from_slice(&px[..3]);
+            }
+            rgb_buf = rgb;
+            (rgb_buf.as_slice(), ExtendedColorType::Rgb8)
+        };
+        for compression in [CompressionType::Fast, CompressionType::Default] {
+            let mut out = Vec::new();
+            let encoder = PngEncoder::new_with_quality(&mut out, compression, FilterType::Adaptive);
+            if encoder.write_image(pixels, width, height, color).is_ok()
+                && out.len() as u64 <= spatial_api::MAX_PREVIEW_BYTES
+            {
+                return Some(out);
+            }
+        }
+        let current_max = width.max(height);
+        if current_max <= min_side {
+            return None;
+        }
+        let next_side = (current_max * 3 / 4).max(min_side);
+        let (dst_w, dst_h) = spatial_api::resample::fit_dimensions_in_cap(width, height, next_side);
+        rgba = spatial_api::resample::downsample_rgba8_linear_antiring(
+            &rgba, width, height, dst_w, dst_h,
+        );
+        width = dst_w;
+        height = dst_h;
+    }
+}
+
 pub(crate) fn video_poster(
     path: &Path,
     cache: &Path,
     cancelled: &impl Fn() -> bool,
 ) -> Option<Representation> {
-    video_poster_sized(path, cache, 512, cancelled)
+    video_poster_sized(path, cache, spatial_api::MAX_THUMBNAIL_SIDE, cancelled)
+}
+
+/// Parses a Netpbm PAM (`P7`) header from `reader` (bounded to 4 KiB) and
+/// returns the post-rotation decoded `(width, height, channels)` for 8-bit
+/// `RGB` (`DEPTH 3`) or `RGB_ALPHA` (`DEPTH 4`, `MAXVAL 255`).
+fn read_pam_header<R: std::io::BufRead>(reader: &mut R) -> Option<(u32, u32, u8)> {
+    let mut line = String::new();
+    let mut total_bytes = 0usize;
+    const MAX_HEADER_BYTES: usize = 4096;
+
+    let read_line = |reader: &mut R, line: &mut String, total: &mut usize| -> Option<bool> {
+        line.clear();
+        let n = reader.read_line(line).ok()?;
+        if n == 0 {
+            return Some(false);
+        }
+        *total = total.checked_add(n)?;
+        if *total > MAX_HEADER_BYTES {
+            return None;
+        }
+        Some(true)
+    };
+
+    if !read_line(reader, &mut line, &mut total_bytes)? || line.trim() != "P7" {
+        return None;
+    }
+    let mut width = None;
+    let mut height = None;
+    let mut depth = None;
+    let mut maxval = None;
+    let mut tupltype: Option<String> = None;
+    let mut saw_endhdr = false;
+    while read_line(reader, &mut line, &mut total_bytes)? {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed == "ENDHDR" {
+            saw_endhdr = true;
+            break;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let key = parts.next()?;
+        let val = parts.next()?;
+        match key {
+            "WIDTH" => width = val.parse::<u32>().ok(),
+            "HEIGHT" => height = val.parse::<u32>().ok(),
+            "DEPTH" => depth = val.parse::<u32>().ok(),
+            "MAXVAL" => maxval = val.parse::<u32>().ok(),
+            "TUPLTYPE" => tupltype = Some(val.to_owned()),
+            _ => {}
+        }
+    }
+    if !saw_endhdr || maxval != Some(255) {
+        return None;
+    }
+    let channels = match (depth, tupltype.as_deref()) {
+        (Some(4), Some("RGB_ALPHA") | None) => 4u8,
+        (Some(3), Some("RGB") | None) => 3u8,
+        _ => return None,
+    };
+    let w = width.filter(|&v| v > 0)?;
+    let h = height.filter(|&v| v > 0)?;
+    Some((w, h, channels))
 }
 
 pub(crate) fn video_poster_sized(
@@ -570,75 +985,285 @@ pub(crate) fn video_poster_sized(
     max_side: u32,
     cancelled: &impl Fn() -> bool,
 ) -> Option<Representation> {
+    use std::io::Read;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     let max_side = max_side.max(1);
     let stamp = file_stamp(path).ok()?;
     let fingerprint =
-        serde_json::to_vec(&("first-video-stream-hq", max_side, path, &stamp)).ok()?;
+        serde_json::to_vec(&("first-video-stream-lossless-v5", max_side, path, &stamp)).ok()?;
     let key = hex::encode(Sha256::digest(fingerprint));
     fs::create_dir_all(cache).ok()?;
-    let poster = cache.join(format!("{key}.jpg"));
+    let poster = cache.join(format!("{key}.png"));
     if !poster.is_file() {
-        let temp = tempfile::Builder::new()
-            .suffix(".jpg")
-            .tempfile_in(cache)
-            .ok()?;
-        let scale_filter = format!(
-            "scale='min({max_side},iw)':'min({max_side},ih)':force_original_aspect_ratio=decrease:flags=lanczos"
+        // Probe stream dimensions, codec, pixel format, and WebM `alpha_mode`
+        // BEFORE selecting a decoder or spawning ffmpeg. Fail closed if probing
+        // fails so we never silently downgrade alpha-tagged WebM streams to an
+        // opaque decoder or bypass pixel-format-aware memory admission.
+        let info = probe_video_stream_info(path, cancelled)?;
+        let (probed_w, probed_h) = (info.width?, info.height?);
+        let probed_pixels = u64::from(probed_w).checked_mul(u64::from(probed_h))?;
+        if !(1..=MAX_VIDEO_POSTER_PIXELS).contains(&probed_pixels) {
+            return None;
+        }
+        let alpha_mode = info.alpha_mode;
+        let need_alpha = alpha_mode || pix_fmt_may_have_alpha(info.pix_fmt.as_deref());
+        let input_decoder = if alpha_mode {
+            match info.codec_name.as_deref() {
+                Some("vp9") => Some("libvpx-vp9"),
+                Some("vp8") => Some("libvpx"),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let poster_weight = estimated_video_poster_bytes(
+            probed_w,
+            probed_h,
+            max_side,
+            info.pix_fmt.as_deref(),
+            need_alpha,
         );
-        let mut child = Command::new("ffmpeg")
-            .args([
-                "-nostdin",
-                "-v",
-                "error",
-                "-y",
-                "-protocol_whitelist",
-                "file",
-                "-threads",
-                "1",
-                "-filter_threads",
-                "1",
-                "-i",
-            ])
+        // Acquire VIDEO_POSTER_DECODE before DECODE (strict DAG, deadlock-free):
+        // serializes heavy 8K/16K FFmpeg subprocesses exclusively while sharing
+        // up to DECODE_MEMORY with concurrent static image decodes.
+        let _video_reservation = VIDEO_POSTER_DECODE.acquire(poster_weight, cancelled).ok()?;
+        let _decode_reservation = DECODE
+            .acquire(poster_weight.min(DECODE_MEMORY), cancelled)
+            .ok()?;
+
+        let max_alloc_arg = FFMPEG_MAX_SINGLE_ALLOC_BYTES.to_string();
+        let mut cmd = Command::new("ffmpeg");
+        cmd.args([
+            "-nostdin",
+            "-v",
+            "error",
+            "-max_alloc",
+            &max_alloc_arg,
+            "-protocol_whitelist",
+            "file",
+            "-threads",
+            "1",
+            "-filter_threads",
+            "1",
+        ]);
+        if let Some(decoder) = input_decoder {
+            cmd.args(["-c:v", decoder]);
+        }
+        let mut child = cmd
+            .arg("-i")
             .arg(path)
             .args([
                 "-map",
                 "0:V:0",
                 "-frames:v",
                 "1",
-                "-vf",
-                &scale_filter,
-                "-q:v",
-                "2",
+                "-f",
+                "image2pipe",
+                "-vcodec",
+                "pam",
+                "-pix_fmt",
+                if need_alpha { "rgba" } else { "rgb24" },
+                "pipe:1",
             ])
-            .arg(temp.path())
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
             .ok()?;
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) if status.success() => break,
-                Ok(None) if !cancelled() && Instant::now() < deadline => {
-                    thread::sleep(Duration::from_millis(20))
-                }
-                _ => {
+
+        let stdout = child.stdout.take()?;
+        let aborted = AtomicBool::new(false);
+        let reader_done = AtomicBool::new(false);
+        let timeout = if probed_pixels > 16_000_000 {
+            if cfg!(debug_assertions) {
+                Duration::from_secs(90)
+            } else {
+                Duration::from_secs(15)
+            }
+        } else {
+            Duration::from_secs(5)
+        };
+        let deadline = Instant::now() + timeout;
+
+        let rgba_result: Option<(Vec<u8>, u32, u32)> = thread::scope(|scope| {
+            let reader = scope.spawn(|| {
+                let mut reader = BufReader::with_capacity(256 << 10, stdout);
+                let out = (|| -> Option<(Vec<u8>, u32, u32)> {
+                    let (raw_w, raw_h, channels) = read_pam_header(&mut reader)?;
+                    let pixels = u64::from(raw_w).checked_mul(u64::from(raw_h))?;
+                    if !(1..=MAX_VIDEO_POSTER_PIXELS).contains(&pixels) {
+                        return None;
+                    }
+                    let (dst_w, dst_h) =
+                        spatial_api::resample::fit_dimensions_in_cap(raw_w, raw_h, max_side);
+                    let src_row_bytes = (raw_w as usize).checked_mul(usize::from(channels))?;
+                    let res = if dst_w == raw_w && dst_h == raw_h {
+                        let out_row_bytes = (raw_w as usize).checked_mul(4)?;
+                        let mut out = vec![0u8; out_row_bytes.checked_mul(raw_h as usize)?];
+                        if channels == 4 {
+                            for sy in 0..raw_h as usize {
+                                if aborted.load(Ordering::Relaxed) {
+                                    return None;
+                                }
+                                let dst = &mut out[sy * out_row_bytes..(sy + 1) * out_row_bytes];
+                                if reader.read_exact(dst).is_err() {
+                                    return None;
+                                }
+                            }
+                        } else {
+                            let mut raw_row = vec![0u8; src_row_bytes];
+                            for sy in 0..raw_h as usize {
+                                if aborted.load(Ordering::Relaxed) {
+                                    return None;
+                                }
+                                if reader.read_exact(&mut raw_row).is_err() {
+                                    return None;
+                                }
+                                let dst = &mut out[sy * out_row_bytes..(sy + 1) * out_row_bytes];
+                                for (dst_px, px) in
+                                    dst.chunks_exact_mut(4).zip(raw_row.chunks_exact(3))
+                                {
+                                    dst_px[0] = px[0];
+                                    dst_px[1] = px[1];
+                                    dst_px[2] = px[2];
+                                    dst_px[3] = 255;
+                                }
+                            }
+                        }
+                        Some(out)
+                    } else {
+                        let lut = spatial_api::resample::srgb_u8_to_linear_lut();
+                        let mut raw_row = vec![0u8; src_row_bytes];
+                        let mut next_row = 0u32;
+                        spatial_api::resample::try_downsample_rows_linear_antiring(
+                            raw_w,
+                            raw_h,
+                            dst_w,
+                            dst_h,
+                            |sy, dst_row| {
+                                if aborted.load(Ordering::Relaxed) || sy != next_row {
+                                    return Err(());
+                                }
+                                reader.read_exact(&mut raw_row).map_err(|_| ())?;
+                                next_row += 1;
+                                if channels == 4 {
+                                    for (out_px, px) in
+                                        dst_row.iter_mut().zip(raw_row.chunks_exact(4))
+                                    {
+                                        let a = f32::from(px[3]) * (1.0 / 255.0);
+                                        *out_px = [
+                                            lut[px[0] as usize] * a,
+                                            lut[px[1] as usize] * a,
+                                            lut[px[2] as usize] * a,
+                                            a,
+                                        ];
+                                    }
+                                } else {
+                                    for (out_px, px) in
+                                        dst_row.iter_mut().zip(raw_row.chunks_exact(3))
+                                    {
+                                        *out_px = [
+                                            lut[px[0] as usize],
+                                            lut[px[1] as usize],
+                                            lut[px[2] as usize],
+                                            1.0,
+                                        ];
+                                    }
+                                }
+                                Ok(())
+                            },
+                        )
+                        .ok()
+                        .and_then(|out| {
+                            // Drain any remaining tail rows (e.g. if the last output
+                            // pixel's support ended before raw_h - 1) so ffmpeg sees
+                            // clean pipe consumption rather than SIGPIPE.
+                            while next_row < raw_h {
+                                if aborted.load(Ordering::Relaxed) {
+                                    return None;
+                                }
+                                if reader.read_exact(&mut raw_row).is_err() {
+                                    return None;
+                                }
+                                next_row += 1;
+                            }
+                            Some(out)
+                        })
+                    }?;
+                    // Reject unexpected trailing bytes (frame dimension mismatch).
+                    let mut extra = [0u8; 1];
+                    if matches!(reader.read(&mut extra), Ok(0)) {
+                        Some((res, dst_w, dst_h))
+                    } else {
+                        None
+                    }
+                })();
+                drop(reader);
+                reader_done.store(true, Ordering::Release);
+                out
+            });
+
+            let child_ok = loop {
+                let over_rss = {
+                    #[cfg(target_os = "linux")]
+                    {
+                        child_rss_bytes(child.id()).is_some_and(|rss| rss > VIDEO_POSTER_MEMORY)
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        false
+                    }
+                };
+                if over_rss {
+                    aborted.store(true, Ordering::Relaxed);
                     let _ = child.kill();
                     let _ = child.wait();
-                    return None;
+                    break false;
                 }
+                match child.try_wait() {
+                    Ok(Some(status)) => break status.success(),
+                    Ok(None) if !cancelled() && Instant::now() < deadline => {
+                        if reader_done.load(Ordering::Acquire) {
+                            // Give ffmpeg a short moment to flush exit cleanly.
+                            thread::sleep(Duration::from_millis(10));
+                        } else {
+                            thread::sleep(Duration::from_millis(20));
+                        }
+                    }
+                    _ => {
+                        aborted.store(true, Ordering::Release);
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break false;
+                    }
+                }
+            };
+
+            let frame = reader.join().ok().flatten();
+            if child_ok {
+                frame
+            } else {
+                None
             }
-        }
+        });
+
+        let (rgba, dst_w, dst_h) = rgba_result?;
         if file_stamp(path).ok().as_ref() != Some(&stamp) {
             return None;
         }
+        let png_bytes = encode_bounded_poster_png(rgba, dst_w, dst_h)?;
+        let mut temp = tempfile::Builder::new()
+            .suffix(".png")
+            .tempfile_in(cache)
+            .ok()?;
+        std::io::Write::write_all(temp.as_file_mut(), &png_bytes).ok()?;
         temp.persist(&poster).ok()?;
     }
     let size = imagesize::size(&poster).ok()?;
     Some(Representation {
         role: RepresentationRole::Poster,
-        mime: "image/jpeg".into(),
+        mime: "image/png".into(),
         stamp: file_stamp(&poster).ok(),
         access: RepresentationAccess::FilePath {
             path: poster.to_str()?.into(),

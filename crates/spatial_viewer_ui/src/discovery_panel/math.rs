@@ -1164,11 +1164,12 @@ pub fn format_match_score(match_score: f64, delta_raw: f64) -> (String, String) 
     (format!("{pct}%"), format!("{sign}{:.1}", delta_pp.abs()))
 }
 
-/// Chooses the thumbnail bucket (`256`, `512`, `768`, `1024`) for a cell width
-/// in logical pixels at `scale_factor` (E7), with a 1.5× supersampling margin
-/// so hardware mipmap filtering renders crisp thumbnails without softening.
+/// Chooses the thumbnail bucket (`512`, `1024`, `1536`, `2048`) for a cell
+/// width in logical pixels at `scale_factor`, floored at `1024` with a 2×
+/// supersampling margin so Review tiles serve unmodified originals whenever
+/// possible and render razor-sharp mipmapped textures up close in 3D.
 pub fn thumbnail_bucket(cell_width_logical: f32, scale_factor: f32) -> u32 {
-    let want = (cell_width_logical * scale_factor.max(1.0) * 1.5).ceil() as u32;
+    let want = ((cell_width_logical * scale_factor.max(1.0) * 2.0).ceil() as u32).max(1024);
     for &bucket in &spatial_api::THUMBNAIL_BUCKETS {
         if want <= bucket {
             return bucket;

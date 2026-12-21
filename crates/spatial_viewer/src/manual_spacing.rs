@@ -812,11 +812,11 @@ pub struct SelectionDragStores<'w> {
     view_bounds: Option<Res<'w, ViewBounds>>,
 }
 
-/// Every placeable's transform, which the selection writes to move it.
+/// Every placeable's transform and bounds, which the selection writes to move it.
 type PlaceableTransforms<'w, 's> = Query<
     'w,
     's,
-    &'static mut Transform,
+    (&'static mut Transform, &'static Placeable),
     (
         With<Placeable>,
         Without<MediaBillboard>,
@@ -1468,62 +1468,44 @@ pub fn handle_selection_and_drag(
             }
 
             let min_distance = stores.scene.billboard_world_size;
-            // Keep a placeable's orientation steady under cursor drags; only
-            // turn it (roll-free, around the camera's world-space turn axis)
-            // when the player turns the camera while carrying it, so dragging a
-            // window never rotates or tilts it.
-            let placeable_next_rotation = |current: Quat| {
-                if camera_turn != Quat::IDENTITY {
-                    let (yaw, pitch) = yaw_pitch_from_rotation((camera_turn * current).normalize());
-                    fly_camera_rotation(yaw, pitch.clamp(-MAX_CAMERA_PITCH, MAX_CAMERA_PITCH))
-                } else {
-                    current
-                }
-            };
             let rot_offset =
                 |position: Vec3| rotation * (position + player_delta - camera_position);
-            // When an off-center Placeable handle is grabbed, compute one
-            // shared rigid translation (`rot_shift + wheel_shift`) so the
-            // grabbed local point stays glued to the cursor ray, every
-            // co-selected member preserves rigid pairwise spacing, and wheel
-            // motion stops at the nearest member's minimum camera distance.
-            let off_center_grab =
-                match *grabbed {
-                    Grabbed::Placeable {
-                        entity, grab_local, ..
-                    } if grab_local != Vec2::ZERO => queries
-                        .placeable_transforms
-                        .get(entity)
-                        .ok()
-                        .map(|transform| {
-                            let scaled_local = grab_local.extend(0.0) * transform.scale;
-                            let next_rotation = placeable_next_rotation(transform.rotation);
-                            let rot_shift = rotation * (transform.rotation * scaled_local)
-                                - next_rotation * scaled_local;
-                            let grabbed_world =
-                                transform.translation + transform.rotation * scaled_local;
-                            (rot_offset(grabbed_world), rot_shift)
-                        }),
-                    _ => None,
-                };
-            let shared_shift = off_center_grab.map(|(grab_offset, rot_shift)| {
-                let desired_wheel_shift =
-                    scale_offset_depth(grab_offset, distance_scale, min_distance) - grab_offset;
-                let wheel_shift = if desired_wheel_shift.length_squared() > f32::EPSILON {
-                    let mut max_fraction = 1.0_f32;
-                    let mut constrain = |position: Vec3| {
+            // When an off-center Placeable handle is grabbed, solve its exact
+            // closed-form upright camera-facing rotation and sweep along the
+            // cursor ray to the first feasible depth >= desired_depth where
+            // every moving member clears its minimum camera distance floor
+            // (preserving rigid pairwise spacing and exact cursor alignment).
+            let dominant_floor_blocker =
+                |total_shift: Vec3, dir: Vec3| -> Option<(Vec3, f32, f32)> {
+                    let mut worst: Option<(Vec3, f32, f32)> = None;
+                    let mut check = |position: Vec3| {
                         let before = position + player_delta - camera_position;
                         let floor = min_distance.min(before.length());
-                        let post_rot = rotation * before + rot_shift;
-                        max_fraction = max_fraction.min(max_safe_displacement_fraction(
-                            post_rot,
-                            desired_wheel_shift,
-                            floor,
-                        ));
+                        let rot_before = rotation * before;
+                        let after = rot_before + total_shift;
+                        let dist_sq = after.length_squared();
+                        let floor_tol = (floor - 1e-5).max(0.0);
+                        if dist_sq < floor_tol * floor_tol {
+                            // Unique positive root of `|after + s * dir|^2 = floor^2`,
+                            // rationalized for `b >= 0` to avoid cancellation.
+                            let b = f64::from(after.dot(dir));
+                            let gap =
+                                (f64::from(floor) * f64::from(floor) - f64::from(dist_sq)).max(0.0);
+                            let root = (b * b + gap).sqrt();
+                            let s = if b >= 0.0 {
+                                gap / (b + root)
+                            } else {
+                                -b + root
+                            };
+                            let s = s.max(1e-5) as f32;
+                            if worst.is_none_or(|(_, _, prev)| s > prev) {
+                                worst = Some((rot_before, floor, s));
+                            }
+                        }
                     };
                     for (billboard, transform) in &queries.billboard_transforms {
                         if moving.images.contains(&billboard.image_id) {
-                            constrain(transform.translation);
+                            check(transform.translation);
                         }
                     }
                     for &image_id in &moving.images {
@@ -1537,23 +1519,140 @@ pub fn handle_selection_and_drag(
                             .filter(|point| point.image_id == image_id)
                             .map(|point| point.position)
                         {
-                            constrain(current);
+                            check(current);
                         }
                     }
                     for &folder in &moving.folders {
-                        constrain(stores.scene.folders.folders[folder].home);
+                        check(stores.scene.folders.folders[folder].home);
                     }
                     for &entity in &moving.placeables {
-                        if let Ok(transform) = queries.placeable_transforms.get(entity) {
-                            constrain(transform.translation);
+                        if let Ok((transform, _)) = queries.placeable_transforms.get(entity) {
+                            check(transform.translation);
                         }
                     }
-                    desired_wheel_shift * max_fraction
-                } else {
-                    Vec3::ZERO
+                    worst
                 };
-                rot_shift + wheel_shift
-            });
+            let moving_count = moving.images.len() + moving.folders.len() + moving.placeables.len();
+            let mut off_center_infeasible = false;
+            let off_center_solution =
+                match *grabbed {
+                    Grabbed::Placeable {
+                        entity, grab_local, ..
+                    } if grab_local != Vec2::ZERO => {
+                        queries.placeable_transforms.get(entity).ok().map(
+                            |(transform, placeable)| {
+                                let scaled_local = grab_local.extend(0.0) * transform.scale;
+                                let middle_local =
+                                    placeable.bounds.center().extend(0.0) * transform.scale;
+                                let grabbed_world =
+                                    transform.translation + transform.rotation * scaled_local;
+                                let grab_offset = rot_offset(grabbed_world);
+                                let desired_depth =
+                                    scale_offset_depth(grab_offset, distance_scale, min_distance)
+                                        .length();
+                                let grab_dir = grab_offset.try_normalize();
+                                let solve_at_depth = |depth: f32| {
+                                    let target_offset =
+                                        grab_dir.map_or(grab_offset, |dir| dir * depth.max(1e-4));
+                                    let wheel_shift = target_offset - grab_offset;
+                                    let next_rotation = upright_placeable_rotation_around_anchor(
+                                        target_offset,
+                                        scaled_local,
+                                        middle_local,
+                                        transform.rotation,
+                                    );
+                                    let rot_shift = rotation * (transform.rotation * scaled_local)
+                                        - next_rotation * scaled_local;
+                                    (next_rotation, rot_shift + wheel_shift)
+                                };
+                                let mut depth = desired_depth;
+                                let mut solution = solve_at_depth(depth);
+                                if let Some(dir) = grab_dir {
+                                    // Event-driven 1D interval sweep preserving the invariant
+                                    // that no feasible depth exists in `[desired_depth, depth)`:
+                                    // whenever the dominant blocker `k` clears before `depth + s`,
+                                    // bisect `k`'s exact exit depth so we never jump over a
+                                    // feasible gap between disjoint blocked intervals.
+                                    let max_iters = 64 + moving_count.saturating_mul(2);
+                                    for _ in 0..max_iters {
+                                        let Some((rot_before_k, floor_k, exit_step)) =
+                                            dominant_floor_blocker(solution.1, dir)
+                                        else {
+                                            break;
+                                        };
+                                        let floor_tol_sq = (floor_k - 1e-5).max(0.0).powi(2);
+                                        let blocker_clears = |shift: Vec3| {
+                                            (rot_before_k + shift).length_squared() >= floor_tol_sq
+                                        };
+                                        let probe_depth = depth + exit_step;
+                                        let probe_solution = solve_at_depth(probe_depth);
+                                        if blocker_clears(probe_solution.1) {
+                                            let mut lo = depth;
+                                            let mut hi = probe_depth;
+                                            let mut best = probe_solution;
+                                            for _ in 0..20 {
+                                                let mid = 0.5 * (lo + hi);
+                                                let cand = solve_at_depth(mid);
+                                                if blocker_clears(cand.1) {
+                                                    hi = mid;
+                                                    best = cand;
+                                                } else {
+                                                    lo = mid;
+                                                }
+                                            }
+                                            depth = hi;
+                                            solution = best;
+                                        } else {
+                                            depth = probe_depth;
+                                            solution = probe_solution;
+                                        }
+                                    }
+                                    // Validate feasibility before applying; if many overlapping
+                                    // members still block after the sweep, expand outward to
+                                    // guarantee clearance and bisect to the boundary.
+                                    if dominant_floor_blocker(solution.1, dir).is_some() {
+                                        let mut lo = depth;
+                                        let mut step = 1.0_f32.max(min_distance * 0.25);
+                                        let mut found = None;
+                                        for _ in 0..24 {
+                                            let hi = lo + step;
+                                            let cand = solve_at_depth(hi);
+                                            if dominant_floor_blocker(cand.1, dir).is_none() {
+                                                found = Some((lo, hi, cand));
+                                                break;
+                                            }
+                                            lo = hi;
+                                            step *= 2.0;
+                                        }
+                                        if let Some((mut b_lo, mut b_hi, mut best)) = found {
+                                            for _ in 0..24 {
+                                                let mid = 0.5 * (b_lo + b_hi);
+                                                let cand = solve_at_depth(mid);
+                                                if dominant_floor_blocker(cand.1, dir).is_none() {
+                                                    b_hi = mid;
+                                                    best = cand;
+                                                } else {
+                                                    b_lo = mid;
+                                                }
+                                            }
+                                            solution = best;
+                                        } else {
+                                            off_center_infeasible = true;
+                                        }
+                                    }
+                                }
+                                (entity, solution.0, solution.1)
+                            },
+                        )
+                    }
+                    _ => None,
+                };
+            if off_center_infeasible {
+                return;
+            }
+            let grabbed_placeable_rotation =
+                off_center_solution.map(|(entity, next_rotation, _)| (entity, next_rotation));
+            let shared_shift = off_center_solution.map(|(_, _, shift)| shift);
             let dragged_to = |position: Vec3| match shared_shift {
                 Some(shift) => camera_position + rot_offset(position) + shift,
                 None => {
@@ -1620,11 +1719,28 @@ pub fn handle_selection_and_drag(
                 press.moved_any = true;
             }
             for &entity in &moving.placeables {
-                let Ok(mut transform) = queries.placeable_transforms.get_mut(entity) else {
+                let Ok((mut transform, placeable)) = queries.placeable_transforms.get_mut(entity)
+                else {
                     continue;
                 };
-                transform.translation = dragged_to(transform.translation);
-                transform.rotation = placeable_next_rotation(transform.rotation);
+                let new_translation = dragged_to(transform.translation);
+                transform.translation = new_translation;
+                // Keep dragged UI surfaces pointed squarely toward the user
+                // while staying strictly upright (horizon-level +X, zero roll).
+                transform.rotation = match grabbed_placeable_rotation {
+                    Some((grabbed_entity, next_rotation)) if grabbed_entity == entity => {
+                        next_rotation
+                    }
+                    _ => {
+                        let middle_local = placeable.bounds.center().extend(0.0) * transform.scale;
+                        upright_placeable_rotation_around_anchor(
+                            new_translation - camera_position,
+                            Vec3::ZERO,
+                            middle_local,
+                            transform.rotation,
+                        )
+                    }
+                };
                 lift_placeable(
                     entity,
                     &mut press.lifted_placeables,
@@ -1725,7 +1841,7 @@ pub fn handle_selection_and_drag(
                 press.moved_any = true;
             }
             for &entity in &moving.placeables {
-                let Ok(mut transform) = queries.placeable_transforms.get_mut(entity) else {
+                let Ok((mut transform, _)) = queries.placeable_transforms.get_mut(entity) else {
                     continue;
                 };
                 transform.translation += delta;
@@ -1738,6 +1854,51 @@ pub fn handle_selection_and_drag(
             }
         }
     }
+}
+
+/// Solves analytically in closed form for the upright camera-facing rotation
+/// (`fly_camera_rotation(yaw, pitch)`, strictly horizon-level `+X` with zero
+/// roll and `up.y > 0`) of a [`Placeable`] whose anchor point (`anchor_local`,
+/// in local scaled units) sits at `anchor_offset` relative to the camera, so
+/// the surface middle (`middle_local`) faces straight toward the camera.
+///
+/// With orthonormal basis `(r, u, n) = R_y(yaw) * R_x(pitch)` and
+/// `d = middle_local - anchor_local`:
+/// - `dot(anchor_offset + R * d, r) = 0` decouples `yaw` directly:
+///   `anchor_offset.x * cos(yaw) - anchor_offset.z * sin(yaw) = -d.x`
+///   `=> yaw = atan2(-anchor_offset.x, -anchor_offset.z) + asin(-d.x / rho)`
+/// - `dot(anchor_offset + R * d, u) = 0` then solves `pitch` directly:
+///   `s_h * sin(pitch) + anchor_offset.y * cos(pitch) = -d.y`
+///   `=> pitch = asin(d.y / r_p) - atan2(-anchor_offset.y, -s_h)`.
+fn upright_placeable_rotation_around_anchor(
+    anchor_offset: Vec3,
+    anchor_local: Vec3,
+    middle_local: Vec3,
+    fallback: Quat,
+) -> Quat {
+    if anchor_offset.length_squared() <= 1e-6 {
+        return fallback;
+    }
+    let delta_local = middle_local - anchor_local;
+    let rho = anchor_offset.x.hypot(anchor_offset.z);
+    let yaw = if rho > 1e-4 {
+        let phi = (-anchor_offset.x).atan2(-anchor_offset.z);
+        phi + (-delta_local.x / rho).clamp(-1.0, 1.0).asin()
+    } else {
+        yaw_pitch_from_rotation(fallback).0
+    };
+    let s_h = anchor_offset.x * yaw.sin() + anchor_offset.z * yaw.cos();
+    let r_p = anchor_offset.y.hypot(-s_h);
+    let pitch = if r_p > 1e-4 {
+        let psi = (-anchor_offset.y).atan2(-s_h);
+        ((delta_local.y / r_p).clamp(-1.0, 1.0).asin() - psi)
+            .clamp(-MAX_CAMERA_PITCH, MAX_CAMERA_PITCH)
+    } else if anchor_offset.y > 0.0 {
+        MAX_CAMERA_PITCH
+    } else {
+        -MAX_CAMERA_PITCH
+    };
+    fly_camera_rotation(yaw, pitch)
 }
 
 /// Tells a placeable's owner it started moving, the first time it moves
@@ -2003,7 +2164,7 @@ fn snap_placeables_to_grid(
 ) {
     let cell = Vec3::splat(billboard_world_size);
     for &entity in placeables {
-        let Ok(mut transform) = transforms.get_mut(entity) else {
+        let Ok((mut transform, _)) = transforms.get_mut(entity) else {
             continue;
         };
         let snapped = snap_position_to_grid(transform.translation, cell);
@@ -2449,43 +2610,6 @@ fn scale_offset_depth(offset: Vec3, distance_scale: f32, min_distance: f32) -> V
     }
     let scaled_depth = (depth * distance_scale).max(min_distance.min(depth));
     offset * (scaled_depth / depth)
-}
-
-/// Largest fraction `t` in `[0.0, 1.0]` such that translating `offset` by
-/// `t * delta` never enters inside the sphere of radius `floor` around the
-/// camera (or moves any closer when already at/inside `floor`).
-fn max_safe_displacement_fraction(offset: Vec3, delta: Vec3, floor: f32) -> f32 {
-    let dx = f64::from(delta.x);
-    let dy = f64::from(delta.y);
-    let dz = f64::from(delta.z);
-    let a = dx * dx + dy * dy + dz * dz;
-    if a <= 1e-12 {
-        return 1.0;
-    }
-    let ox = f64::from(offset.x);
-    let oy = f64::from(offset.y);
-    let oz = f64::from(offset.z);
-    let half_b = ox * dx + oy * dy + oz * dz;
-    if half_b >= 0.0 {
-        return 1.0;
-    }
-    let current_sq = ox * ox + oy * oy + oz * oz;
-    let floor_sq = f64::from(floor) * f64::from(floor);
-    let c = current_sq - floor_sq;
-    if c <= 0.0 {
-        return 0.0;
-    }
-    let disc = half_b * half_b - a * c;
-    if disc <= 0.0 {
-        return 1.0;
-    }
-    // Rationalized entry root avoids catastrophic cancellation when `c` is small.
-    let t = c / (-half_b + disc.sqrt());
-    if t >= 1.0 {
-        1.0
-    } else {
-        ((t * (1.0 - f64::from(f32::EPSILON))) as f32).clamp(0.0, 1.0)
-    }
 }
 
 /// A cursor ray landing on a billboard.
@@ -3743,12 +3867,18 @@ mod tests {
             buttons.clear();
         }
 
-        // Drag right, up, left, and diagonally while the camera stays stationary.
+        // Drag right, up, left, diagonally, and back to center while the camera
+        // stays stationary: the UI surface must continuously point its front
+        // face straight toward the user from its middle while staying strictly
+        // upright (horizon-level +X, zero roll, zero loop holonomy twist).
+        let placeable_bounds = app.world().get::<Placeable>(placeable).unwrap().bounds;
+        let middle_local = placeable_bounds.center().extend(0.0);
         for pos in [
             Vec2::new(980.0, 500.0),
             Vec2::new(980.0, 180.0),
             Vec2::new(260.0, 220.0),
             Vec2::new(1040.0, 620.0),
+            Vec2::new(640.0, 360.0),
         ] {
             app.world_mut()
                 .get_mut::<Window>(window_entity)
@@ -3756,18 +3886,36 @@ mod tests {
                 .set_cursor_position(Some(pos));
             app.update();
             let transform = *app.world().get::<Transform>(placeable).unwrap();
-            assert_eq!(
-                transform.rotation, initial_rotation,
-                "dragging a Placeable with a stationary camera must never rotate or tilt it (cursor {pos:?})"
+            let middle_world = transform.transform_point(middle_local);
+            let to_camera = (-middle_world).normalize();
+            let front = transform.rotation * Vec3::Z;
+            assert!(
+                front.dot(to_camera) > 0.9999,
+                "dragged UI surface must point directly toward the user (cursor {pos:?}, front={front:?}, to_camera={to_camera:?})"
+            );
+            assert!(
+                (transform.rotation * Vec3::X).y.abs() < 1e-5,
+                "dragged UI surface must stay strictly level with zero roll (cursor {pos:?})"
+            );
+            assert!(
+                (transform.rotation * Vec3::Y).y > 0.0,
+                "dragged UI surface must stay upright (cursor {pos:?})"
             );
         }
+        // Dragging away from center still translates the Placeable across the view.
+        app.world_mut()
+            .get_mut::<Window>(window_entity)
+            .unwrap()
+            .set_cursor_position(Some(Vec2::new(1040.0, 620.0)));
+        app.update();
         let moved_translation = app.world().get::<Transform>(placeable).unwrap().translation;
         assert!(
             moved_translation.distance(initial_translation) > 1.0,
             "the drag must still translate the Placeable across the view"
         );
 
-        // Turning the camera while holding the Placeable turns it roll-free with the camera.
+        // Turning the camera while holding the Placeable keeps it pointed
+        // toward the user and strictly upright.
         let turned_rotation = fly_camera_rotation(0.25 + 0.6, -0.1 + 0.2);
         *app.world_mut().get_mut::<Transform>(camera_entity).unwrap() =
             Transform::from_rotation(turned_rotation);
@@ -3776,13 +3924,18 @@ mod tests {
             .unwrap() = GlobalTransform::from(Transform::from_rotation(turned_rotation));
         app.update();
         let after_turn = *app.world().get::<Transform>(placeable).unwrap();
+        let after_turn_middle = after_turn.transform_point(middle_local);
         assert!(
-            after_turn.rotation.angle_between(turned_rotation) < 1e-4,
-            "turning the camera while carrying a Placeable turns it smoothly with the camera"
+            (after_turn.rotation * Vec3::Z).dot((-after_turn_middle).normalize()) > 0.9999,
+            "carried Placeable keeps pointing directly toward the user after camera turn"
         );
         assert!(
             (after_turn.rotation * Vec3::X).y.abs() < 1e-5,
             "carried Placeable stays roll-free (horizon level)"
+        );
+        assert!(
+            (after_turn.rotation * Vec3::Y).y > 0.0,
+            "carried Placeable stays upright"
         );
     }
 
@@ -3933,10 +4086,22 @@ mod tests {
         app.update();
 
         let after_sweep = *app.world().get::<Transform>(placeable).unwrap();
-        assert_eq!(
-            after_sweep.rotation,
-            Quat::IDENTITY,
-            "off-center bar sweep keeps orientation steady"
+        let middle_local = app
+            .world()
+            .get::<Placeable>(placeable)
+            .unwrap()
+            .bounds
+            .center()
+            .extend(0.0);
+        let sweep_middle = after_sweep.transform_point(middle_local);
+        assert!(
+            (after_sweep.rotation * Vec3::Z).dot((-sweep_middle).normalize()) > 0.9999,
+            "off-center bar sweep turns the UI surface directly toward the user"
+        );
+        assert!(
+            (after_sweep.rotation * Vec3::X).y.abs() < 1e-5
+                && (after_sweep.rotation * Vec3::Y).y > 0.0,
+            "off-center bar sweep keeps the UI surface strictly upright with zero roll"
         );
         let moved_grab_world =
             after_sweep.translation + after_sweep.rotation * grab_local.extend(0.0);
@@ -3965,7 +4130,9 @@ mod tests {
             "warping cursor to center on look-drag entry must not snap carried Placeable"
         );
 
-        // Turn camera during look-drag: carried Placeable rotates cleanly with camera view.
+        // Turn camera during look-drag: carried Placeable moves rigidly with the
+        // view so the grabbed bar point stays at the exact same screen pixel,
+        // while the surface continues facing the user upright.
         let turned_rot = fly_camera_rotation(0.4, 0.0);
         *app.world_mut().get_mut::<Transform>(camera_entity).unwrap() =
             Transform::from_rotation(turned_rot);
@@ -3975,10 +4142,23 @@ mod tests {
         app.update();
 
         let after_look_turn = *app.world().get::<Transform>(placeable).unwrap();
-        let expected_carried = turned_rot * after_sweep.translation;
+        let expected_grab_carried = turned_rot * moved_grab_world;
+        let actual_grab_carried =
+            after_look_turn.translation + after_look_turn.rotation * grab_local.extend(0.0);
         assert!(
-            after_look_turn.translation.distance(expected_carried) < 1e-3,
-            "turning camera during look-drag carries Placeable without snapping to center"
+            actual_grab_carried.distance(expected_grab_carried) < 1e-3,
+            "turning camera during look-drag carries the grabbed point without snapping to center"
+        );
+        assert!(
+            (after_look_turn.rotation * Vec3::Z)
+                .dot((-after_look_turn.transform_point(middle_local)).normalize())
+                > 0.9999,
+            "carried Placeable keeps facing the user after look turn"
+        );
+        assert!(
+            (after_look_turn.rotation * Vec3::X).y.abs() < 1e-5
+                && (after_look_turn.rotation * Vec3::Y).y > 0.0,
+            "carried Placeable stays strictly upright after look turn"
         );
 
         // Exit look-drag while restoring cursor to the grabbed bar point (as
@@ -4028,8 +4208,8 @@ mod tests {
         );
 
         // Carrying a sideways Placeable (yaw differs by 90° from camera) while
-        // pitching the camera turns it around the camera's right axis and keeps
-        // it roll-free rather than pitching around the Placeable's own X axis.
+        // pitching the camera turns it upright directly toward the user rather
+        // than introducing roll or pitching around its local X axis.
         let sideways_rot = fly_camera_rotation(0.4 + std::f32::consts::FRAC_PI_2, 0.0);
         app.world_mut()
             .get_mut::<Transform>(placeable)
@@ -4046,17 +4226,15 @@ mod tests {
             .unwrap() = GlobalTransform::from(Transform::from_rotation(pitched_cam));
         app.update();
         let after_sideways_pitch = *app.world().get::<Transform>(placeable).unwrap();
-        let expected_turn = pitched_cam * turned_rot.inverse();
-        let (exp_yaw, exp_pitch) =
-            yaw_pitch_from_rotation((expected_turn * sideways_rot).normalize());
-        let expected_sideways = fly_camera_rotation(exp_yaw, exp_pitch);
+        let sideways_middle = after_sideways_pitch.transform_point(middle_local);
         assert!(
-            after_sideways_pitch.rotation.angle_between(expected_sideways) < 1e-4,
-            "sideways carried Placeable must follow world-space camera_turn rather than local Euler pitch"
+            (after_sideways_pitch.rotation * Vec3::Z).dot((-sideways_middle).normalize()) > 0.9999,
+            "carried Placeable must face directly toward the user after camera pitch"
         );
         assert!(
-            (after_sideways_pitch.rotation * Vec3::X).y.abs() < 1e-5,
-            "sideways carried Placeable stays roll-free"
+            (after_sideways_pitch.rotation * Vec3::X).y.abs() < 1e-5
+                && (after_sideways_pitch.rotation * Vec3::Y).y > 0.0,
+            "carried Placeable stays strictly upright and roll-free"
         );
     }
 
@@ -4236,8 +4414,18 @@ mod tests {
         let o_after = *app.world().get::<Transform>(other_placeable).unwrap();
         let b_after = *app.world().get::<Transform>(billboard_entity).unwrap();
 
-        assert_eq!(g_after.rotation, Quat::IDENTITY);
-        assert_eq!(o_after.rotation, Quat::IDENTITY);
+        assert!(
+            (g_after.rotation * Vec3::Z).dot((-g_after.translation).normalize()) > 0.9999
+                && (g_after.rotation * Vec3::X).y.abs() < 1e-5
+                && (g_after.rotation * Vec3::Y).y > 0.0,
+            "grabbed scaled Placeable must face the user upright with zero roll"
+        );
+        assert!(
+            (o_after.rotation * Vec3::Z).dot((-o_after.translation).normalize()) > 0.9999
+                && (o_after.rotation * Vec3::X).y.abs() < 1e-5
+                && (o_after.rotation * Vec3::Y).y > 0.0,
+            "co-selected Placeable must face the user upright with zero roll"
+        );
 
         // Scaled local grab point stays glued to the cursor ray.
         let moved_grab_world = g_after.transform_point(grab_local.extend(0.0));
@@ -4876,5 +5064,767 @@ mod tests {
             Some(free_pos),
             "post-release free pointer movement must not be discarded by a spurious center warp"
         );
+    }
+
+    #[test]
+    fn off_center_placeable_wheel_drag_solves_facing_at_clamped_final_depth() {
+        use bevy::camera::CameraProjection;
+
+        // Exercise both:
+        // (1) an unconstrained close-range inward wheel step (anchor 2 units away
+        //     and 0.5 units below the surface middle), and
+        // (2) a mixed selection where a co-selected billboard clamps the inward
+        //     wheel step at `min_distance` while cursor drag + scroll occur together.
+        for clamped_by_billboard in [false, true] {
+            let min_distance = if clamped_by_billboard {
+                crate::BILLBOARD_WORLD_SIZE
+            } else {
+                1.0
+            };
+            let grab_local = Vec2::new(0.4, -0.5);
+            let bounds = Rect::from_center_size(Vec2::ZERO, Vec2::new(2.0, 1.4));
+            let middle_local = bounds.center().extend(0.0);
+            let p_placeable_start = if clamped_by_billboard {
+                Vec3::new(1.2, -1.8, -6.5)
+            } else {
+                // Anchor sits ~2.0 units from camera, 0.5 units below surface middle.
+                Vec3::new(-0.4, 0.0, -2.0)
+            };
+            let initial_rot = upright_placeable_rotation_around_anchor(
+                p_placeable_start + grab_local.extend(0.0),
+                grab_local.extend(0.0),
+                middle_local,
+                Quat::IDENTITY,
+            );
+            let p_billboard_start = Vec3::new(2.4, 0.0, -4.1);
+
+            let mut point = crate::image_morph::tests::scattered(1).remove(0);
+            point.position = p_billboard_start;
+            let billboard_image_id = point.image_id;
+            let points = vec![point.clone()];
+
+            let mut app = App::new();
+            let mut scene = crate::tests::test_scene();
+            scene.billboard_world_size = min_distance;
+            scene.image_points.clone_from(&points);
+            let index = ImagePointIndex::new(&points);
+            app.add_plugins(MinimalPlugins)
+                .add_message::<MouseMotion>()
+                .add_message::<MouseWheel>()
+                .add_message::<PlaceableMoved>()
+                .init_resource::<ButtonInput<KeyCode>>()
+                .init_resource::<ButtonInput<MouseButton>>()
+                .init_resource::<spatial_viewer_ui::ControlBindings>()
+                .init_resource::<spatial_viewer_ui::ControlInputState>()
+                .init_resource::<spatial_viewer_ui::TypingFocus>()
+                .init_resource::<Assets<Image>>()
+                .init_resource::<PauseMenuState>()
+                .init_resource::<UiInputCapture>()
+                .init_resource::<crate::RightDragCursorState>()
+                .init_resource::<RenderResolutionSettings>()
+                .insert_resource(BillboardFacingSettings {
+                    axis: BillboardFacingAxis::All,
+                })
+                .insert_resource(BillboardControls::new(1, 0))
+                .init_resource::<TranslateGizmo>()
+                .init_resource::<FolderHandles>()
+                .init_resource::<SelectionBox>()
+                .init_resource::<SelectionState>()
+                .insert_resource(scene)
+                .insert_resource(index)
+                .insert_resource(ImageLoadingState::new(Vec::new(), 1 << 30, 1, 0))
+                .init_resource::<PointCloud>()
+                .insert_resource(NavigationTargets::from_positions([]))
+                .init_resource::<CatalogLoadTask>()
+                .init_resource::<FolderViewState>()
+                .init_resource::<ImageMorph>()
+                .init_resource::<BillboardTierStore>()
+                .add_systems(Update, handle_selection_and_drag);
+
+            let projection = PerspectiveProjection {
+                fov: std::f32::consts::FRAC_PI_4,
+                aspect_ratio: 1280.0 / 720.0,
+                ..default()
+            };
+            let camera_component = Camera {
+                computed: bevy::camera::ComputedCameraValues {
+                    target_info: Some(bevy::camera::RenderTargetInfo {
+                        physical_size: UVec2::new(1280, 720),
+                        scale_factor: 1.0,
+                    }),
+                    clip_from_view: projection.get_clip_from_view(),
+                    ..default()
+                },
+                ..default()
+            };
+            let camera_pose = GlobalTransform::from(Transform::IDENTITY);
+            app.world_mut().spawn((
+                FlyCamera {
+                    yaw: 0.0,
+                    pitch: 0.0,
+                    sensitivity: 0.002,
+                    velocity: Vec3::ZERO,
+                    velocity_response: 6.5,
+                },
+                camera_component.clone(),
+                Projection::Perspective(projection),
+                Transform::IDENTITY,
+                camera_pose,
+            ));
+
+            let placeable_transform =
+                Transform::from_translation(p_placeable_start).with_rotation(initial_rot);
+            let grabbed_world_start = placeable_transform.transform_point(grab_local.extend(0.0));
+            let start_screen = camera_component
+                .world_to_viewport(&camera_pose, grabbed_world_start)
+                .expect("grabbed point in view");
+            let mut window = Window {
+                resolution: bevy::window::WindowResolution::new(1280, 720),
+                ..default()
+            };
+            window.set_cursor_position(Some(start_screen));
+            let window_entity = app.world_mut().spawn((window, PrimaryWindow)).id();
+
+            let placeable = app
+                .world_mut()
+                .spawn((
+                    placeable_transform,
+                    GlobalTransform::from(placeable_transform),
+                    InheritedVisibility::VISIBLE,
+                    Placeable {
+                        grab: Rect::from_center_size(Vec2::new(0.0, -0.5), Vec2::new(2.0, 0.3)),
+                        bounds,
+                    },
+                ))
+                .id();
+            let billboard = if clamped_by_billboard {
+                Some(crate::image_loading::make_test_resident(app.world_mut(), point).0)
+            } else {
+                None
+            };
+
+            let select = app
+                .world()
+                .resource::<spatial_viewer_ui::ControlBindings>()
+                .chords(Action::Select)
+                .find_map(|chord| match chord.input {
+                    spatial_viewer_ui::Input::Mouse(button) => Some(button),
+                    _ => None,
+                })
+                .expect("a mouse button selects");
+            let anchor_dir = grabbed_world_start.normalize();
+            {
+                let mut selection = app.world_mut().resource_mut::<SelectionState>();
+                selection.placeables.insert(placeable);
+                if clamped_by_billboard {
+                    selection.selected.insert(billboard_image_id);
+                }
+                selection.press = Some(PressState::new(PressKind::Item {
+                    grabbed: Grabbed::Placeable {
+                        entity: placeable,
+                        grab_local,
+                        release: ClickRelease::Keep,
+                    },
+                    pressed_at_seconds: 0.0,
+                    accumulated_motion: SELECTION_DRAG_MOTION_THRESHOLD,
+                    dragging: true,
+                    drag_anchor_direction: anchor_dir,
+                    last_cursor_direction: anchor_dir,
+                    last_camera_position: Vec3::ZERO,
+                    last_camera_rotation: Quat::IDENTITY,
+                    last_pointer_logical: Some(start_screen),
+                    was_look_dragging: false,
+                }));
+                let mut buttons = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
+                buttons.press(select);
+                buttons.clear();
+            }
+
+            let spacing_before = p_placeable_start.distance(p_billboard_start);
+            let target_screen = if clamped_by_billboard {
+                start_screen + Vec2::new(90.0, -40.0)
+            } else {
+                start_screen
+            };
+            app.world_mut()
+                .get_mut::<Window>(window_entity)
+                .unwrap()
+                .set_cursor_position(Some(target_screen));
+            app.world_mut().write_message(MouseWheel {
+                unit: bevy::input::mouse::MouseScrollUnit::Line,
+                x: 0.0,
+                y: -1.0,
+                window: window_entity,
+            });
+            app.update();
+
+            let p_after = *app.world().get::<Transform>(placeable).unwrap();
+            let grab_after = p_after.transform_point(grab_local.extend(0.0));
+            let middle_after = p_after.transform_point(middle_local);
+            let expected_ray = camera_component
+                .viewport_to_world(&camera_pose, target_screen)
+                .expect("target cursor ray");
+            assert!(
+                grab_after.normalize().dot(*expected_ray.direction) > 0.99999,
+                "grabbed point must stay glued to cursor ray on wheel-drag frame (clamped={clamped_by_billboard})"
+            );
+
+            let face_normal = (p_after.rotation * Vec3::Z).normalize();
+            let to_camera = (-middle_after).normalize();
+            assert!(
+                face_normal.dot(to_camera) > 0.99999,
+                "surface middle must face the camera at final clamped depth (clamped={clamped_by_billboard}, dot={}, angle_deg={})",
+                face_normal.dot(to_camera),
+                face_normal.angle_between(to_camera).to_degrees()
+            );
+            assert!(
+                (p_after.rotation * Vec3::X).y.abs() < 1e-5,
+                "surface must stay strictly level with zero roll (clamped={clamped_by_billboard})"
+            );
+            assert!(
+                (p_after.rotation * Vec3::Y).y > 0.0,
+                "surface must stay upright (clamped={clamped_by_billboard})"
+            );
+
+            if let Some(billboard_entity) = billboard {
+                let b_after = *app.world().get::<Transform>(billboard_entity).unwrap();
+                assert!(
+                    b_after.translation.length() >= min_distance - 1e-4,
+                    "co-selected billboard must respect min_distance ({} < {min_distance})",
+                    b_after.translation.length()
+                );
+                assert!(
+                    (p_after.translation.distance(b_after.translation) - spacing_before).abs()
+                        < 1e-3,
+                    "wheel-drag frame must preserve rigid pairwise spacing"
+                );
+            }
+        }
+
+        // Close-range shipped-gallery geometry regression: grab 0.7 units off
+        // center on the drag bar (bar_drop ~ 2.2 below surface middle) with a
+        // large 32.1-degree cursor-ray swing at close range (where fixed-point
+        // iteration stalled ~48.8 deg off target). Closed-form anchor solving
+        // must align the surface middle squarely to the camera with zero roll.
+        let gallery_geom = crate::discover_world::gallery_geometry(
+            crate::discover_world::DISCOVER_UI_LOGICAL_SIZE,
+            crate::BILLBOARD_WORLD_SIZE,
+        );
+        let grab_local = Vec2::new(0.7, 0.0);
+        let middle_local = gallery_geom.placeable().bounds.center().extend(0.0);
+        let start_anchor = Vec3::new(0.7, -gallery_geom.bar_drop, -3.1);
+        let swing_rot = Quat::from_rotation_y(32.1_f32.to_radians());
+        let swung_anchor = swing_rot * start_anchor;
+        let solved = upright_placeable_rotation_around_anchor(
+            swung_anchor,
+            grab_local.extend(0.0),
+            middle_local,
+            Quat::IDENTITY,
+        );
+        let middle_world = swung_anchor + solved * (middle_local - grab_local.extend(0.0));
+        let face_normal = (solved * Vec3::Z).normalize();
+        let to_camera = (-middle_world).normalize();
+        assert!(
+            face_normal.dot(to_camera) > 0.99999,
+            "close-range shipped-gallery 32.1-deg drag must face camera exactly (angle_deg={})",
+            face_normal.angle_between(to_camera).to_degrees()
+        );
+        assert!(
+            (solved * Vec3::X).y.abs() < 1e-5,
+            "close-range shipped-gallery drag must have zero roll"
+        );
+        assert!(
+            (solved * Vec3::Y).y > 0.0,
+            "close-range shipped-gallery drag must stay upright"
+        );
+
+        // Regression: shipped gallery geometry grabbed 0.7 units off center with
+        // a co-selected billboard sitting right at `min_distance` (4.680), then
+        // swung 20 degrees with one inward wheel step. Rotation shift alone would
+        // pull the billboard below 4.680 at zero wheel, so the depth solver must
+        // find a feasible outward depth along the cursor ray that keeps the
+        // billboard >= 4.680 while preserving facing, cursor alignment, and
+        // rigid pairwise spacing.
+        let min_distance = crate::BILLBOARD_WORLD_SIZE;
+        let gallery_placeable = gallery_geom.placeable();
+        let gallery_start_pos = Vec3::new(0.0, -gallery_geom.bar_drop, -7.0);
+        let gallery_start_rot = upright_placeable_rotation_around_anchor(
+            gallery_start_pos + grab_local.extend(0.0),
+            grab_local.extend(0.0),
+            middle_local,
+            Quat::IDENTITY,
+        );
+        let billboard_start_pos = Vec3::new(
+            min_distance * 0.45,
+            0.0,
+            -(min_distance * min_distance - (min_distance * 0.45).powi(2)).sqrt(),
+        );
+        assert!((billboard_start_pos.length() - min_distance).abs() < 1e-4);
+
+        let mut pt = crate::image_morph::tests::scattered(1).remove(0);
+        pt.position = billboard_start_pos;
+        let bb_id = pt.image_id;
+        let pts = vec![pt.clone()];
+
+        let mut app = App::new();
+        let mut scene = crate::tests::test_scene();
+        scene.billboard_world_size = min_distance;
+        scene.image_points.clone_from(&pts);
+        let index = ImagePointIndex::new(&pts);
+        app.add_plugins(MinimalPlugins)
+            .add_message::<MouseMotion>()
+            .add_message::<MouseWheel>()
+            .add_message::<PlaceableMoved>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<spatial_viewer_ui::ControlBindings>()
+            .init_resource::<spatial_viewer_ui::ControlInputState>()
+            .init_resource::<spatial_viewer_ui::TypingFocus>()
+            .init_resource::<Assets<Image>>()
+            .init_resource::<PauseMenuState>()
+            .init_resource::<UiInputCapture>()
+            .init_resource::<crate::RightDragCursorState>()
+            .init_resource::<RenderResolutionSettings>()
+            .insert_resource(BillboardFacingSettings {
+                axis: BillboardFacingAxis::All,
+            })
+            .insert_resource(BillboardControls::new(1, 0))
+            .init_resource::<TranslateGizmo>()
+            .init_resource::<FolderHandles>()
+            .init_resource::<SelectionBox>()
+            .init_resource::<SelectionState>()
+            .insert_resource(scene)
+            .insert_resource(index)
+            .insert_resource(ImageLoadingState::new(Vec::new(), 1 << 30, 1, 0))
+            .init_resource::<PointCloud>()
+            .insert_resource(NavigationTargets::from_positions([]))
+            .init_resource::<CatalogLoadTask>()
+            .init_resource::<FolderViewState>()
+            .init_resource::<ImageMorph>()
+            .init_resource::<BillboardTierStore>()
+            .add_systems(Update, handle_selection_and_drag);
+
+        let projection = PerspectiveProjection {
+            fov: std::f32::consts::FRAC_PI_4,
+            aspect_ratio: 16.0 / 9.0,
+            ..default()
+        };
+        let camera_component = Camera {
+            computed: bevy::camera::ComputedCameraValues {
+                target_info: Some(bevy::camera::RenderTargetInfo {
+                    physical_size: UVec2::new(1920, 1080),
+                    scale_factor: 1.0,
+                }),
+                clip_from_view: projection.get_clip_from_view(),
+                ..default()
+            },
+            ..default()
+        };
+        let camera_pose = GlobalTransform::from(Transform::IDENTITY);
+        app.world_mut().spawn((
+            FlyCamera {
+                yaw: 0.0,
+                pitch: 0.0,
+                sensitivity: 0.002,
+                velocity: Vec3::ZERO,
+                velocity_response: 6.5,
+            },
+            camera_component.clone(),
+            Projection::Perspective(projection),
+            Transform::IDENTITY,
+            camera_pose,
+        ));
+
+        let gallery_tf =
+            Transform::from_translation(gallery_start_pos).with_rotation(gallery_start_rot);
+        let grab_world_0 = gallery_tf.transform_point(grab_local.extend(0.0));
+        let start_screen = camera_component
+            .world_to_viewport(&camera_pose, grab_world_0)
+            .expect("gallery bar start in view");
+        let target_world_dir = Quat::from_rotation_y(-20.0_f32.to_radians()) * grab_world_0;
+        let target_screen = camera_component
+            .world_to_viewport(&camera_pose, target_world_dir)
+            .expect("20-deg swung bar target in view");
+
+        let mut window = Window {
+            resolution: bevy::window::WindowResolution::new(1920, 1080),
+            ..default()
+        };
+        window.set_cursor_position(Some(start_screen));
+        let window_entity = app.world_mut().spawn((window, PrimaryWindow)).id();
+
+        let gallery_entity = app
+            .world_mut()
+            .spawn((
+                gallery_tf,
+                GlobalTransform::from(gallery_tf),
+                InheritedVisibility::VISIBLE,
+                gallery_placeable,
+            ))
+            .id();
+        let (bb_entity, _) = crate::image_loading::make_test_resident(app.world_mut(), pt);
+
+        let select = app
+            .world()
+            .resource::<spatial_viewer_ui::ControlBindings>()
+            .chords(Action::Select)
+            .find_map(|chord| match chord.input {
+                spatial_viewer_ui::Input::Mouse(button) => Some(button),
+                _ => None,
+            })
+            .expect("select mouse binding");
+        let anchor_dir_0 = grab_world_0.normalize();
+        {
+            let mut selection = app.world_mut().resource_mut::<SelectionState>();
+            selection.placeables.insert(gallery_entity);
+            selection.selected.insert(bb_id);
+            selection.press = Some(PressState::new(PressKind::Item {
+                grabbed: Grabbed::Placeable {
+                    entity: gallery_entity,
+                    grab_local,
+                    release: ClickRelease::Keep,
+                },
+                pressed_at_seconds: 0.0,
+                accumulated_motion: SELECTION_DRAG_MOTION_THRESHOLD,
+                dragging: true,
+                drag_anchor_direction: anchor_dir_0,
+                last_cursor_direction: anchor_dir_0,
+                last_camera_position: Vec3::ZERO,
+                last_camera_rotation: Quat::IDENTITY,
+                last_pointer_logical: Some(start_screen),
+                was_look_dragging: false,
+            }));
+            let mut buttons = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
+            buttons.press(select);
+            buttons.clear();
+        }
+
+        let spacing_0 = gallery_start_pos.distance(billboard_start_pos);
+        app.world_mut()
+            .get_mut::<Window>(window_entity)
+            .unwrap()
+            .set_cursor_position(Some(target_screen));
+        app.world_mut().write_message(MouseWheel {
+            unit: bevy::input::mouse::MouseScrollUnit::Line,
+            x: 0.0,
+            y: -1.0,
+            window: window_entity,
+        });
+        app.update();
+
+        let g_after = *app.world().get::<Transform>(gallery_entity).unwrap();
+        let b_after = *app.world().get::<Transform>(bb_entity).unwrap();
+        assert!(
+            b_after.translation.length() >= min_distance - 1e-4,
+            "20-deg swing + inward wheel must never pull co-selected billboard inside min_distance ({} < {min_distance})",
+            b_after.translation.length()
+        );
+        assert!(
+            (g_after.translation.distance(b_after.translation) - spacing_0).abs() < 1e-3,
+            "feasible outward depth must preserve rigid pairwise spacing"
+        );
+        let grab_after = g_after.transform_point(grab_local.extend(0.0));
+        let expected_ray = camera_component
+            .viewport_to_world(&camera_pose, target_screen)
+            .expect("target ray");
+        assert!(
+            grab_after.normalize().dot(*expected_ray.direction) > 0.99999,
+            "feasible outward depth must keep grabbed point glued to cursor ray"
+        );
+        let mid_after = g_after.transform_point(middle_local);
+        let normal_after = (g_after.rotation * Vec3::Z).normalize();
+        assert!(
+            normal_after.dot((-mid_after).normalize()) > 0.99999,
+            "gallery middle must face camera squarely at feasible depth"
+        );
+        assert!(
+            (g_after.rotation * Vec3::X).y.abs() < 1e-5 && (g_after.rotation * Vec3::Y).y > 0.0,
+            "gallery must stay strictly upright with zero roll"
+        );
+
+        // Two-billboard disjoint blocked-intervals regression: Billboard A blocks
+        // depths below ~7.45 while Billboard B (behind the camera along -grab_dir)
+        // blocks a second deeper interval starting around depth ~8.1..17.4. The
+        // solver must land in the FIRST feasible interval (~7.45) rather than
+        // jumping over it into the far ~17.4 branch!
+        let mut pts2 = crate::image_morph::tests::scattered(2);
+        let bb_a_pos = billboard_start_pos;
+        let swing_inv = Quat::from_rotation_y(20.0_f32.to_radians());
+        let bb_b_pos = swing_inv * (-target_world_dir.normalize() * (min_distance + 0.72));
+        pts2[0].position = bb_a_pos;
+        pts2[1].position = bb_b_pos;
+        let (bb_a_id, bb_b_id) = (pts2[0].image_id, pts2[1].image_id);
+
+        let mut app2 = App::new();
+        let mut scene2 = crate::tests::test_scene();
+        scene2.billboard_world_size = min_distance;
+        scene2.image_points.clone_from(&pts2);
+        let index2 = ImagePointIndex::new(&pts2);
+        app2.add_plugins(MinimalPlugins)
+            .add_message::<MouseMotion>()
+            .add_message::<MouseWheel>()
+            .add_message::<PlaceableMoved>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<spatial_viewer_ui::ControlBindings>()
+            .init_resource::<spatial_viewer_ui::ControlInputState>()
+            .init_resource::<spatial_viewer_ui::TypingFocus>()
+            .init_resource::<Assets<Image>>()
+            .init_resource::<PauseMenuState>()
+            .init_resource::<UiInputCapture>()
+            .init_resource::<crate::RightDragCursorState>()
+            .init_resource::<RenderResolutionSettings>()
+            .insert_resource(BillboardFacingSettings {
+                axis: BillboardFacingAxis::All,
+            })
+            .insert_resource(BillboardControls::new(1, 0))
+            .init_resource::<TranslateGizmo>()
+            .init_resource::<FolderHandles>()
+            .init_resource::<SelectionBox>()
+            .init_resource::<SelectionState>()
+            .insert_resource(scene2)
+            .insert_resource(index2)
+            .insert_resource(ImageLoadingState::new(Vec::new(), 1 << 30, 1, 0))
+            .init_resource::<PointCloud>()
+            .insert_resource(NavigationTargets::from_positions([]))
+            .init_resource::<CatalogLoadTask>()
+            .init_resource::<FolderViewState>()
+            .init_resource::<ImageMorph>()
+            .init_resource::<BillboardTierStore>()
+            .add_systems(Update, handle_selection_and_drag);
+
+        app2.world_mut().spawn((
+            FlyCamera {
+                yaw: 0.0,
+                pitch: 0.0,
+                sensitivity: 0.002,
+                velocity: Vec3::ZERO,
+                velocity_response: 6.5,
+            },
+            camera_component.clone(),
+            Projection::Perspective(PerspectiveProjection {
+                fov: std::f32::consts::FRAC_PI_4,
+                aspect_ratio: 16.0 / 9.0,
+                ..default()
+            }),
+            Transform::IDENTITY,
+            camera_pose,
+        ));
+        let mut window2 = Window {
+            resolution: bevy::window::WindowResolution::new(1920, 1080),
+            ..default()
+        };
+        window2.set_cursor_position(Some(start_screen));
+        let window2_entity = app2.world_mut().spawn((window2, PrimaryWindow)).id();
+        let gallery2 = app2
+            .world_mut()
+            .spawn((
+                gallery_tf,
+                GlobalTransform::from(gallery_tf),
+                InheritedVisibility::VISIBLE,
+                gallery_geom.placeable(),
+            ))
+            .id();
+        let (bb_a_ent, _) =
+            crate::image_loading::make_test_resident(app2.world_mut(), pts2[0].clone());
+        let (bb_b_ent, _) =
+            crate::image_loading::make_test_resident(app2.world_mut(), pts2[1].clone());
+        {
+            let mut selection = app2.world_mut().resource_mut::<SelectionState>();
+            selection.placeables.insert(gallery2);
+            selection.selected.insert(bb_a_id);
+            selection.selected.insert(bb_b_id);
+            selection.press = Some(PressState::new(PressKind::Item {
+                grabbed: Grabbed::Placeable {
+                    entity: gallery2,
+                    grab_local,
+                    release: ClickRelease::Keep,
+                },
+                pressed_at_seconds: 0.0,
+                accumulated_motion: SELECTION_DRAG_MOTION_THRESHOLD,
+                dragging: true,
+                drag_anchor_direction: anchor_dir_0,
+                last_cursor_direction: anchor_dir_0,
+                last_camera_position: Vec3::ZERO,
+                last_camera_rotation: Quat::IDENTITY,
+                last_pointer_logical: Some(start_screen),
+                was_look_dragging: false,
+            }));
+            let mut buttons = app2.world_mut().resource_mut::<ButtonInput<MouseButton>>();
+            buttons.press(select);
+            buttons.clear();
+        }
+
+        let spacing_ab_0 = bb_a_pos.distance(bb_b_pos);
+        app2.world_mut()
+            .get_mut::<Window>(window2_entity)
+            .unwrap()
+            .set_cursor_position(Some(target_screen));
+        app2.world_mut().write_message(MouseWheel {
+            unit: bevy::input::mouse::MouseScrollUnit::Line,
+            x: 0.0,
+            y: -1.0,
+            window: window2_entity,
+        });
+        app2.update();
+
+        let g2 = *app2.world().get::<Transform>(gallery2).unwrap();
+        let ba2 = *app2.world().get::<Transform>(bb_a_ent).unwrap();
+        let bb2 = *app2.world().get::<Transform>(bb_b_ent).unwrap();
+        let grab2_depth = g2.transform_point(grab_local.extend(0.0)).length();
+        assert!(
+            ba2.translation.length() >= min_distance - 1e-4
+                && bb2.translation.length() >= min_distance - 1e-4,
+            "both co-selected billboards must clear min_distance (a={}, b={})",
+            ba2.translation.length(),
+            bb2.translation.length()
+        );
+        assert!(
+            grab2_depth < 8.0,
+            "solver must land in the FIRST feasible depth interval (~7.45), not skip past billboard B's blocked interval (got depth={grab2_depth:.4})"
+        );
+        assert!(
+            (ba2.translation.distance(bb2.translation) - spacing_ab_0).abs() < 1e-3,
+            "two-billboard drag must preserve rigid pairwise spacing"
+        );
+        assert!(
+            g2.transform_point(grab_local.extend(0.0))
+                .normalize()
+                .dot(*expected_ray.direction)
+                > 0.99999,
+            "two-billboard drag must keep grabbed point glued to cursor ray"
+        );
+
+        // 12-billboard stacked-intervals regression: even when 12 co-selected
+        // billboards block staggered intervals along the cursor ray, the sweep
+        // must never exhaust early and leave any billboard inside `min_distance`.
+        let mut pts12 = crate::image_morph::tests::scattered(12);
+        let dir_after = target_world_dir.normalize();
+        for (idx, pt) in pts12.iter_mut().enumerate() {
+            let offset_along = -(min_distance + 0.35 + (idx as f32) * 0.55);
+            pt.position = swing_inv
+                * (dir_after * offset_along + Vec3::new(0.0, 0.2 * (idx as f32 - 5.5), 0.0));
+        }
+        let mut app12 = App::new();
+        let mut scene12 = crate::tests::test_scene();
+        scene12.billboard_world_size = min_distance;
+        scene12.image_points.clone_from(&pts12);
+        let index12 = ImagePointIndex::new(&pts12);
+        app12
+            .add_plugins(MinimalPlugins)
+            .add_message::<MouseMotion>()
+            .add_message::<MouseWheel>()
+            .add_message::<PlaceableMoved>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<spatial_viewer_ui::ControlBindings>()
+            .init_resource::<spatial_viewer_ui::ControlInputState>()
+            .init_resource::<spatial_viewer_ui::TypingFocus>()
+            .init_resource::<Assets<Image>>()
+            .init_resource::<PauseMenuState>()
+            .init_resource::<UiInputCapture>()
+            .init_resource::<crate::RightDragCursorState>()
+            .init_resource::<RenderResolutionSettings>()
+            .insert_resource(BillboardFacingSettings {
+                axis: BillboardFacingAxis::All,
+            })
+            .insert_resource(BillboardControls::new(1, 0))
+            .init_resource::<TranslateGizmo>()
+            .init_resource::<FolderHandles>()
+            .init_resource::<SelectionBox>()
+            .init_resource::<SelectionState>()
+            .insert_resource(scene12)
+            .insert_resource(index12)
+            .insert_resource(ImageLoadingState::new(Vec::new(), 1 << 30, 1, 0))
+            .init_resource::<PointCloud>()
+            .insert_resource(NavigationTargets::from_positions([]))
+            .init_resource::<CatalogLoadTask>()
+            .init_resource::<FolderViewState>()
+            .init_resource::<ImageMorph>()
+            .init_resource::<BillboardTierStore>()
+            .add_systems(Update, handle_selection_and_drag);
+        app12.world_mut().spawn((
+            FlyCamera {
+                yaw: 0.0,
+                pitch: 0.0,
+                sensitivity: 0.002,
+                velocity: Vec3::ZERO,
+                velocity_response: 6.5,
+            },
+            camera_component.clone(),
+            Projection::Perspective(PerspectiveProjection {
+                fov: std::f32::consts::FRAC_PI_4,
+                aspect_ratio: 16.0 / 9.0,
+                ..default()
+            }),
+            Transform::IDENTITY,
+            camera_pose,
+        ));
+        let mut window12 = Window {
+            resolution: bevy::window::WindowResolution::new(1920, 1080),
+            ..default()
+        };
+        window12.set_cursor_position(Some(start_screen));
+        let window12_entity = app12.world_mut().spawn((window12, PrimaryWindow)).id();
+        let gallery12 = app12
+            .world_mut()
+            .spawn((
+                gallery_tf,
+                GlobalTransform::from(gallery_tf),
+                InheritedVisibility::VISIBLE,
+                gallery_geom.placeable(),
+            ))
+            .id();
+        let mut bb12_entities = Vec::new();
+        for pt in &pts12 {
+            let (ent, _) = crate::image_loading::make_test_resident(app12.world_mut(), pt.clone());
+            bb12_entities.push((ent, pt.image_id, pt.position.length().min(min_distance)));
+        }
+        {
+            let mut selection = app12.world_mut().resource_mut::<SelectionState>();
+            selection.placeables.insert(gallery12);
+            for &(_, id, _) in &bb12_entities {
+                selection.selected.insert(id);
+            }
+            selection.press = Some(PressState::new(PressKind::Item {
+                grabbed: Grabbed::Placeable {
+                    entity: gallery12,
+                    grab_local,
+                    release: ClickRelease::Keep,
+                },
+                pressed_at_seconds: 0.0,
+                accumulated_motion: SELECTION_DRAG_MOTION_THRESHOLD,
+                dragging: true,
+                drag_anchor_direction: anchor_dir_0,
+                last_cursor_direction: anchor_dir_0,
+                last_camera_position: Vec3::ZERO,
+                last_camera_rotation: Quat::IDENTITY,
+                last_pointer_logical: Some(start_screen),
+                was_look_dragging: false,
+            }));
+            let mut buttons = app12.world_mut().resource_mut::<ButtonInput<MouseButton>>();
+            buttons.press(select);
+            buttons.clear();
+        }
+        app12
+            .world_mut()
+            .get_mut::<Window>(window12_entity)
+            .unwrap()
+            .set_cursor_position(Some(target_screen));
+        app12.world_mut().write_message(MouseWheel {
+            unit: bevy::input::mouse::MouseScrollUnit::Line,
+            x: 0.0,
+            y: 1.0,
+            window: window12_entity,
+        });
+        app12.update();
+        for (ent, _, floor) in bb12_entities {
+            let tf = *app12.world().get::<Transform>(ent).unwrap();
+            assert!(
+                tf.translation.length() >= floor - 1e-4,
+                "12-billboard drag must never leave any member inside its distance floor ({} < {floor})",
+                tf.translation.length()
+            );
+        }
     }
 }

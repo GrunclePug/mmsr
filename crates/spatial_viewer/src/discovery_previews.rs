@@ -1,9 +1,9 @@
-//! Discover thumbnail cache (bucketed 256/512/768/1024 px, max 8 concurrent),
+//! Discover preview & original texture loader (uncompressed `Rgba8UnormSrgb`
+//! at exact native pixel dimensions with linear-light premultiplied-alpha
+//! anti-ringed Lanczos3 mipmap pyramids and 16x anisotropic trilinear sampling),
 //! full-resolution E6 original preview & world-card loader (50 MP / 256 MiB
 //! decode cap checked before pixel allocation, multi-card concurrent LRU cache),
-//! reusing the viewer's Hero billboard texture pipeline (linear-light mipmaps,
-//! BC7/RGBA8 encoding, anisotropic trilinear sampler), and private mode-0700
-//! viewer temp-file lifecycle for `Open in default app`.
+//! and private mode-0700 viewer temp-file lifecycle for `Open in default app`.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Cursor;
@@ -12,6 +12,7 @@ use std::thread;
 use std::time::{Duration, SystemTime};
 
 use bevy::app::AppExit;
+use bevy::image::{ImageAddressMode, ImageFilterMode, ImageSampler, ImageSamplerDescriptor};
 use bevy::prelude::*;
 use bevy::render::render_asset::{prepare_assets, RenderAssets};
 use bevy::render::renderer::RenderDevice;
@@ -25,24 +26,24 @@ use spatial_viewer_ui::discovery_panel::{OriginalLoadStatus, Panel, PreviewTextu
 
 use crate::billboard_menu;
 use crate::media_decode::{
-    billboard_surface_to_bevy_image, encode_still_billboard_surface_with_piggybacks,
-    BillboardSurface, BillboardTextureEncoding, BillboardTextureFormat,
+    billboard_surface_to_bevy_image, hero_mip_level_count, BillboardSurface,
+    BillboardTextureEncoding, BillboardTextureFormat,
 };
 
 /// Maximum concurrent thumbnail fetches to the host (§8.9).
 const MAX_CONCURRENT_THUMBS: usize = 8;
 /// Bounded GPU thumbnail cache size (count ceiling).
 const MAX_CACHED_THUMBS: usize = 256;
-/// GPU texture byte ceiling across resident + staged Discover thumbnails on BC7
-/// GPUs (128 MiB holds ~160 768² or ~91 1024² mipmapped tiles).
-const MAX_CACHED_THUMB_BYTES_BC7: usize = 128 << 20;
-/// GPU texture byte ceiling on RGBA8 fallback GPUs without BC7 (256 MiB holds
-/// ~80 768² tiles, covering an 8-column Review grid + overscan without thrash).
-const MAX_CACHED_THUMB_BYTES_RGBA8: usize = 256 << 20;
-/// Cap on decoded thumbnails waiting for GPU upload while Bevy's per-frame
-/// upload budget drains, preventing unbounded staging buildup.
+/// GPU texture byte ceiling across resident + staged Discover previews.
+/// Discover always uploads lossless uncompressed `Rgba8UnormSrgb` (never lossy
+/// BC7 ultra-fast compression); 512 MiB holds ~96 1024² or ~24 2048² mipmapped
+/// textures concurrently without eviction thrash.
+const MAX_CACHED_THUMB_BYTES_RGBA8: usize = 512 << 20;
+/// Cap on decoded previews waiting for GPU upload while Bevy's per-frame
+/// upload budget drains, sized so multiple 2048px uncompressed RGBA8 surfaces
+/// never stall worker admission.
 const MAX_STAGED_THUMBS: usize = 16;
-const MAX_STAGED_THUMB_BYTES: usize = 16 << 20;
+const MAX_STAGED_THUMB_BYTES: usize = 128 << 20;
 /// Maximum concurrent full-resolution original fetches for popped-out cards and
 /// the in-modal preview lightbox. Serialized to 1 so peak CPU decode memory
 /// stays within the 256 MiB single-image budget and pinned GPU bytes are exact
@@ -51,10 +52,34 @@ const MAX_CONCURRENT_ORIGINALS: usize = 1;
 /// Bounded GPU cache size for non-pinned originals (active world cards and the
 /// open preview digest are never evicted).
 const MAX_CACHED_ORIGINALS: usize = 64;
-/// GPU texture byte ceiling for cached Discover originals (512 MiB). Unpinned
-/// LRU entries evict before new GPU uploads; when pinned world cards fill the
-/// budget so no original fits, newly opened cards keep their high-res thumbnail.
-const MAX_CACHED_ORIGINAL_BYTES: usize = 512 << 20;
+/// GPU texture byte ceiling for cached uncompressed RGBA8 Discover originals (1 GiB).
+const MAX_CACHED_ORIGINAL_BYTES: usize = 1024 << 20;
+/// Direct-from-mip-0 threshold (4 MP = 2048²): every mip level of a texture at
+/// or below this pixel count is resampled straight from mip 0 with zero
+/// octave-to-octave blur compounding. Larger originals build mip 1 from mip 0
+/// and levels 2..N straight from mip 1.
+const DIRECT_MIP0_PIXEL_LIMIT: u64 = 4_194_304;
+
+/// Trilinear clamped sampler with 16x anisotropic filtering used by all
+/// Discover previews, popped-out originals, and the 3D Discover UI surface.
+pub(crate) fn discover_trilinear_sampler() -> ImageSampler {
+    ImageSampler::Descriptor(ImageSamplerDescriptor {
+        address_mode_u: ImageAddressMode::ClampToEdge,
+        address_mode_v: ImageAddressMode::ClampToEdge,
+        address_mode_w: ImageAddressMode::ClampToEdge,
+        mag_filter: ImageFilterMode::Linear,
+        min_filter: ImageFilterMode::Linear,
+        mipmap_filter: ImageFilterMode::Linear,
+        anisotropy_clamp: 16,
+        ..Default::default()
+    })
+}
+
+fn discover_surface_to_bevy_image(surface: BillboardSurface) -> Image {
+    let mut image = billboard_surface_to_bevy_image(surface);
+    image.sampler = discover_trilinear_sampler();
+    image
+}
 /// Maximum decoded image megapixels for in-modal preview (§8.7, §13 E6).
 pub const MAX_PREVIEW_PIXELS: u64 = 50_000_000;
 /// Maximum decoded RGBA byte footprint for in-modal preview (256 MiB, §8.7).
@@ -613,6 +638,284 @@ fn touch_lru<T: PartialEq + Clone>(order: &mut VecDeque<T>, key: &T) {
     order.push_back(key.clone());
 }
 
+/// Decoded image header metadata extracted without allocating pixels, capturing
+/// both the decoded pixel buffer (`decoded_bytes`, e.g. 8 B/px for RGBA16) and
+/// the codec's peak working decode allocation (`decode_phase_bytes`, e.g. 7 B/px
+/// for opaque lossless WebP or i16 DCT coefficient buffers for progressive JPEG).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DecodedImageHeader {
+    width: u32,
+    height: u32,
+    decoded_bytes: u64,
+    decode_phase_bytes: u64,
+}
+
+impl DecodedImageHeader {
+    #[cfg(test)]
+    fn rgba8(width: u32, height: u32) -> Self {
+        let decoded_bytes = u64::from(width)
+            .saturating_mul(u64::from(height))
+            .saturating_mul(4);
+        Self {
+            width,
+            height,
+            decoded_bytes,
+            decode_phase_bytes: decoded_bytes.saturating_add(DECODER_WORK_OVERHEAD_BYTES),
+        }
+    }
+}
+
+/// Estimates WebP frame decode scratch for a sequence of RIFF chunks containing
+/// a single frame payload (`ALPH` + `VP8 ` or `VP8L`) with declared rectangle
+/// `(expected_w, expected_h)` inside canvas `(canvas_w, canvas_h)`.
+///
+/// Always validates and sizes against the embedded `VP8 ` / `VP8L` bitstream
+/// header dimensions (`expected.max(embedded)`, falling back to canvas
+/// dimensions if the embedded header is missing/malformed) because `image-webp`
+/// allocates YUV / RGBA planes from the embedded frame header before checking
+/// them against the enclosing `ANMF` rectangle.
+fn webp_frame_scratch_bytes(
+    mut chunks: &[u8],
+    expected_w: u64,
+    expected_h: u64,
+    canvas_w: u64,
+    canvas_h: u64,
+    mut alpha: bool,
+    input: u64,
+) -> u64 {
+    let mut lossless: Option<bool> = None;
+    let mut eff_w = expected_w;
+    let mut eff_h = expected_h;
+    while chunks.len() >= 8 {
+        let kind = &chunks[..4];
+        let len = u32::from_le_bytes([chunks[4], chunks[5], chunks[6], chunks[7]]) as usize;
+        let body = &chunks[8..];
+        let padded = len.saturating_add(len & 1);
+        if len > body.len() {
+            break;
+        }
+        let data = &body[..len];
+        match kind {
+            b"ALPH" => alpha = true,
+            b"VP8L" if data.len() >= 5 && data[0] == 0x2f => {
+                let bits = u32::from_le_bytes([data[1], data[2], data[3], data[4]]);
+                let emb_w = u64::from(bits & 0x3fff) + 1;
+                let emb_h = u64::from((bits >> 14) & 0x3fff) + 1;
+                eff_w = eff_w.max(emb_w);
+                eff_h = eff_h.max(emb_h);
+                lossless = Some(true);
+                if data[4] & 16 != 0 {
+                    alpha = true;
+                }
+                break;
+            }
+            b"VP8 " => {
+                if data.len() >= 10 && data[3..6] == [0x9d, 0x01, 0x2a] {
+                    let emb_w = u64::from(u16::from_le_bytes([data[6], data[7]]) & 0x3fff);
+                    let emb_h = u64::from(u16::from_le_bytes([data[8], data[9]]) & 0x3fff);
+                    if emb_w > 0 && emb_h > 0 {
+                        eff_w = eff_w.max(emb_w);
+                        eff_h = eff_h.max(emb_h);
+                    } else {
+                        eff_w = eff_w.max(canvas_w);
+                        eff_h = eff_h.max(canvas_h);
+                    }
+                } else {
+                    eff_w = eff_w.max(canvas_w);
+                    eff_h = eff_h.max(canvas_h);
+                }
+                lossless = Some(false);
+                break;
+            }
+            _ => {}
+        }
+        if padded > body.len() {
+            break;
+        }
+        chunks = &body[padded..];
+    }
+    let pixels = eff_w.saturating_mul(eff_h);
+    match lossless {
+        Some(true) => {
+            // Opaque VP8L in `image-webp` decodes into a 4 B/px RGBA scratch
+            // image and copies into a 3 B/px RGB output (7 B/px), plus
+            // quarter-resolution transform maps and input copy.
+            let bpp = if alpha { 4u64 } else { 7u64 };
+            pixels
+                .saturating_mul(bpp)
+                .saturating_add(
+                    12u64
+                        .saturating_mul(eff_w.div_ceil(4))
+                        .saturating_mul(eff_h.div_ceil(4)),
+                )
+                .saturating_add(input)
+        }
+        Some(false) => {
+            let planes = eff_w
+                .next_multiple_of(16)
+                .saturating_mul(eff_h.next_multiple_of(16))
+                .saturating_mul(3)
+                / 2;
+            let bpp = if alpha { 9u64 } else { 3u64 };
+            planes
+                .saturating_add(input)
+                .saturating_add(pixels.saturating_mul(bpp))
+        }
+        None => canvas_w
+            .saturating_mul(canvas_h)
+            .saturating_mul(4)
+            .saturating_add(input),
+    }
+}
+
+/// Estimates codec-specific peak heap allocation during `ImageReader::decode()`
+/// (including `image-webp`'s 7 B/px RGBA scratch + RGB copy on opaque lossless
+/// `VP8L`, lossy `VP8 ` YUV/alpha scratch, animated WebP canvas + first-`ANMF`
+/// frame scratch, and `zune-jpeg`'s progressive DCT coefficient buffers) BEFORE
+/// decoding pixels.
+fn codec_decode_phase_bytes(
+    bytes: &[u8],
+    format: Option<image::ImageFormat>,
+    width: u32,
+    height: u32,
+    decoded_bytes: u64,
+) -> u64 {
+    let w = u64::from(width);
+    let h = u64::from(height);
+    let pixels = w.saturating_mul(h);
+    let input = bytes.len() as u64;
+    let base = decoded_bytes.saturating_add(DECODER_WORK_OVERHEAD_BYTES);
+    match format {
+        Some(image::ImageFormat::WebP) => {
+            if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+                let mut rest = &bytes[12..];
+                let mut alpha = false;
+                let mut animated = false;
+                let mut first_anmf: Option<(u64, u64, &[u8])> = None;
+                let mut has_still_frame = false;
+                while rest.len() >= 8 {
+                    let kind = &rest[..4];
+                    let len = u32::from_le_bytes([rest[4], rest[5], rest[6], rest[7]]) as usize;
+                    let body = &rest[8..];
+                    let padded = len.saturating_add(len & 1);
+                    if len > body.len() {
+                        break;
+                    }
+                    let data = &body[..len];
+                    match kind {
+                        b"VP8X" if !data.is_empty() => {
+                            alpha = data[0] & 16 != 0;
+                            if data[0] & 2 != 0 {
+                                animated = true;
+                            }
+                        }
+                        b"ALPH" => {
+                            alpha = true;
+                        }
+                        b"ANIM" => {
+                            animated = true;
+                        }
+                        b"ANMF" => {
+                            animated = true;
+                            if data.len() >= 16 {
+                                let fw = 1 + u64::from(u32::from_le_bytes([
+                                    data[6], data[7], data[8], 0,
+                                ]));
+                                let fh = 1 + u64::from(u32::from_le_bytes([
+                                    data[9], data[10], data[11], 0,
+                                ]));
+                                first_anmf = Some((fw, fh, &data[16..]));
+                            }
+                            break;
+                        }
+                        b"VP8L" | b"VP8 " => {
+                            has_still_frame = true;
+                            break;
+                        }
+                        _ => {}
+                    }
+                    if padded > body.len() {
+                        break;
+                    }
+                    rest = &body[padded..];
+                }
+                let codec = if animated {
+                    // Animated WebP uses canvas dimensions for the output buffer
+                    // (`decoded_bytes`) and RGBA compositing canvas (`pixels * 4`),
+                    // and the first `ANMF` sub-frame dimensions for codec scratch.
+                    let frame_scratch = match first_anmf {
+                        Some((fw, fh, subchunks)) => {
+                            webp_frame_scratch_bytes(subchunks, fw, fh, w, h, alpha, 0)
+                        }
+                        None => pixels.saturating_mul(4),
+                    };
+                    decoded_bytes
+                        .saturating_add(pixels.saturating_mul(4))
+                        .saturating_add(frame_scratch)
+                        .saturating_add(input)
+                } else if has_still_frame {
+                    webp_frame_scratch_bytes(&bytes[12..], w, h, w, h, alpha, input)
+                } else {
+                    decoded_bytes
+                        .saturating_add(pixels.saturating_mul(4))
+                        .saturating_add(input)
+                };
+                base.max(codec.saturating_add(DECODER_WORK_OVERHEAD_BYTES))
+            } else {
+                base.max(decoded_bytes.saturating_add(pixels.saturating_mul(4)))
+            }
+        }
+        Some(image::ImageFormat::Jpeg) => {
+            if bytes.starts_with(&[0xff, 0xd8]) {
+                let mut rest = &bytes[2..];
+                while let Some(pos) = rest.iter().position(|&b| b == 0xff) {
+                    rest = &rest[pos..];
+                    while rest.first() == Some(&0xff) {
+                        rest = &rest[1..];
+                    }
+                    let Some((&marker, tail)) = rest.split_first() else {
+                        break;
+                    };
+                    rest = tail;
+                    if marker == 0xda || marker == 0xd9 {
+                        break;
+                    }
+                    if matches!(marker, 0x00 | 0x01 | 0xd0..=0xd8) {
+                        continue;
+                    }
+                    if rest.len() < 2 {
+                        break;
+                    }
+                    let len = u16::from_be_bytes([rest[0], rest[1]]) as usize;
+                    if len < 2 || len > rest.len() {
+                        break;
+                    }
+                    let segment = &rest[2..len];
+                    rest = &rest[len..];
+                    if matches!(marker, 0xc0..=0xc2) && segment.len() >= 6 {
+                        let components = u64::from(segment[5]).clamp(1, 4);
+                        let output = pixels.saturating_mul(components.min(3));
+                        let coefficients = if marker == 0xc2 {
+                            w.next_multiple_of(32)
+                                .saturating_mul(h.next_multiple_of(32))
+                                .saturating_mul(components)
+                                .saturating_mul(2)
+                        } else {
+                            0
+                        };
+                        let codec = output
+                            .saturating_add(coefficients)
+                            .saturating_add(input.saturating_mul(2));
+                        return base.max(codec.saturating_add(DECODER_WORK_OVERHEAD_BYTES));
+                    }
+                }
+            }
+            base.max(decoded_bytes.saturating_add(input.saturating_mul(2)))
+        }
+        _ => base,
+    }
+}
+
 /// Checks image header dimensions against `MAX_PREVIEW_PIXELS` (50 MP),
 /// `MAX_DECODED_RGBA_BYTES` (256 MiB), and GPU `max_texture_dimension_2d`
 /// BEFORE allocating a pixel buffer (§8.7, H8).
@@ -621,25 +924,31 @@ pub fn check_decode_budget(bytes: &[u8]) -> Result<(u32, u32), OriginalReadError
     check_decode_budget_with_max_dim(bytes, DEFAULT_MAX_TEXTURE_DIMENSION)
 }
 
-/// Checks image header dimensions against `MAX_PREVIEW_PIXELS`,
-/// `MAX_DECODED_RGBA_BYTES`, and an explicit `max_texture_dim` GPU texture side
-/// ceiling (falling back to [`DEFAULT_MAX_TEXTURE_DIMENSION`] if `0`).
-pub fn check_decode_budget_with_max_dim(
+/// Checks image header dimensions, decoded pixel buffer size, and codec-specific
+/// peak decode memory against `MAX_PREVIEW_PIXELS`, `MAX_DECODED_RGBA_BYTES`,
+/// and `max_texture_dim` BEFORE allocating pixels.
+fn check_decode_budget_header(
     bytes: &[u8],
     max_texture_dim: u32,
-) -> Result<(u32, u32), OriginalReadError> {
+) -> Result<DecodedImageHeader, OriginalReadError> {
+    use image::ImageDecoder;
+
     let mut reader = image::ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|e| OriginalReadError::Other(e.to_string()))?;
-    // Disable default decoder limits during the header-only dimension read so we
-    // always enforce our exact 50 MP / 256 MiB / GPU max dimension policy as `TooLarge`.
+    let format = reader.format();
+    // Disable default decoder limits during the header-only probe so we always
+    // enforce our exact 50 MP / 256 MiB / GPU max dimension policy as `TooLarge`.
     reader.no_limits();
-    let (w, h) = reader.into_dimensions().map_err(|e| match e {
+    let decoder = reader.into_decoder().map_err(|e| match e {
         image::ImageError::Limits(_) => OriginalReadError::TooLarge(
             "Too large to preview here. Open it in the default app.".to_owned(),
         ),
         other => OriginalReadError::Other(other.to_string()),
     })?;
+    let (w, h) = decoder.dimensions();
+    let decoded_bytes = decoder.total_bytes();
+    drop(decoder);
     if w == 0 || h == 0 {
         return Err(OriginalReadError::Other("Image has zero dimensions".into()));
     }
@@ -650,88 +959,185 @@ pub fn check_decode_budget_with_max_dim(
     };
     let pixels = u64::from(w).saturating_mul(u64::from(h));
     let rgba_bytes = pixels.saturating_mul(4);
+    let decode_phase_bytes = codec_decode_phase_bytes(bytes, format, w, h, decoded_bytes);
     if w > max_dim
         || h > max_dim
         || pixels > MAX_PREVIEW_PIXELS
         || rgba_bytes > MAX_DECODED_RGBA_BYTES
+        || decoded_bytes > MAX_DECODED_RGBA_BYTES
+        || (bytes.len() as u64).saturating_add(decode_phase_bytes) > MAX_DECODED_RGBA_BYTES
     {
         return Err(OriginalReadError::TooLarge(
             "Too large to preview here. Open it in the default app.".to_owned(),
         ));
     }
-    Ok((w, h))
+    Ok(DecodedImageHeader {
+        width: w,
+        height: h,
+        decoded_bytes,
+        decode_phase_bytes,
+    })
 }
 
-/// Exact padded surface mip-chain byte count produced by
-/// `encode_still_billboard_surface_with_piggybacks` for `(source_width, source_height)`
-/// when clamped to `cap` pixels on the long side.
+/// Checks image header dimensions against `MAX_PREVIEW_PIXELS`,
+/// `MAX_DECODED_RGBA_BYTES`, and an explicit `max_texture_dim` GPU texture side
+/// ceiling (falling back to [`DEFAULT_MAX_TEXTURE_DIMENSION`] if `0`).
+#[cfg(test)]
+pub fn check_decode_budget_with_max_dim(
+    bytes: &[u8],
+    max_texture_dim: u32,
+) -> Result<(u32, u32), OriginalReadError> {
+    check_decode_budget_header(bytes, max_texture_dim).map(|hdr| (hdr.width, hdr.height))
+}
+
+/// Conservative working overhead inside `image` decoders (zlib/huffman/filter
+/// scratch) added to peak CPU decode budget accounting.
+const DECODER_WORK_OVERHEAD_BYTES: u64 = 4 << 20;
+
+/// Exact uncompressed `Rgba8UnormSrgb` mip-chain byte count produced by
+/// `decode_billboard_preview` for `(source_width, source_height)` clamped to
+/// `cap` pixels on the long side (zero 4-pixel block padding).
 fn encoded_surface_bytes_for_cap(
     source_width: u32,
     source_height: u32,
     cap: u32,
-    format: BillboardTextureFormat,
+    _format: BillboardTextureFormat,
 ) -> usize {
     let source_side = source_width.max(source_height);
     let target_side_limit = if cap == 0 { source_side } else { cap.max(1) };
-    let unaligned_side = source_side.min(target_side_limit);
-    let side = unaligned_side.div_ceil(4).saturating_mul(4).max(4);
-    let scale = unaligned_side as f32 / source_side as f32;
-    let target_width = ((source_width as f32 * scale).round() as u32).clamp(1, side);
-    let target_height = ((source_height as f32 * scale).round() as u32).clamp(1, side);
-    let offset_x = ((side - target_width) / 2) & !3;
-    let offset_y = ((side - target_height) / 2) & !3;
-    let content_end_x = (offset_x + target_width)
-        .div_ceil(4)
-        .saturating_mul(4)
-        .min(side);
-    let content_end_y = (offset_y + target_height)
-        .div_ceil(4)
-        .saturating_mul(4)
-        .min(side);
-    let width = (content_end_x - offset_x).max(4);
-    let height = (content_end_y - offset_y).max(4);
-    format.surface_bytes(width, height)
+    let (width, height) = spatial_api::resample::fit_dimensions_in_cap(
+        source_width,
+        source_height,
+        target_side_limit,
+    );
+    BillboardTextureFormat::Rgba8.surface_bytes(width, height)
 }
 
-/// Computes the largest aspect-preserving long-side cap `<= device_max` whose
-/// actual padded mip-chain byte count fits within `remaining_bytes` (and within
-/// `MAX_DECODED_RGBA_BYTES` on RGBA8). Returns `None` if even the thumbnail
-/// floor (or the native size for small images) cannot fit in `remaining_bytes`.
+/// Computes the peak concurrent CPU RAM (in bytes) required by
+/// [`decode_billboard_preview`] for an original with actual decoded buffer size
+/// `header.decoded_bytes` and `download_bytes` compressed input bytes decoded
+/// to `cap`, accounting for overlapping allocations across decode, optional
+/// downscale, conversion / worst-case `Vec` growth to the packed mip chain,
+/// and in-place mip generation.
+fn peak_original_decode_bytes(header: DecodedImageHeader, cap: u32, download_bytes: u64) -> u64 {
+    let source_width = header.width;
+    let source_height = header.height;
+    let source_side = source_width.max(source_height);
+    let target_side_limit = if cap == 0 { source_side } else { cap.max(1) };
+    let (width, height) = spatial_api::resample::fit_dimensions_in_cap(
+        source_width,
+        source_height,
+        target_side_limit,
+    );
+    let decoded_bytes = header.decoded_bytes;
+    let mip0_bytes = u64::from(width)
+        .saturating_mul(u64::from(height))
+        .saturating_mul(4);
+    let surface_bytes = BillboardTextureFormat::Rgba8.surface_bytes(width, height) as u64;
+    let mip_level_count = hero_mip_level_count(width, height);
+    let direct_from_mip0 =
+        u64::from(width).saturating_mul(u64::from(height)) <= DIRECT_MIP0_PIXEL_LIMIT;
+    let mut max_mip_ring = 0u64;
+    let m1w = (width >> 1).max(1);
+    let m1h = (height >> 1).max(1);
+    for mip in 1..mip_level_count {
+        let mw = (width >> mip).max(1);
+        let mh = (height >> mip).max(1);
+        let (sw, sh) = if direct_from_mip0 || mip == 1 {
+            (width, height)
+        } else {
+            (m1w, m1h)
+        };
+        max_mip_ring = max_mip_ring.max(spatial_api::resample::resample_ring_scratch_bytes(
+            sw, sh, mw, mh,
+        ));
+    }
+
+    let peak_work = if width == source_width && height == source_height {
+        // Native path: decoded buffer (`decoded_bytes`, e.g. 8 B/px for RGBA16)
+        // overlaps with `surface_bytes` during in-place realloc or direct
+        // conversion into the packed mip-chain buffer, then mips 1..N fill
+        // in-place via `split_at_mut`.
+        let decode_phase = header.decode_phase_bytes;
+        let convert_phase = decoded_bytes.saturating_add(surface_bytes);
+        let mip_phase = surface_bytes.saturating_add(max_mip_ring);
+        decode_phase.max(convert_phase).max(mip_phase)
+    } else {
+        // Downscale path: stream directly from decoded rows (`&DynamicImage`)
+        // into `mip0`, drop `DynamicImage`, grow `mip0` to `surface_bytes`,
+        // then fill mips 1..N in-place via `split_at_mut`.
+        let decode_phase = header.decode_phase_bytes;
+        let resize_ring = spatial_api::resample::resample_ring_scratch_bytes(
+            source_width,
+            source_height,
+            width,
+            height,
+        );
+        let resize_phase = decoded_bytes
+            .saturating_add(mip0_bytes)
+            .saturating_add(resize_ring);
+        let grow_phase = mip0_bytes.saturating_add(surface_bytes);
+        let mip_phase = surface_bytes.saturating_add(max_mip_ring);
+        decode_phase
+            .max(resize_phase)
+            .max(grow_phase)
+            .max(mip_phase)
+    };
+    download_bytes.saturating_add(peak_work)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OriginalCapReject {
+    TooLarge,
+    BudgetFull,
+}
+
+/// Computes the largest aspect-preserving long-side cap `<= device_max` that
+/// fits BOTH the GPU cache budget (`encoded_surface_bytes <= remaining_bytes`)
+/// AND the single-image peak CPU decode budget
+/// (`peak_original_decode_bytes <= MAX_DECODED_RGBA_BYTES`).
 fn fit_original_cap_to_budget(
-    source_width: u32,
-    source_height: u32,
+    header: DecodedImageHeader,
     device_max: u32,
     remaining_bytes: usize,
+    download_bytes: u64,
     format: BillboardTextureFormat,
-) -> Option<u32> {
-    let cpu_cap = if format == BillboardTextureFormat::Rgba8 {
-        MAX_DECODED_RGBA_BYTES as usize
-    } else {
-        usize::MAX
-    };
-    let byte_limit = remaining_bytes.min(cpu_cap);
-    let source_side = source_width.max(source_height);
+) -> Result<u32, OriginalCapReject> {
+    let source_side = header.width.max(header.height);
     let full_cap = source_side.min(device_max);
-    if encoded_surface_bytes_for_cap(source_width, source_height, full_cap, format) <= byte_limit {
-        return Some(full_cap);
+    let fits_gpu = |cap: u32| {
+        encoded_surface_bytes_for_cap(header.width, header.height, cap, format) <= remaining_bytes
+    };
+    let fits_cpu = |cap: u32| {
+        peak_original_decode_bytes(header, cap, download_bytes) <= MAX_DECODED_RGBA_BYTES
+    };
+    if fits_gpu(full_cap) && fits_cpu(full_cap) {
+        return Ok(full_cap);
     }
     let floor = source_side
-        .min(spatial_api::MAX_THUMBNAIL_SIDE)
+        .min(spatial_api::THUMBNAIL_BUCKETS[1])
         .min(device_max);
-    if encoded_surface_bytes_for_cap(source_width, source_height, floor, format) > byte_limit {
-        return None;
+    if !fits_cpu(floor) {
+        return Err(OriginalCapReject::TooLarge);
+    }
+    if !fits_gpu(floor) {
+        return Err(OriginalCapReject::BudgetFull);
     }
     let mut lo = floor;
-    let mut hi = full_cap;
+    let mut hi = if full_cap == source_side {
+        full_cap.saturating_sub(1).max(floor)
+    } else {
+        full_cap
+    };
     while lo < hi {
         let mid = lo + (hi - lo).div_ceil(2);
-        if encoded_surface_bytes_for_cap(source_width, source_height, mid, format) <= byte_limit {
+        if fits_gpu(mid) && fits_cpu(mid) {
             lo = mid;
         } else {
             hi = mid - 1;
         }
     }
-    Some(lo)
+    Ok(lo)
 }
 
 #[cfg(test)]
@@ -749,24 +1155,36 @@ fn decode_original_guarded_with_budget(
     remaining_bytes: usize,
     format: BillboardTextureFormat,
 ) -> OriginalDecodeOutcome {
-    match check_decode_budget_with_max_dim(bytes, device_max_texture_dim) {
+    match check_decode_budget_header(bytes, device_max_texture_dim) {
         Err(OriginalReadError::TooLarge(msg)) => OriginalDecodeOutcome::TooLarge(msg),
         Err(OriginalReadError::Unavailable(msg)) => OriginalDecodeOutcome::Unavailable(msg),
         Err(OriginalReadError::Other(msg)) => OriginalDecodeOutcome::Error(msg),
-        Ok((w, h)) => {
+        Ok(header) => {
             let device_max = if device_max_texture_dim == 0 {
                 DEFAULT_MAX_TEXTURE_DIMENSION
             } else {
                 device_max_texture_dim
             };
-            let Some(encode_cap) =
-                fit_original_cap_to_budget(w, h, device_max, remaining_bytes, format)
-            else {
-                return OriginalDecodeOutcome::BudgetFull(
-                    "Original texture budget is full; showing thumbnail instead.".to_owned(),
-                );
+            let encode_cap = match fit_original_cap_to_budget(
+                header,
+                device_max,
+                remaining_bytes,
+                bytes.len() as u64,
+                format,
+            ) {
+                Ok(cap) => cap,
+                Err(OriginalCapReject::TooLarge) => {
+                    return OriginalDecodeOutcome::TooLarge(
+                        "Too large to preview here. Open it in the default app.".to_owned(),
+                    );
+                }
+                Err(OriginalCapReject::BudgetFull) => {
+                    return OriginalDecodeOutcome::BudgetFull(
+                        "Original texture budget is full; showing thumbnail instead.".to_owned(),
+                    );
+                }
             };
-            match decode_billboard_preview(bytes, encode_cap, format) {
+            match decode_billboard_preview(bytes, encode_cap, BillboardTextureFormat::Rgba8) {
                 Ok(decoded) => {
                     if decoded.source_width > device_max || decoded.source_height > device_max {
                         OriginalDecodeOutcome::TooLarge(
@@ -782,12 +1200,316 @@ fn decode_original_guarded_with_budget(
     }
 }
 
+#[inline]
+fn u16_to_u8_rounded(v: u16) -> u8 {
+    ((u32::from(v) * 255 + 32_768) / 65_535) as u8
+}
+
+/// Converts a decoded `DynamicImage` directly into an RGBA8 mip-chain buffer of
+/// exact length `total_bytes`, reusing the decoded pixel allocation in-place for
+/// 8-bit formats and writing directly into a single `total_bytes` allocation for
+/// 16-bit/float formats (avoiding intermediate `into_rgba8()` + `resize` copies).
+fn dynamic_image_into_rgba8_surface(dyn_img: image::DynamicImage, total_bytes: usize) -> Vec<u8> {
+    match dyn_img {
+        image::DynamicImage::ImageRgba8(buf) => {
+            let mut raw = buf.into_raw();
+            raw.resize(total_bytes, 0);
+            raw
+        }
+        image::DynamicImage::ImageRgb8(buf) => {
+            let pixel_count = (buf.width() as usize) * (buf.height() as usize);
+            let mut raw = buf.into_raw();
+            raw.resize(total_bytes, 0);
+            for i in (0..pixel_count).rev() {
+                let s = i * 3;
+                let d = i * 4;
+                let [r, g, b] = [raw[s], raw[s + 1], raw[s + 2]];
+                raw[d] = r;
+                raw[d + 1] = g;
+                raw[d + 2] = b;
+                raw[d + 3] = 255;
+            }
+            raw
+        }
+        image::DynamicImage::ImageLuma8(buf) => {
+            let pixel_count = (buf.width() as usize) * (buf.height() as usize);
+            let mut raw = buf.into_raw();
+            raw.resize(total_bytes, 0);
+            for i in (0..pixel_count).rev() {
+                let y = raw[i];
+                let d = i * 4;
+                raw[d] = y;
+                raw[d + 1] = y;
+                raw[d + 2] = y;
+                raw[d + 3] = 255;
+            }
+            raw
+        }
+        image::DynamicImage::ImageLumaA8(buf) => {
+            let pixel_count = (buf.width() as usize) * (buf.height() as usize);
+            let mut raw = buf.into_raw();
+            raw.resize(total_bytes, 0);
+            for i in (0..pixel_count).rev() {
+                let y = raw[i * 2];
+                let a = raw[i * 2 + 1];
+                let d = i * 4;
+                raw[d] = y;
+                raw[d + 1] = y;
+                raw[d + 2] = y;
+                raw[d + 3] = a;
+            }
+            raw
+        }
+        image::DynamicImage::ImageRgba16(buf) => {
+            let mut out = vec![0u8; total_bytes];
+            for (dst, px) in out.chunks_exact_mut(4).zip(buf.as_raw().chunks_exact(4)) {
+                dst[0] = u16_to_u8_rounded(px[0]);
+                dst[1] = u16_to_u8_rounded(px[1]);
+                dst[2] = u16_to_u8_rounded(px[2]);
+                dst[3] = u16_to_u8_rounded(px[3]);
+            }
+            out
+        }
+        image::DynamicImage::ImageRgb16(buf) => {
+            let mut out = vec![0u8; total_bytes];
+            for (dst, px) in out.chunks_exact_mut(4).zip(buf.as_raw().chunks_exact(3)) {
+                dst[0] = u16_to_u8_rounded(px[0]);
+                dst[1] = u16_to_u8_rounded(px[1]);
+                dst[2] = u16_to_u8_rounded(px[2]);
+                dst[3] = 255;
+            }
+            out
+        }
+        image::DynamicImage::ImageLuma16(buf) => {
+            let mut out = vec![0u8; total_bytes];
+            for (dst, &y) in out.chunks_exact_mut(4).zip(buf.as_raw().iter()) {
+                let y8 = u16_to_u8_rounded(y);
+                dst[0] = y8;
+                dst[1] = y8;
+                dst[2] = y8;
+                dst[3] = 255;
+            }
+            out
+        }
+        image::DynamicImage::ImageLumaA16(buf) => {
+            let mut out = vec![0u8; total_bytes];
+            for (dst, px) in out.chunks_exact_mut(4).zip(buf.as_raw().chunks_exact(2)) {
+                let y8 = u16_to_u8_rounded(px[0]);
+                dst[0] = y8;
+                dst[1] = y8;
+                dst[2] = y8;
+                dst[3] = u16_to_u8_rounded(px[1]);
+            }
+            out
+        }
+        image::DynamicImage::ImageRgb32F(buf) => {
+            let mut out = vec![0u8; total_bytes];
+            for (dst, px) in out.chunks_exact_mut(4).zip(buf.as_raw().chunks_exact(3)) {
+                dst[0] = (px[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                dst[1] = (px[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                dst[2] = (px[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                dst[3] = 255;
+            }
+            out
+        }
+        image::DynamicImage::ImageRgba32F(buf) => {
+            let mut out = vec![0u8; total_bytes];
+            for (dst, px) in out.chunks_exact_mut(4).zip(buf.as_raw().chunks_exact(4)) {
+                dst[0] = (px[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                dst[1] = (px[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                dst[2] = (px[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                dst[3] = (px[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            }
+            out
+        }
+        other => {
+            let mut out = vec![0u8; total_bytes];
+            let rgba = other.into_rgba8();
+            let raw = rgba.as_raw();
+            out[..raw.len()].copy_from_slice(raw);
+            out
+        }
+    }
+}
+
+/// Streams rows directly from `&image::DynamicImage` (including 16-bit and float
+/// formats without intermediate `into_rgba8()` conversion) into a tightly packed
+/// RGBA8 output slice using our shared linear-light premultiplied-alpha
+/// anti-ringed Lanczos3 resampler.
+fn downsample_dynamic_image_into(
+    img: &image::DynamicImage,
+    dst_w: u32,
+    dst_h: u32,
+    out: &mut [u8],
+) {
+    use image::GenericImageView;
+
+    let src_w = img.width();
+    let src_h = img.height();
+    let lut = spatial_api::resample::srgb_u8_to_linear_lut();
+    spatial_api::resample::downsample_rows_linear_antiring_into(
+        src_w,
+        src_h,
+        dst_w,
+        dst_h,
+        out,
+        |sy, buf| match img {
+            image::DynamicImage::ImageRgba8(rgba) => {
+                let stride = src_w as usize * 4;
+                let row = &rgba.as_raw()[sy as usize * stride..(sy as usize + 1) * stride];
+                for (dst_px, px) in buf.iter_mut().zip(row.chunks_exact(4)) {
+                    let a = f32::from(px[3]) * (1.0 / 255.0);
+                    *dst_px = [
+                        lut[px[0] as usize] * a,
+                        lut[px[1] as usize] * a,
+                        lut[px[2] as usize] * a,
+                        a,
+                    ];
+                }
+            }
+            image::DynamicImage::ImageRgb8(rgb) => {
+                let stride = src_w as usize * 3;
+                let row = &rgb.as_raw()[sy as usize * stride..(sy as usize + 1) * stride];
+                for (dst_px, px) in buf.iter_mut().zip(row.chunks_exact(3)) {
+                    *dst_px = [
+                        lut[px[0] as usize],
+                        lut[px[1] as usize],
+                        lut[px[2] as usize],
+                        1.0,
+                    ];
+                }
+            }
+            image::DynamicImage::ImageLuma8(luma) => {
+                let stride = src_w as usize;
+                let row = &luma.as_raw()[sy as usize * stride..(sy as usize + 1) * stride];
+                for (dst_px, &y) in buf.iter_mut().zip(row.iter()) {
+                    let l = lut[y as usize];
+                    *dst_px = [l, l, l, 1.0];
+                }
+            }
+            image::DynamicImage::ImageLumaA8(luma_a) => {
+                let stride = src_w as usize * 2;
+                let row = &luma_a.as_raw()[sy as usize * stride..(sy as usize + 1) * stride];
+                for (dst_px, px) in buf.iter_mut().zip(row.chunks_exact(2)) {
+                    let a = f32::from(px[1]) * (1.0 / 255.0);
+                    let l = lut[px[0] as usize] * a;
+                    *dst_px = [l, l, l, a];
+                }
+            }
+            image::DynamicImage::ImageRgba16(rgba16) => {
+                let stride = src_w as usize * 4;
+                let row = &rgba16.as_raw()[sy as usize * stride..(sy as usize + 1) * stride];
+                for (dst_px, px) in buf.iter_mut().zip(row.chunks_exact(4)) {
+                    let a = f32::from(px[3]) * (1.0 / 65535.0);
+                    *dst_px = [
+                        spatial_api::resample::srgb_f32_to_linear(
+                            f32::from(px[0]) * (1.0 / 65535.0),
+                        ) * a,
+                        spatial_api::resample::srgb_f32_to_linear(
+                            f32::from(px[1]) * (1.0 / 65535.0),
+                        ) * a,
+                        spatial_api::resample::srgb_f32_to_linear(
+                            f32::from(px[2]) * (1.0 / 65535.0),
+                        ) * a,
+                        a,
+                    ];
+                }
+            }
+            image::DynamicImage::ImageRgb16(rgb16) => {
+                let stride = src_w as usize * 3;
+                let row = &rgb16.as_raw()[sy as usize * stride..(sy as usize + 1) * stride];
+                for (dst_px, px) in buf.iter_mut().zip(row.chunks_exact(3)) {
+                    *dst_px = [
+                        spatial_api::resample::srgb_f32_to_linear(
+                            f32::from(px[0]) * (1.0 / 65535.0),
+                        ),
+                        spatial_api::resample::srgb_f32_to_linear(
+                            f32::from(px[1]) * (1.0 / 65535.0),
+                        ),
+                        spatial_api::resample::srgb_f32_to_linear(
+                            f32::from(px[2]) * (1.0 / 65535.0),
+                        ),
+                        1.0,
+                    ];
+                }
+            }
+            image::DynamicImage::ImageLuma16(luma16) => {
+                let stride = src_w as usize;
+                let row = &luma16.as_raw()[sy as usize * stride..(sy as usize + 1) * stride];
+                for (dst_px, &y) in buf.iter_mut().zip(row.iter()) {
+                    let l =
+                        spatial_api::resample::srgb_f32_to_linear(f32::from(y) * (1.0 / 65535.0));
+                    *dst_px = [l, l, l, 1.0];
+                }
+            }
+            image::DynamicImage::ImageLumaA16(luma_a16) => {
+                let stride = src_w as usize * 2;
+                let row = &luma_a16.as_raw()[sy as usize * stride..(sy as usize + 1) * stride];
+                for (dst_px, px) in buf.iter_mut().zip(row.chunks_exact(2)) {
+                    let a = f32::from(px[1]) * (1.0 / 65535.0);
+                    let l = spatial_api::resample::srgb_f32_to_linear(
+                        f32::from(px[0]) * (1.0 / 65535.0),
+                    ) * a;
+                    *dst_px = [l, l, l, a];
+                }
+            }
+            image::DynamicImage::ImageRgb32F(rgb32) => {
+                let stride = src_w as usize * 3;
+                let row = &rgb32.as_raw()[sy as usize * stride..(sy as usize + 1) * stride];
+                for (dst_px, px) in buf.iter_mut().zip(row.chunks_exact(3)) {
+                    *dst_px = [
+                        spatial_api::resample::srgb_f32_to_linear(px[0]),
+                        spatial_api::resample::srgb_f32_to_linear(px[1]),
+                        spatial_api::resample::srgb_f32_to_linear(px[2]),
+                        1.0,
+                    ];
+                }
+            }
+            image::DynamicImage::ImageRgba32F(rgba32) => {
+                let stride = src_w as usize * 4;
+                let row = &rgba32.as_raw()[sy as usize * stride..(sy as usize + 1) * stride];
+                for (dst_px, px) in buf.iter_mut().zip(row.chunks_exact(4)) {
+                    let a = px[3].clamp(0.0, 1.0);
+                    *dst_px = [
+                        spatial_api::resample::srgb_f32_to_linear(px[0]) * a,
+                        spatial_api::resample::srgb_f32_to_linear(px[1]) * a,
+                        spatial_api::resample::srgb_f32_to_linear(px[2]) * a,
+                        a,
+                    ];
+                }
+            }
+            other => {
+                for (sx, dst_px) in buf.iter_mut().enumerate() {
+                    let px = other.get_pixel(sx as u32, sy).0;
+                    let a = f32::from(px[3]) * (1.0 / 255.0);
+                    *dst_px = [
+                        lut[px[0] as usize] * a,
+                        lut[px[1] as usize] * a,
+                        lut[px[2] as usize] * a,
+                        a,
+                    ];
+                }
+            }
+        },
+    );
+}
+
+/// Decodes a Discover preview or original directly to lossless uncompressed
+/// `Rgba8UnormSrgb` at exact native pixel dimensions (never lossy BC7 block
+/// compression or 4-pixel padding), building its full mipmap pyramid in-place
+/// with our shared linear-light premultiplied-alpha anti-ringed Lanczos3 resampler.
 fn decode_billboard_preview(
     bytes: &[u8],
     max_texture_dim: u32,
-    format: BillboardTextureFormat,
+    _format: BillboardTextureFormat,
 ) -> Result<DecodedBillboardPreview, String> {
-    let dyn_img = image::load_from_memory(bytes).map_err(|e| e.to_string())?;
+    let mut reader = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| e.to_string())?;
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(MAX_DECODED_RGBA_BYTES);
+    reader.limits(limits);
+    let dyn_img = reader.decode().map_err(|e| e.to_string())?;
     let source_width = dyn_img.width();
     let source_height = dyn_img.height();
     if source_width == 0 || source_height == 0 {
@@ -798,16 +1520,79 @@ fn decode_billboard_preview(
     } else {
         max_texture_dim
     };
-    let (encoded, _, _, _) =
-        encode_still_billboard_surface_with_piggybacks(dyn_img, cap, format, None, false)
-            .map_err(|e| e.to_string())?;
-    let surface = encoded
-        .surface
-        .ok_or_else(|| "Decoded image produced empty surface".to_owned())?;
+    let (width, height) =
+        spatial_api::resample::fit_dimensions_in_cap(source_width, source_height, cap);
+    let mip_level_count = hero_mip_level_count(width, height);
+    let total_bytes = BillboardTextureFormat::Rgba8.surface_bytes(width, height);
+    let mip0_len = (width as usize) * (height as usize) * 4;
+    let mut pixels = if width == source_width && height == source_height {
+        dynamic_image_into_rgba8_surface(dyn_img, total_bytes)
+    } else {
+        // Allocate only mip 0 while `dyn_img` is live, drop `dyn_img`, then
+        // extend the same buffer to `total_bytes` for in-place mip generation.
+        let mut mip0 = vec![0u8; mip0_len];
+        downsample_dynamic_image_into(&dyn_img, width, height, &mut mip0);
+        drop(dyn_img);
+        mip0.resize(total_bytes, 0);
+        mip0
+    };
+
+    let direct_from_mip0 = u64::from(width) * u64::from(height) <= DIRECT_MIP0_PIXEL_LIMIT;
+    let mut offset = mip0_len;
+    let mut mip1_span: Option<(usize, usize, u32, u32)> = None;
+    for mip in 1..mip_level_count {
+        let mw = (width >> mip).max(1);
+        let mh = (height >> mip).max(1);
+        let level_bytes = (mw as usize) * (mh as usize) * 4;
+        let (prev_mips, rest) = pixels.split_at_mut(offset);
+        let dst_slice = &mut rest[..level_bytes];
+        if direct_from_mip0 || mip == 1 {
+            spatial_api::resample::downsample_rgba8_linear_antiring_into(
+                &prev_mips[..mip0_len],
+                width,
+                height,
+                mw,
+                mh,
+                dst_slice,
+            );
+        } else if let Some((start, end, m1w, m1h)) = mip1_span {
+            spatial_api::resample::downsample_rgba8_linear_antiring_into(
+                &prev_mips[start..end],
+                m1w,
+                m1h,
+                mw,
+                mh,
+                dst_slice,
+            );
+        } else {
+            spatial_api::resample::downsample_rgba8_linear_antiring_into(
+                &prev_mips[..mip0_len],
+                width,
+                height,
+                mw,
+                mh,
+                dst_slice,
+            );
+        }
+        if !direct_from_mip0 && mip == 1 {
+            mip1_span = Some((offset, offset + level_bytes, mw, mh));
+        }
+        offset += level_bytes;
+    }
+    debug_assert_eq!(offset, total_bytes);
+
     Ok(DecodedBillboardPreview {
         source_width,
         source_height,
-        surface,
+        surface: BillboardSurface {
+            x: 0,
+            y: 0,
+            width,
+            height,
+            mip_level_count,
+            pixels,
+            format: BillboardTextureFormat::Rgba8,
+        },
     })
 }
 
@@ -1040,18 +1825,7 @@ fn poll_preview_loader(
         })
         .unwrap_or(DEFAULT_MAX_TEXTURE_DIMENSION);
     loader.max_texture_dim = device_max.max(1);
-    if let Some(encoding) = texture_encoding.as_deref() {
-        loader.texture_format = encoding.format;
-        if matches!(
-            loader.thumb_byte_budget,
-            MAX_CACHED_THUMB_BYTES_BC7 | MAX_CACHED_THUMB_BYTES_RGBA8
-        ) {
-            loader.thumb_byte_budget = match encoding.format {
-                BillboardTextureFormat::Bc7 => MAX_CACHED_THUMB_BYTES_BC7,
-                BillboardTextureFormat::Rgba8 => MAX_CACHED_THUMB_BYTES_RGBA8,
-            };
-        }
-    }
+    loader.texture_format = BillboardTextureFormat::Rgba8;
 
     let mut pumped_thumbs = false;
     let mut pumped_originals = false;
@@ -1160,7 +1934,7 @@ fn poll_preview_loader(
                         if projected_bytes > loader.thumb_byte_budget {
                             continue;
                         }
-                        let handle = images.add(billboard_surface_to_bevy_image(decoded.surface));
+                        let handle = images.add(discover_surface_to_bevy_image(decoded.surface));
                         let staged = StagedThumbUpload {
                             key,
                             handle,
@@ -1247,7 +2021,7 @@ fn poll_preview_loader(
                                 );
                             } else {
                                 let handle =
-                                    images.add(billboard_surface_to_bevy_image(decoded.surface));
+                                    images.add(discover_surface_to_bevy_image(decoded.surface));
                                 let staged = StagedOriginalUpload {
                                     digest,
                                     handle,
@@ -1607,11 +2381,13 @@ mod tests {
     fn preview_decode_reuses_billboard_mipmaps_and_anisotropic_sampler() {
         use bevy::image::{ImageFilterMode, ImageSampler};
 
-        let png = encoded_png(320, 180);
-        for format in [BillboardTextureFormat::Rgba8, BillboardTextureFormat::Bc7] {
-            let decoded = decode_billboard_preview(&png, 4096, format).unwrap();
-            assert_eq!((decoded.source_width, decoded.source_height), (320, 180));
-            assert_eq!(decoded.surface.format, format);
+        // Non-multiple-of-4 odd dimensions must stay exact without padding or BC7 loss.
+        let png = encoded_png(321, 181);
+        for requested_format in [BillboardTextureFormat::Rgba8, BillboardTextureFormat::Bc7] {
+            let decoded = decode_billboard_preview(&png, 4096, requested_format).unwrap();
+            assert_eq!((decoded.source_width, decoded.source_height), (321, 181));
+            assert_eq!((decoded.surface.width, decoded.surface.height), (321, 181));
+            assert_eq!(decoded.surface.format, BillboardTextureFormat::Rgba8);
             assert_eq!(
                 decoded.surface.mip_level_count,
                 crate::media_decode::hero_mip_level_count(
@@ -1620,7 +2396,7 @@ mod tests {
                 )
             );
             assert!(decoded.surface.mip_level_count > 1);
-            let image = billboard_surface_to_bevy_image(decoded.surface);
+            let image = discover_surface_to_bevy_image(decoded.surface);
             assert_eq!(
                 image.texture_descriptor.mip_level_count,
                 crate::media_decode::hero_mip_level_count(image.width(), image.height())
@@ -1630,9 +2406,9 @@ mod tests {
                     assert_eq!(desc.min_filter, ImageFilterMode::Linear);
                     assert_eq!(desc.mag_filter, ImageFilterMode::Linear);
                     assert_eq!(desc.mipmap_filter, ImageFilterMode::Linear);
-                    assert!(desc.anisotropy_clamp >= 4);
+                    assert_eq!(desc.anisotropy_clamp, 16);
                 }
-                other => panic!("expected explicit anisotropic sampler, got {other:?}"),
+                other => panic!("expected explicit 16x anisotropic sampler, got {other:?}"),
             }
         }
     }
@@ -1792,9 +2568,14 @@ mod tests {
         // Aspect-exact budget fitting: with 32 MiB free on RGBA8, a panoramic
         // 6000x1000 original (~30.5 MiB with mips) fits at FULL 6000x1000 instead
         // of being shrunk to a ~2504px square estimate.
-        let pano_cap =
-            fit_original_cap_to_budget(6000, 1000, 8192, 32 << 20, BillboardTextureFormat::Rgba8)
-                .expect("6000x1000 panoramic RGBA8 mip chain (~30.5 MiB) fits inside 32 MiB");
+        let pano_cap = fit_original_cap_to_budget(
+            DecodedImageHeader::rgba8(6000, 1000),
+            8192,
+            32 << 20,
+            0,
+            BillboardTextureFormat::Rgba8,
+        )
+        .expect("6000x1000 panoramic RGBA8 mip chain (~30.5 MiB) fits inside 32 MiB");
         assert_eq!(pano_cap, 6000);
 
         // With 12 MiB remaining on RGBA8, a 2048x1024 photo (~10.7 MiB) fits at
@@ -1815,7 +2596,7 @@ mod tests {
                     decoded.surface.pixels.len()
                 );
                 assert!(
-                    decoded.surface.width >= spatial_api::MAX_THUMBNAIL_SIDE,
+                    decoded.surface.width >= spatial_api::THUMBNAIL_BUCKETS[1],
                     "2048x1024 with 6 MiB budget must keep >= 1024 px width, got {}",
                     decoded.surface.width
                 );
@@ -1855,19 +2636,19 @@ mod tests {
             .len();
 
         // Active workers reserve worst-case staging bytes so concurrent workers
-        // cannot overshoot max_staged_thumb_bytes (e.g. 8 x 1024² RGBA8 = 42.7 MiB).
+        // cannot overshoot max_staged_thumb_bytes (e.g. 6 x 2048² RGBA8 = 128 MiB).
         {
             let mut loader = app.world_mut().resource_mut::<DiscoveryPreviewLoader>();
             loader.texture_format = BillboardTextureFormat::Rgba8;
             loader.thumb_byte_budget = MAX_CACHED_THUMB_BYTES_RGBA8;
             loader.max_staged_thumb_bytes = MAX_STAGED_THUMB_BYTES;
-            for i in 0..3 {
-                loader.in_flight_thumbs.insert((format!("w-{i}"), 1024));
+            for i in 0..6 {
+                loader.in_flight_thumbs.insert((format!("w-{i}"), 2048));
             }
-            loader.active_thumb_workers = 3;
+            loader.active_thumb_workers = 6;
             assert!(
-                !loader.can_admit_thumb_worker(1024),
-                "4th concurrent 1024² RGBA8 worker would exceed 16 MiB staging cap"
+                !loader.can_admit_thumb_worker(2048),
+                "7th concurrent 2048² RGBA8 worker would exceed 128 MiB staging cap"
             );
             loader.in_flight_thumbs.clear();
             loader.active_thumb_workers = 0;
@@ -2241,5 +3022,368 @@ mod tests {
         );
         assert_eq!(loader.active_thumb_workers, 1);
         assert_eq!(loader.active_original_workers, 1);
+    }
+
+    #[test]
+    fn original_decode_bounds_peak_cpu_memory_separately_from_gpu_budget() {
+        let png_header_rgba16 = |width: u32, height: u32| -> Vec<u8> {
+            let mut ihdr_data = Vec::with_capacity(13);
+            ihdr_data.extend_from_slice(&width.to_be_bytes());
+            ihdr_data.extend_from_slice(&height.to_be_bytes());
+            ihdr_data.extend_from_slice(&[16, 6, 0, 0, 0]); // 16-bit RGBA
+            let mut out = Vec::new();
+            out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+            out.extend_from_slice(&png_chunk(b"IHDR", &ihdr_data));
+            out.extend_from_slice(&png_chunk(
+                b"IDAT",
+                &[
+                    0x78, 0x01, 0x01, 0x00, 0x00, 0xff, 0xff, 0x00, 0x00, 0x00, 0x01,
+                ],
+            ));
+            out.extend_from_slice(&png_chunk(b"IEND", &[]));
+            out
+        };
+
+        // A 7000x7000 RGBA8 original (49 MP) is admitted by `check_decode_budget`,
+        // yet holding source + full mip chain would exceed 256 MiB even when
+        // 1 GiB of GPU cache is free. Peak CPU accounting must cap it below
+        // 7000 so overlapping decode + resize + mip buffers stay <= 256 MiB.
+        let hdr_7k = DecodedImageHeader::rgba8(7000, 7000);
+        let cap_7k = fit_original_cap_to_budget(
+            hdr_7k,
+            8192,
+            MAX_CACHED_ORIGINAL_BYTES,
+            8 << 20,
+            BillboardTextureFormat::Rgba8,
+        )
+        .expect("7000x7000 must still fit above the 1024px floor inside 256 MiB peak CPU");
+        assert!(
+            (3500..7000).contains(&cap_7k),
+            "7000x7000 should downscale moderately to keep peak CPU <= 256 MiB (got {cap_7k})"
+        );
+        assert!(
+            peak_original_decode_bytes(hdr_7k, cap_7k, 8 << 20) <= MAX_DECODED_RGBA_BYTES,
+            "chosen cap {cap_7k} must keep peak CPU decode strictly <= 256 MiB"
+        );
+        assert!(
+            peak_original_decode_bytes(hdr_7k, 7000, 8 << 20) > MAX_DECODED_RGBA_BYTES,
+            "unscaled 7000x7000 native path exceeds 256 MiB peak CPU"
+        );
+
+        // Even at maximum 32 MiB compressed download size, 7000x7000 stays <= 256 MiB peak.
+        let cap_7k_max_dl = fit_original_cap_to_budget(
+            hdr_7k,
+            8192,
+            MAX_CACHED_ORIGINAL_BYTES,
+            spatial_api::MAX_ORIGINAL_BYTES,
+            BillboardTextureFormat::Rgba8,
+        )
+        .expect("7000x7000 with 32 MiB download still fits above 1024px floor");
+        assert!(
+            peak_original_decode_bytes(hdr_7k, cap_7k_max_dl, spatial_api::MAX_ORIGINAL_BYTES)
+                <= MAX_DECODED_RGBA_BYTES
+        );
+
+        // 5000x5000 RGBA8 with an 8 MiB download fits natively inside both budgets.
+        let cap_5k = fit_original_cap_to_budget(
+            DecodedImageHeader::rgba8(5000, 5000),
+            8192,
+            MAX_CACHED_ORIGINAL_BYTES,
+            8 << 20,
+            BillboardTextureFormat::Rgba8,
+        )
+        .expect("5000x5000 RGBA8 fits natively");
+        assert_eq!(cap_5k, 5000);
+
+        // 5000x5000 RGBA16 PNG decodes to 190.7 MiB (8 bytes/px): native
+        // conversion overlaps at > 317 MiB, so admission MUST downscale directly
+        // from decoded 16-bit rows to keep peak CPU <= 256 MiB!
+        let hdr_5k_16 = check_decode_budget_header(&png_header_rgba16(5000, 5000), 8192)
+            .expect("5000x5000 RGBA16 header admits under 50 MP / 256 MiB decoded size");
+        assert_eq!(hdr_5k_16.decoded_bytes, 5000 * 5000 * 8);
+        assert!(
+            peak_original_decode_bytes(hdr_5k_16, 5000, 4 << 20) > MAX_DECODED_RGBA_BYTES,
+            "5000x5000 RGBA16 native conversion exceeds 256 MiB peak"
+        );
+        let cap_5k_16 = fit_original_cap_to_budget(
+            hdr_5k_16,
+            8192,
+            MAX_CACHED_ORIGINAL_BYTES,
+            4 << 20,
+            BillboardTextureFormat::Rgba8,
+        )
+        .expect("5000x5000 RGBA16 downscales cleanly inside 256 MiB peak CPU");
+        assert!(
+            (3000..5000).contains(&cap_5k_16),
+            "5000x5000 RGBA16 must downscale below native to respect 256 MiB peak (got {cap_5k_16})"
+        );
+        assert!(
+            peak_original_decode_bytes(hdr_5k_16, cap_5k_16, 4 << 20) <= MAX_DECODED_RGBA_BYTES
+        );
+
+        // 6500x6500 RGBA16 PNG (~322 MiB decoded pixel buffer) is rejected BEFORE decoding pixels.
+        assert!(matches!(
+            check_decode_budget_header(&png_header_rgba16(6500, 6500), 8192),
+            Err(OriginalReadError::TooLarge(_))
+        ));
+
+        // Codec-specific scratch accounting: a 7000x7000 opaque lossless WebP
+        // (VP8L, no alpha) decodes via a 4 B/px RGBA scratch + 3 B/px RGB copy
+        // (> 327 MiB heap peak), and a 7000x7000 progressive JPEG (SOF2) retains
+        // ~295 MiB of i16 DCT coefficients alongside the 147 MiB RGB output.
+        // Both must be rejected pre-decode as TooLarge!
+        let mut webp_vp8l_7k = Vec::new();
+        let vp8l_bits: u32 = (7000 - 1) | ((7000 - 1) << 14); // alpha bit 28 == 0
+        let vp8l_payload: [u8; 5] = [
+            0x2f,
+            (vp8l_bits & 0xff) as u8,
+            ((vp8l_bits >> 8) & 0xff) as u8,
+            ((vp8l_bits >> 16) & 0xff) as u8,
+            ((vp8l_bits >> 24) & 0xff) as u8,
+        ];
+        webp_vp8l_7k.extend_from_slice(b"RIFF");
+        webp_vp8l_7k.extend_from_slice(&(4u32 + 8 + 6).to_le_bytes());
+        webp_vp8l_7k.extend_from_slice(b"WEBP");
+        webp_vp8l_7k.extend_from_slice(b"VP8L");
+        webp_vp8l_7k.extend_from_slice(&5u32.to_le_bytes());
+        webp_vp8l_7k.extend_from_slice(&vp8l_payload);
+        webp_vp8l_7k.push(0); // even chunk padding
+        assert!(
+            codec_decode_phase_bytes(
+                &webp_vp8l_7k,
+                Some(image::ImageFormat::WebP),
+                7000,
+                7000,
+                7000 * 7000 * 3,
+            ) > MAX_DECODED_RGBA_BYTES,
+            "opaque 7000x7000 VP8L WebP codec peak must exceed 256 MiB"
+        );
+        assert!(matches!(
+            check_decode_budget_header(&webp_vp8l_7k, 8192),
+            Err(OriginalReadError::TooLarge(_))
+        ));
+
+        let mut prog_jpeg_7k = vec![0xff, 0xd8, 0xff, 0xc2, 0x00, 17, 8];
+        prog_jpeg_7k.extend_from_slice(&7000u16.to_be_bytes());
+        prog_jpeg_7k.extend_from_slice(&7000u16.to_be_bytes());
+        prog_jpeg_7k.push(3); // 3 components
+        prog_jpeg_7k.extend_from_slice(&[1, 0x11, 0, 2, 0x11, 1, 3, 0x11, 1]);
+        prog_jpeg_7k.extend_from_slice(&[0xff, 0xd9]);
+        assert!(
+            codec_decode_phase_bytes(
+                &prog_jpeg_7k,
+                Some(image::ImageFormat::Jpeg),
+                7000,
+                7000,
+                7000 * 7000 * 3,
+            ) > MAX_DECODED_RGBA_BYTES,
+            "7000x7000 progressive JPEG codec peak must exceed 256 MiB"
+        );
+
+        // Animated WebP uses canvas dimensions for output + compositing canvas
+        // and the first ANMF sub-frame dimensions for codec scratch: a 5500x5500
+        // animation with a small 64x64 first frame fits inside 256 MiB, while a
+        // 5500x5500 animation with a full-canvas 5500x5500 first frame exceeds it.
+        let build_anim_webp = |canvas_side: u32, frame_side: u32| -> Vec<u8> {
+            let cw = canvas_side - 1;
+            let fw = frame_side - 1;
+            let mut vp8x = [0u8; 10];
+            vp8x[0] = 0x12; // animation (0x02) + alpha (0x10)
+            vp8x[4..7].copy_from_slice(&cw.to_le_bytes()[..3]);
+            vp8x[7..10].copy_from_slice(&cw.to_le_bytes()[..3]);
+            let anim = [0u8; 6];
+            let vp8l_bits: u32 = fw | (fw << 14) | (1 << 28);
+            let mut anmf = Vec::new();
+            anmf.extend_from_slice(&[0u8; 6]); // frame x, y
+            anmf.extend_from_slice(&fw.to_le_bytes()[..3]);
+            anmf.extend_from_slice(&fw.to_le_bytes()[..3]);
+            anmf.extend_from_slice(&[0u8; 4]); // duration + flags
+            anmf.extend_from_slice(b"VP8L");
+            anmf.extend_from_slice(&5u32.to_le_bytes());
+            anmf.push(0x2f);
+            anmf.extend_from_slice(&vp8l_bits.to_le_bytes());
+            anmf.push(0); // pad
+            let mut body = Vec::new();
+            body.extend_from_slice(b"WEBP");
+            body.extend_from_slice(b"VP8X");
+            body.extend_from_slice(&(vp8x.len() as u32).to_le_bytes());
+            body.extend_from_slice(&vp8x);
+            body.extend_from_slice(b"ANIM");
+            body.extend_from_slice(&(anim.len() as u32).to_le_bytes());
+            body.extend_from_slice(&anim);
+            body.extend_from_slice(b"ANMF");
+            body.extend_from_slice(&(anmf.len() as u32).to_le_bytes());
+            body.extend_from_slice(&anmf);
+            let mut out = Vec::new();
+            out.extend_from_slice(b"RIFF");
+            out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            out.extend_from_slice(&body);
+            out
+        };
+        let anim_small_frame = build_anim_webp(5500, 64);
+        assert!(
+            codec_decode_phase_bytes(
+                &anim_small_frame,
+                Some(image::ImageFormat::WebP),
+                5500,
+                5500,
+                5500 * 5500 * 4,
+            ) <= MAX_DECODED_RGBA_BYTES,
+            "5500x5500 animated WebP with small 64x64 first ANMF frame must fit <= 256 MiB"
+        );
+        let anim_full_frame = build_anim_webp(5500, 5500);
+        assert!(
+            codec_decode_phase_bytes(
+                &anim_full_frame,
+                Some(image::ImageFormat::WebP),
+                5500,
+                5500,
+                5500 * 5500 * 4,
+            ) > MAX_DECODED_RGBA_BYTES,
+            "5500x5500 animated WebP with full-canvas first ANMF frame must exceed 256 MiB"
+        );
+
+        // Mismatched ANMF vs embedded lossy VP8 dimensions: ANMF claims 64x64
+        // while the embedded VP8 keyframe header claims 5500x5500. Preflight
+        // must size YUV scratch against the embedded 5500x5500 VP8 dimensions
+        // and exceed 256 MiB instead of trusting the smaller ANMF rectangle.
+        let anim_mismatched_vp8 = {
+            let cw = 5500u32 - 1;
+            let fw = 64u32 - 1;
+            let mut vp8x = [0u8; 10];
+            vp8x[0] = 0x12; // animation + alpha
+            vp8x[4..7].copy_from_slice(&cw.to_le_bytes()[..3]);
+            vp8x[7..10].copy_from_slice(&cw.to_le_bytes()[..3]);
+            let anim = [0u8; 6];
+            let mut vp8 = [0u8; 10];
+            vp8[3..6].copy_from_slice(&[0x9d, 0x01, 0x2a]);
+            vp8[6..8].copy_from_slice(&(5500u16).to_le_bytes());
+            vp8[8..10].copy_from_slice(&(5500u16).to_le_bytes());
+            let mut anmf = Vec::new();
+            anmf.extend_from_slice(&[0u8; 6]);
+            anmf.extend_from_slice(&fw.to_le_bytes()[..3]);
+            anmf.extend_from_slice(&fw.to_le_bytes()[..3]);
+            anmf.extend_from_slice(&[0u8; 4]);
+            anmf.extend_from_slice(b"VP8 ");
+            anmf.extend_from_slice(&(vp8.len() as u32).to_le_bytes());
+            anmf.extend_from_slice(&vp8);
+            let mut body = Vec::new();
+            body.extend_from_slice(b"WEBP");
+            body.extend_from_slice(b"VP8X");
+            body.extend_from_slice(&(vp8x.len() as u32).to_le_bytes());
+            body.extend_from_slice(&vp8x);
+            body.extend_from_slice(b"ANIM");
+            body.extend_from_slice(&(anim.len() as u32).to_le_bytes());
+            body.extend_from_slice(&anim);
+            body.extend_from_slice(b"ANMF");
+            body.extend_from_slice(&(anmf.len() as u32).to_le_bytes());
+            body.extend_from_slice(&anmf);
+            let mut out = Vec::new();
+            out.extend_from_slice(b"RIFF");
+            out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            out.extend_from_slice(&body);
+            out
+        };
+        assert!(
+            codec_decode_phase_bytes(
+                &anim_mismatched_vp8,
+                Some(image::ImageFormat::WebP),
+                5500,
+                5500,
+                5500 * 5500 * 4,
+            ) > MAX_DECODED_RGBA_BYTES,
+            "mismatched ANMF (64x64) with embedded 5500x5500 VP8 keyframe must exceed 256 MiB"
+        );
+
+        // GPU budget exhaustion returns BudgetFull while CPU peak overflow returns TooLarge.
+        assert_eq!(
+            fit_original_cap_to_budget(
+                DecodedImageHeader::rgba8(2048, 2048),
+                8192,
+                1 << 20,
+                1 << 20,
+                BillboardTextureFormat::Rgba8,
+            ),
+            Err(OriginalCapReject::BudgetFull)
+        );
+        assert_eq!(
+            fit_original_cap_to_budget(
+                hdr_7k,
+                8192,
+                MAX_CACHED_ORIGINAL_BYTES,
+                100 << 20,
+                BillboardTextureFormat::Rgba8,
+            ),
+            Err(OriginalCapReject::TooLarge)
+        );
+
+        // Verify in-place RGBA8 conversion, direct 16-bit conversion, and
+        // streaming downscale across RGBA8, RGB8, Luma8, LumaA8, and RGBA16.
+        let mut rgba = image::RgbaImage::new(96, 64);
+        let mut rgb = image::RgbImage::new(96, 64);
+        let mut luma = image::GrayImage::new(96, 64);
+        let mut luma_a = image::GrayAlphaImage::new(96, 64);
+        let mut rgba16 = image::ImageBuffer::<image::Rgba<u16>, Vec<u16>>::new(96, 64);
+        for y in 0..64 {
+            for x in 0..96 {
+                let r = ((x * 255) / 95) as u8;
+                let g = ((y * 255) / 63) as u8;
+                let b = ((x ^ y) & 0xff) as u8;
+                let a = if (x + y) % 3 == 0 { 0 } else { 200 };
+                rgba.put_pixel(x, y, image::Rgba([r, g, b, a]));
+                rgb.put_pixel(x, y, image::Rgb([r, g, b]));
+                luma.put_pixel(x, y, image::Luma([r]));
+                luma_a.put_pixel(x, y, image::LumaA([r, a]));
+                rgba16.put_pixel(
+                    x,
+                    y,
+                    image::Rgba([
+                        u16::from(r) * 257,
+                        u16::from(g) * 257,
+                        u16::from(b) * 257,
+                        u16::from(a) * 257,
+                    ]),
+                );
+            }
+        }
+        for dyn_img in [
+            image::DynamicImage::ImageRgba8(rgba),
+            image::DynamicImage::ImageRgb8(rgb),
+            image::DynamicImage::ImageLuma8(luma),
+            image::DynamicImage::ImageLumaA8(luma_a),
+            image::DynamicImage::ImageRgba16(rgba16),
+        ] {
+            let expected_native = dyn_img.to_rgba8().into_raw();
+            let mut png = Cursor::new(Vec::new());
+            dyn_img.write_to(&mut png, image::ImageFormat::Png).unwrap();
+            let bytes = png.into_inner();
+
+            let decoded_native =
+                decode_billboard_preview(&bytes, 128, BillboardTextureFormat::Rgba8).unwrap();
+            assert_eq!(
+                &decoded_native.surface.pixels[..expected_native.len()],
+                expected_native.as_slice(),
+                "native conversion must be bit-exact"
+            );
+
+            let decoded_scaled =
+                decode_billboard_preview(&bytes, 48, BillboardTextureFormat::Rgba8).unwrap();
+            assert_eq!(
+                (decoded_scaled.surface.width, decoded_scaled.surface.height),
+                (48, 32)
+            );
+            let expected_scaled = spatial_api::resample::downsample_rgba8_linear_antiring(
+                &expected_native,
+                96,
+                64,
+                48,
+                32,
+            );
+            assert_eq!(
+                &decoded_scaled.surface.pixels[..expected_scaled.len()],
+                expected_scaled.as_slice(),
+                "streamed dynamic-image downscale must match RGBA8 reference bit-for-bit"
+            );
+        }
     }
 }

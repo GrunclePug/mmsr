@@ -50,6 +50,7 @@ use crate::base_atlas::{combine_billboard_hit, BaseBillboardAtlas};
 use crate::discover_surface_mips::{
     DiscoverSurfaceMipTargets, DiscoverSurfaceMipsPlugin, DISCOVER_SURFACE_FORMAT,
 };
+use crate::discovery_previews::discover_trilinear_sampler;
 use crate::fit_view::{billboard_view_corners, focused_billboard_pose};
 use crate::folders::face_camera;
 use crate::image_loading::{content_half_extents, MediaBillboard};
@@ -61,9 +62,7 @@ use crate::manual_spacing::{
     cursor_world_ray_at, handle_selection_and_drag, nearest_billboard_hit, nearest_picture_hit,
     Placeable, PlaceableMoved, SelectionState, TranslateGizmo,
 };
-use crate::media_decode::{
-    billboard_trilinear_sampler, hero_mip_level_count, BillboardTextureEncoding,
-};
+use crate::media_decode::{hero_mip_level_count, BillboardTextureEncoding};
 use crate::point_cloud::ViewBounds;
 use crate::video_controls::{ray_plane_hit, ray_rect_hit};
 use crate::video_strip::{nearest_strip_hit, VideoStripHitQuery};
@@ -89,12 +88,19 @@ pub(crate) fn discover_ui_scale_factor(max_texture_dim: u32) -> f32 {
 }
 /// World scale of the gallery billboard's width relative to `BILLBOARD_WORLD_SIZE`.
 const GALLERY_SCALE: f32 = 1.75;
-/// How far in front of the camera the gallery billboard is first placed.
-const GALLERY_DISTANCE: f32 = BILLBOARD_WORLD_SIZE * 2.6;
-/// Clearance kept in front of any overlapping obstacle (Discover gallery
-/// surface, gallery drag bar, or earlier popped-out cards) when popping out a
-/// billboard so the newest card always sits cleanly in front with zero overlap
-/// or z-fighting.
+/// Target share of the viewport (height or width, whichever binds first)
+/// filled by the Discover gallery when opened in 3D, matching live windows'
+/// close, immediately readable framing.
+const GALLERY_VIEW_SHARE: f32 = 0.82;
+/// Fallback spawn distance when no perspective projection is available
+/// (matches 16:9 / 45 deg FOV at `GALLERY_VIEW_SHARE`).
+const GALLERY_FALLBACK_DISTANCE: f32 = BILLBOARD_WORLD_SIZE * 1.5;
+/// Clearance kept behind a newly popped-out billboard when pushing a
+/// conflicting front Discover gallery back out of its way.
+const GALLERY_PUSH_CLEARANCE_FRACTION: f32 = 0.08;
+/// Clearance kept in front of any overlapping earlier popped-out card when
+/// stacking pop-outs so the newest card sits cleanly in front with zero
+/// overlap or z-fighting.
 const OBSTACLE_CLEARANCE_FRACTION: f32 = 0.016;
 /// Gentle breathing-room multiplier on top of `focused_billboard_pose`'s
 /// edge-to-edge `fit_view` distance so popped-out cards and their top-right
@@ -292,7 +298,7 @@ struct DiscoverCardMinimize {
     in_place: bool,
 }
 
-fn gallery_geometry(size: UVec2, world_size: f32) -> FramedSurfaceGeometry {
+pub(crate) fn gallery_geometry(size: UVec2, world_size: f32) -> FramedSurfaceGeometry {
     let width = world_size * GALLERY_SCALE;
     let pixel_world = width / size.x.max(1) as f32;
     FramedSurfaceGeometry::from_pixel_size(size, pixel_world)
@@ -461,7 +467,7 @@ fn setup_discover_ui_surface(
         hero_mip_level_count(physical_size.x, physical_size.y);
     display_image.texture_descriptor.usage =
         TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST | TextureUsages::RENDER_ATTACHMENT;
-    display_image.sampler = billboard_trilinear_sampler();
+    display_image.sampler = discover_trilinear_sampler();
     let display_texture = images.add(display_image);
 
     mip_targets.source = Some(rt_texture.id());
@@ -710,17 +716,47 @@ fn sync_discover_ui_surface(
     }
 }
 
-/// Places the gallery square in front of the camera at `GALLERY_DISTANCE`,
-/// facing the camera directly independent of catalog billboard facing settings.
-fn gallery_pose(camera: Option<&Transform>, geometry: &FramedSurfaceGeometry) -> Transform {
+/// Distance in front of the camera at which `geometry` fills
+/// `GALLERY_VIEW_SHARE` of the viewport height or width (whichever binds
+/// first), matching live windows' close readable framing.
+fn gallery_spawn_distance(
+    geometry: &FramedSurfaceGeometry,
+    perspective: Option<&PerspectiveProjection>,
+) -> f32 {
+    let Some(perspective) = perspective else {
+        return GALLERY_FALLBACK_DISTANCE;
+    };
+    let tan_half_fov = (perspective.fov * 0.5).tan();
+    if !tan_half_fov.is_finite() || tan_half_fov <= 1e-4 {
+        return GALLERY_FALLBACK_DISTANCE;
+    }
+    let aspect = if perspective.aspect_ratio.is_finite() && perspective.aspect_ratio > 1e-4 {
+        perspective.aspect_ratio
+    } else {
+        16.0 / 9.0
+    };
+    let fits_height = geometry.footprint.y / (2.0 * tan_half_fov * GALLERY_VIEW_SHARE);
+    let fits_width = geometry.footprint.x / (2.0 * tan_half_fov * aspect * GALLERY_VIEW_SHARE);
+    fits_height.max(fits_width).max(perspective.near * 4.0)
+}
+
+/// Places the gallery squarely in front of the camera at a close readable
+/// viewing distance, facing the camera directly independent of catalog
+/// billboard facing settings.
+fn gallery_pose(
+    camera: Option<(&Transform, Option<&PerspectiveProjection>)>,
+    geometry: &FramedSurfaceGeometry,
+) -> Transform {
+    let perspective = camera.and_then(|(_, perspective)| perspective);
+    let distance = gallery_spawn_distance(geometry, perspective);
     let middle = match camera {
-        Some(camera) => Transform {
-            translation: camera.translation + camera.forward() * GALLERY_DISTANCE,
+        Some((camera, _)) => Transform {
+            translation: camera.translation + camera.forward() * distance,
             rotation: camera.rotation,
             scale: Vec3::ONE,
         },
         None => Transform {
-            translation: Vec3::new(0.0, 0.0, -GALLERY_DISTANCE),
+            translation: Vec3::new(0.0, 0.0, -distance),
             rotation: Quat::IDENTITY,
             scale: Vec3::ONE,
         },
@@ -735,7 +771,7 @@ fn sync_gallery_billboard(
     in_world: Res<DiscoverInWorld>,
     scene: Option<Res<ExplorerScene>>,
     assets: Res<DiscoverWorldAssets>,
-    cameras: Query<&Transform, With<FlyCamera>>,
+    cameras: Query<(&Transform, Option<&Projection>), With<FlyCamera>>,
     gallery: Query<Entity, With<DiscoverGalleryBillboard>>,
 ) {
     let active = in_world.enabled && pause.discovering();
@@ -755,7 +791,13 @@ fn sync_gallery_billboard(
     ) else {
         return;
     };
-    let camera = cameras.single().ok();
+    let camera = cameras.single().ok().map(|(transform, projection)| {
+        let perspective = projection.and_then(|proj| match proj {
+            Projection::Perspective(perspective) => Some(perspective),
+            _ => None,
+        });
+        (transform, perspective)
+    });
     let world_size = scene
         .as_deref()
         .map_or(BILLBOARD_WORLD_SIZE, |scene| scene.billboard_world_size);
@@ -1760,6 +1802,93 @@ fn cancel_minimize_on_lift(
     }
 }
 
+/// Computes how far backward along `camera.forward()` a live Discover gallery
+/// must move so it sits cleanly behind a newly popped-out billboard at
+/// `card_pose` when the gallery overlaps the card's viewing frustum in front.
+///
+/// Returns `0.0` when Discover sits off to the side (no initial frustum
+/// overlap) or already lies behind `card_back + clearance`. Otherwise solves
+/// for a shift that guarantees the clipped overlap postcondition across both
+/// gallery surface and drag bar, even for steeply angled close galleries.
+fn gallery_push_distance(
+    camera: Option<(&Transform, Option<&PerspectiveProjection>)>,
+    gallery_pose: &Transform,
+    geometry: &FramedSurfaceGeometry,
+    card_pose: &Transform,
+    card_half_extents: Vec2,
+    world_size: f32,
+) -> f32 {
+    let default_camera = Transform::IDENTITY;
+    let default_projection = PerspectiveProjection::default();
+    let (cam_transform, perspective) = match camera {
+        Some((transform, Some(perspective))) => (transform, perspective),
+        Some((transform, None)) => (transform, &default_projection),
+        None => (&default_camera, &default_projection),
+    };
+    let cam = cam_transform.translation;
+    let forward = *cam_transform.forward();
+    let scaled_half = card_half_extents * card_pose.scale.truncate();
+    let card_corners =
+        billboard_view_corners(card_pose.translation, card_pose.rotation, scaled_half);
+    let card_back = card_corners
+        .iter()
+        .map(|corner| (*corner - cam).dot(forward))
+        .fold((card_pose.translation - cam).dot(forward), f32::max);
+    let required_depth = card_back + world_size * GALLERY_PUSH_CLEARANCE_FRACTION;
+    let base_quads = [
+        unit_quad_corners(&GlobalTransform::from(
+            *gallery_pose * geometry.content_pose(),
+        )),
+        unit_quad_corners(&GlobalTransform::from(*gallery_pose * geometry.bar_pose())),
+    ];
+    let overlap_at = |push: f32| -> Option<f32> {
+        let shift = forward * push;
+        base_quads
+            .iter()
+            .filter_map(|quad| {
+                let shifted = quad.map(|v| v + shift);
+                nearest_quad_depth_in_card_frustum(
+                    cam_transform,
+                    perspective.near,
+                    card_pose.translation,
+                    card_corners,
+                    shifted,
+                )
+            })
+            .min_by(f32::total_cmp)
+    };
+    // Initial overlap gate: opening from the side (zero overlap) or behind
+    // `required_depth` leaves the Discover gallery completely unmoved.
+    let Some(initial_overlap) = overlap_at(0.0) else {
+        return 0.0;
+    };
+    if initial_overlap >= required_depth - 1e-4 {
+        return 0.0;
+    }
+    // Closed-form upper bound placing every vertex of both surface and bar
+    // behind `required_depth`, guaranteeing the clearance postcondition.
+    let min_vertex_depth = base_quads
+        .iter()
+        .flatten()
+        .map(|v| (*v - cam).dot(forward))
+        .fold(f32::INFINITY, f32::min);
+    let upper_bound = (required_depth - min_vertex_depth).max(0.0);
+    let mut total_push = (required_depth - initial_overlap).min(upper_bound);
+    for _ in 0..32 {
+        let Some(overlap_depth) = overlap_at(total_push) else {
+            return total_push;
+        };
+        if overlap_depth >= required_depth - 1e-4 {
+            return total_push;
+        }
+        total_push = (total_push + (required_depth - overlap_depth).max(1e-4)).min(upper_bound);
+        if total_push >= upper_bound {
+            return upper_bound;
+        }
+    }
+    upper_bound
+}
+
 /// Spawns, moves, or retires world cards from the commands queued by the
 /// Review UI, keeping `Panel.world_cards` in step with the entities that
 /// actually exist.
@@ -1773,17 +1902,26 @@ fn drain_world_commands(
     bank: Res<PreviewTextureBank>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     assets: Res<DiscoverWorldAssets>,
-    cameras: Query<(&Transform, Option<&Projection>), With<FlyCamera>>,
-    cards: Query<(
-        Entity,
-        &DiscoverWorldCard,
-        &Transform,
-        Option<&DiscoverCardMinimize>,
-    )>,
-    gallery: Query<(&DiscoverGalleryBillboard, &Transform)>,
-    gallery_parts: Query<
-        (&GlobalTransform, &InheritedVisibility),
-        Or<(With<DiscoverGallerySurface>, With<DiscoverGalleryBar>)>,
+    cameras: Query<
+        (&Transform, Option<&Projection>),
+        (
+            With<FlyCamera>,
+            Without<DiscoverGalleryBillboard>,
+            Without<DiscoverWorldCard>,
+        ),
+    >,
+    cards: Query<
+        (
+            Entity,
+            &DiscoverWorldCard,
+            &Transform,
+            Option<&DiscoverCardMinimize>,
+        ),
+        Without<DiscoverGalleryBillboard>,
+    >,
+    mut gallery: Query<
+        (&DiscoverGalleryBillboard, &mut Transform),
+        (Without<FlyCamera>, Without<DiscoverWorldCard>),
     >,
     tiles: Query<(
         &spatial_viewer_ui::discovery_panel::review::ReviewTileSlot,
@@ -1799,6 +1937,7 @@ fn drain_world_commands(
         .as_deref()
         .map(|world| world.size)
         .unwrap_or(DISCOVER_UI_LOGICAL_SIZE);
+    let geometry = gallery_geometry(size, world_size);
     let axis = facing
         .as_deref()
         .map(|facing| facing.axis)
@@ -1812,12 +1951,9 @@ fn drain_world_commands(
     });
     let camera_transform = camera.map(|(transform, _)| transform);
     let camera_pos = camera_transform.map_or(Vec3::ZERO, |transform| transform.translation);
-    let live_gallery = gallery.single().ok().map(|(_, transform)| *transform);
-    let gallery_quads: Vec<[Vec3; 4]> = gallery_parts
-        .iter()
-        .filter(|(_, visible)| visible.get())
-        .map(|(transform, _)| unit_quad_corners(transform))
-        .collect();
+    let camera_forward = camera_transform.map_or(Vec3::NEG_Z, |transform| *transform.forward());
+    let mut gallery_root = gallery.single_mut().ok();
+    let mut live_gallery = gallery_root.as_ref().map(|(_, transform)| **transform);
     let pending: Vec<_> = panel.world_commands.drain(..).collect();
     let mut spawned_now: HashSet<String> = HashSet::new();
     let mut active_card_quads: Vec<(String, [Vec3; 4])> = cards
@@ -1886,14 +2022,35 @@ fn drain_world_commands(
                             .filter(|size| size.x > 0 && size.y > 0)
                     });
                 let half_extents = content_half_extents(source_size, world_size);
-                let mut obstacles = gallery_quads.clone();
-                obstacles.extend(
-                    active_card_quads
-                        .iter()
-                        .filter(|(d, _)| d != &digest)
-                        .map(|(_, quad)| *quad),
-                );
-                let pose = popout_card_pose(camera, &obstacles, half_extents, axis, world_size);
+                // Frame the popped-out card at its natural full size against
+                // other active popped-out cards only; if the Discover gallery
+                // sits closely in front of it, push Discover back behind it
+                // instead of shrinking the popped-out card (and leave Discover
+                // untouched when opened from the side).
+                let card_obstacles: Vec<[Vec3; 4]> = active_card_quads
+                    .iter()
+                    .filter(|(d, _)| d != &digest)
+                    .map(|(_, quad)| *quad)
+                    .collect();
+                let pose =
+                    popout_card_pose(camera, &card_obstacles, half_extents, axis, world_size);
+                if let Some(current_gallery) = live_gallery.as_mut() {
+                    let push = gallery_push_distance(
+                        camera,
+                        current_gallery,
+                        &geometry,
+                        &pose,
+                        half_extents,
+                        world_size,
+                    );
+                    if push > 0.0 {
+                        let shift = camera_forward * push;
+                        current_gallery.translation += shift;
+                        if let Some((_, gallery_transform)) = gallery_root.as_mut() {
+                            gallery_transform.translation += shift;
+                        }
+                    }
+                }
                 active_card_quads.retain(|(d, _)| d != &digest);
                 active_card_quads.push((
                     digest.clone(),
@@ -4484,12 +4641,223 @@ mod tests {
     fn gallery_pose_matches_camera_rotation_regardless_of_billboard_facing_axis() {
         let camera_rot = crate::fly_camera_rotation(0.8, -0.2);
         let camera = Transform::from_xyz(3.0, 2.0, 5.0).with_rotation(camera_rot);
+        let perspective = PerspectiveProjection {
+            fov: 45.0_f32.to_radians(),
+            aspect_ratio: 16.0 / 9.0,
+            ..default()
+        };
         let geometry = gallery_geometry(DISCOVER_UI_LOGICAL_SIZE, BILLBOARD_WORLD_SIZE);
-        let pose = gallery_pose(Some(&camera), &geometry);
+        let pose = gallery_pose(Some((&camera, Some(&perspective))), &geometry);
         assert_eq!(
             pose.rotation, camera_rot,
             "Discover gallery spawns square to the camera, matching live windows"
         );
+        // Verify close readable framing (~82% viewport height at 16:9 / 45 deg FOV).
+        let middle = pose.transform_point(geometry.placeable().bounds.center().extend(0.0));
+        let distance = (middle - camera.translation).dot(*camera.forward());
+        let visible_height = 2.0 * distance * (perspective.fov * 0.5).tan();
+        let height_share = geometry.footprint.y / visible_height;
+        assert!(
+            (height_share - GALLERY_VIEW_SHARE).abs() < 1e-3,
+            "Discover gallery should fill {GALLERY_VIEW_SHARE:.2} of viewport height, got {height_share:.3} at distance {distance:.2}"
+        );
+    }
+
+    #[test]
+    fn popout_pushes_close_front_gallery_behind_card_and_leaves_side_gallery_untouched() {
+        let mut app = lifecycle_app();
+        // Use a realistic 16:9 / 45 deg FOV perspective on the test camera.
+        let perspective = PerspectiveProjection {
+            fov: 45.0_f32.to_radians(),
+            aspect_ratio: 16.0 / 9.0,
+            ..default()
+        };
+        {
+            let world = app.world_mut();
+            let mut cams = world.query_filtered::<&mut Projection, With<FlyCamera>>();
+            *cams.single_mut(world).unwrap() = Projection::Perspective(perspective.clone());
+        }
+        app.update();
+
+        let gallery = gallery_entity(&mut app).expect("gallery spawned");
+        let geometry = gallery_geometry(DISCOVER_UI_LOGICAL_SIZE, BILLBOARD_WORLD_SIZE);
+        let camera_pose = *app
+            .world_mut()
+            .query_filtered::<&Transform, With<FlyCamera>>()
+            .single(app.world())
+            .unwrap();
+        let initial_gallery = *app.world().get::<Transform>(gallery).unwrap();
+        let initial_depth =
+            (initial_gallery.translation - camera_pose.translation).dot(*camera_pose.forward());
+        assert!(
+            initial_depth < BILLBOARD_WORLD_SIZE * 1.8,
+            "Discover gallery should open close to the user, got {initial_depth:.2}"
+        );
+
+        // 1. Popping out an image while Discover sits close in front spawns the
+        //    card at FULL natural focused scale (1.0) and pushes Discover cleanly
+        //    behind the card.
+        let tile_rect = Rect::from_center_size(Vec2::new(400.0, 225.0), Vec2::splat(176.0));
+        app.world_mut()
+            .resource_mut::<Panel>()
+            .world_commands
+            .push_back(DiscoverWorldCommand::SpawnBillboard {
+                digest: "dig-front-conflict".into(),
+                tile_rect,
+                bucket: 1024,
+            });
+        app.update();
+
+        let card = card_entity(&mut app, "dig-front-conflict").expect("card spawned");
+        let card_transform = *app.world().get::<Transform>(card).unwrap();
+        let pushed_gallery = *app.world().get::<Transform>(gallery).unwrap();
+        assert_eq!(
+            card_transform.scale,
+            Vec3::ONE,
+            "popped-out card must keep full focused scale instead of shrinking against Discover"
+        );
+        let card_depth =
+            (card_transform.translation - camera_pose.translation).dot(*camera_pose.forward());
+        let pushed_depth =
+            (pushed_gallery.translation - camera_pose.translation).dot(*camera_pose.forward());
+        assert!(
+            pushed_depth > card_depth + BILLBOARD_WORLD_SIZE * GALLERY_PUSH_CLEARANCE_FRACTION * 0.5,
+            "close front Discover gallery ({initial_depth:.2}) must be pushed behind full-size card ({card_depth:.2}); got {pushed_depth:.2}"
+        );
+
+        // Verify zero corners of the popped-out card are occluded by the pushed gallery.
+        let half_extents = content_half_extents(None, BILLBOARD_WORLD_SIZE);
+        let pushed_surface = GlobalTransform::from(pushed_gallery * geometry.content_pose());
+        let pushed_bar = GlobalTransform::from(pushed_gallery * geometry.bar_pose());
+        for corner in billboard_view_corners(
+            card_transform.translation,
+            card_transform.rotation,
+            half_extents,
+        ) {
+            let dir = (corner - camera_pose.translation).normalize();
+            let card_t = corner.distance(camera_pose.translation);
+            for part in [&pushed_surface, &pushed_bar] {
+                if let Some((gallery_t, _)) =
+                    ray_rect_hit(camera_pose.translation, dir, part, Vec2::splat(0.5))
+                {
+                    assert!(
+                        card_t < gallery_t,
+                        "pushed Discover gallery must sit strictly behind popped-out card"
+                    );
+                }
+            }
+        }
+
+        // 2. Drag Discover far off to the side (no frustum conflict) and pop out
+        //    a second image: Discover must NOT move at all.
+        let side_pose = Transform::from_translation(
+            camera_pose.translation + Vec3::new(14.0, -geometry.bar_drop, -3.5),
+        );
+        *app.world_mut().get_mut::<Transform>(gallery).unwrap() = side_pose;
+        app.world_mut()
+            .resource_mut::<Panel>()
+            .world_commands
+            .push_back(DiscoverWorldCommand::SpawnBillboard {
+                digest: "dig-side-no-conflict".into(),
+                tile_rect,
+                bucket: 1024,
+            });
+        app.update();
+
+        let after_side_spawn = *app.world().get::<Transform>(gallery).unwrap();
+        assert_eq!(
+            after_side_spawn.translation, side_pose.translation,
+            "popping out an image when Discover is off to the side must leave Discover untouched"
+        );
+    }
+
+    #[test]
+    fn gallery_push_distance_clears_steeply_angled_gallery_clipped_overlap_depth() {
+        let perspective = PerspectiveProjection {
+            fov: 45.0_f32.to_radians(),
+            aspect_ratio: 16.0 / 9.0,
+            ..default()
+        };
+        let camera = Transform::IDENTITY;
+        let forward = *camera.forward();
+        let geometry = gallery_geometry(DISCOVER_UI_LOGICAL_SIZE, BILLBOARD_WORLD_SIZE);
+        let half_extents = content_half_extents(None, BILLBOARD_WORLD_SIZE);
+        let card_pose = popout_card_pose(
+            Some((&camera, Some(&perspective))),
+            &[],
+            half_extents,
+            BillboardFacingAxis::All,
+            BILLBOARD_WORLD_SIZE,
+        );
+        let card_corners =
+            billboard_view_corners(card_pose.translation, card_pose.rotation, half_extents);
+        let card_back = card_corners
+            .iter()
+            .map(|corner| (*corner - camera.translation).dot(forward))
+            .fold(
+                (card_pose.translation - camera.translation).dot(forward),
+                f32::max,
+            );
+        let required_depth = card_back + BILLBOARD_WORLD_SIZE * GALLERY_PUSH_CLEARANCE_FRACTION;
+
+        // Steeply angled close galleries where pushing backward brings shallower
+        // sections into the card's widening frustum across >4 iterations.
+        for (label, yaw_deg, offset) in [
+            (
+                "60-deg close angled",
+                60.0_f32,
+                Vec3::new(1.0, -geometry.bar_drop, -3.5),
+            ),
+            (
+                "78-deg widening frustum",
+                78.0_f32,
+                Vec3::new(1.08, -geometry.bar_drop, -3.9),
+            ),
+            (
+                "82-deg steep angled",
+                82.0_f32,
+                Vec3::new(0.85, -geometry.bar_drop, -4.0),
+            ),
+        ] {
+            let gallery_pose = Transform::from_translation(offset)
+                .with_rotation(Quat::from_rotation_y(yaw_deg.to_radians()));
+            let push = gallery_push_distance(
+                Some((&camera, Some(&perspective))),
+                &gallery_pose,
+                &geometry,
+                &card_pose,
+                half_extents,
+                BILLBOARD_WORLD_SIZE,
+            );
+            assert!(
+                push > 0.0,
+                "{label}: overlapping angled gallery must be pushed"
+            );
+            let pushed = Transform {
+                translation: gallery_pose.translation + forward * push,
+                ..gallery_pose
+            };
+            let pushed_quads = [
+                unit_quad_corners(&GlobalTransform::from(pushed * geometry.content_pose())),
+                unit_quad_corners(&GlobalTransform::from(pushed * geometry.bar_pose())),
+            ];
+            let clipped_overlap = pushed_quads
+                .iter()
+                .filter_map(|&quad| {
+                    nearest_quad_depth_in_card_frustum(
+                        &camera,
+                        perspective.near,
+                        card_pose.translation,
+                        card_corners,
+                        quad,
+                    )
+                })
+                .min_by(f32::total_cmp);
+            assert!(
+                clipped_overlap.is_none_or(|depth| depth >= required_depth - 1e-3),
+                "{label}: clipped overlap depth ({clipped_overlap:?}) must clear required_depth ({required_depth:.4})"
+            );
+        }
     }
 
     #[test]
@@ -4740,7 +5108,7 @@ mod tests {
             .id();
 
         let geometry = gallery_geometry(DISCOVER_UI_LOGICAL_SIZE, BILLBOARD_WORLD_SIZE);
-        let root_pose = gallery_pose(Some(&Transform::IDENTITY), &geometry);
+        let root_pose = gallery_pose(Some((&Transform::IDENTITY, None)), &geometry);
         let surface_global = GlobalTransform::from(root_pose) * geometry.content_pose();
         app.world_mut().spawn((
             DiscoverGallerySurface,
@@ -5435,7 +5803,7 @@ mod tests {
                 assert_eq!(desc.mag_filter, bevy::image::ImageFilterMode::Linear);
                 assert_eq!(desc.min_filter, bevy::image::ImageFilterMode::Linear);
                 assert_eq!(desc.mipmap_filter, bevy::image::ImageFilterMode::Linear);
-                assert_eq!(desc.anisotropy_clamp, 4);
+                assert_eq!(desc.anisotropy_clamp, 16);
             }
             other => panic!("expected explicit trilinear sampler, got {other:?}"),
         }
