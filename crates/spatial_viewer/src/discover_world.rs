@@ -27,11 +27,10 @@ use bevy::asset::RenderAssetUsages;
 use bevy::camera::{ClearColorConfig, ImageRenderTarget, RenderTarget, RenderTargetInfo, Viewport};
 use bevy::ecs::system::SystemParam;
 use bevy::image::ImageSampler;
-use bevy::math::Affine2;
+use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
 use bevy::render::extract_component::ExtractComponent;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat, TextureUsages};
-use bevy::render::renderer::RenderDevice;
 use bevy::ui::UiSystems;
 use bevy::window::{CursorOptions, PrimaryWindow, SystemCursorIcon};
 use spatial_viewer_ui::discovery_panel::Panel;
@@ -49,10 +48,9 @@ use spatial_viewer_ui::{
 
 use crate::base_atlas::{combine_billboard_hit, BaseBillboardAtlas};
 use crate::discover_surface_mips::{
-    DiscoverSurfaceCrop, DiscoverSurfaceMipTargets, DiscoverSurfaceMipsPlugin,
+    DiscoverPerspectiveSurfacePlugin, DiscoverSurfaceMaterial, DiscoverSurfacePerspective,
     DISCOVER_SURFACE_FORMAT,
 };
-use crate::discovery_previews::discover_trilinear_sampler;
 use crate::fit_view::{billboard_view_corners, focused_billboard_pose};
 use crate::folders::face_camera;
 use crate::image_loading::{content_half_extents, MediaBillboard};
@@ -64,39 +62,20 @@ use crate::manual_spacing::{
     cursor_world_ray_at, handle_selection_and_drag, nearest_billboard_hit, nearest_picture_hit,
     Placeable, PlaceableMoved, SelectionState, TranslateGizmo,
 };
-use crate::media_decode::{hero_mip_level_count, BillboardTextureEncoding};
 use crate::point_cloud::ViewBounds;
 use crate::video_controls::{ray_plane_hit, ray_rect_hit};
 use crate::video_strip::{nearest_strip_hit, VideoStripHitQuery};
 use crate::video_strip_layout::clip_polygon_plane;
 use crate::{ExplorerScene, FlyCamera, RightDragCursorState, BILLBOARD_WORLD_SIZE};
 
-/// Logical size of the offscreen Discover UI texture (16:9, matching the
+/// Logical size of the offscreen Discover UI layout (16:9, matching the
 /// billboard's content aspect).
 pub(crate) const DISCOVER_UI_LOGICAL_SIZE: UVec2 = UVec2::new(1600, 900);
-/// Supersampling scale for the offscreen Discover UI render target when the
-/// GPU supports a `3200x1800` texture, giving review tiles and text 2x texel
-/// density at spawn distance and clean linear-light mipmaps at viewing distance.
-pub(crate) const DISCOVER_UI_SCALE_FACTOR: f32 = 2.0;
-/// Bounded discrete virtual-DPI scale tiers used as the 3D camera approaches
-/// the Discover gallery billboard so text, controls, and Review tiles render
-/// razor-sharp at close range without reallocating the backing render target or
-/// rasterizing a new font atlas per frame of smooth camera motion.
-const DISCOVER_VIRTUAL_SCALE_TIERS: &[f32] = &[1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0];
-const DISCOVER_MAX_VIRTUAL_SCALE: f32 = 12.0;
-/// Target physical UI texels per screen pixel when choosing a virtual scale tier.
-const DISCOVER_TARGET_SUPERSAMPLE: f32 = 1.5;
-
-pub(crate) fn discover_ui_base_scale_factor(max_texture_dim: u32, window_max_dim: u32) -> f32 {
-    let logical_max = DISCOVER_UI_LOGICAL_SIZE.max_element() as f32;
-    if window_max_dim > 2560 && max_texture_dim >= (logical_max * 3.0).ceil() as u32 {
-        3.0
-    } else if max_texture_dim >= (logical_max * DISCOVER_UI_SCALE_FACTOR).ceil() as u32 {
-        DISCOVER_UI_SCALE_FACTOR
-    } else {
-        1.0
-    }
-}
+/// Maximum power-of-two virtual glyph/SDF layout scale (`1x, 2x, 4x, 8x`).
+/// Geometry and Review images render directly in 3D perspective at native
+/// screen resolution; only Bevy's bitmap `FontAtlas` and UI SDF antialiasing
+/// use a power-of-two layout scale matched to the near-edge screen pixel density.
+const DISCOVER_MAX_GLYPH_SCALE: f32 = 8.0;
 /// World scale of the gallery billboard's width relative to `BILLBOARD_WORLD_SIZE`.
 const GALLERY_SCALE: f32 = 1.75;
 /// Target share of the viewport (height or width, whichever binds first)
@@ -151,7 +130,7 @@ pub(crate) struct DiscoverWorldPlugin;
 impl Plugin for DiscoverWorldPlugin {
     fn build(&self, app: &mut App) {
         app.add_message::<PlaceableMoved>()
-            .add_plugins(DiscoverSurfaceMipsPlugin)
+            .add_plugins(DiscoverPerspectiveSurfacePlugin)
             .init_resource::<DiscoverWorldAssets>()
             .init_resource::<DiscoverGalleryBarHover>()
             .init_resource::<DiscoverCardReturnHover>()
@@ -189,7 +168,7 @@ impl Plugin for DiscoverWorldPlugin {
             .add_systems(
                 PostUpdate,
                 (
-                    sync_discover_virtual_viewport
+                    sync_discover_perspective_surface
                         .in_set(UiSystems::Prepare)
                         .after(bevy::camera::CameraUpdateSystems)
                         .before(bevy::ui::update::propagate_ui_target_cameras),
@@ -204,9 +183,10 @@ impl Plugin for DiscoverWorldPlugin {
 #[derive(Resource, Default)]
 struct DiscoverWorldAssets {
     quad: Option<Handle<Mesh>>,
-    ui_material: Option<Handle<StandardMaterial>>,
+    surface_quad: Option<Handle<Mesh>>,
+    ui_material: Option<Handle<DiscoverSurfaceMaterial>>,
+    rt_image: Option<Handle<Image>>,
     rt_size: UVec2,
-    base_scale: f32,
     bar_material: Option<Handle<StandardMaterial>>,
     bar_hovered_material: Option<Handle<StandardMaterial>>,
     return_badge_material: Option<Handle<StandardMaterial>>,
@@ -351,16 +331,91 @@ fn card_material(texture: Option<Handle<Image>>) -> StandardMaterial {
     }
 }
 
-fn ui_material(texture: Handle<Image>) -> StandardMaterial {
-    StandardMaterial {
-        base_color: Color::WHITE,
-        base_color_texture: Some(texture),
-        alpha_mode: AlphaMode::Opaque,
-        cull_mode: None,
-        unlit: true,
-        fog_enabled: false,
-        ..default()
-    }
+fn create_discover_rt_image(size: UVec2) -> Image {
+    let extent = Extent3d {
+        width: size.x.max(1),
+        height: size.y.max(1),
+        depth_or_array_layers: 1,
+    };
+    let mut image = Image::new_uninit(
+        extent,
+        TextureDimension::D2,
+        DISCOVER_SURFACE_FORMAT,
+        RenderAssetUsages::default(),
+    );
+    image.texture_descriptor.usage =
+        TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST | TextureUsages::RENDER_ATTACHMENT;
+    image.sampler = ImageSampler::linear();
+    image
+}
+
+/// Unit quad (`[-0.5, 0.5]^2`) with both front (`+Z`) and back (`-Z`) faces so
+/// both the forward pass and opaque depth/motion-vector prepasses render the
+/// 3D Discover panel identically from either side.
+fn double_sided_unit_quad() -> Mesh {
+    let mut mesh = Mesh::new(
+        PrimitiveTopology::TriangleList,
+        RenderAssetUsages::default(),
+    );
+    mesh.insert_attribute(
+        Mesh::ATTRIBUTE_POSITION,
+        vec![
+            [-0.5, 0.5, 0.0],
+            [0.5, 0.5, 0.0],
+            [0.5, -0.5, 0.0],
+            [-0.5, -0.5, 0.0],
+            [-0.5, 0.5, 0.0],
+            [0.5, 0.5, 0.0],
+            [0.5, -0.5, 0.0],
+            [-0.5, -0.5, 0.0],
+        ],
+    );
+    mesh.insert_attribute(
+        Mesh::ATTRIBUTE_NORMAL,
+        vec![
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, -1.0],
+            [0.0, 0.0, -1.0],
+            [0.0, 0.0, -1.0],
+            [0.0, 0.0, -1.0],
+        ],
+    );
+    mesh.insert_attribute(
+        Mesh::ATTRIBUTE_UV_0,
+        vec![
+            [0.0, 0.0],
+            [1.0, 0.0],
+            [1.0, 1.0],
+            [0.0, 1.0],
+            [0.0, 0.0],
+            [1.0, 0.0],
+            [1.0, 1.0],
+            [0.0, 1.0],
+        ],
+    );
+    mesh.insert_indices(Indices::U16(vec![
+        0, 3, 2, 0, 2, 1, // front (+Z)
+        4, 6, 7, 4, 5, 6, // back (-Z)
+    ]));
+    mesh
+}
+
+fn desired_discover_rt_size(
+    windows: &Query<&Window, With<PrimaryWindow>>,
+    render_resolution: Option<&RenderResolutionSettings>,
+) -> UVec2 {
+    let win_px = windows
+        .single()
+        .ok()
+        .map(|w| w.resolution.physical_size())
+        .filter(|s| s.x > 0 && s.y > 0)
+        .unwrap_or(DISCOVER_UI_LOGICAL_SIZE);
+    render_resolution
+        .map_or(win_px, |res| res.target_size(win_px))
+        .max(UVec2::ONE)
 }
 
 fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
@@ -440,90 +495,37 @@ fn setup_discover_ui_surface(
     mut meshes: ResMut<Assets<Mesh>>,
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    mut surface_materials: ResMut<Assets<DiscoverSurfaceMaterial>>,
     mut in_world: ResMut<DiscoverInWorld>,
     mut assets: ResMut<DiscoverWorldAssets>,
     view_settings: Option<Res<ViewSettings>>,
-    mut mip_targets: ResMut<DiscoverSurfaceMipTargets>,
-    mut surface_crop: ResMut<DiscoverSurfaceCrop>,
+    render_resolution: Option<Res<RenderResolutionSettings>>,
+    mut surface_perspective: ResMut<DiscoverSurfacePerspective>,
     windows: Query<&Window, With<PrimaryWindow>>,
-    render_device: Option<Res<RenderDevice>>,
-    encoding: Option<Res<BillboardTextureEncoding>>,
     gallery: Option<Res<crate::ui_gallery::UiGalleryRun>>,
     theme: Res<HudTheme>,
 ) {
     let size = DISCOVER_UI_LOGICAL_SIZE;
-    let max_texture_dim = render_device
-        .as_deref()
-        .map(|device| device.limits().max_texture_dimension_2d)
-        .or_else(|| encoding.as_deref().map(|enc| enc.max_texture_side))
-        .unwrap_or(0);
-    let window_max_dim = windows
-        .single()
-        .ok()
-        .map_or(0, |w| w.physical_width().max(w.physical_height()));
-    let scale_factor = discover_ui_base_scale_factor(max_texture_dim, window_max_dim);
-    let physical_size = (size.as_vec2() * scale_factor)
-        .round()
-        .as_uvec2()
-        .max(UVec2::ONE);
-    let extent = Extent3d {
-        width: physical_size.x,
-        height: physical_size.y,
-        depth_or_array_layers: 1,
-    };
-
-    // Bevy's `RenderTarget::Image` binds the default texture view, which
-    // requires a single mip level. Render UI into `rt_texture` (1 mip), then
-    // `DiscoverSurfaceMipNode` copies mip 0 into `display_texture` and builds
-    // hardware linear-light mipmaps for trilinear + anisotropic 3D sampling.
-    let mut rt_image = Image::new_uninit(
-        extent,
-        TextureDimension::D2,
-        DISCOVER_SURFACE_FORMAT,
-        RenderAssetUsages::default(),
-    );
-    rt_image.texture_descriptor.usage = TextureUsages::TEXTURE_BINDING
-        | TextureUsages::COPY_SRC
-        | TextureUsages::COPY_DST
-        | TextureUsages::RENDER_ATTACHMENT;
-    let rt_texture = images.add(rt_image);
-
-    let mut display_image = Image::new_uninit(
-        extent,
-        TextureDimension::D2,
-        DISCOVER_SURFACE_FORMAT,
-        RenderAssetUsages::default(),
-    );
-    display_image.texture_descriptor.mip_level_count =
-        hero_mip_level_count(physical_size.x, physical_size.y);
-    display_image.texture_descriptor.usage =
-        TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST | TextureUsages::RENDER_ATTACHMENT;
-    display_image.sampler = discover_trilinear_sampler();
-    let display_texture = images.add(display_image);
-
-    mip_targets.source = Some(rt_texture.id());
-    mip_targets.display = Some(display_texture.id());
-    *surface_crop = DiscoverSurfaceCrop {
-        origin_px: Vec2::ZERO,
-        size_px: physical_size.as_vec2(),
-        active: false,
-    };
+    let rt_size = desired_discover_rt_size(&windows, render_resolution.as_deref());
+    let rt_texture = images.add(create_discover_rt_image(rt_size));
+    *surface_perspective = DiscoverSurfacePerspective::default();
 
     let clear = ui_color(theme.void.background.bottom);
     let camera = commands
         .spawn((
             Camera2d,
             Camera {
-                // Render before the main 3D scene (`order: 0`) so the gallery
-                // billboard samples this frame's freshly mipmapped UI surface.
+                // Render before the main 3D scene (`order: -2`) so the gallery
+                // quad composites this frame's perspective-projected UI 1:1.
                 order: -4,
                 is_active: false,
                 clear_color: ClearColorConfig::Custom(clear),
                 ..default()
             },
+            Msaa::Off,
             RenderTarget::Image(ImageRenderTarget {
-                handle: rt_texture,
-                scale_factor,
+                handle: rt_texture.clone(),
+                scale_factor: 1.0,
             }),
             DiscoverUiCamera,
             Name::new("discover UI camera"),
@@ -547,9 +549,12 @@ fn setup_discover_ui_surface(
     let badge_disc = images.add(badge_mask_texture(None, 0.94));
     let badge_ring = images.add(badge_mask_texture(Some(0.86), 0.96));
     assets.quad = Some(meshes.add(Rectangle::new(1.0, 1.0)));
-    assets.ui_material = Some(materials.add(ui_material(display_texture.clone())));
-    assets.rt_size = physical_size;
-    assets.base_scale = scale_factor;
+    assets.surface_quad = Some(meshes.add(double_sided_unit_quad()));
+    assets.ui_material = Some(surface_materials.add(DiscoverSurfaceMaterial {
+        surface_tex: rt_texture.clone(),
+    }));
+    assets.rt_image = Some(rt_texture.clone());
+    assets.rt_size = rt_size;
     assets.bar_material =
         Some(materials.add(bar_material(ui_color(theme.ink.secondary.with_alpha(1.0)))));
     assets.bar_hovered_material =
@@ -577,12 +582,10 @@ fn setup_discover_ui_surface(
         });
     in_world.enabled = gallery.is_none() && mode.is_in_world();
     in_world.camera = Some(camera);
-    in_world.image = Some(display_texture);
+    in_world.image = Some(rt_texture);
     in_world.root = Some(root);
     in_world.size = size;
-    in_world.scale_factor = scale_factor;
-    in_world.base_scale_factor = scale_factor;
-    in_world.visible_rect = None;
+    in_world.scale_factor = 1.0;
 }
 
 /// Syncs [`DiscoverInWorld::enabled`] with [`ViewSettings::discover_ui_mode`]
@@ -641,18 +644,27 @@ fn ensure_parent(
     }
 }
 
+#[derive(SystemParam)]
+struct DiscoverSurfaceSyncTargets<'w, 's> {
+    assets: Option<ResMut<'w, DiscoverWorldAssets>>,
+    images: Option<ResMut<'w, Assets<Image>>>,
+    surface_materials: Option<ResMut<'w, Assets<DiscoverSurfaceMaterial>>>,
+    surface_perspective: Option<ResMut<'w, DiscoverSurfacePerspective>>,
+    render_resolution: Option<Res<'w, RenderResolutionSettings>>,
+    windows: Query<'w, 's, &'static Window, With<PrimaryWindow>>,
+}
+
 /// Moves the Discover UI between the window-root pause overlay and the
-/// offscreen UI tree, syncs the offscreen camera target, and activates it only
-/// while Discover is open in the world.
+/// offscreen UI tree, keeps the perspective-projected offscreen render target
+/// matched to the main 3D scene pass size, and activates the camera only while
+/// Discover is open in the world.
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn sync_discover_ui_surface(
     mut commands: Commands,
     pause: Res<PauseMenuState>,
     mut in_world: ResMut<DiscoverInWorld>,
-    assets: Option<Res<DiscoverWorldAssets>>,
-    mut surface_crop: Option<ResMut<DiscoverSurfaceCrop>>,
-    mut materials: Option<ResMut<Assets<StandardMaterial>>>,
-    mut cameras: Query<&mut Camera, With<DiscoverUiCamera>>,
+    mut targets: DiscoverSurfaceSyncTargets,
+    mut cameras: Query<(&mut Camera, Option<&mut RenderTarget>), With<DiscoverUiCamera>>,
     roots: Query<(Entity, &UiTargetCamera, Option<&ChildOf>)>,
     panels: Query<(Entity, &ViewerUiPanel, Option<&ChildOf>)>,
     tip_roots: Query<(Entity, Option<&ChildOf>), With<HoverTipRoot>>,
@@ -664,28 +676,12 @@ fn sync_discover_ui_surface(
 ) {
     let active = in_world.enabled && pause.discovering();
     if !active {
-        let base_scale = in_world.effective_base_scale_factor();
-        if (in_world.scale_factor - base_scale).abs() > 1e-4 {
-            in_world.scale_factor = base_scale;
+        if (in_world.scale_factor - 1.0).abs() > 1e-4 {
+            in_world.scale_factor = 1.0;
         }
-        if in_world.visible_rect.is_some() {
-            in_world.visible_rect = None;
-        }
-        if let Some(surface_crop) = surface_crop.as_deref_mut() {
-            if surface_crop.active {
-                surface_crop.active = false;
-                surface_crop.origin_px = Vec2::ZERO;
-            }
-        }
-        if let (Some(assets), Some(materials)) = (assets.as_deref(), materials.as_deref_mut()) {
-            if let Some(ui_mat) = assets.ui_material.as_ref() {
-                if let Some(mat) = materials.get(ui_mat) {
-                    if mat.uv_transform != Affine2::IDENTITY {
-                        if let Some(mat) = materials.get_mut(ui_mat) {
-                            mat.uv_transform = Affine2::IDENTITY;
-                        }
-                    }
-                }
+        if let Some(perspective) = targets.surface_perspective.as_deref_mut() {
+            if perspective.active {
+                perspective.active = false;
             }
         }
     }
@@ -755,34 +751,55 @@ fn sync_discover_ui_surface(
         }
     }
 
-    if let Ok(mut camera) = cameras.single_mut() {
+    if let Ok((mut camera, mut cam_target)) = cameras.single_mut() {
         if camera.is_active != active {
             camera.is_active = active;
         }
-        // Keep the actual GPU render target viewport strictly equal to the
-        // allocated `rt_texture` size; virtual DPI zooming pans a cropped
-        // orthographic projection over that fixed render target.
-        let base_scale = assets
-            .as_deref()
-            .map(|a| a.base_scale)
-            .filter(|&s| s >= 1.0)
-            .unwrap_or_else(|| in_world.effective_base_scale_factor());
-        let rt_size = assets
+        if active {
+            let desired_rt =
+                desired_discover_rt_size(&targets.windows, targets.render_resolution.as_deref());
+            if let (Some(assets), Some(images), Some(surface_materials)) = (
+                targets.assets.as_deref_mut(),
+                targets.images.as_deref_mut(),
+                targets.surface_materials.as_deref_mut(),
+            ) {
+                if assets.rt_size != desired_rt && assets.rt_image.is_some() {
+                    // Replace the RenderTarget Image cleanly rather than resizing
+                    // in place (matching `SceneRenderTarget` to avoid Bevy #16159).
+                    let old_rt = assets.rt_image.take();
+                    let new_rt = images.add(create_discover_rt_image(desired_rt));
+                    if let Some(ref mut target) = cam_target {
+                        **target = RenderTarget::Image(ImageRenderTarget {
+                            handle: new_rt.clone(),
+                            scale_factor: 1.0,
+                        });
+                    }
+                    if let Some(mat_handle) = assets.ui_material.as_ref() {
+                        if let Some(mat) = surface_materials.get_mut(mat_handle) {
+                            mat.surface_tex = new_rt.clone();
+                        }
+                    }
+                    if let Some(old) = old_rt {
+                        images.remove(old.id());
+                    }
+                    assets.rt_image = Some(new_rt.clone());
+                    assets.rt_size = desired_rt;
+                    in_world.image = Some(new_rt);
+                }
+            }
+        }
+        let rt_size = targets
+            .assets
             .as_deref()
             .map(|a| a.rt_size)
             .filter(|s| s.x > 0 && s.y > 0)
-            .unwrap_or_else(|| {
-                (in_world.size.as_vec2() * base_scale)
-                    .round()
-                    .as_uvec2()
-                    .max(UVec2::ONE)
-            });
+            .unwrap_or_else(|| in_world.size.max(UVec2::ONE));
         if camera.computed.target_info.as_ref().is_none_or(|info| {
-            info.physical_size != rt_size || (info.scale_factor - base_scale).abs() > 1e-4
+            info.physical_size != rt_size || (info.scale_factor - 1.0).abs() > 1e-4
         }) {
             camera.computed.target_info = Some(RenderTargetInfo {
                 physical_size: rt_size,
-                scale_factor: base_scale,
+                scale_factor: 1.0,
             });
         }
         if camera
@@ -796,18 +813,6 @@ fn sync_discover_ui_surface(
             });
         }
     }
-}
-
-/// View-adaptive virtual DPI and frustum-cropped render window for the 3D
-/// Discover UI billboard.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct DiscoverVirtualViewport {
-    pub scale_factor: f32,
-    pub virtual_physical_size: UVec2,
-    pub crop_origin_px: Vec2,
-    pub crop_uv: Rect,
-    pub visible_logical_rect: Rect,
-    pub uv_transform: Affine2,
 }
 
 fn clip_polygon_4d(poly: &[(Vec4, Vec2)], signed_dist: impl Fn(Vec4) -> f32) -> Vec<(Vec4, Vec2)> {
@@ -839,55 +844,29 @@ fn clip_polygon_4d(poly: &[(Vec4, Vec2)], signed_dist: impl Fn(Vec4) -> f32) -> 
     out
 }
 
-fn full_panel_virtual_viewport(
-    logical_size: UVec2,
-    rt_size: UVec2,
-    base_scale: f32,
-) -> DiscoverVirtualViewport {
-    let base_scale = base_scale.max(1.0);
-    let virtual_physical_size = if rt_size.x > 0 && rt_size.y > 0 {
-        rt_size
-    } else {
-        (logical_size.as_vec2() * base_scale)
-            .round()
-            .as_uvec2()
-            .max(UVec2::ONE)
-    };
-    DiscoverVirtualViewport {
-        scale_factor: base_scale,
-        virtual_physical_size,
-        crop_origin_px: Vec2::ZERO,
-        crop_uv: Rect::new(0.0, 0.0, 1.0, 1.0),
-        visible_logical_rect: Rect::new(0.0, 0.0, logical_size.x as f32, logical_size.y as f32),
-        uv_transform: Affine2::IDENTITY,
-    }
-}
-
-/// Computes the exact visible UV sub-rectangle, analytical screen-space texel
-/// density, hysteresis-quantized virtual DPI tier `S`, integer-snapped crop
-/// origin, and matching `StandardMaterial::uv_transform` for the 3D Discover
-/// gallery quad (`[-0.5, 0.5]^2` in `surface_world` space).
+/// Computes the power-of-two virtual glyph/SDF layout scale (`1, 2, 4, 8`) from
+/// the maximum screen-space pixel density across the visible frustum-clipped
+/// portion of `DiscoverGallerySurface`.
+///
+/// Because `DiscoverUiCamera` projects directly in 3D perspective into a
+/// screen-resolution buffer, there is no flat-sheet `s_fit` constraint: even at
+/// a steep grazing angle where the far edge of the panel remains in view, the
+/// near edge's true pixel density drives crisp glyphs and SDF borders.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn compute_discover_virtual_viewport(
+pub(crate) fn compute_discover_glyph_scale(
     logical_size: UVec2,
-    rt_size: UVec2,
-    base_scale: f32,
     current_scale: f32,
     surface_world: &GlobalTransform,
     cam_world: &GlobalTransform,
     clip_from_view: Mat4,
     viewport_physical_size: Vec2,
-) -> DiscoverVirtualViewport {
-    let base_scale = base_scale.max(1.0);
-    let fallback = full_panel_virtual_viewport(logical_size, rt_size, base_scale);
+) -> f32 {
     if logical_size.x == 0
         || logical_size.y == 0
-        || rt_size.x == 0
-        || rt_size.y == 0
         || viewport_physical_size.x < 1.0
         || viewport_physical_size.y < 1.0
     {
-        return fallback;
+        return 1.0;
     }
 
     let clip_from_world = clip_from_view * cam_world.to_matrix().inverse();
@@ -909,7 +888,7 @@ pub(crate) fn compute_discover_virtual_viewport(
     poly = clip_polygon_4d(&poly, |c| c.y + c.w);
     poly = clip_polygon_4d(&poly, |c| c.w - c.y);
     if poly.len() < 3 {
-        return fallback;
+        return 1.0;
     }
 
     let logical_w = logical_size.x as f32;
@@ -918,16 +897,8 @@ pub(crate) fn compute_discover_virtual_viewport(
     let d_clip_dv = clip_from_world * (surface_mat * Vec4::new(0.0, -1.0, 0.0, 0.0));
     let half_vp = viewport_physical_size * 0.5;
 
-    let mut vis_u0 = 1.0f32;
-    let mut vis_u1 = 0.0f32;
-    let mut vis_v0 = 1.0f32;
-    let mut vis_v1 = 0.0f32;
     let mut max_px_per_logical = 0.0f32;
-    for &(clip, uv) in &poly {
-        vis_u0 = vis_u0.min(uv.x);
-        vis_u1 = vis_u1.max(uv.x);
-        vis_v0 = vis_v0.min(uv.y);
-        vis_v1 = vis_v1.max(uv.y);
+    for &(clip, _) in &poly {
         if !clip.w.is_finite() || clip.w <= 1e-4 {
             continue;
         }
@@ -941,168 +912,55 @@ pub(crate) fn compute_discover_virtual_viewport(
             max_px_per_logical = max_px_per_logical.max(density);
         }
     }
-
-    vis_u0 = vis_u0.clamp(0.0, 1.0);
-    vis_u1 = vis_u1.clamp(vis_u0, 1.0);
-    vis_v0 = vis_v0.clamp(0.0, 1.0);
-    vis_v1 = vis_v1.clamp(vis_v0, 1.0);
-    if (vis_u1 - vis_u0) <= 1e-5 || (vis_v1 - vis_v0) <= 1e-5 {
-        return fallback;
+    if max_px_per_logical <= 1e-5 {
+        return 1.0;
     }
 
-    // Pad slightly beyond the exact frustum boundary so small motion/floor
-    // rounding never exposes edge clamping artifacts.
-    let pad_u = ((vis_u1 - vis_u0) * 0.04).max(16.0 / logical_w);
-    let pad_v = ((vis_v1 - vis_v0) * 0.04).max(16.0 / logical_h);
-    let req_u0 = (vis_u0 - pad_u).clamp(0.0, 1.0);
-    let req_u1 = (vis_u1 + pad_u).clamp(req_u0, 1.0);
-    let req_v0 = (vis_v0 - pad_v).clamp(0.0, 1.0);
-    let req_v1 = (vis_v1 + pad_v).clamp(req_v0, 1.0);
-
-    let rt_w = rt_size.x as f32;
-    let rt_h = rt_size.y as f32;
-    let req_logical_w = ((req_u1 - req_u0) * logical_w).max(1.0);
-    let req_logical_h = ((req_v1 - req_v0) * logical_h).max(1.0);
-    let s_fit = (rt_w / req_logical_w)
-        .min(rt_h / req_logical_h)
-        .min(DISCOVER_MAX_VIRTUAL_SCALE)
-        .max(base_scale);
-
-    let raw_target_scale = max_px_per_logical * DISCOVER_TARGET_SUPERSAMPLE;
-    let target_scale = raw_target_scale.max(base_scale).min(s_fit);
-
-    // Select from the fixed discrete tier ladder with hysteresis so steady
-    // viewing never oscillates between tiers while zooming sharpens promptly.
-    // Downward stepping uses the unclamped `raw_target_scale` so backing out to
-    // spawn distance while looking at a small corner still steps back down to
-    // `base_scale` even when `s_fit >= current_scale`.
-    let mut allowed: Vec<f32> = DISCOVER_VIRTUAL_SCALE_TIERS
+    const OCTAVES: [f32; 4] = [1.0, 2.0, 4.0, DISCOVER_MAX_GLYPH_SCALE];
+    let ideal = OCTAVES
         .iter()
         .copied()
-        .filter(|&tier| tier >= base_scale - 1e-4 && tier <= s_fit + 1e-4)
-        .collect();
-    if allowed.is_empty() {
-        allowed.push(base_scale);
+        .find(|&octave| octave >= max_px_per_logical - 1e-4)
+        .unwrap_or(DISCOVER_MAX_GLYPH_SCALE);
+
+    let current_is_octave = OCTAVES
+        .iter()
+        .any(|&octave| (octave - current_scale).abs() < 1e-3);
+    if !current_is_octave {
+        return ideal;
     }
-    let ideal_tier = allowed
-        .iter()
-        .copied()
-        .find(|&tier| tier >= target_scale - 1e-4)
-        .unwrap_or_else(|| *allowed.last().unwrap());
-
-    let current_fits = allowed
-        .iter()
-        .any(|&tier| (tier - current_scale).abs() < 1e-3);
-    // Symmetric 12% hysteresis around each tier boundary `T_k`:
-    // - step UP from `T_k` only once `target_scale >= T_k * 1.12`
-    // - step DOWN from `T_{k+1}` once `raw_target_scale.min(s_fit) <= T_k`
-    // Using the unclamped `raw_target_scale` ensures backing out to spawn
-    // distance always returns cleanly to `base_scale` on both 1080p (2x) and
-    // 4K (3x) displays even when only a small corner of the billboard is in view.
-    let prev_tier = allowed
-        .iter()
-        .copied()
-        .rev()
-        .find(|&tier| tier < current_scale - 1e-3)
-        .unwrap_or(base_scale);
-    let scale = if !current_fits {
-        ideal_tier
-    } else if ideal_tier > current_scale {
-        if target_scale >= current_scale * 1.12 {
-            ideal_tier
+    if ideal > current_scale {
+        if max_px_per_logical >= current_scale * 1.15 {
+            ideal
         } else {
             current_scale
         }
-    } else if ideal_tier < current_scale {
-        if raw_target_scale.min(s_fit) <= prev_tier + 1e-4 {
-            ideal_tier
+    } else if ideal < current_scale {
+        let prev_octave = (current_scale * 0.5).max(1.0);
+        if max_px_per_logical <= prev_octave + 1e-4 {
+            ideal
         } else {
             current_scale
         }
     } else {
         current_scale
-    };
-
-    let full_w = (logical_w * scale).round().max(rt_w);
-    let full_h = (logical_h * scale).round().max(rt_h);
-    let virtual_physical_size = UVec2::new(full_w as u32, full_h as u32);
-    let win_px_w = rt_w.min(full_w);
-    let win_px_h = rt_h.min(full_h);
-    let max_ox = (full_w - win_px_w).max(0.0);
-    let max_oy = (full_h - win_px_h).max(0.0);
-
-    let vis_px_x0 = vis_u0 * full_w;
-    let vis_px_x1 = vis_u1 * full_w;
-    let vis_px_y0 = vis_v0 * full_h;
-    let vis_px_y1 = vis_v1 * full_h;
-    let mut ox = ((vis_px_x0 + vis_px_x1) * 0.5 - win_px_w * 0.5)
-        .clamp(0.0, max_ox)
-        .floor();
-    let mut oy = ((vis_px_y0 + vis_px_y1) * 0.5 - win_px_h * 0.5)
-        .clamp(0.0, max_oy)
-        .floor();
-    if ox > vis_px_x0.floor() {
-        ox = vis_px_x0.floor().clamp(0.0, max_ox);
-    }
-    if ox + win_px_w < vis_px_x1.ceil() {
-        ox = (vis_px_x1.ceil() - win_px_w).clamp(0.0, max_ox);
-    }
-    if oy > vis_px_y0.floor() {
-        oy = vis_px_y0.floor().clamp(0.0, max_oy);
-    }
-    if oy + win_px_h < vis_px_y1.ceil() {
-        oy = (vis_px_y1.ceil() - win_px_h).clamp(0.0, max_oy);
-    }
-
-    let u0 = (ox / full_w).clamp(0.0, 1.0);
-    let v0 = (oy / full_h).clamp(0.0, 1.0);
-    let win_u = (win_px_w / full_w).clamp(1e-4, 1.0);
-    let win_v = (win_px_h / full_h).clamp(1e-4, 1.0);
-    let uv_transform = if (u0.abs() < 1e-6)
-        && (v0.abs() < 1e-6)
-        && ((win_u - 1.0).abs() < 1e-6)
-        && ((win_v - 1.0).abs() < 1e-6)
-    {
-        Affine2::IDENTITY
-    } else {
-        Affine2::from_scale_angle_translation(
-            Vec2::new(1.0 / win_u, 1.0 / win_v),
-            0.0,
-            Vec2::new(-u0 / win_u, -v0 / win_v),
-        )
-    };
-
-    DiscoverVirtualViewport {
-        scale_factor: scale,
-        virtual_physical_size,
-        crop_origin_px: Vec2::new(ox, oy),
-        crop_uv: Rect::new(u0, v0, (u0 + win_u).min(1.0), (v0 + win_v).min(1.0)),
-        visible_logical_rect: Rect::new(
-            vis_u0 * logical_w,
-            vis_v0 * logical_h,
-            vis_u1 * logical_w,
-            vis_v1 * logical_h,
-        ),
-        uv_transform,
     }
 }
 
 /// Runs in `PostUpdate` (`UiSystems::Prepare`, immediately before
 /// `propagate_ui_target_cameras` and paired with
 /// `restore_discover_camera_target_info` immediately after) so Bevy's own UI
-/// target-camera propagation delivers the virtual high-DPI scale and logical
-/// size to `DiscoverUiRoot` and its children in the exact same frame as the
-/// render-world orthographic crop and 3D quad `uv_transform`, while
-/// `DiscoverUiCamera`'s actual render target size/viewport stay fixed at
-/// `assets.rt_size` for extraction and GPU passes.
+/// target-camera propagation delivers the near-edge power-of-two glyph scale
+/// and logical layout to `DiscoverUiRoot`, while `DiscoverSurfacePerspective`
+/// carries this frame's exact `surface_world` and `virtual_size` to the render
+/// world for true 3D perspective projection.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn sync_discover_virtual_viewport(
+fn sync_discover_perspective_surface(
     pause: Res<PauseMenuState>,
     mut in_world: ResMut<DiscoverInWorld>,
-    assets: Res<DiscoverWorldAssets>,
     ui_scale: Option<Res<UiScale>>,
-    mut surface_crop: ResMut<DiscoverSurfaceCrop>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
+    assets: Option<Res<DiscoverWorldAssets>>,
+    mut surface_perspective: ResMut<DiscoverSurfacePerspective>,
     windows: Query<&Window, With<PrimaryWindow>>,
     fly_cameras: Query<
         (&Camera, &Transform, Option<&Projection>),
@@ -1121,125 +979,104 @@ fn sync_discover_virtual_viewport(
 ) {
     let active = in_world.enabled && pause.discovering();
     if !active {
-        if in_world.visible_rect.is_some() {
-            in_world.visible_rect = None;
+        if surface_perspective.active {
+            surface_perspective.active = false;
         }
         return;
     }
-    let base_scale = if assets.base_scale >= 1.0 {
-        assets.base_scale
-    } else {
-        in_world.effective_base_scale_factor()
-    };
-    let rt_size = if assets.rt_size.x > 0 && assets.rt_size.y > 0 {
-        assets.rt_size
-    } else {
-        (in_world.size.as_vec2() * base_scale)
-            .round()
-            .as_uvec2()
-            .max(UVec2::ONE)
-    };
 
-    let vp = if let (Ok((camera, cam_tf, projection)), Ok(gallery_tf), Ok(surface_tf)) =
-        (fly_cameras.single(), gallery.single(), surfaces.single())
-    {
-        let mut clip_from_view = camera.clip_from_view();
-        if clip_from_view == Mat4::IDENTITY {
-            if let Some(proj) = projection {
-                clip_from_view = proj.get_clip_from_view();
+    let (glyph_scale, surface_world) =
+        if let (Ok((camera, cam_tf, projection)), Ok(gallery_tf), Ok(surface_tf)) =
+            (fly_cameras.single(), gallery.single(), surfaces.single())
+        {
+            let mut clip_from_view = camera.clip_from_view();
+            if clip_from_view == Mat4::IDENTITY {
+                if let Some(proj) = projection {
+                    clip_from_view = proj.get_clip_from_view();
+                }
             }
-        }
-        let cam_vp = camera
-            .physical_viewport_size()
-            .map(|size| size.as_vec2())
-            .unwrap_or(Vec2::ZERO);
-        let win_vp = windows
-            .single()
-            .ok()
-            .map(|w| Vec2::new(w.physical_width() as f32, w.physical_height() as f32))
-            .unwrap_or(Vec2::ZERO);
-        // Use the larger of camera viewport and window physical size so DLSS /
-        // render-scale upscaling still receives full display-density UI texels.
-        let viewport_px = cam_vp.max(win_vp);
-        let surface_world = GlobalTransform::from(*gallery_tf * *surface_tf);
-        let cam_world = GlobalTransform::from(*cam_tf);
-        compute_discover_virtual_viewport(
-            in_world.size,
-            rt_size,
-            base_scale,
-            in_world.effective_scale_factor(),
-            &surface_world,
-            &cam_world,
-            clip_from_view,
-            viewport_px,
-        )
-    } else {
-        full_panel_virtual_viewport(in_world.size, rt_size, base_scale)
-    };
+            let rt_vp = assets
+                .as_deref()
+                .map(|a| a.rt_size)
+                .filter(|s| s.x > 0 && s.y > 0)
+                .map(|s| s.as_vec2());
+            let viewport_px = rt_vp.unwrap_or_else(|| {
+                let cam_vp = camera
+                    .physical_viewport_size()
+                    .map(|size| size.as_vec2())
+                    .unwrap_or(Vec2::ZERO);
+                let win_vp = windows
+                    .single()
+                    .ok()
+                    .map(|w| Vec2::new(w.physical_width() as f32, w.physical_height() as f32))
+                    .unwrap_or(Vec2::ZERO);
+                cam_vp.max(win_vp)
+            });
+            let surface_world = GlobalTransform::from(*gallery_tf * *surface_tf);
+            let cam_world = GlobalTransform::from(*cam_tf);
+            let scale = compute_discover_glyph_scale(
+                in_world.size,
+                in_world.effective_scale_factor(),
+                &surface_world,
+                &cam_world,
+                clip_from_view,
+                viewport_px,
+            );
+            (scale, Some(surface_world.to_matrix()))
+        } else {
+            (1.0, None)
+        };
 
-    if (in_world.scale_factor - vp.scale_factor).abs() > 1e-4 {
-        in_world.scale_factor = vp.scale_factor;
+    if (in_world.scale_factor - glyph_scale).abs() > 1e-4 {
+        in_world.scale_factor = glyph_scale;
     }
-    in_world.visible_rect = Some(vp.visible_logical_rect);
+    let virtual_physical_size = (in_world.size.as_vec2() * glyph_scale)
+        .round()
+        .as_uvec2()
+        .max(UVec2::ONE);
 
-    // Temporarily expose the virtual high-DPI size/scale on `DiscoverUiCamera`
-    // for `propagate_ui_target_cameras`, which runs immediately next; then
-    // `restore_discover_camera_target_info` restores the true fixed `rt_size`
-    // before extraction and rendering.
+    // Temporarily expose the virtual glyph scale & layout size on
+    // `DiscoverUiCamera` for `propagate_ui_target_cameras`, which runs
+    // immediately next; `restore_discover_camera_target_info` restores the
+    // screen-sized render target viewport before extraction and GPU passes.
     let global_ui_scale = ui_scale.as_deref().map_or(1.0, |s| s.0).max(1e-3);
     if let Ok(mut ui_cam) = ui_cameras.single_mut() {
         ui_cam.computed.target_info = Some(RenderTargetInfo {
-            physical_size: vp.virtual_physical_size,
-            scale_factor: vp.scale_factor / global_ui_scale,
+            physical_size: virtual_physical_size,
+            scale_factor: glyph_scale / global_ui_scale,
         });
         ui_cam.viewport = None;
     }
 
-    let next_crop = DiscoverSurfaceCrop {
-        origin_px: vp.crop_origin_px,
-        size_px: rt_size.as_vec2(),
-        active: true,
+    let next_perspective = match surface_world {
+        Some(surface_world) => DiscoverSurfacePerspective {
+            surface_world,
+            virtual_size: virtual_physical_size.as_vec2(),
+            active: true,
+        },
+        None => DiscoverSurfacePerspective::default(),
     };
-    if *surface_crop != next_crop {
-        *surface_crop = next_crop;
-    }
-
-    if let Some(ui_mat) = assets.ui_material.as_ref() {
-        let changed = materials
-            .get(ui_mat)
-            .is_some_and(|mat| mat.uv_transform != vp.uv_transform);
-        if changed {
-            if let Some(mat) = materials.get_mut(ui_mat) {
-                mat.uv_transform = vp.uv_transform;
-            }
-        }
+    if *surface_perspective != next_perspective {
+        *surface_perspective = next_perspective;
     }
 }
 
 /// Restores `DiscoverUiCamera`'s physical `RenderTargetInfo` and `Viewport`
 /// strictly back to the allocated `rt_size` immediately after
-/// `propagate_ui_target_cameras` has captured the virtual DPI for UI layout.
+/// `propagate_ui_target_cameras` has captured the virtual layout scale.
 fn restore_discover_camera_target_info(
     in_world: Res<DiscoverInWorld>,
     assets: Res<DiscoverWorldAssets>,
     mut ui_cameras: Query<&mut Camera, With<DiscoverUiCamera>>,
 ) {
-    let base_scale = if assets.base_scale >= 1.0 {
-        assets.base_scale
-    } else {
-        in_world.effective_base_scale_factor()
-    };
     let rt_size = if assets.rt_size.x > 0 && assets.rt_size.y > 0 {
         assets.rt_size
     } else {
-        (in_world.size.as_vec2() * base_scale)
-            .round()
-            .as_uvec2()
-            .max(UVec2::ONE)
+        in_world.size.max(UVec2::ONE)
     };
     if let Ok(mut ui_cam) = ui_cameras.single_mut() {
         let needs_target_info = ui_cam.computed.target_info.as_ref().is_none_or(|info| {
-            info.physical_size != rt_size || (info.scale_factor - base_scale).abs() > 1e-4
+            info.physical_size != rt_size || (info.scale_factor - 1.0).abs() > 1e-4
         });
         let needs_viewport = ui_cam
             .viewport
@@ -1248,7 +1085,7 @@ fn restore_discover_camera_target_info(
         if needs_target_info {
             ui_cam.computed.target_info = Some(RenderTargetInfo {
                 physical_size: rt_size,
-                scale_factor: base_scale,
+                scale_factor: 1.0,
             });
         }
         if needs_viewport {
@@ -1357,8 +1194,9 @@ fn sync_gallery_billboard(
             Name::new("discover gallery billboard"),
         ))
         .id();
+    let surface_quad = assets.surface_quad.as_ref().unwrap_or(quad);
     commands.spawn((
-        Mesh3d(quad.clone()),
+        Mesh3d(surface_quad.clone()),
         MeshMaterial3d(ui_mat.clone()),
         geometry.content_pose(),
         DiscoverGallerySurface,
@@ -1547,12 +1385,7 @@ fn style_discover_chrome(
     );
 }
 
-fn request_world_card_media(
-    panel: &mut Panel,
-    bank: &PreviewTextureBank,
-    digest: &str,
-    bucket: u32,
-) {
+fn request_world_card_media(panel: &mut Panel, bank: &PreviewTextureBank, digest: &str) {
     let is_video = panel
         .review
         .items
@@ -1567,18 +1400,23 @@ fn request_world_card_media(
         }
         return;
     }
-    if !bank.originals.contains_key(digest) {
+    // Static images in the Review scroll area + buffer already load full
+    // originals directly, so popping one out shares the exact loaded texture
+    // without issuing any new fetch; if not loaded yet (e.g. unscrolled item or
+    // popped mid-load), request only the original directly unless it already
+    // hit a terminal failure (`sync_card_textures` handles fallback).
+    let terminal_failure = matches!(
+        bank.original_status.get(digest),
+        Some(
+            spatial_viewer_ui::OriginalLoadStatus::TooLarge(_)
+                | spatial_viewer_ui::OriginalLoadStatus::Unavailable(_)
+                | spatial_viewer_ui::OriginalLoadStatus::Failed(_)
+        )
+    );
+    if !bank.originals.contains_key(digest) && !terminal_failure {
         panel.push_action(spatial_viewer_ui::DiscoveryUiAction::RequestOriginal {
             digest: digest.to_owned(),
         });
-        // Keep a crisp preview visible immediately while the full-resolution
-        // original decodes, without refetching if a good thumbnail is cached.
-        let fast_bucket = bucket.clamp(512, spatial_api::MAX_THUMBNAIL_SIDE);
-        if !bank.has_at_least(digest, fast_bucket) {
-            panel.push_action(spatial_viewer_ui::DiscoveryUiAction::RequestThumbnails {
-                requests: vec![(digest.to_owned(), fast_bucket)],
-            });
-        }
     }
 }
 
@@ -2549,10 +2387,10 @@ fn drain_world_commands(
             DiscoverWorldCommand::SpawnBillboard {
                 digest,
                 tile_rect,
-                bucket,
+                bucket: _,
             } => {
                 panel.world_cards.insert(digest.clone());
-                request_world_card_media(&mut panel, &bank, &digest, bucket);
+                request_world_card_media(&mut panel, &bank, &digest);
                 let source_size = panel
                     .review
                     .items
@@ -2886,6 +2724,7 @@ mod tests {
             .init_resource::<PauseMenuState>()
             .init_resource::<Panel>()
             .init_resource::<PreviewTextureBank>()
+            .init_resource::<Assets<DiscoverSurfaceMaterial>>()
             .add_systems(
                 Update,
                 (
@@ -2914,8 +2753,10 @@ mod tests {
         let texture = Handle::<Image>::default();
         let material = app
             .world_mut()
-            .resource_mut::<Assets<StandardMaterial>>()
-            .add(ui_material(texture.clone()));
+            .resource_mut::<Assets<DiscoverSurfaceMaterial>>()
+            .add(DiscoverSurfaceMaterial {
+                surface_tex: texture.clone(),
+            });
         let theme = HudTheme::default();
         let bar_mat = app
             .world_mut()
@@ -3046,7 +2887,7 @@ mod tests {
             assert_eq!(surface_parent.parent(), first);
             assert!(world.get::<Mesh3d>(surface).is_some());
             assert!(world
-                .get::<MeshMaterial3d<StandardMaterial>>(surface)
+                .get::<MeshMaterial3d<DiscoverSurfaceMaterial>>(surface)
                 .is_some());
             assert_eq!(*surface_transform, geometry.content_pose());
 
@@ -5162,6 +5003,7 @@ mod tests {
             .init_resource::<Assets<Mesh>>()
             .init_resource::<Assets<Image>>()
             .init_resource::<Assets<StandardMaterial>>()
+            .init_resource::<Assets<DiscoverSurfaceMaterial>>()
             .init_resource::<HudTheme>()
             .init_resource::<DiscoverInWorld>()
             .init_resource::<DiscoverUiPointer>()
@@ -5411,6 +5253,7 @@ mod tests {
             .init_resource::<Assets<Mesh>>()
             .init_resource::<Assets<Image>>()
             .init_resource::<Assets<StandardMaterial>>()
+            .init_resource::<Assets<DiscoverSurfaceMaterial>>()
             .init_resource::<HudTheme>()
             .init_resource::<DiscoverInWorld>()
             .init_resource::<DiscoverUiPointer>()
@@ -6104,7 +5947,15 @@ mod tests {
                 action,
                 spatial_viewer_ui::DiscoveryUiAction::RequestOriginal { digest } if digest == "img-expand"
             )),
-            "expanding an image tile must request its full-resolution original: {actions:?}"
+            "expanding an unloaded image tile must request its full-resolution original: {actions:?}"
+        );
+        assert!(
+            !actions.iter().any(|action| matches!(
+                action,
+                spatial_viewer_ui::DiscoveryUiAction::RequestThumbnails { requests }
+                    if requests.iter().any(|(d, _)| d == "img-expand")
+            )),
+            "expanding a static image tile must not request host-downscaled thumbnails: {actions:?}"
         );
         assert!(
             actions.iter().any(|action| matches!(
@@ -6120,6 +5971,45 @@ mod tests {
                 spatial_viewer_ui::DiscoveryUiAction::RequestOriginal { digest } if digest == "vid-expand"
             )),
             "video cards should not request raw video bytes via RequestOriginal"
+        );
+
+        // Popping out a static image whose original is ALREADY loaded from the
+        // Review scroll window must emit zero texture requests and immediately
+        // share the exact loaded original handle.
+        let preloaded_orig = app
+            .world_mut()
+            .resource_mut::<Assets<Image>>()
+            .add(Image::default());
+        app.world_mut()
+            .resource_mut::<PreviewTextureBank>()
+            .originals
+            .insert("img-loaded".into(), preloaded_orig.clone());
+        app.world_mut()
+            .resource_mut::<Panel>()
+            .world_commands
+            .push_back(DiscoverWorldCommand::SpawnBillboard {
+                digest: "img-loaded".into(),
+                tile_rect,
+                bucket: 2048,
+            });
+        app.update();
+        let loaded_actions = app.world_mut().resource_mut::<Panel>().drain_actions();
+        assert!(
+            loaded_actions.is_empty(),
+            "popping out an already-loaded tile must emit zero extra fetch actions: {loaded_actions:?}"
+        );
+        let card_ent = card_entity(&mut app, "img-loaded").expect("spawned preloaded card");
+        let card = app.world().get::<DiscoverWorldCard>(card_ent).unwrap();
+        assert!(card.has_original);
+        assert_eq!(
+            app.world()
+                .resource::<Assets<StandardMaterial>>()
+                .get(&card.material)
+                .unwrap()
+                .base_color_texture
+                .as_ref(),
+            Some(&preloaded_orig),
+            "popped-out card must immediately share the tile's loaded original handle"
         );
     }
 
@@ -6301,7 +6191,7 @@ mod tests {
     }
 
     #[test]
-    fn setup_discover_ui_surface_builds_supersampled_mipmapped_surface_when_supported() {
+    fn setup_discover_ui_surface_creates_screen_sized_perspective_target() {
         let mut app = App::new();
         app.add_plugins((MinimalPlugins, InputPlugin))
             .init_resource::<Assets<Mesh>>()
@@ -6313,48 +6203,40 @@ mod tests {
             .init_resource::<PauseMenuState>()
             .init_resource::<Panel>()
             .init_resource::<PreviewTextureBank>()
-            .insert_resource(BillboardTextureEncoding {
-                format: crate::media_decode::BillboardTextureFormat::Bc7,
-                max_texture_side: 8192,
-            })
             .add_plugins(DiscoverWorldPlugin);
+        app.world_mut().spawn((
+            Window {
+                resolution: bevy::window::WindowResolution::new(1920, 1080),
+                ..default()
+            },
+            PrimaryWindow,
+        ));
         app.update();
 
         let in_world = app.world().resource::<DiscoverInWorld>();
         assert_eq!(in_world.size, DISCOVER_UI_LOGICAL_SIZE);
-        assert_eq!(in_world.effective_scale_factor(), DISCOVER_UI_SCALE_FACTOR);
-        let mip_targets = app.world().resource::<DiscoverSurfaceMipTargets>();
-        let source_id = mip_targets.source.expect("source render target id");
-        let display_id = mip_targets.display.expect("display mipmapped texture id");
-        assert_ne!(source_id, display_id);
-        assert_eq!(in_world.image.as_ref().map(Handle::id), Some(display_id));
+        let rt_id = in_world
+            .image
+            .as_ref()
+            .map(Handle::id)
+            .expect("screen-sized RT handle");
+        let assets = app.world().resource::<DiscoverWorldAssets>();
+        assert_eq!(assets.rt_size, UVec2::new(1920, 1080));
+        assert!(assets.surface_quad.is_some());
 
         let images = app.world().resource::<Assets<Image>>();
-        let rt_img = images.get(source_id).expect("rt image");
-        assert_eq!(rt_img.texture_descriptor.size.width, 3200);
-        assert_eq!(rt_img.texture_descriptor.size.height, 1800);
+        let rt_img = images.get(rt_id).expect("rt image");
+        assert_eq!(rt_img.texture_descriptor.size.width, 1920);
+        assert_eq!(rt_img.texture_descriptor.size.height, 1080);
         assert_eq!(rt_img.texture_descriptor.mip_level_count, 1);
 
-        let display_img = images.get(display_id).expect("display image");
-        assert_eq!(display_img.texture_descriptor.size.width, 3200);
-        assert_eq!(display_img.texture_descriptor.size.height, 1800);
-        assert_eq!(
-            display_img.texture_descriptor.mip_level_count,
-            hero_mip_level_count(3200, 1800)
-        );
-        match &display_img.sampler {
-            bevy::image::ImageSampler::Descriptor(desc) => {
-                assert_eq!(desc.mag_filter, bevy::image::ImageFilterMode::Linear);
-                assert_eq!(desc.min_filter, bevy::image::ImageFilterMode::Linear);
-                assert_eq!(desc.mipmap_filter, bevy::image::ImageFilterMode::Linear);
-                assert_eq!(desc.anisotropy_clamp, 16);
-            }
-            other => panic!("expected explicit trilinear sampler, got {other:?}"),
-        }
-
-        // Low-limit device falls back cleanly to 1x logical resolution.
-        assert_eq!(discover_ui_base_scale_factor(2048, 0), 1.0);
-        assert_eq!(discover_ui_base_scale_factor(3200, 0), 2.0);
+        let mat_handle = assets.ui_material.as_ref().expect("surface material");
+        let mat = app
+            .world()
+            .resource::<Assets<DiscoverSurfaceMaterial>>()
+            .get(mat_handle)
+            .expect("surface material asset");
+        assert_eq!(mat.surface_tex.id(), rt_id);
     }
 
     #[test]
@@ -6489,25 +6371,17 @@ mod tests {
     }
 
     #[test]
-    fn discover_ui_base_scale_factor_selects_3x_on_4k_displays() {
-        assert_eq!(discover_ui_base_scale_factor(8192, 3840), 3.0);
-        assert_eq!(discover_ui_base_scale_factor(4096, 3840), 2.0);
-        assert_eq!(discover_ui_base_scale_factor(8192, 1920), 2.0);
-        assert_eq!(discover_ui_base_scale_factor(8192, 2560), 2.0);
-        assert_eq!(discover_ui_base_scale_factor(2048, 3840), 1.0);
-    }
-
-    #[test]
-    fn virtual_viewport_stays_at_base_scale_at_spawn_and_climbs_when_flying_close() {
+    fn glyph_scale_uses_power_of_two_octaves_and_stays_sharp_at_grazing_oblique_angle() {
         let logical = DISCOVER_UI_LOGICAL_SIZE;
-        let rt_size = UVec2::new(3200, 1800);
-        let viewport_px = Vec2::new(1920.0, 1080.0);
-        let proj = Projection::Perspective(PerspectiveProjection {
+        let viewport_1080 = Vec2::new(1920.0, 1080.0);
+        let viewport_4k = Vec2::new(3840.0, 2160.0);
+        let persp = PerspectiveProjection {
             fov: 45.0_f32.to_radians(),
             aspect_ratio: 16.0 / 9.0,
             near: 0.05,
             ..default()
-        });
+        };
+        let proj = Projection::Perspective(persp.clone());
         let clip_from_view = proj.get_clip_from_view();
         let geom = gallery_geometry(logical, BILLBOARD_WORLD_SIZE);
         let surface_world = GlobalTransform::from(Transform::from_scale(Vec3::new(
@@ -6515,168 +6389,87 @@ mod tests {
             geom.content.y,
             1.0,
         )));
-        let spawn_d = gallery_spawn_distance(
-            &geom,
-            Some(match &proj {
-                Projection::Perspective(p) => p,
-                _ => unreachable!(),
-            }),
-        );
+        let spawn_d = gallery_spawn_distance(&geom, Some(&persp));
 
-        // At spawn distance: base 2x scale, full panel, identity UV transform.
+        // At spawn distance: 1x on 1080p, 2x on 4K.
         let cam_spawn = GlobalTransform::from(
             Transform::from_xyz(0.0, 0.0, spawn_d).looking_at(Vec3::ZERO, Vec3::Y),
         );
-        let vp_spawn = compute_discover_virtual_viewport(
-            logical,
-            rt_size,
-            2.0,
-            2.0,
-            &surface_world,
-            &cam_spawn,
-            clip_from_view,
-            viewport_px,
+        assert_eq!(
+            compute_discover_glyph_scale(
+                logical,
+                1.0,
+                &surface_world,
+                &cam_spawn,
+                clip_from_view,
+                viewport_1080,
+            ),
+            1.0
         );
-        assert_eq!(vp_spawn.scale_factor, 2.0);
-        assert_eq!(vp_spawn.uv_transform, Affine2::IDENTITY);
-        assert_eq!(vp_spawn.crop_origin_px, Vec2::ZERO);
+        assert_eq!(
+            compute_discover_glyph_scale(
+                logical,
+                1.0,
+                &surface_world,
+                &cam_spawn,
+                clip_from_view,
+                viewport_4k,
+            ),
+            2.0
+        );
 
-        // At 3.5x closer focused on the top-left tile area: scale climbs >= 4x
-        // and crop tightly brackets the visible tile.
-        let focus = Vec3::new(-geom.content.x * 0.28, geom.content.y * 0.16, 0.0);
-        let cam_3x = GlobalTransform::from(
-            Transform::from_translation(focus + Vec3::new(0.0, 0.0, spawn_d / 3.5))
-                .looking_at(focus, Vec3::Y),
+        // Close at a steep grazing angle right next to the right edge (`X` button),
+        // looking across the panel so the far left edge is STILL inside the frustum:
+        // with true 3D perspective rendering (no flat-sheet `s_fit` cap), the near
+        // edge's true pixel density must keep glyph scale at 8x rather than collapsing!
+        let cam_grazing = GlobalTransform::from(
+            Transform::from_xyz(geom.content.x * 0.52, geom.content.y * 0.25, 0.45).looking_at(
+                Vec3::new(-geom.content.x * 0.45, geom.content.y * 0.1, 0.0),
+                Vec3::Y,
+            ),
         );
-        let vp_3x = compute_discover_virtual_viewport(
+        let grazing_scale = compute_discover_glyph_scale(
             logical,
-            rt_size,
-            2.0,
-            vp_spawn.scale_factor,
-            &surface_world,
-            &cam_3x,
-            clip_from_view,
-            viewport_px,
-        );
-        assert!(
-            vp_3x.scale_factor >= 4.0,
-            "expected >= 4x virtual DPI at 3.5x zoom, got {}",
-            vp_3x.scale_factor
-        );
-        assert_ne!(vp_3x.uv_transform, Affine2::IDENTITY);
-
-        // At 6x closer: scale climbs >= 8x, and every visible quad UV maps to
-        // its exact world-space-invariant virtual UI pixel position.
-        let cam_6x = GlobalTransform::from(
-            Transform::from_translation(focus + Vec3::new(0.0, 0.0, spawn_d / 6.0))
-                .looking_at(focus, Vec3::Y),
-        );
-        let vp_6x = compute_discover_virtual_viewport(
-            logical,
-            rt_size,
-            2.0,
-            vp_3x.scale_factor,
-            &surface_world,
-            &cam_6x,
-            clip_from_view,
-            viewport_px,
-        );
-        assert!(
-            vp_6x.scale_factor >= 8.0,
-            "expected >= 8x virtual DPI at 6x zoom, got {}",
-            vp_6x.scale_factor
-        );
-        let vis = vp_6x.visible_logical_rect;
-        for (fx, fy) in [(0.0, 0.0), (0.5, 0.5), (1.0, 1.0)] {
-            let logical_pt = Vec2::new(
-                vis.min.x + (vis.max.x - vis.min.x) * fx,
-                vis.min.y + (vis.max.y - vis.min.y) * fy,
-            );
-            let uv = logical_pt / logical.as_vec2();
-            let sampled_rt_uv = vp_6x.uv_transform.transform_point2(uv);
-            assert!(
-                sampled_rt_uv.x >= -1e-4
-                    && sampled_rt_uv.x <= 1.0 + 1e-4
-                    && sampled_rt_uv.y >= -1e-4
-                    && sampled_rt_uv.y <= 1.0 + 1e-4,
-                "visible point {logical_pt:?} must sample inside [0,1]^2 RT, got {sampled_rt_uv:?}"
-            );
-            let sampled_virtual_px = vp_6x.crop_origin_px + sampled_rt_uv * rt_size.as_vec2();
-            let expected_virtual_px = uv * vp_6x.virtual_physical_size.as_vec2();
-            assert!(
-                sampled_virtual_px.distance(expected_virtual_px) < 1e-2,
-                "UV transform must preserve exact world-space pixel coordinates: {sampled_virtual_px:?} vs {expected_virtual_px:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn virtual_viewport_handles_oblique_behind_camera_and_out_of_frustum() {
-        let logical = DISCOVER_UI_LOGICAL_SIZE;
-        let rt_size = UVec2::new(3200, 1800);
-        let viewport_px = Vec2::new(1920.0, 1080.0);
-        let proj = Projection::Perspective(PerspectiveProjection {
-            fov: 45.0_f32.to_radians(),
-            aspect_ratio: 16.0 / 9.0,
-            near: 0.05,
-            ..default()
-        });
-        let clip_from_view = proj.get_clip_from_view();
-        let geom = gallery_geometry(logical, BILLBOARD_WORLD_SIZE);
-        let surface_world = GlobalTransform::from(Transform::from_scale(Vec3::new(
-            geom.content.x,
-            geom.content.y,
             1.0,
-        )));
-
-        // Oblique close view right next to the left half so the right corners sit behind the camera.
-        let cam_oblique = GlobalTransform::from(
-            Transform::from_xyz(geom.content.x * 0.25, 0.0, 0.45)
-                .looking_at(Vec3::new(-geom.content.x * 0.45, 0.0, 0.0), Vec3::Y),
-        );
-        let vp_oblique = compute_discover_virtual_viewport(
-            logical,
-            rt_size,
-            2.0,
-            2.0,
             &surface_world,
-            &cam_oblique,
+            &cam_grazing,
             clip_from_view,
-            viewport_px,
+            viewport_1080,
         );
-        assert!(vp_oblique.scale_factor.is_finite() && vp_oblique.scale_factor >= 2.0);
-        assert!(vp_oblique.crop_origin_px.x.is_finite() && vp_oblique.crop_origin_px.y.is_finite());
-        assert!(vp_oblique.visible_logical_rect.width() > 0.0);
+        assert_eq!(
+            grazing_scale, 8.0,
+            "close grazing angle with far edge in view must not collapse glyph scale"
+        );
 
-        // Camera looking completely away from the panel -> clean full-panel fallback.
+        // Looking completely away from the panel falls back cleanly to 1x.
         let cam_away = GlobalTransform::from(
             Transform::from_xyz(0.0, 0.0, 3.0).looking_at(Vec3::new(0.0, 0.0, 10.0), Vec3::Y),
         );
-        let vp_away = compute_discover_virtual_viewport(
-            logical,
-            rt_size,
-            2.0,
-            6.0,
-            &surface_world,
-            &cam_away,
-            clip_from_view,
-            viewport_px,
+        assert_eq!(
+            compute_discover_glyph_scale(
+                logical,
+                8.0,
+                &surface_world,
+                &cam_away,
+                clip_from_view,
+                viewport_1080,
+            ),
+            1.0
         );
-        assert_eq!(vp_away.scale_factor, 2.0);
-        assert_eq!(vp_away.uv_transform, Affine2::IDENTITY);
     }
 
     #[test]
-    fn virtual_viewport_hysteresis_prevents_tier_oscillation() {
+    fn glyph_scale_hysteresis_prevents_oscillation_and_returns_to_spawn_octave() {
         let logical = DISCOVER_UI_LOGICAL_SIZE;
-        let rt_size = UVec2::new(3200, 1800);
-        let viewport_px = Vec2::new(1920.0, 1080.0);
-        let proj = Projection::Perspective(PerspectiveProjection {
+        let viewport_1080 = Vec2::new(1920.0, 1080.0);
+        let viewport_4k = Vec2::new(3840.0, 2160.0);
+        let persp = PerspectiveProjection {
             fov: 45.0_f32.to_radians(),
             aspect_ratio: 16.0 / 9.0,
             near: 0.05,
             ..default()
-        });
+        };
+        let proj = Projection::Perspective(persp.clone());
         let clip_from_view = proj.get_clip_from_view();
         let geom = gallery_geometry(logical, BILLBOARD_WORLD_SIZE);
         let surface_world = GlobalTransform::from(Transform::from_scale(Vec3::new(
@@ -6684,90 +6477,69 @@ mod tests {
             geom.content.y,
             1.0,
         )));
-        let spawn_d = gallery_spawn_distance(
-            &geom,
-            Some(match &proj {
-                Projection::Perspective(p) => p,
-                _ => unreachable!(),
-            }),
-        );
+        let spawn_d = gallery_spawn_distance(&geom, Some(&persp));
 
-        // Fly close enough to trigger an upgrade above base_scale (e.g. 4x or 5x).
+        // Fly close enough to step up to 4x (`max_px_per_logical ~ 2.95`).
         let cam_close = GlobalTransform::from(
             Transform::from_xyz(0.0, 0.0, spawn_d / 3.0).looking_at(Vec3::ZERO, Vec3::Y),
         );
-        let vp_up = compute_discover_virtual_viewport(
+        let up = compute_discover_glyph_scale(
             logical,
-            rt_size,
-            2.0,
             2.0,
             &surface_world,
             &cam_close,
             clip_from_view,
-            viewport_px,
+            viewport_1080,
         );
-        assert!(vp_up.scale_factor > 2.0);
+        assert_eq!(up, 4.0);
 
-        // Pulling back by a tiny 3% jitter must NOT drop the tier immediately.
+        // Tiny 4% pull-back jitter must hold 4x without oscillating.
         let cam_jitter = GlobalTransform::from(
-            Transform::from_xyz(0.0, 0.0, (spawn_d / 3.0) * 1.03).looking_at(Vec3::ZERO, Vec3::Y),
-        );
-        let vp_hold = compute_discover_virtual_viewport(
-            logical,
-            rt_size,
-            2.0,
-            vp_up.scale_factor,
-            &surface_world,
-            &cam_jitter,
-            clip_from_view,
-            viewport_px,
+            Transform::from_xyz(0.0, 0.0, (spawn_d / 3.0) * 1.04).looking_at(Vec3::ZERO, Vec3::Y),
         );
         assert_eq!(
-            vp_hold.scale_factor, vp_up.scale_factor,
-            "small distance jitter must not oscillate virtual scale tier"
+            compute_discover_glyph_scale(
+                logical,
+                up,
+                &surface_world,
+                &cam_jitter,
+                clip_from_view,
+                viewport_1080,
+            ),
+            4.0,
+            "small distance jitter must not oscillate glyph octave"
         );
 
-        // Backing out to spawn distance while looking at a corner (so only a
-        // small slice of the billboard is in the frustum and `s_fit >= current_scale`)
-        // must still step cleanly back down to `base_scale` on both 1080p (2x)
-        // and 4K (3x) displays.
-        let corner_look = Vec3::new(-geom.content.x * 0.9, geom.content.y * 0.8, 0.0);
-        let cam_corner_spawn = GlobalTransform::from(
-            Transform::from_xyz(-geom.content.x * 0.9, geom.content.y * 0.8, spawn_d)
-                .looking_at(corner_look, Vec3::Y),
-        );
-        let vp_back_1080 = compute_discover_virtual_viewport(
-            logical,
-            rt_size,
-            2.0,
-            6.0,
-            &surface_world,
-            &cam_corner_spawn,
-            clip_from_view,
-            viewport_px,
+        // Backing out to spawn distance cleanly returns to 1x on 1080p and 2x on 4K.
+        let cam_spawn = GlobalTransform::from(
+            Transform::from_xyz(0.0, 0.0, spawn_d).looking_at(Vec3::ZERO, Vec3::Y),
         );
         assert_eq!(
-            vp_back_1080.scale_factor, 2.0,
-            "backing out to spawn distance on a corner must return to 2x base_scale"
-        );
-        let vp_back_4k = compute_discover_virtual_viewport(
-            logical,
-            UVec2::new(4800, 2700),
-            3.0,
-            6.0,
-            &surface_world,
-            &cam_corner_spawn,
-            clip_from_view,
-            Vec2::new(3840.0, 2160.0),
+            compute_discover_glyph_scale(
+                logical,
+                8.0,
+                &surface_world,
+                &cam_spawn,
+                clip_from_view,
+                viewport_1080,
+            ),
+            1.0
         );
         assert_eq!(
-            vp_back_4k.scale_factor, 3.0,
-            "backing out to spawn distance on a corner at 4K must return to 3x base_scale"
+            compute_discover_glyph_scale(
+                logical,
+                8.0,
+                &surface_world,
+                &cam_spawn,
+                clip_from_view,
+                viewport_4k,
+            ),
+            2.0
         );
     }
 
     #[test]
-    fn sync_virtual_viewport_propagates_virtual_dpi_while_preserving_fixed_rt_viewport() {
+    fn sync_perspective_surface_propagates_glyph_scale_and_preserves_screen_rt_viewport() {
         use bevy::app::{HierarchyPropagatePlugin, PropagateSet};
         use bevy::ui::ComputedUiRenderTargetInfo;
 
@@ -6779,12 +6551,11 @@ mod tests {
         app.init_resource::<PauseMenuState>();
         app.init_resource::<DiscoverInWorld>();
         app.init_resource::<DiscoverWorldAssets>();
-        app.init_resource::<DiscoverSurfaceCrop>();
-        app.init_resource::<Assets<StandardMaterial>>();
+        app.init_resource::<DiscoverSurfacePerspective>();
         app.add_systems(
             PostUpdate,
             (
-                sync_discover_virtual_viewport,
+                sync_discover_perspective_surface,
                 bevy::ui::update::propagate_ui_target_cameras,
                 restore_discover_camera_target_info,
                 ApplyDeferred,
@@ -6793,17 +6564,10 @@ mod tests {
                 .before(PropagateSet::<ComputedUiRenderTargetInfo>::default()),
         );
 
-        let rt_size = UVec2::new(3200, 1800);
-        let mat_handle = app
-            .world_mut()
-            .resource_mut::<Assets<StandardMaterial>>()
-            .add(StandardMaterial::default());
-        {
-            let mut assets = app.world_mut().resource_mut::<DiscoverWorldAssets>();
-            assets.rt_size = rt_size;
-            assets.base_scale = 2.0;
-            assets.ui_material = Some(mat_handle.clone());
-        }
+        let rt_size = UVec2::new(1920, 1080);
+        app.world_mut()
+            .resource_mut::<DiscoverWorldAssets>()
+            .rt_size = rt_size;
         let ui_cam = app
             .world_mut()
             .spawn((
@@ -6837,7 +6601,7 @@ mod tests {
         let proj = Projection::Perspective(persp);
         let mut fly_cam = Camera::default();
         fly_cam.computed.target_info = Some(RenderTargetInfo {
-            physical_size: UVec2::new(1920, 1080),
+            physical_size: rt_size,
             scale_factor: 1.0,
         });
         fly_cam.computed.clip_from_view = proj.get_clip_from_view();
@@ -6853,20 +6617,17 @@ mod tests {
                 velocity_response: 6.5,
             },
         ));
+        let surface_tf = Transform::from_scale(Vec3::new(geom.content.x, geom.content.y, 1.0));
         app.world_mut()
             .spawn((Transform::IDENTITY, DiscoverGalleryBillboard));
-        app.world_mut().spawn((
-            Transform::from_scale(Vec3::new(geom.content.x, geom.content.y, 1.0)),
-            DiscoverGallerySurface,
-        ));
+        app.world_mut().spawn((surface_tf, DiscoverGallerySurface));
         {
             let mut in_world = app.world_mut().resource_mut::<DiscoverInWorld>();
             in_world.enabled = true;
             in_world.camera = Some(ui_cam);
             in_world.root = Some(ui_root);
             in_world.size = DISCOVER_UI_LOGICAL_SIZE;
-            in_world.base_scale_factor = 2.0;
-            in_world.scale_factor = 2.0;
+            in_world.scale_factor = 1.0;
         }
         app.world_mut()
             .resource_mut::<PauseMenuState>()
@@ -6878,14 +6639,10 @@ mod tests {
             .world()
             .get::<ComputedUiRenderTargetInfo>(ui_child)
             .expect("child UI node must inherit virtual ComputedUiRenderTargetInfo");
-        assert!(
-            child_info.scale_factor() >= 8.0,
-            "expected virtual DPI >= 8x on UI child, got {}",
-            child_info.scale_factor()
-        );
+        assert_eq!(child_info.scale_factor(), 8.0);
         assert_eq!(
             child_info.physical_size(),
-            (DISCOVER_UI_LOGICAL_SIZE.as_vec2() * child_info.scale_factor())
+            (DISCOVER_UI_LOGICAL_SIZE.as_vec2() * 8.0)
                 .round()
                 .as_uvec2()
         );
@@ -6893,16 +6650,14 @@ mod tests {
         assert_eq!(
             cam_after.physical_viewport_size(),
             Some(rt_size),
-            "DiscoverUiCamera physical viewport must remain strictly fixed at rt_size for GPU rendering"
+            "DiscoverUiCamera physical viewport must remain strictly fixed at screen rt_size"
         );
-        let crop = *app.world().resource::<DiscoverSurfaceCrop>();
-        assert!(crop.active);
-        assert_eq!(crop.size_px, rt_size.as_vec2());
-        let mat = app
-            .world()
-            .resource::<Assets<StandardMaterial>>()
-            .get(&mat_handle)
-            .unwrap();
-        assert_ne!(mat.uv_transform, Affine2::IDENTITY);
+        let perspective = *app.world().resource::<DiscoverSurfacePerspective>();
+        assert!(perspective.active);
+        assert_eq!(perspective.surface_world, surface_tf.to_matrix());
+        assert_eq!(
+            perspective.virtual_size,
+            (DISCOVER_UI_LOGICAL_SIZE.as_vec2() * 8.0).round()
+        );
     }
 }

@@ -8,6 +8,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
@@ -44,14 +45,21 @@ const MAX_CACHED_THUMB_BYTES_RGBA8: usize = 512 << 20;
 /// never stall worker admission.
 const MAX_STAGED_THUMBS: usize = 16;
 const MAX_STAGED_THUMB_BYTES: usize = 128 << 20;
-/// Maximum concurrent full-resolution original fetches for popped-out cards and
-/// the in-modal preview lightbox. Serialized to 1 so peak CPU decode memory
-/// stays within the 256 MiB single-image budget and pinned GPU bytes are exact
-/// before starting the next original.
-const MAX_CONCURRENT_ORIGINALS: usize = 1;
-/// Bounded GPU cache size for non-pinned originals (active world cards and the
-/// open preview digest are never evicted).
-const MAX_CACHED_ORIGINALS: usize = 64;
+/// Maximum concurrent full-resolution original fetches for materialized Review
+/// tiles, popped-out cards, and the lightbox. Up to 4 normal images fetch and
+/// decode in parallel, gated by [`OriginalCpuDecodeGate`] so aggregate active
+/// decode working sets plus queued decoded replies stay within the 256 MiB
+/// ceiling (a giant image runs solo).
+const MAX_CONCURRENT_ORIGINALS: usize = 4;
+/// Conservative per-in-flight-worker GPU byte reserve used to taper parallel
+/// original spawns down to serial admission near the 1 GiB GPU cache ceiling
+/// so workers do not race to download/decode originals that would be discarded
+/// as `BudgetFull`.
+const IN_FLIGHT_ORIGINAL_RESERVE_BYTES: usize = 64 << 20;
+/// Bounded GPU cache size for non-pinned originals (materialized Review scroll
+/// area + overscan buffer, active world cards, and the open preview digest are
+/// pinned while active).
+const MAX_CACHED_ORIGINALS: usize = 128;
 /// GPU texture byte ceiling for cached uncompressed RGBA8 Discover originals (1 GiB).
 const MAX_CACHED_ORIGINAL_BYTES: usize = 1024 << 20;
 /// Direct-from-mip-0 threshold (4 MP = 2048²): every mip level of a texture at
@@ -220,6 +228,7 @@ enum PreviewReply {
         digest: String,
         raw: Option<OriginalBytes>,
         status: OriginalDecodeOutcome,
+        _cpu_permit: Option<OriginalCpuDecodePermit>,
     },
     OpenExternal {
         digest: String,
@@ -230,9 +239,98 @@ enum PreviewReply {
 enum OriginalDecodeOutcome {
     Ready(DecodedBillboardPreview),
     TooLarge(String),
-    BudgetFull(String),
+    BudgetFull {
+        message: String,
+        spawn_reserved_bytes: usize,
+    },
     Unavailable(String),
     Error(String),
+}
+
+struct OriginalCpuDecodeGateState {
+    in_use: u64,
+    next_ticket: u64,
+    waiters: VecDeque<u64>,
+}
+
+struct OriginalCpuDecodeGate {
+    limit_bytes: u64,
+    state: Mutex<OriginalCpuDecodeGateState>,
+    cv: Condvar,
+}
+
+struct OriginalCpuDecodePermit {
+    gate: Arc<OriginalCpuDecodeGate>,
+    bytes: u64,
+}
+
+impl OriginalCpuDecodePermit {
+    /// Reduces the reserved byte count once transient decode scratch has been
+    /// freed and only the retained reply payload remains live in the channel.
+    fn downgrade(&mut self, new_bytes: u64) {
+        let clamped = new_bytes.min(self.bytes);
+        let delta = self.bytes.saturating_sub(clamped);
+        if delta == 0 {
+            return;
+        }
+        let mut state = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.in_use = state.in_use.saturating_sub(delta);
+        self.bytes = clamped;
+        self.gate.cv.notify_all();
+    }
+}
+
+impl Drop for OriginalCpuDecodePermit {
+    fn drop(&mut self) {
+        let mut state = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.in_use = state.in_use.saturating_sub(self.bytes);
+        self.gate.cv.notify_all();
+    }
+}
+
+impl OriginalCpuDecodeGate {
+    fn new(limit_bytes: u64) -> Self {
+        Self {
+            limit_bytes,
+            state: Mutex::new(OriginalCpuDecodeGateState {
+                in_use: 0,
+                next_ticket: 0,
+                waiters: VecDeque::new(),
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn acquire(self: &Arc<Self>, raw_bytes: u64) -> OriginalCpuDecodePermit {
+        let bytes = raw_bytes.min(self.limit_bytes);
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let needs_wait = !state.waiters.is_empty()
+            || (state.in_use > 0 && state.in_use.saturating_add(bytes) > self.limit_bytes);
+        if needs_wait {
+            let ticket = state.next_ticket;
+            state.next_ticket = state.next_ticket.wrapping_add(1);
+            state.waiters.push_back(ticket);
+            while state.waiters.front() != Some(&ticket)
+                || (state.in_use > 0 && state.in_use.saturating_add(bytes) > self.limit_bytes)
+            {
+                state = self.cv.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+            state.waiters.pop_front();
+        }
+        state.in_use = state.in_use.saturating_add(bytes);
+        if !state.waiters.is_empty() {
+            self.cv.notify_all();
+        }
+        OriginalCpuDecodePermit {
+            gate: Arc::clone(self),
+            bytes,
+        }
+    }
+
+    #[cfg(test)]
+    fn in_use_bytes(&self) -> u64 {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).in_use
+    }
 }
 
 /// Asynchronous loader and LRU cache manager for Discover thumbnails and E6 originals.
@@ -240,6 +338,7 @@ enum OriginalDecodeOutcome {
 pub struct DiscoveryPreviewLoader {
     tx: Sender<PreviewReply>,
     rx: Receiver<PreviewReply>,
+    decode_gate: Arc<OriginalCpuDecodeGate>,
     active_session: Option<String>,
     /// Monotonic generation bumped on every session transition so late replies
     /// from a prior session never clear the new session's in-flight entries.
@@ -262,8 +361,14 @@ pub struct DiscoveryPreviewLoader {
     /// Uploaded GPU byte size (across all mip levels) of each resident original.
     original_bytes: HashMap<String, usize>,
     total_original_bytes: usize,
-    /// Sum of `original_bytes` currently pinned by open world cards / preview.
+    /// Sum of `original_bytes` currently pinned by materialized Review tiles,
+    /// open world cards, and the active preview digest.
     pinned_original_bytes: usize,
+    /// `reserved_original_bytes()` watermark recorded when any tile hit
+    /// `BudgetFull`; once `reserved_original_bytes()` drops below this
+    /// watermark (because pinned tiles unpinned or an unpinned staged upload
+    /// drained), pinned `BudgetFull` entries clear so visible tiles retry.
+    last_budget_full_reserved_bytes: Option<usize>,
     original_byte_budget: usize,
     /// Newly added `Handle<Image>` textures waiting for GPU upload confirmation
     /// before swapping into `PreviewTextureBank`.
@@ -285,6 +390,7 @@ impl Default for DiscoveryPreviewLoader {
         Self {
             tx,
             rx,
+            decode_gate: Arc::new(OriginalCpuDecodeGate::new(MAX_DECODED_RGBA_BYTES)),
             active_session: None,
             session_gen: 0,
             active_thumb_workers: 0,
@@ -302,6 +408,7 @@ impl Default for DiscoveryPreviewLoader {
             original_bytes: HashMap::new(),
             total_original_bytes: 0,
             pinned_original_bytes: 0,
+            last_budget_full_reserved_bytes: None,
             original_byte_budget: MAX_CACHED_ORIGINAL_BYTES,
             staging_thumbs: Vec::new(),
             staging_originals: Vec::new(),
@@ -332,6 +439,7 @@ impl DiscoveryPreviewLoader {
         self.original_bytes.clear();
         self.total_original_bytes = 0;
         self.pinned_original_bytes = 0;
+        self.last_budget_full_reserved_bytes = None;
         self.staging_thumbs.clear();
         self.staging_originals.clear();
         self.cached_original_raw = None;
@@ -444,9 +552,10 @@ impl DiscoveryPreviewLoader {
         }
     }
 
-    /// Drops queued original requests whose digest is no longer open in the
-    /// preview lightbox or on any active world card so rapid stepping jumps
-    /// straight to the current item without decoding skipped intermediates.
+    /// Drops queued original requests whose digest is no longer pinned by the
+    /// Review scroll area + overscan buffer (`materialized_tile_digests`), any
+    /// active world card, or the preview lightbox so rapid scrolling/stepping
+    /// skips superseded items without decoding them.
     fn prune_stale_pending_originals(
         &mut self,
         bank: &mut PreviewTextureBank,
@@ -471,9 +580,10 @@ impl DiscoveryPreviewLoader {
         }
     }
 
-    /// Fetches and decodes the E6 full-resolution original for popped-out world
-    /// cards and the in-modal preview, with the 50 MP / 256 MiB pre-decode
-    /// header guard and full Hero mipmap/BC7 texture encoding.
+    /// Fetches and decodes the E6 full-resolution original for materialized
+    /// Review tiles, popped-out world cards, and the in-modal preview, with the
+    /// 50 MP / 256 MiB pre-decode header guard and lossless `Rgba8` linear-light
+    /// mipmap encoding.
     pub fn request_original(
         &mut self,
         digest: String,
@@ -511,12 +621,29 @@ impl DiscoveryPreviewLoader {
         self.pump_original_queue(client, session_id, bank, panel, wake);
     }
 
-    /// Remaining GPU original texture budget after pinned + staged originals.
-    fn remaining_original_bytes(&self) -> usize {
-        let reserved = self
-            .pinned_original_bytes
-            .saturating_add(self.staged_original_bytes());
-        self.original_byte_budget.saturating_sub(reserved)
+    /// Total GPU original texture bytes currently reserved by pinned resident
+    /// originals plus in-flight staged GPU uploads.
+    fn reserved_original_bytes(&self) -> usize {
+        self.pinned_original_bytes
+            .saturating_add(self.staged_original_bytes())
+    }
+
+    fn record_budget_full_watermark(&mut self) {
+        let reserved = self.reserved_original_bytes();
+        self.last_budget_full_reserved_bytes = Some(
+            self.last_budget_full_reserved_bytes
+                .map_or(reserved, |prev| prev.max(reserved)),
+        );
+    }
+
+    /// Maximum concurrent original workers allowed for `remaining_bytes` so
+    /// near-ceiling queues taper down to serial admission instead of launching
+    /// parallel workers whose decoded replies would be discarded as `BudgetFull`.
+    fn allowed_concurrent_original_workers(remaining_bytes: usize) -> usize {
+        if remaining_bytes == 0 {
+            return 0;
+        }
+        (remaining_bytes / IN_FLIGHT_ORIGINAL_RESERVE_BYTES).clamp(1, MAX_CONCURRENT_ORIGINALS)
     }
 
     fn pump_original_queue(
@@ -533,10 +660,17 @@ impl DiscoveryPreviewLoader {
                 recompute_pinned_original_bytes(&self.original_bytes, panel);
         }
         while self.active_original_workers < MAX_CONCURRENT_ORIGINALS {
+            let spawn_reserved_bytes = self.reserved_original_bytes();
+            let remaining_bytes = self
+                .original_byte_budget
+                .saturating_sub(spawn_reserved_bytes);
+            let allowed_workers = Self::allowed_concurrent_original_workers(remaining_bytes);
+            if remaining_bytes > 0 && self.active_original_workers >= allowed_workers {
+                break;
+            }
             let Some(digest) = self.pending_originals.pop_front() else {
                 break;
             };
-            let remaining_bytes = self.remaining_original_bytes();
             if remaining_bytes == 0 {
                 bank.original_status.insert(
                     digest,
@@ -544,6 +678,7 @@ impl DiscoveryPreviewLoader {
                         "Original texture budget is full; showing thumbnail instead.".to_owned(),
                     ),
                 );
+                self.record_budget_full_watermark();
                 continue;
             }
             self.in_flight_originals.insert(digest.clone());
@@ -554,28 +689,50 @@ impl DiscoveryPreviewLoader {
             let session_gen = self.session_gen;
             let device_max_dim = self.max_texture_dim;
             let format = self.texture_format;
+            let decode_gate = Arc::clone(&self.decode_gate);
             let wake_c = wake.clone();
             thread::spawn(move || {
-                let (raw, status) = match client.discovery_original(&sid, &digest) {
+                let (raw, status, cpu_permit) = match client.discovery_original(&sid, &digest) {
                     Ok(orig) => {
-                        let st = decode_original_guarded_with_budget(
+                        let (mut st, mut permit) = decode_original_guarded_with_budget_and_gate(
                             &orig.bytes,
                             device_max_dim,
                             remaining_bytes,
                             format,
+                            Some(&decode_gate),
                         );
-                        (Some(orig), st)
+                        if let OriginalDecodeOutcome::BudgetFull {
+                            spawn_reserved_bytes: ref mut recorded,
+                            ..
+                        } = st
+                        {
+                            *recorded = spawn_reserved_bytes;
+                        }
+                        if let Some(p) = permit.as_mut() {
+                            let retained_bytes = match &st {
+                                OriginalDecodeOutcome::Ready(decoded) => {
+                                    (decoded.surface.pixels.len() as u64)
+                                        .saturating_add(orig.bytes.len() as u64)
+                                }
+                                _ => orig.bytes.len() as u64,
+                            };
+                            p.downgrade(retained_bytes);
+                        }
+                        (Some(orig), st, permit)
                     }
                     Err(OriginalReadError::Unavailable(msg)) => {
-                        (None, OriginalDecodeOutcome::Unavailable(msg))
+                        (None, OriginalDecodeOutcome::Unavailable(msg), None)
                     }
                     Err(OriginalReadError::TooLarge(_)) => (
                         None,
                         OriginalDecodeOutcome::TooLarge(
                             "Too large to preview here. Open it in the default app.".to_owned(),
                         ),
+                        None,
                     ),
-                    Err(OriginalReadError::Other(msg)) => (None, OriginalDecodeOutcome::Error(msg)),
+                    Err(OriginalReadError::Other(msg)) => {
+                        (None, OriginalDecodeOutcome::Error(msg), None)
+                    }
                 };
                 let _ = tx.send(PreviewReply::Original {
                     session_id: sid,
@@ -583,6 +740,7 @@ impl DiscoveryPreviewLoader {
                     digest,
                     raw,
                     status,
+                    _cpu_permit: cpu_permit,
                 });
                 if let Some(proxy) = wake_c {
                     let _ = proxy.send_event(WinitUserEvent::WakeUp);
@@ -1149,16 +1307,34 @@ fn decode_original_guarded(
     decode_original_guarded_with_budget(bytes, max_texture_dim, MAX_CACHED_ORIGINAL_BYTES, format)
 }
 
+#[cfg(test)]
 fn decode_original_guarded_with_budget(
     bytes: &[u8],
     device_max_texture_dim: u32,
     remaining_bytes: usize,
     format: BillboardTextureFormat,
 ) -> OriginalDecodeOutcome {
+    decode_original_guarded_with_budget_and_gate(
+        bytes,
+        device_max_texture_dim,
+        remaining_bytes,
+        format,
+        None,
+    )
+    .0
+}
+
+fn decode_original_guarded_with_budget_and_gate(
+    bytes: &[u8],
+    device_max_texture_dim: u32,
+    remaining_bytes: usize,
+    format: BillboardTextureFormat,
+    decode_gate: Option<&Arc<OriginalCpuDecodeGate>>,
+) -> (OriginalDecodeOutcome, Option<OriginalCpuDecodePermit>) {
     match check_decode_budget_header(bytes, device_max_texture_dim) {
-        Err(OriginalReadError::TooLarge(msg)) => OriginalDecodeOutcome::TooLarge(msg),
-        Err(OriginalReadError::Unavailable(msg)) => OriginalDecodeOutcome::Unavailable(msg),
-        Err(OriginalReadError::Other(msg)) => OriginalDecodeOutcome::Error(msg),
+        Err(OriginalReadError::TooLarge(msg)) => (OriginalDecodeOutcome::TooLarge(msg), None),
+        Err(OriginalReadError::Unavailable(msg)) => (OriginalDecodeOutcome::Unavailable(msg), None),
+        Err(OriginalReadError::Other(msg)) => (OriginalDecodeOutcome::Error(msg), None),
         Ok(header) => {
             let device_max = if device_max_texture_dim == 0 {
                 DEFAULT_MAX_TEXTURE_DIMENSION
@@ -1174,28 +1350,40 @@ fn decode_original_guarded_with_budget(
             ) {
                 Ok(cap) => cap,
                 Err(OriginalCapReject::TooLarge) => {
-                    return OriginalDecodeOutcome::TooLarge(
-                        "Too large to preview here. Open it in the default app.".to_owned(),
+                    return (
+                        OriginalDecodeOutcome::TooLarge(
+                            "Too large to preview here. Open it in the default app.".to_owned(),
+                        ),
+                        None,
                     );
                 }
                 Err(OriginalCapReject::BudgetFull) => {
-                    return OriginalDecodeOutcome::BudgetFull(
-                        "Original texture budget is full; showing thumbnail instead.".to_owned(),
+                    return (
+                        OriginalDecodeOutcome::BudgetFull {
+                            message: "Original texture budget is full; showing thumbnail instead."
+                                .to_owned(),
+                            spawn_reserved_bytes: 0,
+                        },
+                        None,
                     );
                 }
             };
-            match decode_billboard_preview(bytes, encode_cap, BillboardTextureFormat::Rgba8) {
-                Ok(decoded) => {
-                    if decoded.source_width > device_max || decoded.source_height > device_max {
-                        OriginalDecodeOutcome::TooLarge(
-                            "Too large to preview here. Open it in the default app.".to_owned(),
-                        )
-                    } else {
-                        OriginalDecodeOutcome::Ready(decoded)
+            let need_cpu = peak_original_decode_bytes(header, encode_cap, bytes.len() as u64);
+            let permit = decode_gate.map(|gate| gate.acquire(need_cpu));
+            let outcome =
+                match decode_billboard_preview(bytes, encode_cap, BillboardTextureFormat::Rgba8) {
+                    Ok(decoded) => {
+                        if decoded.source_width > device_max || decoded.source_height > device_max {
+                            OriginalDecodeOutcome::TooLarge(
+                                "Too large to preview here. Open it in the default app.".to_owned(),
+                            )
+                        } else {
+                            OriginalDecodeOutcome::Ready(decoded)
+                        }
                     }
-                }
-                Err(msg) => OriginalDecodeOutcome::Error(msg),
-            }
+                    Err(msg) => OriginalDecodeOutcome::Error(msg),
+                };
+            (outcome, permit)
         }
     }
 }
@@ -1600,7 +1788,7 @@ fn is_original_pinned(panel: Option<&Panel>, digest: &str) -> bool {
     panel.is_some_and(|p| {
         p.world_cards.contains(digest)
             || p.review.preview_digest.as_deref() == Some(digest)
-            || p.zoomed_tile_digests.contains(digest)
+            || p.materialized_tile_digests.contains(digest)
     })
 }
 
@@ -1832,10 +2020,11 @@ fn poll_preview_loader(
     let mut pumped_thumbs = false;
     let mut pumped_originals = false;
 
-    if !loader.original_bytes.is_empty() {
-        loader.pinned_original_bytes =
-            recompute_pinned_original_bytes(&loader.original_bytes, panel.as_deref());
-    }
+    loader.pinned_original_bytes = if loader.original_bytes.is_empty() {
+        0
+    } else {
+        recompute_pinned_original_bytes(&loader.original_bytes, panel.as_deref())
+    };
 
     let requires_render_ack = readiness
         .as_deref()
@@ -1888,6 +2077,19 @@ fn poll_preview_loader(
                 commit_ready_original(&mut loader, &mut bank, panel.as_deref(), staged);
             }
         }
+    }
+
+    // Clear prior-frame `BudgetFull` entries whenever reserved GPU bytes
+    // (pinned + staged) have dropped below the recorded watermark — before
+    // draining new replies so same-frame `BudgetFull` outcomes are never
+    // immediately wiped by a stale watermark.
+    if loader
+        .last_budget_full_reserved_bytes
+        .is_some_and(|recorded| loader.reserved_original_bytes() < recorded)
+    {
+        bank.original_status
+            .retain(|_, status| !matches!(status, OriginalLoadStatus::BudgetFull(_)));
+        loader.last_budget_full_reserved_bytes = None;
     }
 
     while let Ok(reply) = loader.rx.try_recv() {
@@ -1969,6 +2171,7 @@ fn poll_preview_loader(
                 digest,
                 raw,
                 status,
+                _cpu_permit,
             } => {
                 loader.active_original_workers = loader.active_original_workers.saturating_sub(1);
                 pumped_originals = true;
@@ -2021,6 +2224,7 @@ fn poll_preview_loader(
                                             .to_owned(),
                                     ),
                                 );
+                                loader.record_budget_full_watermark();
                             } else {
                                 let handle =
                                     images.add(discover_surface_to_bevy_image(decoded.surface));
@@ -2050,9 +2254,25 @@ fn poll_preview_loader(
                         bank.original_status
                             .insert(digest, OriginalLoadStatus::TooLarge(msg));
                     }
-                    OriginalDecodeOutcome::BudgetFull(msg) => {
-                        bank.original_status
-                            .insert(digest, OriginalLoadStatus::BudgetFull(msg));
+                    OriginalDecodeOutcome::BudgetFull {
+                        message,
+                        spawn_reserved_bytes,
+                    } => {
+                        if loader.reserved_original_bytes() < spawn_reserved_bytes {
+                            // Reserved VRAM already dropped while this worker was
+                            // in flight; drop `Loading` so the tile retries on the
+                            // next frame instead of latching a stale `BudgetFull`.
+                            if matches!(
+                                bank.original_status.get(&digest),
+                                Some(OriginalLoadStatus::Loading)
+                            ) {
+                                bank.original_status.remove(&digest);
+                            }
+                        } else {
+                            bank.original_status
+                                .insert(digest, OriginalLoadStatus::BudgetFull(message));
+                            loader.record_budget_full_watermark();
+                        }
                     }
                     OriginalDecodeOutcome::Unavailable(msg) => {
                         bank.original_status
@@ -2075,9 +2295,24 @@ fn poll_preview_loader(
     }
 
     loader.prune_stale_pending_originals(&mut bank, panel.as_deref());
-    if !loader.original_bytes.is_empty() {
-        loader.pinned_original_bytes =
-            recompute_pinned_original_bytes(&loader.original_bytes, panel.as_deref());
+    loader.pinned_original_bytes = if loader.original_bytes.is_empty() {
+        0
+    } else {
+        recompute_pinned_original_bytes(&loader.original_bytes, panel.as_deref())
+    };
+    if let Some(panel) = panel.as_deref() {
+        // Release `BudgetFull` entries once a tile leaves the pinned set.
+        bank.original_status.retain(|digest, status| {
+            !matches!(status, OriginalLoadStatus::BudgetFull(_))
+                || is_original_pinned(Some(panel), digest)
+        });
+        if !bank
+            .original_status
+            .values()
+            .any(|status| matches!(status, OriginalLoadStatus::BudgetFull(_)))
+        {
+            loader.last_budget_full_reserved_bytes = None;
+        }
     }
 
     if let (Some(scene), Some(sid)) = (scene.as_deref(), loader.active_session.clone()) {
@@ -2447,6 +2682,7 @@ mod tests {
                 digest: digest.into(),
                 raw: None,
                 status,
+                _cpu_permit: None,
             })
             .unwrap();
         }
@@ -2474,6 +2710,7 @@ mod tests {
                 digest: format!("extra-{i}"),
                 raw: None,
                 status,
+                _cpu_permit: None,
             })
             .unwrap();
         }
@@ -2518,6 +2755,7 @@ mod tests {
                 digest: digest.into(),
                 raw: None,
                 status,
+                _cpu_permit: None,
             })
             .unwrap();
         }
@@ -2545,6 +2783,7 @@ mod tests {
                 digest: digest.into(),
                 raw: None,
                 status,
+                _cpu_permit: None,
             })
             .unwrap();
         }
@@ -2615,7 +2854,7 @@ mod tests {
                 0,
                 BillboardTextureFormat::Rgba8,
             ),
-            OriginalDecodeOutcome::BudgetFull(_)
+            OriginalDecodeOutcome::BudgetFull { .. }
         ));
     }
 
@@ -2925,6 +3164,7 @@ mod tests {
             digest: "dig-swap".into(),
             raw: None,
             status,
+            _cpu_permit: None,
         })
         .unwrap();
         app.update();
@@ -3007,6 +3247,7 @@ mod tests {
             digest: "same-digest".into(),
             raw: None,
             status: OriginalDecodeOutcome::Error("late".into()),
+            _cpu_permit: None,
         })
         .unwrap();
         app.update();
@@ -3387,5 +3628,323 @@ mod tests {
                 "streamed dynamic-image downscale must match RGBA8 reference bit-for-bit"
             );
         }
+    }
+
+    #[test]
+    fn original_cpu_decode_gate_bounds_concurrent_peak_and_unblocks_on_drop() {
+        let gate = Arc::new(OriginalCpuDecodeGate::new(100));
+        let mut p1 = gate.acquire(40);
+        let p2 = gate.acquire(40);
+        assert_eq!(gate.in_use_bytes(), 80);
+
+        let gate_bg = Arc::clone(&gate);
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let handle = thread::spawn(move || {
+            let _p3 = gate_bg.acquire(60);
+            tx.send(gate_bg.in_use_bytes()).unwrap();
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_millis(25)).is_err(),
+            "third decode exceeding 100-byte ceiling must wait while 80 bytes are in use"
+        );
+        // Downgrading p1 from 40 to 10 leaves 50 in use -> 50 + 60 = 110 > 100, still waits.
+        p1.downgrade(10);
+        assert_eq!(gate.in_use_bytes(), 50);
+        assert!(rx.recv_timeout(Duration::from_millis(20)).is_err());
+
+        // Dropping p1 frees the last 10 bytes (40 in use -> 40 + 60 = 100 <= 100), waking p3.
+        drop(p1);
+        let observed = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("dropping p1 must immediately wake the waiting 60-byte decode");
+        assert!(observed <= 100);
+        handle.join().unwrap();
+        drop(p2);
+        assert_eq!(gate.in_use_bytes(), 0);
+    }
+
+    #[test]
+    fn original_cpu_decode_gate_preserves_fifo_order_for_large_waiter() {
+        let gate = Arc::new(OriginalCpuDecodeGate::new(100));
+        let p1 = gate.acquire(60);
+
+        // Large waiter (70 bytes) queues first; small waiter (20 bytes) queues behind it
+        // and must NOT jump ahead of the large waiter.
+        let (tx_large, rx_large) = crossbeam_channel::bounded(1);
+        let gate_l = Arc::clone(&gate);
+        let h_large = thread::spawn(move || {
+            let _p = gate_l.acquire(70);
+            tx_large.send(()).unwrap();
+        });
+        // Wait until large waiter has entered the FIFO queue.
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while gate.state.lock().unwrap().waiters.is_empty() && std::time::Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(2));
+        }
+
+        let (tx_small, rx_small) = crossbeam_channel::bounded(1);
+        let gate_s = Arc::clone(&gate);
+        let h_small = thread::spawn(move || {
+            let _p = gate_s.acquire(20);
+            tx_small.send(()).unwrap();
+        });
+        assert!(
+            rx_small.recv_timeout(Duration::from_millis(25)).is_err(),
+            "small waiter must respect FIFO behind queued large waiter"
+        );
+        drop(p1);
+        rx_large
+            .recv_timeout(Duration::from_secs(2))
+            .expect("large waiter must run first");
+        rx_small
+            .recv_timeout(Duration::from_secs(2))
+            .expect("small waiter must run after large waiter finishes");
+        h_large.join().unwrap();
+        h_small.join().unwrap();
+        assert_eq!(gate.in_use_bytes(), 0);
+    }
+
+    #[test]
+    fn budget_full_retries_automatically_when_pinned_bytes_drop() {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .init_resource::<Assets<Image>>()
+            .init_resource::<DiscoveryPreviewLoader>()
+            .init_resource::<PreviewTextureBank>()
+            .init_resource::<Panel>()
+            .add_systems(Update, poll_preview_loader);
+
+        let png_big = encoded_png(128, 128);
+        let one_surface_bytes =
+            match decode_original_guarded(&png_big, 4096, BillboardTextureFormat::Rgba8) {
+                OriginalDecodeOutcome::Ready(d) => d.surface.pixels.len(),
+                _ => panic!("expected ready decode"),
+            };
+        {
+            let mut loader = app.world_mut().resource_mut::<DiscoveryPreviewLoader>();
+            loader.active_session = Some("sess-retry".into());
+            loader.original_byte_budget = one_surface_bytes + one_surface_bytes / 2;
+        }
+        {
+            let mut panel = app.world_mut().resource_mut::<Panel>();
+            panel
+                .materialized_tile_digests
+                .insert("old-overscan".into());
+            panel
+                .materialized_tile_digests
+                .insert("visible-tile".into());
+        }
+        let tx = app.world().resource::<DiscoveryPreviewLoader>().tx.clone();
+        let session_gen = app.world().resource::<DiscoveryPreviewLoader>().session_gen;
+        for digest in ["old-overscan", "visible-tile"] {
+            let status = decode_original_guarded(&png_big, 4096, BillboardTextureFormat::Rgba8);
+            tx.send(PreviewReply::Original {
+                session_id: "sess-retry".into(),
+                session_gen,
+                digest: digest.into(),
+                raw: None,
+                status,
+                _cpu_permit: None,
+            })
+            .unwrap();
+        }
+        app.update();
+        assert!(
+            matches!(
+                app.world()
+                    .resource::<PreviewTextureBank>()
+                    .original_status
+                    .get("visible-tile"),
+                Some(OriginalLoadStatus::BudgetFull(_))
+            ),
+            "second pinned tile should hit BudgetFull while old-overscan pins the budget"
+        );
+
+        // User scrolls away from `old-overscan` while `visible-tile` stays pinned:
+        // pinned VRAM drops, so `visible-tile`'s BudgetFull status must clear automatically!
+        app.world_mut()
+            .resource_mut::<Panel>()
+            .materialized_tile_digests
+            .remove("old-overscan");
+        app.update();
+        assert!(
+            !app.world()
+                .resource::<PreviewTextureBank>()
+                .original_status
+                .contains_key("visible-tile"),
+            "pinned visible tile must automatically clear BudgetFull once pinned VRAM drops"
+        );
+    }
+
+    #[test]
+    fn budget_full_retries_when_unpinned_staged_upload_drains_without_same_frame_churn() {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .init_resource::<Assets<Image>>()
+            .init_resource::<DiscoveryPreviewLoader>()
+            .init_resource::<DiscoveryPreviewGpuReadiness>()
+            .init_resource::<PreviewTextureBank>()
+            .init_resource::<Panel>()
+            .add_systems(Update, poll_preview_loader);
+
+        let png_big = encoded_png(128, 128);
+        let one_surface_bytes =
+            match decode_original_guarded(&png_big, 4096, BillboardTextureFormat::Rgba8) {
+                OriginalDecodeOutcome::Ready(d) => d.surface.pixels.len(),
+                _ => panic!("expected ready decode"),
+            };
+        {
+            let mut readiness = app
+                .world_mut()
+                .resource_mut::<DiscoveryPreviewGpuReadiness>();
+            readiness.requires_render_ack = true;
+            let mut loader = app.world_mut().resource_mut::<DiscoveryPreviewLoader>();
+            loader.active_session = Some("sess-staged-retry".into());
+            loader.original_byte_budget = one_surface_bytes;
+        }
+        {
+            let mut panel = app.world_mut().resource_mut::<Panel>();
+            panel
+                .materialized_tile_digests
+                .insert("visible-tile".into());
+        }
+        let tx = app.world().resource::<DiscoveryPreviewLoader>().tx.clone();
+        let session_gen = app.world().resource::<DiscoveryPreviewLoader>().session_gen;
+
+        // First reply is unpinned and enters `staging_originals`, filling the
+        // budget (`pinned = 0`, `staged = one_surface_bytes`); second pinned
+        // reply overflows and hits `BudgetFull` in the same frame — it must NOT
+        // be wiped in the same frame.
+        for digest in ["unpinned-staged", "visible-tile"] {
+            let status = decode_original_guarded(&png_big, 4096, BillboardTextureFormat::Rgba8);
+            tx.send(PreviewReply::Original {
+                session_id: "sess-staged-retry".into(),
+                session_gen,
+                digest: digest.into(),
+                raw: None,
+                status,
+                _cpu_permit: None,
+            })
+            .unwrap();
+        }
+        app.update();
+        assert!(
+            matches!(
+                app.world()
+                    .resource::<PreviewTextureBank>()
+                    .original_status
+                    .get("visible-tile"),
+                Some(OriginalLoadStatus::BudgetFull(_))
+            ),
+            "visible-tile must remain BudgetFull while unpinned upload is still staged"
+        );
+
+        // Once the render world acknowledges the unpinned staged upload,
+        // `staged_original_bytes()` drops to 0 while `pinned_original_bytes` is
+        // still 0, so `reserved_original_bytes()` drops and `BudgetFull` clears!
+        let staged_id = app
+            .world()
+            .resource::<DiscoveryPreviewLoader>()
+            .staging_originals[0]
+            .handle
+            .id();
+        {
+            let mut readiness = app
+                .world_mut()
+                .resource_mut::<DiscoveryPreviewGpuReadiness>();
+            readiness.pending.remove(&staged_id);
+            readiness.ready.insert(staged_id);
+        }
+        app.update();
+        assert!(
+            !app.world()
+                .resource::<PreviewTextureBank>()
+                .original_status
+                .contains_key("visible-tile"),
+            "draining an unpinned staged upload must clear BudgetFull so visible-tile retries"
+        );
+    }
+
+    #[test]
+    fn in_flight_budget_full_reply_does_not_latch_after_reserved_bytes_drop() {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .init_resource::<Assets<Image>>()
+            .init_resource::<DiscoveryPreviewLoader>()
+            .init_resource::<PreviewTextureBank>()
+            .init_resource::<Panel>()
+            .add_systems(Update, poll_preview_loader);
+
+        {
+            let mut loader = app.world_mut().resource_mut::<DiscoveryPreviewLoader>();
+            loader.active_session = Some("sess-inflight".into());
+            loader.active_original_workers = 1;
+            loader.in_flight_originals.insert("visible-tile".into());
+        }
+        {
+            let mut panel = app.world_mut().resource_mut::<Panel>();
+            panel
+                .materialized_tile_digests
+                .insert("visible-tile".into());
+            app.world_mut()
+                .resource_mut::<PreviewTextureBank>()
+                .original_status
+                .insert("visible-tile".into(), OriginalLoadStatus::Loading);
+        }
+
+        // Worker rejected at spawn when 900 MiB were reserved, but by reply
+        // time reserved bytes dropped to 0: must clear `Loading` for immediate
+        // retry instead of latching `BudgetFull` at watermark 0.
+        let tx = app.world().resource::<DiscoveryPreviewLoader>().tx.clone();
+        let session_gen = app.world().resource::<DiscoveryPreviewLoader>().session_gen;
+        tx.send(PreviewReply::Original {
+            session_id: "sess-inflight".into(),
+            session_gen,
+            digest: "visible-tile".into(),
+            raw: None,
+            status: OriginalDecodeOutcome::BudgetFull {
+                message: "full".into(),
+                spawn_reserved_bytes: 900 << 20,
+            },
+            _cpu_permit: None,
+        })
+        .unwrap();
+        app.update();
+
+        assert!(
+            !app.world()
+                .resource::<PreviewTextureBank>()
+                .original_status
+                .contains_key("visible-tile"),
+            "stale in-flight BudgetFull must clear Loading rather than latch when space is already free"
+        );
+        assert!(
+            app.world()
+                .resource::<DiscoveryPreviewLoader>()
+                .last_budget_full_reserved_bytes
+                .is_none(),
+            "stale in-flight BudgetFull must not latch a 0-byte watermark"
+        );
+    }
+
+    #[test]
+    fn allowed_concurrent_original_workers_tapers_near_budget_ceiling() {
+        assert_eq!(
+            DiscoveryPreviewLoader::allowed_concurrent_original_workers(0),
+            0
+        );
+        assert_eq!(
+            DiscoveryPreviewLoader::allowed_concurrent_original_workers(32 << 20),
+            1
+        );
+        assert_eq!(
+            DiscoveryPreviewLoader::allowed_concurrent_original_workers(128 << 20),
+            2
+        );
+        assert_eq!(
+            DiscoveryPreviewLoader::allowed_concurrent_original_workers(512 << 20),
+            MAX_CONCURRENT_ORIGINALS
+        );
     }
 }

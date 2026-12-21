@@ -5088,7 +5088,7 @@ mod discover_layout_tests {
                 matches!(
                     panel.world_commands.front(),
                     Some(DiscoverWorldCommand::SpawnBillboard { digest, bucket, tile_rect })
-                        if digest == "dig-000" && *bucket == 1024 && tile_rect.width() > 1.0
+                        if digest == "dig-000" && *bucket == spatial_api::MAX_THUMBNAIL_SIDE && tile_rect.width() > 1.0
                 ),
                 "pop-out button queues SpawnBillboard in front of the player: {:?}",
                 panel.world_commands
@@ -5991,66 +5991,26 @@ mod discover_layout_tests {
     }
 
     #[test]
-    fn zoomed_in_world_review_upgrades_visible_tile_only_and_clears_pins_on_close() {
-        let mut app = rv_review(UVec2::new(1600, 900), 8);
+    fn review_scroll_window_loads_static_originals_directly_and_falls_back_for_videos_and_oversized(
+    ) {
+        let mut app = rv_review(UVec2::new(1600, 900), 6);
         set_discover_in_world(&mut app, true);
         {
             let mut panel = app.world_mut().resource_mut::<Panel>();
-            for item in &mut panel.review.items {
-                item.width = 2400;
-                item.height = 2400;
-            }
+            // Mark item 5 as a video so we verify static images request originals
+            // while videos request max-resolution posters.
+            panel.review.items[5].media_type = "video".into();
             panel.drain_actions();
         }
-        {
-            let mut in_world = app.world_mut().resource_mut::<crate::DiscoverInWorld>();
-            in_world.size = UVec2::new(1600, 900);
-            in_world.base_scale_factor = 2.0;
-            in_world.scale_factor = 6.0;
-            in_world.visible_rect = None;
-        }
-        settle(&mut app);
-
-        // Locate the logical rect of tile 0 (slot (0, 0)) so we can narrow
-        // `visible_rect` to cover ONLY tile 0.
-        let tile0_rect = {
-            let mut q = app.world_mut().query::<(
-                &crate::discovery_panel::review::ReviewTileThumbBox,
-                &ComputedNode,
-                &UiGlobalTransform,
-            )>();
-            q.iter(app.world())
-                .find(|(tb, ..)| tb.0 == 0 && tb.1 == 0)
-                .map(|(_, computed, tf)| {
-                    let inv = computed.inverse_scale_factor();
-                    Rect::from_center_size(tf.translation * inv, computed.size() * inv)
-                })
-                .expect("slot (0, 0) thumb box")
-        };
-        assert!(tile0_rect.width() > 20.0);
-
-        app.world_mut().resource_mut::<Panel>().drain_actions();
-        app.world_mut()
-            .resource_mut::<crate::DiscoverInWorld>()
-            .visible_rect = Some(Rect::from_center_size(
-            tile0_rect.center(),
-            Vec2::splat(20.0),
-        ));
         settle(&mut app);
 
         let actions = app.world_mut().resource_mut::<Panel>().drain_actions();
-        let mut requested_buckets: std::collections::HashMap<String, u32> =
-            std::collections::HashMap::new();
+        let mut requested_thumbs: Vec<(String, u32)> = Vec::new();
         let mut requested_originals: Vec<String> = Vec::new();
         for act in actions {
             match act {
                 crate::DiscoveryUiAction::RequestThumbnails { requests } => {
-                    for (digest, bucket) in requests {
-                        requested_buckets
-                            .entry(digest)
-                            .and_modify(|b| *b = (*b).max(bucket))
-                            .or_insert(bucket);
-                    }
+                    requested_thumbs.extend(requests);
                 }
                 crate::DiscoveryUiAction::RequestOriginal { digest } => {
                     requested_originals.push(digest);
@@ -6058,37 +6018,61 @@ mod discover_layout_tests {
                 _ => {}
             }
         }
-        assert_eq!(
-            requested_buckets.get("dig-000").copied(),
-            Some(2048),
-            "visible zoomed tile must request 2048 bucket"
-        );
-        assert_eq!(
-            requested_buckets.get("dig-001").copied(),
-            Some(1024),
-            "off-screen tile outside visible_rect must remain at base 1024 bucket"
-        );
         assert!(
             requested_originals.contains(&"dig-000".to_owned()),
-            "zoomed >2048 px visible tile must request native original"
+            "materialized static image tile must request its full original directly"
         );
         assert!(
-            !requested_originals.contains(&"dig-001".to_owned()),
-            "off-screen tile must not request native original"
+            !requested_thumbs.iter().any(|(d, _)| d == "dig-000"),
+            "static image tiles must not request host-downscaled Lanczos thumbnails"
         );
-        let pinned = app.world().resource::<Panel>().zoomed_tile_digests.clone();
+        assert!(
+            requested_thumbs
+                .iter()
+                .any(|(d, side)| d == "dig-005" && *side == spatial_api::MAX_THUMBNAIL_SIDE),
+            "video tiles must request max-resolution poster thumbnails"
+        );
+        assert!(
+            !requested_originals.contains(&"dig-005".to_owned()),
+            "video tiles must not request raw video bytes via RequestOriginal"
+        );
+        let pinned = app
+            .world()
+            .resource::<Panel>()
+            .materialized_tile_digests
+            .clone();
         assert!(pinned.contains("dig-000"));
-        assert!(!pinned.contains("dig-001"));
+        assert!(!pinned.contains("dig-005"));
 
-        // Closing Discover clears zoomed-tile original pins.
+        // If an oversized static original reports TooLarge, the tile falls back to a thumbnail.
+        app.world_mut()
+            .resource_mut::<crate::PreviewTextureBank>()
+            .original_status
+            .insert(
+                "dig-001".into(),
+                crate::OriginalLoadStatus::TooLarge("Too large".into()),
+            );
+        app.world_mut().resource_mut::<Panel>().drain_actions();
+        settle(&mut app);
+        let fallback_actions = app.world_mut().resource_mut::<Panel>().drain_actions();
+        assert!(
+            fallback_actions.iter().any(|act| matches!(
+                act,
+                crate::DiscoveryUiAction::RequestThumbnails { requests }
+                    if requests.iter().any(|(d, side)| d == "dig-001" && *side == spatial_api::MAX_THUMBNAIL_SIDE)
+            )),
+            "TooLarge original must fall back to max-resolution thumbnail"
+        );
+
+        // Closing Discover releases materialized-tile original pins.
         app.world_mut().resource_mut::<PauseMenuState>().resume();
         settle(&mut app);
         assert!(
             app.world()
                 .resource::<Panel>()
-                .zoomed_tile_digests
+                .materialized_tile_digests
                 .is_empty(),
-            "closing Discover must release zoomed-tile original pins"
+            "closing Discover must release materialized-tile original pins"
         );
     }
 }

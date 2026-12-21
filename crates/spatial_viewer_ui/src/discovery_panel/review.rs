@@ -9,9 +9,7 @@ use bevy::ui::{RelativeCursorPosition, UiGlobalTransform};
 use bevy::window::PrimaryWindow;
 use spatial_api::{ControlOption, ReviewItem, ReviewOrder, DEFAULT_COMMIT_GRACE_MS};
 
-use super::math::{
-    format_tile_dims, format_tile_match, review_summary, thumbnail_bucket, ReviewSummary,
-};
+use super::math::{format_tile_dims, format_tile_match, review_summary, ReviewSummary};
 use super::state::{
     destination_leaf, DiscoverInWorld, DiscoverTileCommand, DiscoverUiPointer,
     DiscoverWorldCommand, DiscoveryUiAction, DiscoveryWorkspace, Panel, PreviewTextureBank,
@@ -2016,12 +2014,10 @@ pub(crate) fn sync_empty_view(
 pub(crate) fn sync_tiles_a(
     mut panel: ResMut<Panel>,
     pause: Res<PauseMenuState>,
-    in_world: Option<Res<DiscoverInWorld>>,
     theme: Res<HudTheme>,
     tex_bank: Res<PreviewTextureBank>,
     images: Option<Res<Assets<Image>>>,
     pool_meta: Res<ReviewGridPoolMeta>,
-    windows: Query<&Window, With<PrimaryWindow>>,
     preview_btn_q: Query<(&ReviewTilePreviewButton, &Interaction)>,
     open_btn_q: Query<(&ReviewTileOpenButton, &Interaction)>,
     mut tile_a: ParamSet<(
@@ -2044,17 +2040,12 @@ pub(crate) fn sync_tiles_a(
         Query<(&ReviewTileSelectCheck, &mut Node, &mut ImageNode)>,
         Query<(&ReviewTileActionsRow, &mut Node)>,
         Query<(&ReviewTilePill, &mut Node)>,
-        Query<(
-            &ReviewTileThumbBox,
-            &ComputedNode,
-            &UiGlobalTransform,
-            &mut BackgroundColor,
-        )>,
+        Query<(&ReviewTileThumbBox, &ComputedNode, &mut BackgroundColor)>,
     )>,
 ) {
     if !pause.discovering() || panel.workspace != DiscoveryWorkspace::Review {
-        if !panel.zoomed_tile_digests.is_empty() {
-            panel.zoomed_tile_digests.clear();
+        if !panel.materialized_tile_digests.is_empty() {
+            panel.materialized_tile_digests.clear();
         }
         return;
     }
@@ -2068,22 +2059,8 @@ pub(crate) fn sync_tiles_a(
     let cell_width = pool_meta.cell_width.max(120.0);
     let pool_rows = pool_meta.pool_rows.max(1);
     let cols = pool_meta.columns.max(1);
-    let in_world_active = crate::discover_in_world_active(in_world.as_deref(), &pause);
-    let scale_factor = crate::interface_scale_factor(&windows, in_world.as_deref(), &pause);
-    let base_scale = if in_world_active {
-        in_world
-            .as_deref()
-            .map_or(scale_factor, DiscoverInWorld::effective_base_scale_factor)
-    } else {
-        scale_factor
-    };
-    let visible_crop = if in_world_active {
-        in_world.as_deref().and_then(|world| world.visible_rect)
-    } else {
-        None
-    };
-    let base_bucket = thumbnail_bucket(cell_width, base_scale);
-    let zoomed_bucket = thumbnail_bucket(cell_width, scale_factor);
+    let fallback_bucket = spatial_api::MAX_THUMBNAIL_SIDE;
+    let mid_row = vwin.row_range.start + vwin.row_range.len() / 2;
 
     let item_for_slot = |slot_r: usize, slot_c: usize| -> Option<&ReviewItem> {
         if show_empty || show_skeletons {
@@ -2121,29 +2098,14 @@ pub(crate) fn sync_tiles_a(
     let check_ink = ui_color(theme.ink.inverse);
 
     let mut thumb_box_sizes = std::collections::HashMap::<(usize, usize), Vec2>::new();
-    let mut slot_in_visible_crop = std::collections::HashMap::<(usize, usize), bool>::new();
-    let mut slot_crop_dist_sq = std::collections::HashMap::<(usize, usize), f32>::new();
-    for (tb, computed, global_tf, mut bg) in &mut tile_a.p7() {
+    for (tb, computed, mut bg) in &mut tile_a.p7() {
         let inv = computed.inverse_scale_factor();
         let s = computed.size() * inv;
         let inner = Vec2::new((s.x - 12.0).max(0.0), (s.y - 12.0).max(0.0));
         thumb_box_sizes.insert((tb.0, tb.1), inner);
-        let (in_crop, dist_sq) = match visible_crop {
-            Some(vis) if s.x > 1.0 && s.y > 1.0 => {
-                let rect = Rect::from_center_size(global_tf.translation * inv, s);
-                (
-                    !rect.intersect(vis).is_empty(),
-                    (rect.center() - vis.center()).length_squared(),
-                )
-            }
-            _ => (true, 0.0),
-        };
-        slot_in_visible_crop.insert((tb.0, tb.1), in_crop);
-        slot_crop_dist_sq.insert((tb.0, tb.1), dist_sq);
-        let slot_bucket = if in_crop { zoomed_bucket } else { base_bucket };
         let has_ready_thumb = item_for_slot(tb.0, tb.1).is_some_and(|item| {
             tex_bank
-                .best_thumbnail_for(&item.digest, slot_bucket)
+                .best_thumbnail_for(&item.digest, fallback_bucket)
                 .0
                 .is_some()
         });
@@ -2166,8 +2128,9 @@ pub(crate) fn sync_tiles_a(
     };
 
     let mut needed_thumbs: Vec<(String, u32)> = Vec::new();
-    let mut zoomed_candidates: Vec<(f32, usize, usize, String)> = Vec::new();
-    const MAX_ZOOMED_TILE_ORIGINALS: usize = 6;
+    let mut materialized_originals: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
+    let mut original_candidates: Vec<(usize, usize, usize, String)> = Vec::new();
     let mut slot_hovered: Vec<(usize, usize, bool, bool)> = Vec::new();
     // Keep the focused digest for return to the grid. Its tooltip is drawn
     // above the whole window, so covered tiles must relinquish UI focus.
@@ -2182,14 +2145,9 @@ pub(crate) fn sync_tiles_a(
             *border = BorderColor::all(subtle_border);
             tip.0.clear();
         } else if let Some(item) = item_for_slot(slot.row, slot.col) {
-            let in_crop = slot_in_visible_crop
-                .get(&(slot.row, slot.col))
-                .copied()
-                .unwrap_or(true);
-            let slot_bucket = if in_crop { zoomed_bucket } else { base_bucket };
             node.display = Display::Flex;
             slot.digest = item.digest.clone();
-            slot.bucket = slot_bucket;
+            slot.bucket = fallback_bucket;
             let selected = panel.review.selected.contains(&item.digest);
             let focused =
                 grid_active && panel.review.focused_digest.as_deref() == Some(item.digest.as_str());
@@ -2234,33 +2192,51 @@ pub(crate) fn sync_tiles_a(
 
     for (thumb, mut img, mut node) in &mut tile_a.p2() {
         if let Some(item) = item_for_slot(thumb.0, thumb.1) {
-            let in_crop = slot_in_visible_crop
-                .get(&(thumb.0, thumb.1))
-                .copied()
-                .unwrap_or(true);
-            let slot_bucket = if in_crop { zoomed_bucket } else { base_bucket };
-            let key = (item.digest.clone(), slot_bucket);
-            let (ready_handle, needs_upgrade) =
-                tex_bank.best_thumbnail_for(&item.digest, slot_bucket);
-            if needs_upgrade && !tex_bank.failed_thumbnails.contains(&key) {
-                needed_thumbs.push(key);
-            }
-            // When zoomed close to a >2048 px static image tile in 3D Discover,
-            // automatically upgrade the visible tiles closest to the crop
-            // center to their full native originals (pinned while in view,
-            // LRU-evictable once away).
-            let tile_phys_px = cell_width * scale_factor;
-            if in_world_active
-                && in_crop
-                && tile_phys_px > 1024.0
-                && !spatial_api::review_item_is_video(item)
-                && item.width.max(item.height) > spatial_api::MAX_THUMBNAIL_SIDE
-            {
-                let dist_sq = slot_crop_dist_sq
-                    .get(&(thumb.0, thumb.1))
-                    .copied()
-                    .unwrap_or(f32::INFINITY);
-                zoomed_candidates.push((dist_sq, thumb.0, thumb.1, item.digest.clone()));
+            let is_video = spatial_api::review_item_is_video(item);
+            let (ready_handle, needs_fallback_thumb) =
+                tex_bank.best_thumbnail_for(&item.digest, fallback_bucket);
+            if is_video {
+                let key = (item.digest.clone(), fallback_bucket);
+                if needs_fallback_thumb && !tex_bank.failed_thumbnails.contains(&key) {
+                    needed_thumbs.push(key);
+                }
+            } else {
+                // Static images in the materialized scroll area + overscan
+                // buffer load directly at full original resolution (no
+                // host-side Lanczos thumbnail downscaling), so popping a tile
+                // out shares the exact same already-loaded texture handle.
+                materialized_originals.insert(item.digest.clone());
+                match tex_bank.original_status.get(&item.digest) {
+                    None if !tex_bank.originals.contains_key(&item.digest) => {
+                        let actual_row = pool_item_for_slot(
+                            vwin,
+                            cols,
+                            pool_rows,
+                            thumb.0,
+                            thumb.1,
+                            visible.len(),
+                        )
+                        .map_or(mid_row, |vis_idx| vis_idx / cols);
+                        original_candidates.push((
+                            actual_row.abs_diff(mid_row),
+                            actual_row,
+                            thumb.1,
+                            item.digest.clone(),
+                        ));
+                    }
+                    Some(
+                        super::OriginalLoadStatus::TooLarge(_)
+                        | super::OriginalLoadStatus::BudgetFull(_)
+                        | super::OriginalLoadStatus::Unavailable(_)
+                        | super::OriginalLoadStatus::Failed(_),
+                    ) => {
+                        let key = (item.digest.clone(), fallback_bucket);
+                        if needs_fallback_thumb && !tex_bank.failed_thumbnails.contains(&key) {
+                            needed_thumbs.push(key);
+                        }
+                    }
+                    _ => {}
+                }
             }
             if let Some(handle) = ready_handle {
                 if img.image != handle {
@@ -2342,29 +2318,22 @@ pub(crate) fn sync_tiles_a(
         node.display = display_if(show);
     }
 
-    zoomed_candidates.sort_by(|a, b| {
-        a.0.total_cmp(&b.0)
+    original_candidates.sort_by(|a, b| {
+        a.0.cmp(&b.0)
             .then_with(|| a.1.cmp(&b.1))
             .then_with(|| a.2.cmp(&b.2))
             .then_with(|| a.3.cmp(&b.3))
     });
-    let mut zoomed_originals: std::collections::BTreeSet<String> =
-        std::collections::BTreeSet::new();
+    let mut queued = std::collections::HashSet::new();
     let mut request_originals: Vec<String> = Vec::new();
-    for (_, _, _, digest) in zoomed_candidates {
-        if zoomed_originals.len() >= MAX_ZOOMED_TILE_ORIGINALS {
-            break;
-        }
-        if zoomed_originals.insert(digest.clone())
-            && !tex_bank.originals.contains_key(&digest)
-            && !tex_bank.original_status.contains_key(&digest)
-        {
+    for (_, _, _, digest) in original_candidates {
+        if queued.insert(digest.clone()) {
             request_originals.push(digest);
         }
     }
 
-    if panel.zoomed_tile_digests != zoomed_originals {
-        panel.zoomed_tile_digests = zoomed_originals;
+    if panel.materialized_tile_digests != materialized_originals {
+        panel.materialized_tile_digests = materialized_originals;
     }
     for digest in request_originals {
         panel.push_action(DiscoveryUiAction::RequestOriginal { digest });

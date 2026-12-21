@@ -1987,7 +1987,6 @@ mod tests {
             .insert_resource(spatial_viewer_ui::DiscoverInWorld {
                 enabled: true,
                 size: UVec2::new(1600, 900),
-                base_scale_factor: 2.0,
                 scale_factor: 8.0,
                 ..default()
             });

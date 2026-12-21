@@ -1839,6 +1839,7 @@ fn setup_scene(
             Msaa::Off,
             camera_transform,
             fly_camera,
+            discover_surface_mips::DiscoverSceneCamera,
             spatial_viewer_ui::HudViewCamera,
         ))
         .id();
