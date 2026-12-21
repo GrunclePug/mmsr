@@ -1,0 +1,17 @@
+{
+  "$schema": "https://t3.codes/schema/t3.json",
+  "scripts": [
+    {
+      "name": "Viewer: Host (Recast)",
+      "command": "cd -- \"${T3CODE_PROJECT_ROOT:-$PWD}\" && python3 scripts/launch_viewer.py host --recast --follow main --poll-remote origin",
+      "icon": "play",
+      "runOnWorktreeCreate": false
+    },
+    {
+      "name": "Viewer: Host (Release)",
+      "command": "if [ \"$(uname -s)\" = Darwin ]; then cargo build --locked --release --no-default-features -p spatial_viewer -p spatial_host -p 'spatial-plugin-*' && python3 scripts/launch_viewer.py host --no-build; else python3 scripts/launch_viewer.py host; fi",
+      "icon": "play",
+      "runOnWorktreeCreate": false
+    }
+  ]
+}
