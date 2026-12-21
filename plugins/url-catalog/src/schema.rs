@@ -331,6 +331,59 @@ pub fn config_panel(settings: &ControlValues) -> ControlPanel {
 
 /// Emits the Schema v2 source entry form schema for `source.schema`.
 pub fn source_schema(plugin_id: &str, alias: &str) -> SourceSchema {
+    let mut schema = web_source_schema(plugin_id, alias);
+    schema.description = concat!(
+        "Enter a web page or gallery (* marks the page number). ",
+        "Animal demo searches DuckDuckGo Images for up to 1,000 photos when you load it. ",
+        "A browser window may open for verification."
+    )
+    .into();
+    let web = VisibleWhen::NotEquals {
+        field: "catalog".into(),
+        value: UrlCatalog::ANIMAL_DEMO.into(),
+    };
+    for widget in &schema.widgets {
+        let rule = match schema.visible_when.remove(widget.id()) {
+            Some(rule) => VisibleWhen::All {
+                predicates: vec![web.clone(), rule],
+            },
+            None => web.clone(),
+        };
+        schema.visible_when.insert(widget.id().into(), rule);
+    }
+    schema.widgets.insert(
+        0,
+        ControlWidget::Segmented {
+            id: "catalog".into(),
+            label: "Catalog".into(),
+            detail: None,
+            value: "web".into(),
+            options: vec![
+                ControlOption {
+                    value: "web".into(),
+                    label: "Web page".into(),
+                    detail: None,
+                },
+                ControlOption {
+                    value: UrlCatalog::ANIMAL_DEMO.into(),
+                    label: "Animal demo".into(),
+                    detail: Some(
+                        "Load up to 35 photos per animal from DuckDuckGo Images. The demo caches up to 1,000 images at 512 pixels or smaller.".into(),
+                    ),
+                },
+            ],
+            disabled: false,
+            submits: false,
+            accent: Default::default(),
+            submit_action: None,
+            persist: Default::default(),
+        },
+    );
+    schema
+}
+
+/// Web fields shared with Discover, which has no demo catalog.
+pub fn web_source_schema(plugin_id: &str, alias: &str) -> SourceSchema {
     let mut cookie_options = vec![ControlOption {
         value: "default".to_owned(),
         label: "Plugin default".to_owned(),
@@ -572,6 +625,17 @@ pub struct ParsedCatalogEntry {
 
 /// Validates and normalizes a dynamic source configuration (`source.validate`).
 pub fn validate_source_config(config: &ControlValues) -> SourceValidateResult {
+    if UrlCatalog::is_animal_demo(config) {
+        // Keep the preset independent of the URL draft, credentials and paging limits.
+        return SourceValidateResult {
+            valid: true,
+            normalized: Some(ControlValues::from([(
+                "catalog".into(),
+                ControlValue::Text(UrlCatalog::ANIMAL_DEMO.into()),
+            )])),
+            error: None,
+        };
+    }
     match normalize_and_parse(config, None) {
         Ok((normalized, _)) => SourceValidateResult {
             valid: true,
@@ -887,7 +951,7 @@ mod legacy_tests {
                     })
                     .map(|widget| widget.id())
                     .collect();
-                assert_eq!(displayed.len(), 10);
+                assert_eq!(displayed.len(), 11);
                 assert!(
                     displayed.contains(&"scroll_for_more")
                         && displayed.contains(&"cookies_from_browser")

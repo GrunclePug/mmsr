@@ -110,7 +110,7 @@ fn direct_extension(kind: DirectKind, content_type: &str, url: &Url) -> Option<&
 
 /// Runs `work` on every item, `workers` at a time, and returns the results
 /// in the order of `items`.
-pub(crate) fn parallel_map<T: Sync, R: Send>(
+pub fn parallel_map<T: Sync, R: Send>(
     items: &[T],
     workers: usize,
     work: impl Fn(&T) -> R + Sync,

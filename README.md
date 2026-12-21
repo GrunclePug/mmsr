@@ -184,8 +184,9 @@ For a sample catalog, choose **Catalog → Sources → Web URL → Animal demo**
 then **Add source** and **Load selected sources**. Only an explicit load
 starts or resumes the download. The demo searches DuckDuckGo Images for
 35 different animals, with up to 35 results each and a target of 1,000
-distinct photos. It saves JPEGs up to 512 pixels on the long edge and
-reuses them on later loads. If DuckDuckGo asks for verification, complete
+distinct photos. It keeps small images unchanged and resizes larger ones
+to 512 pixels on the long edge, saving them as lossless PNGs. Later loads
+reuse the cached images. If DuckDuckGo asks for verification, complete
 it in the temporary Chrome or Edge window. The demo uses a fresh profile.
 
 To import a web page, choose **Catalog → Sources → Web URL → Web page**.

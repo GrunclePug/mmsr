@@ -23,6 +23,7 @@ const LEGACY_URL_CATALOGS_FILE_NAME: &str = "last_url_catalogs.json";
 pub(crate) enum SourceReference {
     Local(String),
     Url(String),
+    AnimalDemo,
 }
 
 impl SourceReference {
@@ -31,6 +32,7 @@ impl SourceReference {
         match self {
             Self::Local(path) => format!("folder {path}"),
             Self::Url(url) => format!("address {url}"),
+            Self::AnimalDemo => "DuckDuckGo animal demo (up to 1,000 images)".to_owned(),
         }
     }
 }
@@ -98,8 +100,15 @@ fn looks_like_web_address(text: &str) -> bool {
     lowered.starts_with("http://") || lowered.starts_with("https://")
 }
 
-/// Every folder and address `entry` reads from.
+pub(crate) fn is_animal_demo(entry: &SourceEntry) -> bool {
+    entry.plugin_id == UrlCatalog::SOURCE_PLUGIN_ID && UrlCatalog::is_animal_demo(&entry.config)
+}
+
+/// Every folder and address `entry` reads from, including implicit demo searches.
 pub(crate) fn entry_references(entry: &SourceEntry) -> Vec<SourceReference> {
+    if is_animal_demo(entry) {
+        return vec![SourceReference::AnimalDemo];
+    }
     let mut found = Vec::new();
     for (key, value) in &entry.config {
         let ControlValue::Text(text) = value else {
@@ -404,6 +413,32 @@ mod tests {
             ..UrlCatalog::new("https://example.com")
         };
         assert_eq!(url_catalog_of(&url_catalog_entry(&best)), Some(best));
+    }
+
+    #[test]
+    fn animal_demo_requires_selection_even_when_saved_with_other_sources() {
+        let demo = SourceEntry {
+            plugin_id: UrlCatalog::SOURCE_PLUGIN_ID.into(),
+            entry_id: "demo".into(),
+            config: ControlValues::from([(
+                "catalog".into(),
+                ControlValue::Text(UrlCatalog::ANIMAL_DEMO.into()),
+            )]),
+        };
+        assert_eq!(entry_references(&demo), [SourceReference::AnimalDemo]);
+        assert!(crate::startup_sources(None, || vec![demo.clone()])
+            .unwrap()
+            .is_empty());
+
+        let folder = local_root_entry("/photos");
+        let web = url_catalog_entry(&UrlCatalog::new("https://example.com/animals"));
+        let saved = vec![folder.clone(), demo, web.clone()];
+        let scratch = Scratch::new();
+        save_sources_to(&scratch.0, &saved).unwrap();
+        let restored = crate::startup_sources(None, || load_sources_from(&scratch.0)).unwrap();
+        assert_eq!(restored.len(), 2);
+        assert_eq!(restored[0].config, folder.config);
+        assert_eq!(restored[1].config, web.config);
     }
 
     #[test]

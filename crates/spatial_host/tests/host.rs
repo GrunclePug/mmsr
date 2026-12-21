@@ -3351,8 +3351,6 @@ return spatial.enricher {
 // Compile the real provider in test mode so the local HTTP fixture is the
 // only exception to its public-address policy.
 #[cfg(unix)]
-use spatial_plugin_url_catalog::source_schema;
-#[cfg(unix)]
 #[path = "../../../plugins/url-catalog/src/crawler.rs"]
 mod fixture_crawler;
 #[cfg(unix)]

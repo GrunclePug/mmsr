@@ -602,7 +602,11 @@ fn startup_sources(
                 serde_json::from_str(roots).context("Invalid performance catalog roots")?;
             Ok(roots.into_iter().map(local_folder_entry).collect())
         }
-        None => Ok(saved_sources()),
+        // Never start or resume demo downloads just because the viewer reopened.
+        None => Ok(saved_sources()
+            .into_iter()
+            .filter(|entry| !sources_store::is_animal_demo(entry))
+            .collect()),
     }
 }
 

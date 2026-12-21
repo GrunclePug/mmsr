@@ -25,7 +25,7 @@ use std::{
 #[path = "crawler/pages.rs"]
 mod pages;
 #[path = "crawler/transport.rs"]
-mod transport;
+pub(crate) mod transport;
 use pages::{Cursor, Page, KEPT_PAGES};
 use transport::{abandonable, check_url, deadline, download, download_until, resolve, PARSERS};
 #[cfg(any(target_os = "linux", test))]
@@ -103,7 +103,7 @@ impl Crawler {
 }
 
 fn schema(id: &str, alias: &str) -> SourceSchema {
-    let mut schema = crate::source_schema(id, alias);
+    let mut schema = spatial_plugin_url_catalog::schema::web_source_schema(id, alias);
     schema.description =
         "Crawl public pages anonymously using gallery-dl, yt-dlp, direct HTML, or a custom command. Use {query} for search terms and * for page numbers. Without *, direct HTML follows \"next page\" links.".into();
     schema.uses_browser_cookies = false;

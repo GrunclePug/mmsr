@@ -21,6 +21,12 @@ pub struct SourceEntry {
 
 impl crate::UrlCatalog {
     pub const SOURCE_PLUGIN_ID: &str = "builtin:url-catalog";
+    /// Explicit opt-in to the image search demo. Missing `catalog` means a web page.
+    pub const ANIMAL_DEMO: &str = "animals";
+
+    pub fn is_animal_demo(config: &ControlValues) -> bool {
+        matches!(config.get("catalog"), Some(ControlValue::Text(kind)) if kind == Self::ANIMAL_DEMO)
+    }
 
     pub fn to_source_entry(&self) -> SourceEntry {
         let number = |n| ControlValue::Number(f64::from(n));
@@ -76,7 +82,7 @@ impl crate::UrlCatalog {
     }
 
     pub fn from_source_entry(entry: &SourceEntry) -> Option<Self> {
-        if entry.plugin_id != Self::SOURCE_PLUGIN_ID {
+        if entry.plugin_id != Self::SOURCE_PLUGIN_ID || Self::is_animal_demo(&entry.config) {
             return None;
         }
         let text = |key: &str| entry.config.get(key).map(ControlValue::as_text);

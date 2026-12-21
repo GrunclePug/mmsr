@@ -19,11 +19,12 @@
 
 mod cookies;
 mod download;
+pub use download::parallel_map;
 mod gallery_dl;
 pub use html::{gallery_page, GalleryPage};
 mod html;
 mod page_source;
-pub use page_source::USER_AGENT;
+pub use page_source::{open_browser, USER_AGENT};
 mod saved;
 mod yt_dlp;
 
@@ -42,7 +43,7 @@ pub use spatial_api::{MediaInput, MediaStream, UrlCatalog};
 
 use cookies::BrowserCookies;
 use download::{
-    is_image_file, parallel_map, DirectKind, FileOutcome, FileStore, DIRECT_VIDEO_EXTENSIONS,
+    is_image_file, DirectKind, FileOutcome, FileStore, DIRECT_VIDEO_EXTENSIONS,
     VIDEO_DOWNLOAD_WORKERS,
 };
 use gallery_dl::{GalleryDl, DEFAULT_IMAGE_LIMIT};

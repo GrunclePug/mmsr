@@ -114,24 +114,26 @@ pub(crate) struct ScrollingBrowser {
     browser: Option<Browser>,
 }
 
+/// Open a temporary Chrome or Edge profile. Use a visible window when the
+/// site needs the person loading the catalog to complete verification.
+pub fn open_browser(headless: bool) -> Result<Browser, String> {
+    let options = LaunchOptions::default_builder()
+        .headless(headless)
+        // headless_chrome defaults to accepting any certificate.
+        .ignore_certificate_errors(false)
+        .path(Some(browser_executable()?))
+        .window_size(Some(if headless { (1600, 2000) } else { (1080, 780) }))
+        .idle_browser_timeout(BROWSER_IDLE_TIMEOUT)
+        .args(vec![OsStr::new("--mute-audio")])
+        .build()
+        .map_err(|error| format!("Could not configure the browser: {error}"))?;
+    Browser::new(options).map_err(|error| format!("Could not start the browser: {error}"))
+}
+
 impl ScrollingBrowser {
     fn browser(&mut self) -> Result<&Browser, String> {
         if self.browser.is_none() {
-            let options = LaunchOptions::default_builder()
-                .headless(true)
-                // headless_chrome defaults to accepting any certificate; the
-                // browser carries the user's sign-in cookies, so a forged one
-                // must fail the page instead.
-                .ignore_certificate_errors(false)
-                .path(Some(browser_executable()?))
-                .window_size(Some((1600, 2000)))
-                .idle_browser_timeout(BROWSER_IDLE_TIMEOUT)
-                .args(vec![OsStr::new("--mute-audio")])
-                .build()
-                .map_err(|error| format!("Could not configure the headless browser: {error}"))?;
-            let browser = Browser::new(options)
-                .map_err(|error| format!("Could not start the headless browser: {error}"))?;
-            self.browser = Some(browser);
+            self.browser = Some(open_browser(true)?);
         }
         Ok(self.browser.as_ref().expect("browser started above"))
     }
@@ -243,8 +245,7 @@ fn browser_executable() -> Result<PathBuf, String> {
         .map(PathBuf::from)
         .find(|path| path.exists())
         .ok_or_else(|| {
-            "Scrolling pages needs Chrome or Edge installed (or the CHROME variable naming one)."
-                .to_owned()
+            "Install Chrome or Edge, or set CHROME to the browser executable.".to_owned()
         })
 }
 

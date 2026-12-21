@@ -63,7 +63,7 @@ fn allowed(ip: IpAddr) -> bool {
     public(ip)
 }
 
-pub(super) fn check_url(url: &Url) -> Result<()> {
+pub(crate) fn check_url(url: &Url) -> Result<()> {
     ensure!(
         matches!(url.scheme(), "http" | "https")
             && url.host().is_some()
@@ -347,7 +347,7 @@ pub(super) fn download_until(
 
 /// Downloads `url`, and returns it with the address its redirects ended at.
 /// Every hop is checked, resolved and pinned like the first.
-pub(super) fn download(
+pub(crate) fn download(
     url: Url,
     budget: CrawlBudget,
     cap: u64,

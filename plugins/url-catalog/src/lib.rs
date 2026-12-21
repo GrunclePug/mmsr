@@ -5,6 +5,7 @@
 extern crate self as spatial_plugin_url_catalog;
 pub mod actions;
 pub mod crawler;
+mod demo;
 pub mod media;
 pub mod plugin;
 #[doc(hidden)]

@@ -4,7 +4,6 @@ use std::path::PathBuf;
 
 use spatial_api::{
     ControlValue, ControlValues, EffectKind, PluginRole, PluginRuntimeKind, SourceEntry,
-    VisibleWhen,
 };
 use spatial_plugin_protocol::*;
 use spatial_plugin_url_catalog::{
@@ -75,7 +74,7 @@ fn manifest_parses_cleanly_and_matches_declared_actions_and_permissions() {
     assert_eq!(manifest.permissions.filesystem, vec!["read", "write"]);
     assert_eq!(
         manifest.permissions.subprocesses,
-        vec!["yt-dlp", "gallery-dl"]
+        vec!["yt-dlp", "gallery-dl", "chrome", "chromium", "msedge"]
     );
 }
 
@@ -85,29 +84,41 @@ fn source_schema_gates_paging_widgets_on_star_and_config_panel_round_trips() {
     assert!(schema.uses_browser_cookies);
     assert_eq!(schema.label, "Web URL");
 
-    let expected_pred = VisibleWhen::Contains {
-        field: "url".to_owned(),
-        value: "*".to_owned(),
+    let visible = |draft: &ControlValues| {
+        schema
+            .widgets
+            .iter()
+            .filter(|widget| {
+                schema
+                    .visible_when
+                    .get(widget.id())
+                    .is_none_or(|rule| rule.evaluate(draft))
+            })
+            .map(|widget| widget.id())
+            .collect::<Vec<_>>()
     };
+    let mut draft = ControlValues::from([(
+        "url".into(),
+        ControlValue::Text("https://example.com/gallery".into()),
+    )]);
+    let plain = visible(&draft);
+    draft.insert(
+        "url".into(),
+        ControlValue::Text("https://example.com/gallery/*".into()),
+    );
+    let paged = visible(&draft);
     for field in ["page_start", "page_end", "page_step"] {
-        assert_eq!(schema.visible_when.get(field), Some(&expected_pred));
-        assert!(
-            schema.widgets.iter().any(|w| w.id() == field),
-            "missing widget {field}"
-        );
+        assert!(!plain.contains(&field));
+        assert!(paged.contains(&field));
     }
-
-    let mut draft = ControlValues::new();
-    draft.insert(
-        "url".to_owned(),
-        ControlValue::Text("https://example.com/gallery".to_owned()),
-    );
-    assert!(!expected_pred.evaluate(&draft));
-    draft.insert(
-        "url".to_owned(),
-        ControlValue::Text("https://example.com/gallery/*".to_owned()),
-    );
-    assert!(expected_pred.evaluate(&draft));
+    draft.insert("catalog".into(), ControlValue::Text("animals".into()));
+    assert_eq!(visible(&draft), ["catalog"]);
+    let checked = validate_source_config(&draft);
+    assert!(checked.valid);
+    let preset = checked.normalized.unwrap();
+    assert_eq!(preset.len(), 1);
+    assert_eq!(preset["catalog"].as_text(), "animals");
+    assert!(validate_source_config(&preset).valid);
 
     let mut settings = ControlValues::new();
     settings.insert(
@@ -268,6 +279,22 @@ fn source_validate_accepts_http_and_https_and_rejects_bad_urls_and_paging() {
         ("page_step", ControlValue::Number(1.0)),
     ]));
     assert!(!too_many_pages.valid);
+}
+
+#[test]
+fn linked_page_navigation_never_inherits_the_demo_preset() {
+    let demo = SourceEntry {
+        plugin_id: PLUGIN_ID.into(),
+        entry_id: "animals".into(),
+        config: ControlValues::from([("catalog".into(), ControlValue::Text("animals".into()))]),
+    };
+    let page = spatial_api::UrlCatalog::new("https://example.com").to_source_entry();
+    let next =
+        compute_linked_page_entries(&[page, demo.clone()], "https://example.com/new", PLUGIN_ID)
+            .unwrap();
+    assert_eq!(next[1], demo);
+    assert!(!next[2].config.contains_key("catalog"));
+    assert_eq!(next[2].config["url"].as_text(), "https://example.com/new");
 }
 
 #[test]
@@ -492,6 +519,29 @@ mod rpc_tests {
     use url_catalog::{FetchError, FetchEvent, FetchOptions, FetchedCatalog};
 
     const WAIT: Duration = Duration::from_secs(5);
+
+    #[test]
+    fn configuring_listing_and_validating_the_demo_never_start_it() {
+        let data = tempfile::tempdir().unwrap();
+        let mut session = Session::spawn(UrlCatalogPlugin::new(), data.path().to_path_buf());
+        session.request(1, PLUGIN_CONFIGURE, json!({"config_rev":1, "settings":{}}));
+        session.ok(1);
+        session.request(2, SOURCE_SCHEMA, json!({}));
+        let schema: spatial_api::SourceSchema = serde_json::from_value(session.ok(2)).unwrap();
+        assert_eq!(schema.widgets[0].id(), "catalog");
+        assert_eq!(schema.widgets[0].value().unwrap().as_text(), "web");
+        session.request(3, SOURCE_VALIDATE, json!({"config":{"catalog":"animals"}}));
+        let checked: SourceValidateResult = serde_json::from_value(session.ok(3)).unwrap();
+        assert!(checked.valid);
+        assert!(UrlCatalog::is_animal_demo(&checked.normalized.unwrap()));
+        assert_eq!(
+            fs::read_dir(data.path().join("cache/v1/catalogs"))
+                .unwrap()
+                .count(),
+            0
+        );
+        session.finish();
+    }
 
     #[test]
     fn configure_applies_the_cache_budget_before_ingest() {
@@ -1530,6 +1580,9 @@ fi
             while connections.len() < 2 {
                 match listener.accept() {
                     Ok((stream, _)) => {
+                        // macOS can inherit the listener's nonblocking mode.
+                        // Read each request with the timeout set below.
+                        stream.set_nonblocking(false).unwrap();
                         stream.set_read_timeout(Some(WAIT)).unwrap();
                         let mut reader = BufReader::new(stream);
                         let mut line = String::new();

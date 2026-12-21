@@ -12,7 +12,7 @@ cache_version = "1"
 [[sources]]
 id = "url-catalog"
 label = "Web URL"
-description = "Images, videos, and streams from a web page or numbered gallery (* marks the page number). gallery-dl and yt-dlp handle sites they know; other pages are read directly."
+description = "Load a web page or numbered gallery (* marks the page number), or choose Animal demo for up to 1,000 photos from DuckDuckGo Images."
 uses_browser_cookies = true
 
 [[actions]]
@@ -56,4 +56,4 @@ effects = ["open_sources", "toast"]
 network = ["*"]
 browser_cookies = true
 filesystem = ["read", "write"]
-subprocesses = ["yt-dlp", "gallery-dl"]
+subprocesses = ["yt-dlp", "gallery-dl", "chrome", "chromium", "msedge"]

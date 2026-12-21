@@ -779,7 +779,7 @@ fn file_matches_digest(path: &Path, expected_len: u64, expected_digest: &[u8; 32
     total == expected_len && hasher.finalize().as_slice() == expected_digest
 }
 
-fn publish_file(dest: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
+pub(crate) fn publish_file(dest: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
     let parent = dest
         .parent()
         .context("Cache file has no parent directory")?;

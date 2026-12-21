@@ -164,8 +164,10 @@ pub fn compute_linked_page_entries(
     } else {
         plugin_id
     };
-    let is_url_entry =
-        |entry: &SourceEntry| entry.plugin_id == url_plugin_id || entry.plugin_id == PLUGIN_ID;
+    let is_url_entry = |entry: &SourceEntry| {
+        (entry.plugin_id == url_plugin_id || entry.plugin_id == PLUGIN_ID)
+            && !spatial_api::UrlCatalog::is_animal_demo(&entry.config)
+    };
 
     // Rule 2: inherit options from the last URL catalog entry BEFORE deduplication.
     let inherited_config = current_entries

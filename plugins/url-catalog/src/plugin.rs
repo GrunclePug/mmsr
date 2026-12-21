@@ -601,6 +601,30 @@ impl SourceHandler for UrlCatalogPlugin {
 
         for entry in &params.entries {
             cancel.check()?;
+            if UrlCatalog::is_animal_demo(&entry.config) {
+                let directory = cache.catalogs_dir.join(crate::demo::CACHE_NAME);
+                let hash = catalog_hash(crate::demo::CACHE_NAME);
+                let options = FetchOptions {
+                    cookies_from_browser: None,
+                    ..FetchOptions::new(&cache.catalogs_dir)
+                };
+                crate::demo::load(&directory, cancel, |event| match event {
+                    FetchEvent::Item(item) => {
+                        let (source, handle, record) = self.build_source_item(
+                            ingest_id, &alias, &hash, &directory, &options, &item,
+                        );
+                        self.inner
+                            .registry
+                            .write()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .record(ingest_id, handle, record);
+                        batch.push(source)
+                    }
+                    FetchEvent::Progress(message) => batch.send(Some(message), vec![], false),
+                    FetchEvent::Warning(message) => batch.send(None, vec![message], false),
+                })?;
+                continue;
+            }
             let parsed =
                 parse_catalog_entry(&entry.config, settings.default_cookie_browser.as_deref())
                     .map_err(|error| invalid_params(error.to_string()))?;

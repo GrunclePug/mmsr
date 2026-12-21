@@ -7127,8 +7127,11 @@ name = "spatial-plugin-url-catalog"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "headless_chrome",
  "hex",
+ "image 0.25.10",
  "imagesize 0.15.0",
+ "regex",
  "reqwest",
  "serde",
  "serde_json",
