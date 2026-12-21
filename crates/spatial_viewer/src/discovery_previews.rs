@@ -1598,7 +1598,9 @@ fn decode_billboard_preview(
 
 fn is_original_pinned(panel: Option<&Panel>, digest: &str) -> bool {
     panel.is_some_and(|p| {
-        p.world_cards.contains(digest) || p.review.preview_digest.as_deref() == Some(digest)
+        p.world_cards.contains(digest)
+            || p.review.preview_digest.as_deref() == Some(digest)
+            || p.zoomed_tile_digests.contains(digest)
     })
 }
 

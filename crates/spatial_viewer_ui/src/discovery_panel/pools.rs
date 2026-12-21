@@ -6,6 +6,7 @@
 
 use bevy::prelude::*;
 use bevy::ui::RelativeCursorPosition;
+use bevy::window::PrimaryWindow;
 use spatial_api::{
     format_image_short_side, format_megapixels, format_video_resolution, fraction_for_f64_stops,
     fraction_for_u32_stops, stop_f64_from_fraction, stop_u32_from_fraction, CrawlBudget, CrawlPool,
@@ -1966,6 +1967,8 @@ pub(crate) fn sync_run_meters(
 pub(crate) fn sync_run_latest(
     mut panel: ResMut<Panel>,
     pause: Res<PauseMenuState>,
+    in_world: Option<Res<super::DiscoverInWorld>>,
+    windows: Query<&Window, With<PrimaryWindow>>,
     tex_bank: Res<PreviewTextureBank>,
     images: Option<Res<Assets<Image>>>,
     mut run_b: ParamSet<(
@@ -1978,6 +1981,18 @@ pub(crate) fn sync_run_latest(
     if !pause.discovering() || panel.workspace != DiscoveryWorkspace::Pools {
         return;
     }
+    // Each latest-staged strip cell is 64 logical px; sizing from base scale
+    // already selects a 1024 px bucket (16x oversampled for a 64 px cell),
+    // keeping strip thumbnails crisp up close without pinning 24 x 2048 px
+    // textures in the thumbnail cache when zooming in on the Pools tab.
+    let base_scale = if crate::discover_in_world_active(in_world.as_deref(), &pause) {
+        in_world
+            .as_deref()
+            .map_or(1.0, super::DiscoverInWorld::effective_base_scale_factor)
+    } else {
+        crate::interface_scale_factor(&windows, in_world.as_deref(), &pause)
+    };
+    let bucket = super::math::thumbnail_bucket(64.0, base_scale);
     let compact = panel.compact;
     for mut node in &mut run_b.p0() {
         node.display = display_if(!compact);
@@ -1992,8 +2007,8 @@ pub(crate) fn sync_run_latest(
     let mut missing_thumbs: Vec<(String, u32)> = Vec::new();
     for (cell_img, mut img, mut node) in &mut run_b.p3() {
         if let Some(item) = panel.pools.latest_staged.get(cell_img.0) {
-            let key = (item.digest.clone(), 256u32);
-            let (ready_handle, needs_upgrade) = tex_bank.best_thumbnail_for(&item.digest, 256);
+            let key = (item.digest.clone(), bucket);
+            let (ready_handle, needs_upgrade) = tex_bank.best_thumbnail_for(&item.digest, bucket);
             if needs_upgrade && !tex_bank.failed_thumbnails.contains(&key) {
                 missing_thumbs.push(key);
             }

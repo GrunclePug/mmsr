@@ -1889,9 +1889,17 @@ pub struct DiscoverInWorld {
     pub root: Option<Entity>,
     /// Logical size of the offscreen UI texture, also the billboard's content.
     pub size: UVec2,
-    /// Physical-to-logical pixel density of the offscreen Discover UI target
-    /// (`>= 1.0`, defaults to `1.0` when unset).
+    /// Active virtual physical-to-logical pixel density of the offscreen
+    /// Discover UI (`>= 1.0`, climbing across discrete tiers up to `16.0` as
+    /// the camera approaches the 3D gallery so text, controls, and tiles stay
+    /// razor-sharp at close range).
     pub scale_factor: f32,
+    /// Base render-target scale factor used at full-panel viewing distance and
+    /// for off-screen tiles outside `visible_rect`.
+    pub base_scale_factor: f32,
+    /// Logical UI sub-rectangle (`[0..size.x] x [0..size.y]`) currently visible
+    /// inside the 3D camera frustum (`None` when showing the full panel or in 2D).
+    pub visible_rect: Option<Rect>,
 }
 
 impl DiscoverInWorld {
@@ -1900,6 +1908,14 @@ impl DiscoverInWorld {
             self.scale_factor
         } else {
             1.0
+        }
+    }
+
+    pub fn effective_base_scale_factor(&self) -> f32 {
+        if self.base_scale_factor.is_finite() && self.base_scale_factor >= 1.0 {
+            self.base_scale_factor
+        } else {
+            self.effective_scale_factor()
         }
     }
 }
@@ -1955,6 +1971,9 @@ pub struct Panel {
     pub actions: VecDeque<DiscoveryUiAction>,
     /// Digests currently spawned as world cards.
     pub world_cards: BTreeSet<String>,
+    /// Digests of Review tiles currently zoomed close enough in 3D Discover to
+    /// pin their full-resolution originals in `PreviewTextureBank`.
+    pub zoomed_tile_digests: BTreeSet<String>,
     /// Viewer-side world commands drained by the Discover world plugin.
     pub world_commands: VecDeque<DiscoverWorldCommand>,
     /// Preserves the Target tab disabled while provider is temporarily offline (§9).
@@ -1985,6 +2004,7 @@ impl Default for Panel {
             next_target_open_seq: 1,
             actions: VecDeque::new(),
             world_cards: BTreeSet::new(),
+            zoomed_tile_digests: BTreeSet::new(),
             world_commands: VecDeque::new(),
             target_tab_latched_during_open: false,
             preview_source_focused: false,

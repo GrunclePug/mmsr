@@ -1,7 +1,7 @@
 //! Embedded SVG icons rasterized into crisp, tintable alpha-mask textures.
 //!
 //! Each icon ships as an SVG under `assets/icons/` and is rasterized
-//! at startup via `resvg` into an oversampled `64×64` straight-alpha white
+//! at startup via `resvg` into an oversampled `128×128` straight-alpha white
 //! mask (`rgb = 255` everywhere, including transparent pixels, so bilinear
 //! filtering never produces dark edge fringes). Tint with [`ImageNode::color`].
 
@@ -11,8 +11,8 @@ use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use resvg::{tiny_skia, usvg};
 
-/// Oversampled texture resolution for embedded icons, crisp up to 3× scale.
-const ICON_RASTER_SIZE_PX: u32 = 64;
+/// Oversampled texture resolution for embedded icons, crisp at high virtual DPI.
+const ICON_RASTER_SIZE_PX: u32 = 128;
 
 /// Embedded monochrome HUD icons.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

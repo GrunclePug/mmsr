@@ -33,11 +33,15 @@ use bevy::render::render_resource::{
 };
 use bevy::render::renderer::{RenderContext, RenderDevice};
 use bevy::render::texture::GpuImage;
-use bevy::render::{ExtractSchedule, RenderApp, RenderStartup};
+use bevy::render::view::{prepare_view_uniforms, ExtractedView};
+use bevy::render::{ExtractSchedule, Render, RenderApp, RenderStartup, RenderSystems};
+use bevy::ui_render::UiCameraView;
 
 use crate::discover_world::DiscoverUiCamera;
 
 pub(crate) const DISCOVER_SURFACE_FORMAT: TextureFormat = TextureFormat::Bgra8UnormSrgb;
+/// Matches Bevy's internal `UI_CAMERA_FAR` in `bevy_ui_render::extract_ui_camera_view`.
+const BEVY_UI_CAMERA_FAR: f32 = 1000.0;
 
 const MIP_BLIT_WGSL: &str = r#"
 @group(0) @binding(0) var src_tex: texture_2d<f32>;
@@ -143,6 +147,21 @@ pub(crate) struct DiscoverSurfaceMipTargets {
     pub display: Option<AssetId<Image>>,
 }
 
+/// Active sub-rectangle of the virtual high-DPI Discover UI space rendered into
+/// the fixed-size offscreen render target (`rt_texture`).
+///
+/// When the 3D camera approaches the Discover billboard, the UI layout scales
+/// up across discrete virtual DPI tiers (`2x..12x`) while `DiscoverUiCamera`'s
+/// orthographic projection pans over `[origin_px .. origin_px + size_px]` and
+/// `DiscoverGallerySurface`'s `StandardMaterial::uv_transform` maps the quad's
+/// visible area onto that exact crisp crop.
+#[derive(Resource, Clone, Copy, Debug, Default, PartialEq, ExtractResource)]
+pub(crate) struct DiscoverSurfaceCrop {
+    pub origin_px: Vec2,
+    pub size_px: Vec2,
+    pub active: bool,
+}
+
 #[derive(Debug, Hash, PartialEq, Eq, Clone, RenderLabel)]
 struct DiscoverSurfaceMipLabel;
 
@@ -169,6 +188,7 @@ pub(crate) struct DiscoverSurfaceMipsPlugin;
 impl Plugin for DiscoverSurfaceMipsPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<DiscoverSurfaceMipTargets>()
+            .init_resource::<DiscoverSurfaceCrop>()
             .add_plugins(ExtractComponentPlugin::<DiscoverUiCamera>::default());
     }
 
@@ -179,9 +199,18 @@ impl Plugin for DiscoverSurfaceMipsPlugin {
         render_app
             .add_systems(
                 ExtractSchedule,
-                extract_resource::<DiscoverSurfaceMipTargets>,
+                (
+                    extract_resource::<DiscoverSurfaceMipTargets>,
+                    extract_resource::<DiscoverSurfaceCrop>,
+                ),
             )
-            .add_systems(RenderStartup, init_discover_surface_mip_pipeline);
+            .add_systems(RenderStartup, init_discover_surface_mip_pipeline)
+            .add_systems(
+                Render,
+                apply_discover_surface_crop_projection
+                    .in_set(RenderSystems::PrepareResources)
+                    .before(prepare_view_uniforms),
+            );
         let has_core_2d = render_app
             .world()
             .get_resource::<RenderGraph>()
@@ -193,6 +222,29 @@ impl Plugin for DiscoverSurfaceMipsPlugin {
                     DiscoverSurfaceMipLabel,
                 )
                 .add_render_graph_edges(Core2d, (Node2d::Upscaling, DiscoverSurfaceMipLabel));
+        }
+    }
+}
+
+fn apply_discover_surface_crop_projection(
+    crop: Res<DiscoverSurfaceCrop>,
+    cameras: Query<&UiCameraView, With<DiscoverUiCamera>>,
+    mut views: Query<&mut ExtractedView>,
+) {
+    if !crop.active || crop.size_px.x < 1.0 || crop.size_px.y < 1.0 {
+        return;
+    }
+    let projection = Mat4::orthographic_rh(
+        crop.origin_px.x,
+        crop.origin_px.x + crop.size_px.x,
+        crop.origin_px.y + crop.size_px.y,
+        crop.origin_px.y,
+        0.0,
+        BEVY_UI_CAMERA_FAR,
+    );
+    for ui_view in &cameras {
+        if let Ok(mut view) = views.get_mut(ui_view.0) {
+            view.clip_from_view = projection;
         }
     }
 }

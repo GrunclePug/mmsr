@@ -935,13 +935,26 @@ fn sync_billboard_textures(
     }
 }
 
+/// Maximum physical edge of the 4x MSAA Target 3D sphere render target so
+/// zooming into the 3D Discover panel stays crisp without unbounded VRAM growth.
+const MAX_TARGET_VIEWPORT_SIDE: u32 = 2048;
+
 /// Computes physical render-target dimensions for logical viewport `(w, h)` and
-/// window `scale_factor`.
+/// `scale_factor`, clamping the longest edge aspect-preservingly to
+/// `MAX_TARGET_VIEWPORT_SIDE`.
 pub fn target_physical_size(logical_size: Vec2, scale_factor: f32) -> UVec2 {
     let sf = scale_factor.max(0.5);
+    let raw_w = (logical_size.x * sf).round().max(1.0);
+    let raw_h = (logical_size.y * sf).round().max(1.0);
+    let max_dim = raw_w.max(raw_h);
+    let clamp = if max_dim > MAX_TARGET_VIEWPORT_SIDE as f32 {
+        MAX_TARGET_VIEWPORT_SIDE as f32 / max_dim
+    } else {
+        1.0
+    };
     UVec2::new(
-        (logical_size.x * sf).round().max(1.0) as u32,
-        (logical_size.y * sf).round().max(1.0) as u32,
+        (raw_w * clamp).round().max(1.0) as u32,
+        (raw_h * clamp).round().max(1.0) as u32,
     )
 }
 
@@ -949,6 +962,7 @@ pub fn target_physical_size(logical_size: Vec2, scale_factor: f32) -> UVec2 {
 fn sync_target_viewport_camera_and_target(
     panel: Res<Panel>,
     pause: Res<PauseMenuState>,
+    in_world: Option<Res<spatial_viewer_ui::DiscoverInWorld>>,
     theme: Res<HudTheme>,
     overlay_layout: Res<TargetViewportOverlayLayout>,
     windows: Query<&Window, With<PrimaryWindow>>,
@@ -995,11 +1009,14 @@ fn sync_target_viewport_camera_and_target(
         return;
     }
 
-    let scale_factor = windows.single().ok().map_or(1.0, Window::scale_factor);
+    let scale_factor = in_world
+        .as_deref()
+        .filter(|world| world.enabled && pause.discovering())
+        .map(spatial_viewer_ui::DiscoverInWorld::effective_scale_factor)
+        .unwrap_or_else(|| windows.single().ok().map_or(1.0, Window::scale_factor));
     viewport_tex.scale_factor = scale_factor;
     let phys = target_physical_size(vp_size, scale_factor);
-    if phys != render_state.physical_size || (scale_factor - render_state.scale_factor).abs() > 1e-4
-    {
+    if phys != render_state.physical_size {
         let old_handle = viewport_tex.handle.take();
         let new_handle = images.add(create_render_target_image(phys));
         *target = RenderTarget::Image(ImageRenderTarget {
@@ -1011,6 +1028,11 @@ fn sync_target_viewport_camera_and_target(
             images.remove(old.id());
         }
         render_state.physical_size = phys;
+        render_state.scale_factor = scale_factor;
+    } else if (scale_factor - render_state.scale_factor).abs() > 1e-4 {
+        if let RenderTarget::Image(ref mut img_target) = *target {
+            img_target.scale_factor = scale_factor;
+        }
         render_state.scale_factor = scale_factor;
     }
 
@@ -1943,6 +1965,92 @@ mod tests {
         assert!(
             center_a > 230,
             "expected bright center alpha, got {center_a}"
+        );
+    }
+
+    #[test]
+    fn target_physical_size_tracks_virtual_scale_and_caps_longest_side() {
+        assert_eq!(
+            target_physical_size(Vec2::new(640.0, 480.0), 2.0),
+            UVec2::new(1280, 960)
+        );
+        let capped = target_physical_size(Vec2::new(800.0, 400.0), 12.0);
+        assert_eq!(capped, UVec2::new(2048, 1024));
+        let capped_tall = target_physical_size(Vec2::new(300.0, 600.0), 10.0);
+        assert_eq!(capped_tall, UVec2::new(1024, 2048));
+    }
+
+    #[test]
+    fn capped_target_viewport_reuses_render_target_image_across_scale_tiers() {
+        let mut app = test_app();
+        app.world_mut()
+            .insert_resource(spatial_viewer_ui::DiscoverInWorld {
+                enabled: true,
+                size: UVec2::new(1600, 900),
+                base_scale_factor: 2.0,
+                scale_factor: 8.0,
+                ..default()
+            });
+        app.world_mut()
+            .resource_mut::<PauseMenuState>()
+            .open_discovery();
+        {
+            let mut panel = app.world_mut().resource_mut::<Panel>();
+            panel.offer.semantic_target = true;
+            panel.workspace = DiscoveryWorkspace::Target;
+            panel.target.apply_session_info(
+                TargetSessionInfo {
+                    target_id: "t1".into(),
+                    frame_revision: 1,
+                    target_revision: 1,
+                    space_label: "Image space".into(),
+                    axes: TargetAxes::default(),
+                    mean_neighbor_angle: 0.4,
+                    ..TargetSessionInfo::default()
+                },
+                false,
+            );
+            panel.target.seed_key = Some("seed-a.png".into());
+        }
+        app.world_mut()
+            .resource_mut::<TargetViewportOverlayLayout>()
+            .viewport_size = Vec2::new(600.0, 400.0);
+        app.update();
+
+        let handle_at_8x = app
+            .world()
+            .resource::<TargetViewportTexture>()
+            .handle
+            .clone()
+            .expect("render target handle at 8x");
+        assert_eq!(
+            app.world()
+                .resource::<TargetViewportRenderState>()
+                .physical_size,
+            UVec2::new(2048, 1365)
+        );
+
+        app.world_mut()
+            .resource_mut::<spatial_viewer_ui::DiscoverInWorld>()
+            .scale_factor = 12.0;
+        app.update();
+
+        let handle_at_12x = app
+            .world()
+            .resource::<TargetViewportTexture>()
+            .handle
+            .clone()
+            .expect("render target handle at 12x");
+        assert_eq!(
+            handle_at_8x.id(),
+            handle_at_12x.id(),
+            "capped target viewport must reuse the same GPU image when only virtual scale changes"
+        );
+        assert_eq!(
+            app.world()
+                .resource::<TargetViewportRenderState>()
+                .scale_factor,
+            12.0
         );
     }
 }
