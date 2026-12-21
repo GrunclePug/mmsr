@@ -116,14 +116,183 @@ def release_binary_path(
     return target_root / "release" / f"{name}{suffix}"
 
 
+def _is_valid_dlss_sdk(root: Path, platform: str = sys.platform) -> bool:
+    if not (
+        (root / "include" / "nvsdk_ngx_helpers.h").is_file()
+        and (root / "include" / "nvsdk_ngx_helpers_dlssd_vk.h").is_file()
+    ):
+        return False
+    if platform == "win32":
+        lib_dir = root / "lib" / "Windows_x86_64" / "x64"
+        return (lib_dir / "nvsdk_ngx_d.lib").is_file() or (lib_dir / "nvsdk_ngx_s.lib").is_file()
+    return (root / "lib" / "Linux_x86_64" / "libnvsdk_ngx.a").is_file()
+
+
+def _is_valid_vulkan_sdk(root: Path, platform: str = sys.platform) -> bool:
+    include_dir = "Include" if platform == "win32" else "include"
+    return (root / include_dir / "vulkan" / "vulkan.h").is_file()
+
+
+def _is_valid_dlss5_dir(root: Path, platform: str = sys.platform) -> bool:
+    lib_name = "dlss5_nr.dll" if platform == "win32" else "libdlss5_nr.so"
+    runtime_dir = root / "runtime"
+    viewer_shaders = runtime_dir / "viewer_shaders"
+    return (
+        (runtime_dir / lib_name).is_file()
+        and (root / "model" / "manifest.json").is_file()
+        and (root / "model" / "model" / "weights.bin").is_file()
+        and (runtime_dir / "shaders").is_dir()
+        and (viewer_shaders / "nr_viewer_composite.comp.spv").is_file()
+        and (viewer_shaders / "nr_preprocess.comp.spv").is_file()
+    )
+
+
+def _git_other_worktrees(cargo_root: Path, *, git_bin: str) -> tuple[Path | None, list[Path]]:
+    """Return `(current_toplevel, other_worktree_roots)` for the Git repo containing `cargo_root`."""
+    try:
+        top = _run_git(cargo_root, ("rev-parse", "--show-toplevel"), git_bin=git_bin)
+        if top.returncode != 0:
+            return None, []
+        current_root = Path(top.stdout.rstrip("\r\n")).resolve()
+
+        worktrees: list[Path] = []
+        listed = _run_git(cargo_root, ("worktree", "list", "--porcelain", "-z"), git_bin=git_bin)
+        if listed.returncode == 0:
+            for record in listed.stdout.split("\0"):
+                if record.startswith("worktree "):
+                    worktrees.append(Path(record[len("worktree ") :]))
+        else:
+            listed_plain = _run_git(cargo_root, ("worktree", "list", "--porcelain"), git_bin=git_bin)
+            if listed_plain.returncode == 0:
+                for line in listed_plain.stdout.splitlines():
+                    if line.startswith("worktree "):
+                        worktrees.append(Path(line[len("worktree ") :]))
+
+        others: list[Path] = []
+        for path in worktrees:
+            try:
+                resolved = path.resolve()
+            except OSError:
+                continue
+            if resolved != current_root:
+                others.append(resolved)
+        return current_root, others
+    except (OSError, subprocess.SubprocessError):
+        return None, []
+
+
+def _fallback_sdk_roots(
+    workspace_root: Path,
+    cargo_root: Path,
+    env: Mapping[str, str],
+    *,
+    which_fn: Callable[[str], str | None],
+) -> list[Path]:
+    """Collect `.sdks` roots from other Git worktrees (primary checkout first) and `T3CODE_PROJECT_ROOT`."""
+    candidates: list[Path] = []
+    seen: set[Path] = set()
+    local_sdks = (cargo_root / ".sdks").resolve()
+
+    def _add(sdk_root: Path) -> None:
+        try:
+            resolved = sdk_root.resolve()
+        except OSError:
+            return
+        if resolved == local_sdks or resolved in seen or not resolved.is_dir():
+            return
+        seen.add(resolved)
+        candidates.append(resolved)
+
+    git_bin = which_fn("git")
+    if git_bin is not None:
+        current_root, other_worktrees = _git_other_worktrees(cargo_root, git_bin=git_bin)
+        if current_root is not None:
+            try:
+                rel_from_top = cargo_root.resolve().relative_to(current_root)
+            except ValueError:
+                rel_from_top = Path(".")
+            for other in other_worktrees:
+                _add(other / rel_from_top / ".sdks")
+
+    raw_project_root = env.get("T3CODE_PROJECT_ROOT", "").strip()
+    if raw_project_root:
+        try:
+            rel_from_workspace = cargo_root.resolve().relative_to(workspace_root.resolve())
+        except ValueError:
+            rel_from_workspace = Path(".")
+        _add(Path(raw_project_root).expanduser() / rel_from_workspace / ".sdks")
+
+    return candidates
+
+
+def resolve_sdk_env(
+    workspace_root: Path,
+    base_env: Mapping[str, str] | None = None,
+    *,
+    platform: str = sys.platform,
+    which_fn: Callable[[str], str | None] = shutil.which,
+) -> dict[str, str]:
+    """Populate `DLSS_SDK`, `VULKAN_SDK`, and `SPATIAL_DLSS5_DIR` for linked worktrees and `SPATIAL_VIEWER_SDK_DIR`.
+
+    Explicit non-empty environment variables always win. When `.sdks/` is installed locally
+    in `workspace_root`, `.cargo/config.toml` defaults are left untouched (unless shadowed by
+    an empty env var). When a linked Git worktree lacks local `.sdks/`, valid SDKs from the
+    primary checkout (or another worktree / `T3CODE_PROJECT_ROOT`) are exposed automatically.
+    """
+    env = dict(os.environ if base_env is None else base_env)
+    cargo_root = viewer_manifest_dir(workspace_root)
+    local_sdk_root = cargo_root / ".sdks"
+    raw_sdk_dir = env.get("SPATIAL_VIEWER_SDK_DIR", "").strip()
+    explicit_sdk_root = Path(raw_sdk_dir).expanduser().resolve() if raw_sdk_dir else None
+
+    specs: tuple[tuple[str, tuple[str, ...], str, Callable[[Path, str], bool]], ...] = (
+        ("DLSS_SDK", ("DLSS_SDK",), "dlss", _is_valid_dlss_sdk),
+        ("VULKAN_SDK", ("VULKAN_SDK",), "vulkan", _is_valid_vulkan_sdk),
+        ("SPATIAL_DLSS5_DIR", ("SPATIAL_DLSS5_DIR", "DLSS5_DIR"), "dlss5", _is_valid_dlss5_dir),
+    )
+
+    unresolved: list[tuple[str, str, Callable[[Path, str], bool]]] = []
+    for primary_var, env_vars, subdir, validator in specs:
+        if any(env.get(var, "").strip() for var in env_vars):
+            continue
+        if explicit_sdk_root is not None:
+            candidate = explicit_sdk_root / subdir
+            if validator(candidate, platform):
+                env[primary_var] = str(candidate)
+                continue
+        local_candidate = local_sdk_root / subdir
+        if validator(local_candidate, platform):
+            if any(var in env for var in env_vars):
+                env[primary_var] = str(local_candidate.resolve())
+            continue
+        unresolved.append((primary_var, subdir, validator))
+
+    if not unresolved:
+        return env
+
+    fallback_roots = _fallback_sdk_roots(workspace_root, cargo_root, env, which_fn=which_fn)
+    for primary_var, subdir, validator in unresolved:
+        for sdk_root in fallback_roots:
+            candidate = sdk_root / subdir
+            if validator(candidate, platform):
+                env[primary_var] = str(candidate)
+                break
+    return env
+
+
 def build_cargo_env(
     base_env: Mapping[str, str] | None = None,
     *,
+    workspace_root: Path | None = None,
     platform: str = sys.platform,
     which_fn: Callable[[str], str | None] = shutil.which,
     recast: bool = False,
 ) -> dict[str, str]:
     """Build environment variables for compiling `viewer/` crates.
+
+    Resolves shared SDK paths (`DLSS_SDK`, `VULKAN_SDK`, `SPATIAL_DLSS5_DIR`) from
+    `SPATIAL_VIEWER_SDK_DIR` or sibling Git worktrees when `workspace_root` lacks a local
+    `.sdks/` directory.
 
     On Linux, `spatial_viewer` links prebuilt `intel_tex_2` static C++ archives that
     reference `__gxx_personality_v0`, requiring `-C link-arg=-lstdc++`. When setting
@@ -135,6 +304,8 @@ def build_cargo_env(
     binding enabled so `dlopen` does not fail on those unused Windows symbols.
     """
     env = dict(os.environ if base_env is None else base_env)
+    if workspace_root is not None:
+        env = resolve_sdk_env(workspace_root, env, platform=platform, which_fn=which_fn)
     if not platform.startswith("linux"):
         return env
 
@@ -404,8 +575,8 @@ def _run_git(
         env=env,
         capture_output=True,
         encoding="utf-8",
-        # rev-parse supplies filesystem paths used for locks and operation markers.
-        errors="surrogateescape" if args[0] == "rev-parse" else "replace",
+        # rev-parse and worktree supply filesystem paths used for locks, SDK lookup, and operation markers.
+        errors="surrogateescape" if args[0] in ("rev-parse", "worktree") else "replace",
         check=False,
         timeout=GIT_COMMAND_TIMEOUT_SECONDS,
     )
@@ -991,7 +1162,13 @@ def _build_workspace_packages(
     cargo_bin = shutil.which("cargo")
     if cargo_bin is None:
         raise LaunchError("`cargo` is required on PATH to build the viewer crates.")
-    cargo_env = build_cargo_env()
+    cargo_env = build_cargo_env(workspace_root=workspace_root)
+    if (
+        "spatial_viewer" in packages
+        and not os.environ.get("DLSS_SDK", "").strip()
+        and (resolved_dlss := cargo_env.get("DLSS_SDK"))
+    ):
+        _log(f"Using DLSS SDK from {resolved_dlss}")
     # Build each crate in its own cargo invocation so workspace feature unification
     # with the host does not invalidate the viewer's Bevy artifacts.
     for package in packages:
@@ -1361,7 +1538,9 @@ def _launch(args: argparse.Namespace, workspace_root: Path) -> int:
                         follow_branch=args.follow,
                     )
                     viewer_cwd = viewer_manifest_dir(workspace_root)
-                    viewer_env: Mapping[str, str] | None = build_cargo_env(recast=True)
+                    viewer_env: Mapping[str, str] | None = build_cargo_env(recast=True, workspace_root=workspace_root)
+                    if not os.environ.get("DLSS_SDK", "").strip() and (resolved_dlss := viewer_env.get("DLSS_SDK")):
+                        _log(f"Using DLSS SDK from {resolved_dlss}")
                     _log(
                         f"Launching spatial_viewer via cargo recast -> {api_url} "
                         "(building & indexing quietly; wait for `recast:` ready line)..."
@@ -1377,7 +1556,7 @@ def _launch(args: argparse.Namespace, workspace_root: Path) -> int:
                         str(token_file),
                     ]
                     viewer_cwd = workspace_root
-                    viewer_env = None
+                    viewer_env = resolve_sdk_env(workspace_root)
                     _log(f"Launching spatial_viewer -> {api_url}")
                 viewer_proc = _spawn_managed(
                     label="spatial_viewer",

@@ -2,9 +2,53 @@
 //! `spatial_viewer` binary was built from, so `--ui-gallery` can never stamp
 //! old pixels with newer on-disk source edits.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 include!("../spatial_viewer_ui/src/gallery_stamp_hash.rs");
+
+fn resolve_env_path(var: &str, base: &Path) -> Option<PathBuf> {
+    let val = std::env::var_os(var)?;
+    if val.is_empty() || val.to_str().is_some_and(|s| s.trim().is_empty()) {
+        return None;
+    }
+    let path = PathBuf::from(val);
+    Some(if path.is_absolute() {
+        path
+    } else {
+        base.join(path)
+    })
+}
+
+fn has_dlss5_model(dir: &Path) -> bool {
+    dir.join("model").join("manifest.json").is_file() && dir.join("runtime").is_dir()
+}
+
+fn resolve_dlss5_default_dir(viewer_root: &Path) -> PathBuf {
+    for var in ["SPATIAL_DLSS5_DIR", "DLSS5_DIR"] {
+        if let Some(value) = resolve_env_path(var, viewer_root) {
+            return value;
+        }
+    }
+    if let Some(sdk_dir) = resolve_env_path("SPATIAL_VIEWER_SDK_DIR", viewer_root) {
+        let candidate = sdk_dir.join("dlss5");
+        if has_dlss5_model(&candidate) {
+            return candidate;
+        }
+    }
+    let local = viewer_root.join(".sdks").join("dlss5");
+    if has_dlss5_model(&local) {
+        return local;
+    }
+    if let Some(dlss_sdk) = resolve_env_path("DLSS_SDK", viewer_root) {
+        if let Some(parent) = dlss_sdk.parent() {
+            let sibling = parent.join("dlss5");
+            if has_dlss5_model(&sibling) {
+                return sibling;
+            }
+        }
+    }
+    local
+}
 
 fn main() {
     // `intel_tex_2` compiles a C++ file (`ispc_texcomp_astc.cpp`) without
@@ -16,6 +60,14 @@ fn main() {
 
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=../spatial_viewer_ui/src/gallery_stamp_hash.rs");
+    for var in [
+        "SPATIAL_DLSS5_DIR",
+        "DLSS5_DIR",
+        "SPATIAL_VIEWER_SDK_DIR",
+        "DLSS_SDK",
+    ] {
+        println!("cargo:rerun-if-env-changed={var}");
+    }
 
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let viewer_root = manifest_dir
@@ -29,8 +81,9 @@ fn main() {
     .expect("compute compile-time UI gallery stamp");
 
     println!("cargo:rustc-env=SPATIAL_UI_GALLERY_STAMP={hash}");
+    let dlss5_default_dir = resolve_dlss5_default_dir(viewer_root);
     println!(
         "cargo:rustc-env=SPATIAL_DLSS5_DEFAULT_DIR={}",
-        viewer_root.join(".sdks").join("dlss5").display()
+        dlss5_default_dir.display()
     );
 }
