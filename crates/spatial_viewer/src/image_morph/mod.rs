@@ -167,6 +167,12 @@ impl ImageMorph {
             .unwrap_or(point.position)
     }
 
+    /// Half the size a morph shows an item at, if it shows it.
+    pub(crate) fn half_extent_of(&self, image_id: usize) -> Option<Vec2> {
+        let run = self.run.as_ref()?;
+        Some(run.items[*run.item_of.get(&image_id)?].half_extent)
+    }
+
     pub(crate) fn is_offered(&self) -> bool {
         self.offered
     }

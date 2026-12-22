@@ -274,14 +274,10 @@ impl FramedSurfaceGeometry {
     }
 
     /// Root pose (bar center) that puts the middle of the whole surface at
-    /// `middle`'s place, turned as it is.
+    /// `middle`'s place, turned and scaled as it is.
     pub(crate) fn pose_with_middle_at(&self, middle: Transform) -> Transform {
         let offset = self.placeable().bounds.center().extend(0.0);
-        Transform {
-            translation: middle.translation - middle.rotation * offset,
-            rotation: middle.rotation,
-            scale: Vec3::ONE,
-        }
+        middle * Transform::from_translation(-offset)
     }
 
     pub(crate) fn content_pose(&self) -> Transform {

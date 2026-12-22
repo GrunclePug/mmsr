@@ -2177,8 +2177,13 @@ impl Panel {
     }
 
     /// Opens the modal via `Discover images…` (§2): Review if waiting and not
-    /// running, otherwise Pools & Search. Preserves any surviving state.
+    /// running, otherwise Pools & Search. Preserves any surviving state, and
+    /// asked for while already open, the tab and preview on show too.
     pub fn open_plain(&mut self) {
+        if self.was_open {
+            self.push_action(DiscoveryUiAction::RefreshState);
+            return;
+        }
         self.review.preview_digest = None;
         if self.offer.semantic_target {
             self.target_tab_latched_during_open = true;

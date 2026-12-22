@@ -63,6 +63,7 @@ use crate::manual_spacing::{
     Placeable, PlaceableMoved, SelectionState, TranslateGizmo,
 };
 use crate::point_cloud::ViewBounds;
+use crate::scene_obstacles::{allow_for_turning, Obstacle, SceneObstacles};
 use crate::video_controls::{ray_plane_hit, ray_rect_hit};
 use crate::video_strip::{nearest_strip_hit, VideoStripHitQuery};
 use crate::video_strip_layout::clip_polygon_plane;
@@ -90,8 +91,15 @@ const GALLERY_FALLBACK_DISTANCE: f32 = BILLBOARD_WORLD_SIZE * 1.5;
 const GALLERY_PUSH_CLEARANCE_FRACTION: f32 = 0.08;
 /// Clearance kept in front of any overlapping earlier popped-out card when
 /// stacking pop-outs so the newest card sits cleanly in front with zero
-/// overlap or z-fighting.
+/// overlap or z-fighting. The gallery keeps the same clearance to the pictures,
+/// folders, windows and cards it opens in front of.
 const OBSTACLE_CLEARANCE_FRACTION: f32 = 0.016;
+/// The same clearance as a share of the depth it is kept at, for where the one
+/// above is too few steps of the depth buffer: some 8,000 of them anywhere.
+const OBSTACLE_CLEARANCE_DEPTH_SHARE: f32 = 0.001;
+/// How much more than the gallery itself is searched for obstacles, so none
+/// just beside it touches its edge.
+const GALLERY_OBSTACLE_MARGIN: f32 = 1.04;
 /// Gentle breathing-room multiplier on top of `focused_billboard_pose`'s
 /// edge-to-edge `fit_view` distance so popped-out cards and their top-right
 /// return-to-Discover arrow sit clearly inside the viewport and clear of the
@@ -1141,21 +1149,72 @@ fn gallery_spawn_distance(
     fits_height.max(fits_width).max(perspective.near * 4.0)
 }
 
+/// Least depth anything is placed at: just past the near plane, by more than
+/// positions are rounded where the camera is.
+fn nearest_place(camera: &Transform, near: f32) -> f32 {
+    near * (1.0 + 1e-4) + camera.translation.abs().max_element() * f32::EPSILON * 4.0
+}
+
+/// Clearance to keep from an obstacle at `depth`.
+fn obstacle_clearance(world_size: f32, depth: f32) -> f32 {
+    (world_size * OBSTACLE_CLEARANCE_FRACTION).max(depth * OBSTACLE_CLEARANCE_DEPTH_SHARE)
+}
+
+/// Depth in front of the camera at which a panel with half extents `half`,
+/// facing it squarely, stands clear of every obstacle it would overlap at
+/// `distance`. Something right in front of the camera leaves room for no more
+/// than half the way to it from the nearest place there is, which is where the
+/// panel goes when something reaches even nearer.
+fn clear_panel_depth(
+    camera: &Transform,
+    near: f32,
+    distance: f32,
+    half: Vec2,
+    obstacles: &[[Vec3; 4]],
+    world_size: f32,
+) -> f32 {
+    let center = camera.translation + camera.forward() * distance;
+    let corners = billboard_view_corners(center, camera.rotation, half * GALLERY_OBSTACLE_MARGIN);
+    obstacles
+        .iter()
+        .filter_map(|&quad| nearest_quad_depth_in_card_frustum(camera, near, center, corners, quad))
+        .min_by(f32::total_cmp)
+        .map_or(distance, |nearest| {
+            let floor = nearest_place(camera, near);
+            let clearance = obstacle_clearance(world_size, nearest).min((nearest - floor) * 0.5);
+            distance.min(nearest - clearance).max(floor)
+        })
+}
+
 /// Places the gallery squarely in front of the camera at a close readable
 /// viewing distance, facing the camera directly independent of catalog
-/// billboard facing settings.
+/// billboard facing settings. Where obstacles stand nearer than that, it comes
+/// in front of them and shrinks by as much as it comes nearer, so it always
+/// fills the same share of the view and stays as readable.
 fn gallery_pose(
     camera: Option<(&Transform, Option<&PerspectiveProjection>)>,
     geometry: &FramedSurfaceGeometry,
+    obstacles: &[[Vec3; 4]],
+    world_size: f32,
 ) -> Transform {
     let perspective = camera.and_then(|(_, perspective)| perspective);
     let distance = gallery_spawn_distance(geometry, perspective);
     let middle = match camera {
-        Some((camera, _)) => Transform {
-            translation: camera.translation + camera.forward() * distance,
-            rotation: camera.rotation,
-            scale: Vec3::ONE,
-        },
+        Some((camera, perspective)) => {
+            let depth = clear_panel_depth(
+                camera,
+                near_plane(perspective),
+                distance,
+                geometry.footprint * 0.5,
+                obstacles,
+                world_size,
+            );
+            Transform {
+                translation: camera.translation + camera.forward() * depth,
+                rotation: camera.rotation,
+                scale: Vec3::splat(depth / distance),
+            }
+        }
         None => Transform {
             translation: Vec3::new(0.0, 0.0, -distance),
             rotation: Quat::IDENTITY,
@@ -1165,24 +1224,40 @@ fn gallery_pose(
     geometry.pose_with_middle_at(middle)
 }
 
-#[allow(clippy::too_many_arguments)]
+fn near_plane(perspective: Option<&PerspectiveProjection>) -> f32 {
+    perspective.map_or_else(
+        || PerspectiveProjection::default().near,
+        |perspective| perspective.near,
+    )
+}
+
+/// Keeps the gallery in the world while Discover is open, and places it in
+/// front of the camera each time Discover is asked for. In between it stays
+/// where the user leaves it.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn sync_gallery_billboard(
     mut commands: Commands,
     pause: Res<PauseMenuState>,
     in_world: Res<DiscoverInWorld>,
     scene: Option<Res<ExplorerScene>>,
     assets: Res<DiscoverWorldAssets>,
-    cameras: Query<(&Transform, Option<&Projection>), With<FlyCamera>>,
-    gallery: Query<Entity, With<DiscoverGalleryBillboard>>,
+    cameras: Query<
+        (&Transform, Option<&Projection>),
+        (With<FlyCamera>, Without<DiscoverGalleryBillboard>),
+    >,
+    cards: Query<(&DiscoverWorldCard, &Transform), Without<DiscoverGalleryBillboard>>,
+    scene_obstacles: SceneObstacles,
+    mut gallery: Query<(Entity, &mut Transform), With<DiscoverGalleryBillboard>>,
+    mut answered: Local<u32>,
 ) {
     let active = in_world.enabled && pause.discovering();
     if !active {
-        for entity in &gallery {
+        for (entity, _) in &gallery {
             commands.entity(entity).despawn();
         }
         return;
     }
-    if !gallery.is_empty() {
+    if !gallery.is_empty() && *answered == pause.discover_requests {
         return;
     }
     let (Some(quad), Some(ui_mat), Some(bar_mat)) = (
@@ -1203,7 +1278,26 @@ fn sync_gallery_billboard(
         .as_deref()
         .map_or(BILLBOARD_WORLD_SIZE, |scene| scene.billboard_world_size);
     let geometry = gallery_geometry(in_world.size, world_size);
-    let pose = gallery_pose(camera, &geometry);
+    let mut obstacles = Vec::new();
+    if let Some((camera, perspective)) = camera {
+        let near = near_plane(perspective);
+        obstacles = scene_obstacles
+            .collect(camera)
+            .into_iter()
+            .chain(
+                cards
+                    .iter()
+                    .map(|(card, transform)| card_obstacle(card, transform, camera.translation)),
+            )
+            .map(|obstacle| obstacle.with_room_to_turn(camera, near))
+            .collect();
+    }
+    let pose = gallery_pose(camera, &geometry, &obstacles, world_size);
+    *answered = pause.discover_requests;
+    if let Ok((_, mut transform)) = gallery.single_mut() {
+        *transform = pose;
+        return;
+    }
     let root = commands
         .spawn((
             pose,
@@ -1502,6 +1596,15 @@ fn card_front_quad(
     )
 }
 
+/// A popped-out card as others have to keep clear of it. It turns with the
+/// camera as catalog pictures do.
+fn card_obstacle(card: &DiscoverWorldCard, transform: &Transform, camera_pos: Vec3) -> Obstacle {
+    Obstacle {
+        quad: card_front_quad(transform, card.half_extents, card.world_size, camera_pos),
+        turns: true,
+    }
+}
+
 /// Minimum forward depth from `camera` at which `quad` overlaps the 4-plane
 /// viewing pyramid of the card quad `card_corners` (clipped against the exact
 /// camera near plane so GPU-clipped geometry behind `near` is ignored), or
@@ -1513,13 +1616,28 @@ fn nearest_quad_depth_in_card_frustum(
     card_corners: [Vec3; 4],
     quad: [Vec3; 4],
 ) -> Option<f32> {
+    clip_to_card_frustum(camera, near, card_center, card_corners, quad)
+        .into_iter()
+        .map(|vertex| (vertex - camera.translation).dot(*camera.forward()))
+        .min_by(f32::total_cmp)
+}
+
+/// The part of `quad` seen through the silhouette of the card quad
+/// `card_corners`, as a polygon.
+fn clip_to_card_frustum(
+    camera: &Transform,
+    near: f32,
+    card_center: Vec3,
+    card_corners: [Vec3; 4],
+    quad: [Vec3; 4],
+) -> Vec<Vec3> {
     let cam = camera.translation;
     let forward = *camera.forward();
     let mut poly = quad.to_vec();
     poly = clip_polygon_plane(&poly, cam + forward * near, forward);
     for i in 0..4 {
         if poly.is_empty() {
-            return None;
+            return poly;
         }
         let a = card_corners[i] - cam;
         let b = card_corners[(i + 1) % 4] - cam;
@@ -1533,9 +1651,7 @@ fn nearest_quad_depth_in_card_frustum(
         }
         poly = clip_polygon_plane(&poly, cam, normal);
     }
-    poly.into_iter()
-        .map(|vertex| (vertex - cam).dot(forward))
-        .min_by(f32::total_cmp)
+    poly
 }
 
 /// Focused pose in front of where the player is looking, reusing
@@ -1587,7 +1703,7 @@ fn popout_card_pose(
         .fold(0.0_f32, f32::max);
     let span = front_half_span + back_half_span;
     let back_factor = 1.0 + back_half_span / desired_distance;
-    let d_min = perspective.near * (1.0 + 1e-4);
+    let d_min = nearest_place(camera_transform, perspective.near);
 
     // If an angled obstacle sweeps through the near plane near the edge of the
     // full silhouette, shrink the test silhouette so a smaller card can still
@@ -1618,7 +1734,7 @@ fn popout_card_pose(
     let mut final_depth = desired_distance;
     let mut final_scale = silhouette_scale;
     if let Some(obstacle_depth) = nearest_obstacle {
-        let desired_clearance = world_size * OBSTACLE_CLEARANCE_FRACTION;
+        let desired_clearance = obstacle_clearance(world_size, obstacle_depth);
         let desired_back = desired_distance * back_factor;
         if obstacle_depth < desired_back + desired_clearance || silhouette_scale < 1.0 {
             if obstacle_depth > d_min {
@@ -2204,6 +2320,59 @@ fn cancel_minimize_on_lift(
     }
 }
 
+/// The gallery's surface and drag bar, in the world.
+/// Where a card popped out into the scene goes: where [`popout_card_pose`] puts
+/// it, unless that is so nearly in the plane of something it covers or is
+/// covered by that the two would flicker. It comes in front of that then.
+fn popout_pose_in_scene(
+    camera: Option<(&Transform, Option<&PerspectiveProjection>)>,
+    mut obstacles: Vec<[Vec3; 4]>,
+    scene: &[Obstacle],
+    half_extents: Vec2,
+    facing: BillboardFacingAxis,
+    world_size: f32,
+) -> Transform {
+    let mut elsewhere: Vec<[Vec3; 4]> = scene.iter().map(|obstacle| obstacle.quad).collect();
+    loop {
+        let pose = popout_card_pose(camera, &obstacles, half_extents, facing, world_size);
+        let Some((camera, perspective)) = camera else {
+            return pose;
+        };
+        let corners = billboard_view_corners(
+            pose.translation,
+            pose.rotation,
+            half_extents * pose.scale.truncate(),
+        );
+        let depth = (pose.translation - camera.translation).dot(*camera.forward());
+        let clearance = obstacle_clearance(world_size, depth);
+        let known = obstacles.len();
+        elsewhere.retain(|&quad| {
+            let seen = clip_to_card_frustum(
+                camera,
+                near_plane(perspective),
+                pose.translation,
+                corners,
+                quad,
+            );
+            let off_plane = |point: &Vec3| (*point - pose.translation).dot(pose.rotation * Vec3::Z);
+            let coplanar =
+                !seen.is_empty() && seen.iter().all(|point| off_plane(point).abs() < clearance);
+            if coplanar {
+                obstacles.push(quad);
+            }
+            !coplanar
+        });
+        if obstacles.len() == known {
+            return pose;
+        }
+    }
+}
+
+fn gallery_quads(gallery_pose: &Transform, geometry: &FramedSurfaceGeometry) -> [[Vec3; 4]; 2] {
+    [geometry.content_pose(), geometry.bar_pose()]
+        .map(|part| unit_quad_corners(&GlobalTransform::from(*gallery_pose * part)))
+}
+
 /// Computes how far backward along `camera.forward()` a live Discover gallery
 /// must move so it sits cleanly behind a newly popped-out billboard at
 /// `card_pose` when the gallery overlaps the card's viewing frustum in front.
@@ -2237,12 +2406,7 @@ fn gallery_push_distance(
         .map(|corner| (*corner - cam).dot(forward))
         .fold((card_pose.translation - cam).dot(forward), f32::max);
     let required_depth = card_back + world_size * GALLERY_PUSH_CLEARANCE_FRACTION;
-    let base_quads = [
-        unit_quad_corners(&GlobalTransform::from(
-            *gallery_pose * geometry.content_pose(),
-        )),
-        unit_quad_corners(&GlobalTransform::from(*gallery_pose * geometry.bar_pose())),
-    ];
+    let base_quads = gallery_quads(gallery_pose, geometry);
     let overlap_at = |push: f32| -> Option<f32> {
         let shift = forward * push;
         base_quads
@@ -2291,6 +2455,50 @@ fn gallery_push_distance(
     upper_bound
 }
 
+/// The gallery at the size it has when nothing nearer makes it shrink, as much
+/// further away as it is larger, so it looks the same.
+fn grown_to_full_size(gallery: &Transform, camera_pos: Vec3) -> Transform {
+    let growth = (1.0 / gallery.scale.x).max(1.0);
+    Transform {
+        translation: camera_pos + (gallery.translation - camera_pos) * growth,
+        rotation: gallery.rotation,
+        scale: gallery.scale * growth,
+    }
+}
+
+/// Whether the gallery can move back from `before` to `after` without reaching
+/// any obstacle behind it, now or when that turns. Those already in front of
+/// it stay there.
+fn gallery_moves_back_clear<'a>(
+    camera: &Transform,
+    near: f32,
+    [before, after]: [&Transform; 2],
+    geometry: &FramedSurfaceGeometry,
+    mut obstacles: impl Iterator<Item = &'a Obstacle>,
+    world_size: f32,
+) -> bool {
+    let depth = |point: &Vec3| (*point - camera.translation).dot(*camera.forward());
+    let parts = gallery_quads(before, geometry)
+        .into_iter()
+        .zip(gallery_quads(after, geometry));
+    let parts: Vec<_> = parts
+        .map(|(before, after)| {
+            let front = before.iter().map(depth).fold(f32::INFINITY, f32::min);
+            let back = after.iter().map(depth).fold(near, f32::max);
+            (front, back + obstacle_clearance(world_size, back), after)
+        })
+        .collect();
+    obstacles.all(|obstacle| {
+        let turning = obstacle.with_room_to_turn(camera, near);
+        parts.iter().all(|&(front, clear, after)| {
+            let center = after.iter().sum::<Vec3>() * 0.25;
+            let seen = |quad| clip_to_card_frustum(camera, near, center, after, quad);
+            seen(turning).iter().all(|point| depth(point) >= clear)
+                || seen(obstacle.quad).iter().all(|point| depth(point) < front)
+        })
+    })
+}
+
 /// Spawns, moves, or retires world cards from the commands queued by the
 /// Review UI, keeping `Panel.world_cards` in step with the entities that
 /// actually exist.
@@ -2331,6 +2539,7 @@ fn drain_world_commands(
         &UiGlobalTransform,
         &InheritedVisibility,
     )>,
+    scene_obstacles: SceneObstacles,
 ) {
     let world_size = scene
         .as_deref()
@@ -2358,13 +2567,14 @@ fn drain_world_commands(
     let mut live_gallery = gallery_root.as_ref().map(|(_, transform)| **transform);
     let pending: Vec<_> = panel.world_commands.drain(..).collect();
     let mut spawned_now: HashSet<String> = HashSet::new();
-    let mut active_card_quads: Vec<(String, [Vec3; 4])> = cards
+    let mut scene_now = None;
+    let mut active_cards: Vec<(String, Obstacle)> = cards
         .iter()
         .filter(|(_, _, _, minimizing)| minimizing.is_none())
         .map(|(_, card, transform, _)| {
             (
                 card.digest.clone(),
-                card_front_quad(transform, card.half_extents, card.world_size, camera_pos),
+                card_obstacle(card, transform, camera_pos),
             )
         })
         .collect();
@@ -2374,7 +2584,7 @@ fn drain_world_commands(
                 if let Some((entity, _, transform, _)) =
                     cards.iter().find(|(_, card, _, _)| card.digest == digest)
                 {
-                    active_card_quads.retain(|(d, _)| d != &digest);
+                    active_cards.retain(|(d, _)| d != &digest);
                     let (local_end, fallback_end, in_place) = match live_gallery {
                         Some(gallery_pose) => {
                             // The grid can scroll or reflow while the card is in the world.
@@ -2424,39 +2634,83 @@ fn drain_world_commands(
                             .filter(|size| size.x > 0 && size.y > 0)
                     });
                 let half_extents = content_half_extents(source_size, world_size);
+                active_cards.retain(|(d, _)| d != &digest);
                 // Frame the popped-out card at its natural full size against
                 // other active popped-out cards only; if the Discover gallery
                 // sits closely in front of it, push Discover back behind it
                 // instead of shrinking the popped-out card (and leave Discover
                 // untouched when opened from the side).
-                let card_obstacles: Vec<[Vec3; 4]> = active_card_quads
-                    .iter()
-                    .filter(|(d, _)| d != &digest)
-                    .map(|(_, quad)| *quad)
-                    .collect();
-                let pose =
-                    popout_card_pose(camera, &card_obstacles, half_extents, axis, world_size);
-                if let Some(current_gallery) = live_gallery.as_mut() {
-                    let push = gallery_push_distance(
+                let near = near_plane(camera.and_then(|(_, perspective)| perspective));
+                let scene_now = scene_now.get_or_insert_with(|| {
+                    camera_transform.map_or_else(Vec::new, |camera| scene_obstacles.collect(camera))
+                });
+                let card_quads: Vec<_> = active_cards.iter().map(|(_, card)| card.quad).collect();
+                let pose_before = |obstacles| {
+                    popout_pose_in_scene(
                         camera,
-                        current_gallery,
-                        &geometry,
-                        &pose,
+                        obstacles,
+                        scene_now,
                         half_extents,
+                        axis,
                         world_size,
-                    );
-                    if push > 0.0 {
-                        let shift = camera_forward * push;
-                        current_gallery.translation += shift;
-                        if let Some((_, gallery_transform)) = gallery_root.as_mut() {
-                            gallery_transform.translation += shift;
+                    )
+                };
+                let mut pose = pose_before(card_quads.clone());
+                if let Some(current_gallery) = live_gallery.as_mut() {
+                    let push = |gallery: &Transform| {
+                        gallery_push_distance(
+                            camera,
+                            gallery,
+                            &geometry,
+                            &pose,
+                            half_extents,
+                            world_size,
+                        )
+                    };
+                    if push(current_gallery) > 0.0 {
+                        let mut pushed = grown_to_full_size(current_gallery, camera_pos);
+                        pushed.translation += camera_forward * push(&pushed);
+                        if camera_transform.is_none_or(|camera| {
+                            gallery_moves_back_clear(
+                                camera,
+                                near,
+                                [current_gallery, &pushed],
+                                &geometry,
+                                scene_now
+                                    .iter()
+                                    .chain(active_cards.iter().map(|(_, card)| card)),
+                                world_size,
+                            )
+                        }) {
+                            *current_gallery = pushed;
+                            if let Some((_, gallery_transform)) = gallery_root.as_mut() {
+                                **gallery_transform = pushed;
+                            }
+                        } else {
+                            // Pushed back, Discover would cut into what is
+                            // behind it, so the card comes in front of it
+                            // instead, with room to turn with the view.
+                            let radius = half_extents.length() * pose.scale.x;
+                            let gallery = gallery_quads(current_gallery, &geometry);
+                            pose = pose_before(
+                                card_quads
+                                    .into_iter()
+                                    .chain(gallery.map(|quad| {
+                                        camera_transform.map_or(quad, |camera| {
+                                            allow_for_turning(quad, radius, camera, near)
+                                        })
+                                    }))
+                                    .collect(),
+                            );
                         }
                     }
                 }
-                active_card_quads.retain(|(d, _)| d != &digest);
-                active_card_quads.push((
+                active_cards.push((
                     digest.clone(),
-                    card_front_quad(&pose, half_extents, world_size, camera_pos),
+                    Obstacle {
+                        quad: card_front_quad(&pose, half_extents, world_size, camera_pos),
+                        turns: true,
+                    },
                 ));
                 let target_world = live_gallery.map(|gallery_pose| {
                     gallery_content_world_center(&gallery_pose, size, world_size)
@@ -5187,7 +5441,12 @@ mod tests {
             ..default()
         };
         let geometry = gallery_geometry(DISCOVER_UI_LOGICAL_SIZE, BILLBOARD_WORLD_SIZE);
-        let pose = gallery_pose(Some((&camera, Some(&perspective))), &geometry);
+        let pose = gallery_pose(
+            Some((&camera, Some(&perspective))),
+            &geometry,
+            &[],
+            BILLBOARD_WORLD_SIZE,
+        );
         assert_eq!(
             pose.rotation, camera_rot,
             "Discover gallery spawns square to the camera, matching live windows"
@@ -5649,7 +5908,12 @@ mod tests {
             .id();
 
         let geometry = gallery_geometry(DISCOVER_UI_LOGICAL_SIZE, BILLBOARD_WORLD_SIZE);
-        let root_pose = gallery_pose(Some((&Transform::IDENTITY, None)), &geometry);
+        let root_pose = gallery_pose(
+            Some((&Transform::IDENTITY, None)),
+            &geometry,
+            &[],
+            BILLBOARD_WORLD_SIZE,
+        );
         let surface_global = GlobalTransform::from(root_pose) * geometry.content_pose();
         app.world_mut().spawn((
             DiscoverGallerySurface,
@@ -6813,5 +7077,533 @@ mod tests {
             perspective.virtual_size,
             (DISCOVER_UI_LOGICAL_SIZE.as_vec2() * 8.0).round()
         );
+    }
+
+    /// A scene with one square picture and one closed folder holding two,
+    /// each centered where given.
+    fn scene_of(picture: Option<Vec3>, folder: Option<Vec3>) -> ExplorerScene {
+        let point = |image_id: usize, group: Option<&str>| -> spatial_api::ProjectionPoint {
+            serde_json::from_value(serde_json::json!({
+                "image_id": image_id,
+                "path": format!("{image_id}.png"),
+                "position": [0.0, 0.0, 0.0],
+                "group": group.map(|key| serde_json::json!({
+                    "key": key, "index": [0, 0, 0], "offset": [0.0, 0.0, 0.0],
+                })),
+                "width": 512,
+                "height": 512,
+                "media_type": "image",
+                "duration_seconds": null,
+                "coordinate_labels": [null, null, null],
+            }))
+            .unwrap()
+        };
+        let mut scene = crate::tests::test_scene();
+        scene.projection.points = picture
+            .iter()
+            .map(|_| point(1, None))
+            .chain(
+                folder
+                    .iter()
+                    .flat_map(|_| [point(2, Some("album")), point(3, Some("album"))]),
+            )
+            .collect();
+        let laid_out = crate::folders::lay_out_points(
+            &scene.projection,
+            &crate::folders::FolderLayoutInput {
+                cube_size: BILLBOARD_WORLD_SIZE,
+                open: Default::default(),
+                origin: Vec3::ZERO,
+                anchor: None,
+                revision: 0,
+                arrangement: crate::folders::ManualArrangement::default().snapshot(),
+            },
+        );
+        scene.image_points = laid_out.points;
+        scene.folders = laid_out.folders;
+        for shown in &mut scene.image_points {
+            shown.position = if shown.image_id == 1 { picture } else { folder }.unwrap();
+        }
+        for shown in &mut scene.folders.folders {
+            shown.center = folder.unwrap();
+        }
+        assert_eq!(scene.folders.folders.len(), usize::from(folder.is_some()));
+        scene
+    }
+
+    fn wide_perspective(aspect_ratio: f32) -> PerspectiveProjection {
+        PerspectiveProjection {
+            fov: 45.0_f32.to_radians(),
+            aspect_ratio,
+            ..default()
+        }
+    }
+
+    fn set_camera(app: &mut App, pose: Transform, perspective: &PerspectiveProjection) {
+        let world = app.world_mut();
+        let mut cameras =
+            world.query_filtered::<(&mut Transform, &mut Projection), With<FlyCamera>>();
+        let (mut transform, mut projection) = cameras.single_mut(world).unwrap();
+        *transform = pose;
+        *projection = Projection::Perspective(perspective.clone());
+    }
+
+    /// The least distance, in steps of the scene's 32-bit float depth buffer,
+    /// by which `front` lies before `behind` on the lines of sight through a
+    /// grid over `front`. Both go through the same single-precision matrices
+    /// as on the GPU. `None` where they never overlap.
+    fn depth_steps_between(
+        camera: &Transform,
+        perspective: &PerspectiveProjection,
+        front: [Vec3; 4],
+        behind: [Vec3; 4],
+    ) -> Option<i64> {
+        use bevy::camera::CameraProjection;
+        let clip_from_world = perspective.get_clip_from_view() * camera.to_matrix().inverse();
+        let depth = |point: Vec3| {
+            let clip = clip_from_world * point.extend(1.0);
+            (clip.z / clip.w).to_bits() as i64
+        };
+        let eye = camera.translation;
+        let [corner, right, _, up] = behind;
+        let (across, along) = (right - corner, up - corner);
+        let normal = across.cross(along).normalize();
+        let steps = 24;
+        (0..=steps)
+            .flat_map(|x| (0..=steps).map(move |y| (x, y)))
+            .filter_map(|(x, y)| {
+                let (u, v) = (x as f32 / steps as f32, y as f32 / steps as f32);
+                let seen = front[0] + (front[1] - front[0]) * u + (front[3] - front[0]) * v;
+                let sight = seen - eye;
+                let reach = (corner - eye).dot(normal) / sight.dot(normal);
+                let hit = eye + sight * reach;
+                let local = hit - corner;
+                let inside = (0.0..=1.0).contains(&(local.dot(across) / across.length_squared()))
+                    && (0.0..=1.0).contains(&(local.dot(along) / along.length_squared()));
+                let visible = (hit - eye).dot(*camera.forward()) > perspective.near;
+                (reach > 0.0 && inside && visible).then(|| depth(seen) - depth(hit))
+            })
+            .min()
+    }
+
+    /// Far more than the rounding of the scene's matrices moves a depth, so
+    /// neither surface flickers through the other.
+    const SAFE_DEPTH_STEPS: i64 = 1_000;
+
+    fn assert_gallery_in_front(
+        app: &mut App,
+        camera: &Transform,
+        perspective: &PerspectiveProjection,
+        obstacles: &[[Vec3; 4]],
+        context: &str,
+    ) -> Transform {
+        let entity = gallery_entity(app).expect("gallery");
+        let pose = *app.world().get::<Transform>(entity).unwrap();
+        let geometry = gallery_geometry(DISCOVER_UI_LOGICAL_SIZE, BILLBOARD_WORLD_SIZE);
+        let mut overlaps = 0;
+        for front in gallery_quads(&pose, &geometry) {
+            for &behind in obstacles {
+                if let Some(steps) = depth_steps_between(camera, perspective, front, behind) {
+                    overlaps += 1;
+                    assert!(
+                        steps > SAFE_DEPTH_STEPS,
+                        "{context}: only {steps} depth steps in front"
+                    );
+                }
+            }
+        }
+        assert!(overlaps > 0, "{context}: the obstacle must be in the way");
+        pose
+    }
+
+    #[test]
+    fn discover_opens_in_front_of_nearer_pictures_folders_windows_and_cards() {
+        let geometry = gallery_geometry(DISCOVER_UI_LOGICAL_SIZE, BILLBOARD_WORLD_SIZE);
+        let half = Vec2::splat(BILLBOARD_WORLD_SIZE * 0.5);
+        // The last window is so narrow that Discover opens 1,200 units away.
+        for (origin, aspect) in [
+            (Vec3::ZERO, 16.0 / 9.0),
+            (Vec3::splat(3000.0), 32.0 / 9.0),
+            (Vec3::new(20_000.0, -6_000.0, 15_000.0), 16.0 / 9.0),
+            (Vec3::splat(3000.0), 0.01),
+        ] {
+            let camera = Transform::from_translation(origin)
+                .with_rotation(crate::fly_camera_rotation(0.7, -0.3));
+            let perspective = wide_perspective(aspect);
+            let ahead = |depth: f32| camera.translation + camera.forward() * depth;
+            let distance = gallery_spawn_distance(&geometry, Some(&perspective));
+            for depth in [0.13, 0.25, 0.6, 2.0, 5.0, 7.0, 7.3, 150.0, 1_150.0] {
+                if depth > distance * 1.2 {
+                    continue;
+                }
+                let picture = billboard_view_corners(ahead(depth), camera.rotation, half);
+                for kind in ["picture", "folder", "window", "card"] {
+                    let mut app = lifecycle_app();
+                    set_camera(&mut app, camera, &perspective);
+                    let obstacles = match kind {
+                        "picture" => {
+                            app.insert_resource(scene_of(Some(ahead(depth)), None));
+                            vec![picture]
+                        }
+                        "folder" => {
+                            // Its nearest corner, not its center, is `depth` away.
+                            let reach =
+                                Vec3::splat(BILLBOARD_WORLD_SIZE * 0.5).dot(camera.forward().abs());
+                            let scene = scene_of(None, Some(ahead(depth + reach)));
+                            let folder = &scene.folders.folders[0];
+                            let faces =
+                                crate::scene_obstacles::box_faces(folder.center, folder.size * 0.5);
+                            app.insert_resource(scene);
+                            faces.to_vec()
+                        }
+                        "window" => {
+                            let bounds = Rect::from_center_size(Vec2::ZERO, half * 2.0);
+                            let pose = Transform::from_translation(ahead(depth))
+                                .with_rotation(camera.rotation);
+                            app.world_mut().spawn((
+                                pose,
+                                GlobalTransform::from(pose),
+                                InheritedVisibility::VISIBLE,
+                                Placeable {
+                                    grab: bounds,
+                                    bounds,
+                                },
+                            ));
+                            vec![picture]
+                        }
+                        _ => {
+                            app.world_mut()
+                                .resource_mut::<PauseMenuState>()
+                                .close_discovery();
+                            app.world_mut()
+                                .resource_mut::<Panel>()
+                                .world_commands
+                                .push_back(DiscoverWorldCommand::SpawnBillboard {
+                                    digest: "dig".into(),
+                                    tile_rect: Rect::new(0.0, 0.0, 100.0, 100.0),
+                                    bucket: 256,
+                                });
+                            app.update();
+                            let card = card_entity(&mut app, "dig").unwrap();
+                            let mut pose = app.world_mut().get_mut::<Transform>(card).unwrap();
+                            pose.translation = ahead(depth);
+                            app.world_mut()
+                                .resource_mut::<PauseMenuState>()
+                                .open_discovery();
+                            vec![picture]
+                        }
+                    };
+                    app.update();
+                    let context = format!("{kind} {depth} away, from {origin}");
+                    let pose = assert_gallery_in_front(
+                        &mut app,
+                        &camera,
+                        &perspective,
+                        &obstacles,
+                        &context,
+                    );
+                    // It fills the same share of the view however near it stands.
+                    let middle =
+                        pose.transform_point(geometry.placeable().bounds.center().extend(0.0));
+                    let distance = (middle - camera.translation).dot(*camera.forward());
+                    assert!(
+                        distance > perspective.near,
+                        "{context}: before the near plane"
+                    );
+                    let visible = 2.0 * distance * (perspective.fov * 0.5).tan();
+                    let share = (geometry.footprint * pose.scale.truncate())
+                        / Vec2::new(visible * aspect, visible);
+                    let share = share.max_element();
+                    assert!(
+                        (share - GALLERY_VIEW_SHARE).abs() < 5e-3,
+                        "{context}: fills {share} of the view"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_picture_is_in_the_way_by_the_shape_that_is_drawn() {
+        use crate::image_loading::{make_test_resident, ImageLoadingState};
+        use bevy::ecs::system::RunSystemOnce;
+
+        let mut world = World::new();
+        world.init_resource::<Assets<Image>>();
+        world.insert_resource(ImageLoadingState::new(Vec::new(), 64 * 1024 * 1024, 4, 0));
+        let scene = scene_of(Some(Vec3::ZERO), None);
+        let mut point = scene.image_points[0].clone();
+        world.insert_resource(scene);
+        let half_extent = |world: &mut World| {
+            world
+                .run_system_once(|obstacles: SceneObstacles| {
+                    let camera = Transform::from_xyz(0.0, 0.0, 50.0);
+                    let [a, b, c, _] = obstacles.collect(&camera)[0].quad;
+                    Vec2::new(a.distance(b), b.distance(c)) * 0.5
+                })
+                .unwrap()
+        };
+        let listed = Vec2::splat(BILLBOARD_WORLD_SIZE * 0.5);
+        assert!(half_extent(&mut world).abs_diff_eq(listed, 1e-4));
+        point.source_size = Some(UVec2::new(400, 100));
+        make_test_resident(&mut world, point);
+        let drawn = listed * Vec2::new(1.0, 0.25);
+        assert!(half_extent(&mut world).abs_diff_eq(drawn, 1e-4));
+    }
+
+    #[test]
+    fn discover_stays_past_the_near_plane_when_something_crosses_it() {
+        let geometry = gallery_geometry(DISCOVER_UI_LOGICAL_SIZE, BILLBOARD_WORLD_SIZE);
+        let half = Vec2::splat(BILLBOARD_WORLD_SIZE * 0.5);
+        let perspective = wide_perspective(16.0 / 9.0);
+        for origin in [Vec3::ZERO, Vec3::new(20_000.0, -6_000.0, 15_000.0)] {
+            let camera = Transform::from_translation(origin)
+                .with_rotation(crate::fly_camera_rotation(0.7, -0.3));
+            for (depth, tilt) in [(0.1, 0.0), (0.1001, 0.0), (0.5, 60.0_f32), (-0.2, -80.0)] {
+                let center = origin + camera.forward() * depth;
+                let rotation = camera.rotation * Quat::from_rotation_y(tilt.to_radians());
+                let obstacle = billboard_view_corners(center, rotation, half);
+                let pose = gallery_pose(
+                    Some((&camera, Some(&perspective))),
+                    &geometry,
+                    &[obstacle],
+                    BILLBOARD_WORLD_SIZE,
+                );
+                let nearest = gallery_quads(&pose, &geometry)
+                    .iter()
+                    .flatten()
+                    .map(|corner| (*corner - origin).dot(*camera.forward()))
+                    .fold(f32::INFINITY, f32::min);
+                assert!(
+                    nearest > perspective.near,
+                    "{depth} away, tilted {tilt}, from {origin}: {nearest}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_picture_behind_the_gallery_turns_with_the_view_without_cutting_through() {
+        let half = Vec2::splat(BILLBOARD_WORLD_SIZE * 0.5);
+        let perspective = wide_perspective(16.0 / 9.0);
+        // As near as 1.8, only the near plane limits how far in front it opens.
+        for depth in [1.8, 2.5, 4.0, 6.0, 8.0] {
+            let mut app = lifecycle_app();
+            let camera = Transform::IDENTITY;
+            set_camera(&mut app, camera, &perspective);
+            let center = Vec3::NEG_Z * depth;
+            app.insert_resource(scene_of(Some(center), None));
+            app.update();
+            let entity = gallery_entity(&mut app).unwrap();
+            let gallery = *app.world().get::<Transform>(entity).unwrap();
+            for (yaw, pitch) in [(25.0, 0.0), (-25.0, 0.0), (0.0, 25.0), (15.0, -15.0_f32)] {
+                let turned =
+                    Quat::from_euler(EulerRot::YXZ, f32::to_radians(yaw), pitch.to_radians(), 0.0);
+                for corner in billboard_view_corners(center, turned, half) {
+                    let before = (gallery.rotation.inverse() * (corner - gallery.translation)).z;
+                    assert!(
+                        before < 0.0,
+                        "{depth} away, turned {yaw}/{pitch}: a corner stands {before} before it"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn discover_comes_back_in_front_only_when_asked_for_again() {
+        let mut app = lifecycle_app();
+        app.update();
+        let entity = gallery_entity(&mut app).unwrap();
+        let first = *app.world().get::<Transform>(entity).unwrap();
+        let moved = first.with_translation(first.translation + Vec3::new(9.0, 1.0, -30.0));
+        *app.world_mut().get_mut::<Transform>(entity).unwrap() = moved;
+        let camera = Transform::from_xyz(40.0, 2.0, 10.0)
+            .with_rotation(crate::fly_camera_rotation(2.0, 0.1));
+        let perspective = wide_perspective(16.0 / 9.0);
+        set_camera(&mut app, camera, &perspective);
+        for _ in 0..3 {
+            app.update();
+        }
+        assert_eq!(
+            app.world().get::<Transform>(entity),
+            Some(&moved),
+            "open, Discover stays where it was left"
+        );
+
+        app.world_mut()
+            .resource_mut::<PauseMenuState>()
+            .open_discovery();
+        app.update();
+        assert_eq!(gallery_entity(&mut app), Some(entity), "the same gallery");
+        let geometry = gallery_geometry(DISCOVER_UI_LOGICAL_SIZE, BILLBOARD_WORLD_SIZE);
+        assert_eq!(
+            app.world().get::<Transform>(entity),
+            Some(&gallery_pose(
+                Some((&camera, Some(&perspective))),
+                &geometry,
+                &[],
+                BILLBOARD_WORLD_SIZE,
+            ))
+        );
+    }
+
+    fn pop_out(app: &mut App, digest: &str) -> (Entity, Transform) {
+        app.world_mut()
+            .resource_mut::<Panel>()
+            .world_commands
+            .push_back(DiscoverWorldCommand::SpawnBillboard {
+                digest: digest.into(),
+                tile_rect: Rect::new(0.0, 0.0, 100.0, 100.0),
+                bucket: 256,
+            });
+        app.update();
+        let card = card_entity(app, digest).unwrap();
+        (card, *app.world().get::<Transform>(card).unwrap())
+    }
+
+    #[test]
+    fn a_popped_out_card_dodges_only_what_it_would_flicker_against() {
+        let half = Vec2::splat(BILLBOARD_WORLD_SIZE * 0.5);
+        let perspective = wide_perspective(16.0 / 9.0);
+        let camera = Transform::from_xyz(300.0, -40.0, 90.0)
+            .with_rotation(crate::fly_camera_rotation(0.7, -0.3));
+        let ahead = |depth: f32| camera.translation + camera.forward() * depth;
+        let popped_out = |picture: Option<Vec3>| {
+            let mut app = lifecycle_app();
+            app.world_mut()
+                .resource_mut::<PauseMenuState>()
+                .close_discovery();
+            set_camera(&mut app, camera, &perspective);
+            app.insert_resource(scene_of(picture, None));
+            pop_out(&mut app, "dig").1
+        };
+        let alone = popped_out(None);
+        let depth = (alone.translation - camera.translation).dot(*camera.forward());
+        for clear in [1.0, depth - 0.5, depth + 0.5] {
+            assert_eq!(popped_out(Some(ahead(clear))), alone, "{clear} away");
+        }
+        for offset in [-0.05, 0.0, 0.0001, 0.05] {
+            let center = ahead(depth + offset);
+            let card = popped_out(Some(center));
+            let quad = billboard_view_corners(
+                card.translation,
+                card.rotation,
+                half * card.scale.truncate(),
+            );
+            let picture = billboard_view_corners(center, camera.rotation, half);
+            let steps = depth_steps_between(&camera, &perspective, quad, picture).unwrap();
+            assert!(steps > SAFE_DEPTH_STEPS, "{offset}: {steps} depth steps");
+            assert!(card.scale.x > 0.95, "{offset}: shrunk to {}", card.scale.x);
+        }
+    }
+
+    #[test]
+    fn discover_makes_way_for_a_card_without_backing_into_another() {
+        let perspective = wide_perspective(16.0 / 9.0);
+        let camera = Transform::IDENTITY;
+        let mut app = lifecycle_app();
+        set_camera(&mut app, camera, &perspective);
+        app.update();
+        let gallery = gallery_entity(&mut app).unwrap();
+        let before = *app.world().get::<Transform>(gallery).unwrap();
+        let (other, _) = pop_out(&mut app, "other");
+        *app.world_mut().get_mut::<Transform>(gallery).unwrap() = before;
+        // Behind Discover, where moving back would take it.
+        let behind = Transform::from_translation(before.translation.with_x(0.0).with_y(0.0))
+            * Transform::from_xyz(0.0, 0.0, -0.9);
+        *app.world_mut().get_mut::<Transform>(other).unwrap() = behind;
+        pop_out(&mut app, "dig");
+        let half = Vec2::splat(BILLBOARD_WORLD_SIZE * 0.5);
+        let card = billboard_view_corners(behind.translation, behind.rotation, half);
+        assert_gallery_in_front(&mut app, &camera, &perspective, &[card], "another card");
+    }
+
+    #[test]
+    fn a_shrunken_gallery_is_not_pushed_through_a_gap_in_the_scene() {
+        let half = Vec2::splat(BILLBOARD_WORLD_SIZE * 0.5);
+        let perspective = wide_perspective(16.0 / 9.0);
+        let camera = Transform::IDENTITY;
+        // Above and to the right, so the middle of the view is free.
+        let center = Vec3::new(3.0, 3.0, -4.0);
+        let picture = billboard_view_corners(center, camera.rotation, half);
+        let mut app = lifecycle_app();
+        set_camera(&mut app, camera, &perspective);
+        app.insert_resource(scene_of(Some(center), None));
+        app.update();
+        let (_, card) = pop_out(&mut app, "dig");
+        let gallery = assert_gallery_in_front(
+            &mut app,
+            &camera,
+            &perspective,
+            &[picture],
+            "after a pop-out",
+        );
+        assert!(card.translation.z > gallery.translation.z, "card in front");
+    }
+
+    #[test]
+    fn a_card_popped_out_between_scene_and_gallery_leaves_a_gap_to_both() {
+        let half = Vec2::splat(BILLBOARD_WORLD_SIZE * 0.5);
+        let perspective = wide_perspective(16.0 / 9.0);
+        let camera = Transform::IDENTITY;
+        // Behind the gallery there is room for it to move back, then not.
+        for (depth, moves) in [(40.0, true), (9.5, false), (3.0, false)] {
+            let center = Vec3::NEG_Z * depth;
+            let picture = billboard_view_corners(center, camera.rotation, half);
+            let mut app = lifecycle_app();
+            set_camera(&mut app, camera, &perspective);
+            app.insert_resource(scene_of(Some(center), None));
+            app.update();
+            let gallery = gallery_entity(&mut app).unwrap();
+            let before = *app.world().get::<Transform>(gallery).unwrap();
+            app.world_mut()
+                .resource_mut::<Panel>()
+                .world_commands
+                .push_back(DiscoverWorldCommand::SpawnBillboard {
+                    digest: "dig".into(),
+                    tile_rect: Rect::new(0.0, 0.0, 100.0, 100.0),
+                    bucket: 256,
+                });
+            app.update();
+            let after = assert_gallery_in_front(
+                &mut app,
+                &camera,
+                &perspective.clone(),
+                &[picture],
+                &format!("picture {depth} away, after a pop-out"),
+            );
+            assert_eq!(after != before, moves, "picture {depth} away");
+            let card = card_entity(&mut app, "dig").unwrap();
+            let card_pose = *app.world().get::<Transform>(card).unwrap();
+            let card_quad = billboard_view_corners(
+                card_pose.translation,
+                card_pose.rotation,
+                half * card_pose.scale.truncate(),
+            );
+            let geometry = gallery_geometry(DISCOVER_UI_LOGICAL_SIZE, BILLBOARD_WORLD_SIZE);
+            for behind in gallery_quads(&after, &geometry)
+                .into_iter()
+                .chain([picture])
+            {
+                if let Some(steps) = depth_steps_between(&camera, &perspective, card_quad, behind) {
+                    assert!(steps > SAFE_DEPTH_STEPS, "{depth}: {steps} depth steps");
+                }
+            }
+            if moves {
+                continue;
+            }
+            for yaw in [-25.0_f32, 25.0] {
+                let turned = billboard_view_corners(
+                    card_pose.translation,
+                    Quat::from_rotation_y(yaw.to_radians()),
+                    half * card_pose.scale.truncate(),
+                );
+                for corner in turned {
+                    let before = (after.rotation.inverse() * (corner - after.translation)).z;
+                    assert!(before > 0.0, "{depth}, turned {yaw}: {before} before it");
+                }
+            }
+        }
     }
 }

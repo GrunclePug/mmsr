@@ -120,6 +120,7 @@ mod discovery_previews;
 mod performance;
 mod plugins_client;
 mod point_cloud;
+mod scene_obstacles;
 mod scenery;
 mod scores;
 mod search;
@@ -4365,6 +4366,8 @@ mod tests {
     /// Cutting away what is near would leave a hole in the picture.
     #[test]
     fn the_cutaway_spares_a_morph() {
+        use bevy::ecs::system::RunSystemOnce;
+
         let mut app = App::new();
         app.init_resource::<ControlPanelState>()
             .init_resource::<ButtonInput<MouseButton>>()
@@ -4400,16 +4403,25 @@ mod tests {
         app.world_mut()
             .entity_mut(billboard)
             .insert(Visibility::Inherited);
-        let mut visibility_with = |morph: ImageMorph| {
+        app.world_mut().resource_mut::<ExplorerScene>().image_points = points.to_vec();
+        // Its visibility, and whether a panel opens in front of it.
+        let mut shown_with = |morph: ImageMorph| {
             app.insert_resource(morph);
             app.update();
-            *app.world().get::<Visibility>(billboard).unwrap()
+            let in_the_way = app
+                .world_mut()
+                .run_system_once(|obstacles: scene_obstacles::SceneObstacles| {
+                    !obstacles.collect(&Transform::IDENTITY).is_empty()
+                })
+                .unwrap();
+            let visibility = *app.world().get::<Visibility>(billboard).unwrap();
+            (visibility, in_the_way)
         };
         let cut = ImageMorph::default;
         let morphing = || ImageMorph::displacing(&points, Transform::IDENTITY);
-        assert_eq!(visibility_with(cut()), Visibility::Hidden);
-        assert_eq!(visibility_with(morphing()), Visibility::Inherited);
-        assert_eq!(visibility_with(cut()), Visibility::Hidden);
+        assert_eq!(shown_with(cut()), (Visibility::Hidden, false));
+        assert_eq!(shown_with(morphing()), (Visibility::Inherited, true));
+        assert_eq!(shown_with(cut()), (Visibility::Hidden, false));
     }
 
     #[test]

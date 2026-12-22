@@ -6276,6 +6276,18 @@ mod discover_layout_tests {
     }
 
     #[test]
+    fn asking_for_an_open_discover_keeps_its_tab_and_preview() {
+        let mut app = rv_review(UVec2::new(1440, 900), 12);
+        let mut panel = app.world_mut().resource_mut::<Panel>();
+        panel.review.preview_digest = Some("dig-002".into());
+        panel.open_plain();
+        assert_eq!(panel.review.preview_digest.as_deref(), Some("dig-002"));
+        panel.workspace = DiscoveryWorkspace::Target;
+        panel.open_plain();
+        assert_eq!(panel.workspace, DiscoveryWorkspace::Target);
+    }
+
+    #[test]
     fn asking_for_discover_collapses_the_right_drawers_once() {
         use crate::plugin_surfaces::{
             PluginPanelAnchor, PluginUiNode, PluginUiPanelSpec, PluginUiSurfaces, PluginUiWidget,
