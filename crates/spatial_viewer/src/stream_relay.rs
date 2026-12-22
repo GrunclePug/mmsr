@@ -509,13 +509,17 @@ mod tests {
 
     #[test]
     fn a_paused_video_is_not_dropped() {
-        // More than the sockets between the host and the reader can hold.
+        // More than the sockets between the host and the reader can hold,
+        // sent in small pieces: Windows takes one of any size at once.
         const BYTES: usize = 64 * 1024 * 1024;
+        const PIECE: usize = 64 * 1024;
         assert!(holds_with_slack(|timeout| {
             let (sent_all, all_sent) = std::sync::mpsc::channel();
             let (url, serving) = upstream(move |mut connection| {
                 let _ = connection.write_all(head(BYTES).as_bytes());
-                let _ = connection.write_all(&vec![0; BYTES]);
+                for _ in 0..BYTES / PIECE {
+                    let _ = connection.write_all(&[0; PIECE]);
+                }
                 sent_all.send(()).unwrap();
             });
             let paused = ask(timeout, &url);
@@ -523,6 +527,7 @@ mod tests {
             let host_is_held_up = all_sent.try_recv().is_err();
             let received = body_length(paused);
             finish(&url, serving);
+            println!("{timeout:?}: held up {host_is_held_up}, {received} bytes received");
             host_is_held_up && received == BYTES
         }));
     }
