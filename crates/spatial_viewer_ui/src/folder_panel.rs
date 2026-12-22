@@ -52,7 +52,7 @@ pub struct FolderControls {
     pub open_count: usize,
     pub display: FolderDisplay,
     request: Option<FolderRequest>,
-    pill_expanded: bool,
+    pub(crate) pill_expanded: bool,
 }
 
 impl Default for FolderControls {

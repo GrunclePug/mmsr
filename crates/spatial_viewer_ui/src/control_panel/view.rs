@@ -58,6 +58,7 @@ const WELL_PADDING: f32 = 10.0;
 const HEADER_SELECT_WIDTH_PERCENT: f32 = 64.0;
 /// Vertical padding inside the panel chassis.
 pub(super) const PILL_PADDING_Y: f32 = 10.0;
+const PILL_PADDING_X: f32 = 12.0;
 /// Gap between the panel's header and its body.
 pub(super) const PILL_ROW_GAP: f32 = 10.0;
 /// From the panel's top edge to the top of its body.
@@ -291,7 +292,7 @@ pub(crate) fn spawn_control_panel_pill(parent: &mut ChildSpawnerCommands) {
             Node {
                 width: Val::Px(super::PILL_COLLAPSED_WIDTH),
                 max_width: Val::Vw(94.0),
-                padding: UiRect::axes(Val::Px(12.0), Val::Px(PILL_PADDING_Y)),
+                padding: UiRect::axes(Val::Px(PILL_PADDING_X), Val::Px(PILL_PADDING_Y)),
                 flex_direction: FlexDirection::Column,
                 row_gap: Val::Px(PILL_ROW_GAP),
                 ..default()
@@ -337,6 +338,11 @@ pub(crate) fn spawn_control_panel_pill(parent: &mut ChildSpawnerCommands) {
                 ));
                 spawn_status_strip(expanded);
             });
+            crate::hud_frame::spawn_panel_scroll_bar::<ControlPanelBody>(
+                pill,
+                PILL_BODY_TOP,
+                PILL_PADDING_X,
+            );
             spawn_control_dropdown_menu(pill);
         });
 }

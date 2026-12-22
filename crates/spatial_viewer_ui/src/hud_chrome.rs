@@ -16,9 +16,9 @@ use crate::hud_style::{
 };
 use crate::session_hud::SessionPillLane;
 use crate::{
-    display_if, hud_gizmo_rect, hud_safe_frame, Action, ControlBindings, ControlPanelState,
-    DebugSettings, NavigationSettings, PauseMenuState, PerformanceMetrics, ViewerUiButton,
-    ViewerUiPanel, ViewerUiText,
+    display_if, hud_gizmo_rect, hud_safe_frame, Action, BillboardControls, ControlBindings,
+    ControlPanelState, DebugSettings, FolderControls, NavigationSettings, PauseMenuState,
+    PerformanceMetrics, SearchControls, ViewerUiButton, ViewerUiPanel, ViewerUiText,
 };
 
 /// Fits and updates the themed chrome spawned by the viewer UI.
@@ -41,7 +41,8 @@ impl Plugin for HudFramePlugin {
                     sync_menu_layout
                         .before(UiSystems::Stack)
                         .before(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate),
-                    crate::hud_frame::sync_right_column_scroll_bar,
+                    crate::hud_frame::sync_panel_scroll_bar::<crate::HudRightColumn>,
+                    crate::hud_frame::sync_panel_scroll_bar::<crate::control_panel::ControlPanelBody>,
                     fit_dock,
                     fit_hud_messages,
                     (sync_caps, fit_drawers).chain(),
@@ -74,6 +75,16 @@ impl Plugin for HudFramePlugin {
                 Update,
                 (
                     crate::session_hud::scroll_session_tasks,
+                    share_height_with_drawers
+                        .run_if(resource_exists::<ControlPanelState>)
+                        .run_if(resource_exists::<BillboardControls>)
+                        .run_if(resource_exists::<FolderControls>)
+                        .run_if(resource_exists::<SearchControls>)
+                        .after(crate::handle_control_buttons)
+                        .after(crate::handle_billboard_buttons)
+                        .after(crate::handle_folder_buttons)
+                        .after(crate::handle_search_buttons)
+                        .before(crate::update_control_panels),
                     // After this frame's typing and before anything takes the
                     // submits it queues.
                     crate::tick_control_text_idle
@@ -635,7 +646,88 @@ pub(crate) struct CruiseMeter;
 struct Dock;
 
 #[derive(Component)]
-struct DockDrawers;
+pub(crate) struct DockDrawers;
+
+/// Where the dock's drawers are drawn, while any is open.
+pub(crate) fn open_drawers<'a>(
+    mut groups: impl Iterator<Item = (&'a ComputedNode, &'a UiGlobalTransform)>,
+) -> Option<Rect> {
+    let (node, transform) = groups.next()?;
+    let drawn = crate::choice_control::drawn_rect(node, transform);
+    (!drawn.is_empty()).then_some(drawn)
+}
+
+/// The least height of the Catalog panel's scrolling body that is worth
+/// keeping open beside the drawers under it.
+const MIN_CATALOG_BODY: f32 = 150.0;
+
+/// The dock's drawers rise under the Catalog panel, which shortens to stay
+/// above them. In a window too low for that, what was opened last stays: the
+/// Catalog panel closes, or the drawers it has too little room above.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn share_height_with_drawers(
+    windows: Query<&Window, With<PrimaryWindow>>,
+    pills: Query<(&ViewerUiPanel, &ComputedNode, &UiGlobalTransform)>,
+    groups: Query<(&ComputedNode, &UiGlobalTransform), With<DockDrawers>>,
+    drawers: Query<(&DockDrawer, &ComputedNode, &UiGlobalTransform)>,
+    mut catalog: ResMut<ControlPanelState>,
+    mut billboards: ResMut<BillboardControls>,
+    mut folders: ResMut<FolderControls>,
+    mut search: ResMut<SearchControls>,
+    mut open_before: Local<(bool, usize)>,
+    mut catalog_is_newer: Local<bool>,
+) {
+    let drawers_open = [
+        billboards.billboards_pill_expanded,
+        folders.pill_expanded,
+        search.pill_expanded,
+    ];
+    let open = (
+        catalog.pill_expanded,
+        drawers_open.into_iter().filter(|open| *open).count(),
+    );
+    if open.1 > open_before.1 {
+        *catalog_is_newer = false;
+    } else if open.0 && !open_before.0 {
+        *catalog_is_newer = true;
+    }
+    *open_before = open;
+    if !open.0 || open.1 == 0 {
+        return;
+    }
+    let (Ok(window), Some(all_drawers)) = (windows.single(), open_drawers(groups.iter())) else {
+        return;
+    };
+    let pill = pills
+        .iter()
+        .find(|(kind, ..)| matches!(kind, ViewerUiPanel::ControlPanelPill))
+        .map(|(_, node, transform)| crate::choice_control::logical_rect(node, transform));
+    let Some(pill) = pill else { return };
+    let size = window.resolution.size();
+    let leaves_room = |drawn: Rect| {
+        let room = crate::control_panel::panel_room(size, pill, None, Some(drawn), 0.0);
+        room.body_height >= MIN_CATALOG_BODY
+    };
+    if leaves_room(all_drawers) {
+        return;
+    }
+    if !*catalog_is_newer {
+        catalog.toggle_pill();
+        return;
+    }
+    for (drawer, node, transform) in &drawers {
+        let drawn = crate::choice_control::drawn_rect(node, transform);
+        if drawn.is_empty() || leaves_room(drawn) {
+            continue;
+        }
+        match drawer.0 {
+            DockCap::Billboards => billboards.billboards_pill_expanded = false,
+            DockCap::Folders => folders.pill_expanded = false,
+            DockCap::Search => search.pill_expanded = false,
+            DockCap::Menu => {}
+        }
+    }
+}
 
 #[derive(Component)]
 pub(crate) struct DockDrawer(pub(crate) DockCap);
@@ -959,7 +1051,7 @@ fn fit_drawers(
     }
 }
 
-fn sync_caps(
+pub(crate) fn sync_caps(
     pause: Res<PauseMenuState>,
     mut caps: Query<(&DockCap, &mut CapButton)>,
     mut drawers: Query<(&DockDrawer, &Children, &mut Node)>,
@@ -1433,8 +1525,11 @@ mod tests {
                     .resource_mut::<PerformanceMetrics>()
                     .metrics_pill_expanded = expanded;
                 world.resource_mut::<ControlPanelState>().pill_expanded = expanded;
-                app.update();
-                app.update();
+                // The messages follow the laid-out panels, the drawers the
+                // laid-out messages.
+                for _ in 0..3 {
+                    app.update();
+                }
                 let world = app.world();
                 let notice = panel_rect(world, notice_rect);
                 let (node, transform) = scores.single(world).unwrap();

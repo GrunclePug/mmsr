@@ -2394,7 +2394,9 @@ pub fn spawn_viewer_ui(commands: &mut Commands) {
                             spawn_debug_pill(menus);
                             plugin_surfaces::spawn_plugin_right_column_host(menus);
                         });
-                    hud_frame::spawn_right_column_scroll_bar(bounds);
+                    hud_frame::spawn_panel_scroll_bar::<HudRightColumn>(
+                        bounds, HUD_INSET, HUD_INSET,
+                    );
                     bounds
                         .spawn(Node {
                             position_type: PositionType::Absolute,

@@ -38,6 +38,7 @@ use crate::choice_control::{
     combo_bounds, popup_rect, popup_width, trigger_min_width, ComboList, MenuCombobox,
     COMBO_VISIBLE_ROWS,
 };
+use crate::hud_chrome::{open_drawers, DockDrawers};
 use crate::hud_frame::{
     hud_dock_rect, hud_gizmo_rect, hud_safe_frame, HudRightColumn, HUD_GAP, HUD_INSET,
     WHEEL_LINE_PIXELS,
@@ -2489,15 +2490,17 @@ pub(crate) struct PanelRoom {
 /// The room a panel whose top-left corner sits at `pill.min` has in a
 /// window of `window` logical pixels: up to the right-hand `column` or the
 /// gizmo, whichever it would reach first, less `trailing` for what follows
-/// it in its row, and down to just above the dock.
+/// it in its row, and down to just above the dock or its open `drawers`.
 pub(crate) fn panel_room(
     window: Vec2,
     pill: Rect,
     column: Option<Rect>,
+    drawers: Option<Rect>,
     trailing: f32,
 ) -> PanelRoom {
     let frame = hud_safe_frame(window);
-    let bottom = hud_dock_rect(window).min.y - HUD_GAP;
+    let dock = hud_dock_rect(window).min.y;
+    let bottom = drawers.map_or(dock, |drawers| drawers.min.y.min(dock)) - HUD_GAP;
     let mut right = frame.max.x - HUD_INSET;
     for obstacle in column.into_iter().chain(hud_gizmo_rect(window)) {
         let beside = obstacle.min.y < bottom && obstacle.max.y > pill.min.y;
@@ -2520,6 +2523,7 @@ pub struct PanelFit<'w, 's> {
     wheel_cursor: Local<'s, MessageCursor<MouseWheel>>,
     columns:
         Query<'w, 's, (&'static ComputedNode, &'static UiGlobalTransform), With<HudRightColumn>>,
+    drawers: Query<'w, 's, (&'static ComputedNode, &'static UiGlobalTransform), With<DockDrawers>>,
     bodies: Query<
         'w,
         's,
@@ -2546,7 +2550,8 @@ impl PanelFit<'_, '_> {
             .iter()
             .map(|(node, transform)| logical_rect(node, transform))
             .next();
-        Some(panel_room(window, pill, column, trailing))
+        let drawers = open_drawers(self.drawers.iter());
+        Some(panel_room(window, pill, column, drawers, trailing))
     }
 
     /// Scroll the body with the wheel while the pointer is over it, as the
@@ -5459,6 +5464,149 @@ mod tests {
                     "the {name} {rect:?} covers the right column {column:?} at {size}"
                 );
             }
+        }
+    }
+
+    /// An open drawer shortens the panel above it. Where that leaves too
+    /// little of the panel, the one opened last stays.
+    #[test]
+    fn dock_drawers_never_cover_the_open_panel() {
+        use crate::hud_chrome::{share_height_with_drawers, sync_caps};
+        use crate::{BillboardControls, FolderControls, SearchControls};
+
+        fn rects(app: &mut App) -> (Rect, Option<Rect>) {
+            for _ in 0..5 {
+                app.update();
+            }
+            let world = app.world_mut();
+            let pill = world
+                .query::<(Entity, &ViewerUiPanel)>()
+                .iter(world)
+                .find(|(_, panel)| matches!(panel, ViewerUiPanel::ControlPanelPill))
+                .map(|(entity, _)| entity)
+                .expect("panel spawned");
+            let mut groups =
+                world.query_filtered::<(&ComputedNode, &UiGlobalTransform), With<DockDrawers>>();
+            let drawers = open_drawers(groups.iter(world));
+            (outer_rect(world, pill), drawers)
+        }
+        fn open(app: &App) -> [bool; 4] {
+            let world = app.world();
+            [
+                world.resource::<ControlPanelState>().pill_expanded,
+                world
+                    .resource::<BillboardControls>()
+                    .billboards_pill_expanded,
+                world.resource::<FolderControls>().pill_expanded,
+                world.resource::<SearchControls>().pill_expanded,
+            ]
+        }
+
+        for size in [UVec2::new(1280, 720), UVec2::new(960, 540)] {
+            let mut app = laid_out_viewer_ui(size, tall_patchbay_panel());
+            app.insert_resource(BillboardControls::new(1024, 0))
+                .init_resource::<FolderControls>()
+                .init_resource::<SearchControls>()
+                .init_resource::<crate::ScoreHudState>()
+                .init_resource::<crate::PauseMenuState>()
+                .add_systems(
+                    Update,
+                    (
+                        crate::update_billboard_panels,
+                        crate::update_folder_panels,
+                        crate::update_search_panels,
+                    ),
+                )
+                .add_systems(
+                    Update,
+                    share_height_with_drawers.before(update_control_panels),
+                )
+                .add_systems(PostUpdate, sync_caps.before(bevy::ui::ui_layout_system));
+            let (alone, drawers) = rects(&mut app);
+            assert_eq!(drawers, None);
+
+            let mut search = app.world_mut().resource_mut::<SearchControls>();
+            search.pill_expanded = true;
+            let (pill, drawers) = rects(&mut app);
+            let drawers = drawers.expect("the search drawer is open");
+            assert_eq!(open(&app), [true, false, false, true], "{size}");
+            assert!(
+                pill.max.y < drawers.min.y && pill.height() > 200.0,
+                "{size}: {pill:?} and {drawers:?}"
+            );
+
+            app.world_mut()
+                .resource_mut::<SearchControls>()
+                .pill_expanded = false;
+            assert_eq!(rects(&mut app), (alone, None), "the panel grows back");
+        }
+
+        // The Billboards drawer nearly fills a 540 pixel window.
+        let mut app = laid_out_viewer_ui(UVec2::new(960, 540), tall_patchbay_panel());
+        app.insert_resource(BillboardControls::new(1024, 0))
+            .init_resource::<FolderControls>()
+            .init_resource::<SearchControls>()
+            .init_resource::<crate::ScoreHudState>()
+            .init_resource::<crate::PauseMenuState>()
+            .add_systems(Update, crate::update_billboard_panels)
+            .add_systems(
+                Update,
+                share_height_with_drawers.before(update_control_panels),
+            )
+            .add_systems(PostUpdate, sync_caps.before(bevy::ui::ui_layout_system));
+        rects(&mut app);
+        app.world_mut()
+            .resource_mut::<BillboardControls>()
+            .billboards_pill_expanded = true;
+        rects(&mut app);
+        assert_eq!(open(&app), [false, true, false, false]);
+        app.world_mut()
+            .resource_mut::<ControlPanelState>()
+            .toggle_pill();
+        rects(&mut app);
+        assert_eq!(open(&app), [true, false, false, false]);
+
+        // Only the drawer that is too tall closes for the Catalog panel.
+        app.add_systems(Update, crate::update_search_panels);
+        app.world_mut()
+            .resource_mut::<ControlPanelState>()
+            .toggle_pill();
+        app.world_mut()
+            .resource_mut::<BillboardControls>()
+            .billboards_pill_expanded = true;
+        app.world_mut()
+            .resource_mut::<SearchControls>()
+            .pill_expanded = true;
+        rects(&mut app);
+        assert_eq!(open(&app), [false, true, false, true]);
+        app.world_mut()
+            .resource_mut::<ControlPanelState>()
+            .toggle_pill();
+        rects(&mut app);
+        assert_eq!(open(&app), [true, false, false, true]);
+    }
+
+    /// Content past the end of the open panel shows as a scroll bar.
+    #[test]
+    fn a_panel_cut_short_shows_a_scroll_bar() {
+        use crate::hud_frame::{sync_panel_scroll_bar, PanelScrollBar};
+
+        for (height, cut_short) in [(540, true), (1440, false)] {
+            let mut app = laid_out_viewer_ui(UVec2::new(1280, height), tall_patchbay_panel());
+            app.add_systems(
+                PostUpdate,
+                sync_panel_scroll_bar::<ControlPanelBody>.before(bevy::ui::ui_layout_system),
+            );
+            for _ in 0..4 {
+                app.update();
+            }
+            let world = app.world_mut();
+            let shown = world
+                .query::<(&PanelScrollBar<ControlPanelBody>, &ComputedNode)>()
+                .iter(world)
+                .find(|(part, _)| matches!(part, PanelScrollBar::Track(_)))
+                .map(|(_, node)| node.size().y > 0.0);
+            assert_eq!(shown, Some(cut_short), "{height}");
         }
     }
 

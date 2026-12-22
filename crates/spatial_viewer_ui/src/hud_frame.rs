@@ -2,6 +2,8 @@
 //! elements drawn outside it (the axis gizmo), so every corner element sits in
 //! the same corner on any window shape.
 
+use std::marker::PhantomData;
+
 use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
 use bevy::prelude::*;
 use bevy::ui::{RelativeCursorPosition, UiGlobalTransform};
@@ -18,30 +20,38 @@ pub(crate) const WHEEL_LINE_PIXELS: f32 = 28.0;
 #[derive(Component)]
 pub struct HudRightColumn;
 
+/// The parts of the scroll bar beside the scrolling panel marked `P`, whose
+/// height limit it takes.
 #[derive(Component, Clone, Copy)]
-pub(crate) enum RightColumnScrollBar {
-    Track,
-    Thumb,
+pub(crate) enum PanelScrollBar<P: Component> {
+    Track(PhantomData<P>),
+    Thumb(PhantomData<P>),
 }
 
 /// A top HUD pill that can be partially covered by the centered pause menu.
 #[derive(Component)]
 pub(crate) struct PauseOccludedPill;
 
-pub(crate) fn spawn_right_column_scroll_bar(parent: &mut ChildSpawnerCommands) {
+/// Spawns the bar for the panel marked `P`, `top` below its parent's edge and
+/// centered in the `gutter` at its right.
+pub(crate) fn spawn_panel_scroll_bar<P: Component>(
+    parent: &mut ChildSpawnerCommands,
+    top: f32,
+    gutter: f32,
+) {
     const WIDTH: f32 = 4.0;
     parent
         .spawn((
             Node {
                 display: Display::None,
                 position_type: PositionType::Absolute,
-                top: Val::Px(HUD_INSET),
-                right: Val::Px((HUD_INSET - WIDTH) * 0.5),
+                top: Val::Px(top),
+                right: Val::Px((gutter - WIDTH) * 0.5),
                 width: Val::Px(WIDTH),
                 ..default()
             },
             Chassis::well().with_radius(WIDTH * 0.5),
-            RightColumnScrollBar::Track,
+            PanelScrollBar::<P>::Track(PhantomData),
         ))
         .with_child((
             Node {
@@ -50,15 +60,15 @@ pub(crate) fn spawn_right_column_scroll_bar(parent: &mut ChildSpawnerCommands) {
                 ..default()
             },
             Chassis::raised().with_radius(WIDTH * 0.5),
-            RightColumnScrollBar::Thumb,
+            PanelScrollBar::<P>::Thumb(PhantomData),
         ));
 }
 
 /// Fit a passive indicator in the gutter using the last measured content and
 /// the scroll offset requested for the layout about to run.
-pub(crate) fn sync_right_column_scroll_bar(
-    column: Query<(&Node, &ComputedNode, &ScrollPosition), With<HudRightColumn>>,
-    mut bars: Query<(&RightColumnScrollBar, &mut Node), Without<HudRightColumn>>,
+pub(crate) fn sync_panel_scroll_bar<P: Component>(
+    column: Query<(&Node, &ComputedNode, &ScrollPosition), With<P>>,
+    mut bars: Query<(&PanelScrollBar<P>, &mut Node), Without<P>>,
 ) {
     let Ok((column, computed, scroll)) = column.single() else {
         return;
@@ -70,14 +80,14 @@ pub(crate) fn sync_right_column_scroll_bar(
     let shown = view > 0.0 && overflow > 0.5;
     for (part, mut node) in &mut bars {
         match part {
-            RightColumnScrollBar::Track => {
+            PanelScrollBar::Track(_) => {
                 let display = crate::display_if(shown);
                 if node.display != display || node.height != column.max_height {
                     node.display = display;
                     node.height = column.max_height;
                 }
             }
-            RightColumnScrollBar::Thumb if shown => {
+            PanelScrollBar::Thumb(_) if shown => {
                 let top = Val::Percent(100.0 * scroll.y.clamp(0.0, overflow) / full);
                 let height = Val::Percent(100.0 * view / full);
                 if node.top != top || node.height != height {
@@ -85,7 +95,7 @@ pub(crate) fn sync_right_column_scroll_bar(
                     node.height = height;
                 }
             }
-            RightColumnScrollBar::Thumb => {}
+            PanelScrollBar::Thumb(_) => {}
         }
     }
 }
@@ -332,25 +342,25 @@ mod tests {
     #[test]
     fn scroll_indicator_tracks_content_growth_scrolling_and_collapse() {
         let (mut app, column) = column_app(true);
-        app.add_systems(PostUpdate, sync_right_column_scroll_bar);
+        app.add_systems(PostUpdate, sync_panel_scroll_bar::<HudRightColumn>);
         app.world_mut()
             .commands()
             .spawn(Node::default())
-            .with_children(spawn_right_column_scroll_bar);
+            .with_children(|bounds| {
+                spawn_panel_scroll_bar::<HudRightColumn>(bounds, HUD_INSET, HUD_INSET);
+            });
         app.world_mut().flush();
-        let mut bar = app.world_mut().query::<(&RightColumnScrollBar, &Node)>();
+        let mut bar = app
+            .world_mut()
+            .query::<(&PanelScrollBar<HudRightColumn>, &Node)>();
         let mut geometry = |app: &App| {
             let mut parts = bar.iter(app.world());
             let track = parts
-                .find_map(|(part, node)| {
-                    matches!(part, RightColumnScrollBar::Track).then_some(node)
-                })
+                .find_map(|(part, node)| matches!(part, PanelScrollBar::Track(_)).then_some(node))
                 .unwrap();
             let thumb = bar
                 .iter(app.world())
-                .find_map(|(part, node)| {
-                    matches!(part, RightColumnScrollBar::Thumb).then_some(node)
-                })
+                .find_map(|(part, node)| matches!(part, PanelScrollBar::Thumb(_)).then_some(node))
                 .unwrap();
             (track.display, track.height, thumb.top, thumb.height)
         };
