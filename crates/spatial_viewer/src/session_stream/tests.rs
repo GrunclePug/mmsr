@@ -142,6 +142,170 @@ fn send(send: &crossbeam_channel::Sender<StreamUpdate>, event: CatalogStreamEven
     send.send(StreamUpdate::Event(Box::new(event))).unwrap();
 }
 
+/// The panel the host sends while a plugin's layout is on its way, with the
+/// plugin's own section as `children`.
+fn host_panel(revision: u64, children: serde_json::Value) -> ControlPanel {
+    let mut sections = vec![serde_json::json!({
+        "id": "__view", "label": "View", "children": [{
+            "kind": "select", "id": "__layout", "label": "Layout", "value": "shapes::shape",
+            "options": [{"value": "shapes::shape", "label": "Shape"}], "submits": true
+        }]
+    })];
+    if children
+        .as_array()
+        .is_some_and(|children| !children.is_empty())
+    {
+        sections.push(serde_json::json!({
+            "id": "shapes::section", "label": "shapes", "children": children
+        }));
+    }
+    serde_json::from_value(serde_json::json!({
+        "revision": revision,
+        "widgets": [{"kind": "sections", "id": "__host_panel", "sections": sections}]
+    }))
+    .expect("test panel parses")
+}
+
+fn radius_slider(value: f64) -> serde_json::Value {
+    serde_json::json!([{
+        "kind": "slider", "id": "shapes::radius", "label": "Radius", "value": value,
+        "minimum": 0.0, "maximum": 100.0, "step": 1.0, "submits": true
+    }])
+}
+
+fn panel_delta(panel: Option<ControlPanel>, settled: Option<bool>) -> CatalogStreamEvent {
+    let mut event = delta(1, 1);
+    if let CatalogStreamEvent::Delta {
+        panel: sent,
+        complete,
+        ..
+    } = &mut event
+    {
+        *sent = panel;
+        *complete = settled;
+    }
+    event
+}
+
+/// An app started with `--control`, and the sender of its stream.
+fn startup_control_app(initial: &[(&str, f64)]) -> (App, crossbeam_channel::Sender<StreamUpdate>) {
+    let mut app = session_app();
+    let sender = install_test_stream(&mut app);
+    app.insert_resource(ControlPanelState::new(
+        initial
+            .iter()
+            .map(|(id, value)| ((*id).to_owned(), spatial_api::ControlValue::Number(*value)))
+            .collect(),
+    ));
+    (app, sender)
+}
+
+/// What the panel shows for the radius, and the error it shows, after `event`.
+fn shown_after(
+    app: &mut App,
+    sender: &crossbeam_channel::Sender<StreamUpdate>,
+    event: CatalogStreamEvent,
+) -> (Option<f64>, Option<String>) {
+    send(sender, event);
+    app.update();
+    let controls = app.world().resource::<ControlPanelState>();
+    let radius = match controls.value("shapes::radius") {
+        Some(spatial_api::ControlValue::Number(value)) => Some(*value),
+        _ => None,
+    };
+    (radius, controls.last_error.clone())
+}
+
+fn startup_snapshot(panel: ControlPanel, settled: bool) -> CatalogStreamEvent {
+    let mut event = snapshot(1, 1, &[]);
+    if let CatalogStreamEvent::Snapshot {
+        panel: sent,
+        complete,
+        ..
+    } = &mut event
+    {
+        *sent = panel;
+        *complete = settled;
+    }
+    event
+}
+
+#[test]
+fn startup_controls_wait_for_the_plugin_panel() {
+    let (mut app, sender) = startup_control_app(&[("shapes::radius", 40.0), ("shapes::nope", 1.0)]);
+    let none = serde_json::json!([]);
+    let starting = serde_json::json!([
+        {"kind": "info", "id": "shapes::__status", "label": "Plugin status", "value": "Starting"}
+    ]);
+
+    for (event, stage) in [
+        (startup_snapshot(host_panel(1, starting), false), "starting"),
+        (panel_delta(Some(host_panel(2, none)), None), "waiting"),
+    ] {
+        assert_eq!(
+            shown_after(&mut app, &sender, event).1,
+            None,
+            "no warning while {stage}"
+        );
+    }
+
+    let (radius, error) = shown_after(
+        &mut app,
+        &sender,
+        panel_delta(Some(host_panel(3, radius_slider(10.0))), Some(true)),
+    );
+    assert_eq!(radius, Some(40.0), "the requested value shows");
+    assert_eq!(error.as_deref(), Some("Unknown --control: shapes::nope"));
+
+    // The server owns the value from here on, and the warning is not repeated.
+    let (radius, error) = shown_after(
+        &mut app,
+        &sender,
+        panel_delta(Some(host_panel(4, radius_slider(10.0))), Some(true)),
+    );
+    assert_eq!((radius, error), (Some(10.0), None));
+}
+
+#[test]
+fn unknown_startup_controls_are_reported_when_the_load_settles_without_a_panel() {
+    let (mut app, sender) = startup_control_app(&[("shapes::nope", 1.0)]);
+    let panel = host_panel(1, radius_slider(10.0));
+    assert_eq!(
+        shown_after(&mut app, &sender, startup_snapshot(panel, false)).1,
+        None
+    );
+
+    let settled = panel_delta(None, Some(true));
+    assert_eq!(
+        shown_after(&mut app, &sender, settled).1.as_deref(),
+        Some("Unknown --control: shapes::nope")
+    );
+}
+
+#[test]
+fn a_cleared_scene_keeps_startup_controls_waiting_and_reapplies_none() {
+    let (mut app, sender) = startup_control_app(&[("shapes::radius", 40.0)]);
+    let clear = |app: &mut App| {
+        let mut session = app.world_mut().resource_mut::<SessionStreamTask>();
+        session.reset_session();
+        session.reset_scene = true;
+        app.update();
+        let controls = app.world().resource::<ControlPanelState>();
+        assert_eq!(controls.last_error, None, "nothing is known yet");
+    };
+
+    clear(&mut app);
+    let panel = host_panel(1, radius_slider(10.0));
+    let shown = shown_after(&mut app, &sender, startup_snapshot(panel, true));
+    assert_eq!(shown, (Some(40.0), None));
+
+    // A later load starts from what the server was sent, not from startup.
+    clear(&mut app);
+    let panel = host_panel(2, radius_slider(70.0));
+    let shown = shown_after(&mut app, &sender, startup_snapshot(panel, true));
+    assert_eq!(shown, (Some(70.0), None));
+}
+
 #[test]
 fn forced_load_replaces_the_current_session_even_with_identical_sources() {
     let mut session = session();

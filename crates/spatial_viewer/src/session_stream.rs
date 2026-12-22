@@ -41,9 +41,10 @@ use crate::{
     base_tile_loader::BaseTileLoader,
     catalog_load::{
         apply_projection_to_scene, delta_preserves_layout, place_player,
-        stabilize_streamed_projection_positions, CatalogLoadTask, CatalogMenuState,
-        CoordinateValues, LoadedCatalog, PreparedProjection, ProjectionMetadataSlots,
-        SceneReloadAssets, SceneReloadQueries, StablePositions, StreamPointIdentity,
+        report_unknown_initial_controls, stabilize_streamed_projection_positions, CatalogLoadTask,
+        CatalogMenuState, CoordinateValues, LoadedCatalog, PreparedProjection,
+        ProjectionMetadataSlots, SceneReloadAssets, SceneReloadQueries, StablePositions,
+        StreamPointIdentity,
     },
     fit_view::{manual_camera_input, CameraFlight},
     folders::FolderViewState,
@@ -1004,6 +1005,12 @@ impl SessionStreamTask {
         }
     }
 
+    /// Whether the server's initial load settled, rather than being stopped or
+    /// failing before the session showed anything.
+    fn load_settled(&self) -> bool {
+        self.load_complete && !self.stopped && self.frame.is_some()
+    }
+
     fn receive_updates(
         &mut self,
         scene: &mut ExplorerScene,
@@ -1491,6 +1498,7 @@ pub(crate) fn poll_session_stream(
         state.trajectories.reset();
         state.flight.cancel();
     }
+    let panel_or_load_changed = changes.panel.is_some() || changes.flush_projection;
     if let Some(notice) = session.take_notice() {
         state.notices.post(notice);
     }
@@ -1726,6 +1734,9 @@ pub(crate) fn poll_session_stream(
     controls.projected_total = scene.projection.total;
     if let Some(panel) = changes.panel {
         controls.apply_panel(panel, scene.projection.points.len(), scene.projection.total);
+    }
+    if panel_or_load_changed && session.load_settled() {
+        report_unknown_initial_controls(&mut controls);
     }
     for rejection in changes.rejections {
         if rejection.serial > session.rejection_ack {

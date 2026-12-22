@@ -1330,6 +1330,9 @@ pub(crate) fn poll_catalog_load_task(
                 controls.settle_submit(seq);
             }
             if !relayout {
+                if complete {
+                    report_unknown_initial_controls(&mut controls);
+                }
                 menu.start_menu.set_status(catalog_load_status(
                     scene.projection.points.len(),
                     scene.projection.total,
@@ -1783,17 +1786,6 @@ pub(crate) fn apply_projection_to_scene(
     controls.projected_total = scene.projection.total;
     if let Some(panel) = panel {
         controls.apply_panel(panel, scene.projection.points.len(), scene.projection.total);
-        // A `--control` naming something this server does not publish would
-        // otherwise be silently ignored, leaving a scripted run looking
-        // correct while using a different value than it asked for.
-        let unknown = controls.take_unknown_initial_controls();
-        if !unknown.is_empty() {
-            controls.set_request_error(format!("Unknown --control: {}", unknown.join(", ")));
-            eprintln!(
-                "This API does not offer these controls: {}. Open the View pill to see what it does offer.",
-                unknown.join(", ")
-            );
-        }
     }
 
     if let Ok(mut camera_projection) = scene_queries.camera_projection.single_mut() {
@@ -1801,6 +1793,22 @@ pub(crate) fn apply_projection_to_scene(
     }
     player_placement
         .and_then(|placement| place_player(scene, navigation_settings, scene_queries, placement))
+}
+
+/// Warns about each `--control` naming something this server does not publish,
+/// now that its load has settled. It would otherwise be silently ignored,
+/// leaving a scripted run looking correct while using a different value than it
+/// asked for.
+pub(crate) fn report_unknown_initial_controls(controls: &mut ControlPanelState) {
+    let unknown = controls.take_unknown_initial_controls();
+    if unknown.is_empty() {
+        return;
+    }
+    let unknown = unknown.join(", ");
+    controls.set_request_error(format!("Unknown --control: {unknown}"));
+    eprintln!(
+        "This API does not offer these controls: {unknown}. Open the View pill to see what it does offer."
+    );
 }
 
 pub(crate) fn place_player(
@@ -2126,6 +2134,48 @@ pub(crate) mod tests {
             (poll_catalog_load_task, apply_folder_changes).chain(),
         );
         (app, camera, sender)
+    }
+
+    #[test]
+    fn a_finite_load_reports_unknown_startup_controls_when_it_ends() {
+        let (mut app, _, sender) = catalog_app();
+        app.insert_resource(ControlPanelState::new(spatial_api::ControlValues::from([
+            ("grid".to_owned(), ControlValue::Bool(true)),
+            ("nope".to_owned(), ControlValue::Bool(true)),
+        ])));
+        let grid: ControlPanel = serde_json::from_str(
+            r#"{"widgets": [{"kind": "toggle", "id": "grid", "label": "Grid", "value": false}]}"#,
+        )
+        .expect("test panel parses");
+
+        let mut load = |panel: ControlPanel, complete| {
+            let mut loaded = test_snapshot(&[(1, [0.0; 3])], complete);
+            loaded.panel = Some(panel);
+            let world = app.world();
+            let input = FolderViewState::default().layout_input(
+                world.resource::<ExplorerScene>().billboard_world_size,
+                &FolderScene::default(),
+                &world.resource::<CatalogLoadTask>().arrangement(),
+            );
+            sender
+                .send(Ok(PreparedProjection::new(loaded, &input)))
+                .unwrap();
+            app.update();
+            let controls = app.world().resource::<ControlPanelState>();
+            let shown = controls
+                .panel()
+                .find("grid")
+                .and_then(|_| controls.value("grid").cloned());
+            (shown, controls.last_error.clone())
+        };
+        assert_eq!(load(ControlPanel::default(), false), (None, None));
+        assert_eq!(
+            load(grid, true),
+            (
+                Some(ControlValue::Bool(true)),
+                Some("Unknown --control: nope".to_owned())
+            )
+        );
     }
 
     #[test]

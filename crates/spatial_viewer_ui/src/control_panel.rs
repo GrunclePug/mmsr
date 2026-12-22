@@ -280,11 +280,11 @@ pub struct ControlPanelState {
     /// every cursor sample, so one drag is one request.
     dragging_slider: Option<String>,
     collapsed_groups: HashSet<String>,
-    /// Control values from `--control`, applied over the first panel a server
-    /// sends so a scripted run starts where it asked to.
-    initial_values: ControlValues,
-    initial_values_applied: bool,
-    unknown_controls_reported: bool,
+    /// Control values from `--control` still waiting for their control. Each is
+    /// applied over the first panel that has it, which may come after a panel
+    /// the server shows while the plugin starts, so a scripted run starts
+    /// where it asked to.
+    pending_initial_values: ControlValues,
     /// Revision the spawned widget entities were built for; `None` until the
     /// first build. Drives the despawn/respawn in [`rebuild_control_widgets`].
     rendered_revision: Option<u64>,
@@ -295,6 +295,24 @@ pub struct ControlPanelState {
     /// sent (which arrives as `panel.error`).
     pub last_error: Option<String>,
     slice_depth_cells: f32,
+}
+
+/// Whether the plugin owning `control_id` (`<alias>::<control>`) is in `panel`
+/// with nothing but the status line the host adds while the plugin starts or
+/// after it failed.
+fn shows_only_plugin_status(panel: &ControlPanel, control_id: &str) -> bool {
+    let Some((alias, _)) = control_id.split_once("::") else {
+        return false;
+    };
+    let mut has_status = false;
+    for (widget, _) in panel.walk() {
+        match widget.id().split_once("::") {
+            Some((owner, "__status")) if owner == alias => has_status = true,
+            Some((owner, id)) if owner == alias && !id.starts_with("__stat_") => return false,
+            _ => {}
+        }
+    }
+    has_status
 }
 
 impl Default for ControlPanelState {
@@ -320,9 +338,7 @@ impl ControlPanelState {
             text_idle_elapsed: None,
             dragging_slider: None,
             collapsed_groups: HashSet::new(),
-            initial_values,
-            initial_values_applied: false,
-            unknown_controls_reported: false,
+            pending_initial_values: initial_values,
             rendered_revision: None,
             pill_expanded: false,
             projected_points: 0,
@@ -339,7 +355,7 @@ impl ControlPanelState {
             // Never reuse a number, so a late answer to a submit from the
             // previous session cannot settle one from this session.
             next_submit_seq: self.next_submit_seq,
-            ..Self::new(self.initial_values.clone())
+            ..Self::new(self.pending_initial_values.clone())
         };
     }
 
@@ -351,9 +367,9 @@ impl ControlPanelState {
         &self.values
     }
 
-    /// What the server holds or has been sent (or unapplied initial `--control`
-    /// overrides before the first panel arrives), without unsubmitted drafts:
-    /// the values a fresh load should start from.
+    /// What the server holds or has been sent, and initial `--control` values
+    /// whose control has not shown up yet, without unsubmitted drafts: the
+    /// values a fresh load should start from.
     pub fn submitted_values(&self) -> ControlValues {
         self.baseline()
     }
@@ -362,30 +378,35 @@ impl ControlPanelState {
         &self.committed
     }
 
-    /// Control ids `--control` named that no server panel has defined. Empty
-    /// until the first panel arrives.
-    /// Reported once, not per snapshot: a streaming load delivers many, and
-    /// the same warning on each would bury the rest of the output.
+    /// Control ids `--control` named that the server turns out not to offer.
+    /// Call this once the load has settled, with its panel applied: until then
+    /// a control may still be on its way. Ids of a plugin that shows only its
+    /// status, because it is still starting or failed, keep waiting.
+    ///
+    /// Each id is reported once, not per snapshot: a streaming load delivers
+    /// many, and the same warning on each would bury the rest of the output.
     pub fn take_unknown_initial_controls(&mut self) -> Vec<String> {
-        if !self.initial_values_applied || self.unknown_controls_reported {
-            return Vec::new();
-        }
-        self.unknown_controls_reported = true;
-        self.initial_values
+        let panel = &self.panel;
+        let unknown: Vec<String> = self
+            .pending_initial_values
             .keys()
-            .filter(|id| self.panel.find(id).is_none())
+            .filter(|id| !shows_only_plugin_status(panel, id))
             .cloned()
-            .collect()
+            .collect();
+        if !unknown.is_empty() {
+            self.pending_initial_values
+                .retain(|id, _| !unknown.contains(id));
+            self.sync_effective_values();
+        }
+        unknown
     }
 
-    /// Server values (or unapplied initial `--control` overrides before the
-    /// first panel arrives) overlaid with every unanswered submitted value:
-    /// what the controls hold once the server accepts what it was sent.
+    /// Server values and still waiting initial `--control` values, overlaid
+    /// with every unanswered submitted value: what the controls hold once the
+    /// server accepts what it was sent.
     fn baseline(&self) -> ControlValues {
         let mut baseline = self.committed.clone();
-        if !self.initial_values_applied {
-            baseline.extend(self.initial_values.clone());
-        }
+        baseline.extend(self.pending_initial_values.clone());
         for entry in &self.in_flight_drafts {
             baseline.insert(entry.control_id.clone(), entry.submitted.clone());
         }
@@ -398,11 +419,7 @@ impl ControlPanelState {
             .rev()
             .find(|entry| entry.control_id == control_id)
             .map(|entry| &entry.submitted)
-            .or_else(|| {
-                (!self.initial_values_applied)
-                    .then(|| self.initial_values.get(control_id))
-                    .flatten()
-            })
+            .or_else(|| self.pending_initial_values.get(control_id))
             .or_else(|| self.committed.get(control_id))
     }
 
@@ -484,13 +501,12 @@ impl ControlPanelState {
     /// values stay intact unless their control was removed.
     pub fn apply_panel(&mut self, panel: ControlPanel, points: usize, total: usize) {
         self.committed = panel.values();
-        if !self.initial_values_applied {
-            for (control_id, value) in &self.initial_values {
-                if panel.find(control_id).is_some() {
-                    self.committed.insert(control_id.clone(), value.clone());
-                }
+        for (control_id, value) in std::mem::take(&mut self.pending_initial_values) {
+            if panel.find(&control_id).is_some() {
+                self.committed.insert(control_id, value);
+            } else {
+                self.pending_initial_values.insert(control_id, value);
             }
-            self.initial_values_applied = true;
         }
 
         // Reconcile existing drafts against the incoming panel's controls and scopes.
@@ -3296,8 +3312,6 @@ mod tests {
             "nope".to_owned(),
             ControlValue::Text("1".to_owned()),
         )]));
-        assert!(state.take_unknown_initial_controls().is_empty());
-
         state.apply_panel(sample_panel(1), 10, 10);
 
         assert_eq!(
@@ -3308,6 +3322,53 @@ mod tests {
             state.take_unknown_initial_controls().is_empty(),
             "a streaming load delivers many snapshots; the warning is reported once"
         );
+    }
+
+    #[test]
+    fn an_initial_control_waits_for_its_plugin_and_applies_once() {
+        let panel = |children: serde_json::Value| -> ControlPanel {
+            serde_json::from_value(serde_json::json!({"widgets": [
+                {"kind": "sections", "id": "__host_panel", "sections": [
+                    {"id": "shapes::section", "label": "shapes", "children": children}
+                ]}
+            ]}))
+            .expect("test panel parses")
+        };
+        let status = serde_json::json!({
+            "kind": "info", "id": "shapes::__status", "label": "Plugin status", "value": "Starting"
+        });
+        let stat = serde_json::json!({
+            "kind": "info", "id": "shapes::__stat_0", "label": "Items", "value": "3"
+        });
+        let seed = serde_json::json!({
+            "kind": "text", "id": "shapes::seed", "label": "Seed", "value": "server"
+        });
+        let text = |value: &str| ControlValue::Text(value.to_owned());
+        let mut state = ControlPanelState::new(ControlValues::from([
+            ("shapes::seed".to_owned(), text("mine")),
+            ("shapes::nope".to_owned(), text("1")),
+            ("typo::seed".to_owned(), text("1")),
+        ]));
+
+        state.apply_panel(panel(serde_json::json!([status, stat])), 0, 0);
+        assert_eq!(
+            state.take_unknown_initial_controls(),
+            vec!["typo::seed".to_owned()],
+            "a plugin the server does not show cannot be waited for"
+        );
+        assert_eq!(state.submitted_values()["shapes::seed"], text("mine"));
+        assert!(!state.submitted_values().contains_key("typo::seed"));
+
+        state.apply_panel(panel(serde_json::json!([status, seed])), 0, 0);
+        assert_eq!(state.value("shapes::seed"), Some(&text("mine")));
+        assert_eq!(
+            state.take_unknown_initial_controls(),
+            vec!["shapes::nope".to_owned()]
+        );
+
+        state.apply_panel(panel(serde_json::json!([seed])), 0, 0);
+        assert_eq!(state.value("shapes::seed"), Some(&text("server")));
+        assert!(state.take_unknown_initial_controls().is_empty());
     }
 
     #[test]
@@ -3345,8 +3406,14 @@ mod tests {
         );
         assert!(!state.submitted_values().contains_key("unknown"));
 
+        // A new session does not start over from values already applied, and
+        // keeps those still waiting for their control.
         state.reset_session();
-        assert_eq!(state.submitted_values(), initial);
+        assert!(state.submitted_values().is_empty());
+
+        let mut waiting = ControlPanelState::new(initial.clone());
+        waiting.reset_session();
+        assert_eq!(waiting.submitted_values(), initial);
     }
 
     #[test]
