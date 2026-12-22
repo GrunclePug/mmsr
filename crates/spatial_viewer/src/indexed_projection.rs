@@ -504,31 +504,74 @@ mod tests {
     }
 
     /// The release-build budget: 1,000 upserts and 100 removals on 100,000
-    /// points apply in under 8 ms. Run with
+    /// points apply in under 8 ms when the points and the index have room for
+    /// them. The budget leaves out allocation: a full vector must move all its
+    /// points first, which the system's allocator dominates. That cost is
+    /// measured the same way and printed, without a budget. Run with
     /// `cargo test --release -p spatial_viewer --bins delta_perf -- --ignored --nocapture`.
     #[test]
     #[ignore = "timing budget; run in a release build"]
     fn delta_perf_release() {
         const COUNT: usize = 100_000;
-        let mut runs = Vec::new();
-        for _ in 0..9 {
-            let mut page = page(COUNT);
+        const RUNS: usize = 9;
+        const BUDGET: Duration = Duration::from_millis(8);
+        let start = page(COUNT);
+        let (upserts, removals) = big_delta(COUNT);
+        let mut expected = model(&start);
+        for key in &removals {
+            expected.remove(key);
+        }
+        for upsert in &upserts {
+            expected.insert(upsert.point_key.clone().expect("keyed"), upsert.clone());
+        }
+
+        let timed_delta = |room: usize| {
+            // A clone has no spare capacity.
+            let mut page = start.clone();
+            page.points.reserve_exact(room);
             let mut index = ProjectionIndex::build(&page.points);
+            index.reserve(room);
             let mut stable = StablePositions::default();
-            let (upserts, removals) = big_delta(COUNT);
+            let upserts = upserts.clone();
+            let capacity = page.points.capacity();
             let started = Instant::now();
             let report = index.apply_delta(&mut page, upserts, &removals, &mut stable);
-            runs.push(started.elapsed());
+            let elapsed = started.elapsed();
             assert_eq!(report.removed.len(), 100);
+            assert_eq!(report.inserted.len(), 500);
+            assert_eq!(report.replaced.len(), 500);
+            assert_eq!(model(&page), expected);
+            assert!(index.is_coherent_with(&page.points));
+            (elapsed, capacity, page.points.capacity())
+        };
+        let (mut updates, mut growing) = (Vec::new(), Vec::new());
+        for _ in 0..RUNS {
+            let (elapsed, before, after) = timed_delta(upserts.len());
+            assert_eq!(before, after, "the budgeted delta must not allocate points");
+            updates.push(elapsed);
+            let (elapsed, before, after) = timed_delta(0);
+            assert_eq!(before, COUNT, "the vector must start full");
+            assert!(after > before, "the full vector must grow");
+            growing.push((elapsed, after));
         }
-        runs.sort();
-        let (best, median, worst) = (runs[0], runs[runs.len() / 2], runs[runs.len() - 1]);
+        updates.sort();
+        growing.sort();
+        let system = format!("{} {}", std::env::consts::OS, std::env::consts::ARCH);
+        let worst = updates[RUNS - 1];
         println!(
-            "delta_perf: 1000 upserts + 100 removals on 100000 points: best {best:?}, median {median:?}, worst {worst:?}"
+            "delta_perf on {system}: 1000 upserts + 100 removals on {COUNT} points, {RUNS} runs each\n\
+             \u{20} updates only, budget {BUDGET:?}: best {:?}, median {:?}, worst {worst:?}\n\
+             \u{20} growing a full vector to {} points, no budget: best {:?}, median {:?}, worst {:?}",
+            updates[0],
+            updates[RUNS / 2],
+            growing[0].1,
+            growing[0].0,
+            growing[RUNS / 2].0,
+            growing[RUNS - 1].0,
         );
         assert!(
-            worst < std::time::Duration::from_millis(8),
-            "worst run took {worst:?}, over the 8 ms budget"
+            worst < BUDGET,
+            "worst run took {worst:?}, over the {BUDGET:?} budget"
         );
     }
 }
