@@ -35,6 +35,7 @@ use crate::{
     image_loading::MediaBillboard,
     media_probe::MediaProbes,
     media_settings::MediaSettings,
+    run_environment::{build_json, DisplayProbe},
     video_controls::{start_video, VideoStart},
     video_stream::VideoPlaybackState,
     ExplorerScene, FlyCamera, VideoControlsState,
@@ -1342,6 +1343,7 @@ fn collect_telemetry(
     video_playback: Option<Res<VideoPlaybackState>>,
     video_controls: Option<Res<VideoControlsState>>,
     camera: Query<&Transform, With<FlyCamera>>,
+    display: DisplayProbe,
     mut exit: MessageWriter<AppExit>,
 ) {
     if harness.finished {
@@ -1412,6 +1414,7 @@ fn collect_telemetry(
             "duration_seconds": harness.config.duration_seconds,
             "seed": harness.config.seed,
             "expected_points": harness.config.expected_points,
+            "build": build_json(),
             "timeline": timeline,
         });
         harness.emit(start_event);
@@ -1472,6 +1475,7 @@ fn collect_telemetry(
                 "clocks": video_controls.as_ref().map_or(0, |value| value.clock_count()),
                 "decode_streams": video_playback.as_ref().map_or(0, |value| value.stream_count()),
             },
+            "display": display.to_json(),
             "paused": pause_menu.as_ref().is_some_and(|value| value.paused),
             "camera_position": camera_position,
         });
@@ -1515,6 +1519,7 @@ fn collect_telemetry(
         "fps": summary.fps,
         "frame_time_ms": summary.to_json(),
         "warmup_seconds": harness.config.warmup_seconds,
+        "display": display.to_json(),
         "steady_state": {
             "sample_count": steady_frames.len(),
             "fps": steady_summary.fps,
@@ -1649,6 +1654,7 @@ fn percentile(sorted: &[f64], percentile: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bevy::window::PrimaryWindow;
 
     #[test]
     fn first_texture_accepts_each_resident_tier_but_not_pending_work() {
@@ -1859,6 +1865,13 @@ mod tests {
         harness.actions = vec![done, waiting_since_the_start, checking, not_due];
 
         let mut app = App::new();
+        app.world_mut().spawn((
+            Window {
+                resolution: (1600u32, 1000u32).into(),
+                ..default()
+            },
+            PrimaryWindow,
+        ));
         app.insert_resource(harness)
             .insert_resource(crate::tests::test_scene())
             .init_resource::<FrameStageProbe>()
@@ -1909,5 +1922,16 @@ mod tests {
         let complete = events.last().unwrap();
         assert_eq!(complete["type"], "complete");
         assert_eq!(complete["failures"], 3);
+        assert_eq!(
+            complete["display"]["window"]["physical_size"],
+            json!([1600, 1000])
+        );
+        assert_eq!(
+            complete["display"]["monitor"],
+            Value::Null,
+            "no winit window"
+        );
+        assert_eq!(events[0]["type"], "start");
+        assert_eq!(events[0]["build"], build_json());
     }
 }

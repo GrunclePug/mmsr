@@ -201,5 +201,41 @@ class FailureListTests(unittest.TestCase):
         self.assertEqual(harness.scenario_failures(summary), [])
 
 
+class EnvironmentTests(unittest.TestCase):
+    BUILD = {"commit": "a" * 40, "dirty": False, "profile": "release"}
+
+    @staticmethod
+    def _display(scale: float) -> dict:
+        return {"window": {"scale_factor": scale}, "monitor": {"refresh_rate_hz": 60.0}}
+
+    def test_a_report_and_its_baseline_say_what_the_run_used(self) -> None:
+        summary = _summarize(
+            [
+                {"type": "start", "timeline": [], "build": self.BUILD},
+                # A Wayland window learns its scale after its first frame.
+                {"type": "heartbeat", "display": self._display(1.0)},
+                {"type": "heartbeat", "display": self._display(1.25)},
+                {"type": "complete"},
+            ],
+            exit_code=0,
+        )
+        expected = {"build": self.BUILD, "display": self._display(1.25)}
+        self.assertEqual(summary["environment"], expected)
+        self.assertEqual(harness.baseline_payload([summary])["scenarios"]["one-image"]["environment"], expected)
+
+    def test_a_viewer_that_reports_no_environment_leaves_it_unknown(self) -> None:
+        summary = _summarize([{"type": "start", "timeline": []}, {"type": "complete"}], exit_code=0)
+        self.assertEqual(summary["environment"], {"build": None, "display": None})
+
+    def test_a_baseline_from_before_environments_still_compares(self) -> None:
+        summary = _summarize([{"type": "start", "timeline": []}, {"type": "complete"}], exit_code=0)
+        baseline = harness.baseline_payload([summary])
+        del baseline["scenarios"]["one-image"]["environment"]
+        with tempfile.TemporaryDirectory() as raw:
+            path = Path(raw) / "baseline.json"
+            path.write_text(json.dumps(baseline), encoding="utf-8")
+            self.assertEqual(harness.compare_baseline([summary], path), [])
+
+
 if __name__ == "__main__":
     unittest.main()

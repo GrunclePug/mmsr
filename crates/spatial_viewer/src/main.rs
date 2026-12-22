@@ -120,6 +120,7 @@ mod discovery_previews;
 mod performance;
 mod plugins_client;
 mod point_cloud;
+mod run_environment;
 mod scene_obstacles;
 mod scenery;
 mod scores;

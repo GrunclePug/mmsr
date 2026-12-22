@@ -55,6 +55,7 @@ use crate::{
     image_loading::ImageLoadingState,
     performance::FrameStageProbe,
     point_cloud::ViewBounds,
+    run_environment::{build_json, DisplayProbe},
     ExplorerScene, FlyCamera,
 };
 
@@ -1044,6 +1045,7 @@ pub struct BenchmarkSceneContext<'w, 's> {
     headless: Option<Res<'w, HeadlessBenchmark>>,
     windows: Query<'w, 's, &'static Window, With<PrimaryWindow>>,
     camera_proj: Query<'w, 's, &'static Projection, With<FlyCamera>>,
+    display: DisplayProbe<'w, 's>,
 }
 
 impl BenchmarkSceneContext<'_, '_> {
@@ -1127,6 +1129,7 @@ pub fn run_benchmark(
         &navigation,
         adapter.as_deref(),
         camera.single().ok(),
+        ctx.display.to_json(),
     );
     controls.phase = BenchmarkPhase::Complete;
     controls.progress = 1.0;
@@ -1281,6 +1284,7 @@ fn finish_run(
     navigation: &NavigationSettings,
     adapter: Option<&RenderAdapterInfo>,
     camera: Option<&Transform>,
+    display: Value,
 ) -> BenchmarkReport {
     let mut frame_times = active.frame_times_ms.clone();
     frame_times.sort_by(f64::total_cmp);
@@ -1366,7 +1370,7 @@ fn finish_run(
         "{fps:.0} fps  p95 {p95:.1} ms  p99 {p99:.1} ms  p99.9 {p99_9:.1} ms  max {max_ms:.1} ms\n\n{coverage_line}\n\n         {bottleneck}"
     );
 
-    let json = json!({
+    let mut json = json!({
         "schema": "spatial_viewer.benchmark/1",
         "catalog": {
             "projected_points": scene.projection.points.len(),
@@ -1499,6 +1503,9 @@ fn finish_run(
         })).collect::<Vec<_>>(),
         "bottleneck": bottleneck,
     });
+
+    json["build"] = build_json();
+    json["display"] = display;
 
     let report_path = write_report(&json);
     BenchmarkReport {

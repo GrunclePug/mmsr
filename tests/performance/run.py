@@ -665,6 +665,14 @@ def scenario_failures(summary: dict[str, Any]) -> list[str]:
     return [f"{summary['scenario']}: {failure}" for failure in failures]
 
 
+def run_environment(viewer_events: list[dict[str, Any]]) -> dict[str, Any]:
+    """Return the build and display the viewer reported, with None for what it did not."""
+    build = next((event.get("build") for event in viewer_events if event.get("type") == "start"), None)
+    # The last one, as a new window can take a moment to learn its monitor and scale.
+    display = next((event["display"] for event in reversed(viewer_events) if event.get("display")), None)
+    return {"build": build, "display": display}
+
+
 def summarize(run: RunningScenario) -> dict[str, Any]:
     viewer_events = read_jsonl(run.viewer_metrics_path)
     process_events = read_jsonl(run.process_metrics_path)
@@ -682,6 +690,7 @@ def summarize(run: RunningScenario) -> dict[str, Any]:
         "frozen": run.frozen,
         "forced_stop": run.forced_stop,
         "completed": complete is not None,
+        "environment": run_environment(viewer_events),
         "action_failures": failed_actions(viewer_events),
         "frame_count": complete.get("frame_count", 0) if complete else 0,
         "fps": complete.get("fps", 0.0) if complete else 0.0,
@@ -711,6 +720,7 @@ def baseline_payload(summaries: list[dict[str, Any]]) -> dict[str, Any]:
         "schema_version": 2,
         "scenarios": {
             summary["scenario"]: {
+                "environment": summary["environment"],
                 "fps": summary["fps"],
                 "frame_time_p95_ms": summary["frame_time_ms"].get("p95", 0.0),
                 "rss_bytes_max": summary["process"]["rss_bytes_max"],

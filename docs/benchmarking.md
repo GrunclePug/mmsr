@@ -29,6 +29,22 @@ exits:
 cargo run --release -p spatial_viewer -- --limit 3000 --benchmark 20
 ```
 
+Compare two reports only if their `build` and `display` match:
+
+- `build` has the commit, whether the viewer's own files differed from it
+  (`dirty`), and the profile (`release` or `debug`). They are read when the
+  viewer is compiled. A commit that changes none of its files does not compile
+  it again, so the report then names the older commit. A build made just before
+  you commit stays dirty: commit first, then build. If you built first, run
+  `touch crates/spatial_viewer/build.rs` and build again.
+- `display` has the window's size in physical and logical pixels and its scale,
+  and the refresh rate and scale of the monitor it is on, as they were at the end
+  of the run. On Wayland a monitor gives its scale as a whole number; the
+  window's is the one in use.
+
+A value is `null` when it is not known, such as the commit of a build made
+without Git.
+
 `bottleneck` names the first limit the run hit, in the order the pipeline hits
 them: GPU upload budget, scheduler stall, decode-worker saturation, cache limit,
 a dominant update stage, or none of those (frame time is render-bound). Read it

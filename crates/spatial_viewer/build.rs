@@ -1,8 +1,11 @@
 //! Embeds the UI gallery content stamp computed from the exact sources this
 //! `spatial_viewer` binary was built from, so `--ui-gallery` can never stamp
-//! old pixels with newer on-disk source edits.
+//! old pixels with newer on-disk source edits. Also embeds the commit and
+//! profile of the build, which benchmark reports name.
 
 use std::path::{Path, PathBuf};
+
+mod build_commit;
 
 include!("../spatial_viewer_ui/src/gallery_stamp_hash.rs");
 
@@ -81,6 +84,23 @@ fn main() {
     .expect("compute compile-time UI gallery stamp");
 
     println!("cargo:rustc-env=SPATIAL_UI_GALLERY_STAMP={hash}");
+
+    // A change to any of these builds the viewer again anyway, except for the
+    // few that only tests or other systems use.
+    let inputs = build_commit::viewer_inputs(viewer_root);
+    for input in &inputs {
+        println!(
+            "cargo:rerun-if-changed={}",
+            viewer_root.join(input).display()
+        );
+    }
+    let (commit, dirty) = build_commit::commit_and_dirty(viewer_root, &inputs)
+        .map(|(commit, dirty)| (commit, dirty.to_string()))
+        .unwrap_or_default();
+    println!("cargo:rustc-env=SPATIAL_VIEWER_COMMIT={commit}");
+    println!("cargo:rustc-env=SPATIAL_VIEWER_DIRTY={dirty}");
+    let profile = std::env::var("PROFILE").expect("cargo sets PROFILE");
+    println!("cargo:rustc-env=SPATIAL_VIEWER_PROFILE={profile}");
     let dlss5_default_dir = resolve_dlss5_default_dir(viewer_root);
     println!(
         "cargo:rustc-env=SPATIAL_DLSS5_DEFAULT_DIR={}",

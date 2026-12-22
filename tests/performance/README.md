@@ -61,6 +61,11 @@ its slowest frames with the loading state they occurred in plus per-stage
 main-thread timings of the surrounding updates, so a spike can be attributed
 to a specific system or to render/present time.
 
+Each summary has an `environment`: the viewer's `build` and the `display` it ran
+on, as described in [Benchmarking a catalog](../../docs/benchmarking.md). A
+baseline keeps them too. The comparison does not check them, so check that they
+match before you trust it. `null` means the viewer did not say.
+
 Run a subset with `--scenarios mixed-sizes-patrol massive-mixed`, and size
 the patrol with `--patrol-points`.
 
