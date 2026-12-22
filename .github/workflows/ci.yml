@@ -9,6 +9,7 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+# The Rust steps run scripts/check.py, so the same checks run locally.
 jobs:
   rust:
     strategy:
@@ -47,39 +48,40 @@ jobs:
         if: runner.os == 'Windows'
       - name: cargo fmt (check only)
         if: runner.os == 'Linux'
-        run: cargo fmt --all -- --check
+        run: python3 scripts/check.py fmt
       - name: Verify bundled Wasm viewer plugins (deterministic rebuild)
         if: runner.os == 'Linux'
-        run: cargo run --locked -p spatial_viewer_pack -- check-bundled --viewer-root . --rebuild
+        run: python3 scripts/check.py plugins
       - name: cargo clippy
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+        run: python3 scripts/check.py clippy
+        if: runner.os == 'Linux'
+      - name: cargo clippy (Windows)
+        run: python scripts/check.py clippy
+        if: runner.os == 'Windows'
       - name: cargo test (sandbox, SDK, packager, and workspace)
         if: runner.os == 'Linux'
-        run: cargo test --locked --workspace --no-fail-fast
+        run: python3 scripts/check.py test
       # A Windows runner that runs out of memory stops answering and loses the
       # step's log (#44), so build first and run the tests in a memory cap.
       - name: Build tests (Windows)
         if: runner.os == 'Windows'
         timeout-minutes: 45
-        run: cargo test --locked --workspace --no-run
+        run: python scripts/check.py test --no-run
       - name: cargo test (Windows, memory-capped)
         if: runner.os == 'Windows'
         timeout-minutes: 60
-        run: python scripts/ci_memory_cap.py -- cargo test --locked --workspace --no-fail-fast
-      # The test steps above build for debug. The plugin sandbox's time budget is
-      # a security limit, so also test it, and the clock it counts in, as they
-      # ship.
+        run: python scripts/ci_memory_cap.py -- python scripts/check.py test
       - name: cargo test (sandbox, release)
         if: runner.os == 'Linux'
-        run: cargo test --locked --release -p spatial_viewer_sandbox -p spatial_thread_time
+        run: python3 scripts/check.py test-release
       - name: Build sandbox tests (Windows, release)
         if: runner.os == 'Windows'
         timeout-minutes: 45
-        run: cargo test --locked --release -p spatial_viewer_sandbox -p spatial_thread_time --no-run
+        run: python scripts/check.py test-release --no-run
       - name: cargo test (sandbox, release, Windows, memory-capped)
         if: runner.os == 'Windows'
         timeout-minutes: 30
-        run: python scripts/ci_memory_cap.py -- cargo test --locked --release -p spatial_viewer_sandbox -p spatial_thread_time
+        run: python scripts/ci_memory_cap.py -- python scripts/check.py test-release
 
   sdk-python:
     runs-on: ubuntu-latest

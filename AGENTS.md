@@ -39,6 +39,8 @@
   in that same process. Keep the latest result or a bounded log.
 <!-- /cargo-recast -->
 
+Before handoff, run `python3 scripts/check.py`: CI's Rust checks plus Windows clippy (name checks to run only those).
+
 ## Input rules
 
 - Never capture right click (`Action::Look` / `MouseButton::Right`) in UI
