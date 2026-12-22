@@ -51,6 +51,7 @@ use crate::{
         ProjectionMetadataSlots, SceneReloadAssets, SceneReloadQueries, StablePositions,
         StreamPointIdentity,
     },
+    download_folder::probed_media,
     drop_in_background,
     fit_view::{manual_camera_input, CameraFlight},
     folders::{FolderLayoutInput, FolderViewState, PointKeys},
@@ -58,6 +59,7 @@ use crate::{
     indexed_projection::{DeltaReport, ProjectionIndex},
     item_actions::ItemActions,
     legacy_axes::{legacy_url_axis_suffix, AxesSettled, LegacyAxesLookup},
+    media_probe::{MediaProbes, ProbedMedia},
     mid_tile_loader::MidTileLoader,
     plugins_client::PluginsClient,
     point_cloud::{PointCloud, ViewBounds},
@@ -241,6 +243,7 @@ enum PageStep {
 /// so a background thread can work the next page out from them while they
 /// stay as they are.
 struct SessionPage {
+    session: Option<String>,
     projection: Arc<ProjectionPage>,
     index: Arc<ProjectionIndex>,
     stable_positions: Arc<StablePositions>,
@@ -291,13 +294,19 @@ impl SessionPage {
 struct LaidOutPage {
     prepared: PreparedProjection,
     point_keys: PointKeys,
+    media: HashMap<Arc<str>, ProbedMedia>,
     /// What it was laid out under.
     forecast: FolderLayoutInput,
 }
 
 impl LaidOutPage {
-    fn new(projection: Arc<ProjectionPage>, forecast: FolderLayoutInput) -> Self {
+    fn new(
+        projection: Arc<ProjectionPage>,
+        session: Option<&str>,
+        forecast: FolderLayoutInput,
+    ) -> Self {
         let point_keys = PointKeys::new(&projection, true);
+        let media = probed_media(&projection.points, session);
         let prepared = PreparedProjection::new(
             LoadedCatalog {
                 panel: None,
@@ -310,6 +319,7 @@ impl LaidOutPage {
         Self {
             prepared,
             point_keys,
+            media,
             forecast,
         }
     }
@@ -335,7 +345,11 @@ impl NextPage {
             index: page.index,
             stable_positions: page.stable_positions,
             points: if lay_out {
-                NextPoints::LaidOut(Box::new(LaidOutPage::new(page.projection, forecast)))
+                NextPoints::LaidOut(Box::new(LaidOutPage::new(
+                    page.projection,
+                    page.session.as_deref(),
+                    forecast,
+                )))
             } else {
                 NextPoints::SameScene(page.projection)
             },
@@ -591,6 +605,11 @@ impl SessionStreamTask {
             Some(pending) => pending.shown.as_ref(),
             None => self.frame.as_ref(),
         }
+    }
+
+    /// The session the points on show came from.
+    pub(crate) fn shown_session_id(&self) -> Option<&str> {
+        self.shown_frame().map(|frame| frame.id.as_str())
     }
 
     /// The coordinate revision of the points on show.
@@ -1498,6 +1517,7 @@ impl SessionStreamTask {
         );
         let forecast = changes.forecast_layout(scene, state);
         let page = SessionPage {
+            session: self.session_id().map(str::to_owned),
             projection: scene.projection.clone(),
             index: self.index.clone(),
             stable_positions: self.stable_positions.clone(),
@@ -1773,6 +1793,7 @@ pub(crate) struct SessionSceneState<'w> {
     notices: ResMut<'w, ViewerNotices>,
     sources_form: Option<Res<'w, SourcesForm>>,
     score_hud: Option<Res<'w, ScoreHudState>>,
+    probes: Option<ResMut<'w, MediaProbes>>,
     time: Res<'w, Time<Real>>,
     hud: Option<ResMut<'w, SessionHudState>>,
 }
@@ -1986,6 +2007,7 @@ pub(crate) fn poll_session_stream(
             let forecast = changes.forecast_layout(&scene, &state);
             changes.page = Some(Box::new(LaidOutPage::new(
                 scene.projection.clone(),
+                session.session_id(),
                 forecast,
             )));
         }
@@ -2035,6 +2057,10 @@ pub(crate) fn poll_session_stream(
             was_empty,
             player_placement,
         );
+        if let Some(probes) = state.probes.as_deref_mut() {
+            probes.set_media(scene.client.clone(), page.media);
+            probes.scene_generation = Some(scene.folder_generation);
+        }
         if let Some(placed) = placed {
             menu.initial_player_placement.placed = Some(placed);
         }

@@ -1359,19 +1359,32 @@ struct CoarsePendingCell {
     scored_count: usize,
 }
 
-/// Pending-load spatial index for a whole point set, built ahead of a scene
-/// reset (on the catalog load thread) so the reset itself is O(1).
+/// Pending-load spatial index for a whole point set, built ahead of the scene
+/// change it is for (on the catalog load thread), which then costs only what
+/// is loaded.
 pub struct PreparedPendingIndex {
     index: SpatialPendingIndex,
     scored_points: usize,
+    /// No two points share an image id.
+    pub(crate) unique: bool,
 }
 
 impl PreparedPendingIndex {
     pub fn new(points: Vec<BillboardPoint>) -> Self {
         let scored_points = points.iter().filter(|point| point.score.is_some()).count();
+        let ids: HashSet<_> = points.iter().map(|point| point.image_id).collect();
         Self {
+            unique: ids.len() == points.len(),
             index: SpatialPendingIndex::new(points),
             scored_points,
+        }
+    }
+
+    /// Changes how one point is to be loaded.
+    pub(crate) fn change(&mut self, image_id: usize, change: impl FnOnce(&mut BillboardPoint)) {
+        if let Some(mut point) = self.index.remove(image_id) {
+            change(&mut point);
+            self.index.insert(point);
         }
     }
 }
@@ -1543,21 +1556,19 @@ impl ImageLoadingState {
     /// resident's old texture stays attached until its replacement is uploaded.
     /// Duplicate image IDs cannot share a loading slot.
     pub fn update_points(&mut self, points: Vec<BillboardPoint>) -> Option<Vec<RetiredBillboard>> {
-        let mut points_by_id = HashMap::with_capacity(points.len());
-        for point in points {
-            if points_by_id.insert(point.image_id, point).is_some() {
-                return None;
-            }
-        }
-        self.scored_points = points_by_id
-            .values()
-            .filter(|point| point.score.is_some())
-            .count();
-        points_by_id.retain(|_, point| point.is_decodable());
+        let points = PreparedPendingIndex::new(points);
+        points.unique.then(|| self.adopt_points(points))
+    }
+
+    /// [`Self::update_points`] for points indexed ahead, which must be
+    /// [`PreparedPendingIndex::unique`].
+    pub(crate) fn adopt_points(&mut self, points: PreparedPendingIndex) -> Vec<RetiredBillboard> {
+        self.scored_points = points.scored_points;
+        let mut points = points.index;
 
         self.in_flight.retain(|id, load| {
-            let Some(next) = points_by_id
-                .get(id)
+            let Some(next) = points
+                .get(*id)
                 .filter(|next| next.visual() == load.point.visual())
             else {
                 load.cancel.cancel();
@@ -1568,8 +1579,8 @@ impl ImageLoadingState {
         });
         let stale_pending_surfaces = &mut self.stale_pending_surfaces;
         self.pending_ready.retain(|id, pending| {
-            let Some(next) = points_by_id
-                .get(id)
+            let Some(next) = points
+                .get(*id)
                 .filter(|next| next.same_item(&pending.point) && next.visual() == pending.visual)
             else {
                 if let Some(surface) = pending.uploaded_surface.take() {
@@ -1582,21 +1593,18 @@ impl ImageLoadingState {
         });
         self.failed.retain(|id, failed| {
             !self.loaded.contains_key(id)
-                && points_by_id
-                    .get(id)
+                && points
+                    .get(*id)
                     .is_some_and(|point| point.visual() == *failed)
         });
         self.observed_bytes.retain(|id, observed| {
-            points_by_id.get(id).is_some_and(|point| {
+            points.get(*id).is_some_and(|point| {
                 point.source_size.is_none() && point.visual() == observed.visual
             })
         });
         let mut retired = Vec::new();
         self.loaded.retain(|id, record| {
-            if let Some(next) = points_by_id
-                .get(id)
-                .filter(|next| next.same_item(&record.point))
-            {
+            if let Some(next) = points.get(*id).filter(|next| next.same_item(&record.point)) {
                 record.point = next.clone();
                 return true;
             }
@@ -1611,21 +1619,15 @@ impl ImageLoadingState {
         });
         self.points_revision += 1;
         self.coverage_revision += 1;
-        self.pending = SpatialPendingIndex::new(
-            points_by_id
-                .into_values()
-                .filter(|point| {
-                    let id = &point.image_id;
-                    !self.loaded.contains_key(id)
-                        && !self.pending_ready.contains_key(id)
-                        && !self.in_flight.contains_key(id)
-                        && !self.failed.contains_key(id)
-                })
-                .collect(),
-        );
+        let started = self.loaded.keys().chain(self.pending_ready.keys());
+        let started = started.chain(self.in_flight.keys());
+        for &id in started.chain(self.failed.keys()) {
+            points.remove(id);
+        }
+        drop_in_background_if_ready(std::mem::replace(&mut self.pending, points));
         self.last_visibility = None;
         self.last_schedulable_hero = None;
-        Some(retired)
+        retired
     }
 
     /// Adopts metadata at its existing position and invalidates only work
@@ -1842,6 +1844,12 @@ impl ImageLoadingState {
     /// Lets an item that failed be read again as it is.
     pub(crate) fn forget_failure(&mut self, image_id: usize) {
         self.failed.remove(&image_id);
+    }
+
+    /// The point of a picture that waits to be loaded.
+    #[cfg(test)]
+    pub(crate) fn pending_point(&self, image_id: usize) -> Option<&BillboardPoint> {
+        self.pending.get(image_id)
     }
 
     /// Whether the loaded picture is of the item as it is now, not of a file

@@ -25,7 +25,7 @@ use serde::Deserialize;
 
 use spatial_api::SpatialApiClient;
 
-use crate::background_work::{spawn_background, CompletedWork};
+use crate::background_work::{drop_in_background_if_ready, spawn_background, CompletedWork};
 use crate::broken_files::image_format_name;
 use crate::media_decode::{open_regular_image_file, MediaLocation, VideoStart};
 use crate::stream_relay::StreamRelay;
@@ -188,6 +188,8 @@ pub struct MediaProbes {
     client: Option<SpatialApiClient>,
     /// Started with the first streamed video.
     relay: Option<StreamRelay>,
+    /// The scene's folder generation `media` was read from.
+    pub(crate) scene_generation: Option<u64>,
     /// The image last asked about, by path.
     image: Option<(Arc<str>, MediaProbe)>,
     completed_images: CompletedWork<(Arc<str>, Result<MediaInfo, String>)>,
@@ -214,6 +216,11 @@ pub struct ProbedMedia {
 }
 
 impl MediaProbes {
+    #[cfg(test)]
+    pub(crate) fn media(&self) -> &HashMap<Arc<str>, ProbedMedia> {
+        &self.media
+    }
+
     /// Keeps probes tied to the primary file and revision they read.
     pub fn set_media(&mut self, client: SpatialApiClient, media: HashMap<Arc<str>, ProbedMedia>) {
         self.probes
@@ -224,7 +231,7 @@ impl MediaProbes {
                 Err(error) => eprintln!("Could not start the stream relay: {error}"),
             }
         }
-        self.media = media;
+        drop_in_background_if_ready(std::mem::replace(&mut self.media, media));
         self.client = Some(client);
     }
 

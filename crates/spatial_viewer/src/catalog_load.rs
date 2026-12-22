@@ -101,10 +101,8 @@ pub(crate) struct PreparedProjection {
     point_index: ImagePointIndex,
     metadata_slots: ProjectionMetadataSlots,
     point_cloud_layout: PointCloudLayout,
-    /// Pending-load index over every point, used when the snapshot resets
-    /// the billboard cache (first snapshot or changed identity contract).
-    /// Streaming snapshots that preserve billboards reconcile in place
-    /// instead and leave this unused.
+    /// Pending-load index over every point. A snapshot that preserves
+    /// billboards takes what is already loaded out of it.
     pending_index: PreparedPendingIndex,
 }
 
@@ -1689,7 +1687,7 @@ pub(crate) fn apply_projection_to_scene(
         point_index,
         metadata_slots,
         point_cloud_layout,
-        pending_index,
+        mut pending_index,
         ..
     } = prepared;
     let cell = scene.billboard_world_size;
@@ -1714,16 +1712,7 @@ pub(crate) fn apply_projection_to_scene(
     if was_empty && !projection.points.is_empty() {
         *view_bounds = ViewBounds::default();
     }
-    let retired = if reset_billboards {
-        None
-    } else {
-        let broken = &mut loading_state.broken;
-        broken.retain(|id| metadata_slots.point(&projection, id).is_some());
-        let mut drawn = image_points.clone();
-        broken.mark_all(&mut drawn);
-        loading_state.update_points(drawn)
-    };
-    let reset_billboards = retired.is_none();
+    let reset_billboards = reset_billboards || !pending_index.unique;
     if reset_billboards {
         loading_state.broken = BrokenFiles::default();
         for (entity, billboard, ..) in scene_queries.billboard_motion.iter() {
@@ -1738,10 +1727,11 @@ pub(crate) fn apply_projection_to_scene(
             scene.image_concurrency,
             billboard_controls.max_texture_side,
         );
-    } else if let Some(retired) = retired {
-        loading_state.broken.mark_all(&mut image_points);
-        drop_in_background(pending_index);
-        for billboard in retired {
+    } else {
+        let broken = &mut loading_state.broken;
+        broken.retain(|id| metadata_slots.point(&projection, id).is_some());
+        broken.mark_all(&mut image_points, &mut pending_index);
+        for billboard in loading_state.adopt_points(pending_index) {
             // Back into the folder that now hides it, from the size it is
             // drawn at, grown or part way through a move.
             let Some(folder) = folders.folder_of(billboard.image_id) else {

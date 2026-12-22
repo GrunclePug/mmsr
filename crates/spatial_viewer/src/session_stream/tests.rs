@@ -4023,6 +4023,25 @@ fn a_large_page_is_laid_out_once_for_the_view_it_opens() {
 }
 
 #[test]
+fn a_large_page_brings_what_its_media_probes_go_by() {
+    let mut app = session_app();
+    app.init_resource::<MediaProbes>();
+    let stream = install_test_stream(&mut app);
+    send(&stream, snapshot(1, 1, &row(600)));
+    app.update();
+    finish_pending_page(&mut app);
+    app.update();
+    let scene = app.world().resource::<ExplorerScene>();
+    let probes = app.world().resource::<MediaProbes>();
+    assert_eq!(
+        probes.media(),
+        &probed_media(&scene.projection.points, Some("session-1"))
+    );
+    // Nothing is left for `sync_media_probes` to do.
+    assert_eq!(probes.scene_generation, Some(scene.folder_generation));
+}
+
+#[test]
 fn a_page_of_a_session_that_ended_never_reaches_the_scene() {
     let mut app = session_app();
     let stream = install_test_stream(&mut app);
@@ -4280,6 +4299,52 @@ fn a_page_of_a_stopped_session_stays_out_of_the_next_one() {
     );
     settle(&mut app);
     assert_eq!(shown_points(&app), 700);
+}
+
+#[test]
+fn streamed_media_is_not_marked_with_a_session_whose_page_does_not_show_yet() {
+    let mut app = session_app();
+    app.init_resource::<MediaProbes>().add_systems(
+        Update,
+        crate::download_folder::sync_media_probes.after(poll_session_stream),
+    );
+    let streamed = |mut event| {
+        if let CatalogStreamEvent::Snapshot { projection, .. } = &mut event {
+            for point in &mut projection.points {
+                point.web = Some(spatial_api::WebMedia {
+                    source_url: "https://example.com/v".to_owned(),
+                    streamed: true,
+                    links_to: None,
+                });
+            }
+        }
+        event
+    };
+    let sessions = |app: &App| -> HashSet<Option<String>> {
+        let media = app.world().resource::<MediaProbes>().media().values();
+        media
+            .map(|media| media.session_id.as_deref().map(str::to_owned))
+            .collect()
+    };
+    let stream = install_test_stream(&mut app);
+    send(&stream, streamed(snapshot(1, 1, &[(1, [0.0; 3])])));
+    app.update();
+    assert_eq!(sessions(&app), [Some("session-1".to_owned())].into());
+
+    let stream = stop_and_load_again(&mut app);
+    let page = from_session("session-2", streamed(snapshot(1, 1, &row(600))));
+    send(&stream, page);
+    // Something lays the points on show out again meanwhile.
+    app.world_mut()
+        .resource_mut::<ExplorerScene>()
+        .folder_generation += 1;
+    app.update();
+    assert_eq!(shown_points(&app), 1);
+    assert!(!sessions(&app).contains(&Some("session-2".to_owned())));
+
+    settle(&mut app);
+    assert_eq!(shown_points(&app), 600);
+    assert_eq!(sessions(&app), [Some("session-2".to_owned())].into());
 }
 
 #[test]

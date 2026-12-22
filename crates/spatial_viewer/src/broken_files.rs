@@ -26,7 +26,7 @@ use crate::base_atlas::point_visual_hash;
 use crate::catalog_load::{SceneReloadAssets, SceneReloadQueries};
 use crate::components::{NEEDS_FFMPEG, VIDEOS_NEED_FFMPEG};
 use crate::ffmpeg_pipe::CommandTimedOut;
-use crate::image_loading::{BillboardPoint, ImageLoadingState};
+use crate::image_loading::{BillboardPoint, ImageLoadingState, PreparedPendingIndex};
 use crate::kind_tile::{StatusCardFace, StatusCardKind, TileFace, TILE_SIDE};
 use crate::manual_spacing::ImagePointIndex;
 use crate::media_decode::MAX_IMAGE_FILE_BYTES;
@@ -466,10 +466,18 @@ impl BrokenFiles {
         self.files.retain(|&image_id, _| is_present(image_id));
     }
 
-    /// [`Self::mark`] for a whole new layout of the catalog.
-    pub(crate) fn mark_all(&mut self, points: &mut [BillboardPoint]) {
+    /// [`Self::mark`] for a whole new layout of the catalog, and for the index
+    /// built from it ahead.
+    pub(crate) fn mark_all(
+        &mut self,
+        points: &mut [BillboardPoint],
+        pending: &mut PreparedPendingIndex,
+    ) {
         if self.files.is_empty() {
             return;
+        }
+        for image_id in self.files.keys().copied().collect::<Vec<_>>() {
+            pending.change(image_id, |point| self.mark(point));
         }
         for point in points {
             self.mark(point);
@@ -889,6 +897,9 @@ mod tests {
         // A new layout keeps the card; a new version of the file drops it.
         send(&mut app, &[1, 2], 0, false);
         assert_eq!(card(&app), damaged);
+        let loading = app.world().resource::<ImageLoadingState>();
+        let to_load = loading.pending_point(1).unwrap();
+        assert!(to_load.tile.is_some(), "the file would be read again");
         send(&mut app, &[1, 2], 1, false);
         assert_eq!(card(&app), None);
 

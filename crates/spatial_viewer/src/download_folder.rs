@@ -68,14 +68,15 @@ pub(crate) fn probed_media(
 pub(crate) fn sync_media_probes(
     scene: Res<ExplorerScene>,
     session: Option<Res<SessionStreamTask>>,
-    mut synced: Local<Option<u64>>,
     mut probes: ResMut<MediaProbes>,
 ) {
-    if *synced == Some(scene.folder_generation) {
+    if probes.scene_generation == Some(scene.folder_generation) {
         return;
     }
-    *synced = Some(scene.folder_generation);
-    let session = session.as_deref().and_then(SessionStreamTask::session_id);
+    probes.scene_generation = Some(scene.folder_generation);
+    let session = session
+        .as_deref()
+        .and_then(SessionStreamTask::shown_session_id);
     probes.set_media(
         scene.client.clone(),
         probed_media(&scene.projection.points, session),
