@@ -14,7 +14,10 @@ use std::thread;
 use std::time::{Duration, SystemTime};
 
 use bevy::app::AppExit;
-use bevy::image::{ImageAddressMode, ImageFilterMode, ImageSampler, ImageSamplerDescriptor};
+use bevy::image::{
+    ImageAddressMode, ImageFilterMode, ImageSampler, ImageSamplerDescriptor,
+    TRANSPARENT_IMAGE_HANDLE,
+};
 use bevy::prelude::*;
 use bevy::render::render_asset::{prepare_assets, RenderAssets};
 use bevy::render::renderer::RenderDevice;
@@ -24,13 +27,18 @@ use bevy::winit::{EventLoopProxy, EventLoopProxyWrapper, WinitUserEvent};
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use spatial_api::{OriginalBytes, OriginalReadError, SpatialApiClient};
 use spatial_viewer_ui::discovery_panel::review::ReviewTileSlot;
-use spatial_viewer_ui::discovery_panel::{OriginalLoadStatus, Panel, PreviewTextureBank};
+use spatial_viewer_ui::discovery_panel::{
+    DiscoveryWorkspace, OriginalLoadStatus, Panel, PreviewTextureBank,
+};
+use spatial_viewer_ui::PauseMenuState;
 
 use crate::billboard_menu;
+use crate::image_loading::ImageLoadingState;
 use crate::media_decode::{
     billboard_surface_to_bevy_image, hero_mip_level_count, BillboardSurface,
     BillboardTextureEncoding, BillboardTextureFormat,
 };
+use crate::session_stream::{apply_session_gpu_policy, report_session_viewport};
 
 /// Maximum concurrent thumbnail fetches to the host (§8.9).
 const MAX_CONCURRENT_THUMBS: usize = 8;
@@ -68,6 +76,9 @@ const MAX_CACHED_ORIGINAL_BYTES: usize = 1024 << 20;
 /// octave-to-octave blur compounding. Larger originals build mip 1 from mip 0
 /// and levels 2..N straight from mip 1.
 const DIRECT_MIP0_PIXEL_LIMIT: u64 = 4_194_304;
+/// How long the textures stay on the GPU after Discover closes, so that a quick
+/// return to it does not load them again.
+const CLOSED_RETENTION: Duration = Duration::from_secs(30);
 /// Most threads that help the decoding threads build mip levels at any time.
 const MAX_MIP_HELPERS: usize = 8;
 /// Smallest source image (512x512) worth starting helper threads for.
@@ -137,7 +148,19 @@ impl Plugin for DiscoveryPreviewsPlugin {
             .init_resource::<DiscoveryPreviewGpuReadiness>()
             .init_resource::<DiscoveryTempDir>()
             .add_systems(Startup, sweep_stale_temp_dirs_startup)
-            .add_systems(Update, (poll_preview_loader, hourly_temp_sweep))
+            .add_systems(
+                Update,
+                (
+                    (
+                        poll_preview_loader,
+                        release_unwanted_previews
+                            .after(apply_session_gpu_policy)
+                            .before(report_session_viewport),
+                    )
+                        .chain(),
+                    hourly_temp_sweep,
+                ),
+            )
             .add_systems(Last, cleanup_on_exit);
     }
 
@@ -197,6 +220,12 @@ fn check_preview_gpu_readiness(
             render_state.ready_for_main.push(id);
         }
     }
+}
+
+/// A Discover texture on the GPU, or on its way there.
+struct UploadedPreview {
+    digest: String,
+    bytes: usize,
 }
 
 struct StagedThumbUpload {
@@ -379,6 +408,11 @@ pub struct DiscoveryPreviewLoader {
     /// before swapping into `PreviewTextureBank`.
     staging_thumbs: Vec<StagedThumbUpload>,
     staging_originals: Vec<StagedOriginalUpload>,
+    /// Every texture this loader made that something still holds: the bank, a
+    /// popped-out card or a tile of the closed panel.
+    uploaded: HashMap<AssetId<Image>, UploadedPreview>,
+    /// The only digests that may hold textures, or `None` for no such limit.
+    wanted: Option<HashSet<String>>,
     /// Last fetched original raw bytes (reused by `Open in default app` without re-fetching).
     cached_original_raw: Option<(String, OriginalBytes)>,
     /// Queried GPU `max_texture_dimension_2d` (or [`DEFAULT_MAX_TEXTURE_DIMENSION`]).
@@ -417,6 +451,8 @@ impl Default for DiscoveryPreviewLoader {
             original_byte_budget: MAX_CACHED_ORIGINAL_BYTES,
             staging_thumbs: Vec::new(),
             staging_originals: Vec::new(),
+            uploaded: HashMap::new(),
+            wanted: None,
             cached_original_raw: None,
             max_texture_dim: DEFAULT_MAX_TEXTURE_DIMENSION,
             texture_format: BillboardTextureFormat::Rgba8,
@@ -454,6 +490,117 @@ impl DiscoveryPreviewLoader {
         bank.originals.clear();
         bank.image_sizes.clear();
         bank.original_status.clear();
+    }
+
+    /// GPU memory of every Discover texture, wherever it is shown.
+    pub(crate) fn gpu_bytes(&self) -> usize {
+        self.uploaded.values().map(|preview| preview.bytes).sum()
+    }
+
+    /// Whether textures that are to be freed still take up GPU memory.
+    pub(crate) fn is_releasing(&self) -> bool {
+        self.uploaded
+            .values()
+            .any(|preview| !self.wants(&preview.digest))
+    }
+
+    /// A loader with one texture, which is either wanted or on its way out.
+    #[cfg(test)]
+    pub(crate) fn holding_for_test(bytes: usize, wanted: bool) -> Self {
+        let digest = "held".to_owned();
+        Self {
+            wanted: Some(wanted.then(|| digest.clone()).into_iter().collect()),
+            uploaded: HashMap::from([(AssetId::default(), UploadedPreview { digest, bytes })]),
+            ..Self::default()
+        }
+    }
+
+    fn wants(&self, digest: &str) -> bool {
+        self.wanted
+            .as_ref()
+            .is_none_or(|wanted| wanted.contains(digest))
+    }
+
+    fn upload(
+        &mut self,
+        images: &mut Assets<Image>,
+        digest: &str,
+        image: Image,
+        bytes: usize,
+    ) -> Handle<Image> {
+        let handle = images.add(image);
+        let digest = digest.to_owned();
+        self.uploaded
+            .insert(handle.id(), UploadedPreview { digest, bytes });
+        handle
+    }
+
+    /// Drops the cached textures, waiting uploads and queued requests that are
+    /// not wanted. Workers already running finish; their replies are dropped.
+    fn drop_unwanted(&mut self, bank: &mut PreviewTextureBank) {
+        let Some(wanted) = self.wanted.take() else {
+            return;
+        };
+        self.pending_thumbs
+            .retain(|(digest, _)| wanted.contains(digest));
+        self.staging_thumbs
+            .retain(|staged| wanted.contains(&staged.key.0));
+        let (kept, dropped) = std::mem::take(&mut self.lru_order)
+            .into_iter()
+            .partition(|(digest, _)| wanted.contains(digest));
+        self.lru_order = kept;
+        for key in dropped {
+            self.drop_thumb(bank, &key);
+        }
+
+        let dropped_requests = self
+            .pending_originals
+            .iter()
+            .chain(self.staging_originals.iter().map(|staged| &staged.digest))
+            .filter(|digest| !wanted.contains(*digest));
+        for digest in dropped_requests {
+            bank.original_status.remove(digest);
+        }
+        self.pending_originals
+            .retain(|digest| wanted.contains(digest));
+        self.staging_originals
+            .retain(|staged| wanted.contains(&staged.digest));
+        let (kept, dropped) = std::mem::take(&mut self.original_lru)
+            .into_iter()
+            .partition(|digest| wanted.contains(digest));
+        self.original_lru = kept;
+        for digest in dropped {
+            self.drop_original(bank, &digest);
+        }
+        self.cached_original_raw
+            .take_if(|(digest, _)| !wanted.contains(digest));
+        self.wanted = Some(wanted);
+    }
+
+    /// Takes a thumbnail that already left `lru_order` out of the bank.
+    fn drop_thumb(&mut self, bank: &mut PreviewTextureBank, key: &(String, u32)) {
+        if let Some(bytes) = self.thumb_bytes.remove(key) {
+            self.total_thumb_bytes = self.total_thumb_bytes.saturating_sub(bytes);
+        }
+        if let Some(removed) = bank.thumbnails.remove(key) {
+            bank.prune_unreferenced_size(removed.id());
+        }
+    }
+
+    /// Takes an original that already left `original_lru` out of the bank.
+    fn drop_original(&mut self, bank: &mut PreviewTextureBank, digest: &str) {
+        if let Some(bytes) = self.original_bytes.remove(digest) {
+            self.total_original_bytes = self.total_original_bytes.saturating_sub(bytes);
+        }
+        if let Some(removed) = bank.originals.remove(digest) {
+            bank.prune_unreferenced_size(removed.id());
+        }
+        if matches!(
+            bank.original_status.get(digest),
+            Some(OriginalLoadStatus::Ready)
+        ) {
+            bank.original_status.remove(digest);
+        }
     }
 
     /// Queues bucketed thumbnail requests (`256`/`512`/`768`/`1024`), respecting
@@ -1960,12 +2107,7 @@ fn evict_thumbs_for_incoming(
             skipped += 1;
             continue;
         }
-        if let Some(bytes) = loader.thumb_bytes.remove(&evict) {
-            loader.total_thumb_bytes = loader.total_thumb_bytes.saturating_sub(bytes);
-        }
-        if let Some(removed) = bank.thumbnails.remove(&evict) {
-            bank.prune_unreferenced_size(removed.id());
-        }
+        loader.drop_thumb(bank, &evict);
     }
 }
 
@@ -2008,18 +2150,7 @@ fn evict_unpinned_originals_for_incoming(
             skipped += 1;
             continue;
         }
-        if let Some(bytes) = loader.original_bytes.remove(&candidate) {
-            loader.total_original_bytes = loader.total_original_bytes.saturating_sub(bytes);
-        }
-        if let Some(handle) = bank.originals.remove(&candidate) {
-            bank.prune_unreferenced_size(handle.id());
-        }
-        if matches!(
-            bank.original_status.get(&candidate),
-            Some(OriginalLoadStatus::Ready)
-        ) {
-            bank.original_status.remove(&candidate);
-        }
+        loader.drop_original(bank, &candidate);
     }
     loader.pinned_original_bytes = recompute_pinned_original_bytes(&loader.original_bytes, panel);
 }
@@ -2192,6 +2323,9 @@ fn poll_preview_loader(
                 }
                 let key = (digest, bucket);
                 loader.in_flight_thumbs.remove(&key);
+                if !loader.wants(&key.0) {
+                    continue;
+                }
                 match result {
                     Ok(decoded)
                         if decoded.surface.width <= loader.max_texture_dim
@@ -2220,7 +2354,8 @@ fn poll_preview_loader(
                         if projected_bytes > loader.thumb_byte_budget {
                             continue;
                         }
-                        let handle = images.add(discover_surface_to_bevy_image(decoded.surface));
+                        let image = discover_surface_to_bevy_image(decoded.surface);
+                        let handle = loader.upload(&mut images, &key.0, image, surface_bytes);
                         let staged = StagedThumbUpload {
                             key,
                             handle,
@@ -2263,6 +2398,10 @@ fn poll_preview_loader(
                     continue;
                 }
                 loader.in_flight_originals.remove(&digest);
+                if !loader.wants(&digest) {
+                    bank.original_status.remove(&digest);
+                    continue;
+                }
                 if let Some(bytes) = raw {
                     loader.cached_original_raw = Some((digest.clone(), bytes));
                 }
@@ -2308,8 +2447,9 @@ fn poll_preview_loader(
                                 );
                                 loader.record_budget_full_watermark();
                             } else {
+                                let image = discover_surface_to_bevy_image(decoded.surface);
                                 let handle =
-                                    images.add(discover_surface_to_bevy_image(decoded.surface));
+                                    loader.upload(&mut images, &digest, image, surface_bytes);
                                 let staged = StagedOriginalUpload {
                                     digest,
                                     handle,
@@ -2404,6 +2544,74 @@ fn poll_preview_loader(
         }
         if pumped_originals && !loader.pending_originals.is_empty() {
             loader.pump_original_queue(&scene.client, &sid, &mut bank, panel.as_deref(), wake);
+        }
+    }
+}
+
+/// The digests Discover shows, or is about to scroll to.
+fn digests_on_display(panel: &Panel, review_slots: &Query<&ReviewTileSlot>) -> HashSet<String> {
+    let mut shown = HashSet::new();
+    match panel.workspace {
+        DiscoveryWorkspace::Review => {
+            shown.extend(review_slots.iter().map(|slot| slot.digest.clone()));
+            shown.extend(panel.materialized_tile_digests.iter().cloned());
+            shown.extend(panel.review.preview_digest.clone());
+        }
+        DiscoveryWorkspace::Pools => {
+            let staged = panel.pools.latest_staged.iter();
+            shown.extend(staged.map(|item| item.digest.clone()));
+        }
+        DiscoveryWorkspace::Target => {}
+    }
+    shown
+}
+
+/// Frees the textures nobody needs: all of them [`CLOSED_RETENTION`] after
+/// Discover closes, or at once while the GPU is yielded. Popped-out cards keep
+/// theirs, and so does what an open Discover shows.
+#[allow(clippy::too_many_arguments)]
+fn release_unwanted_previews(
+    mut loader: ResMut<DiscoveryPreviewLoader>,
+    mut bank: ResMut<PreviewTextureBank>,
+    images: Res<Assets<Image>>,
+    mut readiness: ResMut<DiscoveryPreviewGpuReadiness>,
+    panel: Res<Panel>,
+    pause: Res<PauseMenuState>,
+    loading: Res<ImageLoadingState>,
+    review_slots: Query<&ReviewTileSlot>,
+    mut nodes: Query<&mut ImageNode>,
+    time: Res<Time<Real>>,
+    mut closed_at: Local<Option<Duration>>,
+) {
+    if pause.discovering() {
+        *closed_at = None;
+    } else if closed_at.is_none() {
+        *closed_at = Some(time.elapsed());
+    }
+    let lapsed = closed_at.is_some_and(|at| time.elapsed() - at >= CLOSED_RETENTION);
+    loader.wanted = (lapsed || loading.gpu_yielded()).then(|| {
+        let mut wanted: HashSet<String> = panel.world_cards.iter().cloned().collect();
+        if closed_at.is_none() {
+            wanted.extend(digests_on_display(&panel, &review_slots));
+        }
+        wanted
+    });
+
+    loader.uploaded.retain(|&id, _| images.contains(id));
+    readiness.pending.retain(|&id| images.contains(id));
+    readiness.ready.retain(|&id| images.contains(id));
+    loader.drop_unwanted(&mut bank);
+    if !loader.is_releasing() {
+        return;
+    }
+    // Hidden tiles still hold the texture they last showed.
+    for mut node in &mut nodes {
+        let unwanted = loader
+            .uploaded
+            .get(&node.image.id())
+            .is_some_and(|preview| !loader.wants(&preview.digest));
+        if unwanted {
+            node.image = TRANSPARENT_IMAGE_HANDLE;
         }
     }
 }
@@ -2553,6 +2761,7 @@ pub(crate) fn cleanup_on_exit(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bevy::time::TimeUpdateStrategy;
 
     fn crc32(bytes: &[u8]) -> u32 {
         let mut crc = 0xFFFF_FFFFu32;
@@ -4126,5 +4335,187 @@ mod tests {
             DiscoveryPreviewLoader::allowed_concurrent_original_workers(512 << 20),
             MAX_CONCURRENT_ORIGINALS
         );
+    }
+
+    /// Discover open on the tile "tile" with a card popped out of "card", all
+    /// loaded, and one second between frames.
+    fn release_app() -> App {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+            .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs(1)))
+            .init_asset::<Image>()
+            .init_resource::<DiscoveryPreviewLoader>()
+            .init_resource::<DiscoveryPreviewGpuReadiness>()
+            .init_resource::<PreviewTextureBank>()
+            .init_resource::<Panel>()
+            .init_resource::<PauseMenuState>()
+            .insert_resource(ImageLoadingState::new(Vec::new(), 1 << 20, 4, 0))
+            .add_systems(
+                Update,
+                (poll_preview_loader, release_unwanted_previews).chain(),
+            );
+        let world = app.world_mut();
+        world.resource_mut::<PauseMenuState>().open_discovery();
+        world
+            .resource_mut::<DiscoveryPreviewLoader>()
+            .active_session = Some("session".into());
+        let mut panel = world.resource_mut::<Panel>();
+        panel.workspace = DiscoveryWorkspace::Review;
+        panel.materialized_tile_digests.insert("tile".into());
+        panel.world_cards.insert("card".into());
+        for digest in ["tile", "card"] {
+            finish_load(&mut app, digest);
+        }
+        app.update();
+        // The tile's node outlives the panel, which is only hidden.
+        let shown = texture(&app, "tile").unwrap();
+        app.world_mut().spawn(ImageNode::new(shown));
+        app
+    }
+
+    /// Lets a worker hand in the original and a thumbnail of `digest`.
+    fn finish_load(app: &mut App, digest: &str) {
+        let png = encoded_png(64, 64);
+        let mut loader = app.world_mut().resource_mut::<DiscoveryPreviewLoader>();
+        loader.active_original_workers += 1;
+        loader.active_thumb_workers += 1;
+        loader.in_flight_originals.insert(digest.into());
+        loader.in_flight_thumbs.insert((digest.into(), 64));
+        let (session_id, session_gen) = ("session".to_owned(), loader.session_gen);
+        loader
+            .tx
+            .send(PreviewReply::Original {
+                session_id: session_id.clone(),
+                session_gen,
+                digest: digest.into(),
+                raw: None,
+                status: decode_original_guarded(&png, 4096, BillboardTextureFormat::Rgba8),
+                _cpu_permit: None,
+            })
+            .unwrap();
+        loader
+            .tx
+            .send(PreviewReply::Thumb {
+                session_id,
+                session_gen,
+                digest: digest.into(),
+                bucket: 64,
+                result: decode_billboard_preview(&png, 4096, BillboardTextureFormat::Rgba8),
+            })
+            .unwrap();
+    }
+
+    fn texture(app: &App, digest: &str) -> Option<Handle<Image>> {
+        let bank = app.world().resource::<PreviewTextureBank>();
+        let thumb = bank.thumbnails.get(&(digest.to_owned(), 64));
+        let original = bank.originals.get(digest);
+        assert_eq!(thumb.is_some(), original.is_some(), "{digest}");
+        original.cloned()
+    }
+
+    fn gpu_bytes(app: &App) -> usize {
+        app.world().resource::<DiscoveryPreviewLoader>().gpu_bytes()
+    }
+
+    fn update_times(app: &mut App, frames: usize) {
+        for _ in 0..frames {
+            app.update();
+        }
+    }
+
+    #[test]
+    fn textures_outlive_a_closed_discover_by_thirty_seconds() {
+        let mut app = release_app();
+        let both = gpu_bytes(&app);
+        let menu = |app: &mut App, open: bool| {
+            let mut pause = app.world_mut().resource_mut::<PauseMenuState>();
+            if open {
+                pause.open_discovery();
+            } else {
+                pause.close_discovery();
+            }
+        };
+        // Closed for 29 seconds, twice, with a short visit in between.
+        menu(&mut app, false);
+        update_times(&mut app, 30);
+        menu(&mut app, true);
+        app.update();
+        menu(&mut app, false);
+        update_times(&mut app, 30);
+        assert!(texture(&app, "tile").is_some());
+        assert_eq!(gpu_bytes(&app), both);
+
+        app.update();
+        assert!(texture(&app, "tile").is_none());
+        let card = texture(&app, "card").expect("a popped-out card keeps its texture");
+        app.update();
+        assert_eq!(gpu_bytes(&app), both / 2);
+        assert!(app.world().resource::<Assets<Image>>().contains(&card));
+
+        // Nothing marks the tile as loaded or failed, so it loads again.
+        menu(&mut app, true);
+        app.update();
+        let bank = app.world().resource::<PreviewTextureBank>();
+        assert!(!bank.original_status.contains_key("tile"));
+        assert!(bank.failed_thumbnails.is_empty());
+        finish_load(&mut app, "tile");
+        app.update();
+        assert!(texture(&app, "tile").is_some());
+        assert_eq!(gpu_bytes(&app), both);
+    }
+
+    #[test]
+    fn a_yielded_gpu_keeps_only_the_textures_on_display() {
+        let mut app = release_app();
+        let both = gpu_bytes(&app);
+        finish_load(&mut app, "scrolled past");
+        app.update();
+        assert_eq!(gpu_bytes(&app), both / 2 * 3);
+
+        app.world_mut()
+            .resource_mut::<ImageLoadingState>()
+            .set_session_gpu_policy(1 << 20, true);
+        update_times(&mut app, 2);
+        assert!(texture(&app, "scrolled past").is_none());
+        assert!(texture(&app, "tile").is_some());
+        assert_eq!(gpu_bytes(&app), both);
+
+        app.world_mut()
+            .resource_mut::<PauseMenuState>()
+            .close_discovery();
+        app.update();
+        assert!(texture(&app, "tile").is_none());
+        let loader = app.world().resource::<DiscoveryPreviewLoader>();
+        assert!(loader.is_releasing(), "still on the GPU in this frame");
+        app.update();
+        let loader = app.world().resource::<DiscoveryPreviewLoader>();
+        assert!(!loader.is_releasing());
+        assert!(texture(&app, "card").is_some());
+        assert_eq!(gpu_bytes(&app), both / 2);
+    }
+
+    #[test]
+    fn a_load_that_ends_after_the_release_uploads_nothing() {
+        let mut app = release_app();
+        app.world_mut()
+            .resource_mut::<PauseMenuState>()
+            .close_discovery();
+        app.world_mut()
+            .resource_mut::<PreviewTextureBank>()
+            .original_status
+            .insert("late".into(), OriginalLoadStatus::Loading);
+        update_times(&mut app, 32);
+        let released = gpu_bytes(&app);
+
+        finish_load(&mut app, "late");
+        app.update();
+        assert!(texture(&app, "late").is_none());
+        assert_eq!(gpu_bytes(&app), released);
+        let bank = app.world().resource::<PreviewTextureBank>();
+        assert!(!bank.original_status.contains_key("late"));
+        let loader = app.world().resource::<DiscoveryPreviewLoader>();
+        assert_eq!(loader.active_original_workers, 0);
+        assert_eq!(loader.active_thumb_workers, 0);
+        assert!(loader.in_flight_originals.is_empty() && loader.in_flight_thumbs.is_empty());
     }
 }

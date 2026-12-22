@@ -1802,6 +1802,49 @@ fn paused_viewport_immediately_reports_enforced_budget_and_ack_transitions() {
 }
 
 #[test]
+fn a_yield_waits_for_the_textures_discover_frees_but_not_for_those_it_keeps() {
+    let (mut app, _, _) = catalog_app();
+    app.world_mut().resource_mut::<CatalogLoadTask>().stop();
+    let mut session = session();
+    session.accept_frame(SessionFrame {
+        id: "session-1".to_owned(),
+        epoch: 1,
+        coord_revision: 1,
+    });
+    let slot = Arc::new((Mutex::new(ViewportSlot::default()), Condvar::new()));
+    session.viewport = Some(ViewportSender(slot.clone()));
+    session.accept_activity("session-1", 1, 1, true, Some(0), None, None);
+    app.insert_resource(session)
+        .insert_resource(BillboardControls::new(6144, 0))
+        .insert_resource(SessionHudState {
+            lend_gpu_to_plugins: true,
+            ..default()
+        })
+        .init_resource::<PauseMenuState>()
+        .init_resource::<spatial_viewer_ui::ControlBindings>()
+        .init_resource::<spatial_viewer_ui::ControlInputState>()
+        .init_resource::<spatial_viewer_ui::TypingFocus>()
+        .init_resource::<ButtonInput<KeyCode>>()
+        .init_resource::<ButtonInput<MouseButton>>()
+        .add_systems(
+            Update,
+            (apply_session_gpu_policy, report_session_viewport).chain(),
+        );
+    let mut report = |loader| {
+        app.insert_resource::<DiscoveryPreviewLoader>(loader);
+        app.update();
+        let report = slot.0.lock().unwrap().request.take().unwrap();
+        (report.committed_vram_bytes, report.yielded)
+    };
+    let bytes = mib_bytes(300);
+    let freeing = DiscoveryPreviewLoader::holding_for_test(bytes, false);
+    assert_eq!(report(freeing), (Some(bytes as u64), false));
+    let kept = DiscoveryPreviewLoader::holding_for_test(bytes, true);
+    assert_eq!(report(kept), (Some(bytes as u64), true));
+    assert_eq!(report(DiscoveryPreviewLoader::default()), (Some(0), true));
+}
+
+#[test]
 fn activity_queue_updates_only_on_revision_or_presence_changes() {
     let mut app = session_app();
     let stream = install_test_stream(&mut app);
@@ -3623,7 +3666,7 @@ fn partial_nonzero_gpu_yield_waits_for_committed_vram_and_render_app_release() {
     let mut bridge = BaseAtlasRenderBridge::default();
     // Simulate a 600 MiB atlas texture still retiring in RenderApp (> 512 MiB target!).
     bridge.simulate_pending_gpu_release_for_test(mib_bytes(600));
-    session.update_yield_ack(&loading, None, Some(&bridge), None, None);
+    session.update_yield_ack(&loading, None, Some(&bridge), None, None, None);
     assert!(
         !session.yielded,
         "partial nonzero GPU yield must NOT ack while retiring VRAM exceeds budget or GPU release is pending"
@@ -3634,7 +3677,7 @@ fn partial_nonzero_gpu_yield_waits_for_committed_vram_and_render_app_release() {
     // until RenderApp actually drops the old texture!
     bridge.simulate_render_app_ack_for_test();
     bridge.simulate_pending_gpu_release_for_test(mib_bytes(16));
-    session.update_yield_ack(&loading, None, Some(&bridge), None, None);
+    session.update_yield_ack(&loading, None, Some(&bridge), None, None, None);
     assert!(
         !session.yielded,
         "partial nonzero GPU yield must wait for RenderApp release ack even when bytes <= budget"
@@ -3642,7 +3685,7 @@ fn partial_nonzero_gpu_yield_waits_for_committed_vram_and_render_app_release() {
 
     // Once RenderApp acknowledges the release and committed VRAM <= 512 MiB, yield acks!
     bridge.simulate_render_app_ack_for_test();
-    session.update_yield_ack(&loading, None, Some(&bridge), None, None);
+    session.update_yield_ack(&loading, None, Some(&bridge), None, None, None);
     assert!(session.yielded);
     assert_eq!(session.yield_ack_seq, 7);
 }
@@ -3678,7 +3721,7 @@ fn yield_ack_accounts_for_retained_atlas_staging_ring_bytes() {
     // yielding to 0 MiB: yield MUST NOT ack until RenderApp frees staging.
     bridge.simulate_staging_ring_bytes_for_test(mib_bytes(16));
     bridge.queue_staging_release();
-    session.update_yield_ack(&loading, None, Some(&bridge), None, None);
+    session.update_yield_ack(&loading, None, Some(&bridge), None, None, None);
     assert!(
         !session.yielded,
         "GPU yield to 0 MiB must NOT ack while atlas staging ring bytes are still retained"
@@ -3688,7 +3731,7 @@ fn yield_ack_accounts_for_retained_atlas_staging_ring_bytes() {
     // Once RenderApp processes the staging release and reports 0 staging bytes,
     // yield acks cleanly.
     bridge.simulate_render_app_ack_for_test();
-    session.update_yield_ack(&loading, None, Some(&bridge), None, None);
+    session.update_yield_ack(&loading, None, Some(&bridge), None, None, None);
     assert!(session.yielded);
     assert_eq!(session.yield_ack_seq, 9);
 }
@@ -3767,7 +3810,7 @@ fn same_budget_gpu_yield_releases_atlas_staging_ring_and_acks_without_manual_que
             .resource_scope(|world, mut session: Mut<SessionStreamTask>| {
                 let loading = world.resource::<ImageLoadingState>();
                 let bridge = world.resource::<BaseAtlasRenderBridge>();
-                session.update_yield_ack(loading, None, Some(bridge), None, None);
+                session.update_yield_ack(loading, None, Some(bridge), None, None, None);
                 assert!(
                     !session.yielded,
                     "yield must wait for RenderApp staging release before acking"
@@ -3790,7 +3833,7 @@ fn same_budget_gpu_yield_releases_atlas_staging_ring_and_acks_without_manual_que
             .resource_scope(|world, mut session: Mut<SessionStreamTask>| {
                 let loading = world.resource::<ImageLoadingState>();
                 let bridge = world.resource::<BaseAtlasRenderBridge>();
-                session.update_yield_ack(loading, None, Some(bridge), None, None);
+                session.update_yield_ack(loading, None, Some(bridge), None, None, None);
                 assert!(
                     session.yielded,
                     "yield must ack cleanly once RenderApp drops staging ring (manual={manual_yield})"

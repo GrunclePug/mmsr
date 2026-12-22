@@ -2410,6 +2410,11 @@ impl ImageLoadingState {
         }
     }
 
+    /// Whether the GPU is lent out, by the user or to a plugin.
+    pub(crate) fn gpu_yielded(&self) -> bool {
+        self.gpu_yield
+    }
+
     pub(crate) fn uploads_paused(&self) -> bool {
         self.gpu_yield || self.budget_draining
     }

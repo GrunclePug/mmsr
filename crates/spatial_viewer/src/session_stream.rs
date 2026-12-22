@@ -51,6 +51,7 @@ use crate::{
         ProjectionMetadataSlots, SceneReloadAssets, SceneReloadQueries, StablePositions,
         StreamPointIdentity,
     },
+    discovery_previews::DiscoveryPreviewLoader,
     download_folder::probed_media,
     drop_in_background,
     fit_view::{manual_camera_input, CameraFlight},
@@ -990,6 +991,7 @@ impl SessionStreamTask {
         base_bridge: Option<&BaseAtlasRenderBridge>,
         base_loader: Option<&BaseTileLoader>,
         mid_loader: Option<&MidTileLoader>,
+        discover: Option<&DiscoveryPreviewLoader>,
     ) {
         let yielding = self.yielding();
         let base_idle = base_loader.is_none_or(BaseTileLoader::workers_idle);
@@ -1003,7 +1005,11 @@ impl SessionStreamTask {
             .saturating_add(atlas_vram)
             .saturating_add(retiring_vram)
             .saturating_add(staging_vram);
-        let gpu_released = base_bridge.is_none_or(|bridge| !bridge.has_pending_gpu_release());
+        // The textures Discover keeps, on popped-out cards and in its open
+        // panel, only count in the reported figure. Waiting for those would
+        // hold the plugin back for as long as they are shown.
+        let gpu_released = base_bridge.is_none_or(|bridge| !bridge.has_pending_gpu_release())
+            && discover.is_none_or(|loader| !loader.is_releasing());
         let vram_within_target = committed_vram <= budget_bytes && gpu_released;
         self.yielded =
             yielding && loading.yield_complete() && base_idle && mid_idle && vram_within_target;
@@ -2570,6 +2576,7 @@ pub(crate) struct SessionAtlasTelemetry<'w> {
     base_bridge: Option<Res<'w, BaseAtlasRenderBridge>>,
     base_loader: Option<Res<'w, BaseTileLoader>>,
     mid_loader: Option<Res<'w, MidTileLoader>>,
+    discover: Option<Res<'w, DiscoveryPreviewLoader>>,
 }
 
 /// Holds frames to [`YIELD_FRAME_INTERVAL`] while the GPU is yielded. The
@@ -2631,6 +2638,12 @@ pub(crate) fn report_session_viewport(
                 .base_bridge
                 .as_deref()
                 .map_or(0, |bridge| bridge.retiring_vram_bytes() as u64),
+        )
+        .saturating_add(
+            atlas_telemetry
+                .discover
+                .as_deref()
+                .map_or(0, |loader| loader.gpu_bytes() as u64),
         );
     let base_backlog = match (
         atlas_telemetry.base_loader.as_deref(),
@@ -2661,6 +2674,7 @@ pub(crate) fn report_session_viewport(
         atlas_telemetry.base_bridge.as_deref(),
         atlas_telemetry.base_loader.as_deref(),
         atlas_telemetry.mid_loader.as_deref(),
+        atlas_telemetry.discover.as_deref(),
     );
 
     if let Some(settings) = winit.as_mut() {
