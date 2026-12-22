@@ -6075,4 +6075,148 @@ mod discover_layout_tests {
             "closing Discover must release materialized-tile original pins"
         );
     }
+
+    /// Bevy names components only with its `debug` feature.
+    fn component_name(world: &World, id: bevy::ecs::component::ComponentId) -> String {
+        macro_rules! name_of {
+            ($($component:ty),* $(,)?) => {
+                [$((world.component_id::<$component>(), stringify!($component))),*]
+            };
+        }
+        name_of![
+            Node,
+            Text,
+            ImageNode,
+            BackgroundColor,
+            BorderColor,
+            TextColor,
+            TextFont,
+            HudKey,
+            HoverTip,
+            Interaction,
+            ComputedNode,
+            RelativeCursorPosition,
+            UiGlobalTransform,
+            UiTransform,
+            ScrollPosition,
+            TextLayoutInfo,
+            Children,
+            crate::hud_style::HudToggle,
+            crate::hud_style::HudSegmented,
+            crate::hud_style::StatusLamp,
+            crate::hud_style::LampAnimation,
+            crate::menu_style::MenuText,
+            crate::menu_style::MenuSlider,
+            crate::hover_tip::HoverTipAnchor,
+            ReviewTileSlot,
+        ]
+        .into_iter()
+        .find(|(known, _)| *known == Some(id))
+        .map_or_else(|| format!("{id:?}"), |(_, name)| name.to_owned())
+    }
+
+    /// Every component of the open panel that one more idle frame marks
+    /// changed, as `component: how many`. A changed `Node` or `Text` lays the
+    /// panel out again, and a changed control rebuilds its material.
+    fn idle_changes(app: &mut App) -> Vec<String> {
+        // Motion that ends (the viewport's framing ease) is not idle work.
+        app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+            std::time::Duration::from_millis(100),
+        ));
+        for _ in 0..100 {
+            app.update();
+        }
+        let before = app.world_mut().increment_change_tick();
+        app.update();
+        let world = app.world_mut();
+        let now = world.change_tick();
+        let panel = world
+            .query::<(Entity, &ViewerUiPanel)>()
+            .iter(world)
+            .find(|(_, panel)| matches!(panel, ViewerUiPanel::Discover))
+            .map(|(entity, _)| entity)
+            .expect("the Discover panel");
+        let mut children = world.query::<&Children>();
+        let mut counts = std::collections::BTreeMap::<String, usize>::new();
+        let mut nodes = 0;
+        let lamp = [
+            world.component_id::<Node>(),
+            world.component_id::<crate::hud_style::StatusLamp>(),
+            world.component_id::<crate::hud_style::LampAnimation>(),
+        ];
+        for entity in std::iter::once(panel).chain(children.query(world).iter_descendants(panel)) {
+            let entity = world.entity(entity);
+            nodes += usize::from(entity.contains::<Node>());
+            for &id in entity.archetype().components() {
+                // A blinking lamp redraws its glow, which moves nothing.
+                if entity.contains::<crate::hud_style::LampAnimation>() && !lamp.contains(&Some(id))
+                {
+                    continue;
+                }
+                if entity
+                    .get_change_ticks_by_id(id)
+                    .is_some_and(|ticks| ticks.is_changed(before, now))
+                {
+                    *counts.entry(component_name(world, id)).or_default() += 1;
+                }
+            }
+        }
+        assert!(nodes > 500, "only {nodes} nodes under the panel");
+        counts
+            .into_iter()
+            .map(|(name, count)| format!("{name}: {count}"))
+            .collect()
+    }
+
+    #[test]
+    fn an_idle_open_discover_marks_nothing_changed() {
+        let mut no_seed = rv_app(UVec2::new(1440, 900));
+        no_seed.world_mut().resource_mut::<Panel>().offer = sample_offer(true);
+        no_seed.world_mut().resource_mut::<Panel>().workspace = DiscoveryWorkspace::Target;
+        let mut compact = rv_target(3);
+        {
+            let world = compact.world_mut();
+            let mut windows = world.query_filtered::<&mut Window, With<PrimaryWindow>>();
+            let mut window = windows.single_mut(world).unwrap();
+            window.resolution.set(960.0, 540.0);
+        }
+        let mut pools = rv_app(UVec2::new(1440, 900));
+        {
+            let mut panel = pools.world_mut().resource_mut::<Panel>();
+            panel.offer = sample_offer(true);
+            panel.workspace = DiscoveryWorkspace::Pools;
+            panel.pools.pools = vec![
+                sample_pool("one", false, true, true),
+                sample_pool("two", true, false, false),
+            ];
+        }
+        let mut preview = rv_review(UVec2::new(1440, 900), 12);
+        preview
+            .world_mut()
+            .resource_mut::<Panel>()
+            .review
+            .preview_digest = Some("dig-002".into());
+        let mut selected = rv_review(UVec2::new(1440, 900), 12);
+        selected
+            .world_mut()
+            .resource_mut::<Panel>()
+            .review
+            .selected
+            .insert("dig-001".into());
+        let states = [
+            ("target without a seed", no_seed),
+            ("target", rv_target(3)),
+            ("target, compact", compact),
+            ("pools", pools),
+            ("empty review", rv_review(UVec2::new(1440, 900), 0)),
+            ("review", selected),
+            ("preview", preview),
+        ];
+        let busy: Vec<_> = states
+            .into_iter()
+            .map(|(name, mut app)| (name, idle_changes(&mut app)))
+            .filter(|(_, changes)| !changes.is_empty())
+            .collect();
+        assert!(busy.is_empty(), "an idle frame rewrote {busy:#?}");
+    }
 }

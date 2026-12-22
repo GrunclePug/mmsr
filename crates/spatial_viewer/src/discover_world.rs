@@ -31,7 +31,7 @@ use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
 use bevy::render::extract_component::ExtractComponent;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat, TextureUsages};
-use bevy::ui::UiSystems;
+use bevy::ui::{ComputedUiRenderTargetInfo, UiSystems};
 use bevy::window::{CursorOptions, PrimaryWindow, SystemCursorIcon};
 use spatial_viewer_ui::discovery_panel::Panel;
 use spatial_viewer_ui::hover_tip::{
@@ -175,6 +175,9 @@ impl Plugin for DiscoverWorldPlugin {
                     restore_discover_camera_target_info
                         .in_set(UiSystems::Prepare)
                         .after(bevy::ui::update::propagate_ui_target_cameras),
+                    remeasure_rescaled_text
+                        .in_set(UiSystems::Content)
+                        .before(bevy::text::detect_text_needs_rerender::<Text>),
                 ),
             );
     }
@@ -1058,6 +1061,23 @@ fn sync_discover_perspective_surface(
     };
     if *surface_perspective != next_perspective {
         *surface_perspective = next_perspective;
+    }
+}
+
+/// Measures text again whose UI scale reached it only after layout had already
+/// used it. That happens in the frame after its panel moves to another root,
+/// and Bevy, which compares the two, then sees nothing left to do: labels that
+/// nothing else rewrites would keep the size of the scale they came from.
+fn remeasure_rescaled_text(
+    mut texts: Query<
+        (&mut Text, &ComputedNode, &ComputedUiRenderTargetInfo),
+        Changed<ComputedUiRenderTargetInfo>,
+    >,
+) {
+    for (mut text, node, target) in &mut texts {
+        if (target.scale_factor() * node.inverse_scale_factor() - 1.0).abs() < 1e-4 {
+            text.set_changed();
+        }
     }
 }
 
@@ -4627,6 +4647,140 @@ mod tests {
             expected_end.translation,
             fallback_end.translation,
         );
+    }
+
+    #[test]
+    fn text_moved_to_the_discover_surface_takes_its_scale() {
+        use bevy::app::{HierarchyPropagatePlugin, PropagateSet};
+        use bevy::text::{
+            detect_text_needs_rerender, CosmicFontSystem, Font, SwashCache, TextPipeline,
+        };
+        use bevy::ui::ui_surface::UiSurface;
+        use bevy::ui::widget::measure_text_system;
+        use bevy::ui::{
+            ui_layout_system, ComputedUiRenderTargetInfo, ComputedUiTargetCamera, UiScale,
+        };
+
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            AssetPlugin::default(),
+            HierarchyPropagatePlugin::<ComputedUiTargetCamera>::new(PostUpdate),
+            HierarchyPropagatePlugin::<ComputedUiRenderTargetInfo>::new(PostUpdate),
+        ))
+        .init_asset::<Font>()
+        .init_resource::<UiScale>()
+        .init_resource::<UiSurface>()
+        .init_resource::<TextPipeline>()
+        .init_resource::<CosmicFontSystem>()
+        .init_resource::<SwashCache>()
+        .configure_sets(
+            PostUpdate,
+            (
+                UiSystems::Prepare,
+                (
+                    PropagateSet::<ComputedUiTargetCamera>::default(),
+                    PropagateSet::<ComputedUiRenderTargetInfo>::default(),
+                ),
+                UiSystems::Content,
+                UiSystems::Layout,
+            )
+                .chain(),
+        )
+        .add_systems(
+            PostUpdate,
+            (
+                bevy::ui::update::propagate_ui_target_cameras.in_set(UiSystems::Prepare),
+                (
+                    remeasure_rescaled_text,
+                    detect_text_needs_rerender::<Text>,
+                    measure_text_system,
+                )
+                    .chain()
+                    .in_set(UiSystems::Content),
+                ui_layout_system.in_set(UiSystems::Layout),
+            ),
+        );
+        app.world_mut()
+            .resource_mut::<Assets<Font>>()
+            .insert(
+                Handle::<Font>::default().id(),
+                Font::try_from_bytes(bevy::text::DEFAULT_FONT_DATA.to_vec()).unwrap(),
+            )
+            .unwrap();
+        let target = |scale_factor: f32| {
+            Some(RenderTargetInfo {
+                physical_size: UVec2::new(1600, 900),
+                scale_factor,
+            })
+        };
+        let [window_camera, surface_camera] = [1.25, 1.0].map(|scale_factor| {
+            let mut camera = Camera::default();
+            camera.computed.target_info = target(scale_factor);
+            app.world_mut().spawn((Camera2d, camera)).id()
+        });
+        let [window, surface] = [window_camera, surface_camera].map(|camera| {
+            app.world_mut()
+                .spawn((
+                    Node {
+                        align_items: AlignItems::Start,
+                        ..default()
+                    },
+                    UiTargetCamera(camera),
+                ))
+                .id()
+        });
+        let panel = app
+            .world_mut()
+            .spawn((
+                Node {
+                    align_items: AlignItems::Start,
+                    ..default()
+                },
+                ChildOf(window),
+            ))
+            .id();
+        let label = app
+            .world_mut()
+            .spawn((Text::new("Hide near duplicates"), ChildOf(panel)))
+            .id();
+        let settled = |app: &mut App| {
+            for _ in 0..5 {
+                app.update();
+            }
+            let node = app.world().get::<ComputedNode>(label).unwrap();
+            (node.size(), node.inverse_scale_factor())
+        };
+        let (before, scale) = settled(&mut app);
+        let before = before * scale;
+        assert!(before.x > 50.0 && scale == 0.8, "{before} at {scale}");
+        // Opening moves the panel and sets the surface's scale in one frame.
+        // Bevy hands out scales in the order of its tables; with the surface's
+        // root in the newest, the panel's labels get the old one first.
+        app.world_mut().entity_mut(surface).insert(DiscoverUiRoot);
+        app.world_mut().entity_mut(panel).insert(ChildOf(surface));
+        app.world_mut()
+            .get_mut::<Camera>(surface_camera)
+            .unwrap()
+            .computed
+            .target_info = target(2.0);
+        let (after, scale) = settled(&mut app);
+        assert_eq!(scale, 0.5);
+        assert!(
+            (after * scale).abs_diff_eq(before, 3.0),
+            "{before} became {}",
+            after * scale
+        );
+
+        app.add_systems(
+            Last,
+            |texts: Query<(), Changed<Text>>, mut seen: Local<bool>| {
+                assert!(!*seen || texts.is_empty(), "measured while idle");
+                *seen = true;
+            },
+        );
+        app.update();
+        app.update();
     }
 
     #[test]

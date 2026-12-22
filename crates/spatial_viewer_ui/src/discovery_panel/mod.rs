@@ -37,6 +37,7 @@ use crate::menu_style::{
     key_node, menu_chassis, spawn_chip_with, spawn_key, spawn_menu_head_slots,
     spawn_segmented_with, MenuInk, MenuText, SMALL_KEY_HEIGHT,
 };
+use crate::set;
 use crate::{
     display_if, ButtonInteractionQuery, ControlPanelState, PauseMenuState, TextEntry,
     ViewerUiButton, ViewerUiPanel,
@@ -473,7 +474,7 @@ pub fn display(
         if matches!(button, ViewerUiButton::Discover(Action::Open)) {
             key.map_unchanged(|key| &mut key.disabled)
                 .set_if_neq(!available);
-            crate::set_field(&mut node, |node| &mut node.display, display_if(available));
+            set!(node.display = display_if(available));
         }
     }
     let count = panel.effective_pending_count();
@@ -956,12 +957,12 @@ fn sync_shell_header(
         } else {
             Display::Flex
         };
-        crate::set_field(&mut node, |node| &mut node.display, display);
+        set!(node.display = display);
     }
 
     let pending = panel.effective_pending_count();
     for (mut node, mut text) in &mut header_q.p2() {
-        crate::set_field(&mut node, |node| &mut node.display, display_if(pending > 0));
+        set!(node.display = display_if(pending > 0));
         let s = if pending > 0 {
             pending.to_string()
         } else {
@@ -991,11 +992,7 @@ fn sync_shell_header(
         )
     });
     for mut n in &mut header_q.p3() {
-        crate::set_field(
-            &mut n,
-            |node| &mut node.display,
-            display_if(job_info.is_some()),
-        );
+        set!(n.display = display_if(job_info.is_some()));
     }
     if let Some((tone, lit, anim, label)) = job_info {
         for (mut lamp, mut la) in &mut header_q.p4() {
@@ -1031,7 +1028,7 @@ fn sync_shell_bars(
     let now = time.as_deref().map_or(0.0, Time::elapsed_secs_f64);
     let held = panel.review.held.clone();
     for mut n in &mut bars_q.p0() {
-        n.display = display_if(held.is_some());
+        set!(n.display = display_if(held.is_some()));
     }
     if let Some(h) = held {
         let left = h.seconds_left(now);
@@ -1053,7 +1050,7 @@ fn sync_shell_bars(
             }
         }
         for mut k in &mut bars_q.p2() {
-            k.disabled = panel.review.undo_in_flight;
+            set!(k.disabled = panel.review.undo_in_flight);
         }
         let btn_lbl = if panel.review.undo_in_flight {
             "Undoing\u{2026}".to_owned()
@@ -1078,14 +1075,14 @@ fn sync_shell_bars(
         UiRect::new(Val::Px(12.0), Val::Px(10.0), Val::Px(6.0), Val::Px(6.0))
     };
     for mut n in &mut bars_q.p4() {
-        n.min_height = Val::Px(bar_h);
-        n.height = Val::Px(bar_h);
-        n.padding = bar_pad;
+        set!(n.min_height = Val::Px(bar_h));
+        set!(n.height = Val::Px(bar_h));
+        set!(n.padding = bar_pad);
     }
 
     let toast_msg = panel.review.toast.as_ref().map(|(m, _)| m.clone());
     for mut n in &mut bars_q.p5() {
-        n.display = display_if(toast_msg.is_some());
+        set!(n.display = display_if(toast_msg.is_some()));
     }
     if let Some(msg) = toast_msg {
         for mut t in &mut bars_q.p6() {

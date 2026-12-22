@@ -33,6 +33,7 @@ use crate::menu_style::{
     spawn_menu_body, spawn_segmented, spawn_segmented_with, ActiveMenuSlider, FocusRing, MenuInk,
     MenuScrollBody, MenuSlider, MenuText, SMALL_KEY_HEIGHT, TOGGLE_SIZE,
 };
+use crate::set;
 use crate::tile_grid::{pool_item_for_slot, TileGrid, TileVirtualWindow};
 use crate::{display_if, PauseMenuState, PauseScreen, ViewerUiButton};
 
@@ -1700,7 +1701,7 @@ pub(crate) fn sync_toolbar(
         *was_shown = false;
         if needs_hide {
             for mut node in &mut tb_q.p0() {
-                crate::set_field(&mut node, |node| &mut node.display, Display::None);
+                set!(node.display = Display::None);
             }
         }
         return;
@@ -1708,7 +1709,7 @@ pub(crate) fn sync_toolbar(
     *initialized = true;
     *was_shown = true;
     for mut node in &mut tb_q.p0() {
-        crate::set_field(&mut node, |node| &mut node.display, Display::Flex);
+        set!(node.display = Display::Flex);
     }
 
     let compact = panel.compact;
@@ -1721,7 +1722,7 @@ pub(crate) fn sync_toolbar(
         }
     }
     for (mut node, computed, mut text) in &mut tb_q.p2() {
-        node.display = display_if(!compact);
+        set!(node.display = display_if(!compact));
         if !compact {
             let width = computed.size().x * computed.inverse_scale_factor() - 6.0;
             let in_world_active = crate::discover_in_world_active(in_world.as_deref(), &pause);
@@ -1747,22 +1748,24 @@ pub(crate) fn sync_toolbar(
         }
     }
     for mut node in &mut tb_q.p3() {
-        node.display = display_if(sem);
+        set!(node.display = display_if(sem));
     }
     for (mut node, mut seg) in &mut tb_q.p4() {
-        node.display = display_if(sem);
-        seg.selected = match panel.review.order {
-            ReviewOrder::BestMatch => 0,
-            ReviewOrder::Newest => 1,
-        };
+        set!(node.display = display_if(sem));
+        set!(
+            seg.selected = match panel.review.order {
+                ReviewOrder::BestMatch => 0,
+                ReviewOrder::Newest => 1,
+            }
+        );
     }
     for mut tog in &mut tb_q.p5() {
-        tog.on = panel.review.hide_near_duplicates;
+        set!(tog.on = panel.review.hide_near_duplicates);
     }
     let fill = Val::Percent(panel.review.tile_size.fraction() * 100.0);
     for (mut node, label, track, fill_node) in &mut tb_q.p6() {
         if label.is_some() || track.is_some() {
-            node.display = display_if(!compact);
+            set!(node.display = display_if(!compact));
         }
         if fill_node.is_some() && node.width != fill {
             node.width = fill;
@@ -1798,7 +1801,7 @@ pub(crate) fn sync_grid_layout(
 
     let new_count = panel.review.new_arrivals.len();
     for mut node in &mut grid_q.p2() {
-        node.display = display_if(new_count > 0);
+        set!(node.display = display_if(new_count > 0));
     }
     if new_count > 0 {
         let txt = format!("{new_count} new \u{00b7} Show");
@@ -1874,14 +1877,16 @@ pub(crate) fn sync_grid_layout(
         && (panel.review.index_error.is_some() || visible.is_empty());
 
     for mut n in &mut grid_q.p0() {
-        n.height = Val::Px(if show_empty { 0.0 } else { vwin.top_spacer_px });
+        set!(n.height = Val::Px(if show_empty { 0.0 } else { vwin.top_spacer_px }));
     }
     for mut n in &mut grid_q.p1() {
-        n.height = Val::Px(if show_empty {
-            0.0
-        } else {
-            vwin.bottom_spacer_px
-        });
+        set!(
+            n.height = Val::Px(if show_empty {
+                0.0
+            } else {
+                vwin.bottom_spacer_px
+            })
+        );
     }
 
     let req_rows = grid
@@ -1928,7 +1933,7 @@ pub(crate) fn sync_empty_view(
     }
     let show_empty = pool_meta.show_empty;
     for mut node in &mut empty_q.p0() {
-        node.display = display_if(show_empty);
+        set!(node.display = display_if(show_empty));
     }
     if show_empty {
         let (head, title, body, show_btn, btn_lbl) = if let Some(err) = &panel.review.index_error {
@@ -2000,7 +2005,7 @@ pub(crate) fn sync_empty_view(
             }
         }
         for mut n in &mut empty_q.p4() {
-            n.display = display_if(show_btn);
+            set!(n.display = display_if(show_btn));
         }
         for mut t in &mut empty_q.p5() {
             if t.0 != btn_lbl {
@@ -2078,14 +2083,16 @@ pub(crate) fn sync_tiles_a(
     for (pr, mut node) in &mut tile_a.p0() {
         let active_row = !show_empty && pr.0 < vwin.materialized_rows();
         if active_row && node.height != Val::Px(cell_width) {
-            node.grid_template_columns = RepeatedGridTrack::px(cols as u16, cell_width);
-            node.height = Val::Px(cell_width);
+            set!(node.grid_template_columns = RepeatedGridTrack::px(cols as u16, cell_width));
+            set!(node.height = Val::Px(cell_width));
         }
-        node.display = if active_row {
-            Display::Grid
-        } else {
-            Display::None
-        };
+        set!(
+            node.display = if active_row {
+                Display::Grid
+            } else {
+                Display::None
+            }
+        );
     }
 
     let sel_border = ui_color(theme.search.highlight);
@@ -2111,11 +2118,13 @@ pub(crate) fn sync_tiles_a(
         });
         let needs_placeholder = skeleton_for_slot(tb.0, tb.1)
             || (item_for_slot(tb.0, tb.1).is_some() && !has_ready_thumb);
-        bg.0 = if needs_placeholder {
-            placeholder_bg
-        } else {
-            Color::NONE
-        };
+        set!(
+            bg.0 = if needs_placeholder {
+                placeholder_bg
+            } else {
+                Color::NONE
+            }
+        );
     }
 
     let sub_btn_hovered = |r: usize, c: usize| -> bool {
@@ -2138,29 +2147,33 @@ pub(crate) fn sync_tiles_a(
 
     for (mut slot, mut node, mut border, mut focus, mut tip, interaction) in &mut tile_a.p1() {
         if skeleton_for_slot(slot.row, slot.col) {
-            node.display = Display::Flex;
-            slot.digest.clear();
-            focus.active = false;
-            node.border = UiRect::all(Val::Px(1.0));
-            *border = BorderColor::all(subtle_border);
-            tip.0.clear();
+            set!(node.display = Display::Flex);
+            set!(slot.digest = String::new());
+            set!(focus.active = false);
+            set!(node.border = UiRect::all(Val::Px(1.0)));
+            border.set_if_neq(BorderColor::all(subtle_border));
+            set!(tip.0 = String::new());
         } else if let Some(item) = item_for_slot(slot.row, slot.col) {
-            node.display = Display::Flex;
-            slot.digest = item.digest.clone();
-            slot.bucket = fallback_bucket;
+            set!(node.display = Display::Flex);
+            set!(slot.digest = item.digest.clone());
+            set!(slot.bucket = fallback_bucket);
             let selected = panel.review.selected.contains(&item.digest);
             let focused =
                 grid_active && panel.review.focused_digest.as_deref() == Some(item.digest.as_str());
             let hovered = grid_active
                 && (*interaction != Interaction::None || sub_btn_hovered(slot.row, slot.col));
             slot_hovered.push((slot.row, slot.col, hovered, focused));
-            focus.active = focused;
+            set!(focus.active = focused);
             if selected {
-                node.border = UiRect::all(Val::Px(2.0));
-                *border = BorderColor::all(sel_border);
+                set!(node.border = UiRect::all(Val::Px(2.0)));
+                border.set_if_neq(BorderColor::all(sel_border));
             } else {
-                node.border = UiRect::all(Val::Px(1.0));
-                *border = BorderColor::all(if hovered { hover_border } else { subtle_border });
+                set!(node.border = UiRect::all(Val::Px(1.0)));
+                border.set_if_neq(BorderColor::all(if hovered {
+                    hover_border
+                } else {
+                    subtle_border
+                }));
             }
             if grid_active {
                 let mut hover = format_tile_dims(
@@ -2178,15 +2191,15 @@ pub(crate) fn sync_tiles_a(
                         hover = format!("{hover} \u{00b7} {match_label} \u{00b7} {delta_label}");
                     }
                 }
-                tip.0 = hover;
+                set!(tip.0 = hover);
             } else {
-                tip.0.clear();
+                set!(tip.0 = String::new());
             }
         } else {
-            node.display = Display::None;
-            slot.digest.clear();
-            focus.active = false;
-            tip.0.clear();
+            set!(node.display = Display::None);
+            set!(slot.digest = String::new());
+            set!(focus.active = false);
+            set!(tip.0 = String::new());
         }
     }
 
@@ -2256,48 +2269,48 @@ pub(crate) fn sync_tiles_a(
                 );
                 let (fit_w, fit_h) =
                     super::math::contain_fit(inner.x.floor(), inner.y.floor(), aspect);
-                node.display = Display::Flex;
-                node.width = Val::Px(fit_w);
-                node.height = Val::Px(fit_h);
-                node.max_width = Val::Auto;
-                node.max_height = Val::Auto;
-                node.flex_shrink = 0.0;
+                set!(node.display = Display::Flex);
+                set!(node.width = Val::Px(fit_w));
+                set!(node.height = Val::Px(fit_h));
+                set!(node.max_width = Val::Auto);
+                set!(node.max_height = Val::Auto);
+                set!(node.flex_shrink = 0.0);
             } else {
                 if img.image != Handle::default() {
                     img.image = Handle::default();
                 }
-                node.display = Display::None;
+                set!(node.display = Display::None);
             }
         } else {
             if img.image != Handle::default() {
                 img.image = Handle::default();
             }
-            node.display = Display::None;
+            set!(node.display = Display::None);
         }
     }
 
     for (ring, mut node, mut bg, mut border) in &mut tile_a.p3() {
         if let Some(item) = item_for_slot(ring.0, ring.1) {
-            node.display = Display::Flex;
+            set!(node.display = Display::Flex);
             let selected = panel.review.selected.contains(&item.digest);
             if selected {
-                bg.0 = ring_sel_bg;
-                *border = BorderColor::all(ring_sel_bg);
+                set!(bg.0 = ring_sel_bg);
+                border.set_if_neq(BorderColor::all(ring_sel_bg));
             } else {
-                bg.0 = ring_idle_bg;
-                *border = BorderColor::all(ring_idle_border);
+                set!(bg.0 = ring_idle_bg);
+                border.set_if_neq(BorderColor::all(ring_idle_border));
             }
         } else {
-            node.display = Display::None;
+            set!(node.display = Display::None);
         }
     }
     for (chk, mut node, mut img) in &mut tile_a.p4() {
         if let Some(item) = item_for_slot(chk.0, chk.1) {
             let selected = panel.review.selected.contains(&item.digest);
-            node.display = display_if(selected);
-            img.color = check_ink;
+            set!(node.display = display_if(selected));
+            set!(img.color = check_ink);
         } else {
-            node.display = Display::None;
+            set!(node.display = Display::None);
         }
     }
     for (acts, mut node) in &mut tile_a.p5() {
@@ -2306,7 +2319,7 @@ pub(crate) fn sync_tiles_a(
                 .iter()
                 .find(|(r, c, ..)| *r == acts.0 && *c == acts.1)
                 .is_some_and(|(_, _, hovered, focused)| *hovered || *focused);
-        node.display = display_if(show);
+        set!(node.display = display_if(show));
     }
 
     let current_scope = panel.review.scope.clone();
@@ -2315,7 +2328,7 @@ pub(crate) fn sync_tiles_a(
         let show = item_for_slot(p.0, p.1).is_some_and(|item| {
             p.2 < tile_pills(item, sem, current_scope.as_ref(), failed_map).len()
         });
-        node.display = display_if(show);
+        set!(node.display = display_if(show));
     }
 
     original_candidates.sort_by(|a, b| {
@@ -2431,7 +2444,7 @@ pub(crate) fn sync_tiles_b(
     for (mut tip, preview_btn) in &mut action_tips {
         if panel.preview_open() {
             if !tip.0.is_empty() {
-                tip.0.clear();
+                set!(tip.0 = String::new());
             }
         } else {
             let wanted = match preview_btn {
@@ -2449,7 +2462,7 @@ pub(crate) fn sync_tiles_b(
                 None => "Open in default app (O)",
             };
             if tip.0 != wanted {
-                tip.0.clear();
+                set!(tip.0 = String::new());
                 tip.0.push_str(wanted);
             }
         }
@@ -2474,8 +2487,8 @@ pub(crate) fn sync_tiles_b(
             if let Some((tone, _)) =
                 tile_pills(item, sem, current_scope.as_ref(), failed_map).get(p.2)
             {
-                lamp.tone = *tone;
-                lamp.lit = true;
+                set!(lamp.tone = *tone);
+                set!(lamp.lit = true);
             }
         }
     }
@@ -2492,8 +2505,8 @@ pub(crate) fn sync_tiles_b(
     }
 
     for (_cap, mut node, mut bg) in &mut tile_b.p2() {
-        node.display = Display::None;
-        bg.0 = Color::NONE;
+        set!(node.display = Display::None);
+        set!(bg.0 = Color::NONE);
     }
     for (dims, mut text) in &mut tile_b.p3() {
         if let Some(item) = item_for_slot(dims.0, dims.1) {
@@ -2508,11 +2521,11 @@ pub(crate) fn sync_tiles_b(
                 text.0 = line1;
             }
         } else if !text.0.is_empty() {
-            text.0.clear();
+            set!(text.0 = String::new());
         }
     }
     for (_l2, mut node) in &mut tile_b.p4() {
-        node.display = Display::None;
+        set!(node.display = Display::None);
     }
     for (m, mut text, mut style) in &mut tile_b.p5() {
         if let Some(item) = item_for_slot(m.0, m.1) {
@@ -2522,11 +2535,13 @@ pub(crate) fn sync_tiles_b(
                     text.0 = m_str;
                 }
                 let stale = current_scope.as_ref().is_some_and(|sc| *sc != score.target);
-                style.ink = Some(if stale {
-                    MenuInk::MUTED
-                } else {
-                    MenuInk::Readout
-                });
+                set!(
+                    style.ink = Some(if stale {
+                        MenuInk::MUTED
+                    } else {
+                        MenuInk::Readout
+                    })
+                );
             }
         }
     }
@@ -2537,11 +2552,13 @@ pub(crate) fn sync_tiles_b(
                 if text.0 != d_str {
                     text.0 = d_str;
                 }
-                style.ink = Some(if score.delta >= 0.0 {
-                    MenuInk::Ok
-                } else {
-                    MenuInk::MUTED
-                });
+                set!(
+                    style.ink = Some(if score.delta >= 0.0 {
+                        MenuInk::Ok
+                    } else {
+                        MenuInk::MUTED
+                    })
+                );
             }
         }
     }
@@ -2635,7 +2652,7 @@ pub(crate) fn sync_footer_dest(
         *was_shown = false;
         if needs_hide {
             for mut node in &mut dest_q.p0() {
-                crate::set_field(&mut node, |node| &mut node.display, Display::None);
+                set!(node.display = Display::None);
             }
         }
         return;
@@ -2643,7 +2660,7 @@ pub(crate) fn sync_footer_dest(
     *initialized = true;
     *was_shown = true;
     for mut node in &mut dest_q.p0() {
-        crate::set_field(&mut node, |node| &mut node.display, Display::Flex);
+        set!(node.display = Display::Flex);
     }
 
     let dests = &panel.pools.destinations;
@@ -2660,7 +2677,7 @@ pub(crate) fn sync_footer_dest(
         footer_shedding(&panel, &theme, fonts.as_deref(), win_w);
 
     for mut n in &mut dest_q.p1() {
-        n.display = display_if(show_save_to && !dests.is_empty());
+        set!(n.display = display_if(show_save_to && !dests.is_empty()));
     }
     let (ell_dest, _) = ellipsize_for_fonts(
         &selected_dest,
@@ -2671,9 +2688,9 @@ pub(crate) fn sync_footer_dest(
         EllipsisMode::Middle,
     );
     for (mut n, mut tip) in &mut dest_q.p2() {
-        n.display = display_if(form == ChoiceForm::Combobox);
-        n.width = Val::Px(picker_w);
-        tip.0 = format!("Save to: {selected_dest}");
+        set!(n.display = display_if(form == ChoiceForm::Combobox));
+        set!(n.width = Val::Px(picker_w));
+        set!(tip.0 = format!("Save to: {selected_dest}"));
     }
     for mut t in &mut dest_q.p3() {
         if t.0 != ell_dest {
@@ -2681,8 +2698,8 @@ pub(crate) fn sync_footer_dest(
         }
     }
     for (mut n, mut seg) in &mut dest_q.p4() {
-        n.display = display_if(form == ChoiceForm::Toggle);
-        seg.selected = dests.iter().position(|d| *d == selected_dest).unwrap_or(0);
+        set!(n.display = display_if(form == ChoiceForm::Toggle));
+        set!(seg.selected = dests.iter().position(|d| *d == selected_dest).unwrap_or(0));
     }
     for (lbl, mut t) in &mut dest_q.p5() {
         if let Some(d) = dests.get(lbl.0) {
@@ -2701,8 +2718,8 @@ pub(crate) fn sync_footer_dest(
         }
     }
     for (mut n, mut tip) in &mut dest_q.p6() {
-        n.display = display_if(matches!(form, ChoiceForm::Checkbox { .. }));
-        tip.0 = selected_dest.clone();
+        set!(n.display = display_if(matches!(form, ChoiceForm::Checkbox { .. })));
+        set!(tip.0 = selected_dest.clone());
     }
     for mut t in &mut dest_q.p7() {
         if t.0 != ell_dest {
@@ -2738,61 +2755,61 @@ pub(crate) fn sync_footer_summary(
     let (_, show_sel_keys, _, _, _) = footer_shedding(&panel, &theme, fonts.as_deref(), win_w);
 
     for mut n in &mut summary_q.p0() {
-        n.display = display_if(form == ChoiceForm::Unavailable);
+        set!(n.display = display_if(form == ChoiceForm::Unavailable));
     }
     if let Some(err) = &panel.review.commit_error {
         for (mut n, _) in &mut summary_q.p1() {
-            n.display = Display::None;
+            set!(n.display = Display::None);
         }
         for (mut n, _) in &mut summary_q.p2() {
-            n.display = Display::None;
+            set!(n.display = Display::None);
         }
         for (mut n, mut t, mut style) in &mut summary_q.p3() {
-            n.display = Display::Flex;
+            set!(n.display = Display::Flex);
             if t.0 != *err {
                 t.0 = err.clone();
             }
-            style.ink = Some(MenuInk::Error);
+            set!(style.ink = Some(MenuInk::Error));
         }
     } else {
         match summary {
             ReviewSummary::Hint(hint) => {
                 for (mut n, _) in &mut summary_q.p1() {
-                    n.display = Display::None;
+                    set!(n.display = Display::None);
                 }
                 for (mut n, _) in &mut summary_q.p2() {
-                    n.display = Display::None;
+                    set!(n.display = Display::None);
                 }
                 for (mut n, mut t, mut style) in &mut summary_q.p3() {
-                    n.display = Display::Flex;
+                    set!(n.display = Display::Flex);
                     if t.0 != hint {
                         t.0 = hint.clone();
                     }
-                    style.ink = Some(MenuInk::SECONDARY);
+                    set!(style.ink = Some(MenuInk::SECONDARY));
                 }
             }
             ReviewSummary::Counts { selected, discard } => {
                 for (mut n, mut t) in &mut summary_q.p1() {
-                    n.display = Display::Flex;
+                    set!(n.display = Display::Flex);
                     if t.0 != selected {
                         t.0 = selected.clone();
                     }
                 }
                 let disc_full = format!("\u{00b7} {discard}");
                 for (mut n, mut t) in &mut summary_q.p2() {
-                    n.display = Display::Flex;
+                    set!(n.display = Display::Flex);
                     if t.0 != disc_full {
                         t.0 = disc_full.clone();
                     }
                 }
                 for (mut n, ..) in &mut summary_q.p3() {
-                    n.display = Display::None;
+                    set!(n.display = Display::None);
                 }
             }
         }
     }
     for mut n in &mut summary_q.p4() {
-        n.display = display_if(show_sel_keys);
+        set!(n.display = display_if(show_sel_keys));
     }
 }
 
@@ -2823,16 +2840,16 @@ pub(crate) fn sync_footer_keys(
     let (_, _, _, cta_w, discard_label) = footer_shedding(&panel, &theme, fonts.as_deref(), win_w);
 
     for mut k in &mut keys_q.p0() {
-        k.disabled = counts.total == 0 || panel.review.committing;
+        set!(k.disabled = counts.total == 0 || panel.review.committing);
     }
     for mut k in &mut keys_q.p1() {
-        k.disabled = counts.selected == 0 || panel.review.committing;
+        set!(k.disabled = counts.selected == 0 || panel.review.committing);
     }
     let armed = panel.review.discard_armed_until.is_some();
     for mut k in &mut keys_q.p2() {
-        k.disabled = counts.total == 0 || panel.review.committing;
-        k.selected = armed;
-        k.accent = HudAccent::Hardware;
+        set!(k.disabled = counts.total == 0 || panel.review.committing);
+        set!(k.selected = armed);
+        set!(k.accent = HudAccent::Hardware);
     }
     for mut t in &mut keys_q.p3() {
         if t.0 != discard_label {
@@ -2862,8 +2879,8 @@ pub(crate) fn sync_footer_keys(
         )
     };
     for (mut n, mut k) in &mut keys_q.p4() {
-        n.width = Val::Px(cta_w);
-        k.disabled = cta_disabled;
+        set!(n.width = Val::Px(cta_w));
+        set!(k.disabled = cta_disabled);
     }
     for mut t in &mut keys_q.p5() {
         if t.0 != cta_text {

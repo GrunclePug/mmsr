@@ -5042,6 +5042,14 @@ pub(crate) fn set_field<T, V: PartialEq>(
     target.set_changed();
 }
 
+/// `set!(node.width = value)`: [`set_field`], written as the assignment it is.
+macro_rules! set {
+    ($target:ident.$($field:tt).+ = $value:expr) => {
+        $crate::set_field(&mut $target, |it| &mut it.$($field).+, $value)
+    };
+}
+pub(crate) use set;
+
 /// Sets `text` to `value` and marks it changed only when the string actually
 /// differs, avoiding redundant cosmic-text shaping and Taffy relayout on
 /// unchanged UI labels.

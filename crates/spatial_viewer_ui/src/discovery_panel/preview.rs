@@ -23,6 +23,7 @@ use crate::menu_style::{
     chevron, key_node, spawn_chip_with, spawn_key, spawn_menu_body, FocusRing, MenuInk, MenuText,
     WheelCaptureArea, SMALL_KEY_HEIGHT,
 };
+use crate::set;
 use crate::{display_if, PauseMenuState, PauseScreen, Step};
 
 const MAX_PREVIEW_PILLS: usize = 3;
@@ -796,11 +797,7 @@ pub(crate) fn sync_stage(
         vis.set_if_neq(covered);
     }
     for (mut node, mut bg, mut edge) in &mut stage_q.p0() {
-        crate::set_field(
-            &mut node,
-            |node| &mut node.display,
-            display_if(found.is_some()),
-        );
+        set!(node.display = display_if(found.is_some()));
         bg.set_if_neq(BackgroundColor(scrim_col));
         edge.set_if_neq(BorderColor::all(edge_col));
     }
@@ -809,17 +806,17 @@ pub(crate) fn sync_stage(
             if img.image != Handle::default() {
                 img.image = Handle::default();
             }
-            crate::set_field(&mut node, |node| &mut node.display, Display::None);
+            set!(node.display = Display::None);
         }
         return;
     };
 
     let compact = panel.compact;
     for mut k in &mut stage_q.p1() {
-        k.disabled = pos == 0;
+        set!(k.disabled = pos == 0);
     }
     for mut k in &mut stage_q.p2() {
-        k.disabled = pos + 1 >= vis.len();
+        set!(k.disabled = pos + 1 >= vis.len());
     }
 
     let orig_status = tex_bank.original_status.get(&item.digest);
@@ -870,24 +867,24 @@ pub(crate) fn sync_stage(
             if img.image != handle {
                 img.image = handle.clone();
             }
-            node.display = Display::Flex;
-            node.width = Val::Px(fit_w);
-            node.height = Val::Px(fit_h);
-            node.max_width = Val::Auto;
-            node.max_height = Val::Auto;
-            node.flex_shrink = 0.0;
+            set!(node.display = Display::Flex);
+            set!(node.width = Val::Px(fit_w));
+            set!(node.height = Val::Px(fit_h));
+            set!(node.max_width = Val::Auto);
+            set!(node.max_height = Val::Auto);
+            set!(node.flex_shrink = 0.0);
         }
     } else {
         for (mut img, mut node) in &mut stage_q.p3() {
             if img.image != Handle::default() {
                 img.image = Handle::default();
             }
-            node.display = Display::None;
+            set!(node.display = Display::None);
         }
     }
 
     for (mut n, mut t) in &mut stage_q.p4() {
-        n.display = display_if(orig_note.is_some());
+        set!(n.display = display_if(orig_note.is_some()));
         if let Some(msg) = orig_note {
             if t.0 != msg {
                 t.0 = msg.to_owned();
@@ -896,9 +893,9 @@ pub(crate) fn sync_stage(
     }
 
     for mut n in &mut stage_q.p5() {
-        n.width = Val::Px(rail_width(compact));
-        n.padding = UiRect::all(Val::Px(rail_padding(compact)));
-        n.row_gap = Val::Px(if compact { 6.0 } else { 8.0 });
+        set!(n.width = Val::Px(rail_width(compact)));
+        set!(n.padding = UiRect::all(Val::Px(rail_padding(compact))));
+        set!(n.row_gap = Val::Px(if compact { 6.0 } else { 8.0 }));
     }
 
     let counter = format!("{} of {}", pos + 1, vis.len());
@@ -938,10 +935,10 @@ pub(crate) fn sync_score(
     let compact = panel.compact;
     let score = if sem { item.score.as_ref() } else { None };
     for mut n in &mut score_q.p0() {
-        n.display = display_if(compact && score.is_some());
+        set!(n.display = display_if(compact && score.is_some()));
     }
     for mut n in &mut score_q.p3() {
-        n.display = display_if(!compact && score.is_some());
+        set!(n.display = display_if(!compact && score.is_some()));
     }
     if let Some(sc) = score {
         let (compact_m, compact_d) = super::math::format_match_score(sc.match_score, sc.delta);
@@ -961,7 +958,7 @@ pub(crate) fn sync_score(
             if t.0 != compact_d {
                 t.0 = compact_d.clone();
             }
-            st.ink = Some(d_ink);
+            set!(st.ink = Some(d_ink));
         }
         for mut t in &mut score_q.p4() {
             if t.0 != wide_m {
@@ -972,7 +969,7 @@ pub(crate) fn sync_score(
             if t.0 != wide_d {
                 t.0 = wide_d.clone();
             }
-            st.ink = Some(d_ink);
+            set!(st.ink = Some(d_ink));
         }
     }
 }
@@ -1009,12 +1006,12 @@ pub(crate) fn sync_details_facts(
 
     let (pills, is_drift) = build_preview_pills(item, sem, panel.review.scope.as_ref());
     for (p, mut n) in &mut pills_facts_q.p0() {
-        n.display = display_if(p.0 < pills.len());
+        set!(n.display = display_if(p.0 < pills.len()));
     }
     for (p, mut lamp) in &mut pills_facts_q.p1() {
         if let Some((tone, _)) = pills.get(p.0) {
-            lamp.tone = *tone;
-            lamp.lit = true;
+            set!(lamp.tone = *tone);
+            set!(lamp.lit = true);
         }
     }
     for (p, mut t) in &mut pills_facts_q.p2() {
@@ -1025,7 +1022,7 @@ pub(crate) fn sync_details_facts(
         }
     }
     for mut n in &mut pills_facts_q.p3() {
-        n.display = display_if(is_drift);
+        set!(n.display = display_if(is_drift));
     }
 
     let dims = format!("{} \u{00d7} {}", item.width, item.height);
@@ -1089,7 +1086,7 @@ pub(crate) fn sync_details_actions(
     };
 
     for (mut ring, mut tip) in &mut actions_q.p0() {
-        ring.active = panel.preview_source_focused;
+        set!(ring.active = panel.preview_source_focused);
         if tip.0 != item.source_url {
             tip.0 = item.source_url.clone();
         }
@@ -1109,17 +1106,17 @@ pub(crate) fn sync_details_actions(
     }
     let has_url = !item.source_url.is_empty();
     for mut k in &mut actions_q.p2() {
-        k.disabled = !has_url;
+        set!(k.disabled = !has_url);
     }
     for mut k in &mut actions_q.p3() {
-        k.disabled = !has_url;
+        set!(k.disabled = !has_url);
     }
 
     let compact = panel.compact;
     let selected = panel.review.selected.contains(&item.digest);
     let pin_h = if compact { 26.0 } else { 30.0 };
     for mut n in &mut actions_q.p4() {
-        n.height = Val::Px(pin_h);
+        set!(n.height = Val::Px(pin_h));
     }
     let (ring_bg, ring_edge) = if selected {
         let gold = ui_color(theme.search.highlight);
@@ -1128,8 +1125,8 @@ pub(crate) fn sync_details_actions(
         (Color::NONE, ui_color(theme.ink.primary.with_alpha(0.55)))
     };
     for (mut bg, mut edge) in &mut ring_q {
-        bg.0 = ring_bg;
-        *edge = BorderColor::all(ring_edge);
+        set!(bg.0 = ring_bg);
+        edge.set_if_neq(BorderColor::all(ring_edge));
     }
     let check_ink = if selected {
         ui_color(theme.ink.inverse)
@@ -1137,7 +1134,7 @@ pub(crate) fn sync_details_actions(
         Color::NONE
     };
     for mut img in &mut check_q {
-        img.color = check_ink;
+        set!(img.color = check_ink);
     }
     let sel_lbl = if selected {
         "Selected to save"
@@ -1154,11 +1151,13 @@ pub(crate) fn sync_details_actions(
         _ => None,
     };
     for (mut n, mut k, mut tip) in &mut actions_q.p6() {
-        n.height = Val::Px(pin_h);
-        k.disabled = unavail_reason.is_some();
-        tip.0 = unavail_reason
-            .unwrap_or("Open in default app (O)")
-            .to_owned();
+        set!(n.height = Val::Px(pin_h));
+        set!(k.disabled = unavail_reason.is_some());
+        set!(
+            tip.0 = unavail_reason
+                .unwrap_or("Open in default app (O)")
+                .to_owned()
+        );
     }
 }
 

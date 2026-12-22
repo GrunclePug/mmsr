@@ -28,6 +28,7 @@ use crate::menu_style::{
     key_node, slider_drag_fraction, spawn_key, spawn_labeled_slider, spawn_menu_body, spawn_tray,
     ActiveMenuSlider, FocusRing, MenuInk, MenuSlider, MenuText, SMALL_KEY_HEIGHT, TOGGLE_SIZE,
 };
+use crate::set;
 use crate::sources_panel::{self, FormPurpose, SourcesForm};
 use crate::text_entry::{TextEntry, TextEntryBox, TextEntryTarget};
 use crate::text_field_view::{spawn_text_field_viewport_with_extra, TextFieldBinding};
@@ -1419,7 +1420,7 @@ pub(crate) fn sync_layout_a(
         *was_shown = false;
         if needs_hide {
             for mut node in &mut layout_a.p0() {
-                crate::set_field(&mut node, |node| &mut node.display, Display::None);
+                set!(node.display = Display::None);
             }
         }
         return;
@@ -1427,72 +1428,72 @@ pub(crate) fn sync_layout_a(
     *initialized = true;
     *was_shown = true;
     for mut node in &mut layout_a.p0() {
-        crate::set_field(&mut node, |node| &mut node.display, Display::Flex);
+        set!(node.display = Display::Flex);
         let dir = if panel.compact {
             FlexDirection::Column
         } else {
             FlexDirection::Row
         };
-        crate::set_field(&mut node, |node| &mut node.flex_direction, dir);
+        set!(node.flex_direction = dir);
         let overflow = if panel.compact {
             Overflow::scroll_y()
         } else {
             Overflow::DEFAULT
         };
-        crate::set_field(&mut node, |node| &mut node.overflow, overflow);
+        set!(node.overflow = overflow);
     }
 
     let compact = panel.compact;
     // Regular: 2 columns side-by-side filling body height. Compact: Pools above Search & Run (§3.2).
     for mut node in &mut layout_a.p1() {
         if compact {
-            node.flex_grow = 0.0;
-            node.flex_shrink = 0.0;
-            node.flex_basis = Val::Auto;
-            node.height = Val::Auto;
-            node.min_height = Val::Auto;
-            node.width = Val::Percent(100.0);
+            set!(node.flex_grow = 0.0);
+            set!(node.flex_shrink = 0.0);
+            set!(node.flex_basis = Val::Auto);
+            set!(node.height = Val::Auto);
+            set!(node.min_height = Val::Auto);
+            set!(node.width = Val::Percent(100.0));
         } else {
-            node.flex_grow = 1.25;
-            node.flex_shrink = 1.0;
-            node.flex_basis = Val::Px(0.0);
-            node.height = Val::Percent(100.0);
-            node.min_height = Val::Px(0.0);
-            node.width = Val::Auto;
+            set!(node.flex_grow = 1.25);
+            set!(node.flex_shrink = 1.0);
+            set!(node.flex_basis = Val::Px(0.0));
+            set!(node.height = Val::Percent(100.0));
+            set!(node.min_height = Val::Px(0.0));
+            set!(node.width = Val::Auto);
         }
     }
     for mut node in &mut layout_a.p2() {
         if compact {
-            node.flex_grow = 0.0;
-            node.flex_shrink = 0.0;
-            node.flex_basis = Val::Auto;
-            node.max_width = Val::Percent(100.0);
-            node.height = Val::Auto;
-            node.min_height = Val::Auto;
-            node.width = Val::Percent(100.0);
+            set!(node.flex_grow = 0.0);
+            set!(node.flex_shrink = 0.0);
+            set!(node.flex_basis = Val::Auto);
+            set!(node.max_width = Val::Percent(100.0));
+            set!(node.height = Val::Auto);
+            set!(node.min_height = Val::Auto);
+            set!(node.width = Val::Percent(100.0));
         } else {
-            node.flex_grow = 1.0;
-            node.flex_shrink = 1.0;
-            node.flex_basis = Val::Px(0.0);
-            node.max_width = Val::Px(560.0);
-            node.height = Val::Percent(100.0);
-            node.min_height = Val::Px(0.0);
-            node.width = Val::Auto;
+            set!(node.flex_grow = 1.0);
+            set!(node.flex_shrink = 1.0);
+            set!(node.flex_basis = Val::Px(0.0));
+            set!(node.max_width = Val::Px(560.0));
+            set!(node.height = Val::Percent(100.0));
+            set!(node.min_height = Val::Px(0.0));
+            set!(node.width = Val::Auto);
         }
     }
     for mut node in &mut layout_a.p3() {
-        node.flex_grow = if compact { 0.0 } else { 1.0 };
-        node.flex_shrink = if compact { 0.0 } else { 1.0 };
+        set!(node.flex_grow = if compact { 0.0 } else { 1.0 });
+        set!(node.flex_shrink = if compact { 0.0 } else { 1.0 });
     }
     for mut node in &mut layout_a.p4() {
-        node.flex_grow = if compact { 0.0 } else { 1.0 };
-        node.flex_shrink = if compact { 0.0 } else { 1.0 };
+        set!(node.flex_grow = if compact { 0.0 } else { 1.0 });
+        set!(node.flex_shrink = if compact { 0.0 } else { 1.0 });
     }
 
     let total_pools = panel.pools.pools.len();
     for mut node in &mut layout_a.p5() {
         // Hidden at 0 pools (drawer open by itself, nothing to close to, §7.1).
-        node.display = display_if(total_pools > 0);
+        set!(node.display = display_if(total_pools > 0));
     }
 }
 
@@ -1527,7 +1528,7 @@ pub(crate) fn sync_layout_b(
         }
     }
     for mut node in &mut layout_b.p1() {
-        node.display = display_if(drawer_open);
+        set!(node.display = display_if(drawer_open));
     }
 
     let saved_count = panel.pools.pools.iter().filter(|r| !r.from_catalog).count();
@@ -1555,7 +1556,7 @@ pub(crate) fn sync_layout_b(
     }
 
     for (mut node, mut text) in &mut layout_b.p2() {
-        node.display = display_if(saved_count == 0);
+        set!(node.display = display_if(saved_count == 0));
         let msg = if total_pools == 0 {
             POOLS_EMPTY_HINT
         } else {
@@ -1566,10 +1567,10 @@ pub(crate) fn sync_layout_b(
         }
     }
     for mut node in &mut layout_b.p3() {
-        node.display = display_if(cat_count > 0);
+        set!(node.display = display_if(cat_count > 0));
     }
     for mut node in &mut layout_b.p4() {
-        node.display = display_if(cat_count > 0);
+        set!(node.display = display_if(cat_count > 0));
     }
 }
 
@@ -1621,12 +1622,12 @@ pub(crate) fn sync_pool_rows(
     };
 
     for (marker, mut node) in &mut pool_rows_q.p0() {
-        node.display = display_if(row_for(marker.from_catalog, marker.index).is_some());
+        set!(node.display = display_if(row_for(marker.from_catalog, marker.index).is_some()));
     }
     for (marker, mut toggle) in &mut pool_rows_q.p1() {
         if let Some(row) = row_for(marker.from_catalog, marker.index) {
-            toggle.on = row.pool.enabled;
-            toggle.disabled = running;
+            set!(toggle.on = row.pool.enabled);
+            set!(toggle.disabled = running);
         }
     }
     for (marker, mut text, mut style) in &mut pool_rows_q.p2() {
@@ -1634,11 +1635,13 @@ pub(crate) fn sync_pool_rows(
             if text.0 != row.label {
                 text.0 = row.label.clone();
             }
-            style.ink = Some(if row.pool.enabled {
-                MenuInk::PRIMARY
-            } else {
-                MenuInk::SECONDARY
-            });
+            set!(
+                style.ink = Some(if row.pool.enabled {
+                    MenuInk::PRIMARY
+                } else {
+                    MenuInk::SECONDARY
+                })
+            );
         }
     }
     for (marker, mut node, mut text, mut style) in &mut pool_rows_q.p3() {
@@ -1647,14 +1650,14 @@ pub(crate) fn sync_pool_rows(
                 .iter()
                 .find(|p| p.entry_id == row.pool.entry.entry_id)
             {
-                node.display = Display::Flex;
+                set!(node.display = Display::Flex);
                 let (line, ink) = format_pool_progress(prog);
                 if text.0 != line {
                     text.0 = line;
                 }
-                style.ink = Some(ink);
+                set!(style.ink = Some(ink));
             } else {
-                node.display = Display::None;
+                set!(node.display = Display::None);
             }
         }
     }
@@ -1672,11 +1675,13 @@ pub(crate) fn sync_pool_rows(
             if text.0 != shown {
                 text.0 = shown;
             }
-            tip.0 = if cut || !full.is_empty() {
-                full.clone()
-            } else {
-                String::new()
-            };
+            set!(
+                tip.0 = if cut || !full.is_empty() {
+                    full.clone()
+                } else {
+                    String::new()
+                }
+            );
         }
     }
     for (marker, mut text, mut style, mut tip) in &mut pool_rows_q.p5() {
@@ -1685,24 +1690,24 @@ pub(crate) fn sync_pool_rows(
                 if text.0 != reason {
                     text.0 = reason.to_owned();
                 }
-                style.ink = Some(MenuInk::Warning);
-                tip.0 = reason.to_owned();
+                set!(style.ink = Some(MenuInk::Warning));
+                set!(tip.0 = reason.to_owned());
             } else if !row.summary.is_empty() {
                 if text.0 != row.summary {
                     text.0 = row.summary.clone();
                 }
-                style.ink = Some(MenuInk::MUTED);
-                tip.0 = row.summary.clone();
+                set!(style.ink = Some(MenuInk::MUTED));
+                set!(tip.0 = row.summary.clone());
             } else if !row.provider_available {
                 let msg = "Provider unavailable";
                 if text.0 != msg {
                     text.0 = msg.to_owned();
                 }
-                style.ink = Some(MenuInk::MUTED);
-                tip.0 = String::new();
+                set!(style.ink = Some(MenuInk::MUTED));
+                set!(tip.0 = String::new());
             } else {
-                text.0.clear();
-                tip.0.clear();
+                set!(text.0 = String::new());
+                set!(tip.0 = String::new());
             }
         }
     }
@@ -1712,10 +1717,10 @@ pub(crate) fn sync_pool_rows(
                 .iter()
                 .any(|p| p.entry_id == row.pool.entry.entry_id && p.terminal.is_none())
         });
-        node.display = display_if(live);
+        set!(node.display = display_if(live));
     }
     for (_, mut key) in &mut pool_rows_q.p7() {
-        key.disabled = running;
+        set!(key.disabled = running);
     }
 }
 
@@ -1788,7 +1793,7 @@ pub(crate) fn sync_search(
     }
     let editing_query = text_entry.editing() == Some(TextEntryTarget::DiscoveryQuery);
     for mut ring in &mut search_q.p0() {
-        ring.active = editing_query;
+        set!(ring.active = editing_query);
     }
     let query_shown = if editing_query {
         text_entry
@@ -1804,7 +1809,7 @@ pub(crate) fn sync_search(
         }
     }
     for mut node in &mut search_q.p2() {
-        node.display = display_if(panel.pools.query.is_empty() && !editing_query);
+        set!(node.display = display_if(panel.pools.query.is_empty() && !editing_query));
     }
 
     let (lead_text, resolved_urls) = build_search_preview_copy(&panel.pools);
@@ -1814,7 +1819,7 @@ pub(crate) fn sync_search(
         }
     }
     for mut node in &mut search_q.p4() {
-        node.display = display_if(!resolved_urls.is_empty());
+        set!(node.display = display_if(!resolved_urls.is_empty()));
     }
     if !resolved_urls.is_empty() {
         let joined = resolved_urls.join("\n");
@@ -1927,9 +1932,9 @@ pub(crate) fn sync_run_meters(
             )
         };
     for (mut lamp, mut anim) in &mut run_a.p0() {
-        lamp.tone = lamp_tone;
-        lamp.lit = lamp_lit;
-        *anim = lamp_anim;
+        set!(lamp.tone = lamp_tone);
+        set!(lamp.lit = lamp_lit);
+        anim.set_if_neq(lamp_anim);
     }
     for mut lbl in &mut run_a.p1() {
         if lbl.text != heading {
@@ -1984,14 +1989,14 @@ pub(crate) fn sync_run_latest(
     let bucket = super::math::thumbnail_bucket(64.0, 1.0);
     let compact = panel.compact;
     for mut node in &mut run_b.p0() {
-        node.display = display_if(!compact);
+        set!(node.display = display_if(!compact));
     }
     let latest_len = panel.pools.latest_staged.len().min(LATEST_STAGED_CAP);
     for mut node in &mut run_b.p1() {
-        node.display = display_if(latest_len == 0 && panel.effective_pending_count() == 0);
+        set!(node.display = display_if(latest_len == 0 && panel.effective_pending_count() == 0));
     }
     for (cell, mut node) in &mut run_b.p2() {
-        node.display = display_if(cell.0 < latest_len);
+        set!(node.display = display_if(cell.0 < latest_len));
     }
     let mut missing_thumbs: Vec<(String, u32)> = Vec::new();
     for (cell_img, mut img, mut node) in &mut run_b.p3() {
@@ -2014,23 +2019,23 @@ pub(crate) fn sync_run_latest(
                 );
                 // RunLatestCell is 72x72 with 4px padding on each side -> 64x64 inner box.
                 let (fit_w, fit_h) = super::math::contain_fit(64.0, 64.0, aspect);
-                node.display = Display::Flex;
-                node.width = Val::Px(fit_w);
-                node.height = Val::Px(fit_h);
-                node.max_width = Val::Auto;
-                node.max_height = Val::Auto;
-                node.flex_shrink = 0.0;
+                set!(node.display = Display::Flex);
+                set!(node.width = Val::Px(fit_w));
+                set!(node.height = Val::Px(fit_h));
+                set!(node.max_width = Val::Auto);
+                set!(node.max_height = Val::Auto);
+                set!(node.flex_shrink = 0.0);
             } else {
                 if img.image != Handle::default() {
                     img.image = Handle::default();
                 }
-                node.display = Display::None;
+                set!(node.display = Display::None);
             }
         } else {
             if img.image != Handle::default() {
                 img.image = Handle::default();
             }
-            node.display = Display::None;
+            set!(node.display = Display::None);
         }
     }
     if !missing_thumbs.is_empty() && !compact {
@@ -2061,7 +2066,7 @@ pub(crate) fn sync_footer_a(
         *was_shown = false;
         if needs_hide {
             for mut node in &mut footer_a.p0() {
-                crate::set_field(&mut node, |node| &mut node.display, Display::None);
+                set!(node.display = Display::None);
             }
         }
         return;
@@ -2069,7 +2074,7 @@ pub(crate) fn sync_footer_a(
     *initialized = true;
     *was_shown = true;
     for mut node in &mut footer_a.p0() {
-        crate::set_field(&mut node, |node| &mut node.display, Display::Flex);
+        set!(node.display = Display::Flex);
     }
 
     let running = panel.pools.job_running();
@@ -2081,17 +2086,17 @@ pub(crate) fn sync_footer_a(
     }
     let rank_usable = panel.target_usable_for_search();
     for mut node in &mut footer_a.p2() {
-        node.display = display_if(rank_usable);
+        set!(node.display = display_if(rank_usable));
     }
     for mut tog in &mut footer_a.p3() {
-        tog.on = panel.pools.rank_by_target;
-        tog.disabled = running;
+        set!(tog.on = panel.pools.rank_by_target);
+        set!(tog.disabled = running);
     }
 
     let cancelling = panel.pools.cancelling_task_id.is_some();
     for (mut node, mut key) in &mut footer_a.p4() {
-        node.display = display_if(running);
-        key.disabled = cancelling;
+        set!(node.display = display_if(running));
+        set!(key.disabled = cancelling);
     }
 }
 
@@ -2141,8 +2146,8 @@ pub(crate) fn sync_footer_b(
         }
     }
     for (mut node, mut key) in &mut footer_b.p1() {
-        node.display = display_if(show_again);
-        key.disabled = !runnable;
+        set!(node.display = display_if(show_again));
+        set!(key.disabled = !runnable);
     }
     let cta_w = if compact {
         super::PRIMARY_CTA_WIDTH_COMPACT
@@ -2150,8 +2155,8 @@ pub(crate) fn sync_footer_b(
         super::PRIMARY_CTA_WIDTH_REGULAR
     };
     for (mut node, mut key) in &mut footer_b.p2() {
-        node.width = Val::Px(cta_w);
-        key.disabled = cta_disabled;
+        set!(node.width = Val::Px(cta_w));
+        set!(key.disabled = cta_disabled);
     }
     for mut text in &mut footer_b.p3() {
         if text.0 != cta_label {

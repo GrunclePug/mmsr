@@ -50,6 +50,7 @@ use crate::menu_style::{
     MenuScrollBody, MenuSlider, MenuText, UiCursor, WheelCaptureArea, SMALL_KEY_HEIGHT,
     TOGGLE_SIZE,
 };
+use crate::set;
 use crate::text_entry::{TextEntry, TextEntryBox, TextEntryTarget, TARGET_POLE_COUNT};
 use crate::text_field_view::{spawn_text_field_viewport_with_extra, TextFieldBinding};
 use crate::{display_if, PauseMenuState, PauseScreen, ViewerUiButton};
@@ -2692,7 +2693,7 @@ pub(crate) fn sync_root_and_viewport(
         *was_shown = false;
         if needs_hide {
             for mut node in &mut root_vis.p0() {
-                crate::set_field(&mut node, |node| &mut node.display, Display::None);
+                set!(node.display = Display::None);
             }
         }
         return;
@@ -2700,7 +2701,7 @@ pub(crate) fn sync_root_and_viewport(
     *initialized = true;
     *was_shown = true;
     for mut node in &mut root_vis.p0() {
-        crate::set_field(&mut node, |node| &mut node.display, Display::Flex);
+        set!(node.display = Display::Flex);
     }
 
     let compact = panel.compact;
@@ -2714,21 +2715,21 @@ pub(crate) fn sync_root_and_viewport(
     for (mut node, computed, transform, mut focus_ring, mut hover_tip, mut tip_anchor) in
         &mut root_vis.p1()
     {
-        node.display = display_if(seeded_view);
+        set!(node.display = display_if(seeded_view));
         if compact {
-            node.flex_grow = 0.0;
-            node.flex_shrink = 0.0;
-            node.aspect_ratio = Some(1.0);
-            node.width = Val::Auto;
-            node.height = Val::Percent(100.0);
+            set!(node.flex_grow = 0.0);
+            set!(node.flex_shrink = 0.0);
+            set!(node.aspect_ratio = Some(1.0));
+            set!(node.width = Val::Auto);
+            set!(node.height = Val::Percent(100.0));
         } else {
-            node.flex_grow = 1.0;
-            node.flex_shrink = 1.0;
-            node.aspect_ratio = None;
-            node.width = Val::Auto;
-            node.height = Val::Percent(100.0);
+            set!(node.flex_grow = 1.0);
+            set!(node.flex_shrink = 1.0);
+            set!(node.aspect_ratio = None);
+            set!(node.width = Val::Auto);
+            set!(node.height = Val::Percent(100.0));
         }
-        focus_ring.active = panel.target.viewport_focused && !text_entry.is_active();
+        set!(focus_ring.active = panel.target.viewport_focused && !text_entry.is_active());
         let vp_rect = logical_rect(computed, transform);
         let size = computed.size() * computed.inverse_scale_factor();
         vp_w = size.x;
@@ -2769,32 +2770,32 @@ pub(crate) fn sync_root_and_viewport(
         } else {
             (None, None)
         };
-        hover_tip.0 = nb_tip.unwrap_or_default();
-        tip_anchor.0 = nb_anchor;
+        set!(hover_tip.0 = nb_tip.unwrap_or_default());
+        set!(tip_anchor.0 = nb_anchor);
     }
     for mut node in &mut root_vis.p2() {
-        node.display = display_if(seeded_view);
+        set!(node.display = display_if(seeded_view));
         if compact {
-            node.width = Val::Auto;
-            node.flex_grow = 1.0;
-            node.flex_shrink = 1.0;
+            set!(node.width = Val::Auto);
+            set!(node.flex_grow = 1.0);
+            set!(node.flex_shrink = 1.0);
         } else {
-            node.width = Val::Px((body_w * 0.30).clamp(380.0, 460.0));
-            node.flex_grow = 0.0;
-            node.flex_shrink = 0.0;
+            set!(node.width = Val::Px((body_w * 0.30).clamp(380.0, 460.0)));
+            set!(node.flex_grow = 0.0);
+            set!(node.flex_shrink = 0.0);
         }
     }
     for mut node in &mut root_vis.p3() {
-        node.display = display_if(matches!(phase, TargetPhase::MixedSpace { .. }));
+        set!(node.display = display_if(matches!(phase, TargetPhase::MixedSpace { .. })));
     }
     for mut node in &mut root_vis.p4() {
-        node.display = display_if(matches!(phase, TargetPhase::NoSeed));
+        set!(node.display = display_if(matches!(phase, TargetPhase::NoSeed)));
     }
     for mut node in &mut root_vis.p5() {
-        node.display = display_if(matches!(phase, TargetPhase::Error { .. }));
+        set!(node.display = display_if(matches!(phase, TargetPhase::Error { .. })));
     }
     for mut node in &mut root_vis.p6() {
-        node.display = display_if(matches!(phase, TargetPhase::ProviderLost));
+        set!(node.display = display_if(matches!(phase, TargetPhase::ProviderLost)));
     }
     if let Some(handle) = &viewport_tex.handle {
         for mut img in &mut root_vis.p7() {
@@ -2877,8 +2878,8 @@ pub(crate) fn sync_top_chips(
     };
     let seed_chip_full = format!("Seed \u{00b7} {seed_name}");
     for (mut node, mut tip) in &mut top_chips_q.p0() {
-        node.display = display_if(!compact);
-        tip.0 = seed_chip_full.clone();
+        set!(node.display = display_if(!compact));
+        set!(tip.0 = seed_chip_full.clone());
     }
     for mut text in &mut top_chips_q.p1() {
         if text.0 != seed_chip_full {
@@ -2904,7 +2905,7 @@ pub(crate) fn sync_top_chips(
         None
     };
     for mut node in &mut top_chips_q.p2() {
-        node.display = display_if(fitting_msg.is_some());
+        set!(node.display = display_if(fitting_msg.is_some()));
     }
     if let Some(msg) = fitting_msg {
         for mut text in &mut top_chips_q.p3() {
@@ -2924,20 +2925,20 @@ pub(crate) fn sync_top_chips(
         }
     }
     for mut toggle in &mut top_chips_q.p5() {
-        toggle.on = panel.target.show_neighbors;
-        toggle.disabled = !interactive;
+        set!(toggle.on = panel.target.show_neighbors);
+        set!(toggle.disabled = !interactive);
     }
     for mut node in &mut top_chips_q.p6() {
         if compact {
-            node.width = Val::Px(28.0);
-            node.padding = UiRect::ZERO;
+            set!(node.width = Val::Px(28.0));
+            set!(node.padding = UiRect::ZERO);
         } else {
-            node.width = Val::Auto;
-            node.padding = UiRect::horizontal(Val::Px(10.0));
+            set!(node.width = Val::Auto);
+            set!(node.padding = UiRect::horizontal(Val::Px(10.0)));
         }
     }
     for mut node in &mut top_chips_q.p7() {
-        node.display = display_if(!compact);
+        set!(node.display = display_if(!compact));
     }
 }
 
@@ -2972,7 +2973,7 @@ pub(crate) fn sync_bottom_and_phase(
     };
 
     for (mut node, mut text) in &mut bottom_and_phase_q.p0() {
-        node.display = display_if(!compact);
+        set!(node.display = display_if(!compact));
         if text.0 != hint_text {
             text.0 = hint_text.to_owned();
         }
@@ -2981,15 +2982,15 @@ pub(crate) fn sync_bottom_and_phase(
     let (status_tone, status_lit, status_ink, status_text) =
         build_status_readout_with_fonts(&panel.target, &theme, fonts.as_deref(), vp_w);
     for (mut lamp, mut anim) in &mut bottom_and_phase_q.p1() {
-        lamp.tone = status_tone;
-        lamp.lit = status_lit;
-        *anim = LampAnimation::Static;
+        set!(lamp.tone = status_tone);
+        set!(lamp.lit = status_lit);
+        anim.set_if_neq(LampAnimation::Static);
     }
     for (mut text, mut style) in &mut bottom_and_phase_q.p2() {
         if text.0 != status_text {
             text.0 = status_text.clone();
         }
-        style.ink = Some(status_ink);
+        set!(style.ink = Some(status_ink));
     }
 
     let space_label = panel
@@ -3120,22 +3121,22 @@ pub(crate) fn sync_samplers(
         .position(|s| s.value == active_sampler)
         .unwrap_or(0);
     for (mut node, mut seg) in &mut sampler_q.p0() {
-        node.display = display_if(use_segmented);
-        seg.selected = selected_idx;
-        seg.disabled = !interactive;
+        set!(node.display = display_if(use_segmented));
+        set!(seg.selected = selected_idx);
+        set!(seg.disabled = !interactive);
     }
     for (mut node, mut key, mut tip, btn) in &mut sampler_q.p1() {
         if let Some(opt) = samplers.get(btn.0) {
-            node.display = Display::Flex;
+            set!(node.display = Display::Flex);
             let unavail = match &opt.state {
                 SamplerState::Unavailable { reason } => Some(reason.as_str()),
                 _ => None,
             };
-            key.disabled = !interactive || unavail.is_some();
-            key.selected = btn.0 == selected_idx;
-            tip.0 = unavail.unwrap_or("").to_owned();
+            set!(key.disabled = !interactive || unavail.is_some());
+            set!(key.selected = btn.0 == selected_idx);
+            set!(tip.0 = unavail.unwrap_or("").to_owned());
         } else {
-            node.display = Display::None;
+            set!(node.display = Display::None);
         }
     }
     for (mut text, lbl) in &mut sampler_q.p2() {
@@ -3146,7 +3147,7 @@ pub(crate) fn sync_samplers(
         }
     }
     for mut node in &mut sampler_q.p3() {
-        node.display = display_if(use_single);
+        set!(node.display = display_if(use_single));
     }
     if let Some(only) = samplers.first() {
         for mut text in &mut sampler_q.p4() {
@@ -3156,11 +3157,11 @@ pub(crate) fn sync_samplers(
         }
     }
     for mut node in &mut sampler_q.p5() {
-        node.display = display_if(use_unavail);
+        set!(node.display = display_if(use_unavail));
     }
     for (mut node, mut key) in &mut sampler_q.p6() {
-        node.display = display_if(use_combo);
-        key.disabled = !interactive;
+        set!(node.display = display_if(use_combo));
+        set!(key.disabled = !interactive);
     }
     let combo_label = panel.target.sampler_label(&active_sampler);
     for mut text in &mut sampler_q.p7() {
@@ -3199,17 +3200,17 @@ pub(crate) fn sync_poles(
     for (badge, bg, border, text_color) in &mut pole_q.p0() {
         let axis_col = ui_color(theme.axes.labels[badge.0.min(2)]);
         if let Some(mut bg) = bg {
-            bg.0 = backdrop;
+            set!(bg.0 = backdrop);
         }
         if let Some(mut border) = border {
-            *border = BorderColor::all(axis_col);
+            border.set_if_neq(BorderColor::all(axis_col));
         }
         if let Some(mut tc) = text_color {
-            tc.0 = axis_col;
+            set!(tc.0 = axis_col);
         }
     }
     for (well, mut ring) in &mut pole_q.p1() {
-        ring.active = text_entry.editing() == Some(TextEntryTarget::TargetPole(well.0));
+        set!(ring.active = text_entry.editing() == Some(TextEntryTarget::TargetPole(well.0)));
     }
     for (pole, mut text, mut style) in &mut pole_q.p2() {
         let idx = pole.0 as usize;
@@ -3228,26 +3229,28 @@ pub(crate) fn sync_poles(
             text.0 = shown;
         }
         let is_draft = panel.target.pole_drafts[idx].is_pending();
-        style.ink = Some(if is_draft {
-            MenuInk::SECONDARY
-        } else {
-            MenuInk::PRIMARY
-        });
+        set!(
+            style.ink = Some(if is_draft {
+                MenuInk::SECONDARY
+            } else {
+                MenuInk::PRIMARY
+            })
+        );
     }
     for (ph, mut node) in &mut pole_q.p3() {
         let cur = current_pole_text(&panel.target, &text_entry, ph.0);
         let editing = text_entry.editing() == Some(TextEntryTarget::TargetPole(ph.0));
-        node.display = display_if(cur.is_empty() && !editing);
+        set!(node.display = display_if(cur.is_empty() && !editing));
     }
     for (lamp, mut node) in &mut pole_q.p4() {
-        node.display = display_if(panel.target.pole_drafts[lamp.0 as usize].is_pending());
+        set!(node.display = display_if(panel.target.pole_drafts[lamp.0 as usize].is_pending()));
     }
     for (clr, mut node) in &mut pole_q.p5() {
         let cur = current_pole_text(&panel.target, &text_entry, clr.0);
-        node.display = display_if(!cur.is_empty() && interactive);
+        set!(node.display = display_if(!cur.is_empty() && interactive));
     }
     for (_swap, mut key) in &mut pole_q.p6() {
-        key.disabled = !interactive;
+        set!(key.disabled = !interactive);
     }
 }
 
@@ -3285,10 +3288,10 @@ pub(crate) fn sync_direction(
     let axis_titles = panel.target.current_axis_titles();
 
     for mut key in &mut dir_q.p0() {
-        key.disabled = !interactive || !live_aimed;
+        set!(key.disabled = !interactive || !live_aimed);
     }
     for (_sl, mut slider) in &mut dir_q.p1() {
-        slider.disabled = !interactive;
+        set!(slider.disabled = !interactive);
     }
     for (fill, mut node) in &mut dir_q.p2() {
         let frac = if live_aimed {
@@ -3296,7 +3299,7 @@ pub(crate) fn sync_direction(
         } else {
             0.5
         };
-        node.width = Val::Percent(frac * 100.0);
+        set!(node.width = Val::Percent(frac * 100.0));
     }
     for (title, mut text, mut tip) in &mut dir_q.p3() {
         let full = &axis_titles[title.0];
@@ -3312,7 +3315,7 @@ pub(crate) fn sync_direction(
         if text.0 != shown {
             text.0 = shown;
         }
-        tip.0 = if cut { full.clone() } else { String::new() };
+        set!(tip.0 = if cut { full.clone() } else { String::new() });
     }
     for (ro, mut text) in &mut dir_q.p4() {
         let val = if live_aimed {
@@ -3347,11 +3350,11 @@ pub(crate) fn sync_force_and_mix_head(
     let live_aimed = panel.target.live_row().is_some_and(|r| r.aimed);
     let mean_ok = panel.target.mean_neighbor_angle() > 0.0;
     for mut slider in &mut force_mix_q.p0() {
-        slider.disabled = !interactive || !mean_ok;
+        set!(slider.disabled = !interactive || !mean_ok);
     }
     for mut node in &mut force_mix_q.p1() {
         let frac = (panel.target.force / MAX_FORCE).clamp(0.0, 1.0) as f32;
-        node.width = Val::Percent(frac * 100.0);
+        set!(node.width = Val::Percent(frac * 100.0));
     }
     let force_str = format!("{:.2}\u{00d7}", panel.target.force);
     for mut text in &mut force_mix_q.p2() {
@@ -3365,20 +3368,20 @@ pub(crate) fn sync_force_and_mix_head(
         && !panel.target.axis_commit_in_flight
         && panel.target.directions.len() < MAX_DIRECTIONS;
     for mut key in &mut force_mix_q.p3() {
-        key.disabled = !can_add;
+        set!(key.disabled = !can_add);
     }
     let multi = panel.target.multi();
     for mut node in &mut force_mix_q.p4() {
-        node.display = display_if(!multi);
+        set!(node.display = display_if(!multi));
     }
     for (mut node, mut text) in &mut force_mix_q.p5() {
         if let Some(msg) = &panel.target.mix_limit_note {
-            node.display = Display::Flex;
+            set!(node.display = Display::Flex);
             if text.0 != *msg {
                 text.0 = msg.clone();
             }
         } else {
-            node.display = Display::None;
+            set!(node.display = Display::None);
         }
     }
 }
@@ -3446,36 +3449,44 @@ pub(crate) fn sync_mix_a(
     };
     for (row, mut node, mut border, mut tip) in &mut mix_a.p0() {
         let shown = row.0 < dir_count;
-        node.display = display_if(shown);
+        set!(node.display = display_if(shown));
         if shown {
             let is_live = row.0 == panel.target.live_index;
-            *border = BorderColor::all(if is_live { live_border } else { Color::NONE });
+            border.set_if_neq(BorderColor::all(if is_live {
+                live_border
+            } else {
+                Color::NONE
+            }));
             let d = &panel.target.directions[row.0];
             let unavail = !is_live
                 && matches!(
                     d.display_coord,
                     DisplayCoord::Unavailable | DisplayCoord::Degenerate
                 );
-            tip.0 = if is_live {
-                String::new()
-            } else if unavail {
-                format!("Locked to its {} axes", d.sampler_label)
-            } else {
-                "Click to make this the live direction and aim it again".to_owned()
-            };
+            set!(
+                tip.0 = if is_live {
+                    String::new()
+                } else if unavail {
+                    format!("Locked to its {} axes", d.sampler_label)
+                } else {
+                    "Click to make this the live direction and aim it again".to_owned()
+                }
+            );
         }
     }
     for (badge, mut bg) in &mut mix_a.p1() {
         if badge.0 < dir_count {
-            bg.0 = if badge.0 == panel.target.live_index {
-                badge_live_bg
-            } else {
-                badge_locked_bg
-            };
+            set!(
+                bg.0 = if badge.0 == panel.target.live_index {
+                    badge_live_bg
+                } else {
+                    badge_locked_bg
+                }
+            );
         }
     }
     for (_, mut tc) in &mut mix_a.p2() {
-        tc.0 = badge_ink;
+        set!(tc.0 = badge_ink);
     }
     for (sum, node, mut text, mut style, mut tip) in &mut mix_a.p3() {
         if let Some(d) = panel.target.directions.get(sum.0) {
@@ -3493,16 +3504,18 @@ pub(crate) fn sync_mix_a(
             if text.0 != shown {
                 text.0 = shown;
             }
-            style.ink = Some(if is_live && !d.aimed {
-                MenuInk::MUTED
-            } else {
-                MenuInk::PRIMARY
-            });
-            tip.0 = if cut { full } else { String::new() };
+            set!(
+                style.ink = Some(if is_live && !d.aimed {
+                    MenuInk::MUTED
+                } else {
+                    MenuInk::PRIMARY
+                })
+            );
+            set!(tip.0 = if cut { full } else { String::new() });
         }
     }
     for (tag, mut node) in &mut mix_a.p4() {
-        node.display = display_if(tag.0 < dir_count && tag.0 == panel.target.live_index);
+        set!(node.display = display_if(tag.0 < dir_count && tag.0 == panel.target.live_index));
     }
     for (pill, mut node) in &mut mix_a.p5() {
         let unavail = panel.target.directions.get(pill.0).is_some_and(|d| {
@@ -3512,7 +3525,7 @@ pub(crate) fn sync_mix_a(
                     DisplayCoord::Unavailable | DisplayCoord::Degenerate
                 )
         });
-        node.display = display_if(pill.0 < dir_count && unavail);
+        set!(node.display = display_if(pill.0 < dir_count && unavail));
     }
 }
 
@@ -3554,7 +3567,7 @@ pub(crate) fn sync_mix_b(
                     d.display_coord,
                     DisplayCoord::Unavailable | DisplayCoord::Degenerate
                 );
-            node.display = display_if(note.0 < dir_count && unavail);
+            set!(node.display = display_if(note.0 < dir_count && unavail));
             if unavail {
                 let msg = format!(
                     "Aimed in {} axes, so it is not drawn in these. Weight and remove still work. Switch the sampler back to aim it again.",
@@ -3565,18 +3578,18 @@ pub(crate) fn sync_mix_b(
                 }
             }
         } else {
-            node.display = Display::None;
+            set!(node.display = Display::None);
         }
     }
     for (_, mut key) in &mut mix_b.p2() {
-        key.disabled = !interactive;
+        set!(key.disabled = !interactive);
     }
     for (_, mut slider) in &mut mix_b.p3() {
-        slider.disabled = !interactive;
+        set!(slider.disabled = !interactive);
     }
     for (fill, mut node) in &mut mix_b.p4() {
         if let Some(d) = panel.target.directions.get(fill.0) {
-            node.width = Val::Percent((d.weight.clamp(0.0, 1.0) * 100.0) as f32);
+            set!(node.width = Val::Percent((d.weight.clamp(0.0, 1.0) * 100.0) as f32));
         }
     }
     for (ro, mut text) in &mut mix_b.p5() {
@@ -3614,7 +3627,7 @@ pub(crate) fn sync_footer(
         *was_shown = false;
         if needs_hide {
             for mut node in &mut footer_q.p0() {
-                crate::set_field(&mut node, |node| &mut node.display, Display::None);
+                set!(node.display = Display::None);
             }
         }
         return;
@@ -3622,7 +3635,7 @@ pub(crate) fn sync_footer(
     *initialized = true;
     *was_shown = true;
     for mut node in &mut footer_q.p0() {
-        crate::set_field(&mut node, |node| &mut node.display, Display::Flex);
+        set!(node.display = Display::Flex);
     }
 
     let compact = panel.compact;
@@ -3647,25 +3660,25 @@ pub(crate) fn sync_footer(
     };
     for (mut node, mut img) in &mut footer_q.p1() {
         if let Some(seed_tex) = &viewport_tex.seed_texture {
-            node.display = display_if(normal);
+            set!(node.display = display_if(normal));
             if img.image != *seed_tex {
                 img.image = seed_tex.clone();
             }
         } else {
-            node.display = Display::None;
+            set!(node.display = Display::None);
             if img.image != Handle::default() {
                 img.image = Handle::default();
             }
         }
     }
     for (mut node, mut text) in &mut footer_q.p2() {
-        node.display = display_if(normal);
+        set!(node.display = display_if(normal));
         if text.0 != seed_name {
             text.0 = seed_name.clone();
         }
     }
     for mut node in &mut footer_q.p3() {
-        node.display = display_if(matches!(phase, TargetPhase::MixedSpace { .. }));
+        set!(node.display = display_if(matches!(phase, TargetPhase::MixedSpace { .. })));
     }
     let (foot_status, foot_ink, show_to_pools, cta_text, cta_disabled) = match phase {
         TargetPhase::NoSeed => {
@@ -3738,14 +3751,14 @@ pub(crate) fn sync_footer(
         if text.0 != foot_status {
             text.0 = foot_status.clone();
         }
-        style.ink = Some(foot_ink);
+        set!(style.ink = Some(foot_ink));
     }
     for mut node in &mut footer_q.p5() {
-        node.display = display_if(show_to_pools);
+        set!(node.display = display_if(show_to_pools));
     }
     for (mut node, mut key) in &mut footer_q.p6() {
-        node.width = Val::Px(cta_width);
-        key.disabled = cta_disabled;
+        set!(node.width = Val::Px(cta_width));
+        set!(key.disabled = cta_disabled);
     }
     for mut text in &mut footer_q.p7() {
         if text.0 != cta_text {
@@ -3806,10 +3819,10 @@ pub(crate) fn sync_overlay_poles_and_badges(
             layout.reticle_center = None;
             layout.neighbor_rects.clear();
             for (_, mut n, ..) in &mut overlay_q.p0() {
-                crate::set_field(&mut n, |node| &mut node.display, Display::None);
+                set!(n.display = Display::None);
             }
             for (_, mut n, _) in &mut overlay_q.p2() {
-                crate::set_field(&mut n, |node| &mut node.display, Display::None);
+                set!(n.display = Display::None);
             }
         }
         return;
@@ -3912,16 +3925,16 @@ pub(crate) fn sync_overlay_poles_and_badges(
     }
     for (badge, mut node, mut bg) in &mut overlay_q.p2() {
         if let Some((_, pt)) = locked_positions.iter().find(|(i, _)| *i == badge.0) {
-            node.display = Display::Flex;
-            node.left = Val::Px((pt.x - 8.0) as f32);
-            node.top = Val::Px((pt.y - 8.0) as f32);
-            bg.0 = badge_bg;
+            set!(node.display = Display::Flex);
+            set!(node.left = Val::Px((pt.x - 8.0) as f32));
+            set!(node.top = Val::Px((pt.y - 8.0) as f32));
+            set!(bg.0 = badge_bg);
         } else {
-            node.display = Display::None;
+            set!(node.display = Display::None);
         }
     }
     for (_, mut tc) in &mut overlay_q.p3() {
-        tc.0 = badge_ink;
+        set!(tc.0 = badge_ink);
     }
 
     // 4. Target reticle soft obstacle.
@@ -4025,15 +4038,15 @@ pub(crate) fn sync_overlay_poles_and_badges(
         if let Some(r) = layout.pole_rects[idx] {
             let back = pole_strings[idx].2;
             let alpha_mul = if back { 0.6 } else { 1.0 };
-            node.display = Display::Flex;
-            node.left = Val::Px(r.x as f32);
-            node.top = Val::Px(r.y as f32);
-            node.width = Val::Px(r.w as f32);
-            node.height = Val::Px(r.h as f32);
-            bg.0 = ui_color(backdrop_col.with_alpha(backdrop_col.0[3] * alpha_mul));
-            tip.0 = format!("{} \u{00b7} click to aim at this pole", pole_strings[idx].1);
+            set!(node.display = Display::Flex);
+            set!(node.left = Val::Px(r.x as f32));
+            set!(node.top = Val::Px(r.y as f32));
+            set!(node.width = Val::Px(r.w as f32));
+            set!(node.height = Val::Px(r.h as f32));
+            set!(bg.0 = ui_color(backdrop_col.with_alpha(backdrop_col.0[3] * alpha_mul)));
+            set!(tip.0 = format!("{} \u{00b7} click to aim at this pole", pole_strings[idx].1));
         } else {
-            node.display = Display::None;
+            set!(node.display = Display::None);
         }
     }
     for (lbl, mut text, mut color) in &mut overlay_q.p1() {
@@ -4056,7 +4069,7 @@ pub(crate) fn sync_overlay_poles_and_badges(
             )
         };
         let alpha = if *back { 0.6 } else { 1.0 };
-        color.0 = ui_color(tinted.with_alpha(tinted.0[3] * alpha));
+        set!(color.0 = ui_color(tinted.with_alpha(tinted.0[3] * alpha)));
     }
 }
 
@@ -4091,22 +4104,22 @@ pub(crate) fn sync_overlay_reticle(
                 layout.target_tag_rect = None;
             }
             for (mut n, _) in &mut reticle_a.p0() {
-                crate::set_field(&mut n, |node| &mut node.display, Display::None);
+                set!(n.display = Display::None);
             }
             for (_, mut n, _) in &mut reticle_a.p1() {
-                crate::set_field(&mut n, |node| &mut node.display, Display::None);
+                set!(n.display = Display::None);
             }
             for (mut n, _) in &mut reticle_a.p2() {
-                crate::set_field(&mut n, |node| &mut node.display, Display::None);
+                set!(n.display = Display::None);
             }
             for (_, mut n, _) in &mut reticle_a.p3() {
-                crate::set_field(&mut n, |node| &mut node.display, Display::None);
+                set!(n.display = Display::None);
             }
             for (_, mut n, _) in &mut reticle_a.p4() {
-                crate::set_field(&mut n, |node| &mut node.display, Display::None);
+                set!(n.display = Display::None);
             }
             for (_, mut n, _) in &mut reticle_a.p5() {
-                crate::set_field(&mut n, |node| &mut node.display, Display::None);
+                set!(n.display = Display::None);
             }
         }
         return;
@@ -4146,14 +4159,14 @@ pub(crate) fn sync_overlay_reticle(
     if let Some((rn, pt, rt, edge, merged)) = reticle_info {
         for (mut node, mut border) in &mut reticle_a.p0() {
             if merged {
-                node.display = Display::None;
+                set!(node.display = Display::None);
             } else {
-                node.display = Display::Flex;
-                node.left = Val::Px((pt.x - rt) as f32);
-                node.top = Val::Px((pt.y - rt) as f32);
-                node.width = Val::Px((rt * 2.0) as f32);
-                node.height = Val::Px((rt * 2.0) as f32);
-                *border = BorderColor::all(filament);
+                set!(node.display = Display::Flex);
+                set!(node.left = Val::Px((pt.x - rt) as f32));
+                set!(node.top = Val::Px((pt.y - rt) as f32));
+                set!(node.width = Val::Px((rt * 2.0) as f32));
+                set!(node.height = Val::Px((rt * 2.0) as f32));
+                border.set_if_neq(BorderColor::all(filament));
             }
         }
         let tick_specs = [
@@ -4164,21 +4177,21 @@ pub(crate) fn sync_overlay_reticle(
         ];
         for (tick, mut node, mut bg) in &mut reticle_a.p1() {
             let (tx, ty, tw, th) = tick_specs[tick.0.min(3)];
-            node.display = Display::Flex;
-            node.left = Val::Px(tx as f32);
-            node.top = Val::Px(ty as f32);
-            node.width = Val::Px(tw as f32);
-            node.height = Val::Px(th as f32);
-            bg.0 = filament;
+            set!(node.display = Display::Flex);
+            set!(node.left = Val::Px(tx as f32));
+            set!(node.top = Val::Px(ty as f32));
+            set!(node.width = Val::Px(tw as f32));
+            set!(node.height = Val::Px(th as f32));
+            set!(bg.0 = filament);
         }
         for (dot, mut node, mut bg) in &mut reticle_a.p3() {
             let frac = (dot.0 as f64 + 1.0) / (OVERLAY_LINE_SEGMENTS as f64 + 1.0);
             let x = origin_p.x + (pt.x - origin_p.x) * frac;
             let y = origin_p.y + (pt.y - origin_p.y) * frac;
-            node.display = Display::Flex;
-            node.left = Val::Px((x - 1.5) as f32);
-            node.top = Val::Px((y - 1.5) as f32);
-            bg.0 = filament_ray;
+            set!(node.display = Display::Flex);
+            set!(node.left = Val::Px((x - 1.5) as f32));
+            set!(node.top = Val::Px((y - 1.5) as f32));
+            set!(bg.0 = filament_ray);
         }
         let whole_count = if edge {
             0
@@ -4190,14 +4203,14 @@ pub(crate) fn sync_overlay_reticle(
             if mult <= whole_count {
                 let q = cam.project(v_mul(rn, mult as f64));
                 if q.z > 0.05 {
-                    node.display = Display::Flex;
-                    node.left = Val::Px((q.x - 3.0) as f32);
-                    node.top = Val::Px((q.y - 3.0) as f32);
-                    *border = BorderColor::all(filament);
+                    set!(node.display = Display::Flex);
+                    set!(node.left = Val::Px((q.x - 3.0) as f32));
+                    set!(node.top = Val::Px((q.y - 3.0) as f32));
+                    border.set_if_neq(BorderColor::all(filament));
                     continue;
                 }
             }
-            node.display = Display::None;
+            set!(node.display = Display::None);
         }
         if merged {
             layout.target_tag_rect = None;
@@ -4220,30 +4233,30 @@ pub(crate) fn sync_overlay_reticle(
         }
         for (mut node, mut bg) in &mut reticle_a.p2() {
             if let Some(r) = layout.target_tag_rect {
-                node.display = Display::Flex;
-                node.left = Val::Px(r.x as f32);
-                node.top = Val::Px(r.y as f32);
-                bg.0 = tag_bg;
+                set!(node.display = Display::Flex);
+                set!(node.left = Val::Px(r.x as f32));
+                set!(node.top = Val::Px(r.y as f32));
+                set!(bg.0 = tag_bg);
             } else {
-                node.display = Display::None;
+                set!(node.display = Display::None);
             }
         }
     } else {
         layout.target_tag_rect = None;
         for (mut node, _) in &mut reticle_a.p0() {
-            node.display = Display::None;
+            set!(node.display = Display::None);
         }
         for (_, mut node, _) in &mut reticle_a.p1() {
-            node.display = Display::None;
+            set!(node.display = Display::None);
         }
         for (mut node, _) in &mut reticle_a.p2() {
-            node.display = Display::None;
+            set!(node.display = Display::None);
         }
         for (_, mut node, _) in &mut reticle_a.p3() {
-            node.display = Display::None;
+            set!(node.display = Display::None);
         }
         for (_, mut node, _) in &mut reticle_a.p4() {
-            node.display = Display::None;
+            set!(node.display = Display::None);
         }
     }
 
@@ -4263,12 +4276,12 @@ pub(crate) fn sync_overlay_reticle(
             let frac = (dot.0 as f64 + 1.0) / (OVERLAY_LINE_SEGMENTS as f64 + 1.0);
             let x = hc.x + (ptr.x - hc.x) * frac;
             let y = hc.y + (ptr.y - hc.y) * frac;
-            node.display = Display::Flex;
-            node.left = Val::Px((x - 1.5) as f32);
-            node.top = Val::Px((y - 1.5) as f32);
-            bg.0 = tether_col;
+            set!(node.display = Display::Flex);
+            set!(node.left = Val::Px((x - 1.5) as f32));
+            set!(node.top = Val::Px((y - 1.5) as f32));
+            set!(bg.0 = tether_col);
         } else {
-            node.display = Display::None;
+            set!(node.display = Display::None);
         }
     }
 }
@@ -4298,10 +4311,10 @@ pub(crate) fn sync_overlay_xray(
         *was_active = false;
         if needs_clear {
             for (mut n, _) in &mut xray_q.p0() {
-                crate::set_field(&mut n, |node| &mut node.display, Display::None);
+                set!(n.display = Display::None);
             }
             for (_, mut n, _) in &mut xray_q.p1() {
-                crate::set_field(&mut n, |node| &mut node.display, Display::None);
+                set!(n.display = Display::None);
             }
         }
         return;
@@ -4330,14 +4343,14 @@ pub(crate) fn sync_overlay_xray(
     for (mut node, mut border) in &mut xray_q.p0() {
         if let (true, Some(hc)) = (occluded, layout.handle_center) {
             let r = layout.handle_radius;
-            node.display = Display::Flex;
-            node.left = Val::Px((hc.x - r) as f32);
-            node.top = Val::Px((hc.y - r) as f32);
-            node.width = Val::Px((r * 2.0) as f32);
-            node.height = Val::Px((r * 2.0) as f32);
-            *border = BorderColor::all(xray_ring_col);
+            set!(node.display = Display::Flex);
+            set!(node.left = Val::Px((hc.x - r) as f32));
+            set!(node.top = Val::Px((hc.y - r) as f32));
+            set!(node.width = Val::Px((r * 2.0) as f32));
+            set!(node.height = Val::Px((r * 2.0) as f32));
+            border.set_if_neq(BorderColor::all(xray_ring_col));
         } else {
-            node.display = Display::None;
+            set!(node.display = Display::None);
         }
     }
     for (dot, mut node, mut bg) in &mut xray_q.p1() {
@@ -4345,12 +4358,12 @@ pub(crate) fn sync_overlay_xray(
             let frac = (dot.0 as f64 + 1.0) / (OVERLAY_LINE_SEGMENTS as f64 + 1.0);
             let x = origin_p.x + (hc.x - origin_p.x) * frac;
             let y = origin_p.y + (hc.y - origin_p.y) * frac;
-            node.display = Display::Flex;
-            node.left = Val::Px((x - 1.5) as f32);
-            node.top = Val::Px((y - 1.5) as f32);
-            bg.0 = xray_line_col;
+            set!(node.display = Display::Flex);
+            set!(node.left = Val::Px((x - 1.5) as f32));
+            set!(node.top = Val::Px((y - 1.5) as f32));
+            set!(bg.0 = xray_line_col);
         } else {
-            node.display = Display::None;
+            set!(node.display = Display::None);
         }
     }
 }
