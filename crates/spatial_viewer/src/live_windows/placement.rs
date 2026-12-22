@@ -400,7 +400,7 @@ fn format_session_status(info: Option<&EmbeddedSessionInfo>) -> String {
                 info.wayland_display
             ),
         },
-        None => "Viewer session (unprivileged — launch apps directly inside the viewer)".to_owned(),
+        None => "Viewer session: apps you launch here open inside the viewer.".to_owned(),
     }
 }
 
