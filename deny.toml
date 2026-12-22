@@ -1,5 +1,5 @@
 # cargo-deny configuration. CI runs `cargo deny --locked check advisories bans`
-# (see .github/workflows/ci.yml) on every push and pull request.
+# (see .github/workflows/advisories.yml) on every push and pull request, and daily.
 
 [graph]
 # Also scan dependencies that only optional features pull in.
