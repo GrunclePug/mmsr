@@ -766,6 +766,11 @@ def main() -> int:
     viewer_root = Path(__file__).resolve().parent.parent
     env_dir = os.environ.get("SPATIAL_VIEWER_SDK_DIR")
     sdk_root = args.sdk_dir.resolve() if args.sdk_dir else Path(env_dir).resolve() if env_dir else viewer_root / ".sdks"
+    if sdk_root.is_symlink():
+        # A worktree borrows the main checkout's SDKs through this link. Installing
+        # through it would replace the ones the main checkout builds and runs with.
+        log(f"Replacing the link to {sdk_root.readlink()} with this checkout's own SDKs")
+        sdk_root.unlink()
     sdk_root.mkdir(parents=True, exist_ok=True)
     log(f"SDK root: {sdk_root}")
 

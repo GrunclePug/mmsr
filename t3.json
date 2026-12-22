@@ -2,6 +2,13 @@
   "$schema": "https://t3.codes/schema/t3.json",
   "scripts": [
     {
+      "name": "Link SDKs",
+      "command": "python3 scripts/link_worktree_sdks.py || true",
+      "icon": "configure",
+      "runOnWorktreeCreate": true,
+      "async": false
+    },
+    {
       "name": "Viewer: Host (Recast)",
       "command": "cd -- \"${T3CODE_PROJECT_ROOT:-$PWD}\" && python3 scripts/launch_viewer.py host --recast --follow main --poll-remote origin",
       "icon": "play",
