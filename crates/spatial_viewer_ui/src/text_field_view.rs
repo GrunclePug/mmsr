@@ -1224,6 +1224,7 @@ mod tests {
     use bevy::input::mouse::MouseButtonInput;
     use bevy::input::{ButtonState, InputPlugin};
     use bevy::text::TextPlugin;
+    use bevy::time::TimeUpdateStrategy;
     use bevy::ui::{UiPlugin, UiSystems};
     use bevy::window::WindowResolution;
 
@@ -1267,6 +1268,9 @@ mod tests {
             TextPlugin,
             UiPlugin,
         ))
+        // Clicks are told apart by the time between them, which a busy machine
+        // stretches, so only the tests move the clock.
+        .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::ZERO))
         .init_asset::<Shader>()
         .init_asset::<Image>()
         .init_asset::<TextureAtlasLayout>()
