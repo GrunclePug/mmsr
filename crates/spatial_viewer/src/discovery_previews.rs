@@ -8,6 +8,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime};
@@ -67,6 +68,10 @@ const MAX_CACHED_ORIGINAL_BYTES: usize = 1024 << 20;
 /// octave-to-octave blur compounding. Larger originals build mip 1 from mip 0
 /// and levels 2..N straight from mip 1.
 const DIRECT_MIP0_PIXEL_LIMIT: u64 = 4_194_304;
+/// Most threads that help the decoding threads build mip levels at any time.
+const MAX_MIP_HELPERS: usize = 8;
+/// Smallest source image (512x512) worth starting helper threads for.
+const MIN_SHARED_MIP_SOURCE_BYTES: usize = 512 * 512 * 4;
 
 /// Trilinear clamped sampler with 16x anisotropic filtering used by all
 /// Discover previews, popped-out originals, and the 3D Discover UI surface.
@@ -1195,21 +1200,20 @@ fn peak_original_decode_bytes(header: DecodedImageHeader, cap: u32, download_byt
     let mip_level_count = hero_mip_level_count(width, height);
     let direct_from_mip0 =
         u64::from(width).saturating_mul(u64::from(height)) <= DIRECT_MIP0_PIXEL_LIMIT;
-    let mut max_mip_ring = 0u64;
-    let m1w = (width >> 1).max(1);
-    let m1h = (height >> 1).max(1);
-    for mip in 1..mip_level_count {
-        let mw = (width >> mip).max(1);
-        let mh = (height >> mip).max(1);
-        let (sw, sh) = if direct_from_mip0 || mip == 1 {
-            (width, height)
-        } else {
-            (m1w, m1h)
-        };
-        max_mip_ring = max_mip_ring.max(spatial_api::resample::resample_ring_scratch_bytes(
-            sw, sh, mw, mh,
-        ));
-    }
+    let ring = |(sw, sh): (u32, u32), mip: u32| {
+        let (mw, mh) = ((width >> mip).max(1), (height >> mip).max(1));
+        spatial_api::resample::resample_ring_scratch_bytes(sw, sh, mw, mh)
+    };
+    // Levels from one source are built at the same time (`resample_levels`).
+    let mip_rings: u64 = if direct_from_mip0 {
+        (1..mip_level_count)
+            .map(|mip| ring((width, height), mip))
+            .sum()
+    } else {
+        let mip1 = ((width >> 1).max(1), (height >> 1).max(1));
+        let smaller: u64 = (2..mip_level_count).map(|mip| ring(mip1, mip)).sum();
+        smaller.max(ring((width, height), 1))
+    };
 
     let peak_work = if width == source_width && height == source_height {
         // Native path: decoded buffer (`decoded_bytes`, e.g. 8 B/px for RGBA16)
@@ -1218,7 +1222,7 @@ fn peak_original_decode_bytes(header: DecodedImageHeader, cap: u32, download_byt
         // in-place via `split_at_mut`.
         let decode_phase = header.decode_phase_bytes;
         let convert_phase = decoded_bytes.saturating_add(surface_bytes);
-        let mip_phase = surface_bytes.saturating_add(max_mip_ring);
+        let mip_phase = surface_bytes.saturating_add(mip_rings);
         decode_phase.max(convert_phase).max(mip_phase)
     } else {
         // Downscale path: stream directly from decoded rows (`&DynamicImage`)
@@ -1235,7 +1239,7 @@ fn peak_original_decode_bytes(header: DecodedImageHeader, cap: u32, download_byt
             .saturating_add(mip0_bytes)
             .saturating_add(resize_ring);
         let grow_phase = mip0_bytes.saturating_add(surface_bytes);
-        let mip_phase = surface_bytes.saturating_add(max_mip_ring);
+        let mip_phase = surface_bytes.saturating_add(mip_rings);
         decode_phase
             .max(resize_phase)
             .max(grow_phase)
@@ -1682,6 +1686,126 @@ fn downsample_dynamic_image_into(
     );
 }
 
+/// One mip level to build into the packed mip chain.
+struct MipLevel<'a> {
+    width: u32,
+    height: u32,
+    pixels: &'a mut [u8],
+}
+
+/// Fills mip levels 1 and up behind mip 0 in the packed chain `pixels`: each
+/// straight from mip 0, or for a texture over [`DIRECT_MIP0_PIXEL_LIMIT`]
+/// from mip 1.
+fn build_mip_levels(pixels: &mut [u8], width: u32, height: u32, mip_level_count: u32) {
+    let (mip0, mut rest) = pixels.split_at_mut((width as usize) * (height as usize) * 4);
+    let mut levels = Vec::with_capacity(mip_level_count as usize);
+    for mip in 1..mip_level_count {
+        let (width, height) = ((width >> mip).max(1), (height >> mip).max(1));
+        let (pixels, tail) = rest.split_at_mut((width as usize) * (height as usize) * 4);
+        levels.push(MipLevel {
+            width,
+            height,
+            pixels,
+        });
+        rest = tail;
+    }
+    debug_assert!(rest.is_empty());
+    if u64::from(width) * u64::from(height) <= DIRECT_MIP0_PIXEL_LIMIT {
+        resample_levels(mip0, width, height, levels);
+        return;
+    }
+    let mut smaller = levels.into_iter();
+    let Some(mip1) = smaller.next() else {
+        return;
+    };
+    spatial_api::resample::downsample_rgba8_linear_antiring_into(
+        mip0,
+        width,
+        height,
+        mip1.width,
+        mip1.height,
+        mip1.pixels,
+    );
+    resample_levels(mip1.pixels, mip1.width, mip1.height, smaller.collect());
+}
+
+/// Resamples `levels` from one source image on this thread and the helpers
+/// there is room for. No level reads another, so the pixels do not depend on
+/// how the work was shared.
+///
+/// The helpers are threads of their own: on `AsyncComputeTaskPool`, waiting
+/// for them can mean running a queue of unrelated decodes first.
+fn resample_levels(source: &[u8], width: u32, height: u32, levels: Vec<MipLevel>) {
+    let helper_limit = if source.len() < MIN_SHARED_MIP_SOURCE_BYTES {
+        0
+    } else {
+        bevy::tasks::available_parallelism()
+            .saturating_sub(crate::NON_DECODE_THREAD_RESERVE)
+            .min(MAX_MIP_HELPERS)
+    };
+    let waiting = Mutex::new(levels.into_iter());
+    let next = || {
+        let mut waiting = waiting.lock().unwrap_or_else(|e| e.into_inner());
+        (waiting.next(), waiting.len())
+    };
+    let build = |level: MipLevel| {
+        spatial_api::resample::downsample_rgba8_linear_antiring_into(
+            source,
+            width,
+            height,
+            level.width,
+            level.height,
+            level.pixels,
+        );
+    };
+    thread::scope(|scope| {
+        let mut helpers = 0;
+        while let (Some(level), waiting) = next() {
+            // Looks again for every level: another image may have finished
+            // with its helpers.
+            while helpers < waiting {
+                let Some(helper) = MipHelper::take(&MIP_HELPERS, helper_limit) else {
+                    break;
+                };
+                helpers += 1;
+                scope.spawn(move || {
+                    let _helper = helper;
+                    #[cfg(target_os = "linux")]
+                    crate::lower_background_worker_priority();
+                    while let (Some(level), _) = next() {
+                        build(level);
+                    }
+                });
+            }
+            build(level);
+        }
+    });
+}
+
+/// Leave for one thread to help build mip levels, one of the few there are
+/// for all images together.
+struct MipHelper(&'static AtomicUsize);
+
+static MIP_HELPERS: AtomicUsize = AtomicUsize::new(0);
+
+impl MipHelper {
+    /// Counts one more helper in `helpers`, unless it holds `limit` already.
+    fn take(helpers: &'static AtomicUsize, limit: usize) -> Option<Self> {
+        helpers
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |helpers| {
+                (helpers < limit).then_some(helpers + 1)
+            })
+            .ok()
+            .map(|_| Self(helpers))
+    }
+}
+
+impl Drop for MipHelper {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// Decodes a Discover preview or original directly to lossless uncompressed
 /// `Rgba8UnormSrgb` at exact native pixel dimensions (never lossy BC7 block
 /// compression or 4-pixel padding), building its full mipmap pyramid in-place
@@ -1725,49 +1849,7 @@ fn decode_billboard_preview(
         mip0
     };
 
-    let direct_from_mip0 = u64::from(width) * u64::from(height) <= DIRECT_MIP0_PIXEL_LIMIT;
-    let mut offset = mip0_len;
-    let mut mip1_span: Option<(usize, usize, u32, u32)> = None;
-    for mip in 1..mip_level_count {
-        let mw = (width >> mip).max(1);
-        let mh = (height >> mip).max(1);
-        let level_bytes = (mw as usize) * (mh as usize) * 4;
-        let (prev_mips, rest) = pixels.split_at_mut(offset);
-        let dst_slice = &mut rest[..level_bytes];
-        if direct_from_mip0 || mip == 1 {
-            spatial_api::resample::downsample_rgba8_linear_antiring_into(
-                &prev_mips[..mip0_len],
-                width,
-                height,
-                mw,
-                mh,
-                dst_slice,
-            );
-        } else if let Some((start, end, m1w, m1h)) = mip1_span {
-            spatial_api::resample::downsample_rgba8_linear_antiring_into(
-                &prev_mips[start..end],
-                m1w,
-                m1h,
-                mw,
-                mh,
-                dst_slice,
-            );
-        } else {
-            spatial_api::resample::downsample_rgba8_linear_antiring_into(
-                &prev_mips[..mip0_len],
-                width,
-                height,
-                mw,
-                mh,
-                dst_slice,
-            );
-        }
-        if !direct_from_mip0 && mip == 1 {
-            mip1_span = Some((offset, offset + level_bytes, mw, mh));
-        }
-        offset += level_bytes;
-    }
-    debug_assert_eq!(offset, total_bytes);
+    build_mip_levels(&mut pixels, width, height, mip_level_count);
 
     Ok(DecodedBillboardPreview {
         source_width,
@@ -2518,6 +2600,104 @@ mod tests {
         ));
         out.extend_from_slice(&png_chunk(b"IEND", &[]));
         out
+    }
+
+    /// The mip chain as one thread builds it, level after level.
+    fn serial_mip_levels(pixels: &mut [u8], width: u32, height: u32, mip_level_count: u32) {
+        let mip0_len = (width as usize) * (height as usize) * 4;
+        let direct_from_mip0 = u64::from(width) * u64::from(height) <= DIRECT_MIP0_PIXEL_LIMIT;
+        let mut offset = mip0_len;
+        let mut mip1_span: Option<(usize, usize, u32, u32)> = None;
+        for mip in 1..mip_level_count {
+            let mw = (width >> mip).max(1);
+            let mh = (height >> mip).max(1);
+            let level_bytes = (mw as usize) * (mh as usize) * 4;
+            let (prev_mips, rest) = pixels.split_at_mut(offset);
+            let dst_slice = &mut rest[..level_bytes];
+            if direct_from_mip0 || mip == 1 {
+                spatial_api::resample::downsample_rgba8_linear_antiring_into(
+                    &prev_mips[..mip0_len],
+                    width,
+                    height,
+                    mw,
+                    mh,
+                    dst_slice,
+                );
+            } else if let Some((start, end, m1w, m1h)) = mip1_span {
+                spatial_api::resample::downsample_rgba8_linear_antiring_into(
+                    &prev_mips[start..end],
+                    m1w,
+                    m1h,
+                    mw,
+                    mh,
+                    dst_slice,
+                );
+            } else {
+                spatial_api::resample::downsample_rgba8_linear_antiring_into(
+                    &prev_mips[..mip0_len],
+                    width,
+                    height,
+                    mw,
+                    mh,
+                    dst_slice,
+                );
+            }
+            if !direct_from_mip0 && mip == 1 {
+                mip1_span = Some((offset, offset + level_bytes, mw, mh));
+            }
+            offset += level_bytes;
+        }
+        assert_eq!(offset, pixels.len());
+    }
+
+    #[test]
+    fn mip_levels_built_in_parallel_match_a_serial_build_byte_for_byte() {
+        // Odd sides, strips, a single pixel, and one past the size where
+        // levels come from mip 1 instead of mip 0.
+        for (width, height) in [
+            (1, 1),
+            (1, 37),
+            (513, 1),
+            (255, 129),
+            (301, 777),
+            (1024, 1024),
+            (2049, 2051),
+        ] {
+            let levels = hero_mip_level_count(width, height);
+            let mut parallel =
+                vec![0u8; BillboardTextureFormat::Rgba8.surface_bytes(width, height)];
+            let mip0 = (width as usize) * (height as usize) * 4;
+            // Noise in every channel, with clear and opaque stretches.
+            let mut state = 0x9e37_79b9u32 ^ width.rotate_left(16) ^ height;
+            for (i, pixel) in parallel[..mip0].chunks_exact_mut(4).enumerate() {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                pixel.copy_from_slice(&state.to_le_bytes());
+                match i / 50 % 3 {
+                    0 => pixel[3] = 0,
+                    1 => pixel[3] = 255,
+                    _ => {}
+                }
+            }
+            let mut serial = parallel.clone();
+            build_mip_levels(&mut parallel, width, height, levels);
+            serial_mip_levels(&mut serial, width, height, levels);
+            assert!(parallel == serial, "{width}x{height} differs");
+        }
+    }
+
+    #[test]
+    fn mip_helpers_are_limited_and_come_back() {
+        static HELPERS: AtomicUsize = AtomicUsize::new(0);
+        for _ in 0..2 {
+            let helpers: Vec<_> = (0..5)
+                .filter_map(|_| MipHelper::take(&HELPERS, 3))
+                .collect();
+            assert_eq!(helpers.len(), 3);
+            assert_eq!(HELPERS.load(Ordering::Relaxed), 3);
+        }
+        assert_eq!(HELPERS.load(Ordering::Relaxed), 0);
     }
 
     #[test]
