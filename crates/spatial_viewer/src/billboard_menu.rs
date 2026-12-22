@@ -6,8 +6,9 @@
 //! sound and subtitle tracks and their delays, the file's details, and a few
 //! file actions. Everything that changes is a per-file setting in
 //! [`MediaSettings`], so it applies whether or not the video is playing. On
-//! an image it offers the file actions alone. Either can put the billboard
-//! in a new folder. What the host's plugins offer for an item (a download,
+//! an image it offers the file's details and actions. On an item whose file
+//! cannot be shown it starts with why. Any of them can put the billboard in a
+//! new folder. What the host's plugins offer for an item (a download,
 //! its source address, a link to open) comes from the item actions, which
 //! the menu lists after the viewer's own rows. On a folder it offers to
 //! rename, move or delete the folder and whether it shows its tag, and on
@@ -31,10 +32,11 @@ use spatial_viewer_ui::{
 
 use crate::arrangement_history::ArrangementHistory;
 use crate::base_atlas::BasePickContext;
+use crate::broken_files::FileProblem;
 use crate::discover_world::DiscoverCardSurface;
 use crate::folder_labels::FolderHandles;
 use crate::folders::{new_folder_center, Folder, FolderCommand, FolderKey};
-use crate::image_loading::{BillboardPoint, MediaBillboard};
+use crate::image_loading::{BillboardPoint, ImageLoadingState, MediaBillboard};
 use crate::image_morph::ImageMorph;
 use crate::item_actions::{drive_item_actions, ItemActionCommand, ItemActionParams, ItemActions};
 use crate::manual_spacing::cursor_world_ray;
@@ -78,6 +80,10 @@ pub(crate) enum BillboardMenuCommand {
     RevealInFileBrowser,
     OpenInDefaultApp,
     CopyPath,
+    /// Copies why the file cannot be shown.
+    CopyError(String),
+    /// Reads a file that could not be shown again.
+    RetryFile,
     Download,
     RevealDownload,
     CopySourceAddress,
@@ -223,6 +229,7 @@ pub(crate) struct BillboardMenuMedia<'w> {
     morph: Res<'w, ImageMorph>,
     scenery: Option<Res<'w, ScenerySettings>>,
     simulation: Option<Res<'w, Simulation>>,
+    loading: Option<Res<'w, ImageLoadingState>>,
 }
 
 /// Finds the point for a menu target, including finite catalogs without keys.
@@ -405,10 +412,20 @@ fn open_billboard_menu(
         menu.open(cursor, model);
         return;
     };
+    let problem = media
+        .loading
+        .as_deref()
+        .and_then(|loading| loading.broken.problem(item.image_id));
     if item.is_video {
         media
             .probes
             .request(&item.settings_key, Path::new(&*item.path));
+    } else if !item.path.is_empty()
+        && (problem.is_some()
+            || find_point(&scene.projection, item.image_id, item.point_key.as_deref())
+                .is_some_and(|point| point.media_type == "image"))
+    {
+        media.probes.request_image(&item.path);
     }
     if let Some(key) = item.point_key.as_deref() {
         let wake = media.proxy.as_ref().map(|proxy| (***proxy).clone());
@@ -428,6 +445,7 @@ fn open_billboard_menu(
             .as_deref()
             .filter(|_| !media.morph.is_displacing()),
         media.simulation.as_deref(),
+        problem,
     );
     target.0 = Some(MenuTarget::Billboard(item));
     menu.open(cursor, model);
@@ -451,6 +469,7 @@ pub(crate) fn refresh_billboard_menu(
     billboards: Query<&MediaBillboard>,
     base_atlas: Option<Res<crate::base_atlas::BaseBillboardAtlas>>,
     target: Res<BillboardMenuTarget>,
+    loading: Option<Res<ImageLoadingState>>,
     mut menu: ResMut<ContextMenu<BillboardMenuCommand>>,
 ) {
     if !menu.is_open() {
@@ -512,6 +531,9 @@ pub(crate) fn refresh_billboard_menu(
         morph.is_offered(),
         scenery.as_deref().filter(|_| !morph.is_displacing()),
         simulation.as_deref(),
+        loading
+            .as_deref()
+            .and_then(|loading| loading.broken.problem(item.image_id)),
     ));
 }
 
@@ -528,6 +550,7 @@ fn billboard_menu_model(
     offers_morph: bool,
     scenery: Option<&ScenerySettings>,
     simulation: Option<&Simulation>,
+    problem: Option<&FileProblem>,
 ) -> ContextMenuModel<BillboardMenuCommand> {
     let mut model = if item.is_video {
         video_menu_model(
@@ -537,8 +560,14 @@ fn billboard_menu_model(
             &media_settings.video_or_path(&item.settings_key, &item.path),
         )
     } else {
-        image_menu_model(item.image_id, &item.path)
+        let format = problem.and_then(|problem| problem.format.as_deref());
+        image_menu_model(item.image_id, &item.path, probes.image(&item.path), format)
     };
+    if let Some(problem) = problem {
+        model
+            .sections
+            .insert(0, problem_section(problem, &model.title));
+    }
     let point = find_point(projection, item.image_id, item.point_key.as_deref());
     if discovery
         .is_some_and(|panel| panel.can_target(point.is_some_and(|p| p.semantic_target_eligible)))
@@ -625,6 +654,7 @@ pub(crate) fn apply_billboard_menu_commands(
     mut folder_commands: MessageWriter<FolderCommand>,
     mut morph: ResMut<ImageMorph>,
     mut simulation: Option<ResMut<Simulation>>,
+    mut loading: Option<ResMut<ImageLoadingState>>,
     scene: Res<ExplorerScene>,
 ) {
     for command in menu.take_activated() {
@@ -745,6 +775,12 @@ pub(crate) fn apply_billboard_menu_commands(
             BillboardMenuCommand::RevealInFileBrowser => reveal_in_file_browser(path),
             BillboardMenuCommand::OpenInDefaultApp => open_in_default_app(path),
             BillboardMenuCommand::CopyPath => clipboard.copy(path),
+            BillboardMenuCommand::CopyError(error) => clipboard.copy(&error),
+            BillboardMenuCommand::RetryFile => {
+                if let Some(loading) = loading.as_deref_mut() {
+                    loading.broken.retry(*image_id);
+                }
+            }
             BillboardMenuCommand::Scenery(tool) => {
                 if let Some(simulation) = simulation.as_deref_mut() {
                     if scene.image_points.iter().any(|p| {
@@ -824,15 +860,62 @@ fn apply_video_setting(
     true
 }
 
-/// The menu of an image in file `path`.
-fn image_menu_model(image_id: usize, path: &str) -> ContextMenuModel<BillboardMenuCommand> {
+/// Why the file `name` cannot be shown.
+fn problem_section(problem: &FileProblem, name: &str) -> ContextMenuSection<BillboardMenuCommand> {
+    let action = |label: &str, command| ContextMenuItem::Action {
+        label: label.to_owned(),
+        command,
+    };
+    let mut items = vec![ContextMenuItem::Note(problem.explanation.clone())];
+    items.extend(problem.cause.as_ref().map(|cause| ContextMenuItem::Info {
+        label: cause.clone(),
+        value: String::new(),
+    }));
+    items.push(action(
+        "Copy error",
+        BillboardMenuCommand::CopyError(format!("{name}: {}", problem.full_text())),
+    ));
+    items.push(action("Try again", BillboardMenuCommand::RetryFile));
+    ContextMenuSection {
+        heading: Some("Failed".to_owned()),
+        items,
+    }
+}
+
+/// The menu of an image, or a file that cannot be shown, in file `path`.
+/// `format` is what is known of a picture whose header is not.
+fn image_menu_model(
+    image_id: usize,
+    path: &str,
+    probe: Option<&MediaProbe>,
+    format: Option<&str>,
+) -> ContextMenuModel<BillboardMenuCommand> {
+    let unknown = format.unwrap_or("Unknown");
+    let row = |label: &str, value: &str| ContextMenuItem::Info {
+        label: label.to_owned(),
+        value: value.to_owned(),
+    };
+    // Always the same rows, so none moves under the pointer.
+    let mut file_items = match probe {
+        Some(MediaProbe::Pending) => {
+            let reading = "Reading file...";
+            vec![row("Picture", reading), row("Size", reading)]
+        }
+        Some(MediaProbe::Ready(info)) => {
+            let unread = info.video.is_none().then(|| row("Picture", unknown));
+            unread.into_iter().chain(file_details(info)).collect()
+        }
+        Some(MediaProbe::Failed) => vec![row("Picture", unknown), row("Size", "Unknown")],
+        None => Vec::new(),
+    };
+    file_items.extend(file_actions());
     ContextMenuModel {
         title: file_name(path),
         sections: vec![
             folder_section(image_id),
             ContextMenuSection {
                 heading: Some("File".to_owned()),
-                items: file_actions().collect(),
+                items: file_items,
             },
         ],
     }
@@ -1430,6 +1513,7 @@ mod tests {
                 &projection,
                 None,
                 supported,
+                None,
                 None,
                 None,
             );
@@ -2064,7 +2148,119 @@ fn discovery_target_menu_requires_all_three_gates() {
             false,
             None,
             None,
+            None,
         );
         assert_eq!(model.sections.iter().flat_map(|s|&s.items).any(|i|matches!(i,ContextMenuItem::Action{label,command:BillboardMenuCommand::FindSimilar} if label=="Find similar images…")),mask==7);
     }
+}
+
+#[test]
+fn an_image_menu_shows_its_details_as_a_video_menu_does_and_why_it_is_broken() {
+    use crate::ffmpeg_pipe::test_support::TempDirGuard;
+    bevy::tasks::AsyncComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default);
+    let folder = TempDirGuard::new("image_details");
+    let info_rows = |path: &Path, problem: Option<&FileProblem>| {
+        let path: Arc<str> = path.to_string_lossy().into();
+        let mut projection =
+            crate::catalog_load::tests::test_snapshot(&[(1, [0.; 3])], true).projection;
+        projection.points[0].path = path.to_string();
+        let item = MenuItem {
+            image_id: 1,
+            point_key: None,
+            primary_rev: 0,
+            settings_key: path.clone(),
+            path: path.clone(),
+            is_video: false,
+        };
+        let mut probes = MediaProbes::default();
+        let rows = |probes: &MediaProbes| {
+            let model = billboard_menu_model(
+                &item,
+                probes,
+                &MediaSettings::in_memory(),
+                &ItemActions::new(false),
+                &projection,
+                None,
+                false,
+                None,
+                None,
+                problem,
+            );
+            let items = model.sections.into_iter().flat_map(|section| section.items);
+            items
+                .filter_map(|item| match item {
+                    ContextMenuItem::Note(text) => Some((text, "note".to_owned())),
+                    ContextMenuItem::Info { label, value } => Some((label, value)),
+                    ContextMenuItem::Action { label, command } => {
+                        let copied = match command {
+                            BillboardMenuCommand::CopyError(error) => error,
+                            BillboardMenuCommand::RetryFile => String::new(),
+                            _ => return None,
+                        };
+                        Some((label, copied))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        probes.request_image(&path);
+        let reading = rows(&probes);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while matches!(probes.image(&path), Some(MediaProbe::Pending)) {
+            assert!(std::time::Instant::now() < deadline);
+            thread::sleep(std::time::Duration::from_millis(1));
+            probes.receive();
+        }
+        let known = rows(&probes);
+        let labels = |rows: &[(String, String)]| {
+            let labels: Vec<_> = rows.iter().map(|(label, _)| label.clone()).collect();
+            labels
+        };
+        assert_eq!(labels(&reading), labels(&known), "no row moves");
+        known
+    };
+    let row = |label: &str, value: &str| (label.to_owned(), value.to_owned());
+
+    let picture = folder.path().join("picture.webp");
+    // The header decides, not the name.
+    image::RgbImage::new(40, 30)
+        .save_with_format(&picture, image::ImageFormat::Bmp)
+        .unwrap();
+    assert_eq!(
+        info_rows(&picture, None),
+        [row("Picture", "40x30 BMP"), row("Size", "3.6 KB")]
+    );
+
+    let broken = folder.path().join("broken.png");
+    std::fs::write(&broken, b"not a picture").unwrap();
+    let error = crate::media_decode::open_image_dynamic(&broken).unwrap_err();
+    let problem = FileProblem::new(&error, &broken, crate::broken_files::FileRole::Image);
+    let explanation = "The image is damaged or incomplete, so it can't be opened.";
+    let cause = "Invalid PNG signature";
+    assert_eq!(
+        info_rows(&broken, Some(&problem)),
+        [
+            row(explanation, "note"),
+            row(cause, ""),
+            row(
+                "Copy error",
+                &format!("broken.png: {explanation} (Format error decoding Png: {cause}.)")
+            ),
+            row("Try again", ""),
+            row("Picture", "Unknown"),
+            row("Size", "13 B"),
+        ]
+    );
+
+    // The type the explanation names is not unknown below it.
+    let moving = folder.path().join("moving.gif");
+    std::fs::write(&moving, b"GIF89a\x01\0\x01\0\0\0\0;").unwrap();
+    let error = crate::media_decode::open_image_dynamic(&moving).unwrap_err();
+    let problem = FileProblem::new(&error, &moving, crate::broken_files::FileRole::Image);
+    let rows = info_rows(&moving, Some(&problem));
+    assert!(rows[0].0.contains("GIF"));
+    assert_eq!(
+        rows[rows.len() - 2..],
+        [row("Picture", "GIF"), row("Size", "14 B")]
+    );
 }

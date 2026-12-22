@@ -77,6 +77,7 @@ mod base_atlas;
 mod base_tile_loader;
 mod benchmark;
 mod billboard_menu;
+mod broken_files;
 mod catalog_load;
 mod catalog_session;
 mod cli;
@@ -159,6 +160,7 @@ use billboard_menu::{
     billboard_menu_systems, BillboardMenuCommand, BillboardMenuTarget, ClipboardHandle,
     WorldRightClick,
 };
+use broken_files::show_broken_files;
 use catalog_load::{
     apply_control_submit_requests, handle_start_menu_requests, point_cloud_points,
     poll_catalog_load_task, poll_folder_pick_task, reset_catalog_layout, restore_last_catalog,
@@ -1310,6 +1312,7 @@ fn build_app(
                             commit_ready_hero_billboards.run_if(billboards_active),
                             receive_base_tiles.run_if(billboards_active),
                             receive_mid_tiles.run_if(billboards_active),
+                            show_broken_files.run_if(billboards_active),
                             sync_atlas_point_cloud_hiding.run_if(billboards_active),
                             #[cfg(debug_assertions)]
                             tier_classifier::debug_audit_tier_store.run_if(billboards_active),

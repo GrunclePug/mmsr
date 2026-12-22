@@ -53,6 +53,7 @@ use crate::{
         BaseBillboardMaterial,
     },
     base_tile_loader::BaseTileLoader,
+    broken_files::{BrokenFiles, FileProblem, FileRole, LoadError},
     decode_budget::DecodeBudget,
     folders::{BillboardGrowth, BillboardHover},
     load_sampling::load_utility_at,
@@ -1074,6 +1075,8 @@ pub struct ImageLoadingState {
     /// bounds in place until the surface is replaced.
     preserved_surface_sizes: HashSet<usize>,
     failed: HashMap<usize, BillboardVisual>,
+    /// The files that cannot be shown, whose items are drawn as cards.
+    pub(crate) broken: BrokenFiles,
     completed: CompletedWork<ImageLoadResult>,
     decode_workers: Arc<AtomicUsize>,
     /// Active post-Hero Mid piggyback tails still running on worker threads
@@ -1190,7 +1193,7 @@ struct ImageLoadResult {
     /// Set once the tally has been folded into the run total, so a result
     /// revisited across frames is counted exactly once.
     encode_tally_counted: bool,
-    result: Result<DecodedBillboardImage, String>,
+    result: Result<DecodedBillboardImage, LoadError>,
     /// Set when the worker stopped early because the load was cancelled. The
     /// receiving system drops such results without recording a failure: the
     /// image did not fail to decode, it simply stopped being wanted.
@@ -1412,6 +1415,7 @@ impl ImageLoadingState {
             loaded: HashMap::new(),
             preserved_surface_sizes: HashSet::new(),
             failed: HashMap::new(),
+            broken: BrokenFiles::default(),
             completed: CompletedWork::default(),
             decode_workers: Arc::default(),
             piggyback_tail_active: Arc::default(),
@@ -1818,6 +1822,29 @@ impl ImageLoadingState {
                 .loaded
                 .get(&image_id)
                 .is_some_and(|record| record.visual != record.point.visual())
+    }
+
+    /// Has the picture of `point` loaded, on no entity.
+    #[cfg(test)]
+    pub(crate) fn insert_loaded_for_test(&mut self, point: BillboardPoint) {
+        let record = LoadedBillboardRecord {
+            visual: point.visual(),
+            resident_bytes: 0,
+            entity: Entity::PLACEHOLDER,
+            texture_side: 0,
+            texture_limit: 0,
+            surface_assets: BillboardSurfaceAssets::default(),
+            point,
+        };
+        self.loaded.insert(record.point.image_id, record);
+    }
+
+    /// Whether the loaded picture is of the item as it is now, not of a file
+    /// that changed since.
+    pub(crate) fn shows_newest(&self, image_id: usize) -> bool {
+        self.loaded
+            .get(&image_id)
+            .is_some_and(|record| record.visual == record.point.visual())
     }
 
     /// Syncs a resident [`MediaBillboard`]'s metadata from `point`, preserving
@@ -3910,7 +3937,7 @@ pub(crate) fn publish_image_loading_stats(
     let mid_vram = base_atlas_ref.map_or(0, BaseBillboardAtlas::mid_allocated_vram_bytes);
     let mut next = *stats;
     next.loaded = state.loaded.len();
-    next.failed = state.failed.len();
+    next.failed = state.failed.len() + state.broken.len();
     next.in_flight = state.in_flight.len();
     next.pending = state.pending.len();
     next.schedulable_pending = state.last_schedulable_hero.unwrap_or(state.pending.len());
@@ -4552,7 +4579,15 @@ pub fn receive_image_loads(
                     state.failed.insert(point.image_id, point.visual());
                 }
                 base_ctx.tiers.set_hero_failed(point.image_id, true);
-                eprintln!("Failed to load image {}: {error}", point.image_id);
+                match error {
+                    LoadError::File(problem) => {
+                        let visual_hash = point_visual_hash(&point);
+                        state.broken.note(point.image_id, visual_hash, problem);
+                    }
+                    LoadError::Stopped(reason) => {
+                        eprintln!("Failed to load image {}: {reason}", point.image_id);
+                    }
+                }
             }
         }
     }
@@ -4591,7 +4626,7 @@ fn report_image_loading_progress(state: &mut ImageLoadingState) {
             println!(
                 "Loaded {} image textures ({} failed, {} in flight, {} pending, {} queued, {:.1}/{:.1} GiB VRAM)",
                 state.loaded.len(),
-                state.failed.len(),
+                state.failed.len() + state.broken.len(),
                 state.in_flight.len(),
                 state.pending.len(),
                 state.completed.len() + state.pending_ready.len(),
@@ -5531,12 +5566,17 @@ impl HeroWorkerGuard {
 impl Drop for HeroWorkerGuard {
     fn drop(&mut self) {
         if let Some((completed, point, texture_limit, cancel)) = self.fallback.take() {
+            let error = if std::thread::panicking() {
+                LoadError::File(FileProblem::decoder_crash(FileRole::of(&point)))
+            } else {
+                LoadError::Stopped("decode worker dropped")
+            };
             completed.push(ImageLoadResult {
                 point,
                 texture_limit,
                 encode_tally: SurfaceEncodeTally::default(),
                 encode_tally_counted: false,
-                result: Err("decode worker panicked".to_owned()),
+                result: Err(error),
                 cancel,
                 uploaded_surface: None,
                 used_fallback: false,
@@ -5718,18 +5758,28 @@ fn decode_and_encode_billboard(
     want_mid_source: bool,
     cancel: &CancelToken,
 ) -> (
-    Result<DecodedBillboardImage, String>,
+    Result<DecodedBillboardImage, LoadError>,
     bool,
     Option<EncodedBaseTile>,
     Option<MidPiggybackSource>,
 ) {
     if cancel.is_cancelled() {
-        return (Err("Decode cancelled".to_owned()), false, None, None);
+        return (
+            Err(LoadError::Stopped("Decode cancelled")),
+            false,
+            None,
+            None,
+        );
     }
     if let Some(face) = &point.tile {
         let decoded = crate::kind_tile::render_tile(face);
         if cancel.is_cancelled() {
-            return (Err("Decode cancelled".to_owned()), false, None, None);
+            return (
+                Err(LoadError::Stopped("Decode cancelled")),
+                false,
+                None,
+                None,
+            );
         }
         let base_tile = piggyback_base_bc1
             .and_then(|bc1| encode_base_tile_from_decoded(&decoded, point.source_size, bc1));
@@ -5740,14 +5790,33 @@ fn decode_and_encode_billboard(
             None,
         );
     }
+    let broken = |error: &anyhow::Error, path: &Path| {
+        if cancel.is_cancelled() {
+            LoadError::Stopped("Decode cancelled")
+        } else {
+            LoadError::File(FileProblem::new(error, path, FileRole::of(point)))
+        }
+    };
     if let Some(still_seconds) = video_still_seconds {
         let frame = match decode_video_still(Path::new(&*point.path), still_seconds, texture_limit)
         {
             Ok(frame) => frame,
-            Err(error) => return (Err(error.to_string()), false, None, None),
+            Err(error) => {
+                return (
+                    Err(broken(&error, Path::new(&*point.path))),
+                    false,
+                    None,
+                    None,
+                )
+            }
         };
         if cancel.is_cancelled() {
-            return (Err("Decode cancelled".to_owned()), false, None, None);
+            return (
+                Err(LoadError::Stopped("Decode cancelled")),
+                false,
+                None,
+                None,
+            );
         }
         let base_tile = piggyback_base_bc1
             .and_then(|bc1| encode_base_tile_from_decoded(&frame, point.source_size, bc1));
@@ -5772,13 +5841,23 @@ fn decode_and_encode_billboard(
     }
 
     let Some(face_path) = point.display_face_path.as_deref() else {
-        return (Err("missing display face".to_owned()), false, None, None);
+        return (
+            Err(LoadError::Stopped("missing display face")),
+            false,
+            None,
+            None,
+        );
     };
     let path = Path::new(face_path);
     match open_image_dynamic(path) {
         Ok(source) => {
             if cancel.is_cancelled() {
-                return (Err("Decode cancelled".to_owned()), false, None, None);
+                return (
+                    Err(LoadError::Stopped("Decode cancelled")),
+                    false,
+                    None,
+                    None,
+                );
             }
             let video_source_size = (point.is_video && point.status == PointStatus::Ready)
                 .then(|| UVec2::new(source.width(), source.height()));
@@ -5799,11 +5878,16 @@ fn decode_and_encode_billboard(
                         Some(MidPiggybackSource::Still(fallback_src)),
                     ),
                     Ok((encoded, base_tile, None, None)) => (encoded, base_tile, None),
-                    Err(error) => return (Err(error.to_string()), false, None, None),
+                    Err(error) => return (Err(broken(&error, path)), false, None, None),
                 };
             encoded.video_source_size = video_source_size;
             if cancel.is_cancelled() {
-                return (Err("Decode cancelled".to_owned()), false, None, None);
+                return (
+                    Err(LoadError::Stopped("Decode cancelled")),
+                    false,
+                    None,
+                    None,
+                );
             }
             if let (Some(tile), Some(cache)) = (base_tile.as_ref(), tile_cache) {
                 if tile.bc1 {
@@ -5814,7 +5898,12 @@ fn decode_and_encode_billboard(
             }
             (Ok(encoded), false, base_tile, mid_source)
         }
-        Err(_) if cancel.is_cancelled() => (Err("Decode cancelled".to_owned()), false, None, None),
+        Err(_) if cancel.is_cancelled() => (
+            Err(LoadError::Stopped("Decode cancelled")),
+            false,
+            None,
+            None,
+        ),
         Err(error) if point.status == PointStatus::Generating => {
             eprintln!(
                 "Live preview for image {} unavailable ({error:#}); falling back to status card",
@@ -5828,7 +5917,7 @@ fn decode_and_encode_billboard(
                 None,
             )
         }
-        Err(error) => (Err(error.to_string()), false, None, None),
+        Err(error) => (Err(broken(&error, path)), false, None, None),
     }
 }
 
@@ -6888,7 +6977,7 @@ impl ImageLoadingState {
             resident_bytes,
         } = completion;
         let result = if cancel.is_cancelled() {
-            Err("Decode cancelled".to_owned())
+            Err(LoadError::Stopped("Decode cancelled"))
         } else {
             Ok(DecodedBillboardImage {
                 video_source_size: None,
@@ -8406,7 +8495,7 @@ mod tests {
             cancel: cancel.clone(),
             encode_tally: SurfaceEncodeTally::default(),
             encode_tally_counted: false,
-            result: Err("Cancelled".to_owned()),
+            result: Err(LoadError::Stopped("Cancelled")),
             uploaded_surface: Some(UploadedBillboardSurface {
                 layout: BillboardSurfaceLayout {
                     x: 0,
@@ -12520,7 +12609,9 @@ mod tests {
                                                 texture_limit,
                                                 encode_tally: SurfaceEncodeTally::default(),
                                                 encode_tally_counted: false,
-                                                result: Err("simulated decode err".to_owned()),
+                                                result: Err(LoadError::Stopped(
+                                                    "simulated decode err",
+                                                )),
                                                 cancel,
                                                 uploaded_surface: None,
                                                 used_fallback: false,
@@ -14044,6 +14135,22 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_video_still_given_up_part_way_is_not_the_files_fault() {
+        let folder = crate::ffmpeg_pipe::test_support::TempDirGuard::new("hero_given_up");
+        let cancel = CancelToken::new();
+        let _ffmpeg = crate::media_decode::ffmpeg_cancelled_part_way(folder.path(), &cancel);
+        let path: Arc<str> = folder.path().join("clip.mp4").to_string_lossy().into();
+        std::fs::write(&*path, b"a video").unwrap();
+        let mut point = test_point(1, Vec3::ZERO);
+        (point.path, point.display_face_path) = (path.clone(), Some(path));
+        let format = BillboardTextureFormat::Bc7;
+        let (result, ..) =
+            decode_and_encode_billboard(&point, 64, Some(0.0), format, None, None, false, &cancel);
+        assert!(matches!(result, Err(LoadError::Stopped(_))));
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn hanging_video_still_worker_completes_and_marks_billboard_failed() {
         use crate::ffmpeg_pipe::test_support::{
             assert_single_pid_reaped, write_hanging_stand_in, TempDirGuard,
@@ -14108,7 +14215,10 @@ mod tests {
             .pop_front()
             .expect("completed queue must hold failed video still");
         let err_message = match &completion.result {
-            Err(message) => message.clone(),
+            Err(error) => {
+                assert!(matches!(error, LoadError::File(_)), "the file is to blame");
+                error.to_string()
+            }
             Ok(_) => panic!("hanging video still must not succeed"),
         };
         assert!(

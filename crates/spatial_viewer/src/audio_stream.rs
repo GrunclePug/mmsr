@@ -280,6 +280,13 @@ impl AudioPlaybackState {
         self.entries.remove(&image_id);
     }
 
+    /// Whether the video has a sound that plays, or may once it is tried.
+    pub fn may_sound(&self, image_id: usize) -> bool {
+        self.entries
+            .get(&image_id)
+            .is_some_and(|entry| entry.has_sound)
+    }
+
     /// Where the sound of a playing video says its clock should be. Read
     /// before [`Self::sync`] catches up with this frame's clock changes, so
     /// a clock whose seek generation moved on is reported as prerolling: the

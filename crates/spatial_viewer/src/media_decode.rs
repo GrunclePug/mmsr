@@ -83,6 +83,35 @@ impl Drop for VideoStillFfmpegGuard {
     }
 }
 
+/// Stands in for an ffmpeg that fails once `cancel` was given up part way.
+#[cfg(all(test, unix))]
+pub(crate) fn ffmpeg_cancelled_part_way(
+    folder: &Path,
+    cancel: &crate::background_work::CancelToken,
+) -> VideoStillFfmpegGuard {
+    let (script, started, go) = (
+        folder.join("ffmpeg.sh"),
+        folder.join("started"),
+        folder.join("go"),
+    );
+    let run = format!(
+        "#!/bin/sh\n: > '{}'\nwhile [ ! -e '{}' ]; do sleep 0.01; done\nexit 1\n",
+        started.display(),
+        go.display()
+    );
+    crate::ffmpeg_pipe::test_support::write_script(&script, &run);
+    let cancel = cancel.clone();
+    std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !started.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        cancel.cancel();
+        std::fs::write(go, b"").unwrap();
+    });
+    VideoStillFfmpegGuard::new(script, Duration::from_secs(20))
+}
+
 #[derive(Debug, Clone)]
 pub struct DecodedImage {
     pub side: u32,
@@ -802,7 +831,7 @@ const fn unix_open_flags() -> i32 {
 }
 
 #[cfg(unix)]
-fn open_regular_image_file(path: &Path) -> Result<(File, std::fs::Metadata)> {
+pub(crate) fn open_regular_image_file(path: &Path) -> Result<(File, std::fs::Metadata)> {
     use std::os::unix::fs::OpenOptionsExt;
 
     let file = OpenOptions::new()
@@ -880,7 +909,7 @@ fn is_windows_device_path(path: &Path) -> bool {
 }
 
 #[cfg(windows)]
-fn open_regular_image_file(path: &Path) -> Result<(File, std::fs::Metadata)> {
+pub(crate) fn open_regular_image_file(path: &Path) -> Result<(File, std::fs::Metadata)> {
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
@@ -914,7 +943,7 @@ fn open_regular_image_file(path: &Path) -> Result<(File, std::fs::Metadata)> {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn open_regular_image_file(path: &Path) -> Result<(File, std::fs::Metadata)> {
+pub(crate) fn open_regular_image_file(path: &Path) -> Result<(File, std::fs::Metadata)> {
     let pre_meta = std::fs::symlink_metadata(path)
         .with_context(|| format!("failed to inspect image {}", path.display()))?;
     if pre_meta.file_type().is_symlink() || !pre_meta.is_file() {

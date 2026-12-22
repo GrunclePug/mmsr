@@ -31,6 +31,7 @@ use crate::{
         point_visual_hash, BaseAtlasChunkEntity, BaseAtlasRenderBridge, BaseBillboardAtlas,
         BASE_ATLAS_MAX_UPLOADS_PER_FRAME,
     },
+    broken_files::{FileProblem, FileRole},
     image_loading::{
         BillboardPoint, FrameUploadBudget, HeroSurfaceReadinessBridge, ImageLoadingState,
     },
@@ -64,11 +65,36 @@ impl Drop for ActiveFlagGuard {
     }
 }
 
-struct WorkerCountGuard(Arc<AtomicUsize>);
+/// Hands in a decode's result however the decode ends, so none is in flight
+/// for good: without a tile until it has one, and as a crash of the decoder's
+/// after a panic.
+struct BaseWorkerGuard {
+    workers: Arc<AtomicUsize>,
+    completed: CompletedWork<BaseTileWorkResult>,
+    role: FileRole,
+    result: Option<BaseTileWorkResult>,
+}
 
-impl Drop for WorkerCountGuard {
+impl BaseWorkerGuard {
+    fn finish(mut self, tile: Result<EncodedBaseTile, Option<Box<FileProblem>>>) {
+        if let Some(result) = self.result.as_mut() {
+            match tile {
+                Ok(tile) => result.tile = Some(tile),
+                Err(problem) => result.problem = problem,
+            }
+        }
+    }
+}
+
+impl Drop for BaseWorkerGuard {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Release);
+        if let Some(mut result) = self.result.take() {
+            if std::thread::panicking() {
+                result.problem = Some(Box::new(FileProblem::decoder_crash(self.role)));
+            }
+            self.completed.push(result);
+        }
+        self.workers.fetch_sub(1, Ordering::Release);
     }
 }
 
@@ -77,6 +103,7 @@ struct BasePendingMeta {
     image_id: usize,
     visual_hash: u64,
     face_path: Option<Arc<str>>,
+    role: FileRole,
     media_rev: u64,
     video_still_seconds: Option<f32>,
     source_size: Option<UVec2>,
@@ -89,6 +116,8 @@ struct BaseTileWorkResult {
     visual_hash: u64,
     from_disk_cache: bool,
     tile: Option<EncodedBaseTile>,
+    /// Why there is no tile, when the file is to blame.
+    problem: Option<Box<FileProblem>>,
     cancel: CancelToken,
 }
 
@@ -113,6 +142,8 @@ pub struct BaseTileLoader {
     /// Deduplication and failure state are owned exclusively by
     /// [`BillboardTierStore`] (`ST_STAGED_BASE`, `ST_BASE_FAILED`).
     staged_tiles: VecDeque<StagedBaseTile>,
+    /// The files that failed: image id, visual hash and why.
+    problems: Vec<(usize, u64, FileProblem)>,
     /// True once `reset_for_points` / `requeue_missing` seeded eligible points.
     seeded_for_atlas: bool,
     hydration_cancel: Option<CancelToken>,
@@ -150,6 +181,7 @@ impl BaseTileLoader {
             in_flight: HashMap::new(),
             completed: CompletedWork::default(),
             staged_tiles: VecDeque::new(),
+            problems: Vec::new(),
             seeded_for_atlas: false,
             hydration_cancel: None,
             hydration_active: Arc::new(AtomicBool::new(false)),
@@ -185,6 +217,10 @@ impl BaseTileLoader {
 
     pub(crate) fn has_pending_upload_work(&self) -> bool {
         !self.staged_tiles.is_empty() || !self.completed.is_empty()
+    }
+
+    pub(crate) fn take_problems(&mut self) -> Vec<(usize, u64, FileProblem)> {
+        std::mem::take(&mut self.problems)
     }
 
     pub fn last_upload_bytes(&self) -> usize {
@@ -279,6 +315,7 @@ impl BaseTileLoader {
             visual_hash,
             from_disk_cache: false,
             tile: None,
+            problem: None,
             cancel: CancelToken::new(),
         });
     }
@@ -306,6 +343,7 @@ impl BaseTileLoader {
             visual_hash,
             from_disk_cache: false,
             tile,
+            problem: None,
             cancel,
         });
         true
@@ -326,6 +364,7 @@ impl BaseTileLoader {
             visual_hash,
             from_disk_cache: true,
             tile,
+            problem: None,
             cancel: CancelToken::new(),
         });
     }
@@ -417,6 +456,7 @@ impl BaseTileLoader {
         }
         self.in_flight.clear();
         self.completed = CompletedWork::default();
+        self.problems.clear();
         self.clear_staged(tiers);
         self.pending_meta.clear();
         self.seeded_for_atlas = false;
@@ -637,6 +677,24 @@ impl BaseTileLoader {
         tiers.set_cached_base(image_id, false);
     }
 
+    fn worker_guard(&self, meta: &BasePendingMeta, cancel: CancelToken) -> BaseWorkerGuard {
+        self.workers_active.fetch_add(1, Ordering::Relaxed);
+        BaseWorkerGuard {
+            workers: Arc::clone(&self.workers_active),
+            completed: self.completed.clone(),
+            role: meta.role,
+            result: Some(BaseTileWorkResult {
+                generation: self.generation,
+                image_id: meta.image_id,
+                visual_hash: meta.visual_hash,
+                from_disk_cache: false,
+                tile: None,
+                problem: None,
+                cancel,
+            }),
+        }
+    }
+
     /// Dispatches one classifier-selected Base tile decode onto the shared
     /// background worker pool. Returns `true` if a worker was spawned.
     pub(crate) fn dispatch_image_id(
@@ -656,21 +714,10 @@ impl BaseTileLoader {
         self.in_flight.insert(image_id, (cancel.clone(), meta));
         tiers.set_base_in_flight(image_id, true);
         let cache = self.cache.clone();
-        let completed = self.completed.clone();
-        let workers = Arc::clone(&self.workers_active);
-        let generation = self.generation;
-        workers.fetch_add(1, Ordering::Relaxed);
+        let guard = self.worker_guard(&worker_meta, cancel.clone());
         spawn_background(move || {
-            let _worker_guard = WorkerCountGuard(workers);
             let tile = decode_single_base_tile(&worker_meta, use_bc1, &cache, &cancel);
-            completed.push(BaseTileWorkResult {
-                generation,
-                image_id: worker_meta.image_id,
-                visual_hash: worker_meta.visual_hash,
-                from_disk_cache: false,
-                tile,
-                cancel,
-            });
+            guard.finish(tile);
         });
         true
     }
@@ -685,6 +732,7 @@ impl BaseTileLoader {
             image_id: point.image_id,
             visual_hash,
             face_path: point.display_face_path.clone(),
+            role: FileRole::of(point),
             media_rev: point.media_rev,
             video_still_seconds: still_secs,
             source_size: point.source_size,
@@ -725,6 +773,7 @@ impl BaseTileLoader {
                         visual_hash: hit.visual_hash,
                         from_disk_cache: true,
                         tile: Some(hit.tile),
+                        problem: None,
                         cancel: cancel.clone(),
                     });
                 },
@@ -738,6 +787,7 @@ impl BaseTileLoader {
                         visual_hash,
                         from_disk_cache: true,
                         tile: None,
+                        problem: None,
                         cancel: cancel.clone(),
                     });
                 },
@@ -779,43 +829,46 @@ fn decode_single_base_tile(
     use_bc1: bool,
     cache: &TileDiskCache,
     cancel: &CancelToken,
-) -> Option<EncodedBaseTile> {
+) -> Result<EncodedBaseTile, Option<Box<FileProblem>>> {
     if cancel.is_cancelled() {
-        return None;
+        return Err(None);
     }
     if let Some(face) = &meta.tile_face {
         let decoded = crate::kind_tile::render_tile(face);
-        return encode_base_tile_from_decoded(&decoded, meta.source_size, use_bc1);
+        return encode_base_tile_from_decoded(&decoded, meta.source_size, use_bc1).ok_or(None);
     }
-    let face_path = meta.face_path.as_deref()?;
+    let face_path = meta.face_path.as_deref().ok_or(None)?;
     let path = Path::new(face_path);
     let key = tile_cache_key_with_rev(face_path, meta.media_rev, meta.video_still_seconds);
     let stamp = TileStamp::from_path(path, meta.media_rev);
 
     if use_bc1 {
         if let Some(hit) = cache.get(key, stamp) {
-            return Some(hit);
+            return Ok(hit);
         }
     }
     if cancel.is_cancelled() {
-        return None;
+        return Err(None);
     }
 
+    let broken = |error: anyhow::Error| {
+        (!cancel.is_cancelled()).then(|| Box::new(FileProblem::new(&error, path, meta.role)))
+    };
     let tile = if let Some(still_seconds) = meta.video_still_seconds {
-        let frame = decode_video_still(path, still_seconds, BASE_TILE_SIDE).ok()?;
-        encode_base_tile_from_decoded(&frame, meta.source_size, use_bc1)?
+        let frame = decode_video_still(path, still_seconds, BASE_TILE_SIDE).map_err(broken)?;
+        encode_base_tile_from_decoded(&frame, meta.source_size, use_bc1).ok_or(None)?
     } else {
-        let source = open_image_dynamic(path).ok()?;
+        let source = open_image_dynamic(path).map_err(broken)?;
         if cancel.is_cancelled() {
-            return None;
+            return Err(None);
         }
-        encode_base_tile_from_dynamic(&source, use_bc1)?
+        encode_base_tile_from_dynamic(&source, use_bc1).ok_or(None)?
     };
 
     if use_bc1 && !cancel.is_cancelled() {
         cache.put(key, stamp, &tile);
     }
-    Some(tile)
+    Ok(tile)
 }
 
 #[derive(SystemParam)]
@@ -909,6 +962,11 @@ pub(crate) fn receive_base_tiles(
                     && !scene_ctx.tiers.is_staged_base(result.image_id)
                 {
                     scene_ctx.tiers.set_base_failed(result.image_id, true);
+                    if let Some(problem) = result.problem {
+                        loader
+                            .problems
+                            .push((result.image_id, result.visual_hash, *problem));
+                    }
                     scene_ctx.tiers.set_cached_base(result.image_id, false);
                 }
             }
@@ -1249,6 +1307,7 @@ mod tests {
             visual_hash: old_hash,
             from_disk_cache: true,
             tile: Some(test_encoded_tile()),
+            problem: None,
             cancel: CancelToken::new(),
         });
 
@@ -1368,6 +1427,7 @@ mod tests {
             visual_hash: 0,
             from_disk_cache: false,
             tile: None,
+            problem: None,
             cancel: CancelToken::new(),
         });
         assert!(loader.workers_idle());
@@ -1429,6 +1489,7 @@ mod tests {
             visual_hash: hash1,
             from_disk_cache: false,
             tile: Some(mismatched),
+            problem: None,
             cancel: CancelToken::new(),
         });
 
@@ -1618,6 +1679,68 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_tile_given_up_part_way_is_not_the_files_fault() {
+        let folder = crate::ffmpeg_pipe::test_support::TempDirGuard::new("tile_given_up");
+        let cancel = CancelToken::new();
+        let _ffmpeg = crate::media_decode::ffmpeg_cancelled_part_way(folder.path(), &cancel);
+        let path = folder.path().join("clip.mp4");
+        std::fs::write(&path, b"a video").unwrap();
+        let meta = BasePendingMeta {
+            image_id: 1,
+            visual_hash: 1,
+            face_path: Some(path.to_string_lossy().into()),
+            role: FileRole::Video,
+            media_rev: 0,
+            video_still_seconds: Some(0.0),
+            source_size: None,
+            tile_face: None,
+        };
+        let cache = TileDiskCache::in_memory_disabled();
+        let tile = decode_single_base_tile(&meta, false, &cache, &cancel);
+        assert!(matches!(tile, Err(None)));
+    }
+
+    #[test]
+    fn a_decode_that_panics_still_hands_in_a_result() {
+        let loader = BaseTileLoader::in_memory(2);
+        let meta = BasePendingMeta {
+            image_id: 1,
+            visual_hash: 7,
+            face_path: None,
+            role: FileRole::Image,
+            media_rev: 0,
+            video_still_seconds: None,
+            source_size: None,
+            tile_face: None,
+        };
+        let guard = loader.worker_guard(&meta, CancelToken::new());
+        assert!(!loader.workers_idle());
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = guard;
+            panic!("simulated decoder panic");
+        }));
+        assert!(unwound.is_err());
+        let results = loader.completed.drain();
+        assert!(loader.workers_idle());
+        let [result] = &results[..] else {
+            panic!("one result, not {}", results.len());
+        };
+        assert_eq!((result.image_id, result.visual_hash), (1, 7));
+        let crash = FileProblem::decoder_crash(FileRole::Image);
+        assert!(result.tile.is_none() && result.problem.as_deref() == Some(&crash));
+    }
+
+    #[test]
+    fn a_problem_does_not_reach_the_next_catalog() {
+        let mut loader = BaseTileLoader::in_memory(2);
+        let problem = FileProblem::decoder_crash(FileRole::Image);
+        loader.problems.push((1, 0, problem));
+        loader.cancel_all(&mut BillboardTierStore::default());
+        assert!(loader.take_problems().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn decode_single_base_tile_times_out_and_cleans_up_hanging_video() {
         use crate::ffmpeg_pipe::test_support::{
             assert_single_pid_reaped, run_with_watchdog, write_hanging_stand_in, TempDirGuard,
@@ -1637,6 +1760,7 @@ mod tests {
             image_id: 1,
             visual_hash: 1,
             face_path: Some(video_path.to_string_lossy().into()),
+            role: FileRole::Video,
             media_rev: 0,
             video_still_seconds: Some(1.0),
             source_size: Some(UVec2::new(128, 128)),
@@ -1653,7 +1777,7 @@ mod tests {
                 decode_single_base_tile(&meta, false, &cache, &cancel)
             },
         );
-        assert!(tile.is_none());
+        assert!(matches!(tile, Err(Some(_))), "the file is to blame");
         assert!(started.elapsed() < Duration::from_secs(4));
         assert_single_pid_reaped(&pid_file, "base tile loader");
     }

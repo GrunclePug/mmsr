@@ -2,7 +2,8 @@
 //! tracks, length and size — read once per file with ffprobe, off the main
 //! thread. Playback needs it before anything decodes (the frame rate times
 //! every frame, and the default tracks pick what plays), and the context
-//! menu lists its tracks and file details.
+//! menu lists its tracks and file details. An image's details, which only the
+//! menu wants, come from its header.
 //!
 //! For a streamed video, the probe first asks the server where it plays from,
 //! then probes that
@@ -11,6 +12,7 @@
 
 use std::{
     collections::HashMap,
+    io::BufReader,
     path::{Path, PathBuf},
     process::Command,
     sync::Arc,
@@ -18,12 +20,14 @@ use std::{
 
 use anyhow::{bail, Context, Result};
 use bevy::prelude::*;
+use image::{ImageFormat, ImageReader};
 use serde::Deserialize;
 
 use spatial_api::SpatialApiClient;
 
 use crate::background_work::{spawn_background, CompletedWork};
-use crate::media_decode::{MediaLocation, VideoStart};
+use crate::broken_files::image_format_name;
+use crate::media_decode::{open_regular_image_file, MediaLocation, VideoStart};
 use crate::stream_relay::StreamRelay;
 
 /// Subtitle codecs libass can draw from their text. Image-based subtitles
@@ -171,7 +175,8 @@ impl MediaProbe {
 }
 
 /// Probes by file, each run once per session: a file's streams do not
-/// change while the viewer runs.
+/// change while the viewer runs. One that failed runs again when the file is
+/// next asked about, as the disk may be back.
 #[derive(Resource, Default)]
 pub struct MediaProbes {
     probes: HashMap<Arc<str>, MediaProbe>,
@@ -183,6 +188,9 @@ pub struct MediaProbes {
     client: Option<SpatialApiClient>,
     /// Started with the first streamed video.
     relay: Option<StreamRelay>,
+    /// The image last asked about, by path.
+    image: Option<(Arc<str>, MediaProbe)>,
+    completed_images: CompletedWork<(Arc<str>, Result<MediaInfo, String>)>,
 }
 
 struct ProbeResult {
@@ -221,7 +229,10 @@ impl MediaProbes {
     }
 
     pub fn request(&mut self, key: &Arc<str>, path: &Path) {
-        if self.probes.contains_key(key) {
+        if matches!(
+            self.probes.get(key),
+            Some(MediaProbe::Pending | MediaProbe::Ready(_))
+        ) {
             return;
         }
         let media = self.media.get(key).cloned();
@@ -253,6 +264,28 @@ impl MediaProbes {
         });
     }
 
+    /// Reads the details of the image file at `path`, afresh each time: it may
+    /// have been edited since. What was known stands until they arrive.
+    pub fn request_image(&mut self, path: &Arc<str>) {
+        if self.image(path).is_none() {
+            self.image = Some((path.clone(), MediaProbe::Pending));
+        }
+        let completed = self.completed_images.clone();
+        let path = path.clone();
+        spawn_background(move || {
+            let info = probe_image(Path::new(&*path)).map_err(|error| format!("{error:#}"));
+            completed.push((path, info));
+        });
+    }
+
+    /// The details of the image file at `path`, if it was the last asked about.
+    pub fn image(&self, path: &str) -> Option<&MediaProbe> {
+        self.image
+            .as_ref()
+            .filter(|(probed, _)| **probed == *path)
+            .map(|(_, probe)| probe)
+    }
+
     pub fn get(&self, key: &str) -> Option<&MediaProbe> {
         self.probes.get(key)
     }
@@ -276,6 +309,13 @@ impl MediaProbes {
                 }
             };
             self.probes.insert(completion.key, probe);
+        }
+        for (path, info) in self.completed_images.drain() {
+            if self.image(&path).is_some() {
+                let probe =
+                    info.map_or(MediaProbe::Failed, |info| MediaProbe::Ready(Arc::new(info)));
+                self.image = Some((path, probe));
+            }
         }
     }
 }
@@ -407,6 +447,37 @@ fn is_opaque_format(name: &str) -> bool {
     starts_with(&[
         "yuv", "nv", "p0", "p2", "p4", "y21", "gray", "gbrp", "rgb", "bgr", "uyvy", "yuyv",
     ]) && !starts_with(&["yuva", "rgba", "bgra"])
+}
+
+/// Reads an image's size on disk and, from its header alone, its dimensions
+/// and format. A header the viewer cannot read leaves the picture out.
+fn probe_image(path: &Path) -> Result<MediaInfo> {
+    let (file, metadata) = open_regular_image_file(path)?;
+    let mut reader = ImageReader::new(BufReader::new(file)).with_guessed_format()?;
+    if let (None, Ok(format)) = (reader.format(), ImageFormat::from_path(path)) {
+        reader.set_format(format);
+    }
+    let video = reader.format().and_then(|format| {
+        let (width, height) = reader.into_dimensions().ok()?;
+        Some(VideoStreamInfo {
+            stream_index: 0,
+            codec: image_format_name(format),
+            width,
+            height,
+            frame_rate: None,
+            // Only playback asks.
+            opaque: false,
+        })
+    });
+    Ok(MediaInfo {
+        video,
+        audio_tracks: Vec::new(),
+        subtitle_tracks: Vec::new(),
+        duration_seconds: None,
+        size_bytes: Some(metadata.len()),
+        start_seconds: 0.0,
+        playback: None,
+    })
 }
 
 fn media_info_from_report(report: ProbeReport) -> MediaInfo {
@@ -619,12 +690,17 @@ mod revision_tests {
 
         probes.completed.push(ProbeResult {
             key: key.clone(),
-            path,
+            path: path.clone(),
             media: probes.media.get(&key).cloned(),
             result: Err("current failure".into()),
         });
         probes.receive();
         assert!(matches!(probes.get(&key), Some(MediaProbe::Failed)));
+
+        // The disk it is on may be back when it is next asked about.
+        bevy::tasks::AsyncComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default);
+        probes.request(&key, &path);
+        assert!(matches!(probes.get(&key), Some(MediaProbe::Pending)));
     }
 
     #[test]

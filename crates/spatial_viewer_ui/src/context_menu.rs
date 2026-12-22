@@ -87,6 +87,8 @@ pub enum ContextMenuItem<C> {
     },
     /// A read-only fact.
     Info { label: String, value: String },
+    /// A sentence that matters as much as the rows to press.
+    Note(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -802,6 +804,11 @@ fn spawn_item<C: Clone + PartialEq + Send + Sync + 'static>(
                     spawn_step_button(steps, "+", increase, STEP_BUTTON_WIDTH);
                 });
             });
+        }
+        ContextMenuItem::Note(text) => {
+            panel
+                .spawn(row(None))
+                .with_children(|row| spawn_label(row, text, TEXT_INK));
         }
         ContextMenuItem::Info { label, value } => {
             panel.spawn(row(None)).with_children(|row| {

@@ -46,6 +46,7 @@ use crate::base_atlas::{
     BaseAtlasChunkEntity, BaseAtlasRenderBridge, BaseBillboardAtlas, BaseBillboardMaterial,
 };
 use crate::base_tile_loader::BaseTileLoader;
+use crate::broken_files::BrokenFiles;
 use crate::file_dialog::{pick_folder_dialog, FolderPickOutcome};
 use crate::folders::{
     lay_out_points, BillboardGrowth, BillboardMotion, FolderLayoutInput, FolderScene,
@@ -665,6 +666,7 @@ impl SceneReloadQueries<'_, '_> {
             let drawn = &mut scene.image_points[slot];
             let previous = drawn.clone();
             drawn.update_projection_metadata(point);
+            loading.broken.mark(drawn);
             let atlas_pipeline_ready = assets
                 .hero_readiness
                 .as_deref()
@@ -1641,7 +1643,7 @@ pub(crate) fn apply_projection_to_scene(
         projection,
         folders,
         bounds,
-        image_points,
+        mut image_points,
         nearest_gap,
         navigation_targets: prepared_targets,
         point_index,
@@ -1672,10 +1674,15 @@ pub(crate) fn apply_projection_to_scene(
     let retired = if reset_billboards {
         None
     } else {
-        loading_state.update_points(image_points.clone())
+        let broken = &mut loading_state.broken;
+        broken.retain(|id| metadata_slots.point(&projection, id).is_some());
+        let mut drawn = image_points.clone();
+        broken.mark_all(&mut drawn);
+        loading_state.update_points(drawn)
     };
     let reset_billboards = retired.is_none();
     if reset_billboards {
+        loading_state.broken = BrokenFiles::default();
         for (entity, billboard, ..) in scene_queries.billboard_motion.iter() {
             billboard.remove_assets(&mut assets.images, &mut assets.materials);
             commands.entity(entity).despawn();
@@ -1689,6 +1696,7 @@ pub(crate) fn apply_projection_to_scene(
             billboard_controls.max_texture_side,
         );
     } else if let Some(retired) = retired {
+        loading_state.broken.mark_all(&mut image_points);
         drop_in_background(pending_index);
         for billboard in retired {
             // Back into the folder that now hides it, from the size it is

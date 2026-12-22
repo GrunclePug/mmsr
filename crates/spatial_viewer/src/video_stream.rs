@@ -242,6 +242,14 @@ impl VideoPlaybackState {
         )
     }
 
+    /// Whether the video's stream failed without a frame, so that none will
+    /// come until it is activated anew.
+    pub fn has_failed(&self, image_id: usize) -> bool {
+        self.active
+            .get(&image_id)
+            .is_some_and(|active| active.broken)
+    }
+
     /// Whether the video shows the frame for `time_seconds`: what a clock
     /// starting there waits for, so its picture and sound begin together.
     /// A video with nothing decoding for it, or one that cannot decode, has

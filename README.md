@@ -305,8 +305,10 @@ pause camera look.
 | `Esc` | Leave a text field, clear the selection, open the pause menu or step back through menus |
 | `H` | Hide or show panels, the axis gizmo and video controls |
 
-Right-click a billboard to open the file, copy its path or add it to a new
-folder. The video menu also offers looping, speed, tracks, delays and
+Right-click a billboard to see its dimensions, format and size, open the
+file, copy its path or add it to a new folder. A file that can't be opened has
+a **FAILED** card with the reason. Its menu has the full error, **Copy error**
+and **Try again**. The video menu also offers looping, speed, tracks, delays and
 **Save frame as PNG**. Right-click empty space to create a folder there,
 undo or redo.
 

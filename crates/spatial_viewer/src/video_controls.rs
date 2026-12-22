@@ -885,7 +885,8 @@ pub(crate) fn video_strip_wanted(
 }
 
 /// Stops the videos whose billboards unloaded, recording where they were
-/// left first.
+/// left first, and those with neither a picture nor a sound to play, which
+/// playing them again then gives another try.
 pub(crate) fn clear_stale_video_controls(
     mut controls_state: ResMut<VideoControlsState>,
     mut video_playback: ResMut<VideoPlaybackState>,
@@ -909,6 +910,7 @@ pub(crate) fn clear_stale_video_controls(
                 existing
                     .get(id)
                     .is_none_or(|billboard| !clock.matches(billboard))
+                    || (video_playback.has_failed(**id) && !audio_playback.may_sound(**id))
             })
             .map(|(&id, _)| id)
             .chain(
@@ -1840,6 +1842,56 @@ mod tests {
             .resource::<VideoControlsState>()
             .clock(VIDEO)
             .is_none());
+    }
+
+    #[test]
+    fn a_video_with_nothing_to_play_stops_and_can_be_tried_again() {
+        use std::time::{Duration, Instant};
+
+        bevy::tasks::AsyncComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default);
+        let folder = crate::ffmpeg_pipe::test_support::TempDirGuard::new("nothing_to_play");
+        let path = folder.path().join("clip.mp4");
+        std::fs::write(&path, b"not a video").unwrap();
+        let (mut app, billboard) = app_playing(path, true, 4.0);
+        app.insert_resource(AudioPlaybackState::without_output())
+            .insert_resource(PlaybackSettings {
+                remember_position: false,
+            })
+            .add_systems(
+                Update,
+                clear_stale_video_controls.after(apply_video_playback_frame),
+            );
+        for _ in 0..2 {
+            let (path, key) = {
+                let billboard = app.world().get::<MediaBillboard>(billboard).unwrap();
+                (billboard.path.clone(), billboard.settings_key.clone())
+            };
+            app.world_mut()
+                .resource_mut::<VideoPlaybackState>()
+                .activate(VIDEO, &*path, 128);
+            let mut controls = app.world_mut().resource_mut::<VideoControlsState>();
+            controls.start_clock(VIDEO, &key, Some(4.0), 0.0);
+            controls.set_playing(VIDEO, true);
+            let started = |app: &App| {
+                let controls = app.world().resource::<VideoControlsState>();
+                controls.clock(VIDEO).is_some()
+            };
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while started(&app) {
+                assert!(Instant::now() < deadline, "still said to play");
+                app.update();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            for _ in 0..5 {
+                app.update();
+            }
+            assert!(!started(&app));
+            let playback = app.world().resource::<VideoPlaybackState>();
+            assert_eq!(playback.stream_count(), 0);
+            assert!(!playback.has_failed(VIDEO), "the next try starts anew");
+            let billboard = app.world().get::<MediaBillboard>(billboard).unwrap();
+            assert!(billboard.surface_assets.texture_handle.is_none());
+        }
     }
 
     fn free_run(state: &mut VideoControlsState, settings: &MediaSettings, seconds: f32) {
