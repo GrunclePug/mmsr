@@ -58,9 +58,11 @@ const MARKER_MATCHES: usize = 8;
 /// How long a projection waits for media-index to read its text before it
 /// asks the host to come back. Loading a model can take far longer than the
 /// host gives a projection.
-const TEXT_WAIT: Duration = Duration::from_secs(3);
+pub(crate) const TEXT_WAIT: Duration = Duration::from_secs(3);
 /// How soon the host asks again for a projection that waits for media-index.
 const TEXT_RETRY_MS: u64 = 500;
+/// The same while there is no media-index, for which nothing waits.
+const TEXT_START_RETRY_MS: u64 = 1_000;
 const CACHED_BASES: usize = 8;
 const CACHED_FRAMES: usize = 4;
 const KNN_WEIGHT_EPS: f64 = 0.25;
@@ -790,8 +792,8 @@ fn project(
     let checked_waiting = |progress: &Progress| {
         cancel.check()?;
         query_token.check()?;
-        let mut result = text_failure(&provisional, waiting_for_text(progress));
-        result.retry_after_ms = Some(TEXT_RETRY_MS);
+        let mut result = text_failure(&provisional, progress.to_string());
+        result.retry_after_ms = Some(text_retry_ms(progress));
         Ok(result)
     };
     let mut text_error = None;
@@ -811,8 +813,8 @@ fn project(
             Ok(Waited::Ready(scores)) => scores,
             // The files that the last scores missed take their own cosines.
             Ok(Waited::Older(scores, progress)) => {
-                text_error = Some(waiting_for_text(&progress));
-                retry_after = Some(TEXT_RETRY_MS);
+                text_error = Some(progress.to_string());
+                retry_after = Some(text_retry_ms(&progress));
                 scores
             }
             Ok(Waited::Pending(progress)) => return checked_waiting(&progress),
@@ -891,8 +893,8 @@ fn project(
             Ok(Waited::Pending(progress)) => {
                 cancel.check()?;
                 query_token.check()?;
-                text_error = Some(waiting_for_text(&progress));
-                retry_after = Some(TEXT_RETRY_MS);
+                text_error = Some(progress.to_string());
+                retry_after = Some(text_retry_ms(&progress));
             }
             Err(error) if needs_text => return checked_failure(error),
             Err(error) => {
@@ -1073,11 +1075,29 @@ fn project(
             .map(|(_, rev)| *rev)
             .max()
             .unwrap_or_default();
-        match runtime
-            .daemon
-            .search(ctx, &scope, &search_query, &paths, revision, native_mode)
-        {
-            Ok(native) => {
+        match runtime.daemon.search(
+            ctx,
+            &scope,
+            &search_query,
+            paths,
+            revision,
+            native_mode,
+            text_until,
+        ) {
+            // Placement is all about the scores, so the scene holds still
+            // until they come.
+            Ok(Waited::Pending(progress)) if place => return checked_waiting(&progress),
+            // The other modes rank by the cosine scores meanwhile.
+            Ok(Waited::Pending(progress)) => {
+                scope.check()?;
+                result.retry_after_ms = Some(text_retry_ms(&progress));
+                result.stats.push(StatLine {
+                    label: "Native search".into(),
+                    value: progress.to_string(),
+                });
+                None
+            }
+            Ok(Waited::Ready(native) | Waited::Older(native, _)) => {
                 if let Some(warning) = &native.warning {
                     result.stats.push(StatLine {
                         label: "Native search".into(),
@@ -1838,11 +1858,14 @@ fn text_failure(controls: &Controls, error: String) -> LayoutProjectResult {
     failure(controls, "Text embeddings", error)
 }
 
-fn waiting_for_text(progress: &Progress) -> String {
-    let seconds = progress.elapsed.as_secs();
-    match &progress.retrying {
-        Some(error) => format!("Waiting for media-index ({seconds} s): {error}"),
-        None => format!("Waiting for media-index ({seconds} s)"),
+/// When the host asks again for a layout that waits for media-index. It asks
+/// at most 240 times, which must outlast the text jobs: only then does the
+/// layout end with the error that says what to do.
+fn text_retry_ms(progress: &Progress) -> u64 {
+    if progress.is_absent {
+        TEXT_START_RETRY_MS
+    } else {
+        TEXT_RETRY_MS
     }
 }
 
@@ -3007,7 +3030,8 @@ fn resolve_missing_prompts(
             cancel,
             superseded: None,
         };
-        match runtime.daemon.text(ctx, &scope, &missing_prompts, "") {
+        let wait = crate::client::TEXT_LONG_WAIT;
+        match runtime.daemon.text(ctx, &scope, &missing_prompts, wait) {
             Ok(vectors) => {
                 let resolved: Vec<(String, Arc<Vector>)> = missing_prompts
                     .into_iter()
@@ -3038,7 +3062,8 @@ fn resolve_missing_prompts(
             }
             Err(_) => {
                 cancel.check()?;
-                // Leave missing axis constraints unset gracefully when daemon is unavailable.
+                // Leave missing axis constraints unset gracefully when the daemon
+                // is unavailable or still loading its model.
             }
         }
     }

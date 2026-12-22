@@ -250,16 +250,36 @@ fn answer(
             }
             ephemeral(request)
         }
-        "score_texts" if request["texts"] == json!(["scored"]) => ndjson(json!({
+        "score_texts"
+            if request["texts"][0]
+                .as_str()
+                .is_some_and(|text| text.ends_with("scored")) =>
+        {
+            ndjson(json!({
             "layout_space_id": "visual", "dim": DIM, "scoring_mode": "cosine",
             "scores": paths.iter().map(|path| (path.clone(), [0.5])).collect::<BTreeMap<_, _>>()
-        })),
+            }))
+        }
         "embed_text" if request["instruction"] == "Turn" => {
             let turned = json!([[0.0, 1.0, 0.0, 0.0]]);
             reply(json!({"layout_space_id": "visual", "dim": DIM, "vectors": turned}))
         }
         "embed_text" if request["texts"] == json!(["held pole"]) => {
             let until = Instant::now() + 2 * WAIT;
+            while is_busy.load(Ordering::Relaxed) && Instant::now() < until {
+                thread::sleep(Duration::from_millis(5));
+            }
+            text(request)
+        }
+        // The daemon loads its model before it reads these.
+        "embed_text"
+            if request["texts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|text| text.as_str().unwrap().starts_with("cold")) =>
+        {
+            let until = Instant::now() + Duration::from_secs(60);
             while is_busy.load(Ordering::Relaxed) && Instant::now() < until {
                 thread::sleep(Duration::from_millis(5));
             }
@@ -3558,4 +3578,156 @@ fn target_fit_cancels_while_worker_score_is_in_flight() {
         Ok(()),
         "fit cancel must complete promptly even while scoring holds the session mutex"
     );
+}
+
+impl Fixture {
+    /// Sends a request that makes the daemon load its model, and checks that
+    /// one that needs the query lock is answered while it loads. Returns the
+    /// request's id and its answer, if that came before the model did.
+    fn during_a_model_load(&mut self, method: &str, params: Value) -> (u64, Option<RpcResponse>) {
+        self.is_busy.store(true, Ordering::Relaxed);
+        let before = self.daemon.calls("embed_text").len();
+        let id = self.id();
+        self.session.send_request(id, method, params);
+        let until = Instant::now() + Duration::from_secs(20);
+        while self.daemon.calls("embed_text").len() == before {
+            assert!(Instant::now() < until, "{method} asked for no text");
+            thread::sleep(Duration::from_millis(5));
+        }
+        let probe = self.id();
+        self.session.send_request(
+            probe,
+            ENRICH_BATCH,
+            json!({
+                "enricher_id": "embeddings", "session": 77, "request_id": probe, "items": [],
+                "control_values": {"query": "unread"}, "cache_only": true
+            }),
+        );
+        let mut early = None;
+        loop {
+            match self.session.next() {
+                RpcMessage::Response(reply) if reply.id == RpcId::Number(probe) => {
+                    assert_eq!(reply.error, None);
+                    return (id, early);
+                }
+                RpcMessage::Response(reply) => {
+                    assert_eq!(reply.id, RpcId::Number(id));
+                    early = Some(reply);
+                }
+                RpcMessage::Notification(_) => {}
+                other => panic!("unexpected message {other:?}"),
+            }
+        }
+    }
+
+    /// The answer to a request of [`Self::during_a_model_load`], for which
+    /// the model has now loaded.
+    fn loaded<T: DeserializeOwned>(&mut self, (id, early): (u64, Option<RpcResponse>)) -> T {
+        self.is_busy.store(false, Ordering::Relaxed);
+        let reply = early.unwrap_or_else(|| self.session.response(id));
+        assert_eq!(reply.error, None);
+        serde_json::from_value(reply.result.unwrap()).unwrap()
+    }
+}
+
+#[test]
+fn an_enrichment_holds_no_query_lock_while_the_model_loads() {
+    let mut f = Fixture::start(&ALL);
+    f.session.host.set_read_timeout(Some(5 * WAIT)).unwrap();
+    let seed = item(
+        1,
+        Path::new(&f.paths[0]),
+        true,
+        RepresentationRole::Primary,
+        "image/png",
+    );
+    let mut request_id = 1000;
+    let mut search = || {
+        request_id += 1;
+        json!({
+            "enricher_id": "embeddings", "request_id": request_id, "items": [seed],
+            "control_values": {"query": "cold search"}
+        })
+    };
+    let waiting = f.during_a_model_load(ENRICH_BATCH, search());
+    let mut batch: EnrichBatchResult = f.loaded(waiting);
+    // The host asks again for an item that waits.
+    while batch.results[0].background_pending {
+        assert_eq!(
+            batch.results[0].state,
+            Some(EnricherItemState::Pending),
+            "{batch:?}"
+        );
+        let id = f.id();
+        f.session.send_request(id, ENRICH_BATCH, search());
+        batch = f.session.result(id);
+    }
+    assert!(batch.results[0].scores.contains_key("similarity"));
+    f.session.finish();
+}
+
+/// An axis that the daemon scored, whose prompt has no vector yet.
+fn scored_axis(prompt: &str) -> Value {
+    json!({"mode": "text_axes", "text_axis_x_pos": prompt})
+}
+
+#[test]
+fn an_unprojection_holds_no_query_lock_while_the_model_loads() {
+    let mut f = Fixture::start(&ALL);
+    f.session.host.set_read_timeout(Some(5 * WAIT)).unwrap();
+    let frame = f.project(ITEMS, scored_axis("cold scored"), false);
+    let waiting = f.during_a_model_load(
+        LAYOUT_UNPROJECT,
+        json!({
+            "layout_id": "embeddings", "frame_id": frame.frame_id, "coord_revision": 1,
+            "position_cube": [0.0, 0.0, 0.0], "k": 4, "include_embedding": true
+        }),
+    );
+    f.loaded::<LayoutUnprojectResult>(waiting);
+    f.session.finish();
+}
+
+#[test]
+fn a_target_holds_no_query_lock_while_the_model_loads() {
+    let mut f = Fixture::start(&ALL);
+    f.session.host.set_read_timeout(Some(5 * WAIT)).unwrap();
+    let frame = f.project(ITEMS, scored_axis("cold scored"), false);
+    let waiting = f.during_a_model_load(
+        TARGET_OPEN,
+        json!(TargetOpenParams {
+            target_id: "cold".into(),
+            frame_id: frame.frame_id,
+            item_id: 1,
+            ..Default::default()
+        }),
+    );
+    let mut target: TargetSessionInfo = f.loaded(waiting);
+
+    // New poles come from a fit that the viewer polls, first with a new basis
+    // and then on the one it left.
+    for (pole, title) in [
+        ("cold north", " → cold north"),
+        ("cold east", " → cold east"),
+    ] {
+        let mut axes = target.axes.clone();
+        axes.sampler = "PCA".into();
+        axes.y_pos = pole.into();
+        let update = json!(TargetUpdateAxes {
+            target_id: "cold".into(),
+            frame_revision: target.frame_revision,
+            axes,
+            ..Default::default()
+        });
+        let waiting = f.during_a_model_load(TARGET_UPDATE_AXES, update);
+        let updated: TargetSessionInfo = f.loaded(waiting);
+        let revision = target.frame_revision + 1;
+        target = if updated.fit.is_some() {
+            f.poll_fit(&updated).unwrap()
+        } else {
+            updated
+        };
+        assert_eq!(target.frame_revision, revision);
+        assert_eq!(target.axes.titles[1], title);
+    }
+    f.session.finish();
 }

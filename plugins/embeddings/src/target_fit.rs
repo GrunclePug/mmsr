@@ -424,12 +424,15 @@ impl TargetSession {
         }
     }
 
+    /// Fits a basis for `axes` in the background, unless `base` is one, and
+    /// reads the vectors of their poles.
     pub(super) fn start_fit(
         &mut self,
         handle: &Arc<TargetHandle>,
         runtime: &Runtime,
         ctx: &PluginContext,
         axes: TargetAxes,
+        base: Option<Arc<ContinuousFrame>>,
     ) -> Result<()> {
         static NEXT_FIT: AtomicU64 = AtomicU64::new(1);
         let progress = FitProgress {
@@ -463,24 +466,27 @@ impl TargetSession {
             .name("target-fit".into())
             .spawn(move || {
                 let key = base_key(&axes);
-                let result = if key.0 == Sampler::Pca.label() {
-                    snapshot.pca_base(&key, &seed, &local)
-                } else {
-                    snapshot.manifold_fit(&daemon, &cancel, &key, supports_2d)
+                let result = match base {
+                    Some(base) => Ok(base),
+                    None if key.0 == Sampler::Pca.label() => {
+                        snapshot.pca_base(&key, &seed, &local).map(Arc::new)
+                    }
+                    None => snapshot
+                        .manifold_fit(&daemon, &cancel, &key, supports_2d)
+                        .map(Arc::new),
                 }
                 .map(|base| {
                     let frame = Self::resolve(&base, axes, &owned, &seed, &local, |prompts| {
-                        daemon.text(
+                        daemon.text_in_background(
                             &ctx,
                             &Scope {
                                 cancel: &cancel,
                                 superseded: None,
                             },
                             prompts,
-                            "",
                         )
                     });
-                    (Arc::new(base), frame)
+                    (base, frame)
                 });
                 if let Some(handle) = handle.upgrade() {
                     let mut session = handle.session.lock().unwrap();

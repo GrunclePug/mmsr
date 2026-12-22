@@ -1,6 +1,6 @@
 //! Modal frames are immutable. Only compact descriptions leave this process.
 use super::*;
-use crate::client::{Capabilities, Row, Scope};
+use crate::client::{Capabilities, Row, Scope, TextPending, TEXT_LONG_WAIT};
 use crate::manifold::TARGET_COHORT_LIMIT;
 use crate::panel::Sampler;
 use anyhow::{ensure, Context};
@@ -912,7 +912,7 @@ impl SemanticTargetHandler for Embeddings {
             cancel,
             superseded: None,
         };
-        let text = |prompts: &[String]| runtime.daemon.text(ctx, &scope, prompts, "");
+        let text = |prompts: &[String]| runtime.daemon.text(ctx, &scope, prompts, TEXT_LONG_WAIT);
         let path = snapshot::path(ctx.data_dir(), &p.target_id);
         let replay = p.replay.is_some();
         let mut target = if let Some(recipe) = p.replay {
@@ -1045,14 +1045,14 @@ impl SemanticTargetHandler for Embeddings {
         session.reuse_catalog(&lock_cancellable(&runtime.layout, || cancel.check())?.manifolds)?;
         let key = fit::base_key(&p.axes);
         let Some(base) = session.ready_base(&key)? else {
-            session.start_fit(&handle, &runtime, ctx, p.axes)?;
+            session.start_fit(&handle, &runtime, ctx, p.axes, None)?;
             let info = session.info(p.target_id);
             handle.update_cached_info(&info);
             return Ok(info);
         };
-        let frame = TargetSession::resolve(
+        let resolved = TargetSession::resolve(
             &base,
-            p.axes,
+            p.axes.clone(),
             &session.owned,
             &session.seed,
             &session.local,
@@ -1064,10 +1064,20 @@ impl SemanticTargetHandler for Embeddings {
                         superseded: None,
                     },
                     prompts,
-                    "",
+                    TEXT_WAIT,
                 )
             },
-        )?;
+        );
+        let frame = match resolved {
+            // The viewer polls a fit, so it also gets poles that take long.
+            Err(error) if error.is::<TextPending>() => {
+                session.start_fit(&handle, &runtime, ctx, p.axes, Some(base))?;
+                let info = session.info(p.target_id);
+                handle.update_cached_info(&info);
+                return Ok(info);
+            }
+            resolved => resolved?,
+        };
         let sessions = runtime.targets.0.lock().unwrap();
         ensure!(
             sessions

@@ -237,6 +237,20 @@ pub(crate) struct Progress {
     pub elapsed: Duration,
     /// The error of its last attempt, which it is retrying.
     pub retrying: Option<String>,
+    /// There is no daemon to do the work yet.
+    pub is_absent: bool,
+}
+
+impl std::fmt::Display for Progress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let seconds = self.elapsed.as_secs();
+        match &self.retrying {
+            // The error already says that it waits for media-index.
+            Some(error) if self.is_absent => write!(f, "{error} ({seconds} s)"),
+            Some(error) => write!(f, "Waiting for media-index ({seconds} s): {error}"),
+            None => write!(f, "Waiting for media-index ({seconds} s)"),
+        }
+    }
 }
 
 #[cfg(unix)]

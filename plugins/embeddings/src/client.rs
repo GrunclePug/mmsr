@@ -21,12 +21,12 @@ use spatial_plugin_protocol::{
 use spatial_sdk::{CancelToken, PluginContext, ResourceAcquireError, ResourceLeaseGuard};
 
 use crate::spaces::{SpaceMix, StoredSpace};
-use crate::store::{lock_cancellable, SearchPath, Space, Vector, Waited};
+use crate::store::{lock_cancellable, Progress, SearchPath, Space, Vector, Waited};
 use crate::Config;
 
 #[path = "text_jobs.rs"]
 mod text_jobs;
-use text_jobs::{JobOutcome, TextJob, TextJobs};
+use text_jobs::{JobError, JobOutcome, TextJob, TextJobs};
 
 const MAX_REQUEST: usize = 16 * 1024 * 1024;
 const MAX_HEADER: usize = 256 * 1024 * 1024;
@@ -40,9 +40,9 @@ const CONTROL_RPC_TIMEOUT: Duration = Duration::from_secs(3);
 const PAUSE_QUIET_TIMEOUT: Duration = Duration::from_secs(5);
 const WATCHDOG_IDLE_TIMEOUT: Duration = Duration::from_secs(6);
 const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
-const TEXT_TIMEOUT: Duration = Duration::from_secs(30);
-/// How long a projection's text job may take, model load included.
-const TEXT_JOB_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// How long a request waits for text when it has no way to be asked again,
+/// which leaves it time to answer within the host's 25 s.
+pub(crate) const TEXT_LONG_WAIT: Duration = Duration::from_secs(20);
 const TEXT_JOB_FIRST_RETRY: Duration = Duration::from_millis(250);
 const TEXT_JOB_LAST_RETRY: Duration = Duration::from_secs(5);
 const TEXT_CACHE_CAPACITY: usize = 32;
@@ -1156,11 +1156,15 @@ struct StoredVectors {
 }
 
 impl QueryConnection {
+    fn forget_text(&mut self) {
+        self.cache.clear();
+        self.native.clear();
+        self.text_scores.clear();
+    }
+
     fn refresh(&mut self, connection: &mut Connection) {
         if std::mem::take(&mut connection.fresh) {
-            self.cache.clear();
-            self.native.retain(|cache| cache.expires.is_some());
-            self.text_scores.clear();
+            self.forget_text();
             self.stored.clear();
         }
         self.answered_by = connection.identity.socket;
@@ -1201,12 +1205,18 @@ impl NativeMode {
     }
 }
 
-struct NativeSearchCache {
+#[derive(Clone, PartialEq, Eq)]
+struct NativeSearchKey {
     text: String,
     mode: NativeMode,
     paths: Vec<SearchPath>,
     revision: u64,
-    result: std::result::Result<Arc<NativeSearch>, String>,
+}
+
+struct NativeSearchCache {
+    key: NativeSearchKey,
+    result: Arc<NativeSearch>,
+    /// When to ask again for what a partial result lacks.
     expires: Option<Instant>,
 }
 
@@ -1316,15 +1326,32 @@ struct Startup {
 }
 
 #[derive(Debug)]
-pub(crate) struct Unavailable(String);
+pub(crate) struct Unavailable {
+    message: String,
+    /// Nothing listens at the socket, but a daemon that starts there will.
+    may_start: bool,
+}
 
 impl std::fmt::Display for Unavailable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 
 impl std::error::Error for Unavailable {}
+
+/// media-index is not ready to read text. The work goes on, and asking again
+/// collects the answer.
+#[derive(Debug)]
+pub(crate) struct TextPending(Progress);
+
+impl std::fmt::Display for TextPending {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}. Try again in a moment.", self.0)
+    }
+}
+
+impl std::error::Error for TextPending {}
 
 #[derive(Debug)]
 pub(crate) struct GpuBlocked(String);
@@ -1928,61 +1955,36 @@ impl Daemon {
             .cloned())
     }
 
+    /// Reads the vectors of `texts` for a caller that shows no progress. It
+    /// waits for `wait` at most, and then fails with [`TextPending`].
     pub fn text(
-        &self,
+        self: &Arc<Self>,
         ctx: &PluginContext,
         scope: &Scope<'_>,
         texts: &[String],
-        instruction: &str,
+        wait: Duration,
     ) -> Result<Vec<Arc<Vector>>> {
-        let key = |text: &String| (instruction.to_owned(), text.clone());
-        let mut query = lock_cancellable(&self.query, || scope.check())?;
-        let mut connection = match self.connection(&mut query.connection, scope) {
-            Ok(connection) => connection,
-            Err(error) => {
-                scope.check()?;
-                return texts
-                    .iter()
-                    .map(|text| query.cache.get(&key(text)).cloned())
-                    .collect::<Option<Vec<_>>>()
-                    .ok_or(error);
+        match self.layout_text(ctx, scope, texts, "", Instant::now() + wait)? {
+            Waited::Ready(vectors) | Waited::Older(vectors, _) => Ok(vectors),
+            Waited::Pending(progress) => Err(TextPending(progress).into()),
+        }
+    }
+
+    /// Reads the vectors of `texts` in the background, for as long as the
+    /// daemon takes to start and to load its model.
+    pub fn text_in_background(
+        self: &Arc<Self>,
+        ctx: &PluginContext,
+        scope: &Scope<'_>,
+        texts: &[String],
+    ) -> Result<Vec<Arc<Vector>>> {
+        loop {
+            let until = Instant::now() + text_jobs::JOB_LIMIT;
+            match self.layout_text(ctx, scope, texts, "", until)? {
+                Waited::Ready(vectors) | Waited::Older(vectors, _) => return Ok(vectors),
+                Waited::Pending(_) => thread::sleep(POLL),
             }
-        };
-        query.refresh(&mut connection);
-        let mut missing: Vec<String> = Vec::new();
-        for text in texts {
-            if !query.cache.contains_key(&key(text)) && !missing.contains(text) {
-                missing.push(text.clone());
-            }
         }
-        let result = if missing.is_empty() {
-            Ok(Vec::new())
-        } else {
-            let mut wire = connection.wire(scope);
-            self.inference(&mut wire, ctx, missing.len(), true, |wire, device| {
-                wire.with_timeout(TEXT_TIMEOUT, |wire| {
-                    wire.embed_text(&missing, instruction, device)
-                })
-            })
-        };
-        if !connection.desynced
-            && (result.is_ok() || result.as_ref().is_err_and(can_reuse_connection))
-        {
-            query.connection = Some(connection);
-        }
-        let new = result?;
-        scope.check()?;
-        let fresh: HashMap<_, _> = missing.iter().map(key).zip(new).collect();
-        let output = texts
-            .iter()
-            .map(key)
-            .map(|key| Arc::clone(fresh.get(&key).unwrap_or_else(|| &query.cache[&key])))
-            .collect();
-        if query.cache.len() + fresh.len() > TEXT_CACHE_CAPACITY {
-            query.cache.clear();
-        }
-        query.cache.extend(fresh);
-        Ok(output)
     }
 
     /// Scores `texts` against the indexed files of `paths`, or `None` when
@@ -2145,41 +2147,53 @@ impl Daemon {
         {
             query.connection = None;
             query.answered_by = None;
-            query.cache.clear();
-            query.text_scores.clear();
+            query.forget_text();
         }
     }
 
     /// Runs `job` on a connection of its own, retrying while the daemon is
-    /// busy, and keeps its answer for the projections that wait for it. The
-    /// query lock is held only to store the answer, so that a projection can
-    /// stop waiting.
-    fn run_text_job(&self, ctx: &PluginContext, job: &TextJob) -> std::result::Result<(), String> {
+    /// starting or busy, and keeps its answer for the requests that wait for
+    /// it. The query lock is held only to store the answer, so that a request
+    /// can stop waiting. A daemon that never gets ready fails the job in the
+    /// end.
+    fn run_text_job(
+        &self,
+        ctx: &PluginContext,
+        cancel: &CancelToken,
+        job: &TextJob,
+    ) -> std::result::Result<(), JobError> {
         let mut slot = self.text_connection.lock().unwrap();
-        let cancel = CancelToken::default();
         let scope = Scope {
-            cancel: &cancel,
+            cancel,
             superseded: None,
         };
-        let deadline = Instant::now() + TEXT_JOB_TIMEOUT;
+        let started = Instant::now();
+        let deadline = started + self.text_jobs.job_limit;
+        let mut absent_since = None;
         let mut pause = TEXT_JOB_FIRST_RETRY;
         loop {
             let result = self
                 .connection(&mut slot, &scope)
                 .and_then(|mut connection| {
+                    absent_since = None;
                     // Answers from an earlier daemon go before this one's come. A
                     // new connection to the same daemon keeps them, as one opens
                     // each time a slow attempt times out.
                     {
                         let mut query = self.query.lock().unwrap();
                         if query.answered_by != connection.identity.socket {
-                            query.cache.clear();
-                            query.text_scores.clear();
+                            query.forget_text();
                             query.answered_by = connection.identity.socket;
                         }
                     }
-                    let result =
-                        self.text_job_attempt(&mut connection.wire(&scope), ctx, job, deadline);
+                    let socket = connection.identity.socket;
+                    let result = self.text_job_attempt(
+                        &mut connection.wire(&scope),
+                        ctx,
+                        job,
+                        socket,
+                        deadline,
+                    );
                     if !connection.desynced
                         && (result.is_ok() || result.as_ref().is_err_and(can_reuse_connection))
                     {
@@ -2187,21 +2201,62 @@ impl Daemon {
                     }
                     result
                 });
-            match result {
-                Ok(()) => return Ok(()),
+            let Err(error) = result else {
+                return Ok(());
+            };
+            let message = describe(&error);
+            let unavailable = error
+                .chain()
+                .find_map(|cause| cause.downcast_ref::<Unavailable>());
+            let fails = |message, is_absent| Err(JobError { message, is_absent });
+            let now = Instant::now();
+            match unavailable {
+                Some(unavailable) if !unavailable.may_start => return fails(message, true),
+                Some(_) => {
+                    let since = *absent_since.get_or_insert(now);
+                    let limit = self.text_jobs.start_limit;
+                    if now + pause >= (since + limit).min(deadline) {
+                        return fails(
+                            format!(
+                                "media-index did not start within {} s. Start it, or check the \
+                                 daemon command and the socket path in the Embeddings settings. \
+                                 ({message})",
+                                limit.as_secs()
+                            ),
+                            true,
+                        );
+                    }
+                }
                 // A daemon that is loading a model, or reading a large index,
                 // can be slow to answer anything.
-                Err(error)
-                    if is_retryable(&error)
-                        && !error.chain().any(|cause| cause.is::<Unavailable>())
-                        && Instant::now() + pause < deadline =>
-                {
-                    self.text_jobs.retrying(describe(&error));
-                    thread::sleep(pause);
-                    pause = (pause * 2).min(TEXT_JOB_LAST_RETRY);
+                None if !job.retries(&error) => return fails(message, false),
+                None if now + pause >= deadline => {
+                    return fails(
+                        format!(
+                            "media-index was not ready after {} s: {message}. Check that it is \
+                             not stuck, then try again.",
+                            started.elapsed().as_secs()
+                        ),
+                        false,
+                    );
                 }
-                Err(error) => return Err(describe(&error)),
+                None => {}
             }
+            self.text_jobs
+                .retrying(message.clone(), unavailable.is_some());
+            let resume = now + pause;
+            while Instant::now() < resume {
+                if let Err(error) = scope.check() {
+                    return fails(describe(&error), false);
+                }
+                // New settings can name another daemon, so this one must not
+                // be started or asked again.
+                if self.is_closing() {
+                    return fails(message, unavailable.is_some());
+                }
+                thread::sleep(POLL);
+            }
+            pause = (pause * 2).min(TEXT_JOB_LAST_RETRY);
         }
     }
 
@@ -2210,12 +2265,20 @@ impl Daemon {
         wire: &mut Wire<'_, '_>,
         ctx: &PluginContext,
         job: &TextJob,
+        socket: Option<(u64, u64)>,
         deadline: Instant,
     ) -> Result<()> {
+        // Another request can meet the daemon that replaced this one before
+        // this one's answer is here. It is not kept then, and those that wait
+        // for it ask the new one.
+        let still_answers = |query: &QueryConnection| query.answered_by == socket;
         match job {
             TextJob::Scores(key) => {
                 let scores = self.score_texts_with_wire(wire, ctx, key, deadline)?;
                 let mut query = self.query.lock().unwrap();
+                if !still_answers(&query) {
+                    return Ok(());
+                }
                 if query.text_scores.len() == TEXT_SCORE_CACHE_CAPACITY {
                     query.text_scores.pop_front();
                 }
@@ -2230,11 +2293,43 @@ impl Daemon {
                     })
                 })?;
                 let mut query = self.query.lock().unwrap();
+                if !still_answers(&query) {
+                    return Ok(());
+                }
                 if query.cache.len() + texts.len() > TEXT_CACHE_CAPACITY {
                     query.cache.clear();
                 }
                 let keys = texts.iter().map(|text| (instruction.clone(), text.clone()));
                 query.cache.extend(keys.zip(vectors));
+            }
+            TextJob::Search(key) => {
+                let mut native = NativeSearch::default();
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let result = wire.with_timeout(remaining, |wire| {
+                    self.search_with_wire(wire, ctx, key, &mut native)
+                });
+                if let Err(error) = result {
+                    if !native.is_available() {
+                        return Err(error);
+                    }
+                    native.warning = Some(format!("{error:#}"));
+                }
+                let expires = native
+                    .warning
+                    .is_some()
+                    .then(|| Instant::now() + NATIVE_ERROR_TTL);
+                let mut query = self.query.lock().unwrap();
+                if !still_answers(&query) {
+                    return Ok(());
+                }
+                if query.native.len() == NATIVE_CACHE_CAPACITY {
+                    query.native.pop_front();
+                }
+                query.native.push_back(NativeSearchCache {
+                    key: key.clone(),
+                    result: Arc::new(native),
+                    expires,
+                });
             }
         }
         Ok(())
@@ -2570,77 +2665,48 @@ impl Daemon {
         })
     }
 
+    /// Searches the indexed files of `paths`, waiting for the daemon until
+    /// `until` only, as it may first load a model: see [`text_jobs`].
+    #[allow(clippy::too_many_arguments)]
     pub fn search(
-        &self,
+        self: &Arc<Self>,
         ctx: &PluginContext,
         scope: &Scope<'_>,
         text: &str,
-        paths: &[SearchPath],
+        paths: Vec<SearchPath>,
         revision: u64,
         mode: NativeMode,
-    ) -> Result<Arc<NativeSearch>> {
-        let mut query = lock_cancellable(&self.query, || scope.check())?;
-        let now = Instant::now();
-        query
-            .native
-            .retain(|cache| cache.expires.is_none_or(|due| now < due));
-        if let Some(cache) = query.native.iter().find(|cache| {
-            cache.text == text
-                && cache.mode == mode
-                && cache.revision == revision
-                && cache.paths == paths
-        }) {
-            return cache.result.clone().map_err(anyhow::Error::msg);
-        }
-        let mut native = NativeSearch::default();
-        let attempt = match self.connection(&mut query.connection, scope) {
-            Ok(mut connection) => {
-                query.refresh(&mut connection);
-                let result = connection.wire(scope).with_timeout(QUERY_TIMEOUT, |wire| {
-                    self.search_with_wire(wire, ctx, text, paths, mode, &mut native)
-                });
-                if !connection.desynced
-                    && (result.is_ok() || result.as_ref().is_err_and(can_reuse_connection))
-                {
-                    query.connection = Some(connection);
-                }
-                result
-            }
-            Err(error) => Err(error),
-        };
-        scope.check()?;
-        let expires = attempt.is_err().then(|| Instant::now() + NATIVE_ERROR_TTL);
-        let result = match attempt {
-            Ok(()) => Ok(Arc::new(native)),
-            Err(error) if native.is_available() => {
-                native.warning = Some(format!("{error:#}"));
-                Ok(Arc::new(native))
-            }
-            Err(error) => Err(format!("{error:#}")),
-        };
-        if query.native.len() == NATIVE_CACHE_CAPACITY {
-            query.native.pop_front();
-        }
-        query.native.push_back(NativeSearchCache {
+        until: Instant,
+    ) -> Result<Waited<Arc<NativeSearch>>> {
+        let key = NativeSearchKey {
             text: text.to_owned(),
             mode,
-            paths: paths.to_vec(),
+            paths,
             revision,
-            result: result.clone(),
-            expires,
-        });
-        result.map_err(anyhow::Error::msg)
+        };
+        let job = TextJob::Search(key.clone());
+        self.await_text(ctx, scope, &job, until, |query| {
+            let now = Instant::now();
+            query
+                .native
+                .iter()
+                .rev()
+                .find(|cache| cache.key == key && cache.expires.is_none_or(|due| now < due))
+                .map(|cache| Arc::clone(&cache.result))
+        })
     }
 
     fn search_with_wire(
         &self,
         wire: &mut Wire<'_, '_>,
         ctx: &PluginContext,
-        text: &str,
-        paths: &[SearchPath],
-        mode: NativeMode,
+        key: &NativeSearchKey,
         result: &mut NativeSearch,
     ) -> Result<()> {
+        let NativeSearchKey {
+            text, mode, paths, ..
+        } = key;
+        let mode = *mode;
         let roots: BTreeSet<_> = paths
             .iter()
             .filter_map(|path| path.root.as_deref())
@@ -3150,9 +3216,11 @@ impl Daemon {
 
     fn connection(&self, slot: &mut Option<Connection>, scope: &Scope<'_>) -> Result<Connection> {
         let Some(path) = &self.config.socket_path else {
-            return Err(
-                Unavailable("Set a media-index socket path or XDG_RUNTIME_DIR".into()).into(),
-            );
+            return Err(Unavailable {
+                message: "Set a media-index socket path or XDG_RUNTIME_DIR".into(),
+                may_start: false,
+            }
+            .into());
         };
         let socket_id = socket_identity(path);
         if let Some(connection) = slot
@@ -3166,14 +3234,17 @@ impl Daemon {
             Err(error) => {
                 scope.check()?;
                 let mut startup = self.startup.lock().unwrap();
-                if !self.config.daemon_command.is_empty()
-                    && matches!(
-                        error.kind(),
-                        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-                    )
-                {
+                let mut may_start = matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                );
+                if !self.config.daemon_command.is_empty() && may_start {
                     if let Err(error) = startup.start(&self.config.daemon_command, path) {
-                        startup.message = Some(format!("Could not start media-index: {error:#}"));
+                        startup.message = Some(format!(
+                            "Could not start media-index: {error:#}. Check the daemon command in \
+                             the Embeddings settings."
+                        ));
+                        may_start = false;
                     } else {
                         startup.message = Some("Waiting for media-index to start".into());
                     }
@@ -3183,7 +3254,11 @@ impl Daemon {
                         path.display()
                     ));
                 }
-                return Err(Unavailable(startup.message.clone().unwrap()).into());
+                return Err(Unavailable {
+                    message: startup.message.clone().unwrap(),
+                    may_start,
+                }
+                .into());
             }
         };
         let mut connection = Connection::negotiate(socket, scope)?;
@@ -3208,6 +3283,7 @@ impl Daemon {
             }
         }
         self.startup.lock().unwrap().message = None;
+        self.text_jobs.connected();
         Ok(connection)
     }
 }
@@ -4350,9 +4426,22 @@ pub(crate) fn can_reuse_connection(error: &anyhow::Error) -> bool {
         .any(|cause| cause.is::<RemoteError>() || cause.is::<GpuBlocked>())
 }
 
+/// Whether the daemon took too long to answer.
+pub(crate) fn is_timeout(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.downcast_ref::<io::Error>().is_some_and(|error| {
+            matches!(
+                error.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+            )
+        })
+    })
+}
+
 pub(crate) fn is_retryable(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
         cause.is::<Unavailable>()
+            || cause.is::<TextPending>()
             || cause.is::<GpuBlocked>()
             || cause
                 .downcast_ref::<RemoteError>()
@@ -4531,6 +4620,143 @@ impl Daemon {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The context of a plugin whose host only configures it.
+    fn context() -> PluginContext {
+        use spatial_plugin_protocol::{content::methods::*, *};
+        struct Grab(std::sync::mpsc::Sender<PluginContext>);
+        impl spatial_sdk::PluginLifecycle for Grab {
+            fn plugin_version(&self) -> &str {
+                "test"
+            }
+
+            fn configure(&self, ctx: &PluginContext, _: PluginConfigureParams) -> Result<()> {
+                Ok(self.0.send(ctx.detached())?)
+            }
+        }
+        let (grabbed, contexts) = std::sync::mpsc::channel();
+        let (mut host, peer) = UnixStream::pair().unwrap();
+        let reader = peer.try_clone().unwrap();
+        thread::spawn(move || {
+            spatial_sdk::PluginServer::new(Grab(grabbed)).run_over_streams(reader, peer)
+        });
+        for (id, method, params) in [
+            (
+                1,
+                PLUGIN_HELLO,
+                json!({"protocol_version": PROTOCOL_VERSION, "host_version": "1",
+                    "plugin_id": "builtin:embeddings", "alias": "embeddings", "data_dir": ""}),
+            ),
+            (
+                2,
+                PLUGIN_CONFIGURE,
+                json!({"config_rev": 1, "settings": {}}),
+            ),
+        ] {
+            let request = RpcMessage::Request(RpcRequest::new(id, method, params));
+            write_json_rpc(&mut host, &request).unwrap();
+        }
+        contexts.recv().unwrap()
+    }
+
+    fn daemon_at(socket: &Path) -> Daemon {
+        let config = Config {
+            socket_path: Some(socket.to_owned()),
+            daemon_command: String::new(),
+            device: "cpu".into(),
+            gpu_contention: "wait".into(),
+            auto_index: "off".into(),
+            roots: Vec::new(),
+            batch_time: Duration::from_secs(2),
+            yield_timeout: Duration::from_secs(5),
+        };
+        Daemon::new(config, Arc::default())
+    }
+
+    /// The error that waiting for text ends with.
+    fn text_error(daemon: Daemon) -> String {
+        let cancel = CancelToken::default();
+        let scope = Scope {
+            cancel: &cancel,
+            superseded: None,
+        };
+        let daemon = Arc::new(daemon);
+        let text = daemon.text_in_background(&context(), &scope, &["east".into()]);
+        text.unwrap_err().to_string()
+    }
+
+    #[test]
+    fn text_from_a_daemon_that_never_starts_ends_in_an_error() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut daemon = daemon_at(&folder.path().join("media.sock"));
+        daemon.text_jobs.start_limit = Duration::from_millis(300);
+        let error = text_error(daemon);
+        assert!(error.contains("did not start within"), "{error}");
+        assert!(error.contains("Embeddings settings"), "{error}");
+    }
+
+    #[test]
+    fn replaced_settings_stop_the_wait_for_their_daemon() {
+        let folder = tempfile::tempdir().unwrap();
+        let daemon = daemon_at(&folder.path().join("media.sock"));
+        daemon.shutdown_background(&context());
+        let error = text_error(daemon);
+        assert!(error.starts_with("Waiting for media-index at"), "{error}");
+    }
+
+    #[test]
+    fn text_from_a_daemon_that_never_answers_ends_in_an_error() {
+        let folder = tempfile::tempdir().unwrap();
+        let socket = folder.path().join("media.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        thread::spawn(move || {
+            let mut requests = BufReader::new(listener.accept().unwrap().0);
+            let hello = json!({"protocol_version": 1, "ok": false,
+                "error": {"code": "unknown_command", "message": "hello"}});
+            requests.read_line(&mut String::new()).unwrap();
+            writeln!(requests.get_mut(), "{hello}").unwrap();
+            // It reads the text and never answers.
+            while requests.read_line(&mut String::new()).unwrap() > 0 {}
+        });
+        let mut daemon = daemon_at(&socket);
+        daemon.text_jobs.job_limit = Duration::from_millis(300);
+        let error = text_error(daemon);
+        assert!(error.contains("was not ready after"), "{error}");
+        assert!(error.contains("try again"), "{error}");
+    }
+
+    #[test]
+    fn a_replaced_daemons_late_answer_is_asked_for_again() {
+        let folder = tempfile::tempdir().unwrap();
+        let socket = folder.path().join("media.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let daemon = Arc::new(daemon_at(&socket));
+        let shared = Arc::clone(&daemon);
+        thread::spawn(move || {
+            let mut requests = BufReader::new(listener.accept().unwrap().0);
+            let hello = json!({"protocol_version": 1, "ok": false,
+                "error": {"code": "unknown_command", "message": "hello"}});
+            requests.read_line(&mut String::new()).unwrap();
+            writeln!(requests.get_mut(), "{hello}").unwrap();
+            for vector in [[1.0, 0.0], [0.0, 1.0]] {
+                requests.read_line(&mut String::new()).unwrap();
+                if vector[0] == 1.0 {
+                    // Another request meets the next daemon meanwhile.
+                    shared.query.lock().unwrap().answered_by = Some((0, 0));
+                }
+                let text = json!({"protocol_version": 1, "ok": true, "vectors": [vector],
+                    "dim": 2, "layout_space_id": "visual"});
+                writeln!(requests.get_mut(), "{text}").unwrap();
+            }
+        });
+        let cancel = CancelToken::default();
+        let scope = Scope {
+            cancel: &cancel,
+            superseded: None,
+        };
+        let text = daemon.text_in_background(&context(), &scope, &["east".into()]);
+        assert_eq!(text.unwrap()[0].values[..], [0.0, 1.0]);
+    }
 
     #[test]
     fn root_rpcs_leave_the_full_path_embedding_budget_intact() {

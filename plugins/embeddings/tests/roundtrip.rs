@@ -780,12 +780,12 @@ fn v2_round_trip_preserves_frozen_layout_and_skips_only_matching_digests() {
     assert_eq!(filtered.excluded_ids, BTreeSet::from([11, 13, 15]));
     assert!(filtered.unmapped_reasons.is_empty());
     assert_eq!(filtered.scores.unwrap().values[&12].score, 1.0);
-    // The enrichment, the stored-vector queries and the text the projections
-    // embed each keep a connection of their own.
+    // The enrichment and the text that requests ask for each keep a
+    // connection of their own.
     let hello = daemon.calls("hello");
-    assert_eq!(hello.len(), 3);
+    assert_eq!(hello.len(), 2);
     let connections: BTreeSet<_> = hello.iter().map(|hello| hello.connection).collect();
-    assert_eq!(connections.len(), 3);
+    assert_eq!(connections.len(), 2);
     session.finish();
 }
 
@@ -2088,6 +2088,118 @@ fn text_scores_of_a_replaced_daemon_are_read_again() {
     assert_eq!(again.error, None);
     assert_eq!(x_positions(&again).len(), 12);
     assert_eq!(replaced.calls("score_texts").len(), 1);
+    session.finish();
+}
+
+/// The items a search scored, best first.
+fn ranking(result: &LayoutProjectResult) -> Vec<u64> {
+    let mut scores: Vec<_> = result.scores.as_ref().unwrap().values.iter().collect();
+    scores.sort_by(|a, b| b.1.score.total_cmp(&a.1.score));
+    scores.into_iter().map(|(id, _)| *id).collect()
+}
+
+#[test]
+fn a_cold_native_search_is_asked_for_again() {
+    let folder = tempfile::tempdir().unwrap();
+    let loading = Arc::new(AtomicBool::new(true));
+    // The daemon ranks the images the other way round than their cosine with
+    // "east".
+    let hits: Vec<_> = (0..12)
+        .map(|index| {
+            let path = fs::canonicalize(folder.path()).unwrap();
+            json!({"path": path.join(format!("{index:02}.png")), "kind": "image",
+                "score": 0.4 + 0.05 * f64::from(index)})
+        })
+        .collect();
+    let (daemon, mut session, items) = maxsim_catalog(folder.path(), {
+        let loading = Arc::clone(&loading);
+        move |command| {
+            if command != "search" {
+                return None;
+            }
+            let end = Instant::now() + Duration::from_secs(60);
+            while loading.load(Ordering::Relaxed) && Instant::now() < end {
+                thread::sleep(Duration::from_millis(5));
+            }
+            Some(ndjson(json!({"mode": "semantic", "hits": hits})))
+        }
+    });
+    session.host.set_read_timeout(Some(5 * WAIT)).unwrap();
+    session.enrich(3, &items, json!({}));
+    let ids: Vec<u64> = (1..=12).collect();
+    let place = json!({"query": "east", "search_mode": "place", "even_grid": false});
+
+    // The scene holds still until the scores that place it are there.
+    let waiting = session.project(4, &ids, place.clone(), false);
+    assert!(waiting.error.is_some());
+    assert_eq!(waiting.error.as_deref(), waiting_for_text(&waiting));
+    assert_eq!(waiting.retry_after_ms, Some(500));
+
+    // Highlighting keeps the layout and ranks by cosine meanwhile.
+    let highlight = json!({"query": "east", "threshold": 0.0, "top_k": 12});
+    let meanwhile = session.project(5, &ids, highlight.clone(), false);
+    assert_eq!(meanwhile.error, None);
+    assert_eq!(meanwhile.points.len(), 12);
+    assert_eq!(ranking(&meanwhile)[0], 1);
+    assert_eq!(meanwhile.retry_after_ms, Some(500));
+    // The first search still runs, and is not repeated.
+    assert_eq!(daemon.calls("search").len(), 1);
+
+    loading.store(false, Ordering::Relaxed);
+    let placed = session.project(6, &ids, place, false);
+    assert_eq!(placed.error, None);
+    assert_eq!(placed.retry_after_ms, None);
+    assert_eq!(ranking(&placed)[0], 12);
+    let highlighted = session.project(7, &ids, highlight, false);
+    assert_eq!(highlighted.retry_after_ms, None);
+    assert_eq!(ranking(&highlighted)[0], 12);
+    session.finish();
+}
+
+#[test]
+fn text_recovers_once_a_starting_daemon_is_ready() {
+    let folder = tempfile::tempdir().unwrap();
+    let (daemon, mut session, items) = maxsim_catalog(folder.path(), |_| None);
+    session.host.set_read_timeout(Some(5 * WAIT)).unwrap();
+    session.enrich(3, &items, json!({}));
+    drop(daemon);
+    let socket = folder.path().join("media.sock");
+    fs::remove_file(&socket).unwrap();
+    let ids: Vec<u64> = (1..=12).collect();
+    let mut place = json!({"query": "east", "search_mode": "place", "even_grid": false});
+    place["mode"] = json!("text_axes");
+    place["text_axis_x_pos"] = json!("feet");
+
+    let waiting = session.project(4, &ids, place.clone(), false);
+    let reason = waiting.error.as_deref().unwrap();
+    assert!(reason.starts_with("Waiting for media-index at"), "{reason}");
+    assert_eq!(waiting.retry_after_ms, Some(1_000));
+    // A highlighting search does not hold up the layout.
+    let highlight = session.project(5, &ids, json!({"query": "east"}), false);
+    assert_eq!(highlight.error, None);
+    assert_eq!(highlight.points.len(), 12);
+    assert_eq!(highlight.retry_after_ms, Some(1_000));
+
+    let paths: Vec<_> = (0..12)
+        .map(|index| folder.path().join(format!("{index:02}.png")))
+        .collect();
+    let _started = Mock::start(&socket, move |request| {
+        let command = request["cmd"].as_str().unwrap().to_owned();
+        maxsim_reply(&paths, &command, &request)
+    });
+    let end = Instant::now() + Duration::from_secs(60);
+    let placed = (6..)
+        .map(|id| {
+            thread::sleep(Duration::from_millis(20));
+            session.project(id, &ids, place.clone(), false)
+        })
+        .find(|result| {
+            assert!(Instant::now() < end, "{:?}", result.error);
+            result.retry_after_ms.is_none()
+        })
+        .unwrap();
+    assert_eq!(placed.error, None);
+    assert_eq!(x_positions(&placed).len(), 12);
     session.finish();
 }
 
