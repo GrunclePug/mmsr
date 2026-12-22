@@ -5,7 +5,7 @@
 use bevy::prelude::*;
 
 use crate::hud_chrome::{spawn_hud_key_row, spawn_hud_toggle};
-use crate::hud_style::{Chassis, HudToggle};
+use crate::hud_style::{Chassis, HudKey, HudToggle};
 use crate::{
     display_if, expanded_panel, pill_node, set_field, set_text_if_neq, spawn_pill_button,
     ButtonInteractionQuery, UiPanelQuery, UiTextQuery, ViewerUiButton, ViewerUiPanel, ViewerUiText,
@@ -139,8 +139,12 @@ pub fn handle_folder_buttons(
         }
         match *button {
             ViewerUiButton::ToggleFolderPill => controls.pill_expanded = !controls.pill_expanded,
-            ViewerUiButton::OpenAllFolders => controls.request = Some(FolderRequest::OpenAll),
-            ViewerUiButton::CloseAllFolders => controls.request = Some(FolderRequest::CloseAll),
+            ViewerUiButton::OpenAllFolders if controls.folder_count > 0 => {
+                controls.request = Some(FolderRequest::OpenAll);
+            }
+            ViewerUiButton::CloseAllFolders if controls.folder_count > 0 => {
+                controls.request = Some(FolderRequest::CloseAll);
+            }
             ViewerUiButton::ToggleFolderTags => {
                 controls.display.tags = !controls.display.tags;
             }
@@ -220,6 +224,7 @@ pub fn update_folder_button_colors(
     controls: Res<FolderControls>,
     added: Query<(), Added<ViewerUiText>>,
     mut initialized: Local<bool>,
+    mut keys: Query<(&ViewerUiButton, &mut HudKey)>,
     mut toggles: Query<(&ViewerUiText, &mut HudToggle)>,
 ) {
     if *initialized && !controls.is_changed() && added.is_empty() {
@@ -227,6 +232,15 @@ pub fn update_folder_button_colors(
     }
     *initialized = true;
 
+    for (button, key) in &mut keys {
+        if matches!(
+            button,
+            ViewerUiButton::OpenAllFolders | ViewerUiButton::CloseAllFolders
+        ) {
+            key.map_unchanged(|key| &mut key.disabled)
+                .set_if_neq(controls.folder_count == 0);
+        }
+    }
     for (mark, toggle) in &mut toggles {
         let on = match mark {
             ViewerUiText::FolderTagsMark => controls.display.tags,
@@ -255,5 +269,45 @@ mod tests {
         assert_eq!(folder_summary(0, 0), "Folders: none");
         assert_eq!(folder_summary(12, 0), "Folders: 12");
         assert_eq!(folder_summary(12, 3), "Folders: 3/12 open");
+    }
+
+    /// The Open all and Close all keys, and what a press on each asks for,
+    /// in a scene with `folder_count` folders.
+    fn all_keys(folder_count: usize) -> [(bool, Option<FolderRequest>); 2] {
+        [
+            ViewerUiButton::OpenAllFolders,
+            ViewerUiButton::CloseAllFolders,
+        ]
+        .map(|button| {
+            let mut app = App::new();
+            app.insert_resource(FolderControls {
+                folder_count,
+                ..default()
+            })
+            .add_systems(
+                Update,
+                (handle_folder_buttons, update_folder_button_colors).chain(),
+            );
+            let key = app
+                .world_mut()
+                .spawn((Button, Interaction::Pressed, button, HudKey::raised()))
+                .id();
+            app.update();
+            let request = app.world_mut().resource_mut::<FolderControls>();
+            let request = request.into_inner().take_request();
+            (app.world().get::<HudKey>(key).unwrap().disabled, request)
+        })
+    }
+
+    #[test]
+    fn open_all_and_close_all_need_a_folder() {
+        assert_eq!(all_keys(0), [(true, None), (true, None)]);
+        assert_eq!(
+            all_keys(1),
+            [
+                (false, Some(FolderRequest::OpenAll)),
+                (false, Some(FolderRequest::CloseAll)),
+            ]
+        );
     }
 }
