@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import errno
 import importlib.util
+import json
 import os
 import shlex
+import socketserver
 import sys
 import tomllib
 import types
 import unittest
+import urllib.request
 from pathlib import Path
 from unittest import mock
 
@@ -86,6 +90,39 @@ class PathTests(unittest.TestCase):
             spec.loader.exec_module(importlib.util.module_from_spec(spec))
         words = shlex.split(str(raised.exception).split("`")[1])
         self.assertEqual(REPO_ROOT / words[-1], HARNESS_PATH)
+
+
+class FixtureServerTests(unittest.TestCase):
+    def test_a_persistent_accept_error_backs_off_and_recovers(self) -> None:
+        """A failed accept leaves the connection waiting, so the server's loop is called again at once."""
+        errors_before_recovery = 5
+        accepts: list[str] = []
+        pauses: list[float] = []
+        accept = socketserver.TCPServer.get_request
+
+        def failing_accept(server):
+            if accepts.count("failed") < errors_before_recovery:
+                accepts.append("failed")
+                raise OSError(errno.EMFILE, "Too many open files")
+            accepts.append("accepted")
+            return accept(server)
+
+        scenario = harness.Scenario("one-image", 1, ("image",), False)
+        fixture = harness.CatalogFixture(scenario, REPO_ROOT, {1024: README_PATH}, README_PATH)
+        with (
+            mock.patch.object(socketserver.TCPServer, "get_request", failing_accept),
+            mock.patch.object(harness.time, "sleep", pauses.append),
+        ):
+            server = harness.FixtureServer(fixture)
+            server.start()
+            try:
+                with urllib.request.urlopen(f"{server.url}/health", timeout=30) as response:
+                    self.assertEqual(json.load(response), {"status": "ok"})
+            finally:
+                server.close()
+        self.assertEqual(accepts, ["failed"] * errors_before_recovery + ["accepted"])
+        self.assertEqual(pauses, [harness.ACCEPT_RETRY_SECONDS] * errors_before_recovery)
+        self.assertGreaterEqual(harness.ACCEPT_RETRY_SECONDS, 0.05)
 
 
 if __name__ == "__main__":

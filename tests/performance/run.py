@@ -35,6 +35,8 @@ MIB = 1024 * 1024
 #: Frames before this are excluded from the steady-state uniformity summary
 #: (window creation and pipeline compilation, not rendering behaviour).
 WARMUP_SECONDS = 3.0
+#: How long the fixture server waits after an accept error.
+ACCEPT_RETRY_SECONDS = 0.1
 
 
 @dataclass(frozen=True)
@@ -298,6 +300,16 @@ class FixtureRequestHandler(BaseHTTPRequestHandler):
 
 class FixtureHttpServer(ThreadingHTTPServer):
     fixture: CatalogFixture
+
+    def get_request(self) -> tuple[Any, Any]:
+        # The server's loop ignores a failed accept, and the connection stays
+        # waiting. If the error lasts, such as too many open files, the loop
+        # would retry it without a pause.
+        try:
+            return super().get_request()
+        except OSError:
+            time.sleep(ACCEPT_RETRY_SECONDS)
+            raise
 
 
 def _submitted_axes(control_values: dict[str, Any]) -> list[int]:
