@@ -632,7 +632,6 @@ mod live_plugin {
     use std::collections::{BTreeMap, BTreeSet};
     use std::io::{BufRead, BufReader, Write};
     use std::os::fd::FromRawFd;
-    use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::sync::mpsc;
 
@@ -654,14 +653,12 @@ mod live_plugin {
         let path = root.join(name).join("worker");
         let binary = std::env::current_exe().unwrap();
         let escaped = binary.to_str().unwrap().replace('\'', "'\"'\"'");
-        fs::write(
-            &path,
-            format!(
+        spatial_test_support::write_script(
+            path,
+            &format!(
                 "#!/bin/sh\nexec '{escaped}' --exact live_plugin::plugin_process --nocapture\n"
             ),
-        )
-        .unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        );
     }
 
     fn notification(socket: &mut UnixStream, method: &str, value: Value) {
@@ -3359,7 +3356,6 @@ mod discovery {
     use anyhow::Context;
     use spatial_api::*;
     use spatial_sdk::{CancelToken, CrawlerHandler, PluginContext};
-    use std::os::unix::fs::PermissionsExt;
 
     /// The longest a test waits for a plugin to start or for something a job
     /// will do. A job stops within its time budget (120 s by default), so
@@ -3636,15 +3632,13 @@ mod discovery {
         manifest(plugins, name, roles);
         let launcher = plugins.join(name).join("worker");
         let exe = std::env::current_exe().unwrap();
-        fs::write(
-            &launcher,
-            format!(
+        spatial_test_support::write_script(
+            launcher,
+            &format!(
                 "#!/bin/sh\nexec '{}' --exact discovery::worker --nocapture\n",
                 exe.display()
             ),
-        )
-        .unwrap();
-        fs::set_permissions(launcher, fs::Permissions::from_mode(0o700)).unwrap();
+        );
     }
     #[derive(Default)]
     struct TestTarget(std::sync::Mutex<std::collections::BTreeMap<u64, TargetRecipe>>);
@@ -4142,18 +4136,16 @@ label = "Map""#,
         manifest(&plugins, "gallery", "default_enabled = true");
         let launcher = plugins.join("gallery/worker");
         let exe = std::env::current_exe().unwrap();
-        fs::write(
+        spatial_test_support::write_script(
             &launcher,
-            format!(
+            &format!(
                 "#!/bin/sh\nexec '{}' --exact discovery::worker --nocapture\n",
                 exe.display().to_string().replace('\'', "'\"'\"'")
             ),
-        )
-        .unwrap();
-        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+        );
         if broken {
             manifest(&plugins, "broken-gallery", "default_enabled = true");
-            fs::copy(launcher, plugins.join("broken-gallery/worker")).unwrap();
+            spatial_test_support::copy_program(launcher, plugins.join("broken-gallery/worker"));
         }
         let root = scratch.path().join("images");
         fs::create_dir_all(&root).unwrap();
@@ -4843,15 +4835,13 @@ label = "Map""#,
         manifest(&plugins, "gallery", "default_enabled = true");
         let launcher = plugins.join("gallery/worker");
         let exe = std::env::current_exe().unwrap();
-        fs::write(
+        spatial_test_support::write_script(
             &launcher,
-            format!(
+            &format!(
                 "#!/bin/sh\nexec '{}' --exact discovery::worker --nocapture\n",
                 exe.display().to_string().replace('\'', "'\"'\"'")
             ),
-        )
-        .unwrap();
-        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+        );
         let pending = scratch.path().join("state/discovery/pending");
         fs::create_dir_all(&pending).unwrap();
         for n in 0..1023usize {

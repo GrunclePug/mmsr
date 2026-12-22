@@ -558,6 +558,7 @@ alone or paired with a host plugin.
 | `spatial_geometry`, `spatial_morph`, `spatial_pca` | Geometry, mosaic fitting and [principal component analysis](docs/pca.md) |
 | `spatial_splat`, `spatial_splat_encode` | Gaussian splat file format and encoder |
 | `url_catalog` | Web media fetching and caching |
+| `spatial_test_support` | Scripts and programs that tests create and run |
 
 For implementation details see the [rendering and loading design](docs/design.md).
 The [performance harness](tests/performance) compares synthetic catalogs

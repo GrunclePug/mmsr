@@ -7,7 +7,6 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::os::fd::FromRawFd;
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -300,9 +299,10 @@ impl Repo {
             None => self.work.join(relative),
         };
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, content).unwrap();
         if executable {
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            spatial_test_support::write_script(path, content);
+        } else {
+            fs::write(path, content).unwrap();
         }
     }
 
@@ -1542,8 +1542,7 @@ fn bundled_dependencies_gate_resolution_and_a_changed_bundle_disables_at_startup
         .unwrap();
         // A working dependency, so only the version gate decides the outcome.
         let worker = bundled.join("demo/worker");
-        fs::write(&worker, worker_script(&Release::new(version))).unwrap();
-        fs::set_permissions(&worker, fs::Permissions::from_mode(0o755)).unwrap();
+        spatial_test_support::write_script(&worker, &worker_script(&Release::new(version)));
     };
     write_demo("1.0.0");
     {

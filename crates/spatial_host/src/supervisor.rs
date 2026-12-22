@@ -3768,7 +3768,6 @@ mod grant_tests {
 mod tests {
     use super::*;
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn a_slow_start_doubles_the_startup_timeout_up_to_sixteen_times_the_configured_one() {
@@ -3801,8 +3800,7 @@ mod tests {
         )
         .unwrap();
         let worker = plugin.join("worker");
-        fs::write(&worker, "#!/bin/sh\nexec sleep 30\n").unwrap();
-        fs::set_permissions(&worker, fs::Permissions::from_mode(0o755)).unwrap();
+        spatial_test_support::write_script(&worker, "#!/bin/sh\nexec sleep 30\n");
         let registry = Registry::load(&state, Some(&plugin), &[]).unwrap();
         let (tx, _rx) = mpsc::sync_channel(8);
         let mut actor = Actor::new(registry, tx, SupervisorOptions::default());

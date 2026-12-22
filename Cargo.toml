@@ -10,6 +10,7 @@ members = [
     "crates/spatial_pca",
     "crates/spatial_splat",
     "crates/spatial_splat_encode",
+    "crates/spatial_test_support",
     "crates/spatial_theme",
     "crates/spatial_thread_time",
     "crates/spatial_viewer_ui",

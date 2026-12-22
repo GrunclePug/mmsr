@@ -433,7 +433,6 @@ mod live_plugin {
     use super::*;
     use std::io::Write;
     use std::os::fd::FromRawFd;
-    use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixStream;
 
     use serde_json::{json, Value};
@@ -457,15 +456,12 @@ mod live_plugin {
         .unwrap();
         let binary = std::env::current_exe().unwrap();
         let escaped = binary.to_str().unwrap().replace('\'', "'\"'\"'");
-        let worker = path.join("worker");
-        fs::write(
-            &worker,
-            format!(
+        spatial_test_support::write_script(
+            path.join("worker"),
+            &format!(
                 "#!/bin/sh\nexec '{escaped}' --exact live_plugin::plugin_process --nocapture\n"
             ),
-        )
-        .unwrap();
-        fs::set_permissions(worker, fs::Permissions::from_mode(0o700)).unwrap();
+        );
     }
 
     fn data_dir(state: &Path, name: &str) -> PathBuf {

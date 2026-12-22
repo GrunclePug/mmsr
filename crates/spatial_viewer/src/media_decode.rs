@@ -5817,14 +5817,14 @@ mod tests {
     fn decode_video_still_hanging_stand_in_times_out_and_cleans_up() {
         use crate::ffmpeg_pipe::test_support::{
             describe_process_state, is_process_gone, read_recorded_pids, run_with_watchdog,
-            wait_until_process_gone, write_executable_script, PidFileCleanupGuard,
+            wait_until_process_gone, write_script, PidFileCleanupGuard,
         };
 
         let dir = TempDirGuard::new("spatial_viewer_video_still_hang");
         let pid_file = dir.path().join("pids.txt");
         let _cleanup = PidFileCleanupGuard(pid_file.clone());
         let script = dir.path().join("fake_ffmpeg.sh");
-        write_executable_script(
+        write_script(
             &script,
             &format!(
                 "#!/bin/sh\nsleep 30 &\nchild=$!\nprintf '%s\\n%s\\n' \"$$\" \"$child\" > \"{tmp}\" && mv \"{tmp}\" \"{dst}\"\nwait\n",
@@ -5890,8 +5890,7 @@ mod tests {
     #[test]
     fn decode_video_still_skips_fallback_after_seek_timeout() {
         use crate::ffmpeg_pipe::test_support::{
-            assert_single_pid_reaped, run_with_watchdog, write_executable_script,
-            PidFileCleanupGuard,
+            assert_single_pid_reaped, run_with_watchdog, write_script, PidFileCleanupGuard,
         };
 
         let dir = TempDirGuard::new("spatial_viewer_video_still_one_attempt");
@@ -5900,7 +5899,7 @@ mod tests {
         let _cleanup_seek = PidFileCleanupGuard(seek_pid_file.clone());
         let _cleanup_fallback = PidFileCleanupGuard(fallback_pid_file.clone());
         let script = dir.path().join("count_and_hang.sh");
-        write_executable_script(
+        write_script(
             &script,
             &format!(
                 "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"-ss\" ]; then\n    printf '%s\\n' \"$$\" > \"{stmp}\" && mv \"{stmp}\" \"{sdst}\"\n    sleep 30\n  fi\ndone\nprintf '%s\\n' \"$$\" > \"{ftmp}\" && mv \"{ftmp}\" \"{fdst}\"\nsleep 30\n",
@@ -5937,8 +5936,7 @@ mod tests {
     #[test]
     fn decode_video_still_shares_budget_across_seek_failure_and_fallback() {
         use crate::ffmpeg_pipe::test_support::{
-            assert_single_pid_reaped, run_with_watchdog, write_executable_script,
-            PidFileCleanupGuard,
+            assert_single_pid_reaped, run_with_watchdog, write_script, PidFileCleanupGuard,
         };
 
         let dir = TempDirGuard::new("spatial_viewer_video_still_shared_budget");
@@ -5950,7 +5948,7 @@ mod tests {
         // Seek sleeps 0.7s then exits 1; fallback hangs. With a 1.2s total
         // budget, a shared budget finishes near 1.2s while an unshared budget
         // would take at least 1.9s.
-        write_executable_script(
+        write_script(
             &script,
             &format!(
                 "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"-ss\" ]; then\n    printf '%s\\n' \"$$\" > \"{stmp}\" && mv \"{stmp}\" \"{sdst}\"\n    sleep 0.7\n    exit 1\n  fi\ndone\nprintf '%s\\n' \"$$\" > \"{ftmp}\" && mv \"{ftmp}\" \"{fdst}\"\nsleep 30\n",
@@ -5998,13 +5996,13 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn decode_video_still_succeeds_from_stand_in() {
-        use crate::ffmpeg_pipe::test_support::write_executable_script;
+        use crate::ffmpeg_pipe::test_support::write_script;
 
         let dir = TempDirGuard::new("spatial_viewer_video_still_ok");
         let side = video_decode_side(64);
         let frame_bytes = side as usize * side as usize * 4;
         let script = dir.path().join("emit_frame.sh");
-        write_executable_script(
+        write_script(
             &script,
             &format!(
                 "#!/bin/sh\nprintf 'RGBA'\ndd if=/dev/zero bs={} count=1 2>/dev/null\n",
@@ -6031,13 +6029,13 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn decode_video_still_falls_back_to_first_frame_on_seek_miss() {
-        use crate::ffmpeg_pipe::test_support::write_executable_script;
+        use crate::ffmpeg_pipe::test_support::write_script;
 
         let dir = TempDirGuard::new("spatial_viewer_video_still_fallback");
         let side = video_decode_side(64);
         let frame_bytes = side as usize * side as usize * 4;
         let script = dir.path().join("seek_miss.sh");
-        write_executable_script(
+        write_script(
             &script,
             &format!(
                 "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"-ss\" ]; then\n    exit 1\n  fi\ndone\ndd if=/dev/zero bs={frame_bytes} count=1 2>/dev/null\n"
@@ -6061,7 +6059,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn decode_video_still_rejects_empty_and_truncated_stdout_on_exit_zero() {
-        use crate::ffmpeg_pipe::test_support::write_executable_script;
+        use crate::ffmpeg_pipe::test_support::write_script;
 
         let dir = TempDirGuard::new("spatial_viewer_video_still_short");
         let side = video_decode_side(64);
@@ -6076,7 +6074,7 @@ mod tests {
             } else {
                 format!("#!/bin/sh\ndd if=/dev/zero bs={bytes} count=1 2>/dev/null\n")
             };
-            write_executable_script(&script, &body);
+            write_script(&script, &body);
 
             let error = decode_video_still_with(
                 script.as_os_str(),
@@ -6100,13 +6098,13 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn decode_video_still_bounds_stderr_and_stdout_on_failure() {
-        use crate::ffmpeg_pipe::test_support::write_executable_script;
+        use crate::ffmpeg_pipe::test_support::write_script;
 
         let dir = TempDirGuard::new("spatial_viewer_video_still_bounded_err");
         let script = dir.path().join("noisy_fail.sh");
         // Write >2 MiB to stderr BEFORE stdout to prove concurrent draining
         // prevents pipe deadlock while the caller waits on stdout.
-        write_executable_script(
+        write_script(
             &script,
             "#!/bin/sh\nprintf 'STDERR_SENTINEL_PREFIX\\n' >&2\ndd if=/dev/zero bs=65536 count=32 2>/dev/null | tr '\\0' 'e' >&2\ndd if=/dev/zero bs=65536 count=32 2>/dev/null\nexit 1\n",
         );
@@ -6142,15 +6140,14 @@ mod tests {
     #[test]
     fn decode_video_still_times_out_on_endless_stdout_and_cleans_up() {
         use crate::ffmpeg_pipe::test_support::{
-            assert_single_pid_reaped, run_with_watchdog, write_executable_script,
-            PidFileCleanupGuard,
+            assert_single_pid_reaped, run_with_watchdog, write_script, PidFileCleanupGuard,
         };
 
         let dir = TempDirGuard::new("spatial_viewer_video_still_endless");
         let pid_file = dir.path().join("pids.txt");
         let _cleanup = PidFileCleanupGuard(pid_file.clone());
         let script = dir.path().join("endless_stdout.sh");
-        write_executable_script(
+        write_script(
             &script,
             &format!(
                 "#!/bin/sh\nprintf '%s\\n' \"$$\" > \"{tmp}\" && mv \"{tmp}\" \"{dst}\"\nexec cat /dev/zero\n",
@@ -6182,8 +6179,7 @@ mod tests {
     #[test]
     fn decode_video_still_close_stdout_then_hang_times_out_and_cleans_up() {
         use crate::ffmpeg_pipe::test_support::{
-            assert_single_pid_reaped, run_with_watchdog, write_executable_script,
-            PidFileCleanupGuard,
+            assert_single_pid_reaped, run_with_watchdog, write_script, PidFileCleanupGuard,
         };
 
         let dir = TempDirGuard::new("spatial_viewer_video_still_close_stdout");
@@ -6193,7 +6189,7 @@ mod tests {
         let side = video_decode_side(64);
         let frame_bytes = side as usize * side as usize * 4;
         let script = dir.path().join("frame_then_hang.sh");
-        write_executable_script(
+        write_script(
             &script,
             &format!(
                 "#!/bin/sh\nprintf '%s\\n' \"$$\" > \"{tmp}\" && mv \"{tmp}\" \"{dst}\"\ndd if=/dev/zero bs={frame_bytes} count=1 2>/dev/null\nexec 1>&-\n: > \"{closed}\"\nsleep 30\n",

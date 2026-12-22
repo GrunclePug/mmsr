@@ -2108,8 +2108,6 @@ mod discovery_tests {
     #[cfg(unix)]
     #[test]
     fn discovery_runs_gallery_dl_yt_dlp_custom_and_all_sources() {
-        use std::os::unix::fs::PermissionsExt;
-
         let site = Site::new(|path| match path {
             "/g" => ok("<img src='/html.png'>"),
             _ => panic!("unexpected {path}"),
@@ -2117,10 +2115,7 @@ mod discovery_tests {
         let dir = tempfile::tempdir().unwrap();
         let write_script = |name: &str, body: &str| {
             let path = dir.path().join(name);
-            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-            let mut perms = std::fs::metadata(&path).unwrap().permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&path, perms).unwrap();
+            spatial_test_support::write_script(&path, &format!("#!/bin/sh\n{body}\n"));
             path
         };
 
@@ -2323,15 +2318,10 @@ mod discovery_tests {
     #[cfg(unix)]
     #[test]
     fn external_crawler_enforces_shared_byte_budget_and_linux_netns_egress() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let write_script = |name: &str, body: &str| {
             let path = dir.path().join(name);
-            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-            let mut perms = std::fs::metadata(&path).unwrap().permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&path, perms).unwrap();
+            spatial_test_support::write_script(&path, &format!("#!/bin/sh\n{body}\n"));
             path
         };
 

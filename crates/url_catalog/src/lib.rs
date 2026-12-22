@@ -1746,8 +1746,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn yt_dlp_entries_are_emitted_even_when_thumbnail_fetch_fails() {
-        use std::os::unix::fs::PermissionsExt;
-
         let address = serve_gallery(1);
         let cache = tempfile::tempdir().unwrap();
         let fake_yt_dlp = cache.path().join("fake-yt-dlp");
@@ -1756,10 +1754,7 @@ mod tests {
              printf '%s\\n' '{{\"webpage_url\":\"{address}/video/1\",\"title\":\"Clip One\",\"duration\":42.5,\"width\":1280,\"height\":720,\"filename\":\"missing1.mp4\",\"url\":\"{address}/missing-stream-1.mp4\"}}'\n\
              printf '%s\\n' '{{\"webpage_url\":\"{address}/video/2\",\"title\":\"Clip Two\",\"duration\":15.0,\"filename\":\"missing2.mp4\",\"url\":\"{address}/missing-stream-2.mp4\"}}'\n"
         );
-        fs::write(&fake_yt_dlp, script).unwrap();
-        let mut perms = fs::metadata(&fake_yt_dlp).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&fake_yt_dlp, perms).unwrap();
+        spatial_test_support::write_script(&fake_yt_dlp, &script);
 
         let options = FetchOptions {
             cache_dir: cache.path().to_owned(),
@@ -1802,22 +1797,12 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn executable_script(path: &Path, script: &str) {
-        use std::os::unix::fs::PermissionsExt;
-
-        fs::write(path, script).unwrap();
-        let mut perms = fs::metadata(path).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(path, perms).unwrap();
-    }
-
-    #[cfg(unix)]
     #[test]
     fn gallery_dl_images_replace_the_page_thumbnails() {
         let address = serve_gallery(1);
         let cache = tempfile::tempdir().unwrap();
         let fake_gallery_dl = cache.path().join("fake-gallery-dl");
-        executable_script(
+        spatial_test_support::write_script(
             &fake_gallery_dl,
             "#!/bin/sh\n\
              directory=\n\
@@ -1894,7 +1879,7 @@ mod tests {
         let cache = tempfile::tempdir().unwrap();
         let fake_yt_dlp = cache.path().join("fake-yt-dlp");
         let args_path = cache.path().join("yt-dlp-args.txt");
-        executable_script(
+        spatial_test_support::write_script(
             &fake_yt_dlp,
             &format!(
                 "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n",

@@ -308,8 +308,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn gallery_dl_runs_with_cookies_archive_sleep_and_range() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let script_path = dir.path().join("fake-gallery-dl");
         let args_path = dir.path().join("args.txt");
@@ -335,10 +333,7 @@ mod tests {
             args_path.display(),
             archive.display()
         );
-        fs::write(&script_path, script).unwrap();
-        let mut perms = fs::metadata(&script_path).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&script_path, perms).unwrap();
+        spatial_test_support::write_script(&script_path, &script);
         let cookies = BrowserCookies {
             directory: tempfile::tempdir().unwrap(),
             cookies: Vec::new(),

@@ -21,4 +21,5 @@ tempfile = "3.27.0"
 dirs = "6"
 
 [dev-dependencies]
+spatial_test_support = { path = "../spatial_test_support" }
 flate2.workspace = true

@@ -149,7 +149,7 @@ fn install_bundled_inspector(plugins_dir: &Path) {
         "spatial-plugin-catalog-inspector{}",
         std::env::consts::EXE_SUFFIX
     ));
-    fs::copy(bin, dest).unwrap();
+    spatial_test_support::copy_program(bin, dest);
 }
 
 #[test]
@@ -681,7 +681,6 @@ fn hybrid_catalog_inspector_scoped_proxy_enforces_allowlist_and_blocks_traversal
 #[cfg(unix)]
 mod unix_worker {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
     use std::os::unix::io::FromRawFd;
     use std::os::unix::net::UnixStream;
 
@@ -702,15 +701,12 @@ mod unix_worker {
     fn write_launcher(plugin_dir: &Path) {
         let exe = std::env::current_exe().unwrap();
         let escaped = exe.to_str().unwrap().replace('\'', "'\"'\"'");
-        let path = plugin_dir.join("worker");
-        fs::write(
-            &path,
-            format!(
+        spatial_test_support::write_script(
+            plugin_dir.join("worker"),
+            &format!(
                 "#!/bin/sh\nexec '{escaped}' --exact unix_worker::action_and_panel_worker --nocapture\n"
             ),
-        )
-        .unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        );
     }
 
     #[test]

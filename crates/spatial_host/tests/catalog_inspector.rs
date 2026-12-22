@@ -578,7 +578,6 @@ fn manifest_validation_reserves_core_routes_and_preserves_enable_overrides() {
 #[cfg(unix)]
 mod fixture {
     use std::os::fd::FromRawFd;
-    use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixStream;
 
     use spatial_plugin_protocol::content::methods::*;
@@ -609,13 +608,10 @@ http_routes = [{{prefix = "{route}", methods = ["GET"]}}]
         .unwrap();
         let executable = std::env::current_exe().unwrap();
         let executable = executable.to_str().unwrap().replace('\'', "'\"'\"'");
-        let worker = dir.join("worker");
-        fs::write(
-            &worker,
-            format!("#!/bin/sh\nexec '{executable}' --exact fixture::worker --nocapture\n"),
-        )
-        .unwrap();
-        fs::set_permissions(worker, fs::Permissions::from_mode(0o700)).unwrap();
+        spatial_test_support::write_script(
+            dir.join("worker"),
+            &format!("#!/bin/sh\nexec '{executable}' --exact fixture::worker --nocapture\n"),
+        );
     }
 
     #[test]

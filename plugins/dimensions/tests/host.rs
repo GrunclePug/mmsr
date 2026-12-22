@@ -26,11 +26,10 @@ fn with_host(test: impl FnOnce(SpatialApiClient, &Path)) {
         include_str!("../spatial-plugin.toml"),
     )
     .unwrap();
-    fs::copy(
+    spatial_test_support::copy_program(
         env!("CARGO_BIN_EXE_spatial-plugin-dimensions"),
         plugin.join("spatial-plugin-dimensions"),
-    )
-    .unwrap();
+    );
     let listener = Server::http("127.0.0.1:0").unwrap();
     let address = listener.server_addr().to_ip().unwrap();
     let host = Host::new(

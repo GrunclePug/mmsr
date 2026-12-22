@@ -5,7 +5,6 @@
 
 use std::fs;
 use std::os::fd::FromRawFd;
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -100,9 +99,7 @@ fn write_worker(dir: &Path, version: &str, mutate: bool, healthy: bool) {
         u8::from(mutate),
         if healthy { "ok" } else { "bad" },
     );
-    let path = dir.join("worker");
-    fs::write(&path, script).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    spatial_test_support::write_script(dir.join("worker"), &script);
 }
 
 fn manifest(id: &str, version: &str, update_source: Option<&str>, network: &[&str]) -> String {

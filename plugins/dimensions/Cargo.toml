@@ -16,5 +16,6 @@ time = { version = "0.3", features = ["local-offset"] }
 
 [dev-dependencies]
 spatial_host = { path = "../../crates/spatial_host" }
+spatial_test_support = { path = "../../crates/spatial_test_support" }
 tempfile = "3"
 tiny_http = { version = "0.12", default-features = false }

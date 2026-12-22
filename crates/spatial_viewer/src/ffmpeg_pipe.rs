@@ -603,7 +603,7 @@ pub(crate) mod test_support {
     }
 
     #[cfg(unix)]
-    use std::{io, os::unix::fs::PermissionsExt, time::Instant};
+    use std::{io, time::Instant};
 
     /// Kills any PIDs recorded in `path` ONLY when the test is unwinding on
     /// panic, so a passing test never signals already-reaped PIDs (avoiding
@@ -633,11 +633,7 @@ pub(crate) mod test_support {
     }
 
     #[cfg(unix)]
-    pub(crate) fn write_executable_script(path: &Path, body: &str) {
-        fs::write(path, body).expect("write test stand-in script");
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755))
-            .expect("chmod test stand-in script");
-    }
+    pub(crate) use spatial_test_support::write_script;
 
     /// Writes a hanging stand-in script into `dir` that atomically records its
     /// own PID into `pid_file` and sleeps for 30 seconds. Returns the script
@@ -649,7 +645,7 @@ pub(crate) mod test_support {
     ) -> (PathBuf, PidFileCleanupGuard) {
         let cleanup = PidFileCleanupGuard(pid_file.to_path_buf());
         let script = dir.join("hang_ffmpeg.sh");
-        write_executable_script(
+        write_script(
             &script,
             &format!(
                 "#!/bin/sh\nprintf '%s\\n' \"$$\" > \"{tmp}\" && mv \"{tmp}\" \"{dst}\"\nsleep 30\n",
@@ -769,7 +765,7 @@ mod tests {
         #[cfg(unix)]
         let command = {
             let script = dir.path().join("touch.sh");
-            test_support::write_executable_script(
+            test_support::write_script(
                 &script,
                 &format!("#!/bin/sh\n: > \"{}\"\n", marker.display()),
             );
@@ -822,7 +818,7 @@ mod tests {
     fn run_command_bounded_caps_stdout_and_drains_remainder() {
         let dir = TempDirGuard::new("spatial_viewer_bounded_stdout_cap");
         let script = dir.path().join("spam_stdout.sh");
-        test_support::write_executable_script(
+        test_support::write_script(
             &script,
             "#!/bin/sh\nprintf 'HEADER1234'\ndd if=/dev/zero bs=65536 count=32 2>/dev/null\n",
         );
@@ -852,7 +848,7 @@ mod tests {
         let closed_marker = dir.path().join("stdout_closed");
         let _cleanup = test_support::PidFileCleanupGuard(pid_file.clone());
         let script = dir.path().join("close_stdout_hang.sh");
-        test_support::write_executable_script(
+        test_support::write_script(
             &script,
             &format!(
                 "#!/bin/sh\nprintf '%s\\n' \"$$\" > \"{tmp}\" && mv \"{tmp}\" \"{dst}\"\nprintf 'done'\nexec 1>&-\n: > \"{closed}\"\nsleep 30\n",

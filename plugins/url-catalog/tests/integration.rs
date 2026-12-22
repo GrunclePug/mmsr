@@ -498,7 +498,6 @@ mod rpc_tests {
     use std::io::{BufRead, BufReader, Write};
     use std::net::Shutdown;
     use std::net::TcpListener;
-    use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixStream;
     use std::path::Path;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -888,10 +887,7 @@ else
 fi
 "#
         );
-        fs::write(&fake_yt_dlp, script).unwrap();
-        let mut perms = fs::metadata(&fake_yt_dlp).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&fake_yt_dlp, perms).unwrap();
+        spatial_test_support::write_script(&fake_yt_dlp, &script);
 
         let plugin = UrlCatalogPlugin::new();
         let mut session = Session::spawn(plugin.clone(), data_dir.clone());

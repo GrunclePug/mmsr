@@ -627,22 +627,16 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn saving_videos_records_the_download_archive() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("fake-yt-dlp");
         let args_path = dir.path().join("args.txt");
-        fs::write(
+        spatial_test_support::write_script(
             &script,
-            format!(
+            &format!(
                 "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n",
                 args_path.display()
             ),
-        )
-        .unwrap();
-        let mut perms = fs::metadata(&script).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&script, perms).unwrap();
+        );
         let target = VideoTarget {
             url: Url::parse("https://example.test/video").unwrap(),
             extractors: Extractors::All,
@@ -670,10 +664,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn archived_videos_survive_a_silent_repeat_import() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("fake-yt-dlp");
-        fs::write(
+        spatial_test_support::write_script(
             &script,
             r#"#!/bin/sh
 while [ $# -gt 0 ]; do
@@ -690,9 +683,7 @@ touch "$archive" "$out/Generic-clip.mp4" "$out/Generic-clip.mp4.part"
 echo "$out/Generic-clip.mp4"
 if [ -n "$index" ]; then echo "$out/Generic-clip.mp4" >> "$index"; fi
 "#,
-        )
-        .unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let target = VideoTarget {
             url: Url::parse("https://example.test/video").unwrap(),
             extractors: Extractors::All,

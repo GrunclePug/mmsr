@@ -159,7 +159,6 @@ fn resources_endpoint_reports_probe_and_cli_override_wiring() {
 mod unix_e2e {
     use super::*;
     use std::io::Write;
-    use std::os::unix::fs::PermissionsExt;
     use std::os::unix::io::FromRawFd;
     use std::os::unix::net::UnixStream;
     use std::sync::{mpsc, Mutex};
@@ -212,13 +211,12 @@ gpu = true
         .unwrap();
         let exe = std::env::current_exe().unwrap();
         let escaped = exe.to_str().unwrap().replace('\'', "'\"'\"'");
-        let launcher = dir.join("worker");
-        fs::write(
-            &launcher,
-            format!("#!/bin/sh\nexec '{escaped}' --exact unix_e2e::scheduler_worker --nocapture\n"),
-        )
-        .unwrap();
-        fs::set_permissions(launcher, fs::Permissions::from_mode(0o700)).unwrap();
+        spatial_test_support::write_script(
+            dir.join("worker"),
+            &format!(
+                "#!/bin/sh\nexec '{escaped}' --exact unix_e2e::scheduler_worker --nocapture\n"
+            ),
+        );
     }
 
     fn append_event(data_dir: &Path, event: &Value) {

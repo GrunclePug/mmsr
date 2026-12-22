@@ -3,7 +3,6 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::FromRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -141,7 +140,7 @@ fn install_bundled_dimensions(plugins_dir: &Path) {
         "spatial-plugin-dimensions{}",
         std::env::consts::EXE_SUFFIX
     ));
-    fs::copy(bin, dest).unwrap();
+    spatial_test_support::copy_program(bin, dest);
 }
 
 fn install_inprocess_embeddings(plugins_dir: &Path) {
@@ -158,13 +157,10 @@ fn install_inprocess_embeddings(plugins_dir: &Path) {
 fn write_launcher(plugin_dir: &Path, test_fn: &str) {
     let exe = std::env::current_exe().unwrap();
     let escaped = exe.to_str().unwrap().replace('\'', "'\"'\"'");
-    let launcher = plugin_dir.join("worker");
-    fs::write(
-        &launcher,
-        format!("#!/bin/sh\nexec '{escaped}' --exact {test_fn} --nocapture\n"),
-    )
-    .unwrap();
-    fs::set_permissions(launcher, fs::Permissions::from_mode(0o700)).unwrap();
+    spatial_test_support::write_script(
+        plugin_dir.join("worker"),
+        &format!("#!/bin/sh\nexec '{escaped}' --exact {test_fn} --nocapture\n"),
+    );
 }
 
 fn write_worker_plugin(plugins_dir: &Path, name: &str, extra_toml: &str) {

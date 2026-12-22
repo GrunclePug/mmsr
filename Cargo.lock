@@ -7084,6 +7084,7 @@ dependencies = [
  "spatial_geometry",
  "spatial_host",
  "spatial_sdk",
+ "spatial_test_support",
  "tempfile",
  "time",
  "tiny_http",
@@ -7139,6 +7140,7 @@ dependencies = [
  "spatial_api",
  "spatial_plugin_protocol",
  "spatial_sdk",
+ "spatial_test_support",
  "tempfile",
  "tokio",
  "url_catalog",
@@ -7188,6 +7190,7 @@ dependencies = [
  "spatial_luau_worker",
  "spatial_plugin_protocol",
  "spatial_sdk",
+ "spatial_test_support",
  "subtle",
  "tempfile",
  "tiny_http",
@@ -7282,6 +7285,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "spatial_test_support"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
+]
+
+[[package]]
 name = "spatial_theme"
 version = "0.1.0"
 dependencies = [
@@ -7331,6 +7341,7 @@ dependencies = [
  "spatial_geometry",
  "spatial_morph",
  "spatial_splat",
+ "spatial_test_support",
  "spatial_viewer_sandbox",
  "spatial_viewer_ui",
  "spirv",
@@ -8266,6 +8277,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.1",
  "spatial_api",
+ "spatial_test_support",
  "tempfile",
 ]
 
