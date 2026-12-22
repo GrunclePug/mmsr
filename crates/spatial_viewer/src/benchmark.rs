@@ -49,8 +49,12 @@ use spatial_viewer_ui::{
 };
 
 use crate::{
-    base_atlas::BaseBillboardAtlas, catalog_session::user_state_directory,
-    image_loading::ImageLoadingState, performance::FrameStageProbe, point_cloud::ViewBounds,
+    base_atlas::BaseBillboardAtlas,
+    catalog_session::user_state_directory,
+    decode_budget::{DecodeBudget, DecodeSlots},
+    image_loading::ImageLoadingState,
+    performance::FrameStageProbe,
+    point_cloud::ViewBounds,
     ExplorerScene, FlyCamera,
 };
 
@@ -866,6 +870,12 @@ struct StageAccumulator {
 struct PipelineAccumulator {
     decode_worker_frames: usize,
     decode_worker_busy_frames: usize,
+    /// Frames where every decode slot was taken and more loads were waiting,
+    /// and frames where the scheduler could not say.
+    decode_limited_frames: usize,
+    decode_limit_unknown_frames: usize,
+    /// Decode slots in the last frame the scheduler ran.
+    decode_slots: Option<usize>,
     /// Frames where work was pending but no decode was in flight — the
     /// loader wanted to progress and could not.
     starved_frames: usize,
@@ -927,6 +937,28 @@ struct PipelineAccumulator {
 }
 
 impl PipelineAccumulator {
+    /// Counts one frame of loading activity. `slots` is what the scheduler
+    /// reported, or `None` if it did not run.
+    fn record_loading(&mut self, stats: &BillboardStats, slots: Option<DecodeSlots>) {
+        self.decode_worker_frames += 1;
+        if stats.in_flight > 0 || stats.base_in_flight > 0 || stats.mid_in_flight > 0 {
+            self.decode_worker_busy_frames += 1;
+        } else if stats.schedulable_pending > 0 {
+            // Only *schedulable* pending counts as a stall. Deferred points
+            // (behind the camera) sit in `pending` forever at a fixed pose, and
+            // counting them made every idle catalog look starved.
+            self.starved_frames += 1;
+        } else {
+            self.idle_frames += 1;
+        }
+        self.decode_slots = slots.map(|slots| slots.capacity).or(self.decode_slots);
+        match slots.and_then(DecodeSlots::limits_loading) {
+            Some(true) => self.decode_limited_frames += 1,
+            Some(false) => {}
+            None => self.decode_limit_unknown_frames += 1,
+        }
+    }
+
     fn cache_churn(&self) -> BillboardCacheChurn {
         self.cache_churn_latest
             .since(self.cache_churn_at_start.unwrap_or(self.cache_churn_latest))
@@ -1007,6 +1039,7 @@ impl BenchmarkRun {
 pub struct BenchmarkSceneContext<'w, 's> {
     loading: Option<Res<'w, ImageLoadingState>>,
     base_atlas: Option<Res<'w, BaseBillboardAtlas>>,
+    decode_budget: Option<Res<'w, DecodeBudget>>,
     view_bounds: Option<Res<'w, ViewBounds>>,
     headless: Option<Res<'w, HeadlessBenchmark>>,
     windows: Query<'w, 's, &'static Window, With<PrimaryWindow>>,
@@ -1059,7 +1092,8 @@ pub fn run_benchmark(
         return;
     };
 
-    sample_frame(active, &probe, &time, &diagnostics, &stats);
+    let slots = ctx.decode_budget.as_deref().and_then(|budget| budget.slots);
+    sample_frame(active, &probe, &time, &diagnostics, &stats, slots);
     let elapsed = active.started.elapsed();
     let finishing = elapsed >= active.duration;
     if active.frames_seen > active.warmup_frames {
@@ -1105,6 +1139,7 @@ fn sample_frame(
     time: &Time<Real>,
     diagnostics: &DiagnosticsStore,
     stats: &BillboardStats,
+    slots: Option<DecodeSlots>,
 ) {
     active.frames_seen += 1;
     // Hardware diagnostics refresh on their own cadence and are cheap to
@@ -1129,17 +1164,7 @@ fn sample_frame(
     let outside_update_ms = (frame_ms - stage_sum_ms).max(0.0);
 
     let pipeline = &mut active.pipeline;
-    pipeline.decode_worker_frames += 1;
-    if stats.in_flight > 0 || stats.base_in_flight > 0 || stats.mid_in_flight > 0 {
-        pipeline.decode_worker_busy_frames += 1;
-    } else if stats.schedulable_pending > 0 {
-        // Only *schedulable* pending counts as a stall. Deferred points
-        // (behind the camera) sit in `pending` forever at a fixed pose, and
-        // counting them made every idle catalog look starved.
-        pipeline.starved_frames += 1;
-    } else {
-        pipeline.idle_frames += 1;
-    }
+    pipeline.record_loading(stats, slots);
     pipeline.uploaded_textures += stats.uploaded_textures;
     pipeline.uploaded_bytes += stats.uploaded_bytes;
     pipeline.upload_queue_total += stats.upload_queue;
@@ -1392,6 +1417,10 @@ fn finish_run(
         })).collect::<Vec<_>>(),
         "pipeline": {
             "decode_busy_fraction": pipeline.decode_worker_busy_frames as f64 / sampled_frames as f64,
+            "decode_slots": pipeline.decode_slots,
+            "decode_limited_fraction": pipeline.decode_limited_frames as f64 / sampled_frames as f64,
+            "decode_limit_unknown_fraction":
+                pipeline.decode_limit_unknown_frames as f64 / sampled_frames as f64,
             "starved_fraction": pipeline.starved_frames as f64 / sampled_frames as f64,
             "idle_fraction": pipeline.idle_frames as f64 / sampled_frames as f64,
             "frames_with_visible_billboards_fraction":
@@ -1525,8 +1554,13 @@ fn diagnose_bottleneck(
     if starved >= 0.25 {
         return "scheduler: work was pending with no decode running";
     }
-    if busy >= 0.9 {
+    let limited = pipeline.decode_limited_frames as f64 / sampled_frames as f64;
+    let limit_unknown = pipeline.decode_limit_unknown_frames as f64 / sampled_frames as f64;
+    if limited >= 0.9 {
         return "decode workers: saturated, raise --image-concurrency or lower texture size";
+    }
+    if busy >= 0.9 && limited + limit_unknown >= 0.9 {
+        return "decode workers: busy, but this run cannot say whether they were the limit";
     }
     if pipeline.peak_texture_bytes >= controls.texture_budget_bytes() {
         return "VRAM budget: the resident set is full, so loads evict each other";
@@ -1823,14 +1857,72 @@ mod tests {
         );
     }
 
+    /// 100 frames, with a load in flight in 95 of them and the same decode
+    /// slots each time.
+    fn loading_run(slots: Option<DecodeSlots>) -> PipelineAccumulator {
+        let mut accumulator = pipeline(0, 0, 0);
+        accumulator.decode_worker_frames = 0;
+        for frame in 0..100 {
+            let in_flight = if frame < 95 {
+                slots.map_or(1, |slots| slots.used)
+            } else {
+                0
+            };
+            let stats = BillboardStats {
+                in_flight,
+                ..Default::default()
+            };
+            accumulator.record_loading(&stats, slots.filter(|_| frame < 95));
+        }
+        assert_eq!(accumulator.decode_worker_busy_frames, 95);
+        accumulator
+    }
+
     #[test]
-    fn saturated_workers_are_reported_when_nothing_upstream_is_stalled() {
+    fn one_load_in_eight_slots_is_not_a_decode_limit() {
         let controls = BillboardControls::new(2048, 1024);
+        let slots = DecodeSlots {
+            capacity: 8,
+            used: 1,
+            waiting: Some(0),
+        };
 
         assert_eq!(
-            diagnose_bottleneck(&[], &pipeline(95, 0, 0), 100, &controls),
+            diagnose_bottleneck(&[], &loading_run(Some(slots)), 100, &controls),
+            "GPU or present: frame time is not explained by loading or update work"
+        );
+    }
+
+    #[test]
+    fn full_slots_with_loads_waiting_are_reported_when_nothing_upstream_is_stalled() {
+        let controls = BillboardControls::new(2048, 1024);
+        let slots = DecodeSlots {
+            capacity: 8,
+            used: 8,
+            waiting: Some(3),
+        };
+
+        assert_eq!(
+            diagnose_bottleneck(&[], &loading_run(Some(slots)), 100, &controls),
             "decode workers: saturated, raise --image-concurrency or lower texture size"
         );
+    }
+
+    #[test]
+    fn busy_workers_of_unknown_capacity_get_no_advice_to_add_more() {
+        let controls = BillboardControls::new(2048, 1024);
+        let unsure = DecodeSlots {
+            capacity: 8,
+            used: 8,
+            waiting: None,
+        };
+
+        for slots in [None, Some(unsure)] {
+            assert_eq!(
+                diagnose_bottleneck(&[], &loading_run(slots), 100, &controls),
+                "decode workers: busy, but this run cannot say whether they were the limit"
+            );
+        }
     }
 
     #[test]

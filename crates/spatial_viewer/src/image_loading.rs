@@ -54,7 +54,7 @@ use crate::{
     },
     base_tile_loader::BaseTileLoader,
     broken_files::{BrokenFiles, FileProblem, FileRole, LoadError},
-    decode_budget::DecodeBudget,
+    decode_budget::{DecodeBudget, DecodeSlots},
     folders::{BillboardGrowth, BillboardHover},
     load_sampling::load_utility_at,
     media_decode::{
@@ -3503,6 +3503,16 @@ pub(crate) fn schedule_tiered_billboard_loads_with_dispatch_3tier(
         );
     }
 
+    let schedulable = [
+        classification.schedulable_hero_known,
+        classification.schedulable_mid_known,
+        classification.schedulable_base_known,
+    ];
+    let max_in_flight = state.max_in_flight;
+    let slots_after =
+        |started| DecodeSlots::after_starting(started, total_in_flight, max_in_flight, schedulable);
+    budget.slots = Some(slots_after(0));
+
     if (worker_slots == 0 && !hovered_can_preempt_mid) || classification.dispatches.is_empty() {
         return;
     }
@@ -3663,6 +3673,7 @@ pub(crate) fn schedule_tiered_billboard_loads_with_dispatch_3tier(
             BillboardTier::Unloaded => {}
         }
     }
+    budget.slots = Some(slots_after(dispatched));
 }
 
 #[cfg(test)]
@@ -8225,6 +8236,41 @@ mod tests {
             .init_resource::<BillboardTierStore>()
             .add_systems(Update, schedule_tiered_billboard_loads);
         app
+    }
+
+    /// The benchmark blames the decode slots only for loads they kept waiting.
+    #[test]
+    fn the_scheduler_says_whether_decode_slots_limit_loading() {
+        let slots_after_one_pass = |count: usize| {
+            let points: Vec<_> = (0..count)
+                .map(|id| sized_point(id, Vec3::new(id as f32 * 0.1, 0.0, 5.0), 256))
+                .collect();
+            let state = ImageLoadingState::new(points.clone(), 256 * 1024 * 1024, 8, 1024);
+            let mut tiers = BillboardTierStore::default();
+            tiers.rebuild_for_points(&points, false, |point| state.point_texture_bytes(point));
+            let mut pause_menu = PauseMenuState::default();
+            pause_menu.resume();
+            let mut app = scheduler_app(state, 256, 8, pause_menu);
+            app.insert_resource(tiers);
+            let mut budget = app.world_mut().resource_mut::<DecodeBudget>();
+            budget.update(count, 0, 0.0);
+            assert_eq!(budget.slots, None, "the scheduler has not run");
+            app.update();
+            app.world().resource::<DecodeBudget>().slots.unwrap()
+        };
+
+        let one = slots_after_one_pass(1);
+        assert_eq!((one.used, one.capacity, one.waiting), (1, 8, Some(0)));
+        assert_eq!(one.limits_loading(), Some(false));
+        let full = slots_after_one_pass(8);
+        assert_eq!((full.used, full.capacity, full.waiting), (8, 8, Some(0)));
+        assert_eq!(full.limits_loading(), Some(false));
+        let too_many = slots_after_one_pass(20);
+        assert_eq!(
+            (too_many.used, too_many.capacity, too_many.waiting),
+            (8, 8, Some(12))
+        );
+        assert_eq!(too_many.limits_loading(), Some(true));
     }
 
     #[test]

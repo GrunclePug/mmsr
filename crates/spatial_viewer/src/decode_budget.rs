@@ -7,6 +7,49 @@ use bevy::prelude::*;
 const DECODE_BUDGET_DECAY_PER_SECOND: f32 = 0.5;
 const MIN_DECODE_BUDGET: usize = 2;
 
+/// How the scheduler left the decode slots after starting what it could.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DecodeSlots {
+    /// What `--image-concurrency` allows.
+    pub capacity: usize,
+    pub used: usize,
+    /// Loads that could start now if they had a slot. `None` when the
+    /// scheduler has not yet looked at enough of the catalog to say.
+    pub waiting: Option<usize>,
+}
+
+impl DecodeSlots {
+    /// The slots once `started` loads joined those already `in_flight`.
+    ///
+    /// `schedulable` has the loads of each tier that could have started. Where
+    /// the catalog is too large to scan in one frame, a tier has `None` or not
+    /// all of them. Any load left waiting is then certain, but none left is not.
+    pub fn after_starting(
+        started: usize,
+        in_flight: usize,
+        capacity: usize,
+        schedulable: [Option<usize>; 3],
+    ) -> Self {
+        let seen: usize = schedulable.iter().flatten().sum();
+        let waiting = seen.saturating_sub(started);
+        let seen_all = schedulable.iter().all(Option::is_some);
+        Self {
+            capacity,
+            // A hovered picture's load takes the slot of one it cancels.
+            used: (in_flight + started).min(capacity),
+            waiting: (waiting > 0 || seen_all).then_some(waiting),
+        }
+    }
+
+    /// Whether more slots would have started more loads, if that is known.
+    pub fn limits_loading(self) -> Option<bool> {
+        if self.used < self.capacity {
+            return Some(false);
+        }
+        self.waiting.map(|waiting| waiting > 0)
+    }
+}
+
 /// Global ceiling on concurrent background image decodes. Video playback
 /// streams on threads of its own and draws nothing from it.
 #[derive(Resource)]
@@ -17,6 +60,8 @@ pub struct DecodeBudget {
     max_budget: usize,
     /// Slots consumed by in-flight work plus grants made this frame.
     used: usize,
+    /// Set by the image scheduler, and `None` in a frame it did not run.
+    pub slots: Option<DecodeSlots>,
 }
 
 impl DecodeBudget {
@@ -25,6 +70,7 @@ impl DecodeBudget {
             budget: MIN_DECODE_BUDGET as f32,
             max_budget: max_budget.max(MIN_DECODE_BUDGET),
             used: 0,
+            slots: None,
         }
     }
 
@@ -40,6 +86,7 @@ impl DecodeBudget {
                 (self.budget - DECODE_BUDGET_DECAY_PER_SECOND * delta_seconds.max(0.0)).max(target);
         }
         self.used = in_flight;
+        self.slots = None;
     }
 
     pub fn limit(&self) -> usize {
@@ -85,6 +132,22 @@ mod tests {
         let mut budget = DecodeBudget::new(8);
         budget.update(100, 0, 0.016);
         assert_eq!(budget.limit(), 8);
+    }
+
+    #[test]
+    fn slots_limit_loading_only_for_loads_known_to_wait() {
+        let limits = |started, in_flight, schedulable| {
+            let slots = DecodeSlots::after_starting(started, in_flight, 8, schedulable);
+            (slots.used, slots.limits_loading())
+        };
+        assert_eq!(limits(6, 2, [Some(0), Some(0), Some(6)]), (8, Some(false)));
+        assert_eq!(limits(6, 2, [Some(1), Some(0), Some(6)]), (8, Some(true)));
+        assert_eq!(limits(1, 2, [None, None, Some(1)]), (3, Some(false)));
+        // One tier has more than was scanned.
+        assert_eq!(limits(6, 2, [Some(0), None, Some(6)]), (8, None));
+        assert_eq!(limits(6, 2, [Some(0), None, Some(7)]), (8, Some(true)));
+        // The one started took the slot of one it canceled.
+        assert_eq!(limits(1, 8, [Some(2), Some(0), Some(0)]), (8, Some(true)));
     }
 
     #[test]

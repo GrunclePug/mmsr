@@ -35,7 +35,10 @@ a dominant update stage, or none of those (frame time is render-bound). Read it
 as a pointer into the numbers below it, not as a verdict on its own — in
 particular `starved_fraction` counts frames where schedulable work existed and
 no decode was running, which is a scheduling admission limit rather than an I/O
-limit.
+limit. `decode_busy_fraction` counts frames with any load running, which can be
+one load in many free slots. Saturation is `decode_limited_fraction`: frames in
+which all `decode_slots` were taken and more loads were waiting. Where the
+viewer could not tell, the frame counts in `decode_limit_unknown_fraction`.
 
 Note that Bevy's system CPU diagnostic reports 0 on some platforms (observed on
 Windows 11 with sysinfo 0.32); the report carries `cpu_usage_available` so a
