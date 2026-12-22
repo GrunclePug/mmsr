@@ -18,6 +18,8 @@ pub mod server;
 pub mod session;
 pub mod supervisor;
 mod transport;
+#[cfg(unix)]
+mod unix_open;
 pub mod viewer_modules;
 mod viewport_page;
 mod wake;

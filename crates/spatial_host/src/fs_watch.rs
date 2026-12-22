@@ -144,8 +144,9 @@ pub fn should_reconcile_after_scan(notices: &[String], cancelled: bool) -> bool 
 
 /// Opens an absolute directory path with no `.` or `..` components strictly
 /// without following symlinks at any component: each component is opened
-/// inside the one before it, with `O_DIRECTORY | O_NOFOLLOW` on Unix and
-/// `FILE_OPEN_REPARSE_POINT` on Windows (see `nt_open::open_no_follow`).
+/// inside the one before it, with `O_DIRECTORY | O_NOFOLLOW` on Unix (see
+/// `unix_open::open_no_follow`) and `FILE_OPEN_REPARSE_POINT` on Windows (see
+/// `nt_open::open_no_follow`).
 pub fn open_approved_dir(path: &Path) -> io::Result<File> {
     if !path.is_absolute() {
         return Err(io::Error::new(
@@ -166,35 +167,7 @@ pub fn open_approved_dir(path: &Path) -> io::Result<File> {
 
     #[cfg(unix)]
     {
-        use std::ffi::CString;
-        use std::os::fd::{AsRawFd, FromRawFd};
-        use std::os::unix::ffi::OsStrExt;
-
-        let mut dir = File::open("/")?;
-        for component in path.components() {
-            match component {
-                Component::RootDir => {}
-                Component::Normal(part) => {
-                    let name = CString::new(part.as_bytes()).map_err(|_| {
-                        io::Error::new(io::ErrorKind::InvalidInput, "NUL byte in path component")
-                    })?;
-                    let flags =
-                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-                    let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags) };
-                    if fd < 0 {
-                        return Err(io::Error::last_os_error());
-                    }
-                    dir = unsafe { File::from_raw_fd(fd) };
-                }
-                _ => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "non-canonical path component",
-                    ));
-                }
-            }
-        }
-        Ok(dir)
+        crate::unix_open::open_no_follow(path, crate::unix_open::Leaf::Directory)
     }
 
     #[cfg(windows)]
