@@ -623,7 +623,8 @@ impl FolderCells {
         let lowest = placed
             .iter()
             .fold(IVec3::MAX, |low, &(_, cell, _)| low.min(cell));
-        let rank = |cell: IVec3| (cell - lowest).as_uvec3().to_array();
+        // Wrapped, as cells at both ends are further apart than an i32 holds.
+        let rank = |cell: IVec3| cell.wrapping_sub(lowest).as_uvec3().to_array();
         let grid = SlotGrid::pack(placed.iter().map(|&(_, cell, extent)| (rank(cell), extent)));
         let (low_edge, high_edge) = grid.span();
         let middle = (low_edge + high_edge) * 0.5;
@@ -1065,10 +1066,11 @@ fn free_cell(taken: &HashSet<IVec3>, around: IVec3, axes: BVec3) -> IVec3 {
                 .flat_map(|x| (-y_reach..=y_reach).map(move |y| (x, y)))
                 .flat_map(|(x, y)| (-z_reach..=z_reach).map(move |z| IVec3::new(x, y, z)))
                 .filter(|step| {
-                    step.abs().max_element() == ring && !taken.contains(&(around + *step))
+                    step.abs().max_element() == ring
+                        && !taken.contains(&around.saturating_add(*step))
                 })
                 .min_by_key(|step| (step.length_squared(), step.z, step.y, step.x))
-                .map(|step| around + step)
+                .map(|step| around.saturating_add(step))
         })
         .expect("finitely many cells are taken, so some ring has a free one")
 }
@@ -3379,6 +3381,30 @@ mod tests {
             free_cell(&taken, IVec3::new(5, 5, 0), plane),
             IVec3::new(5, 5, 0)
         );
+    }
+
+    #[test]
+    fn images_beyond_the_last_cell_still_get_one_each() {
+        let folders =
+            |page: &ProjectionPage| lay_out_points(page, &input(&[])).folders.folders.len();
+        for far in [1e30, -1e30, f32::INFINITY, f32::NEG_INFINITY] {
+            // All of them on one spot, then on both ends of the grid with the
+            // others between.
+            for (ends, every) in [([far, far], true), ([far, -far], false)] {
+                let mut page = projection();
+                for (index, point) in page.points.iter_mut().enumerate() {
+                    if every || index < 2 {
+                        let end = ends[index % 2];
+                        point.group.as_mut().unwrap().offset = [end, end, 0.0];
+                    }
+                }
+                assert_eq!(folders(&page), folders(&projection()));
+            }
+        }
+        let plane = BVec3::new(true, true, false);
+        let last = IVec3::new(i32::MAX, i32::MAX, 0);
+        let cell = free_cell(&HashSet::from([last]), last, plane);
+        assert_eq!(cell, IVec3::new(i32::MAX, i32::MAX - 1, 0));
     }
 
     #[test]
