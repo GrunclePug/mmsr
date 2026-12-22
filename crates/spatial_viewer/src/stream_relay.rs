@@ -25,9 +25,13 @@ use reqwest::blocking::Client;
 use reqwest::header::{CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE};
 use spatial_api::MediaInput;
 
-/// Upstream connections that go quiet this long are given up on, so a
-/// stalled host cannot hold a decode forever.
+/// A web host that sends nothing for this long while its data is wanted is
+/// hung up on, so a stalled one cannot hold a decode forever. Time ffmpeg
+/// spends not reading, as while a video is paused, does not count. ffmpeg then
+/// asks for the rest a few times (see `MediaLocation::input_arguments`).
 const UPSTREAM_READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long ffmpeg may take to send its request once it has connected.
+const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// The most a request from ffmpeg may send before its body, which it never
 /// has.
 const MAX_REQUEST_HEAD_BYTES: u64 = 64 * 1024;
@@ -60,19 +64,25 @@ pub struct StreamRelay {
 impl StreamRelay {
     /// Starts the relay on a loopback port of its own.
     pub fn start() -> std::io::Result<Self> {
-        Self::start_on(TcpListener::bind("127.0.0.1:0")?)
+        Self::start_on(TcpListener::bind("127.0.0.1:0")?, UPSTREAM_READ_TIMEOUT)
     }
 
-    /// Starts the relay on `listener`.
-    fn start_on(listener: TcpListener) -> std::io::Result<Self> {
+    /// Starts the relay on `listener`, giving up on hosts that send nothing for
+    /// `upstream_timeout`.
+    fn start_on(listener: TcpListener, upstream_timeout: Duration) -> std::io::Result<Self> {
         let relay = Self {
             port: listener.local_addr()?.port(),
             origins: Arc::default(),
             random: RandomState::new(),
         };
+        // The blocking client applies its timeout to the wait for the response
+        // head and then to each read of the body on its own, not to the whole
+        // answer. One set on the request would be a deadline for all of it.
+        // Over HTTP/2 the streams of a host share one connection and its
+        // window, which paused videos fill until the others look silent.
         let client = Client::builder()
-            .timeout(None)
-            .connect_timeout(UPSTREAM_READ_TIMEOUT)
+            .http1_only()
+            .timeout(upstream_timeout)
             .build()
             .map_err(std::io::Error::other)?;
         let serving = relay.clone();
@@ -152,7 +162,7 @@ impl StreamRelay {
     /// Answers one ffmpeg request: fetches the address it names upstream and
     /// passes the answer back.
     fn serve(&self, connection: TcpStream, client: &Client) -> std::io::Result<()> {
-        connection.set_read_timeout(Some(UPSTREAM_READ_TIMEOUT))?;
+        connection.set_read_timeout(Some(REQUEST_READ_TIMEOUT))?;
         let mut reader = BufReader::new(connection.try_clone()?.take(MAX_REQUEST_HEAD_BYTES));
         let mut request_line = String::new();
         reader.read_line(&mut request_line)?;
@@ -396,6 +406,202 @@ mod tests {
         }
     }
 
+    /// A web host that answers one request with `answer`, and its address.
+    fn upstream(
+        answer: impl FnOnce(TcpStream) + Send + 'static,
+    ) -> (String, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/clip.mp4", listener.local_addr().unwrap());
+        let serving = std::thread::spawn(move || {
+            let (connection, _) = listener.accept().unwrap();
+            let mut request = BufReader::new(connection.try_clone().unwrap());
+            let mut line = String::new();
+            while request.read_line(&mut line).unwrap() > 2 {
+                line.clear();
+            }
+            answer(connection);
+        });
+        (url, serving)
+    }
+
+    /// Waits for the host at `url` to finish, also when nobody asked it.
+    fn finish(url: &str, serving: std::thread::JoinHandle<()>) {
+        let address = split_origin(url).unwrap().0.strip_prefix("http://");
+        let _ = TcpStream::connect(address.unwrap());
+        serving.join().unwrap();
+    }
+
+    /// Asks a relay that waits `timeout` for `url`, as ffmpeg does.
+    fn ask(timeout: Duration, url: &str) -> TcpStream {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let relay = StreamRelay::start_on(listener, timeout).unwrap();
+        let relayed = relay.relayed(&input(url)).url;
+        let path = relayed.strip_prefix(&format!("http://127.0.0.1:{}", relay.port));
+        let mut connection = TcpStream::connect(("127.0.0.1", relay.port)).unwrap();
+        // Only reached by a relay that never answers or never hangs up.
+        connection
+            .set_read_timeout(Some(Duration::from_secs(60)))
+            .unwrap();
+        write!(connection, "GET {} HTTP/1.1\r\n\r\n", path.unwrap()).unwrap();
+        connection
+    }
+
+    fn head(length: usize) -> String {
+        format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n")
+    }
+
+    /// The bytes of the body in a whole answer of the relay.
+    fn body_length(mut connection: TcpStream) -> usize {
+        let mut answer = Vec::new();
+        // An answer cut off is short, whether it ends or fails.
+        let _ = connection.read_to_end(&mut answer);
+        let end = answer.windows(4).position(|bytes| bytes == b"\r\n\r\n");
+        answer.len() - (end.expect("the answer has a head") + 4)
+    }
+
+    /// Whether `check` holds for some timeout. A busy machine can keep a live
+    /// host quiet for longer than a short one, so a failure is tried again
+    /// with more slack; a relay that cuts live streams off fails them all.
+    fn holds_with_slack(check: impl Fn(Duration) -> bool) -> bool {
+        [250, 1000, 4000, 16_000]
+            .into_iter()
+            .any(|timeout| check(Duration::from_millis(timeout)))
+    }
+
+    #[test]
+    fn a_host_that_goes_quiet_is_dropped() {
+        for sent in [String::new(), head(100), head(100) + "part of it"] {
+            let (hung_up, dropped) = std::sync::mpsc::channel();
+            let (url, serving) = upstream(move |mut connection| {
+                connection.write_all(sent.as_bytes()).unwrap();
+                // Silent, but still connected, until the relay hangs up.
+                let _ = connection.read(&mut [0]);
+                hung_up.send(()).unwrap();
+            });
+            let mut answer = Vec::new();
+            ask(Duration::from_secs(1), &url)
+                .read_to_end(&mut answer)
+                .expect("the relay ends its answer");
+            dropped
+                .recv_timeout(Duration::from_secs(60))
+                .expect("the relay hangs up on the host");
+            serving.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_slow_host_that_keeps_sending_is_not_dropped() {
+        const BYTES: usize = 16;
+        assert!(holds_with_slack(|timeout| {
+            let (url, serving) = upstream(move |mut connection| {
+                let _ = connection.write_all(head(BYTES).as_bytes());
+                // Twice the timeout in all, an eighth of it between bytes.
+                for _ in 0..BYTES {
+                    std::thread::sleep(timeout / 8);
+                    let _ = connection.write_all(b"x");
+                }
+            });
+            let received = body_length(ask(timeout, &url));
+            finish(&url, serving);
+            received == BYTES
+        }));
+    }
+
+    #[test]
+    fn a_paused_video_is_not_dropped() {
+        // More than the sockets between the host and the reader can hold.
+        const BYTES: usize = 64 * 1024 * 1024;
+        assert!(holds_with_slack(|timeout| {
+            let (sent_all, all_sent) = std::sync::mpsc::channel();
+            let (url, serving) = upstream(move |mut connection| {
+                let _ = connection.write_all(head(BYTES).as_bytes());
+                let _ = connection.write_all(&vec![0; BYTES]);
+                sent_all.send(()).unwrap();
+            });
+            let paused = ask(timeout, &url);
+            std::thread::sleep(timeout * 2);
+            let host_is_held_up = all_sent.try_recv().is_err();
+            let received = body_length(paused);
+            finish(&url, serving);
+            host_is_held_up && received == BYTES
+        }));
+    }
+
+    /// A web host that breaks off its first answer with `video` halfway, and
+    /// then sends the rest only if it `recovers`.
+    fn host_that_breaks_off(video: Vec<u8>, recovers: bool) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/clip.y4m", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for connection in listener.incoming() {
+                let mut connection = connection.unwrap();
+                let mut request = BufReader::new(connection.try_clone().unwrap());
+                let (mut line, mut start) = (String::new(), 0);
+                while request.read_line(&mut line).unwrap() > 2 {
+                    if let Some(range) = line.to_ascii_lowercase().strip_prefix("range: bytes=") {
+                        start = range.split('-').next().unwrap().parse().unwrap();
+                    }
+                    line.clear();
+                }
+                let (length, rest) = (video.len(), &video[start..]);
+                let (head, body) = match (start, recovers) {
+                    (0, _) => (head(length), &rest[..length / 2]),
+                    (_, true) => {
+                        let part = format!("Content-Range: bytes {start}-{}/{length}", length - 1);
+                        let head = head(rest.len()).replace("200 OK", "206 Partial Content");
+                        (head.replacen("\r\n", &format!("\r\n{part}\r\n"), 1), rest)
+                    }
+                    (_, false) => ("HTTP/1.1 502 Bad Gateway\r\n\r\n".to_owned(), &[][..]),
+                };
+                let _ = connection.write_all(head.as_bytes());
+                let _ = connection.write_all(body);
+            }
+        });
+        url
+    }
+
+    #[test]
+    fn a_video_that_breaks_off_goes_on_or_fails_but_does_not_just_end() {
+        use crate::ffmpeg_pipe::{spawn_ffmpeg_stream, StreamEnd, StreamItem};
+        use crate::media_decode::MediaLocation;
+
+        const SIDE: usize = 64;
+        const FRAMES: usize = 200;
+        let is_installed = std::process::Command::new("ffmpeg")
+            .arg("-version")
+            .output();
+        if is_installed.is_err() {
+            eprintln!("Skipping without ffmpeg");
+            return;
+        }
+        let mut video = format!("YUV4MPEG2 W{SIDE} H{SIDE} F25:1 Ip A1:1 Cmono\n").into_bytes();
+        for frame in 0..FRAMES {
+            video.extend(b"FRAME\n");
+            video.extend([frame as u8; SIDE * SIDE]);
+        }
+        let relay = StreamRelay::start().unwrap();
+        let play = |recovers| {
+            let url = host_that_breaks_off(video.clone(), recovers);
+            let mut arguments =
+                MediaLocation::of_input(&relay.relayed(&input(&url))).input_arguments();
+            arguments.extend(["-f", "rawvideo", "-pix_fmt", "gray", "pipe:1"].map(Into::into));
+            let stream =
+                spawn_ffmpeg_stream("test".to_owned(), arguments, SIDE * SIDE, 4, |frame| frame);
+            let mut frames = 0;
+            for item in stream.unwrap().records {
+                match item {
+                    StreamItem::Record(_) => frames += 1,
+                    StreamItem::End(end) => return (frames, end),
+                }
+            }
+            panic!("the stream says how it ended");
+        };
+        assert_eq!(play(true), (FRAMES, StreamEnd::Finished));
+        let (frames, end) = play(false);
+        assert!((1..FRAMES).contains(&frames), "{frames}");
+        assert!(matches!(end, StreamEnd::Failed(_)), "{end:?}");
+    }
+
     /// The CPU time, in clock ticks, that the relays' accept threads have
     /// used.
     #[cfg(target_os = "linux")]
@@ -428,7 +634,7 @@ mod tests {
         use std::os::fd::AsRawFd;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let socket = listener.try_clone().unwrap();
-        let _relay = StreamRelay::start_on(listener).unwrap();
+        let _relay = StreamRelay::start_on(listener, UPSTREAM_READ_TIMEOUT).unwrap();
         // SAFETY: `socket` owns an open descriptor for the rest of the test.
         let shut = unsafe { libc::shutdown(socket.as_raw_fd(), libc::SHUT_RDWR) };
         assert_eq!(shut, 0);

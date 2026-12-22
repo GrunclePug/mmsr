@@ -1216,7 +1216,7 @@ impl MediaLocation {
     }
 
     /// ffmpeg's and ffprobe's arguments for reading this: a web stream's
-    /// header options, then `-i` and the input.
+    /// options, then `-i` and the input.
     pub fn input_arguments(&self) -> Vec<OsString> {
         match self {
             Self::File(path) => vec!["-i".into(), path.as_os_str().to_owned()],
@@ -1229,6 +1229,7 @@ impl MediaLocation {
                 let mut arguments: Vec<OsString> = input
                     .ffmpeg_options()
                     .into_iter()
+                    .chain(WEB_RECONNECT_OPTIONS.map(str::to_owned))
                     .map(OsString::from)
                     .collect();
                 arguments.extend(["-i".into(), OsString::from(&input.url)]);
@@ -1286,6 +1287,10 @@ pub(crate) fn letterbox_filter(side: u32) -> String {
         "scale={side}:{side}:force_original_aspect_ratio=decrease,pad={side}:{side}:(ow-iw)/2:(oh-ih)/2:color=black@0,format=rgba"
     )
 }
+
+/// Has ffmpeg ask for the rest when a web host breaks off or goes silent.
+/// It pauses for longer each time and gives up at a pause of over 5 seconds.
+const WEB_RECONNECT_OPTIONS: [&str; 4] = ["-reconnect", "1", "-reconnect_delay_max", "5"];
 
 // Autodetection must not interpret a chosen movie as a manifest that
 // names other files. Use the same input restrictions on every open.

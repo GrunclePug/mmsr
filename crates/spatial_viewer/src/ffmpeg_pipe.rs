@@ -513,6 +513,10 @@ fn read_stderr(stderr: ChildStderr) -> String {
     String::from_utf8_lossy(&kept).into_owned()
 }
 
+/// What ffmpeg says when a connection, or a disk, fails it for good. A file
+/// that is itself cut short does not make it say so.
+const INPUT_LOST: &str = "Error during demuxing: Input/output error";
+
 /// Classifies how ffmpeg exited once its stdout closed.
 fn stream_end(owner: &Mutex<ChildGuard>, stderr_reader: JoinHandle<String>) -> StreamEnd {
     // Never hold the cancellation lock across a pipe read or a wait.
@@ -529,6 +533,11 @@ fn stream_end(owner: &Mutex<ChildGuard>, stderr_reader: JoinHandle<String>) -> S
     };
     let message = stderr_reader.join().unwrap_or_default();
     match status {
+        // Losing the input midway is no failure to ffmpeg. Taken for the end,
+        // it would cut the video short for good.
+        Ok(status) if status.success() && message.contains(INPUT_LOST) => {
+            StreamEnd::Failed(format!("the input broke off: {message}"))
+        }
         Ok(status) if status.success() => StreamEnd::Finished,
         // ffmpeg reports this when the input has nothing to map into the
         // output, such as a sound decode of a silent video.
