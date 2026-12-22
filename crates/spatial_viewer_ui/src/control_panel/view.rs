@@ -19,8 +19,8 @@ use super::{
     CONTROL_STAT_LINES,
 };
 use crate::choice_control::{
-    choice_form, option_measure, spawn_combo_filter_row, spawn_combo_row, ChoiceForm, ComboPopup,
-    ComboRow, ComboSource, DROPDOWN_MIN_WIDTH, DROPDOWN_Z_INDEX, NO_OPTIONS,
+    choice_form, option_measure, spawn_combo_filter_row, spawn_combo_row, ChoiceForm, ComboHead,
+    ComboPopup, ComboRow, ComboSource, DROPDOWN_MIN_WIDTH, DROPDOWN_Z_INDEX, NO_OPTIONS,
 };
 use crate::hud_chrome::{spawn_expand_arrow, spawn_hud_icon, ExpandArrowTarget};
 use crate::hud_style::{
@@ -569,6 +569,7 @@ fn spawn_control_dropdown_menu(pill: &mut ChildSpawnerCommands) {
                 ..default()
             },
             ViewerUiText::ControlDropdownTitle,
+            ComboHead(ComboSource::Control),
         ));
         spawn_combo_filter_row(
             dropdown,

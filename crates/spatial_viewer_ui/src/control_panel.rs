@@ -1520,6 +1520,11 @@ impl ControlPanelState {
     }
 
     /// Every option of the open select or segmented dropdown.
+    /// Whether the open dropdown needs its heading and filter lines.
+    pub(crate) fn dropdown_shows_head(&self) -> bool {
+        self.combo.shows_head(self.open_options())
+    }
+
     fn open_options(&self) -> &[spatial_api::ControlOption] {
         match self.open_dropdown_id().and_then(|id| self.panel.find(id)) {
             Some(

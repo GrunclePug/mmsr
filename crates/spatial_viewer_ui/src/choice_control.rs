@@ -376,6 +376,12 @@ impl ComboList {
         format!("{first}-{last} of {count}")
     }
 
+    /// Whether the popup needs its heading and filter lines: not for a list
+    /// that shows every option at once, until something is typed.
+    pub fn shows_head(&self, options: &[ControlOption]) -> bool {
+        options.len() > COMBO_VISIBLE_ROWS || !self.filter.text().is_empty()
+    }
+
     /// The popup's heading line: the choice's name and visible range.
     pub fn heading(&self, label: &str, options: &[ControlOption]) -> String {
         format!(
@@ -535,6 +541,11 @@ pub struct ComboRowLabel(pub ComboRow);
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ComboPopup(pub ComboSource);
 
+/// The heading and filter lines at the top of a combobox popup, hidden while
+/// [`ComboList::shows_head`] says the list does without.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ComboHead(pub ComboSource);
+
 /// Parts of a combobox popup's live filter line toggled by whether filter text
 /// is present.
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
@@ -554,15 +565,18 @@ pub(crate) fn spawn_combo_filter_row(
     placeholder_style: impl Bundle,
 ) {
     popup
-        .spawn(Node {
-            width: Val::Percent(100.0),
-            height: Val::Px(18.0),
-            padding: UiRect::horizontal(Val::Px(4.0)),
-            margin: UiRect::bottom(Val::Px(3.0)),
-            align_items: AlignItems::Center,
-            overflow: Overflow::clip(),
-            ..default()
-        })
+        .spawn((
+            Node {
+                width: Val::Percent(100.0),
+                height: Val::Px(18.0),
+                padding: UiRect::horizontal(Val::Px(4.0)),
+                margin: UiRect::bottom(Val::Px(3.0)),
+                align_items: AlignItems::Center,
+                overflow: Overflow::clip(),
+                ..default()
+            },
+            ComboHead(source),
+        ))
         .with_children(|row| {
             row.spawn((
                 Text::new("filter: "),
@@ -1369,6 +1383,7 @@ pub(crate) fn spawn_menu_combobox(parent: &mut ChildSpawnerCommands) {
                     ..default()
                 },
                 ViewerUiText::MenuComboTitle,
+                ComboHead(ComboSource::Menu),
             ));
             spawn_combo_filter_row(
                 popup,
@@ -1721,6 +1736,24 @@ pub fn update_menu_combobox(
     }
 }
 
+/// Shows each open popup's heading and filter lines only when its list needs
+/// them.
+fn show_combo_heads(
+    menu: Res<MenuCombobox>,
+    control: Option<Res<ControlPanelState>>,
+    mut heads: Query<(&ComboHead, &mut Node)>,
+) {
+    for (head, mut node) in &mut heads {
+        let shown = match head.0 {
+            ComboSource::Menu => menu.list.shows_head(&menu.choices.options),
+            ComboSource::Control => control
+                .as_deref()
+                .is_some_and(ControlPanelState::dropdown_shows_head),
+        };
+        set_field(&mut node, |node| &mut node.display, display_if(shown));
+    }
+}
+
 /// Registers the menus' combobox and the popups' tooltip.
 pub struct ComboboxPlugin;
 
@@ -1734,6 +1767,7 @@ impl Plugin for ComboboxPlugin {
                     handle_menu_combobox_input,
                     close_stale_menu_combobox,
                     update_menu_combobox,
+                    show_combo_heads.after(crate::handle_control_buttons),
                     update_combo_tip,
                 )
                     .chain()
@@ -2579,6 +2613,7 @@ mod menu_combo_tests {
                     handle_menu_combobox_input,
                     close_stale_menu_combobox,
                     update_menu_combobox,
+                    show_combo_heads,
                     update_combo_tip,
                 )
                     .chain(),
@@ -2625,6 +2660,32 @@ mod menu_combo_tests {
             .single(world)
             .map(|(entity, node)| (entity, node.clone()))
             .unwrap()
+    }
+
+    /// How many of the open list's heading and filter lines show.
+    fn head_lines(app: &mut App) -> usize {
+        let world = app.world_mut();
+        world
+            .query_filtered::<&Node, With<ComboHead>>()
+            .iter(world)
+            .filter(|node| node.display != Display::None)
+            .count()
+    }
+
+    #[test]
+    fn a_list_shown_whole_has_no_heading_until_it_is_filtered() {
+        for (count, lines) in [(4, 0), (COMBO_VISIBLE_ROWS, 0), (COMBO_VISIBLE_ROWS + 1, 2)] {
+            let mut app = combo_app();
+            open(&mut app, count);
+            app.update();
+            assert_eq!(head_lines(&mut app), lines, "{count} options");
+
+            app.world_mut()
+                .resource_mut::<MenuCombobox>()
+                .push_char('1');
+            app.update();
+            assert_eq!(head_lines(&mut app), 2, "typing shows what filters");
+        }
     }
 
     fn row_text(app: &mut App, wanted: usize) -> String {
