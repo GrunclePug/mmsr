@@ -625,13 +625,37 @@ impl Registry {
         Ok(affected)
     }
 
-    pub fn set_config(&mut self, id: &str, values: ControlValues) -> Result<()> {
+    /// The page of settings that plugin `id` shows for `settings`.
+    fn config_panel(&self, id: &str, settings: &ControlValues) -> Option<ControlPanel> {
+        self.dynamic_config_panels
+            .get(id)
+            .cloned()
+            .or_else(|| builtin_config_panel(id, settings))
+    }
+
+    /// Saves `values` as the settings of plugin `id`. A stored setting that
+    /// its page does not show stays unless `values` has it: a client that knows
+    /// only the page cannot send it back.
+    pub fn set_config(&mut self, id: &str, mut values: ControlValues) -> Result<()> {
         if !self.plugins.contains_key(id) {
             bail!("Unknown plugin {id}");
         }
         let _config_lock = crate::pkgmgr::lock::ConfigLock::acquire(self.state_dir())?;
         let mut config = self.read_live_config()?;
         let entry = config.plugins.entry(id.to_owned()).or_default();
+        let page = self.config_panel(id, &entry.settings);
+        let shown: BTreeSet<_> = page
+            .iter()
+            .flat_map(ControlPanel::walk)
+            // An info line can bear the name of a setting it only tells about.
+            .filter(|(widget, _)| widget.value().is_some())
+            .map(|(widget, _)| widget.id())
+            .collect();
+        for (setting, value) in std::mem::take(&mut entry.settings) {
+            if !shown.contains(setting.as_str()) {
+                values.entry(setting).or_insert(value);
+            }
+        }
         entry.settings = values.clone();
         self.save(&config)?;
         self.config = config;
@@ -684,11 +708,7 @@ impl Registry {
                     .collect(),
                 permissions: plugin.manifest.permissions.display_lines(),
                 os_trusted: plugin.manifest.os_trusted(),
-                config_panel: self
-                    .dynamic_config_panels
-                    .get(id)
-                    .cloned()
-                    .or_else(|| builtin_config_panel(id, &plugin.settings)),
+                config_panel: self.config_panel(id, &plugin.settings),
                 can_rollback: self.rollback_available && self.rollback_ids.contains(id),
                 updatable: match &plugin.id {
                     CanonicalPluginId::GitHub { .. } => true,
@@ -860,6 +880,7 @@ fn builtin(id: &str, name: &str, role: PluginRole) -> PluginSummary {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use spatial_api::ControlValue;
     use std::time::Duration;
 
     #[test]
@@ -871,5 +892,52 @@ mod tests {
             "Not responding: missed 4 health checks in a row, last at 01:02:03 UTC"
         );
         assert_eq!(utc_clock_time(UNIX_EPOCH), "00:00:00");
+    }
+
+    #[test]
+    fn saving_a_plugins_page_keeps_the_settings_it_does_not_show() {
+        const ID: &str = "builtin:embeddings";
+        let state = tempfile::tempdir().unwrap();
+        let bundled = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/embeddings");
+        let text = |value: &str| ControlValue::Text(value.to_owned());
+        let settings = |values: &[(&str, &str)]| -> ControlValues {
+            values
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), text(value)))
+                .collect()
+        };
+        fs::write(
+            state.path().join("plugins.toml"),
+            "[plugins.\"builtin:embeddings\".settings]\n\
+             roots = \"/media\"\nyield_timeout_ms = 900\ndevice = \"cpu\"\nsocket_path = \"/run/a\"\n",
+        )
+        .unwrap();
+        let load = || Registry::load(state.path(), Some(&bundled), &[]).unwrap();
+        let mut registry = load();
+
+        // What the page's Save sends: the settings on it, and no others.
+        registry
+            .set_config(ID, settings(&[("device", "gpu")]))
+            .unwrap();
+        let mut kept = settings(&[("device", "gpu"), ("roots", "/media")]);
+        kept.insert("yield_timeout_ms".to_owned(), ControlValue::Number(900.0));
+        assert_eq!(registry.plugins[ID].settings, kept);
+        assert_eq!(load().plugins[ID].settings, kept);
+
+        // A client that knows of one can still change it.
+        registry
+            .set_config(ID, settings(&[("roots", "/other")]))
+            .unwrap();
+        assert_eq!(registry.plugins[ID].settings["roots"], text("/other"));
+        assert!(!registry.plugins[ID].settings.contains_key("device"));
+
+        // A line that only tells about a setting does not offer it.
+        let page = serde_json::json!({"revision": 1, "title": "Page", "widgets": [
+            {"kind": "info", "id": "roots", "label": "Folders", "value": "1 folder"}
+        ]});
+        let page = serde_json::from_value(page).unwrap();
+        registry.dynamic_config_panels.insert(ID.to_owned(), page);
+        registry.set_config(ID, ControlValues::new()).unwrap();
+        assert_eq!(registry.plugins[ID].settings["roots"], text("/other"));
     }
 }

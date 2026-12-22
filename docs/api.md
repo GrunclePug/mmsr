@@ -31,6 +31,14 @@ JSON request bodies are capped at 16 MiB. Successful NDJSON responses from
 `/catalog/stream` and `/plugins/install` send `Cache-Control: no-store` and
 `X-Content-Type-Options: nosniff`.
 
+### Plugin settings
+
+`PUT /plugins/<id>/config` with `{"values": {...}}` saves a plugin's settings
+and answers with the list of plugins. The values replace every setting that the
+plugin's `config_panel` shows, so one that is left out goes back to its default.
+A stored setting that the panel does not show, or any setting of a plugin
+without a panel, stays as it is unless the values name it.
+
 ### Optional catalog inspection
 
 Build the bundled inspector with `cargo build --release -p spatial-plugin-catalog-inspector`
