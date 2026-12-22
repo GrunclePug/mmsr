@@ -223,10 +223,20 @@ pub fn read_frame(
     }))
 }
 
+/// One read, tried again when a signal interrupts it.
+fn read_some(reader: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
+    loop {
+        match reader.read(buf) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            result => return result,
+        }
+    }
+}
+
 fn read_exact_or_eof(reader: &mut impl Read, buf: &mut [u8]) -> Result<bool, FrameError> {
     let mut read_total = 0;
     while read_total < buf.len() {
-        match reader.read(&mut buf[read_total..])? {
+        match read_some(reader, &mut buf[read_total..])? {
             0 if read_total == 0 => return Ok(false),
             0 => return Err(FrameError::Eof),
             n => read_total += n,
@@ -239,7 +249,7 @@ fn drain_exact(reader: &mut impl Read, mut remaining: usize) -> Result<(), Frame
     let mut discard = [0u8; 8192];
     while remaining > 0 {
         let chunk = remaining.min(discard.len());
-        let read = reader.read(&mut discard[..chunk])?;
+        let read = read_some(reader, &mut discard[..chunk])?;
         if read == 0 {
             return Err(FrameError::Eof);
         }
@@ -481,6 +491,36 @@ pub struct CancelParams {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    /// Gives one byte per read, each only after a signal interrupted one.
+    struct Interrupted<'a>(&'a [u8], bool);
+
+    impl Read for Interrupted<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.1 = !self.1;
+            if self.1 {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let count = buf.len().min(1);
+            self.0.read(&mut buf[..count])
+        }
+    }
+
+    #[test]
+    fn a_signal_does_not_end_a_connection() {
+        let mut sent = Vec::new();
+        // The unknown kind makes the reader skip the first frame.
+        sent.extend([0, 0, 0, 2, 0xff, 1, 2]);
+        write_frame(&mut sent, FrameKind::JsonRpc, b"{}").unwrap();
+        let mut reader = Interrupted(&sent, false);
+        assert!(matches!(
+            read_frame(&mut reader, None),
+            Err(FrameError::UnknownKind(0xff))
+        ));
+        let frame = read_frame(&mut reader, None).unwrap().unwrap();
+        assert_eq!(frame.payload, b"{}");
+        assert!(read_frame(&mut reader, None).unwrap().is_none());
+    }
 
     #[test]
     fn round_trips_interleaved_json_rpc_and_binary_attachments() {
