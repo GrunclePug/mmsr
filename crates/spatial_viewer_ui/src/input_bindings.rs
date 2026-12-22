@@ -881,7 +881,7 @@ impl Action {
             Self::MoveSelection => "Move the selection, starting on it",
             Self::PushPullSelection => "While moving: push away / pull closer",
             Self::SelectAll => "Select every image and closed folder shown",
-            Self::FitSelection => "Fit the selection to the screen",
+            Self::FitSelection => "Fit the selection, or everything when nothing is selected",
             Self::FitAll => "Fit everything to the screen",
             Self::NextScoreMatch => "Fly to the next scored match",
             Self::PrevScoreMatch => "Fly to the previous scored match",

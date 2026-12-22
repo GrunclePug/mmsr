@@ -119,7 +119,7 @@ python3 scripts/launch_viewer.py host --no-build
    runs or **Use current catalog** to return to the open scene.
 4. Under **Catalog → View → Layout**, try **Grid**, **Shapes** or
    **Dimensions**. Right-drag to look around, move with `W A S D`, and
-   double-tap `F` to fit the whole scene.
+   press `F` to fit the whole scene.
 
 The viewer reopens saved folders and web pages on startup. The
 [Animal demo](#url-catalogs) requires an explicit load. Press `Esc` and
@@ -297,7 +297,7 @@ pause camera look.
 | Left drag | Box-select from empty space or move the selection from a selected item |
 | `Shift` + click or box | Add to the selection |
 | `Ctrl+A` | Select all visible images, closed folders and live windows |
-| `F` | Fit the selection to the screen. Double-tap to fit everything |
+| `F` | Fit the selection to the screen, or everything with nothing selected. Double-tap always fits everything |
 | `Ctrl+Z` / `Ctrl+Shift+Z` or `Ctrl+Y` | Undo / redo an arrangement change |
 | `Delete` | Remove selected folders and live windows from the scene |
 | `K` / `J` / `L` | Play or pause / seek back 5 seconds / seek forward 5 seconds on the hovered video or selected videos |

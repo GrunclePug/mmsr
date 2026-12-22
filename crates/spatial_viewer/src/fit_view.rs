@@ -101,6 +101,13 @@ impl CameraFlight {
     pub(crate) fn cancel(&mut self) {
         self.flight = None;
     }
+
+    /// Whether a flight without a turn is under way to within `reach` of `to`.
+    fn flies_to(&self, to: Vec3, reach: f32) -> bool {
+        self.flight.as_ref().is_some_and(|flight| {
+            matches!(flight.path, Path::Straight { turn: None }) && flight.to.distance(to) <= reach
+        })
+    }
 }
 
 pub(crate) fn manual_camera_input(input: &ControlInput) -> bool {
@@ -118,7 +125,8 @@ pub(crate) fn manual_camera_input(input: &ControlInput) -> bool {
 }
 
 /// Starts a flight that fits the selection to the view when the fit key is
-/// pressed, or everything the scene shows when the fit-all key is.
+/// pressed, or everything the scene shows when nothing is selected or the
+/// fit-all key is.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn fit_selection_to_view(
     input: ControlInput,
@@ -133,10 +141,11 @@ pub(crate) fn fit_selection_to_view(
     camera: Query<(&Transform, &Projection), With<FlyCamera>>,
     mut flight: ResMut<CameraFlight>,
 ) {
-    let everything = input.just_pressed(Action::FitAll);
-    if pause_menu.paused || !(everything || input.just_pressed(Action::FitSelection)) {
+    let fit_all = input.just_pressed(Action::FitAll);
+    if pause_menu.paused || !(fit_all || input.just_pressed(Action::FitSelection)) {
         return;
     }
+    let everything = fit_all || selection.is_empty();
     let Ok((camera_transform, Projection::Perspective(perspective))) = camera.single() else {
         return;
     };
@@ -204,15 +213,7 @@ pub(crate) fn fit_selection_to_view(
                 .as_deref()
                 .and_then(|sim| sim.folder_position(&scene, &folder.key))
                 .unwrap_or(folder.center);
-            let half = folder.size * 0.5;
-            (0..8).map(move |corner| {
-                let sign = Vec3::new(
-                    if corner & 1 == 0 { -1.0 } else { 1.0 },
-                    if corner & 2 == 0 { -1.0 } else { 1.0 },
-                    if corner & 4 == 0 { -1.0 } else { 1.0 },
-                );
-                center + half * sign
-            })
+            folder_corners(center, folder.size)
         });
     let placeable_corners = placeables
         .iter()
@@ -225,6 +226,14 @@ pub(crate) fn fit_selection_to_view(
         .chain(folder_corners)
         .chain(placeable_corners)
         .collect();
+    // With nothing selected, both taps of a double-tap fit everything. The
+    // second lets the first one's flight finish rather than start it over.
+    if everything
+        && fit_destination(camera_transform, perspective, &corners, cube_size)
+            .is_some_and(|to| flight.flies_to(to, cube_size * 0.01))
+    {
+        return;
+    }
     fly_to_fit(
         &mut flight,
         camera_transform,
@@ -232,6 +241,18 @@ pub(crate) fn fit_selection_to_view(
         &corners,
         cube_size,
     );
+}
+
+/// The corners of a folder's cube.
+pub(crate) fn folder_corners(center: Vec3, size: Vec3) -> [Vec3; 8] {
+    std::array::from_fn(|corner| {
+        let sign = Vec3::new(
+            if corner & 1 == 0 { -1.0 } else { 1.0 },
+            if corner & 2 == 0 { -1.0 } else { 1.0 },
+            if corner & 4 == 0 { -1.0 } else { 1.0 },
+        );
+        center + size * 0.5 * sign
+    })
 }
 
 /// Four corners of a camera-aligned billboard centered at `center` with
@@ -292,6 +313,19 @@ pub(crate) fn focused_billboard_pose(
     }
 }
 
+/// Where a camera turned as this one is stands for `corners` to fill the
+/// view.
+fn fit_destination(
+    camera_transform: &Transform,
+    perspective: &PerspectiveProjection,
+    corners: &[Vec3],
+    cube_size: f32,
+) -> Option<Vec3> {
+    let (center, distance) =
+        fit_view_distance(corners, camera_transform.rotation, perspective, cube_size)?;
+    Some(center - camera_transform.forward() * distance)
+}
+
 /// Starts a flight, without turning, to where `corners` fill the view.
 pub(crate) fn fly_to_fit(
     flight: &mut CameraFlight,
@@ -300,14 +334,12 @@ pub(crate) fn fly_to_fit(
     corners: &[Vec3],
     cube_size: f32,
 ) {
-    let Some((center, distance)) =
-        fit_view_distance(corners, camera_transform.rotation, perspective, cube_size)
-    else {
+    let Some(to) = fit_destination(camera_transform, perspective, corners, cube_size) else {
         return;
     };
     flight.flight = Some(Flight {
         from: camera_transform.translation,
-        to: center - camera_transform.forward() * distance,
+        to,
         path: Path::Straight { turn: None },
         elapsed: 0.0,
     });
@@ -527,6 +559,86 @@ mod tests {
         // The near square sits 5 in front of the center.
         assert!((distance - 6.0).abs() < 1e-4);
         assert!(fit_view(&[], Quat::IDENTITY, 1.0, 1.0).is_none());
+    }
+
+    #[test]
+    fn fit_shows_everything_when_nothing_is_selected_in_one_flight() {
+        use bevy::ecs::system::RunSystemOnce;
+        use spatial_viewer_ui::{ControlBindings, ControlInputState, TypingFocus};
+
+        let mut scene = crate::tests::test_scene();
+        let points = [(0, [0.0; 3]), (1, [2.0, 0.0, 0.0]), (2, [4.0, 0.0, 0.0])];
+        scene.projection = crate::catalog_load::tests::test_snapshot(&points, true).projection;
+        let input = crate::folders::FolderViewState::default().layout_input(
+            20.0,
+            &scene.folders,
+            &crate::folders::ManualArrangement::default(),
+        );
+        scene.image_points = crate::folders::lay_out_points(&scene.projection, &input).points;
+        let mut app = App::new();
+        app.insert_resource(scene)
+            .init_resource::<ControlBindings>()
+            .init_resource::<ControlInputState>()
+            .init_resource::<TypingFocus>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<PauseMenuState>()
+            .init_resource::<SelectionState>()
+            .init_resource::<ImageMorph>()
+            .init_resource::<BillboardHover>()
+            .init_resource::<CameraFlight>();
+        app.world_mut().resource_mut::<PauseMenuState>().resume();
+        let camera = app
+            .world_mut()
+            .spawn((
+                Transform::from_xyz(0.0, 0.0, 200.0),
+                Projection::default(),
+                FlyCamera {
+                    yaw: 0.,
+                    pitch: 0.,
+                    sensitivity: 0.002,
+                    velocity: Vec3::ZERO,
+                    velocity_response: 6.5,
+                },
+            ))
+            .id();
+        let fit = ControlBindings::default().slots(Action::FitSelection)[0];
+        let Some(spatial_viewer_ui::Input::Key(fit)) = fit.map(|chord| chord.input) else {
+            panic!("a key fits the selection");
+        };
+        let press = |app: &mut App| {
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.reset_all();
+            keys.press(fit);
+            app.world_mut()
+                .run_system_once(fit_selection_to_view)
+                .unwrap();
+        };
+
+        press(&mut app);
+        let flight = app.world().resource::<CameraFlight>();
+        let everything = flight.destination().expect("F alone fits everything");
+        assert!((everything.x - 40.0).abs() < 0.1, "{everything}");
+
+        // The second tap, part way there, does not start the flight over.
+        let mut flight = app.world_mut().resource_mut::<CameraFlight>();
+        flight.flight.as_mut().unwrap().elapsed = 0.2;
+        app.world_mut()
+            .get_mut::<Transform>(camera)
+            .unwrap()
+            .translation = Vec3::splat(30.0);
+        press(&mut app);
+        let flight = app.world().resource::<CameraFlight>();
+        assert_eq!(flight.flight.as_ref().unwrap().elapsed, 0.2);
+
+        // With a selection, F fits that alone.
+        app.world_mut()
+            .resource_mut::<SelectionState>()
+            .select_only_images([0]);
+        press(&mut app);
+        let flight = app.world().resource::<CameraFlight>();
+        assert!(flight.destination().unwrap().x.abs() < 0.1);
+        assert_eq!(flight.flight.as_ref().unwrap().elapsed, 0.0);
     }
 
     #[test]
