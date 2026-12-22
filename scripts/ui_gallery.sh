@@ -117,17 +117,22 @@ default_border none
 for_window [app_id=".*"] fullscreen enable
 EOF
 
+# Keeps the first 200 MiB of stdin in the given file and discards the rest.
+# The cap is on the log, not the process (`ulimit -f`), because software Vulkan
+# allocates its buffers from files that such a limit would also cover.
+bounded_log() {
+  head -c 209715200 >"$1"
+  cat >/dev/null
+}
+
 # Must run directly in this shell (never in a command substitution subshell)
 # so SWAY_PID is visible to stop_sway and cleanup.
 start_sway() {
   local renderer="$1"
   stop_sway
   HEADLESS_WAYLAND_DISPLAY=""
-  (
-    ulimit -f 204800
-    WLR_BACKENDS=headless WLR_RENDERER="$renderer" WLR_LIBINPUT_NO_DEVICES=1 \
-      exec sway -c "$RT_DIR/sway.conf" >"$RT_DIR/sway.log" 2>&1
-  ) &
+  WLR_BACKENDS=headless WLR_RENDERER="$renderer" WLR_LIBINPUT_NO_DEVICES=1 \
+    sway -c "$RT_DIR/sway.conf" > >(bounded_log "$RT_DIR/sway.log") 2>&1 &
   SWAY_PID=$!
   local socket=""
   for _ in $(seq 1 50); do
@@ -160,11 +165,9 @@ export PULSE_SERVER=/dev/null
 mkdir -p "$OUT_DIR"
 
 set +e
-(
-  ulimit -f 204800
-  exec timeout 120 "$BIN" --api http://127.0.0.1:1 --ui-gallery "$OUT_DIR" >"$RT_DIR/app.log" 2>&1
-)
-status=$?
+# llvmpipe took 66 s on 16 cores, so leave room for smaller machines.
+timeout 600 "$BIN" --api http://127.0.0.1:1 --ui-gallery "$OUT_DIR" 2>&1 | bounded_log "$RT_DIR/app.log"
+status=${PIPESTATUS[0]}
 set -e
 
 if [[ "$status" -ne 0 ]]; then
