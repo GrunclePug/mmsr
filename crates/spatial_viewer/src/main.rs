@@ -704,7 +704,10 @@ fn build_app(
     let camera_speed = navigation_speed(nearest_gap, cell);
     let navigation_reference_distance = cell.max(BILLBOARD_WORLD_SIZE).max(1.0);
     let initial_view_distance = initial_camera_distance(cell, BILLBOARD_WORLD_SIZE);
-    let axis_labels = projection.axis_labels.clone().map(axis_label);
+    let axis_labels = projection
+        .axis_labels
+        .clone()
+        .map(Option::unwrap_or_default);
     // A performance run names its roots and never fetches URLs.
     let perf_roots = std::env::var_os("SPATIAL_VIEWER_PERF_CONFIG")
         .map(|_| {
@@ -3710,12 +3713,6 @@ fn fly_camera_rotation(yaw: f32, pitch: f32) -> Quat {
     Quat::from_axis_angle(Vec3::Y, yaw) * Quat::from_axis_angle(Vec3::X, pitch)
 }
 
-/// Gizmo text for one world axis. The server names its own axes, so an axis
-/// it left unnamed is simply unlabeled rather than a missing lookup.
-fn axis_label(label: Option<String>) -> String {
-    label.unwrap_or_else(|| "None".to_owned())
-}
-
 /// Axis names used to prefix a billboard's coordinate labels; `None` where
 /// the server named no axis.
 fn billboard_axis_labels(axis_labels: &[Option<String>; 3]) -> BillboardAxisLabels {
@@ -4877,7 +4874,7 @@ mod tests {
             camera_speed: 2.0,
             navigation_reference_distance: 6.0,
             initial_view_distance: 15.0,
-            axis_labels: ["None".to_owned(), "None".to_owned(), "None".to_owned()],
+            axis_labels: Default::default(),
             debug_probe_billboard: false,
         }
     }

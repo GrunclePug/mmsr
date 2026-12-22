@@ -439,6 +439,32 @@ impl AxisGizmoLabelVariants {
     }
 }
 
+/// A gizmo label's lines, `scale` times their normal font size: the axis,
+/// then what it stands for. An axis the layout does not name keeps that line
+/// blank, so its letter sits where a named one's does.
+fn gizmo_label_lines(
+    face: AxisGizmoFace,
+    dimension_label: &str,
+    scale: f32,
+) -> [LabelTextLine<'_>; 2] {
+    let dimension_label = match dimension_label.trim() {
+        "" => " ",
+        _ => dimension_label,
+    };
+    [
+        LabelTextLine {
+            text: face_label(face),
+            font_size: GIZMO_AXIS_LABEL_FONT_SIZE * scale,
+            color: axis_label_text_rgba(face),
+        },
+        LabelTextLine {
+            text: dimension_label,
+            font_size: GIZMO_DIMENSION_LABEL_FONT_SIZE * scale,
+            color: [246, 248, 252, 255],
+        },
+    ]
+}
+
 fn build_gizmo_label_variants(
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
@@ -451,48 +477,21 @@ fn build_gizmo_label_variants(
     // the safe extent (and thus the frustum-clipping guarantee) is identical
     // whether or not the label is currently hovered.
     let axis_label_max_width = gizmo_label_safe_half_extent(GIZMO_LABEL_DISTANCE) * 2.0;
-    let axis_label = face_label(face);
     let dimension_label = truncate_label(full_dimension_label, 16);
-    let normal = build_gizmo_label_variant(
-        meshes,
-        materials,
-        images,
-        font,
-        &[
-            LabelTextLine {
-                text: axis_label,
-                font_size: GIZMO_AXIS_LABEL_FONT_SIZE,
-                color: axis_label_text_rgba(face),
-            },
-            LabelTextLine {
-                text: &dimension_label,
-                font_size: GIZMO_DIMENSION_LABEL_FONT_SIZE,
-                color: [246, 248, 252, 255],
-            },
-        ],
-        GIZMO_LABEL_WORLD_HEIGHT,
-        axis_label_max_width,
-    );
-    let hovered = build_gizmo_label_variant(
-        meshes,
-        materials,
-        images,
-        font,
-        &[
-            LabelTextLine {
-                text: axis_label,
-                font_size: GIZMO_AXIS_LABEL_FONT_SIZE * GIZMO_LABEL_HOVER_SCALE,
-                color: axis_label_text_rgba(face),
-            },
-            LabelTextLine {
-                text: full_dimension_label,
-                font_size: GIZMO_DIMENSION_LABEL_FONT_SIZE * GIZMO_LABEL_HOVER_SCALE,
-                color: [246, 248, 252, 255],
-            },
-        ],
-        GIZMO_LABEL_WORLD_HEIGHT * GIZMO_LABEL_HOVER_SCALE,
-        axis_label_max_width,
-    );
+    let mut variant = |dimension_label: &str, scale: f32| {
+        let lines = gizmo_label_lines(face, dimension_label, scale);
+        build_gizmo_label_variant(
+            meshes,
+            materials,
+            images,
+            font,
+            &lines,
+            GIZMO_LABEL_WORLD_HEIGHT * scale,
+            axis_label_max_width,
+        )
+    };
+    let normal = variant(&dimension_label, 1.0);
+    let hovered = variant(full_dimension_label, GIZMO_LABEL_HOVER_SCALE);
     AxisGizmoLabelVariants { normal, hovered }
 }
 /// Sizes the gizmo's viewport to the window, or turns it off when the
@@ -1717,13 +1716,43 @@ mod tests {
     #[test]
     fn each_end_shows_its_own_pole_label_when_the_server_sends_them() {
         let labels = AxisGizmoLabels {
-            dimension_labels: ["dark ↔ bright".into(), "Seed".into(), "None".into()],
+            dimension_labels: ["dark ↔ bright".into(), "Seed".into(), String::new()],
             pole_labels: [Some(["dark".into(), "bright".into()]), None, None],
         };
         assert_eq!(labels.face_text(AxisGizmoFace::NegativeX), "dark");
         assert_eq!(labels.face_text(AxisGizmoFace::PositiveX), "bright");
         assert_eq!(labels.face_text(AxisGizmoFace::NegativeY), "Seed");
         assert_eq!(labels.face_text(AxisGizmoFace::PositiveY), "Seed");
+    }
+
+    /// An axis the layout does not name shows its letter alone, where and as
+    /// large as a named one's, rather than over a caption saying "None".
+    #[test]
+    fn an_unnamed_axis_shows_only_its_letter_in_the_usual_place() {
+        let face = AxisGizmoFace::PositiveY;
+        let font = crate::label_font::load_label_font();
+        // The label's height in the world, and the rows its text covers.
+        let drawn = |dimension_label: &str| {
+            let lines = gizmo_label_lines(face, dimension_label, 1.0);
+            let label = render_label_text(&font, &lines, GIZMO_LABEL_WORLD_HEIGHT, 10.0);
+            let row_bytes = label.image.width() as usize * 4;
+            let pixels = label.image.data.as_ref().expect("label pixels");
+            let rows: Vec<usize> = pixels
+                .chunks(row_bytes)
+                .enumerate()
+                .filter(|(_, row)| row.chunks(4).any(|pixel| pixel[3] > 0))
+                .map(|(index, _)| index)
+                .collect();
+            (label.world_size.y, label.image.height(), rows)
+        };
+        let named = drawn("Seed");
+        let unnamed = drawn("");
+        assert_eq!((named.0, named.1), (unnamed.0, unnamed.1));
+        assert_eq!(named.2.first(), unnamed.2.first());
+        assert!(
+            *unnamed.2.last().unwrap() < unnamed.1 as usize * 2 / 3,
+            "nothing under the letter: {unnamed:?}"
+        );
     }
 
     /// Relative luminance per WCAG, for contrast checks.

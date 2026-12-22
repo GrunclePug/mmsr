@@ -65,8 +65,8 @@ use crate::scores::scored_point_color;
 use crate::session_stream::SessionStreamTask;
 use crate::sources_store::{assign_entry_ids, legacy_url_catalogs, local_roots, save_last_sources};
 use crate::{
-    axis_label, billboard_axis_labels, drop_in_background, initial_camera_distance,
-    navigation_speed, place_camera_at_initial_view, place_camera_at_pose, point_cloud_point_size,
+    billboard_axis_labels, drop_in_background, initial_camera_distance, navigation_speed,
+    place_camera_at_initial_view, place_camera_at_pose, point_cloud_point_size,
     set_scene_camera_far_plane, ExplorerScene, FlyCamera, FlyCameraProjectionQuery,
     FlyCameraTransformQuery,
 };
@@ -1657,7 +1657,10 @@ pub(crate) fn apply_projection_to_scene(
     let camera_speed = navigation_speed(nearest_gap, cell);
     let navigation_reference_distance = cell.max(scene.billboard_world_size).max(1.0);
     let initial_view_distance = initial_camera_distance(cell, scene.billboard_world_size);
-    let axis_labels = projection.axis_labels.clone().map(axis_label);
+    let axis_labels = projection
+        .axis_labels
+        .clone()
+        .map(Option::unwrap_or_default);
 
     cloud.rebuild_from_layout(
         commands,
