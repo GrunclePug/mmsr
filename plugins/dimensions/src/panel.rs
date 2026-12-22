@@ -149,7 +149,7 @@ impl Controls {
         let mut children: Vec<_> = (0..3)
             .map(|axis| ControlWidget::Select {
                 id: AXIS_IDS[axis].into(),
-                label: AXIS_LABELS[axis].into(),
+                label: format!("{} axis", AXIS_LABELS[axis]),
                 detail: place_score
                     .as_deref()
                     .filter(|_| axis == 2)
@@ -159,7 +159,7 @@ impl Controls {
                 disabled: false,
                 submits: false,
                 searchable: true,
-                compact: true,
+                compact: false,
                 placeholder: None,
                 submit_action: None,
                 persist: ControlPersist::View,
