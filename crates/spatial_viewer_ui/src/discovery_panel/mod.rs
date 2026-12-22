@@ -111,7 +111,8 @@ pub struct DiscoverPanelPlugin;
 
 impl Plugin for DiscoverPanelPlugin {
     fn build(&self, app: &mut App) {
-        app.add_message::<crate::WorldRightClick>()
+        app.add_systems(Update, collapse_right_drawers)
+            .add_message::<crate::WorldRightClick>()
             .init_resource::<crate::UiInputCapture>()
             .init_resource::<Panel>()
             .init_resource::<TargetViewportTexture>()
@@ -457,6 +458,37 @@ pub fn input(
             in_world.as_deref(),
             ui_capture.as_deref_mut(),
         );
+    }
+}
+
+/// Collapses the right column's drawers each time Discover is asked for, as its
+/// entry key does the Catalog panel: open, they cover the gallery's close key
+/// and Tile size slider. They stay where the user puts them after that.
+fn collapse_right_drawers(
+    pause: Res<PauseMenuState>,
+    mut answered: Local<u32>,
+    navigation: Option<ResMut<crate::NavigationSettings>>,
+    debug: Option<ResMut<crate::DebugSettings>>,
+    metrics: Option<ResMut<crate::PerformanceMetrics>>,
+    plugins: Option<ResMut<crate::plugin_surfaces::PluginUiSurfaces>>,
+) {
+    if *answered == pause.discover_requests {
+        return;
+    }
+    *answered = pause.discover_requests;
+    if let Some(mut navigation) = navigation.filter(|it| it.speed_pill_expanded) {
+        navigation.speed_pill_expanded = false;
+    }
+    if let Some(mut debug) = debug.filter(|it| it.debug_pill_expanded) {
+        debug.debug_pill_expanded = false;
+    }
+    if let Some(mut metrics) = metrics.filter(|it| it.metrics_pill_expanded) {
+        metrics.metrics_pill_expanded = false;
+    }
+    if let Some(mut plugins) = plugins {
+        for module_key in plugins.expanded_right_column() {
+            plugins.set_user_collapsed(&module_key, true);
+        }
     }
 }
 

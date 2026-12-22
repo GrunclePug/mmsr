@@ -482,6 +482,20 @@ impl PluginUiSurfaces {
         self.revision = self.revision.wrapping_add(1);
     }
 
+    /// Modules whose panel in the right column is expanded and has a key to
+    /// expand it again.
+    pub(crate) fn expanded_right_column(&self) -> Vec<String> {
+        self.panels
+            .values()
+            .filter(|spec| {
+                spec.anchor == PluginPanelAnchor::RightColumn
+                    && spec.collapsible
+                    && self.is_panel_expanded(spec)
+            })
+            .map(|spec| spec.module_key.clone())
+            .collect()
+    }
+
     /// Sets an explicit host-owned collapse override for `module_key`.
     pub fn set_user_collapsed(&mut self, module_key: &str, collapsed: bool) {
         if self.user_collapsed.insert(module_key.to_owned(), collapsed) != Some(collapsed) {

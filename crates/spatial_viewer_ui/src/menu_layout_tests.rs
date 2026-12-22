@@ -6274,4 +6274,101 @@ mod discover_layout_tests {
             }
         }
     }
+
+    #[test]
+    fn asking_for_discover_collapses_the_right_drawers_once() {
+        use crate::plugin_surfaces::{
+            PluginPanelAnchor, PluginUiNode, PluginUiPanelSpec, PluginUiSurfaces, PluginUiWidget,
+        };
+
+        let mut app = discover_in(true);
+        app.insert_resource(crate::NavigationSettings::new(10.0, 10.0))
+            .init_resource::<crate::DebugSettings>()
+            .init_resource::<crate::PerformanceMetrics>()
+            .init_resource::<PluginUiSurfaces>();
+        app.world_mut()
+            .resource_mut::<PluginUiSurfaces>()
+            .upsert_panel(PluginUiPanelSpec {
+                module_key: "drawer".into(),
+                plugin_alias: "test".into(),
+                title: "Drawer".into(),
+                anchor: PluginPanelAnchor::RightColumn,
+                visible: true,
+                collapsible: true,
+                expanded: true,
+                max_size: Vec2::new(200.0, 100.0),
+                root: PluginUiNode::new(
+                    "root",
+                    PluginUiWidget::Column {
+                        layout: Default::default(),
+                        children: Vec::new(),
+                    },
+                ),
+            });
+        let expand = |app: &mut App| {
+            let world = app.world_mut();
+            world
+                .resource_mut::<crate::NavigationSettings>()
+                .speed_pill_expanded = true;
+            world
+                .resource_mut::<crate::DebugSettings>()
+                .debug_pill_expanded = true;
+            world
+                .resource_mut::<crate::PerformanceMetrics>()
+                .metrics_pill_expanded = true;
+            world
+                .resource_mut::<PluginUiSurfaces>()
+                .set_user_collapsed("drawer", false);
+        };
+        let expanded = |app: &App| {
+            let world = app.world();
+            [
+                world
+                    .resource::<crate::NavigationSettings>()
+                    .speed_pill_expanded,
+                world.resource::<crate::DebugSettings>().debug_pill_expanded,
+                world
+                    .resource::<crate::PerformanceMetrics>()
+                    .metrics_pill_expanded,
+                !world
+                    .resource::<PluginUiSurfaces>()
+                    .expanded_right_column()
+                    .is_empty(),
+            ]
+        };
+        expand(&mut app);
+        settle(&mut app);
+        assert_eq!(expanded(&app), [true; 4], "closed Discover leaves drawers");
+        for _ in 0..2 {
+            app.world_mut()
+                .resource_mut::<PauseMenuState>()
+                .open_discovery();
+            settle(&mut app);
+            assert_eq!(expanded(&app), [false; 4]);
+            // Opened again by hand, they stay open while Discover is.
+            expand(&mut app);
+            settle(&mut app);
+            assert_eq!(expanded(&app), [true; 4]);
+        }
+
+        let written = |app: &App| {
+            let world = app.world();
+            [
+                world.get_resource_change_ticks::<crate::NavigationSettings>(),
+                world.get_resource_change_ticks::<crate::DebugSettings>(),
+                world.get_resource_change_ticks::<crate::PerformanceMetrics>(),
+                world.get_resource_change_ticks::<PluginUiSurfaces>(),
+            ]
+            .map(|ticks| ticks.unwrap().changed)
+        };
+        let mut request = || {
+            app.world_mut()
+                .resource_mut::<PauseMenuState>()
+                .open_discovery();
+            settle(&mut app);
+            written(&app)
+        };
+        let collapsed = request();
+        assert_eq!(request(), collapsed, "nothing is open, nothing is written");
+    }
 }

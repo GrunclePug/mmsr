@@ -718,6 +718,10 @@ pub struct PauseMenuState {
     /// the pause overlay (`paused`). Kept separate so opening Discover from the
     /// world or the catalog sources overlay never leaves a pause screen behind.
     pub discover_open: bool,
+    /// How many times Discover was asked for, open already or not. Whoever
+    /// answers a request rather than the open state compares it with the
+    /// last count it saw.
+    pub discover_requests: u32,
 }
 
 /// A right press released while the scene is live before it became a look-drag.
@@ -2020,6 +2024,7 @@ impl PauseMenuState {
     pub fn open_discovery(&mut self) {
         self.paused = false;
         self.discover_open = true;
+        self.discover_requests = self.discover_requests.wrapping_add(1);
         self.screen = PauseScreen::Discover;
     }
 
@@ -5634,7 +5639,7 @@ mod tests {
             .insert_resource(PauseMenuState {
                 paused: true,
                 screen: PauseScreen::Settings,
-                discover_open: false,
+                ..default()
             })
             .add_systems(
                 Update,
