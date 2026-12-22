@@ -6219,4 +6219,59 @@ mod discover_layout_tests {
             .collect();
         assert!(busy.is_empty(), "an idle frame rewrote {busy:#?}");
     }
+
+    fn discover_in(mode_3d: bool) -> App {
+        let mut app = rv_app(UVec2::new(1440, 900));
+        app.world_mut().resource_mut::<PauseMenuState>().resume();
+        app.world_mut()
+            .resource_mut::<crate::DiscoverInWorld>()
+            .enabled = mode_3d;
+        app.world_mut().resource_mut::<Panel>().offer = sample_offer(true);
+        app.update();
+        app
+    }
+
+    #[test]
+    fn discover_opens_on_the_tab_asked_for_in_2d_and_3d() {
+        for mode_3d in [false, true] {
+            for (ask, expected) in [
+                (
+                    (|panel| panel.open_plain()) as fn(&mut Panel),
+                    DiscoveryWorkspace::Pools,
+                ),
+                (
+                    |panel| {
+                        panel.review.items = sample_review_items(3, false);
+                        panel.open_target("seed.png".into());
+                    },
+                    DiscoveryWorkspace::Target,
+                ),
+                (
+                    |panel| {
+                        panel.pending = 3;
+                        panel.open_plain();
+                    },
+                    DiscoveryWorkspace::Review,
+                ),
+            ] {
+                let mut app = discover_in(mode_3d);
+                ask(&mut app.world_mut().resource_mut::<Panel>());
+                app.world_mut()
+                    .resource_mut::<PauseMenuState>()
+                    .open_discovery();
+                settle(&mut app);
+                let panel = app.world().resource::<Panel>();
+                assert_eq!(panel.workspace, expected, "3D: {mode_3d}");
+                assert_eq!(
+                    panel
+                        .actions
+                        .iter()
+                        .any(|action| matches!(action, DiscoveryUiAction::FetchReviewPage { .. })),
+                    expected != DiscoveryWorkspace::Pools,
+                    "a Review list from before must take in what arrived while \
+                     Discover was closed, also when its tab is opened later"
+                );
+            }
+        }
+    }
 }

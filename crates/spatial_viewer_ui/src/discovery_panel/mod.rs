@@ -520,7 +520,6 @@ pub(crate) fn image_aspect(
 fn handle_shell_input(
     mut panel: ResMut<Panel>,
     pause: Res<PauseMenuState>,
-    in_world: Option<Res<DiscoverInWorld>>,
     time: Option<Res<Time<Real>>>,
     controls: ControlInput,
     mut combo: ResMut<MenuCombobox>,
@@ -554,16 +553,13 @@ fn handle_shell_input(
     let open = pause.discovering();
     if open && !panel.was_open {
         panel.was_open = true;
-        if in_world.as_deref().is_some_and(|world| world.enabled)
-            && panel.workspace != DiscoveryWorkspace::Review
-        {
-            panel.workspace = DiscoveryWorkspace::Review;
-        }
         if panel.offer.semantic_target {
             panel.target_tab_latched_during_open = true;
         }
         panel.push_action(DiscoveryUiAction::RefreshState);
-        if panel.workspace == DiscoveryWorkspace::Review {
+        // Images may have arrived since Review was last listed, and switching
+        // to its tab later only loads a list that is empty.
+        if panel.workspace == DiscoveryWorkspace::Review || !panel.review.items.is_empty() {
             panel.request_review_reload(true);
         }
     } else if !open && panel.was_open {
