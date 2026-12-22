@@ -55,8 +55,9 @@ use bevy::{
 use spatial_viewer_ui::{BillboardFacingAxis, BillboardFacingSettings};
 
 use crate::{
-    image_loading::BillboardPoint,
-    manual_spacing::BillboardHit,
+    image_loading::{BillboardPoint, MediaBillboard},
+    image_morph::ImageMorph,
+    manual_spacing::{nearest_picture_hit, BillboardHit},
     media_decode::{
         base_tile_mip_byte_range, mid_tile_mip_byte_range, BillboardTextureEncoding,
         BillboardTextureFormat, EncodedBaseTile, EncodedMidTile, BASE_TILE_BC1_BYTES,
@@ -4281,6 +4282,25 @@ pub(crate) struct BasePickContext<'w> {
 }
 
 impl BasePickContext<'_> {
+    /// The nearest picture under a ray, whatever shows it: its loaded
+    /// billboard, an atlas tile or a morph.
+    pub(crate) fn nearest_shown_picture(
+        &self,
+        ray_origin: Vec3,
+        ray_direction: Vec3,
+        camera_transform: &GlobalTransform,
+        billboard_size: f32,
+        billboards: &Query<(&MediaBillboard, &GlobalTransform, &Visibility)>,
+        morph: &ImageMorph,
+    ) -> Option<BillboardHit> {
+        let hero_hit =
+            nearest_picture_hit(ray_origin, ray_direction, billboard_size, billboards, morph);
+        if morph.is_displacing() {
+            return hero_hit;
+        }
+        self.combine_hit(hero_hit, ray_origin, ray_direction, camera_transform)
+    }
+
     pub(crate) fn combine_hit(
         &self,
         hero_hit: Option<BillboardHit>,
@@ -4649,6 +4669,66 @@ mod tests {
             media_rev: 0,
             primary_rev: 0,
             tile: None,
+        }
+    }
+
+    impl BaseBillboardAtlas {
+        /// Shows one square picture at `position`, from a mid tile or a base
+        /// one.
+        pub(crate) fn showing_picture_at(position: Vec3, world_size: f32, mid: bool) -> Self {
+            let point = test_point(1, position, UVec2::splat(1024));
+            let world = World::new();
+            let mut queue = bevy::ecs::world::CommandQueue::default();
+            let mut bridge = BaseAtlasRenderBridge::default();
+            let mut tiers = BillboardTierStore::default();
+            let mut atlas = Self::default();
+            atlas.configure_device(
+                BillboardTextureEncoding {
+                    format: BillboardTextureFormat::Bc7,
+                    max_texture_side: 4096,
+                },
+                16,
+            );
+            tiers.rebuild_for_points(std::slice::from_ref(&point), false, |_| 4 * 1024 * 1024);
+            atlas.rebuild_for_points(
+                &mut Commands::new(&mut queue, &world),
+                &mut Assets::default(),
+                &Assets::default(),
+                &Assets::default(),
+                &mut Assets::default(),
+                &mut bridge,
+                &[point],
+                world_size,
+                6 * 1024 * 1024 * 1024,
+                false,
+                &mut tiers,
+            );
+            if mid {
+                let tile = EncodedMidTile {
+                    source_size: UVec2::splat(1024),
+                    avg_rgba: [128, 128, 128, 255],
+                    has_alpha: false,
+                    bc7: true,
+                    mips: vec![0; MID_TILE_BC7_BYTES],
+                };
+                atlas.install_mid_tile_with_victim(
+                    1,
+                    tile,
+                    &mut bridge,
+                    None,
+                    None,
+                    None,
+                    true,
+                    false,
+                    None,
+                    &mut tiers,
+                );
+            } else {
+                let tile = test_tile(1024, 1024, false);
+                atlas.install_tile(1, tile, &mut bridge, None, Vec3::ZERO, &mut tiers);
+            }
+            assert!(atlas.is_tile_visible_on_base(1));
+            atlas
         }
     }
 

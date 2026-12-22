@@ -37,7 +37,7 @@ use crate::folders::{new_folder_center, Folder, FolderCommand, FolderKey};
 use crate::image_loading::{BillboardPoint, MediaBillboard};
 use crate::image_morph::ImageMorph;
 use crate::item_actions::{drive_item_actions, ItemActionCommand, ItemActionParams, ItemActions};
-use crate::manual_spacing::{cursor_world_ray, nearest_picture_hit};
+use crate::manual_spacing::cursor_world_ray;
 use crate::media_decode::{still_frame_arguments, MediaLocation, VideoSource};
 use crate::media_probe::{MediaInfo, MediaProbe, MediaProbes};
 use crate::media_settings::{MediaSettings, SubtitleChoice, VideoFileSettings};
@@ -287,18 +287,14 @@ fn open_billboard_menu(
     else {
         return;
     };
-    let hero_hit = nearest_picture_hit(
+    let billboard_hit = base_pick.nearest_shown_picture(
         ray_origin,
         ray_direction,
+        camera_global,
         scene.billboard_world_size,
         &billboards,
         &media.morph,
     );
-    let billboard_hit = if media.morph.is_displacing() {
-        hero_hit
-    } else {
-        base_pick.combine_hit(hero_hit, ray_origin, ray_direction, camera_global)
-    };
     let card_distance = discover_cards
         .iter()
         .filter(|(_, visibility)| visibility.get())

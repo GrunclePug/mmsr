@@ -35,11 +35,14 @@ use spatial_viewer_ui::{
 use super::menu::{window_menu_model, LiveWindowMenuCommand, LiveWindowMenuTarget};
 use super::scan_codes::{key_code, scan_code};
 use super::{LiveScreen, LiveWindow, LiveWindowBar, LiveWindowContent};
+use crate::base_atlas::BasePickContext;
 use crate::billboard_menu::WorldRightClick;
 use crate::discover_world::{DiscoverCardSurface, DiscoverGalleryBar, DiscoverGallerySurface};
 use crate::image_loading::MediaBillboard;
-use crate::manual_spacing::{nearest_billboard_hit, SelectionState};
+use crate::image_morph::ImageMorph;
+use crate::manual_spacing::SelectionState;
 use crate::video_controls::ray_rect_hit;
+use crate::video_strip::{nearest_strip_hit, VideoStripHitQuery};
 use crate::{cursor_to_render_target_position, ExplorerScene, FlyCamera, RightDragCursorState};
 
 /// Every part quad is a unit square scaled to size.
@@ -246,8 +249,12 @@ impl PointerRay<'_, '_> {
     /// The cursor ray through the camera pose the world was last drawn
     /// from, the space hit tests share with every part's global transform.
     fn drawn(&self) -> Option<(Vec3, Vec3)> {
+        self.ray_through(self.drawn_camera_pose()?)
+    }
+
+    fn drawn_camera_pose(&self) -> Option<&GlobalTransform> {
         let (_, pose, _) = self.camera.single().ok()?;
-        self.ray_through(pose)
+        Some(pose)
     }
 
     /// The cursor ray through the camera's pose this frame, for moving
@@ -306,6 +313,9 @@ pub(super) fn track_live_window_pointer(
     discover_parts: DiscoverPartQuery,
     windows: Query<&LiveWindow>,
     billboards: Query<(&MediaBillboard, &GlobalTransform, &Visibility)>,
+    base_pick: BasePickContext,
+    morph: Res<ImageMorph>,
+    video_strips: VideoStripHitQuery,
     interface: InterfaceNodes,
     mut pointer: ResMut<LiveWindowPointer>,
     mut view_pointer: ResMut<ViewPointer>,
@@ -328,7 +338,9 @@ pub(super) fn track_live_window_pointer(
         && !capture.pointer_over_ui
         && !capture.pointer_over_discover_bar
     {
-        if let Some((origin, direction)) = ray.drawn() {
+        if let (Some((origin, direction)), Some(camera_pose)) =
+            (ray.drawn(), ray.drawn_camera_pose())
+        {
             // A visible translate gizmo draws over the whole scene and owns
             // presses on its arrows even when a live window sits behind it.
             let over_gizmo = gizmo
@@ -357,26 +369,34 @@ pub(super) fn track_live_window_pointer(
                         })
                     })
                     .min_by(|left, right| left.distance.total_cmp(&right.distance));
-                // A picture or Discover gallery surface/bar in front of the
-                // window keeps the pointer (even when Discover itself yielded
-                // to a closer atlas picture or video strip).
-                let nearest_picture = nearest_billboard_hit(
-                    origin,
-                    direction,
-                    scene.billboard_world_size,
-                    &billboards,
-                );
-                let nearest_discover = discover_parts
-                    .iter()
-                    .filter(|(_, visibility)| visibility.get())
-                    .filter_map(|(transform, _)| {
-                        ray_rect_hit(origin, direction, transform, UNIT_HALF_EXTENTS)
-                            .map(|(distance, _)| distance)
-                    })
-                    .min_by(f32::total_cmp);
+                // A picture, video strip or Discover gallery surface/bar in
+                // front of the window keeps the pointer (even when Discover
+                // itself yielded to a closer picture or strip).
                 pointer.hovered = nearest_window.filter(|hit| {
-                    nearest_picture.is_none_or(|picture| hit.distance < picture.distance)
-                        && nearest_discover.is_none_or(|discover| hit.distance < discover)
+                    let nearest_picture = base_pick
+                        .nearest_shown_picture(
+                            origin,
+                            direction,
+                            camera_pose,
+                            scene.billboard_world_size,
+                            &billboards,
+                            &morph,
+                        )
+                        .map(|hit| hit.distance);
+                    let nearest_strip = nearest_strip_hit(origin, direction, &video_strips, None)
+                        .map(|hit| hit.distance);
+                    let nearest_discover = discover_parts
+                        .iter()
+                        .filter(|(_, visibility)| visibility.get())
+                        .filter_map(|(transform, _)| {
+                            ray_rect_hit(origin, direction, transform, UNIT_HALF_EXTENTS)
+                                .map(|(distance, _)| distance)
+                        })
+                        .min_by(f32::total_cmp);
+                    [nearest_picture, nearest_strip, nearest_discover]
+                        .into_iter()
+                        .flatten()
+                        .all(|other| hit.distance < other)
                 });
             }
         }
@@ -837,6 +857,7 @@ fn frame_projection(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::base_atlas::BaseBillboardAtlas;
 
     #[test]
     fn view_only_content_takes_no_input_but_hides_the_world() {
@@ -854,6 +875,123 @@ mod tests {
             assert_eq!(pointer.content_hovered().is_some(), routed);
         }
         assert!(!LiveWindowPointer::default().content_covers_pointer());
+    }
+
+    /// Something in the world that is not a loaded billboard.
+    #[derive(Clone, Copy, Debug)]
+    enum Shown {
+        BaseTile,
+        MidTile,
+        MorphItem,
+        VideoStrip,
+    }
+
+    /// A live window 10 units ahead of the pointer and `shown` at `distance`,
+    /// after the pointer was tracked.
+    fn app_with_window_and(shown: Shown, distance: f32) -> App {
+        use crate::video_controls::VideoControlsOwner;
+        use crate::video_strip::VideoStripPart;
+        use bevy::camera::RenderTargetInfo;
+
+        let mut app = App::new();
+        app.init_resource::<PauseMenuState>()
+            .insert_resource(crate::tests::test_scene())
+            .init_resource::<RenderResolutionSettings>()
+            .init_resource::<LivePassthrough>()
+            .init_resource::<RightDragCursorState>()
+            .init_resource::<LiveWindowPointer>()
+            .init_resource::<ViewPointer>()
+            .init_resource::<UiInputCapture>()
+            .init_resource::<ImageMorph>()
+            .add_systems(Update, track_live_window_pointer);
+        let mut window = Window {
+            resolution: (800, 600).into(),
+            ..default()
+        };
+        window.set_cursor_position(Some(Vec2::new(400.0, 300.0)));
+        app.world_mut()
+            .spawn((window, CursorOptions::default(), PrimaryWindow));
+        let projection = Projection::from(PerspectiveProjection::default());
+        let mut camera = Camera::default();
+        camera.computed.target_info = Some(RenderTargetInfo {
+            physical_size: UVec2::new(800, 600),
+            scale_factor: 1.0,
+        });
+        camera.computed.clip_from_view = projection.get_clip_from_view();
+        app.world_mut().spawn((
+            camera,
+            Transform::IDENTITY,
+            GlobalTransform::IDENTITY,
+            FlyCamera {
+                yaw: 0.0,
+                pitch: 0.0,
+                sensitivity: 0.002,
+                velocity: Vec3::ZERO,
+                velocity_response: 6.5,
+            },
+        ));
+        let quad_at = |distance: f32| {
+            let pose = Transform::from_xyz(0.0, 0.0, -distance).with_scale(Vec3::splat(4.0));
+            (GlobalTransform::from(pose), InheritedVisibility::VISIBLE)
+        };
+        let window = app.world_mut().spawn_empty().id();
+        app.world_mut()
+            .spawn((LiveWindowContent::for_test(window), quad_at(10.0)));
+
+        let position = Vec3::NEG_Z * distance;
+        let world_size = crate::BILLBOARD_WORLD_SIZE;
+        match shown {
+            Shown::BaseTile | Shown::MidTile => {
+                let mid = matches!(shown, Shown::MidTile);
+                app.insert_resource(BaseBillboardAtlas::showing_picture_at(
+                    position, world_size, mid,
+                ));
+            }
+            Shown::MorphItem => {
+                let mut points = crate::image_morph::tests::scattered(1);
+                points[0].position = position;
+                app.insert_resource(ImageMorph::displacing(&points, Transform::IDENTITY));
+            }
+            Shown::VideoStrip => {
+                app.world_mut().spawn((
+                    VideoStripPart::Panel,
+                    VideoControlsOwner::Billboard(1),
+                    quad_at(distance),
+                ));
+            }
+        }
+        app.update();
+        app
+    }
+
+    fn assert_keeps_the_pointer_from_a_window_behind_it(shown: Shown) {
+        for (distance, window_has_it) in [(5.0, false), (15.0, true)] {
+            let app = app_with_window_and(shown, distance);
+            let hovered = app.world().resource::<LiveWindowPointer>().hovered;
+            assert_eq!(hovered.is_some(), window_has_it, "{shown:?} at {distance}");
+            let capture = app.world().resource::<UiInputCapture>();
+            assert_eq!(capture.pointer_over_live_window, window_has_it);
+        }
+    }
+
+    #[test]
+    fn a_base_tile_in_front_of_a_window_keeps_the_pointer() {
+        assert_keeps_the_pointer_from_a_window_behind_it(Shown::BaseTile);
+    }
+
+    #[test]
+    fn a_mid_tile_in_front_of_a_window_keeps_the_pointer() {
+        assert_keeps_the_pointer_from_a_window_behind_it(Shown::MidTile);
+    }
+
+    #[test]
+    fn a_morphing_picture_in_front_of_a_window_keeps_the_pointer() {
+        assert_keeps_the_pointer_from_a_window_behind_it(Shown::MorphItem);
+    }
+
+    #[test]
+    fn a_video_strip_in_front_of_a_window_keeps_the_pointer() {
+        assert_keeps_the_pointer_from_a_window_behind_it(Shown::VideoStrip);
     }
 
     fn project(projection: &FrameProjection, frame: [f64; 2]) -> [f64; 2] {
