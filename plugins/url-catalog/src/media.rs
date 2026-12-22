@@ -19,6 +19,7 @@ use url_catalog::{
     DownloadProgress, FetchError, FetchEvent, FetchOptions, FetchedCatalog, FetchedItem, MediaKind,
 };
 
+use crate::lock_file::LockFile;
 use crate::schema::PluginSettings;
 
 pub use url_catalog::legacy_cache_dir;
@@ -107,7 +108,7 @@ pub(crate) fn refresh_versioned_cache(
 pub(crate) fn init_cache_for_worker(
     data_dir: &Path,
     settings: &PluginSettings,
-) -> Result<(CachePaths, File)> {
+) -> Result<(CachePaths, LockFile)> {
     let paths = refresh_versioned_cache(data_dir, settings)?;
     let lock_file = open_fetched_lock(&paths.version_dir)?;
     match lock_file.try_lock() {
@@ -131,15 +132,9 @@ pub(crate) fn init_cache_for_worker(
     Ok((paths, lock_file))
 }
 
-fn open_fetched_lock(version_dir: &Path) -> Result<File> {
+fn open_fetched_lock(version_dir: &Path) -> Result<LockFile> {
     let path = version_dir.join(FETCHED_LOCK_FILE);
-    OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(&path)
-        .with_context(|| format!("open fetched cache lock {}", path.display()))
+    LockFile::open(&path).with_context(|| format!("open fetched cache lock {}", path.display()))
 }
 
 pub use spatial_sdk::file_stamp;

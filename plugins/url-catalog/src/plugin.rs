@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, RwLock};
@@ -32,6 +31,7 @@ use crate::actions::{
     ACTION_OPEN_SOURCE_URL, CAP_DOWNLOADED, CAP_HAS_LINKED_PAGE, CAP_HAS_SOURCE_URL, CAP_ORIGIN,
     CAP_STREAMABLE,
 };
+use crate::lock_file::LockFile;
 use crate::media::{
     default_mime_for_kind, fetch_bounded_copy, file_stamp, init_cache_for_worker, legacy_cache_dir,
     mime_for_path, refresh_versioned_cache, CachePaths, MediaBackend, UrlCatalogBackend,
@@ -117,7 +117,7 @@ struct CachedInit {
     data_dir: PathBuf,
     fingerprint: String,
     paths: CachePaths,
-    _shared_lock: File,
+    _shared_lock: LockFile,
 }
 
 struct Inner {

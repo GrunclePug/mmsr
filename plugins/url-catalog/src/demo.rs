@@ -18,6 +18,7 @@ use spatial_sdk::CancelToken;
 use url_catalog::{FetchEvent, FetchedItem, MediaKind, UrlHierarchy};
 
 use crate::crawler::transport;
+use crate::lock_file::LockFile;
 use crate::media::publish_file;
 
 pub(super) const CACHE_NAME: &str = "animal-demo-v1";
@@ -151,7 +152,7 @@ struct Photo {
 // source ingests (or two viewer instances) may share the same plugin cache.
 struct Cache {
     directory: PathBuf,
-    _lock: File,
+    _lock: LockFile,
     sources: HashSet<String>,
     digests: HashSet<String>,
 }
@@ -159,12 +160,7 @@ struct Cache {
 impl Cache {
     fn open(directory: &Path) -> Result<Self> {
         fs::create_dir_all(directory)?;
-        let lock = File::options()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(directory.join(".lock"))?;
+        let lock = LockFile::open(&directory.join(".lock"))?;
         lock.try_lock().context("Animal demo is already loading")?;
         Ok(Self {
             directory: directory.to_owned(),
