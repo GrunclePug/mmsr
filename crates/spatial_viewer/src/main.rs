@@ -1,5 +1,7 @@
 use anyhow::{bail, Context, Result};
-use bevy::app::{TaskPoolOptions, TaskPoolPlugin, TaskPoolThreadAssignmentPolicy};
+use bevy::app::{
+    PluginGroupBuilder, TaskPoolOptions, TaskPoolPlugin, TaskPoolThreadAssignmentPolicy,
+};
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::visibility::RenderLayers;
 use bevy::camera::RenderTarget;
@@ -14,7 +16,7 @@ use bevy::render::{
     render_asset::RenderAssetBytesPerFrame,
     render_resource::{Extent3d, TextureDimension, TextureFormat, TextureUsages},
     renderer::{RenderAdapterInfo, RenderDevice},
-    settings::Backends,
+    settings::{Backends, RenderCreation},
     view::Hdr,
     RenderPlugin,
 };
@@ -64,6 +66,8 @@ use spatial_viewer_ui::{
     DEFAULT_SPLAT_FILL_RADIUS, DEFAULT_SPLAT_GAUSSIANS_PER_PIXEL,
 };
 
+#[cfg(test)]
+mod app_start_tests;
 mod arrangement_history;
 mod arrangement_store;
 mod audio_stream;
@@ -375,8 +379,8 @@ fn lower_background_worker_priority() {
 /// Bevy's default plugins as the viewer configures them.
 fn viewer_default_plugins(
     decode_budget: usize,
-    render_creation: bevy::render::settings::RenderCreation,
-) -> bevy::app::PluginGroupBuilder {
+    render_creation: RenderCreation,
+) -> PluginGroupBuilder {
     DefaultPlugins
         .set(TaskPoolPlugin {
             task_pool_options: media_decode_task_pool_options(decode_budget),
@@ -613,6 +617,27 @@ fn startup_sources(
 fn main() -> Result<()> {
     desktop_windows::maybe_run_input_helper_from_args();
     let args = ViewerArgs::parse()?;
+    let mut app = build_app(
+        args,
+        splat::dlss::create_render_device,
+        viewer_default_plugins,
+    )?;
+    match app.run() {
+        AppExit::Success => Ok(()),
+        AppExit::Error(code) => anyhow::bail!("viewer exited with error code {code}"),
+    }
+}
+
+/// Builds the whole viewer, up to running it. `app_start_tests` builds it here
+/// too, so every plugin and system belongs in this function and not in `main`.
+///
+/// Only the graphics device and Bevy's default plugins are the caller's, since
+/// those need a GPU and a desktop.
+fn build_app(
+    args: ViewerArgs,
+    create_render_device: impl FnOnce(Backends) -> (RenderCreation, splat::dlss::DlssCapability),
+    default_plugins: impl FnOnce(usize, RenderCreation) -> PluginGroupBuilder,
+) -> Result<App> {
     let gallery_mode = args.ui_gallery.is_some();
     let client = match &args.api_token {
         Some(token) => SpatialApiClient::new(&args.api).with_token(token),
@@ -776,8 +801,7 @@ fn main() -> Result<()> {
 
     // Create the render device before `DefaultPlugins` so NGX Vulkan instance
     // and device extensions are registered when compiled with `--features dlss`.
-    let (render_creation, dlss_capability) =
-        splat::dlss::create_render_device(preferred_render_backends());
+    let (render_creation, dlss_capability) = create_render_device(preferred_render_backends());
     let dlss5_capability = splat::dlss5::probe_dlss5_capability();
 
     let splat_quality = args
@@ -960,7 +984,7 @@ fn main() -> Result<()> {
         // from the start so the scheduler can never miss the resource.
         .init_resource::<BillboardTextureEncoding>()
         .init_resource::<TranslateGizmo>()
-        .add_plugins(viewer_default_plugins(decode_budget, render_creation))
+        .add_plugins(default_plugins(decode_budget, render_creation))
         .add_plugins(splat::SplatPlugin {
             settings: splat_settings,
             initially_active: gaussian_splats,
@@ -1458,10 +1482,7 @@ fn main() -> Result<()> {
         .resource_mut::<spatial_viewer_ui::PluginsPanel>()
         .set_supported(plugins_supported);
 
-    match app.run() {
-        AppExit::Success => Ok(()),
-        AppExit::Error(code) => anyhow::bail!("viewer exited with error code {code}"),
-    }
+    Ok(app)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4503,104 +4524,6 @@ mod tests {
         assert!(!wheel_sets_fly_speed(false, false, &over_window));
         assert!(!wheel_sets_fly_speed(true, false, &world));
         assert!(!wheel_sets_fly_speed(false, true, &world));
-    }
-
-    /// Input-driven systems need a window and input resources to run, but
-    /// parameter conflicts already surface when a system is initialized.
-    #[test]
-    fn input_systems_initialize_without_param_conflicts() {
-        fn initialize<Marker>(world: &mut World, system: impl IntoSystem<(), (), Marker>) {
-            IntoSystem::into_system(system).initialize(world);
-        }
-        let mut world = World::new();
-        initialize(&mut world, handle_video_strip_input);
-        initialize(&mut world, handle_video_keyboard);
-        initialize(&mut world, reveal_hovered_videos);
-        initialize(&mut world, forget_vanished_placeables);
-        initialize(&mut world, handle_selection_and_drag);
-        initialize(&mut world, select_everything_shown);
-        initialize(&mut world, sync_selection_highlights);
-        initialize(&mut world, sync_translate_gizmo);
-        initialize(&mut world, keep_control_bindings);
-        initialize(&mut world, update_control_input_state);
-        initialize(&mut world, handle_controls_sheet_buttons);
-        initialize(&mut world, capture_binding);
-        initialize(&mut world, scroll_controls_sheet);
-        initialize(&mut world, update_controls_sheet);
-        initialize(&mut world, update_controls_sheet_colors);
-        initialize(&mut world, sync_video_strips);
-        initialize(&mut world, billboard_menu::apply_billboard_menu_commands);
-        initialize(&mut world, billboard_menu::open_billboard_menu);
-        initialize(&mut world, toggle_pause_menu);
-        initialize(&mut world, fly_camera_controls);
-        initialize(&mut world, apply_fly_speed_wheel);
-        initialize(&mut world, manage_right_drag_cursor);
-        initialize(&mut world, teleport_on_arrow_keys);
-        initialize(&mut world, fit_selection_to_view);
-        initialize(&mut world, fly_camera_to_fit);
-        initialize(&mut world, apply_folder_commands);
-        initialize(&mut world, apply_folder_rename);
-        initialize(&mut world, apply_folder_requests);
-        initialize(&mut world, apply_edit_requests);
-        initialize(&mut world, reset_catalog_layout);
-        initialize(&mut world, record_arrangement_history);
-        initialize(&mut world, keep_arrangements);
-        initialize(&mut world, remember_camera_pose);
-        initialize(&mut world, toggle_hud);
-        initialize(&mut world, update_hud_panels);
-        initialize(&mut world, handle_start_menu_requests);
-        initialize(&mut world, keep_arrangements_on_exit);
-        initialize(&mut world, run_search);
-        initialize(&mut world, update_drop_targets);
-        initialize(&mut world, update_billboard_hover);
-        initialize(&mut world, sync_folder_labels);
-        initialize(&mut world, place_folder_handles);
-        initialize(&mut world, animate_folder_shells);
-        initialize(&mut world, animate_billboards);
-        initialize(&mut world, animate_retiring_billboards);
-        initialize(&mut world, launch_revealed_images);
-        initialize(&mut world, withhold_revealed_placeholders);
-        initialize(&mut world, release_withheld_placeholders);
-        initialize(&mut world, handle_animation_buttons);
-        initialize(&mut world, handle_axis_gizmo_clicks);
-        initialize(&mut world, release_slider_drag);
-        initialize(&mut world, spatial_viewer_ui::discovery_panel::input);
-        initialize(&mut world, spatial_viewer_ui::discovery_panel::display);
-        initialize(&mut world, discovery_client::drive);
-        initialize(&mut world, handle_text_entry_keyboard);
-        initialize(&mut world, handle_control_keyboard);
-        initialize(&mut world, spatial_viewer_ui::handle_text_field_pointer);
-        initialize(&mut world, spatial_viewer_ui::sync_text_field_views);
-        initialize(&mut world, spatial_viewer_ui::sync_text_field_scroll);
-        initialize(&mut world, update_typing_focus);
-        initialize(&mut world, spatial_viewer_ui::handle_search_buttons);
-        initialize(&mut world, apply_search_typing);
-        initialize(&mut world, handle_window_picker_buttons);
-        initialize(&mut world, update_window_picker_text);
-        initialize(&mut world, update_window_picker_panels);
-        initialize(&mut world, update_viewer_notices);
-        initialize(&mut world, update_window_picker_button_colors);
-        initialize(&mut world, handle_experimental_buttons);
-        initialize(&mut world, scroll_experimental_screen);
-        initialize(&mut world, update_experimental_text);
-        initialize(&mut world, update_experimental_button_colors);
-        initialize(&mut world, sync_experimental_settings);
-        initialize(&mut world, sync_renderer_handoff);
-        initialize(&mut world, sync_scene_camera_experimental_pipeline);
-        initialize(&mut world, enforce_billboard_atlas_budget);
-        initialize(&mut world, schedule_tiered_billboard_loads);
-        initialize(&mut world, receive_image_loads);
-        initialize(&mut world, commit_ready_hero_billboards);
-        initialize(&mut world, publish_image_loading_stats);
-        initialize(&mut world, receive_base_tiles);
-        initialize(&mut world, receive_mid_tiles);
-        initialize(&mut world, sync_atlas_point_cloud_hiding);
-        #[cfg(debug_assertions)]
-        initialize(&mut world, tier_classifier::debug_audit_tier_store);
-        initialize(&mut world, sync_base_atlas_frame);
-        initialize(&mut world, flush_tile_cache_on_exit);
-        initialize(&mut world, benchmark::drive_headless_screenshot);
-        live_windows::initialize_systems_for_test(&mut world);
     }
 
     #[test]

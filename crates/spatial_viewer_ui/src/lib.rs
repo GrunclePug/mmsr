@@ -167,8 +167,8 @@ pub use text_entry::{
     MAX_PLUGIN_SURFACE_CHARS, MAX_TARGET_POLE_CHARS, TARGET_POLE_COUNT,
 };
 pub use text_field_view::{
-    handle_text_field_pointer, sync_text_field_scroll, sync_text_field_views, TextFieldBinding,
-    TextFieldCaret, TextFieldSelectedSpan, TextFieldSuffixSpan, TextFieldText, TextFieldViewport,
+    TextFieldBinding, TextFieldCaret, TextFieldSelectedSpan, TextFieldSuffixSpan, TextFieldText,
+    TextFieldViewport,
 };
 pub use windows_page::{
     handle_window_picker_buttons, update_window_picker_button_colors, update_window_picker_panels,

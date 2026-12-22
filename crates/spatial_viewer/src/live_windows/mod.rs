@@ -563,32 +563,6 @@ fn publish_keyboard_focus(
     }
 }
 
-/// Initializes every system of the plugin, which is where conflicting
-/// parameters surface, for the viewer's test that checks them all.
-#[cfg(test)]
-pub(crate) fn initialize_systems_for_test(world: &mut World) {
-    fn initialize<Marker>(world: &mut World, system: impl IntoSystem<(), (), Marker>) {
-        IntoSystem::into_system(system).initialize(world);
-    }
-    initialize(world, input::start_passthrough);
-    initialize(world, input::track_live_window_pointer);
-    initialize(world, input::forward_host_input_to_session);
-    initialize(world, placement::list_and_place_picked_windows);
-    initialize(world, arrangement::restore_window_arrangement);
-    initialize(world, show_live_window_frames);
-    initialize(world, input::route_live_window_right_clicks);
-    initialize(world, input::deliver_passthrough_input);
-    initialize(world, placement::follow_placeable_moves);
-    initialize(world, keyboard::follow_keyboard_focus);
-    initialize(world, placement::layout_live_screens);
-    initialize(world, pace_live_windows);
-    initialize(world, style_live_window_chrome);
-    initialize(world, publish_keyboard_focus);
-    initialize(world, input::aim_live_window_pointer);
-    initialize(world, arrangement::track_window_arrangement);
-    menu::initialize_systems_for_test(world);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

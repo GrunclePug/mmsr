@@ -88,5 +88,11 @@ spatial_test_support = { path = "../spatial_test_support" }
 # Decodes BC7 back to RGBA so the round-trip test can measure real error
 # rather than assert that the encoder returned some bytes.
 bcdec_rs = "0.2"
+# Names the system and its queries when Bevy rejects them, instead of
+# "Enable the debug feature to see the name".
+bevy = { version = "0.18.1", features = ["debug"] }
 naga = { version = "27", features = ["spv-out", "wgsl-in"] }
 spirv = "0.3"
+# A graphics device that does nothing, so a test can build the whole app
+# without a GPU.
+wgpu = { version = "27", features = ["noop"] }

@@ -249,7 +249,7 @@ fn right_click_blocked_by_surface(ui_capture: &UiInputCapture) -> bool {
 /// nearest picture under the pointer, and failing that the empty space
 /// there.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn open_billboard_menu(
+fn open_billboard_menu(
     mut right_clicks: MessageReader<WorldRightClick>,
     ui_capture: Res<UiInputCapture>,
     render_resolution: Res<RenderResolutionSettings>,

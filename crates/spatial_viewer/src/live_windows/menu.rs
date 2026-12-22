@@ -178,13 +178,6 @@ fn close_stale_live_window_menu(
 }
 
 #[cfg(test)]
-pub(super) fn initialize_systems_for_test(world: &mut World) {
-    IntoSystem::into_system(apply_live_window_menu_commands).initialize(world);
-    IntoSystem::into_system(delete_selected_windows).initialize(world);
-    IntoSystem::into_system(close_stale_live_window_menu).initialize(world);
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
 

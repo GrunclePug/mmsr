@@ -181,7 +181,7 @@ impl ViewerArgs {
         Ok(parsed)
     }
 
-    fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Self> {
+    pub(crate) fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Self> {
         let mut control_assignments: Vec<String> = Vec::new();
         let mut parsed = Self {
             scenery: None,
