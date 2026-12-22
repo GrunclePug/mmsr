@@ -28,14 +28,14 @@ on every machine.
 
 Run from the repository root:
 
-```powershell
-uv run --with psutil viewer/tests/performance/run.py
+```sh
+uv run --with psutil tests/performance/run.py
 ```
 
 Use a shorter local smoke run while changing the harness:
 
-```powershell
-uv run --with psutil viewer/tests/performance/run.py --duration 30 --massive-points 5000
+```sh
+uv run --with psutil tests/performance/run.py --duration 30 --massive-points 5000
 ```
 
 Each scenario writes `viewer.jsonl` (frame-time percentiles, FPS, catalog,
@@ -65,16 +65,14 @@ the patrol with `--patrol-points`.
 
 Create a machine-specific regression baseline from a successful run:
 
-```powershell
-uv run --with psutil viewer/tests/performance/run.py `
-  --write-baseline viewer/tests/performance/baseline.local.json
+```sh
+uv run --with psutil tests/performance/run.py --write-baseline tests/performance/baseline.local.json
 ```
 
 Compare a later run with it:
 
-```powershell
-uv run --with psutil viewer/tests/performance/run.py `
-  --baseline viewer/tests/performance/baseline.local.json
+```sh
+uv run --with psutil tests/performance/run.py --baseline tests/performance/baseline.local.json
 ```
 
 The comparison allows a 20% FPS reduction plus 2 FPS, a 30% p95 frame-time

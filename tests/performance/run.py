@@ -14,7 +14,7 @@ import subprocess
 import threading
 import time
 import zlib
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -26,12 +26,11 @@ from urllib.parse import urlparse
 try:
     import psutil
 except ImportError as error:
-    raise SystemExit("psutil is required; run with `uv run --with psutil viewer/tests/performance/run.py`") from error
+    raise SystemExit("psutil is required; run with `uv run --with psutil tests/performance/run.py`") from error
 
 
-ROOT = Path(__file__).resolve().parents[3]
-VIEWER_ROOT = ROOT / "viewer"
-DEFAULT_ARTIFACT_ROOT = VIEWER_ROOT / "target" / "performance"
+ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_ARTIFACT_ROOT = ROOT / "target" / "performance"
 MIB = 1024 * 1024
 #: Frames before this are excluded from the steady-state uniformity summary
 #: (window creation and pipeline compilation, not rendering behaviour).
@@ -390,11 +389,13 @@ def resolve_viewer(args: argparse.Namespace) -> Path:
     if args.viewer:
         viewer = args.viewer.resolve()
     else:
-        viewer = VIEWER_ROOT / "target" / "release" / executable_name()
+        # Cargo takes a relative CARGO_TARGET_DIR from where it runs, which is ROOT.
+        target = ROOT / (os.environ.get("CARGO_TARGET_DIR") or "target")
+        viewer = target / "release" / executable_name()
         if not args.no_build:
             subprocess.run(
                 ["cargo", "build", "--release", "-p", "spatial_viewer"],
-                cwd=VIEWER_ROOT,
+                cwd=ROOT,
                 check=True,
             )
     if not viewer.is_file():
@@ -464,7 +465,7 @@ def prepare_scenario(
     ]
     process = subprocess.Popen(
         command,
-        cwd=VIEWER_ROOT,
+        cwd=ROOT,
         env=environment,
         stdout=stdout_file,
         stderr=stderr_file,
@@ -728,7 +729,7 @@ def compare_uniformity(name: str, current: dict[str, Any], previous: dict[str, A
     return failures
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--duration", type=float, default=300.0)
     parser.add_argument("--seed", type=int, default=0x5EED)
@@ -752,7 +753,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--artifacts", type=Path)
     parser.add_argument("--baseline", type=Path)
     parser.add_argument("--write-baseline", type=Path)
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
 def main() -> int:

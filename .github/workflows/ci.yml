@@ -9,7 +9,7 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
-# The Rust steps run scripts/check.py, so the same checks run locally.
+# The steps of the rust job run scripts/check.py, so the same checks run locally.
 jobs:
   rust:
     strategy:
@@ -49,6 +49,9 @@ jobs:
       - name: cargo fmt (check only)
         if: runner.os == 'Linux'
         run: python3 scripts/check.py fmt
+      - name: Python tests of the scripts and the performance harness
+        if: runner.os == 'Linux'
+        run: python3 scripts/check.py scripts
       - name: Verify bundled Wasm viewer plugins (deterministic rebuild)
         if: runner.os == 'Linux'
         run: python3 scripts/check.py plugins

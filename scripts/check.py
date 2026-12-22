@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the Rust checks CI runs, stopping at the first failure.
+"""Run the Rust and script checks CI runs, stopping at the first failure.
 
 CI calls this script for each step, so both run the same commands, with two
 exceptions. Here, `test` uses nextest when it is installed; CI passes
@@ -52,6 +52,10 @@ def test_commands(args: argparse.Namespace) -> list[list[str]]:
 
 CHECKS = {
     "fmt": ("formatting", lambda _: [["cargo", "fmt", "--all", "--", "--check"]]),
+    "scripts": (
+        "the Python tests of the scripts and the performance harness",
+        lambda _: [[sys.executable, "-m", "unittest", "discover", "-s", "tests"]],
+    ),
     "plugins": (
         "the bundled Wasm viewer plugins match a fresh build",
         lambda _: [
