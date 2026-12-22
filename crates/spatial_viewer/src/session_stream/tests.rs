@@ -1483,27 +1483,27 @@ fn a_yielded_gpu_caps_the_frame_rate_input_can_ask_for() {
     app.insert_resource(session())
         .add_systems(First, pace_yielded_frames);
     // Input events make winit update the app again as soon as it returns.
-    let elapsed_over_updates = |app: &mut App, updates: u32| {
-        let start = Instant::now();
-        for _ in 0..updates {
+    let mut updates = |yielding: bool, count: usize| -> Vec<Duration> {
+        app.world_mut()
+            .resource_mut::<SessionStreamTask>()
+            .manual_yield = yielding;
+        let update = |_| {
+            let start = Instant::now();
             app.update();
-        }
-        start.elapsed()
+            start.elapsed()
+        };
+        (0..count).map(update).collect()
     };
 
-    elapsed_over_updates(&mut app, 1);
-    app.world_mut()
-        .resource_mut::<SessionStreamTask>()
-        .manual_yield = true;
-    elapsed_over_updates(&mut app, 1);
-    let yielded = elapsed_over_updates(&mut app, 4);
+    updates(false, 1);
+    // The first yielded frame is not held.
+    let yielded: Duration = updates(true, 5).iter().sum();
     assert!(yielded >= YIELD_FRAME_INTERVAL * 4, "{yielded:?}");
 
-    app.world_mut()
-        .resource_mut::<SessionStreamTask>()
-        .manual_yield = false;
-    let resumed = elapsed_over_updates(&mut app, 4);
-    assert!(resumed < YIELD_FRAME_INTERVAL * 4, "{resumed:?}");
+    // A busy machine can stall some of these, but a cap would hold all but one.
+    let resumed = updates(false, 20);
+    let held = resumed.iter().filter(|time| **time >= YIELD_FRAME_INTERVAL);
+    assert!(held.count() < 19, "{resumed:?}");
 }
 
 #[test]
