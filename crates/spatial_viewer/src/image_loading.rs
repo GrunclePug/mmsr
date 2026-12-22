@@ -8118,6 +8118,7 @@ mod tests {
         decode_slots: usize,
         pause_menu: PauseMenuState,
     ) -> App {
+        bevy::tasks::AsyncComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default);
         let mut app = App::new();
         app.insert_resource(state)
             .insert_resource(BillboardControls::new(budget_mib, 1024))
@@ -10676,6 +10677,7 @@ mod tests {
     }
 
     fn deferred_readiness_test_app(points: Vec<BillboardPoint>, budget_bytes: usize) -> App {
+        bevy::tasks::AsyncComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default);
         let mut app = App::new();
         let mut pause_menu = PauseMenuState::default();
         pause_menu.resume();
@@ -10772,7 +10774,6 @@ mod tests {
         point.path = "clip.mp4".into();
         point.source_size = Some(UVec2::new(320, 180));
         let mut app = deferred_readiness_test_app(vec![point.clone()], 64 * 1024 * 1024);
-        bevy::tasks::AsyncComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default);
 
         let mut entity = None;
         for (revision, size) in [(1, UVec2::new(180, 320)), (2, UVec2::new(240, 320))] {

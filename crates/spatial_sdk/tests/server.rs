@@ -60,7 +60,9 @@ mod unix {
     use spatial_sdk::protocol::*;
     use spatial_sdk::*;
 
-    const WAIT: Duration = Duration::from_secs(3);
+    /// Ends a hung test. Every wait expects an answer, so the length costs
+    /// nothing, and a busy machine can take seconds over a large frame.
+    const WAIT: Duration = Duration::from_secs(30);
 
     struct Session {
         stream: UnixStream,

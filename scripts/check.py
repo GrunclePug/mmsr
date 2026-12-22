@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
 """Run the Rust checks CI runs, stopping at the first failure.
 
-CI calls this script for each step, so a check that passes here runs the same
-command there.
+CI calls this script for each step, so both run the same commands, with two
+exceptions. Here, `test` uses nextest when it is installed; CI passes
+--cargo-test. And `windows-clippy` checks Windows from another system, which CI
+does not need, as it runs `clippy` on Windows.
 
 Usage:
   python3 scripts/check.py              every check, in the order below
   python3 scripts/check.py clippy test  only these
   python3 scripts/check.py --no-run test
                                         build the tests without running them
+  python3 scripts/check.py --cargo-test test
+                                        run the tests as CI does
 """
 
 from __future__ import annotations
@@ -26,10 +30,23 @@ CLIPPY = ["--locked", "--workspace", "--all-targets"]
 SANDBOX = ["cargo", "test", "--locked", "--release", "-p", "spatial_viewer_sandbox", "-p", "spatial_thread_time"]
 
 
-def test_commands(no_run: bool) -> list[list[str]]:
+def use_nextest(args: argparse.Namespace) -> bool:
+    # On Windows, the fixture-window tests share the desktop and take turns with
+    # a lock that only works within one process.
+    return not args.cargo_test and sys.platform != "win32" and shutil.which("cargo-nextest") is not None
+
+
+def test_commands(args: argparse.Namespace) -> list[list[str]]:
     cargo_test = ["cargo", "test", "--locked", "--workspace"]
-    if no_run:
+    if args.no_run:
         return [[*cargo_test, "--no-run"]]
+    # nextest is faster and gives every test its own process, so it cannot show
+    # tests disturbing each other. It skips doctests.
+    if use_nextest(args):
+        return [
+            ["cargo", "nextest", "run", "--locked", "--workspace", "--no-fail-fast", "--status-level", "fail"],
+            [*cargo_test, "--no-fail-fast", "--doc"],
+        ]
     return [[*cargo_test, "--no-fail-fast"]]
 
 
@@ -55,18 +72,9 @@ CHECKS = {
     # security limit, so also test it, and the clock it counts in, as they ship.
     "test-release": (
         "the plugin sandbox's tests, as it ships",
-        lambda no_run: [[*SANDBOX, "--no-run"] if no_run else SANDBOX],
+        lambda args: [[*SANDBOX, "--no-run"] if args.no_run else SANDBOX],
     ),
 }
-
-
-def skip_reason(name: str) -> str | None:
-    if name == "windows-clippy":
-        if sys.platform == "win32":
-            return "`clippy` already checks Windows here"
-        if not shutil.which("cargo-xwin"):
-            return "cargo-xwin is not installed (cargo install --locked cargo-xwin)"
-    return None
 
 
 def main() -> int:
@@ -77,6 +85,9 @@ def main() -> int:
     )
     parser.add_argument("checks", nargs="*", metavar="CHECK", help="checks to run (default: all)")
     parser.add_argument("--no-run", action="store_true", help="build the tests without running them")
+    parser.add_argument(
+        "--cargo-test", action="store_true", help="run the tests as CI does, sharing a process, even with nextest here"
+    )
     args = parser.parse_args()
     if unknown := [name for name in args.checks if name not in CHECKS]:
         parser.error(f"unknown check {', '.join(unknown)} (choose from {', '.join(CHECKS)})")
@@ -85,11 +96,16 @@ def main() -> int:
     summary = {name: "not run" for name in names}
     failed = None
     for name in names:
-        if reason := skip_reason(name):
-            summary[name] = f"SKIPPED: {reason}"
+        if name == "windows-clippy" and sys.platform == "win32":
+            summary[name] = "skipped: `clippy` already checks Windows here"
             continue
+        if name == "windows-clippy" and not shutil.which("cargo-xwin"):
+            # Not a skip: Windows would go unchecked while the exit code says it passed.
+            summary[name] = "FAILED: cargo-xwin is missing (cargo install --locked cargo-xwin)"
+            failed = name
+            break
         started = time.monotonic()
-        for command in CHECKS[name][1](args.no_run):
+        for command in CHECKS[name][1](args):
             print(f"[check] {name}: {shlex.join(command)}", flush=True)
             if subprocess.run(command, cwd=ROOT).returncode:
                 failed = name
@@ -103,6 +119,8 @@ def main() -> int:
         print(f"  {name:<15} {result}")
     if failed:
         print(f"[check] {failed} failed; run it alone with: python3 scripts/check.py {failed}")
+        if failed == "test" and use_nextest(args):
+            print("[check] CI runs these with --cargo-test, which can fail differently")
     return 1 if failed else 0
 
 

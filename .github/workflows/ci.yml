@@ -60,7 +60,7 @@ jobs:
         if: runner.os == 'Windows'
       - name: cargo test (sandbox, SDK, packager, and workspace)
         if: runner.os == 'Linux'
-        run: python3 scripts/check.py test
+        run: python3 scripts/check.py --cargo-test test
       # A Windows runner that runs out of memory stops answering and loses the
       # step's log (#44), so build first and run the tests in a memory cap.
       - name: Build tests (Windows)
@@ -70,7 +70,7 @@ jobs:
       - name: cargo test (Windows, memory-capped)
         if: runner.os == 'Windows'
         timeout-minutes: 60
-        run: python scripts/ci_memory_cap.py -- python scripts/check.py test
+        run: python scripts/ci_memory_cap.py -- python scripts/check.py --cargo-test test
       - name: cargo test (sandbox, release)
         if: runner.os == 'Linux'
         run: python3 scripts/check.py test-release
