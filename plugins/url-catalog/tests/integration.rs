@@ -1704,16 +1704,19 @@ fi
         session.finish();
 
         // Once no worker holds the shared cache lock, exclusive maintenance
-        // prunes the unreferenced blob while keeping the sidecar target.
-        ensure_versioned_cache(&data_dir, &PluginSettings::default()).unwrap();
-        assert_eq!(
-            data_dir
-                .join("cache/v1/fetched")
-                .read_dir()
-                .unwrap()
-                .count(),
-            2
-        );
+        // prunes the unreferenced blob while keeping the sidecar target. A
+        // worker can hold it for a moment after its answer.
+        let deadline = Instant::now() + WAIT;
+        loop {
+            ensure_versioned_cache(&data_dir, &PluginSettings::default()).unwrap();
+            let fetched = data_dir.join("cache/v1/fetched").read_dir().unwrap();
+            let kept = fetched.count();
+            if kept == 2 {
+                break;
+            }
+            assert!(kept == 3 && Instant::now() < deadline, "{kept} files kept");
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 
     #[test]
