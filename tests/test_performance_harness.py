@@ -9,6 +9,7 @@ import os
 import shlex
 import socketserver
 import sys
+import tempfile
 import tomllib
 import types
 import unittest
@@ -123,6 +124,81 @@ class FixtureServerTests(unittest.TestCase):
         self.assertEqual(accepts, ["failed"] * errors_before_recovery + ["accepted"])
         self.assertEqual(pauses, [harness.ACCEPT_RETRY_SECONDS] * errors_before_recovery)
         self.assertGreaterEqual(harness.ACCEPT_RETRY_SECONDS, 0.05)
+
+
+def _action(action: str, due: float, phase: str, **details: object) -> dict:
+    return {"type": "action", "action": action, "scheduled_at_seconds": due, "phase": phase, "details": details}
+
+
+def _summarize(events: list[dict], exit_code: int = 1, forced_stop: bool = False) -> dict:
+    """Summarize a run whose viewer wrote these events."""
+    with tempfile.TemporaryDirectory() as raw:
+        viewer_metrics = Path(raw) / "viewer.jsonl"
+        viewer_metrics.write_text("".join(json.dumps(event) + "\n" for event in events), encoding="utf-8")
+        return harness.summarize(
+            types.SimpleNamespace(
+                scenario=harness.Scenario("one-image", 1, ("image",), False),
+                process=types.SimpleNamespace(returncode=exit_code),
+                viewer_metrics_path=viewer_metrics,
+                process_metrics_path=Path(raw) / "process.jsonl",
+                frozen=False,
+                forced_stop=forced_stop,
+            )
+        )
+
+
+class FailureListTests(unittest.TestCase):
+    TIMELINE = [
+        {"action": "pause", "scheduled_at_seconds": 5.0},
+        {"action": "resume", "scheduled_at_seconds": 6.0},
+        {"action": "pause", "scheduled_at_seconds": 20.0},
+    ]
+
+    def test_each_failed_action_is_named_with_its_reason(self) -> None:
+        summary = _summarize(
+            [
+                {"type": "start", "timeline": self.TIMELINE},
+                _action("pause", 5.0, "passed"),
+                _action("resume", 6.0, "failed", expected_paused=False, paused=True),
+                _action(
+                    "pause", 20.0, "failed", reason="its check had not passed yet", last_checked={"paused": False}
+                ),
+                {"type": "complete"},
+            ]
+        )
+        self.assertEqual(
+            harness.scenario_failures(summary),
+            [
+                "one-image: viewer exit code 1",
+                'one-image: resume, due at 6.0 s, failed its check: {"expected_paused": false, "paused": true}',
+                "one-image: pause, due at 20.0 s, did not finish: its check had not passed yet; "
+                'last checked: {"paused": false}',
+            ],
+        )
+
+    def test_a_viewer_that_stops_early_leaves_its_other_actions_named(self) -> None:
+        summary = _summarize(
+            [{"type": "start", "timeline": self.TIMELINE}, _action("pause", 5.0, "passed")], exit_code=-9
+        )
+        self.assertEqual(
+            harness.scenario_failures(summary),
+            [
+                "one-image: viewer exit code -9",
+                "one-image: missing completion event",
+                "one-image: resume, due at 6.0 s, did not finish: the viewer stopped first",
+                "one-image: pause, due at 20.0 s, did not finish: the viewer stopped first",
+            ],
+        )
+
+    def test_a_viewer_stopped_at_the_deadline_says_so(self) -> None:
+        summary = _summarize([{"type": "start", "timeline": []}], exit_code=-15, forced_stop=True)
+        self.assertIn("one-image: stopped by the harness at its deadline", harness.scenario_failures(summary))
+
+    def test_a_complete_run_has_no_failures(self) -> None:
+        events = [{"type": "start", "timeline": self.TIMELINE}]
+        events += [_action(entry["action"], entry["scheduled_at_seconds"], "passed") for entry in self.TIMELINE]
+        summary = _summarize([*events, {"type": "complete"}], exit_code=0)
+        self.assertEqual(harness.scenario_failures(summary), [])
 
 
 if __name__ == "__main__":

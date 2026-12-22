@@ -41,8 +41,9 @@ uv run --with psutil tests/performance/run.py --duration 30 --massive-points 500
 Each scenario writes `viewer.jsonl` (frame-time percentiles, FPS, catalog,
 billboard, video, camera and action state), `process.jsonl` (CPU, RSS, VMS,
 thread and child-process measurements), plus stdout/stderr logs. A top-level
-`summary.json` gives the final result. The watchdog terminates and fails a
-viewer that stops producing heartbeats.
+`summary.json` gives the final result, and its `failures` name each action that
+failed or did not finish, and why. The watchdog terminates and fails a viewer
+that stops producing heartbeats.
 
 The `first_texture_loaded` action accepts a resident texture in any tier.
 In each heartbeat, `billboards.loaded` counts individual Hero textures,

@@ -492,6 +492,23 @@ impl ActionKind {
     }
 }
 
+impl ActionKind {
+    /// What `drive_timeline` waits for before it starts a due action.
+    fn needs_to_start(self) -> &'static str {
+        match self {
+            Self::CatalogFirstPoint | Self::CatalogComplete | Self::FirstTextureLoaded => {
+                "one more frame"
+            }
+            Self::HoldAction { .. } => "a camera and a key bound to it alone",
+            Self::TapPause { .. } | Self::TeleportRight => "a key bound to it alone",
+            Self::SetTextureBudget { .. } => "the billboard settings",
+            Self::StartFirstVideo => "a loaded video billboard",
+            Self::ReprojectAxes => "the control panel",
+            Self::Patrol { .. } | Self::ParkAtCentre { .. } => "a camera",
+        }
+    }
+}
+
 /// The clock a `StartFirstVideo` action started, and where it stood then.
 #[derive(Clone, Copy, Debug)]
 struct VideoClockBaseline {
@@ -519,11 +536,39 @@ enum ActionStatus {
     Done,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct ScheduledAction {
     scheduled_at: f64,
     kind: ActionKind,
     status: ActionStatus,
+    /// What its check last saw, while that was not enough to pass.
+    last_checked: Option<Value>,
+}
+
+impl ScheduledAction {
+    /// Why the action has no result when the run ends at `elapsed`, or `None`
+    /// if it has one.
+    fn unfinished_reason(&self, elapsed: f64) -> Option<String> {
+        Some(match self.status {
+            ActionStatus::Done => return None,
+            ActionStatus::Waiting if elapsed < self.scheduled_at => {
+                "the run ended before it was due".to_owned()
+            }
+            ActionStatus::Waiting => format!(
+                "it was due but had not started; it needs {}",
+                self.kind.needs_to_start()
+            ),
+            ActionStatus::Holding { until, .. } => {
+                format!("its key was to be held until {until:.1} s")
+            }
+            ActionStatus::Patrolling { until, .. } => {
+                format!("its camera sweep was to last until {until:.1} s")
+            }
+            ActionStatus::Checking { deadline, .. } => {
+                format!("its check had not passed yet, and had until {deadline:.1} s to")
+            }
+        })
+    }
 }
 
 fn build_timeline(config: &HarnessConfig) -> Vec<ScheduledAction> {
@@ -653,6 +698,7 @@ fn scheduled(scheduled_at: f64, kind: ActionKind) -> ScheduledAction {
         scheduled_at,
         kind,
         status: ActionStatus::Waiting,
+        last_checked: None,
     }
 }
 
@@ -1008,7 +1054,7 @@ fn drive_timeline(
                         action.status = ActionStatus::Done;
                     }
                     AssertionResult::Waiting(actual) if elapsed < deadline => {
-                        let _ = actual;
+                        action.last_checked = Some(actual);
                     }
                     AssertionResult::Waiting(actual) | AssertionResult::Failed(actual) => {
                         events.push(action_event(action, elapsed, "failed", actual));
@@ -1437,12 +1483,21 @@ fn collect_telemetry(
         return;
     }
 
-    let unfinished = harness
-        .actions
-        .iter()
-        .filter(|action| !matches!(action.status, ActionStatus::Done))
-        .map(|action| action.kind.name())
-        .collect::<Vec<_>>();
+    let mut unfinished = Vec::new();
+    let mut unfinished_events = Vec::new();
+    for action in &harness.actions {
+        let Some(reason) = action.unfinished_reason(elapsed) else {
+            continue;
+        };
+        unfinished.push(action.kind.name());
+        let details = json!({"reason": reason, "last_checked": action.last_checked});
+        let mut event = action_event(action, elapsed, "failed", details);
+        event["scenario"] = Value::String(harness.config.scenario.clone());
+        unfinished_events.push(event);
+    }
+    for event in unfinished_events {
+        harness.emit(event);
+    }
     harness.failures += unfinished.len();
     let all_frames = std::mem::take(&mut harness.all_frame_times_ms);
     let summary = frame_summary(&all_frames);
@@ -1773,5 +1828,86 @@ mod tests {
         let single_point = PatrolPath::new(&bounds([0.0; 3], [0.0; 3]), 2.0);
         assert_eq!(single_point.rows, 2);
         assert_eq!(single_point.position(0.5), Vec3::ZERO);
+    }
+
+    /// A run that ends before its timeline does must name each action left over
+    /// and why, not only exit with an error.
+    #[test]
+    fn a_run_that_ends_early_names_each_unfinished_action_and_why() {
+        let output = std::env::temp_dir().join(format!(
+            "spatial-viewer-unfinished-actions-{}.jsonl",
+            std::process::id()
+        ));
+        let mut harness = PerformanceHarness::new(HarnessConfig {
+            // Over by the first frame.
+            duration_seconds: 0.0,
+            output_path: output.clone(),
+            expected_points: 50,
+            ..config(1)
+        })
+        .unwrap();
+        let waiting_since_the_start = scheduled(0.0, ActionKind::StartFirstVideo);
+        let mut checking = scheduled(0.0, ActionKind::CatalogComplete);
+        checking.status = ActionStatus::Checking {
+            deadline: 900.0,
+            baseline: None,
+            baseline_clock: None,
+        };
+        let mut done = scheduled(0.0, ActionKind::FirstTextureLoaded);
+        done.status = ActionStatus::Done;
+        let not_due = scheduled(500.0, ActionKind::ReprojectAxes);
+        harness.actions = vec![done, waiting_since_the_start, checking, not_due];
+
+        let mut app = App::new();
+        app.insert_resource(harness)
+            .insert_resource(crate::tests::test_scene())
+            .init_resource::<FrameStageProbe>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ControlBindings>()
+            .init_resource::<Time<Real>>()
+            .add_systems(PreUpdate, drive_timeline)
+            .add_systems(PostUpdate, collect_telemetry);
+        app.update();
+
+        assert!(app.should_exit().is_some_and(|exit| exit.is_error()));
+        let events: Vec<Value> = fs::read_to_string(&output)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        fs::remove_file(&output).unwrap();
+        let failed: Vec<_> = events
+            .iter()
+            .filter(|event| event["type"] == "action" && event["phase"] == "failed")
+            .map(|event| {
+                assert_eq!(event["scenario"], "test");
+                (
+                    event["action"].as_str().unwrap(),
+                    event["details"]["reason"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            failed,
+            [
+                (
+                    "start_first_video",
+                    "it was due but had not started; it needs a loaded video billboard"
+                ),
+                (
+                    "catalog_complete",
+                    "its check had not passed yet, and had until 900.0 s to"
+                ),
+                ("reproject_axes", "the run ended before it was due"),
+            ]
+        );
+        let last_checked = &events
+            .iter()
+            .find(|event| event["action"] == "catalog_complete" && event["phase"] == "failed")
+            .unwrap()["details"]["last_checked"];
+        assert_eq!(last_checked["expected_minimum"], 50);
+        let complete = events.last().unwrap();
+        assert_eq!(complete["type"], "complete");
+        assert_eq!(complete["failures"], 3);
     }
 }

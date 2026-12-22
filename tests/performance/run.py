@@ -622,6 +622,49 @@ def percentile(values: list[float], fraction: float) -> float:
     return ordered[index]
 
 
+def failed_actions(viewer_events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return an event for each action that failed or never finished.
+
+    A viewer that ends its run reports every action itself. One that crashed or
+    was stopped leaves the rest of the timeline without a result.
+    """
+    results = [
+        event
+        for event in viewer_events
+        if event.get("type") == "action" and event.get("phase") in {"passed", "failed"}
+    ]
+    finished = {(event["action"], event["scheduled_at_seconds"]) for event in results}
+    start = next((event for event in viewer_events if event.get("type") == "start"), {})
+    return [event for event in results if event["phase"] == "failed"] + [
+        {**entry, "type": "action", "phase": "failed", "details": {"reason": "the viewer stopped first"}}
+        for entry in start.get("timeline", [])
+        if (entry["action"], entry["scheduled_at_seconds"]) not in finished
+    ]
+
+
+def scenario_failures(summary: dict[str, Any]) -> list[str]:
+    """Say everything that went wrong in a scenario, one line each."""
+    failures = []
+    if summary["exit_code"] != 0:
+        failures.append(f"viewer exit code {summary['exit_code']}")
+    if summary["frozen"]:
+        failures.append("heartbeat watchdog detected a freeze")
+    elif summary["forced_stop"]:
+        failures.append("stopped by the harness at its deadline")
+    if not summary["completed"]:
+        failures.append("missing completion event")
+    for event in summary["action_failures"]:
+        action = f"{event['action']}, due at {event['scheduled_at_seconds']:.1f} s,"
+        details = event["details"]
+        if "reason" not in details:
+            failures.append(f"{action} failed its check: {json.dumps(details)}")
+            continue
+        last_checked = details.get("last_checked")
+        suffix = f"; last checked: {json.dumps(last_checked)}" if last_checked else ""
+        failures.append(f"{action} did not finish: {details['reason']}{suffix}")
+    return [f"{summary['scenario']}: {failure}" for failure in failures]
+
+
 def summarize(run: RunningScenario) -> dict[str, Any]:
     viewer_events = read_jsonl(run.viewer_metrics_path)
     process_events = read_jsonl(run.process_metrics_path)
@@ -629,9 +672,6 @@ def summarize(run: RunningScenario) -> dict[str, Any]:
         (event for event in reversed(viewer_events) if event.get("type") == "complete"),
         None,
     )
-    action_failures = [
-        event for event in viewer_events if event.get("type") == "action" and event.get("phase") == "failed"
-    ]
     rss_values = [float(event["rss_bytes"]) for event in process_events]
     cpu_values = [float(event["cpu_percent"]) for event in process_events]
     child_values = [int(event["child_process_count"]) for event in process_events]
@@ -642,7 +682,7 @@ def summarize(run: RunningScenario) -> dict[str, Any]:
         "frozen": run.frozen,
         "forced_stop": run.forced_stop,
         "completed": complete is not None,
-        "action_failures": action_failures,
+        "action_failures": failed_actions(viewer_events),
         "frame_count": complete.get("frame_count", 0) if complete else 0,
         "fps": complete.get("fps", 0.0) if complete else 0.0,
         "frame_time_ms": complete.get("frame_time_ms", {}) if complete else {},
@@ -866,16 +906,7 @@ def main() -> int:
             run.stderr_file.close()
 
     summaries = [summarize(run) for run in runs]
-    failures = []
-    for summary in summaries:
-        if summary["exit_code"] != 0:
-            failures.append(f"{summary['scenario']}: viewer exit code {summary['exit_code']}")
-        if summary["frozen"]:
-            failures.append(f"{summary['scenario']}: heartbeat watchdog detected a freeze")
-        if not summary["completed"]:
-            failures.append(f"{summary['scenario']}: missing completion event")
-        if summary["action_failures"]:
-            failures.append(f"{summary['scenario']}: {len(summary['action_failures'])} action assertion(s) failed")
+    failures = [failure for summary in summaries for failure in scenario_failures(summary)]
     if args.baseline:
         failures.extend(compare_baseline(summaries, args.baseline.resolve()))
 
