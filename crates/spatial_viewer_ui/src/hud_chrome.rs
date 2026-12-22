@@ -1,7 +1,9 @@
 use std::f32::consts::FRAC_PI_2;
 
 use bevy::prelude::*;
-use bevy::ui::{FocusPolicy, UiGlobalTransform, UiSystems, UiTransform, Val2};
+use bevy::ui::{
+    ComputedUiRenderTargetInfo, FocusPolicy, UiGlobalTransform, UiSystems, UiTransform, Val2,
+};
 use bevy::window::PrimaryWindow;
 use spatial_theme::Rgba;
 
@@ -61,6 +63,9 @@ impl Plugin for HudFramePlugin {
                         .in_set(HudLayoutSystems)
                         .before(UiSystems::Prepare),
                     crate::text_field_view::sync_text_field_scroll.after(UiSystems::PostLayout),
+                    record_measured_scale
+                        .after(UiSystems::Content)
+                        .before(UiSystems::Layout),
                 ),
             )
             .add_systems(
@@ -806,6 +811,22 @@ pub fn sync_menu_layout(
             while let Some(mut list) = parents.fetch_next() {
                 list.set_changed();
             }
+        }
+    }
+}
+
+/// Bevy measures a label again whenever its [`ComputedNode`] disagrees with the
+/// display scale, and only layout updates that scale. Labels in a
+/// [`ClosedMenu`] never reach layout, so at any scale but 1.0 they were all
+/// measured on every frame. Record the scale here, right after measuring:
+/// a new display scale still measures every label once.
+fn record_measured_scale(
+    mut labels: Query<(&mut ComputedNode, &ComputedUiRenderTargetInfo), With<Text>>,
+) {
+    for (mut node, target) in &mut labels {
+        let inverse_scale_factor = target.scale_factor().recip();
+        if node.inverse_scale_factor != inverse_scale_factor {
+            node.inverse_scale_factor = inverse_scale_factor;
         }
     }
 }

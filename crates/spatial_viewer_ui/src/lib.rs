@@ -6756,4 +6756,195 @@ mod tests {
             "live HudTheme change must propagate to HudInk TextColor immediately"
         );
     }
+
+    /// Labels measured during the last frame, with the change tick from just
+    /// before Bevy's measuring systems ran.
+    #[derive(Resource)]
+    struct MeasuredLabels {
+        before: bevy::ecs::change_detection::Tick,
+        entities: Vec<Entity>,
+    }
+
+    /// The viewer UI laid out by Bevy with every menu closed.
+    fn closed_menus_app(scale_factor: f32) -> App {
+        use bevy::camera::visibility::VisibilityPlugin;
+        use bevy::ecs::{change_detection::Tick, system::SystemChangeTick};
+        use bevy::ui::{ContentSize, UiPlugin, UiSystems};
+
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            AssetPlugin::default(),
+            bevy::input::InputPlugin,
+            TransformPlugin,
+            VisibilityPlugin,
+            bevy::text::TextPlugin,
+            UiPlugin,
+            bevy::picking::PickingPlugin,
+            bevy::picking::InteractionPlugin,
+        ))
+        .init_asset::<Mesh>()
+        .init_asset::<Shader>()
+        .init_asset::<Image>()
+        .init_asset::<TextureAtlasLayout>()
+        .add_plugins((
+            hud_style::HudStylePlugin {
+                user_theme_path: None,
+            },
+            MenuStylePlugin,
+            HudFramePlugin,
+        ))
+        .insert_resource(NavigationSettings::new(10.0, 10.0))
+        .insert_resource(MeasuredLabels {
+            before: Tick::new(0),
+            entities: Vec::new(),
+        })
+        .init_resource::<PerformanceMetrics>()
+        .init_resource::<PauseMenuState>()
+        .init_resource::<RenderResolutionSettings>()
+        .init_resource::<AudioSettings>()
+        .add_systems(Startup, |mut commands: Commands| {
+            spawn_viewer_ui(&mut commands);
+        })
+        .add_systems(Update, update_pause_panels)
+        .add_systems(
+            PostUpdate,
+            (
+                (|tick: SystemChangeTick, mut measured: ResMut<MeasuredLabels>| {
+                    measured.before = tick.this_run();
+                })
+                .after(UiSystems::Propagate)
+                .before(UiSystems::Content),
+                (|tick: SystemChangeTick,
+                  labels: Query<(Entity, Ref<ContentSize>), With<Text>>,
+                  mut measured: ResMut<MeasuredLabels>| {
+                    let before = measured.before;
+                    measured.entities = labels
+                        .iter()
+                        .filter(|(_, size)| {
+                            size.last_changed().is_newer_than(before, tick.this_run())
+                        })
+                        .map(|(entity, _)| entity)
+                        .collect();
+                })
+                .after(UiSystems::Content)
+                .before(UiSystems::Layout),
+            ),
+        );
+        app.world_mut().spawn((
+            Window {
+                resolution: (2560, 1440).into(),
+                ..default()
+            },
+            bevy::window::PrimaryWindow,
+        ));
+        app.update();
+        set_ui_scale_factor(&mut app, scale_factor);
+        for _ in 0..8 {
+            app.update();
+        }
+        app
+    }
+
+    fn set_ui_scale_factor(app: &mut App, scale_factor: f32) {
+        use bevy::camera::{ComputedCameraValues, RenderTargetInfo};
+
+        let mut cameras = app
+            .world_mut()
+            .query_filtered::<&mut Camera, With<Camera2d>>();
+        for mut camera in cameras.iter_mut(app.world_mut()) {
+            camera.computed = ComputedCameraValues {
+                target_info: Some(RenderTargetInfo {
+                    physical_size: UVec2::new(2560, 1440),
+                    scale_factor,
+                }),
+                ..default()
+            };
+        }
+    }
+
+    #[test]
+    fn closed_menu_labels_are_measured_once_per_display_scale() {
+        use bevy::text::TextLayoutInfo;
+
+        let labels_in_closed_menus = |app: &mut App| -> Vec<Entity> {
+            let world = app.world_mut();
+            let mut labels = world.query_filtered::<Entity, With<Text>>();
+            let labels: Vec<_> = labels.iter(world).collect();
+            let mut parents = world.query::<&ChildOf>();
+            let mut closed = world.query_filtered::<(), With<ClosedMenu>>();
+            let parents = parents.query(world);
+            let closed = closed.query(world);
+            labels
+                .into_iter()
+                .filter(|&label| {
+                    parents
+                        .iter_ancestors(label)
+                        .any(|parent| closed.contains(parent))
+                })
+                .collect()
+        };
+        let measured_over_idle_frames = |app: &mut App| -> usize {
+            (0..5)
+                .map(|_| {
+                    app.update();
+                    app.world().resource::<MeasuredLabels>().entities.len()
+                })
+                .sum()
+        };
+
+        let mut app = closed_menus_app(1.25);
+        let closed = labels_in_closed_menus(&mut app);
+        assert!(closed.len() > 100, "only {} closed labels", closed.len());
+        assert_eq!(
+            measured_over_idle_frames(&mut app),
+            0,
+            "labels measured again while nothing changed at 1.25 scale"
+        );
+
+        // Moving the window to a display with another scale, menus closed.
+        set_ui_scale_factor(&mut app, 2.0);
+        app.update();
+        let measured = &app.world().resource::<MeasuredLabels>().entities;
+        assert!(
+            closed.iter().all(|label| measured.contains(label)),
+            "a closed label kept its size from the old display scale"
+        );
+        assert_eq!(measured_over_idle_frames(&mut app), 0);
+
+        // The menu opens exactly as it does when the scale never changed.
+        let open_menu_labels = |app: &mut App| -> Vec<(String, Vec2, Vec2, f32)> {
+            app.world_mut().resource_mut::<PauseMenuState>().paused = true;
+            app.update();
+            let world = app.world_mut();
+            let menu = world
+                .query::<(Entity, &ViewerUiPanel)>()
+                .iter(world)
+                .find_map(|(entity, kind)| {
+                    matches!(kind, ViewerUiPanel::PauseMain).then_some(entity)
+                })
+                .unwrap();
+            let mut children = world.query::<&Children>();
+            let mut labels = world.query::<(&Text, &ComputedNode, &TextLayoutInfo)>();
+            let children = children.query(world);
+            let labels = labels.query(world);
+            children
+                .iter_descendants(menu)
+                .filter_map(|entity| labels.get(entity).ok())
+                .map(|(text, node, layout)| {
+                    (
+                        text.0.clone(),
+                        node.size(),
+                        layout.size,
+                        layout.scale_factor,
+                    )
+                })
+                .collect()
+        };
+        let rescaled = open_menu_labels(&mut app);
+        assert!(rescaled
+            .iter()
+            .any(|(_, size, _, scale)| size.min_element() > 0.0 && *scale == 2.0));
+        assert_eq!(rescaled, open_menu_labels(&mut closed_menus_app(2.0)));
+    }
 }
