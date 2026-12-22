@@ -70,6 +70,8 @@ pub struct DotMatrix {
     pub emphasis: f32,
     /// Space above and below the glass, where needle caps overhang.
     pub overhang: f32,
+    /// Takes no input: dim LEDs and a grey needle, none of them glowing.
+    pub disabled: bool,
 }
 
 impl DotMatrix {
@@ -84,6 +86,7 @@ impl DotMatrix {
             marker: Some(fraction),
             emphasis: 0.0,
             overhang: NEEDLE_OVERHANG_PX,
+            disabled: false,
         }
     }
 
@@ -97,6 +100,7 @@ impl DotMatrix {
             marker: None,
             emphasis: 0.0,
             overhang: 0.0,
+            disabled: false,
         }
     }
 
@@ -107,6 +111,7 @@ impl DotMatrix {
             marker: None,
             emphasis: 0.0,
             overhang: 0.0,
+            disabled: false,
         }
     }
 
@@ -135,6 +140,7 @@ impl DotMatrix {
             marker: Some(fraction),
             emphasis: self.emphasis,
             overhang: self.overhang,
+            disabled: self.disabled,
         }
     }
 }
@@ -249,7 +255,7 @@ pub struct DotMatrixUniform {
     pub frame: Vec4,
     /// Mode (0 fill, 1 levels), lit columns, level count, scale factor.
     pub state: Vec4,
-    /// Needle position (negative: none) and glow boost.
+    /// Needle position (negative: none), glow boost and glow strength.
     pub marker: Vec4,
     /// Packed per-column values; see [`pack_levels`].
     pub levels: [Vec4; MAX_LEVEL_COLUMNS / 4],
@@ -323,7 +329,7 @@ pub fn dot_matrix_uniform(
         .marker
         .filter(|marker| !marker.is_nan())
         .map_or(-1.0, |marker| marker.clamp(0.0, 1.0));
-    DotMatrixUniform {
+    let mut uniform = DotMatrixUniform {
         glass: srgb(tokens.matrix.glass),
         unlit: srgb(tokens.matrix.unlit),
         lit: srgb(tokens.matrix.lit),
@@ -344,9 +350,20 @@ pub fn dot_matrix_uniform(
         ),
         frame: Vec4::new(overhang, MATRIX_PAD.x, MATRIX_PAD.y, 0.0),
         state: Vec4::new(mode, lit as f32, count as f32, node.scale),
-        marker: Vec4::new(marker, emphasis(matrix, state), 0.0, 0.0),
+        marker: Vec4::new(marker, emphasis(matrix, state), 1.0, 0.0),
         levels,
+    };
+    if matrix.disabled {
+        let grey = theme.ink.disabled;
+        let dim = srgb(grey);
+        (uniform.lit, uniform.core) = (dim, dim);
+        (uniform.head_top, uniform.head_bottom) = (dim, dim);
+        uniform.needle = [srgb(theme.ink.muted), dim, dim];
+        uniform.needle_cap = srgb_scaled(grey, 0.77);
+        uniform.glow.w = 0.0;
+        uniform.marker.z = 0.0;
     }
+    uniform
 }
 
 #[cfg(test)]
@@ -401,6 +418,36 @@ mod tests {
         assert_eq!(uniform.marker.x, 0.25);
         assert_eq!(uniform.head_top, srgb(theme.search.domain.accent));
         assert_eq!(uniform.state.w, 1.5);
+    }
+
+    /// A disabled slider shows its value without a trace of the accents, and
+    /// without a glow, even under the pointer.
+    #[test]
+    fn a_disabled_slider_is_grey_and_unlit() {
+        let theme = Theme::default();
+        let mut slider = DotMatrix::slider(0.25);
+        slider.disabled = true;
+        let uniform = dot_matrix_uniform(
+            &slider,
+            &theme,
+            node(280.0, 38.0),
+            HudInteraction {
+                hovered: true,
+                pressed: true,
+            },
+        );
+        assert_eq!((uniform.state.y, uniform.marker.x), (11.0, 0.25));
+        assert_eq!((uniform.glow.w, uniform.marker.z), (0.0, 0.0));
+        for color in uniform.needle.into_iter().chain([
+            uniform.lit,
+            uniform.head_top,
+            uniform.head_bottom,
+            uniform.needle_cap,
+        ]) {
+            let rgb = color.truncate();
+            assert!(rgb.max_element() - rgb.min_element() < 0.1, "{color}");
+        }
+        assert!(slider.with_slider_fraction(0.5).disabled);
     }
 
     #[test]

@@ -219,13 +219,14 @@ fn needle(p: vec2<f32>, size: vec2<f32>, scale: f32, base: vec4<f32>) -> vec4<f3
     let pad = m.frame.y;
     let x = snap(pad + m.marker.x * (size.x - 2.0 * pad), scale);
     let boost = m.marker.y;
+    let glow = m.marker.z;
     let body_half = vec2(1.0, size.y * 0.5 - 3.0);
     let body = rounded_rect(p, vec2(x, size.y * 0.5), body_half, 1.0);
     var color = base;
-    color = over(color, with_alpha(m.needle[2], (0.35 + 0.25 * boost) * soft_edge(body, 10.0 + 6.0 * boost)));
-    color = over(color, with_alpha(m.needle[1], (0.85 + 0.15 * boost) * soft_edge(body, 4.0 + 2.0 * boost)));
+    color = over(color, with_alpha(m.needle[2], glow * (0.35 + 0.25 * boost) * soft_edge(body, 10.0 + 6.0 * boost)));
+    color = over(color, with_alpha(m.needle[1], glow * (0.85 + 0.15 * boost) * soft_edge(body, 4.0 + 2.0 * boost)));
     let cap = rounded_rect(p, vec2(x, 2.5), vec2(4.5, 2.5), 2.0);
-    color = over(color, with_alpha(m.needle[1], (0.45 + 0.25 * boost) * soft_edge(cap, 6.0)));
+    color = over(color, with_alpha(m.needle[1], glow * (0.45 + 0.25 * boost) * soft_edge(cap, 6.0)));
     let t = clamp((p.y - 3.0) / max(size.y - 6.0, 1.0), 0.0, 1.0);
     color = over(color, with_alpha(needle_ramp(t), coverage(body, scale)));
     let cap_t = clamp(p.y / 5.0, 0.0, 1.0);

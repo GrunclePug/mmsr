@@ -468,9 +468,15 @@ fn spawn_shared_filter_slider(
         .with_children(|slot| {
             spawn_labeled_slider(
                 slot,
-                label,
-                initial_value,
-                PoolsSharedFilterValue { kind },
+                (
+                    Text::new(label),
+                    MenuText::new(TextRole::Control, MenuInk::SECONDARY),
+                ),
+                (
+                    Text::new(initial_value),
+                    MenuText::new(TextRole::Label, MenuInk::Readout),
+                    PoolsSharedFilterValue { kind },
+                ),
                 PoolsSharedFilterSlider { kind },
                 PoolsSharedFilterFill { kind },
             );

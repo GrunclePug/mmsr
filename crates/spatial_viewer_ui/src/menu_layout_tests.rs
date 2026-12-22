@@ -476,10 +476,10 @@ fn graphics_controls_and_wrapped_readouts_live_only_in_settings() {
                     | ViewerUiButton::SetDlssFeature(_)
                     | ViewerUiButton::ToggleDlss5
                     | ViewerUiButton::SetDlss5Style(_)
-                    | ViewerUiButton::LowerDlss5Passes
-                    | ViewerUiButton::RaiseDlss5Passes
-                    | ViewerUiButton::LowerDlss5Intensity
-                    | ViewerUiButton::RaiseDlss5Intensity
+                    | ViewerUiButton::SetExperimentalFromSlider(
+                        crate::ExperimentalSlider::Dlss5Passes
+                            | crate::ExperimentalSlider::Dlss5Strength
+                    )
                     | ViewerUiButton::ToggleDlss5Temporal
             )
             .then_some(entity)

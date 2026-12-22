@@ -46,7 +46,7 @@ mod menu_style;
 pub use menu_style::{
     apply_ui_cursor, spawn_chip, spawn_chip_with, spawn_menu_head_slots, spawn_menu_head_with,
     spawn_segmented, spawn_segmented_with, spawn_slider_with_head, style_focus_rings, FocusRing,
-    MenuInk, MenuStylePlugin, MenuText, UiCursor, WheelCaptureArea,
+    MenuInk, MenuSlider, MenuStylePlugin, MenuText, UiCursor, WheelCaptureArea,
 };
 mod notices;
 pub mod plugin_surfaces;
@@ -111,8 +111,8 @@ pub use edit_panel::{handle_edit_buttons, update_edit_button_colors, EditControl
 pub use experimental_panel::{
     handle_experimental_buttons, scroll_experimental_screen, update_experimental_button_colors,
     update_experimental_text, Dlss5Style, DlssFeature, DlssQuality, EffectiveDlss,
-    ExperimentalSettings, ExperimentalStatus, ExperimentalTonemapping, SplatQualityMode,
-    DEFAULT_DLSS5_INTENSITY, DEFAULT_DLSS5_PASSES, DEFAULT_SPLAT_BUDGET_MIB,
+    ExperimentalSettings, ExperimentalSlider, ExperimentalStatus, ExperimentalTonemapping,
+    SplatQualityMode, DEFAULT_DLSS5_INTENSITY, DEFAULT_DLSS5_PASSES, DEFAULT_SPLAT_BUDGET_MIB,
     DEFAULT_SPLAT_FILL_RADIUS, DEFAULT_SPLAT_GAUSSIANS_PER_PIXEL, MAX_DLSS5_PASSES,
     MAX_SPLAT_FILL_RADIUS, MIN_DLSS5_PASSES, TONEMAPPING_NAMES,
 };
@@ -208,7 +208,6 @@ use windows_page::{spawn_window_keyboard_hint, spawn_windows_screen};
 
 const MIN_BASE_SPEED: f32 = 0.05;
 const MAX_BASE_SPEED: f32 = 5_000.0;
-const SPEED_BUTTON_FACTOR: f32 = 1.25;
 const SCROLL_SPEED_FACTOR: f32 = 0.08;
 const SHIFT_SPEED_MULTIPLIER: f32 = 3.0;
 const CRUISE_RISE_PER_SECOND: f32 = 0.15;
@@ -1043,15 +1042,13 @@ pub struct StartMenuState {
 
 #[derive(Component, Clone, Copy)]
 pub enum ViewerUiButton {
-    Slower,
-    Faster,
+    SetSpeedFromSlider,
     ToggleNavigationPill,
     FocusNearestImage,
     JumpNextVisibleCluster,
     ToggleControlPanelPill,
     SelectControlDropdownOption(usize),
-    SliceDepthLower,
-    SliceDepthHigher,
+    SetSliceDepthFromSlider,
     ToggleBillboardsPill,
     SetBillboardAxis(BillboardFacingAxis),
     ToggleBillboardCoordinates,
@@ -1104,19 +1101,12 @@ pub enum ViewerUiButton {
     PauseQuit,
     ToggleGaussianSplats,
     SetSplatQuality(SplatQualityMode),
-    LowerSplatLod,
-    RaiseSplatLod,
-    LowerSplatFillRadius,
-    RaiseSplatFillRadius,
+    SetExperimentalFromSlider(ExperimentalSlider),
     ToggleSplatJitter,
     SetDlssQuality(DlssQuality),
     SetDlssFeature(DlssFeature),
     ToggleDlss5,
     SetDlss5Style(Dlss5Style),
-    LowerDlss5Passes,
-    RaiseDlss5Passes,
-    LowerDlss5Intensity,
-    RaiseDlss5Intensity,
     ToggleDlss5Temporal,
     ToggleExperimentalHdr,
     CycleExperimentalTonemapping,
@@ -1212,12 +1202,11 @@ pub enum ViewerUiButton {
 #[derive(Component, Clone, Copy)]
 pub enum ViewerUiText {
     SpeedSummary,
-    SpeedDetails,
     ControlPanelSummary,
     ControlPanelStats,
     ControlStatLabel(usize),
     ControlStatValue(usize),
-    ControlStatSlice,
+    ControlSliceDepth,
     ControlStatError,
     ControlDropdownTitle,
     ControlDropdownOption(usize),
@@ -1258,12 +1247,11 @@ pub enum ViewerUiText {
     AnimationMark(Animation),
     ExperimentalSplatsMark,
     ExperimentalSplatStatus,
-    ExperimentalSplatTuning,
+    ExperimentalSlider(ExperimentalSlider),
     ExperimentalSplatJitterMark,
     ExperimentalDlssStatus,
     ExperimentalDlss5Mark,
     ExperimentalDlss5Status,
-    ExperimentalDlss5Tuning,
     ExperimentalDlss5TemporalMark,
     ExperimentalHdrMark,
     ExperimentalTonemappingLabel,
@@ -1329,9 +1317,13 @@ pub enum ViewerUiPanel {
     Discover,
     NavigationPill,
     NavigationExpanded,
+    SpeedFill,
+    ExperimentalSliderFill(ExperimentalSlider),
     ControlPanelPill,
     ControlPanelExpanded,
     ControlStatRow(usize),
+    ControlStats,
+    ControlSliceFill,
     ControlStatErrorRow,
     ControlDropdown,
     ControlDropdownOption(usize),
@@ -1498,19 +1490,26 @@ impl NavigationSettings {
         self.reference_distance = reference_distance.max(1.0);
     }
 
-    /// Sets the base speed, within the range the speed buttons keep to.
+    /// Sets the base speed, within the range the speed slider covers.
     pub fn set_base_speed(&mut self, base_speed: f32) {
         self.base_speed = base_speed.clamp(MIN_BASE_SPEED, MAX_BASE_SPEED);
     }
 
-    fn slow_down(&mut self) {
-        self.base_speed =
-            (self.base_speed / SPEED_BUTTON_FACTOR).clamp(MIN_BASE_SPEED, MAX_BASE_SPEED);
+    /// Sets the base speed from a slider position. Each step along the
+    /// track multiplies the speed, so slow and fast scenes get equal room,
+    /// and the result is rounded to the two digits the readout shows.
+    fn set_speed_from_slider(&mut self, normalized_x: f32) {
+        let range = MAX_BASE_SPEED / MIN_BASE_SPEED;
+        let speed = MIN_BASE_SPEED * range.powf(normalized_x.clamp(0.0, 1.0));
+        let unit = 10.0_f32.powi(speed.log10().floor() as i32 - 1);
+        self.set_base_speed((speed / unit).round() * unit);
     }
 
-    fn speed_up(&mut self) {
-        self.base_speed =
-            (self.base_speed * SPEED_BUTTON_FACTOR).clamp(MIN_BASE_SPEED, MAX_BASE_SPEED);
+    /// Inverse of [`Self::set_speed_from_slider`], for the fill bar.
+    fn speed_slider_percent(&self) -> f32 {
+        let range = MAX_BASE_SPEED / MIN_BASE_SPEED;
+        let fraction = (self.base_speed / MIN_BASE_SPEED).ln() / range.ln();
+        fraction.clamp(0.0, 1.0) * 100.0
     }
 
     fn toggle_speed_pill(&mut self) {
@@ -2487,15 +2486,23 @@ pub fn spawn_viewer_ui(commands: &mut Commands) {
 
 pub fn handle_navigation_buttons(
     mut navigation: ResMut<NavigationSettings>,
+    mouse_buttons: Option<Res<ButtonInput<MouseButton>>>,
+    active_slider: Option<Res<menu_style::ActiveMenuSlider>>,
+    sliders: MenuSliderQuery,
     interaction_query: ButtonInteractionQuery,
 ) {
+    for (button, fraction) in
+        dragged_sliders(&sliders, mouse_buttons.as_deref(), active_slider.as_deref())
+    {
+        if matches!(button, ViewerUiButton::SetSpeedFromSlider) {
+            navigation.set_speed_from_slider(fraction);
+        }
+    }
     for (interaction, button) in &interaction_query {
         if *interaction != Interaction::Pressed {
             continue;
         }
         match button {
-            ViewerUiButton::Slower => navigation.slow_down(),
-            ViewerUiButton::Faster => navigation.speed_up(),
             ViewerUiButton::ToggleNavigationPill => navigation.toggle_speed_pill(),
             ViewerUiButton::FocusNearestImage => {
                 navigation.request_navigation(NavigationRequest::FocusNearestImage)
@@ -2520,6 +2527,43 @@ pub type SliderButtonQuery<'w, 's> = Query<
     ),
     With<Button>,
 >;
+
+/// The sliders built by [`menu_style`], by the button that names them.
+pub type MenuSliderQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static Interaction,
+        &'static menu_style::MenuSlider,
+        &'static ViewerUiButton,
+        Option<&'static RelativeCursorPosition>,
+    ),
+    With<Button>,
+>;
+
+/// The slider being dragged, if any, and how far along its track the pointer
+/// is, through the frame the button is released.
+pub(crate) fn dragged_sliders<'a>(
+    sliders: &'a MenuSliderQuery,
+    mouse_buttons: Option<&'a ButtonInput<MouseButton>>,
+    active_slider: Option<&'a menu_style::ActiveMenuSlider>,
+) -> impl Iterator<Item = (ViewerUiButton, f32)> + 'a {
+    sliders
+        .iter()
+        .filter_map(move |(entity, interaction, slider, button, cursor)| {
+            let fraction = menu_style::slider_drag_fraction(
+                entity,
+                interaction,
+                slider,
+                cursor,
+                mouse_buttons,
+                active_slider,
+                None,
+            )?;
+            Some((*button, fraction))
+        })
+}
 
 pub fn handle_billboard_buttons(
     mut billboard_facing: ResMut<BillboardFacingSettings>,
@@ -2958,14 +3002,8 @@ pub fn update_navigation_text(
 
     for (mut text, text_kind) in &mut text_query {
         match text_kind {
-            ViewerUiText::SpeedSummary => {
-                set_text_if_neq(
-                    &mut text,
-                    format!("Speed {:>8.2} u/s", navigation.status.effective_speed),
-                );
-            }
-            ViewerUiText::SpeedDetails if expanded => {
-                set_text_if_neq(&mut text, speed_details(&navigation));
+            ViewerUiText::SpeedSummary if expanded => {
+                set_text_if_neq(&mut text, speed_text(navigation.base_speed));
             }
             _ => {}
         }
@@ -3370,6 +3408,13 @@ pub fn update_navigation_panels(
                     display_if(navigation.speed_pill_expanded),
                 );
             }
+            ViewerUiPanel::SpeedFill => {
+                set_field(
+                    &mut node,
+                    |node| &mut node.width,
+                    Val::Percent(navigation.speed_slider_percent()),
+                );
+            }
             _ => {}
         }
     }
@@ -3677,10 +3722,7 @@ pub fn update_navigation_button_colors(
 
     for (button, interaction, color) in &mut button_query {
         let active = match button {
-            ViewerUiButton::Slower
-            | ViewerUiButton::Faster
-            | ViewerUiButton::FocusNearestImage
-            | ViewerUiButton::JumpNextVisibleCluster => false,
+            ViewerUiButton::FocusNearestImage | ViewerUiButton::JumpNextVisibleCluster => false,
             _ => continue,
         };
         set_button_color(color, active, interaction);
@@ -3983,17 +4025,17 @@ pub fn collect_performance_metrics(time: Res<Time>, mut performance: ResMut<Perf
     performance.sample(time.delta_secs());
 }
 
-/// Two fixed-width lines so the buttons below never shift as the values
-/// change. `eff` already folds in both the cruise and shift multipliers.
-fn speed_details(settings: &NavigationSettings) -> String {
-    let status = &settings.status;
-    format!(
-        "base   {:>8.2}  eff   {:>8.2}\ncruise  x{:>6.2}  shift  x{:>6.2}",
-        settings.base_speed,
-        status.effective_speed,
-        settings.cruise_multiplier(),
-        status.velocity_multiplier,
-    )
+/// The set speed in two digits, or whole units once it has more. The
+/// readout above the panel shows what cruise and shift make of it.
+fn speed_text(base_speed: f32) -> String {
+    // Rounding can add a digit, so count them on the rounded speed.
+    let rounded = format!("{base_speed:.1e}");
+    let exponent: i32 = rounded
+        .split_once('e')
+        .and_then(|(_, exponent)| exponent.parse().ok())
+        .unwrap_or(0);
+    let decimals = usize::try_from(1 - exponent).unwrap_or(0);
+    format!("{base_speed:.decimals$} u/s")
 }
 
 fn estimate_spatial_cell_size(positions: &[Vec3]) -> f32 {
@@ -4412,8 +4454,7 @@ fn spawn_source_tray<'a>(
 }
 
 fn spawn_speed_pill(parent: &mut ChildSpawnerCommands) {
-    use hud_chrome::{spawn_hud_key_row, spawn_hud_text};
-    use hud_style::Chassis;
+    use hud_chrome::spawn_hud_key_row;
 
     parent
         .spawn((
@@ -4429,42 +4470,13 @@ fn spawn_speed_pill(parent: &mut ChildSpawnerCommands) {
             );
             pill.spawn(expanded_panel(ViewerUiPanel::NavigationExpanded))
                 .with_children(|expanded| {
-                    expanded
-                        .spawn((
-                            Node {
-                                padding: UiRect::all(Val::Px(8.0)),
-                                flex_direction: FlexDirection::Column,
-                                row_gap: Val::Px(4.0),
-                                ..default()
-                            },
-                            Chassis::well(),
-                        ))
-                        .with_children(|speed| {
-                            speed
-                                .spawn(Node {
-                                    align_items: AlignItems::Center,
-                                    justify_content: JustifyContent::SpaceBetween,
-                                    ..default()
-                                })
-                                .with_children(|row| {
-                                    row.spawn(
-                                        EngravedLabel::new("Speed").with_ink(LabelInk::Header),
-                                    );
-                                    spawn_hud_key_row(
-                                        row,
-                                        &[
-                                            (ViewerUiButton::Slower, "-"),
-                                            (ViewerUiButton::Faster, "+"),
-                                        ],
-                                    );
-                                });
-                            spawn_hud_text(
-                                speed,
-                                ViewerUiText::SpeedDetails,
-                                TextRole::Mono,
-                                LabelInk::Primary,
-                            );
-                        });
+                    spawn_hud_slider(
+                        expanded,
+                        "Speed",
+                        ViewerUiText::SpeedSummary,
+                        ViewerUiButton::SetSpeedFromSlider,
+                        ViewerUiPanel::SpeedFill,
+                    );
                     spawn_hud_key_row(
                         expanded,
                         &[(ViewerUiButton::FocusNearestImage, "Focus nearest image")],
@@ -4498,7 +4510,8 @@ fn billboard_readout() -> Node {
     }
 }
 
-fn spawn_billboard_percentage_slider(
+/// A compact slider under its label and value, for the HUD's own panels.
+pub(crate) fn spawn_hud_slider(
     parent: &mut ChildSpawnerCommands,
     label: &str,
     text: ViewerUiText,
@@ -4669,7 +4682,7 @@ fn spawn_billboards_pill(parent: &mut ChildSpawnerCommands) {
                                 ViewerUiPanel::BillboardTileCacheFill,
                             ));
                         });
-                        spawn_billboard_percentage_slider(
+                        spawn_hud_slider(
                             grid,
                             "Texture sharpness",
                             ViewerUiText::BillboardTextureSharpnessSummary,
@@ -4684,7 +4697,7 @@ fn spawn_billboards_pill(parent: &mut ChildSpawnerCommands) {
                             ViewerUiPanel::BillboardScoreStrength,
                         ))
                         .with_children(|parent| {
-                            spawn_billboard_percentage_slider(
+                            spawn_hud_slider(
                                 parent,
                                 "Match highlighting",
                                 ViewerUiText::BillboardScoreStrength,
@@ -5332,6 +5345,50 @@ mod tests {
 
         assert!(state.is_selected(AxisGizmoFace::NegativeZ));
         assert_eq!(state.take_requested_face(), Some(AxisGizmoFace::NegativeZ));
+    }
+
+    /// Equal steps along the speed slider multiply the speed equally, over
+    /// the whole range the wheel covers, and the two stay in step.
+    #[test]
+    fn the_speed_slider_is_logarithmic_and_follows_the_wheel() {
+        let mut settings = NavigationSettings::new(6.32, 1.0);
+        assert_eq!(speed_text(settings.base_speed), "6.3 u/s");
+        for (position, speed, text) in [
+            (0.0, 0.05, "0.050 u/s"),
+            (0.2, 0.5, "0.50 u/s"),
+            (0.4, 5.0, "5.0 u/s"),
+            (0.6, 50.0, "50 u/s"),
+            (1.0, 5_000.0, "5000 u/s"),
+        ] {
+            settings.set_speed_from_slider(position);
+            assert!(
+                (settings.base_speed / speed - 1.0).abs() < 1e-3,
+                "{}",
+                settings.base_speed
+            );
+            assert_eq!(speed_text(settings.base_speed), text);
+            assert!((settings.speed_slider_percent() - position * 100.0).abs() < 0.1);
+        }
+
+        for (speed, text) in [
+            (0.095, "0.095 u/s"),
+            (0.94, "0.94 u/s"),
+            (0.95, "0.95 u/s"),
+            (0.999, "1.0 u/s"),
+            (9.94, "9.9 u/s"),
+            (9.96, "10 u/s"),
+            (163.8, "164 u/s"),
+        ] {
+            assert_eq!(speed_text(speed), text);
+        }
+
+        settings.set_speed_from_slider(0.5);
+        assert_eq!(settings.base_speed, 16.0, "rounded to two digits");
+        let before = settings.speed_slider_percent();
+        settings.apply_scroll_delta(1.0);
+        assert!(settings.speed_slider_percent() > before);
+        settings.apply_scroll_delta(-3.0);
+        assert!(settings.speed_slider_percent() < before);
     }
 
     #[test]

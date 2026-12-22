@@ -840,6 +840,7 @@ fn build_app(
         dlss_feature: args.dlss_feature,
         dlss5_enabled: args.dlss5,
         dlss5_passes: args.dlss5_passes,
+        dlss5_dragged_passes: None,
         dlss5_style: args.dlss5_style,
         dlss5_intensity: args.dlss5_intensity,
         dlss5_temporal: args.dlss5_temporal,
@@ -4377,13 +4378,27 @@ mod tests {
                 Update,
                 (handle_control_buttons, apply_billboard_visibility).chain(),
             );
-        app.world_mut().spawn_batch([(); 6].map(|()| {
-            (
-                Button,
-                Interaction::Pressed,
-                spatial_viewer_ui::ViewerUiButton::SliceDepthHigher,
-            )
-        }));
+        let select = spatial_viewer_ui::ControlBindings::default()
+            .chords(Action::Select)
+            .find_map(|chord| match chord.input {
+                spatial_viewer_ui::Input::Mouse(button) => Some(button),
+                _ => None,
+            })
+            .expect("a mouse button selects");
+        // The slice slider held an eighth along: three cells.
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(select);
+        app.world_mut().spawn((
+            Button,
+            Interaction::Pressed,
+            spatial_viewer_ui::MenuSlider::default(),
+            bevy::ui::RelativeCursorPosition {
+                cursor_over: true,
+                normalized: Some(Vec2::new(0.125 - 0.5, 0.0)),
+            },
+            spatial_viewer_ui::ViewerUiButton::SetSliceDepthFromSlider,
+        ));
         app.world_mut().spawn((
             FlyCamera {
                 yaw: 0.0,
@@ -4541,6 +4556,215 @@ mod tests {
             let pause = app.world().resource::<PauseMenuState>();
             assert!(!pause.discovering());
             assert!(!pause.paused);
+        }
+    }
+
+    /// Holding a slider while Escape closes its menu leaves the value where
+    /// it was: the hidden slider follows neither the pointer nor the release.
+    /// The next time the menu opens, the slider drags as usual.
+    #[test]
+    fn a_slider_held_while_escape_closes_the_menu_keeps_its_value() {
+        use bevy::asset::AssetPlugin;
+        use bevy::camera::{ComputedCameraValues, RenderTargetInfo, Viewport};
+        use bevy::input::keyboard::{Key, KeyboardInput};
+        use bevy::input::mouse::MouseButtonInput;
+        use bevy::input::{ButtonState, InputPlugin};
+        use bevy::ui::UiGlobalTransform;
+        use spatial_viewer_ui::{ControlBindings, Input, PauseScreen, ViewerUiButton};
+
+        const SIZE: UVec2 = UVec2::new(1920, 1080);
+
+        fn point_at(app: &mut App, position: Vec2) {
+            let world = app.world_mut();
+            let mut windows = world.query_filtered::<&mut Window, With<PrimaryWindow>>();
+            let mut window = windows.single_mut(world).unwrap();
+            window.set_cursor_position(Some(position));
+            app.update();
+        }
+        fn input(app: &App, action: Action) -> Input {
+            let bindings = app.world().resource::<ControlBindings>();
+            let chord = bindings.chords(action).next().expect("bound");
+            chord.input
+        }
+        fn click(app: &mut App, state: ButtonState) {
+            let Input::Mouse(button) = input(app, Action::Select) else {
+                panic!("a mouse button selects");
+            };
+            app.world_mut().write_message(MouseButtonInput {
+                button,
+                state,
+                window: Entity::PLACEHOLDER,
+            });
+            app.update();
+        }
+        fn escape(app: &mut App) {
+            let Input::Key(key_code) = input(app, Action::PauseMenu) else {
+                panic!("the default pause binding is a keyboard key");
+            };
+            for state in [ButtonState::Pressed, ButtonState::Released] {
+                app.world_mut().write_message(KeyboardInput {
+                    key_code,
+                    logical_key: Key::Escape,
+                    state,
+                    text: None,
+                    repeat: false,
+                    window: Entity::PLACEHOLDER,
+                });
+                app.update();
+            }
+        }
+        /// Where the shown button `wanted` is drawn.
+        fn button_rect(app: &mut App, wanted: fn(&ViewerUiButton) -> bool) -> Rect {
+            let world = app.world_mut();
+            world
+                .query::<(&ViewerUiButton, &ComputedNode, &UiGlobalTransform)>()
+                .iter(world)
+                .find(|(button, node, _)| wanted(button) && node.size().x > 0.0)
+                .map(|(_, node, at)| Rect::from_center_size(at.translation, node.size()))
+                .expect("the button is drawn")
+        }
+        /// Opens Settings with the key and the pointer, and returns where on
+        /// the volume slider `fraction` is.
+        fn open_settings(app: &mut App) -> impl Fn(f32) -> Vec2 {
+            escape(app);
+            let key = button_rect(app, |button| {
+                matches!(button, ViewerUiButton::PauseSettings)
+            });
+            point_at(app, key.center());
+            click(app, ButtonState::Pressed);
+            click(app, ButtonState::Released);
+            app.update();
+            let menu = app.world().resource::<PauseMenuState>();
+            assert!(menu.paused && menu.screen == PauseScreen::Settings);
+            let track = button_rect(app, |button| {
+                matches!(button, ViewerUiButton::SetAudioVolumeFromSlider)
+            });
+            move |fraction| Vec2::new(track.min.x + track.width() * fraction, track.center().y)
+        }
+        fn volume(app: &App) -> String {
+            let volume = app.world().resource::<AudioSettings>().volume();
+            format!("{:.0}%", volume * 100.0)
+        }
+
+        // One press of Escape leaves the Settings page, two close the menu.
+        for escapes in [1, 2] {
+            let mut app = App::new();
+            app.add_plugins((
+                MinimalPlugins,
+                AssetPlugin::default(),
+                InputPlugin,
+                TransformPlugin,
+                bevy::camera::visibility::VisibilityPlugin,
+                bevy::text::TextPlugin,
+                bevy::ui::UiPlugin,
+                bevy::picking::PickingPlugin,
+                bevy::picking::InteractionPlugin,
+            ))
+            .init_asset::<Mesh>()
+            .init_asset::<Shader>()
+            .init_asset::<Image>()
+            .init_asset::<TextureAtlasLayout>()
+            .add_plugins((
+                HudStylePlugin {
+                    user_theme_path: None,
+                },
+                spatial_viewer_ui::MenuStylePlugin,
+                spatial_viewer_ui::HudFramePlugin,
+            ))
+            .insert_resource(NavigationSettings::new(10.0, 10.0))
+            .init_resource::<ControlBindings>()
+            .init_resource::<ControlInputState>()
+            .init_resource::<TypingFocus>()
+            .init_resource::<UiInputCapture>()
+            .init_resource::<HudVisibility>()
+            .init_resource::<PerformanceMetrics>()
+            .init_resource::<PauseMenuState>()
+            .init_resource::<ControlPanelState>()
+            .init_resource::<DebugSettings>()
+            .init_resource::<MenuCombobox>()
+            .init_resource::<TextEntry>()
+            .init_resource::<SelectionState>()
+            .init_resource::<RenderResolutionSettings>()
+            .init_resource::<AudioSettings>()
+            .init_resource::<PlaybackSettings>()
+            .init_resource::<ViewSettings>()
+            .init_resource::<DownloadSettings>()
+            .init_resource::<StartMenuState>()
+            .init_resource::<SourcesForm>()
+            .add_systems(Startup, |mut commands: Commands| {
+                spawn_viewer_ui(&mut commands);
+            })
+            .add_systems(
+                Update,
+                (
+                    handle_pause_menu_buttons,
+                    handle_audio_buttons,
+                    toggle_pause_menu,
+                    update_pause_panels,
+                    update_start_panels,
+                )
+                    .chain(),
+            );
+            app.world_mut().spawn((
+                Window {
+                    resolution: bevy::window::WindowResolution::new(SIZE.x, SIZE.y),
+                    ..default()
+                },
+                PrimaryWindow,
+            ));
+            app.update();
+            let world = app.world_mut();
+            let mut cameras = world.query::<&mut Camera>();
+            for mut camera in cameras.iter_mut(world) {
+                camera.computed = ComputedCameraValues {
+                    target_info: Some(RenderTargetInfo {
+                        physical_size: SIZE,
+                        scale_factor: 1.0,
+                    }),
+                    ..default()
+                };
+                camera.viewport = Some(Viewport {
+                    physical_size: SIZE,
+                    ..default()
+                });
+            }
+            app.update();
+
+            let on_slider = open_settings(&mut app);
+            point_at(&mut app, on_slider(0.75));
+            click(&mut app, ButtonState::Pressed);
+            assert_eq!(volume(&app), "75%");
+
+            for _ in 0..escapes {
+                escape(&mut app);
+            }
+            let menu = app.world().resource::<PauseMenuState>();
+            assert_eq!(menu.paused, escapes == 1);
+            assert!(menu.screen != PauseScreen::Settings);
+            for fraction in [0.5, 0.1, -0.5] {
+                point_at(&mut app, on_slider(fraction));
+                assert_eq!(volume(&app), "75%", "moved with the menu closed");
+            }
+            click(&mut app, ButtonState::Released);
+            app.update();
+            assert_eq!(volume(&app), "75%", "released with the menu closed");
+
+            if escapes == 1 {
+                escape(&mut app);
+            }
+            let on_slider = open_settings(&mut app);
+            assert_eq!(volume(&app), "75%", "the menu opened again");
+            point_at(&mut app, on_slider(0.5));
+            click(&mut app, ButtonState::Pressed);
+            assert_eq!(volume(&app), "50%");
+            point_at(&mut app, on_slider(0.25));
+            assert_eq!(volume(&app), "25%");
+            // Off the track, it is still held.
+            point_at(&mut app, on_slider(0.4) + Vec2::Y * 200.0);
+            assert_eq!(volume(&app), "40%");
+            click(&mut app, ButtonState::Released);
+            point_at(&mut app, on_slider(0.9));
+            assert_eq!(volume(&app), "40%", "released");
         }
     }
 

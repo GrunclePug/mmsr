@@ -8,15 +8,16 @@
 use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
 use bevy::prelude::*;
 
-use crate::hud_style::HudKey;
+use crate::hud_style::{HudKey, LabelInk, TextRole};
 use crate::menu_style::{
-    key_node, menu_chassis, spawn_key, spawn_key_row, spawn_menu_head, spawn_menu_key,
-    spawn_toggle_row, spawn_tray, KeyRow, MenuInk, MenuText, PANEL_GAP,
+    key_node, menu_chassis, spawn_key, spawn_key_row, spawn_labeled_slider, spawn_menu_head,
+    spawn_menu_key, spawn_menu_text, spawn_toggle_row, spawn_tray, ActiveMenuSlider, KeyRow,
+    MenuInk, MenuText, PANEL_GAP,
 };
 use crate::{
-    set_button_color, set_disabled_switch, set_text_if_neq, ButtonInteractionQuery, PauseMenuState,
-    PauseScreen, UiButtonColorQuery, UiTextQuery, ViewerNotices, ViewerUiButton, ViewerUiPanel,
-    ViewerUiText,
+    dragged_sliders, set_button_color, set_disabled_switch, set_field, set_text_if_neq,
+    ButtonInteractionQuery, MenuSliderQuery, PauseMenuState, PauseScreen, UiButtonColorQuery,
+    UiPanelQuery, UiTextQuery, ViewerNotices, ViewerUiButton, ViewerUiPanel, ViewerUiText,
 };
 
 const DIMMED_ALPHA: f32 = 0.35;
@@ -42,17 +43,14 @@ pub const DEFAULT_SPLAT_BUDGET_MIB: u32 = 6144;
 pub const DEFAULT_SPLAT_GAUSSIANS_PER_PIXEL: f32 = 8.0;
 pub const MIN_SPLAT_GAUSSIANS_PER_PIXEL: f32 = 1.0;
 pub const MAX_SPLAT_GAUSSIANS_PER_PIXEL: f32 = 24.0;
-const SPLAT_LOD_STEP: f32 = 1.0;
 
 pub const DEFAULT_SPLAT_FILL_RADIUS: u32 = 8;
 pub const MAX_SPLAT_FILL_RADIUS: u32 = 32;
-const SPLAT_FILL_STEP: u32 = 2;
 
 pub const MIN_DLSS5_PASSES: u32 = 1;
 pub const MAX_DLSS5_PASSES: u32 = 8;
 pub const DEFAULT_DLSS5_PASSES: u32 = 1;
 pub const DEFAULT_DLSS5_INTENSITY: f32 = 1.0;
-const DLSS5_INTENSITY_STEP: f32 = 0.1;
 
 /// Style preset for DLSS 5 Neural Rendering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -96,6 +94,37 @@ impl Dlss5Style {
             Self::Off => 0,
             Self::Natural => 1,
             Self::Cinematic => 2,
+        }
+    }
+}
+
+/// The settings of the Experimental screen that a slider changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExperimentalSlider {
+    SplatDetail,
+    SplatFill,
+    Dlss5Passes,
+    Dlss5Strength,
+}
+
+impl ExperimentalSlider {
+    /// Lowest and highest value, and how many equal steps lie between them.
+    fn range(self) -> (f32, f32, f32) {
+        match self {
+            Self::SplatDetail => (
+                MIN_SPLAT_GAUSSIANS_PER_PIXEL,
+                MAX_SPLAT_GAUSSIANS_PER_PIXEL,
+                MAX_SPLAT_GAUSSIANS_PER_PIXEL - MIN_SPLAT_GAUSSIANS_PER_PIXEL,
+            ),
+            Self::SplatFill => {
+                let max = MAX_SPLAT_FILL_RADIUS as f32;
+                (0.0, max, max / 2.0)
+            }
+            Self::Dlss5Passes => {
+                let (min, max) = (MIN_DLSS5_PASSES as f32, MAX_DLSS5_PASSES as f32);
+                (min, max, max - min)
+            }
+            Self::Dlss5Strength => (0.0, 1.0, 10.0),
         }
     }
 }
@@ -146,9 +175,9 @@ impl SplatQualityMode {
 
     pub fn display_label(self) -> &'static str {
         match self {
-            Self::Performance => "Perf (8)",
-            Self::Quality => "Quality (16)",
-            Self::Ultra => "Ultra (32)",
+            Self::Performance => "Perf (8 passes)",
+            Self::Quality => "Quality (16 passes)",
+            Self::Ultra => "Ultra (32 passes)",
         }
     }
 
@@ -438,6 +467,8 @@ pub struct ExperimentalSettings {
     pub dlss5_enabled: bool,
     /// Number of sequential DLSS 5 passes applied per frame (`1..=8`).
     pub dlss5_passes: u32,
+    /// The passes a held slider points at, applied when it is released.
+    pub dlss5_dragged_passes: Option<u32>,
     /// Neural Rendering look/style preset.
     pub dlss5_style: Dlss5Style,
     /// Blend strength of the neural residual (`0.0..=1.0`).
@@ -467,6 +498,7 @@ impl Default for ExperimentalSettings {
             dlss_feature: DlssFeature::SuperResolution,
             dlss5_enabled: false,
             dlss5_passes: DEFAULT_DLSS5_PASSES,
+            dlss5_dragged_passes: None,
             dlss5_style: Dlss5Style::Natural,
             dlss5_intensity: DEFAULT_DLSS5_INTENSITY,
             dlss5_temporal: true,
@@ -546,21 +578,58 @@ impl ExperimentalSettings {
         }
     }
 
-    pub fn dlss5_tuning_summary(&self) -> String {
-        let passes = self.dlss5_passes.clamp(MIN_DLSS5_PASSES, MAX_DLSS5_PASSES);
-        let pct = (self.dlss5_intensity.clamp(0.0, 1.0) * 100.0).round() as u32;
-        format!("Passes: {passes}x (multi-app {MIN_DLSS5_PASSES}-{MAX_DLSS5_PASSES})  |  Intensity: {pct}%")
+    /// Whether `slider` can change anything now: its feature is on.
+    pub fn slider_enabled(&self, slider: ExperimentalSlider) -> bool {
+        match slider {
+            ExperimentalSlider::SplatDetail | ExperimentalSlider::SplatFill => self.splats_active(),
+            ExperimentalSlider::Dlss5Passes | ExperimentalSlider::Dlss5Strength => {
+                self.dlss5_active()
+            }
+        }
     }
 
-    pub fn step_dlss5_passes(&mut self, delta: i32) {
-        let next = (self.dlss5_passes as i32 + delta)
-            .clamp(MIN_DLSS5_PASSES as i32, MAX_DLSS5_PASSES as i32);
-        self.dlss5_passes = next as u32;
+    /// The setting `slider` shows: for the passes, the one being dragged to.
+    fn slider_value(&self, slider: ExperimentalSlider) -> f32 {
+        match slider {
+            ExperimentalSlider::SplatDetail => self.splat_gaussians_per_pixel,
+            ExperimentalSlider::SplatFill => self.splat_fill_radius as f32,
+            ExperimentalSlider::Dlss5Passes => {
+                self.dlss5_dragged_passes.unwrap_or(self.dlss5_passes) as f32
+            }
+            ExperimentalSlider::Dlss5Strength => self.dlss5_intensity,
+        }
     }
 
-    pub fn step_dlss5_intensity(&mut self, delta: f32) {
-        let next = ((self.dlss5_intensity + delta) * 10.0).round() / 10.0;
-        self.dlss5_intensity = next.clamp(0.0, 1.0);
+    pub fn slider_percent(&self, slider: ExperimentalSlider) -> f32 {
+        let (min, max, _) = slider.range();
+        ((self.slider_value(slider) - min) / (max - min)).clamp(0.0, 1.0) * 100.0
+    }
+
+    pub fn slider_text(&self, slider: ExperimentalSlider) -> String {
+        let value = self.slider_value(slider);
+        match slider {
+            ExperimentalSlider::SplatDetail => format!("{value:.0} splats/px"),
+            ExperimentalSlider::SplatFill if value == 0.0 => "Off".to_owned(),
+            ExperimentalSlider::SplatFill => format!("{value:.0} px"),
+            ExperimentalSlider::Dlss5Passes => format!("{value:.0}x"),
+            ExperimentalSlider::Dlss5Strength => format!("{:.0}%", value * 100.0),
+        }
+    }
+
+    /// Moves `slider`'s setting to a position along its track. The passes
+    /// wait in [`Self::dlss5_dragged_passes`] for the release: every change
+    /// drops the neural history, and high counts cost many passes a frame.
+    fn set_from_slider(&mut self, slider: ExperimentalSlider, normalized_x: f32) {
+        let (min, max, steps) = slider.range();
+        let value = min + (normalized_x.clamp(0.0, 1.0) * steps).round() / steps * (max - min);
+        match slider {
+            ExperimentalSlider::SplatDetail => self.splat_gaussians_per_pixel = value,
+            ExperimentalSlider::SplatFill => self.splat_fill_radius = value.round() as u32,
+            ExperimentalSlider::Dlss5Passes => {
+                self.dlss5_dragged_passes = Some(value.round() as u32);
+            }
+            ExperimentalSlider::Dlss5Strength => self.dlss5_intensity = value,
+        }
     }
 
     /// Resolves the requested DLSS mode/model against build support, hardware
@@ -691,37 +760,19 @@ impl ExperimentalSettings {
         format!("Available ({caps}) - Off")
     }
 
-    pub fn splat_tuning_summary(&self) -> String {
-        let fill = if self.splat_fill_radius == 0 {
-            "off".to_owned()
-        } else {
-            format!("{} px", self.splat_fill_radius)
-        };
-        format!(
-            "LOD: {:.0} gaussians/px  |  Hole fill: {fill}",
-            self.splat_gaussians_per_pixel
-        )
-    }
-
     pub fn tonemapping_button_label(&self) -> String {
         format!("Tonemapping: {}", self.tonemapping.display_label())
-    }
-
-    pub fn step_splat_lod(&mut self, delta: f32) {
-        self.splat_gaussians_per_pixel = (self.splat_gaussians_per_pixel + delta)
-            .clamp(MIN_SPLAT_GAUSSIANS_PER_PIXEL, MAX_SPLAT_GAUSSIANS_PER_PIXEL);
-    }
-
-    pub fn step_splat_fill_radius(&mut self, delta: i32) {
-        let next = (self.splat_fill_radius as i32 + delta).clamp(0, MAX_SPLAT_FILL_RADIUS as i32);
-        self.splat_fill_radius = next as u32;
     }
 }
 
 /// Viewer-owned DLSS controls live exclusively on the Experimental pause screen.
 fn spawn_dlss_tray(body: &mut ChildSpawnerCommands) {
     spawn_tray(body, Some("DLSS")).with_children(|tray| {
-        spawn_experimental_text(tray, ViewerUiText::ExperimentalDlssStatus, false);
+        spawn_menu_text(
+            tray,
+            ViewerUiText::ExperimentalDlssStatus,
+            MenuInk::SECONDARY,
+        );
         spawn_key_row(
             tray,
             &[
@@ -779,7 +830,11 @@ fn spawn_dlss5_tray(body: &mut ChildSpawnerCommands) {
             "Enable DLSS 5 Neural Rendering",
             (),
         );
-        spawn_experimental_text(tray, ViewerUiText::ExperimentalDlss5Status, false);
+        spawn_menu_text(
+            tray,
+            ViewerUiText::ExperimentalDlss5Status,
+            MenuInk::SECONDARY,
+        );
         spawn_key_row(
             tray,
             &[
@@ -795,21 +850,13 @@ fn spawn_dlss5_tray(body: &mut ChildSpawnerCommands) {
             ],
             KeyRow::Segmented,
         );
-        tray.spawn((
-            Text::default(),
-            MenuText::body(MenuInk::SECONDARY),
-            ViewerUiText::ExperimentalDlss5Tuning,
-            DimmedWhileDlss5Off,
-        ));
-        spawn_key_row(
+        spawn_slider_pair(
             tray,
-            &[
-                (ViewerUiButton::LowerDlss5Passes, "Passes -"),
-                (ViewerUiButton::RaiseDlss5Passes, "Passes +"),
-                (ViewerUiButton::LowerDlss5Intensity, "Strength -"),
-                (ViewerUiButton::RaiseDlss5Intensity, "Strength +"),
+            [
+                (ExperimentalSlider::Dlss5Passes, "Passes"),
+                (ExperimentalSlider::Dlss5Strength, "Strength"),
             ],
-            KeyRow::Raised,
+            DimmedWhileDlss5Off,
         );
         spawn_toggle_row(
             tray,
@@ -821,19 +868,45 @@ fn spawn_dlss5_tray(body: &mut ChildSpawnerCommands) {
     });
 }
 
-fn spawn_experimental_text(
+/// Two sliders side by side, each under its label, which dims with `dim`
+/// while their feature is off, and its value.
+fn spawn_slider_pair(
     parent: &mut ChildSpawnerCommands,
-    text_kind: ViewerUiText,
-    dim_when_splats_off: bool,
+    sliders: [(ExperimentalSlider, &str); 2],
+    dim: impl Component + Copy,
 ) {
-    let mut entity = parent.spawn((
-        Text::default(),
-        MenuText::body(MenuInk::SECONDARY),
-        text_kind,
-    ));
-    if dim_when_splats_off {
-        entity.insert(DimmedWhileSplatsOff);
-    }
+    parent
+        .spawn(Node {
+            width: Val::Percent(100.0),
+            display: Display::Grid,
+            grid_template_columns: RepeatedGridTrack::flex(2, 1.0),
+            column_gap: Val::Px(16.0),
+            ..default()
+        })
+        .with_children(|pair| {
+            for (slider, label) in sliders {
+                spawn_labeled_slider(
+                    pair,
+                    (
+                        Text::new(label),
+                        MenuText::body(MenuInk::SECONDARY),
+                        // Keeps both texts clear of the needle's cap.
+                        Node {
+                            margin: UiRect::bottom(Val::Px(5.0)),
+                            ..default()
+                        },
+                        dim,
+                    ),
+                    (
+                        Text::default(),
+                        MenuText::new(TextRole::Mono, MenuInk::Readout),
+                        ViewerUiText::ExperimentalSlider(slider),
+                    ),
+                    ViewerUiButton::SetExperimentalFromSlider(slider),
+                    ViewerUiPanel::ExperimentalSliderFill(slider),
+                );
+            }
+        });
 }
 
 /// A full-width key whose label `text_kind` names.
@@ -898,10 +971,10 @@ pub(crate) fn spawn_experimental_screen(overlay: &mut ChildSpawnerCommands) {
                                 "Use Gaussian splat renderer (.splat sidecars)",
                                 (),
                             );
-                            spawn_experimental_text(
+                            spawn_menu_text(
                                 tray,
                                 ViewerUiText::ExperimentalSplatStatus,
-                                false,
+                                MenuInk::SECONDARY,
                             );
                             spawn_key_row(
                                 tray,
@@ -923,20 +996,13 @@ pub(crate) fn spawn_experimental_screen(overlay: &mut ChildSpawnerCommands) {
                                 ],
                                 KeyRow::Segmented,
                             );
-                            spawn_experimental_text(
+                            spawn_slider_pair(
                                 tray,
-                                ViewerUiText::ExperimentalSplatTuning,
-                                true,
-                            );
-                            spawn_key_row(
-                                tray,
-                                &[
-                                    (ViewerUiButton::LowerSplatLod, "LOD -"),
-                                    (ViewerUiButton::RaiseSplatLod, "LOD +"),
-                                    (ViewerUiButton::LowerSplatFillRadius, "Fill -"),
-                                    (ViewerUiButton::RaiseSplatFillRadius, "Fill +"),
+                                [
+                                    (ExperimentalSlider::SplatDetail, "Detail"),
+                                    (ExperimentalSlider::SplatFill, "Hole fill"),
                                 ],
-                                KeyRow::Raised,
+                                DimmedWhileSplatsOff,
                             );
                             spawn_toggle_row(
                                 tray,
@@ -974,8 +1040,30 @@ pub(crate) fn spawn_experimental_screen(overlay: &mut ChildSpawnerCommands) {
 pub fn handle_experimental_buttons(
     mut settings: ResMut<ExperimentalSettings>,
     mut notices: ResMut<ViewerNotices>,
+    mouse_buttons: Option<Res<ButtonInput<MouseButton>>>,
+    active_slider: Option<Res<ActiveMenuSlider>>,
+    sliders: MenuSliderQuery,
     interaction_query: ButtonInteractionQuery,
 ) {
+    let mut dragging_passes = false;
+    for (button, fraction) in
+        dragged_sliders(&sliders, mouse_buttons.as_deref(), active_slider.as_deref())
+    {
+        let ViewerUiButton::SetExperimentalFromSlider(slider) = button else {
+            continue;
+        };
+        if settings.slider_enabled(slider) {
+            dragging_passes |= slider == ExperimentalSlider::Dlss5Passes;
+            settings.set_from_slider(slider, fraction);
+        }
+    }
+    if let Some(passes) = settings.dlss5_dragged_passes.filter(|_| !dragging_passes) {
+        settings.dlss5_dragged_passes = None;
+        // Turned off or lost during the drag, the feature keeps what it had.
+        if settings.slider_enabled(ExperimentalSlider::Dlss5Passes) {
+            settings.dlss5_passes = passes;
+        }
+    }
     for (interaction, button) in &interaction_query {
         if *interaction != Interaction::Pressed {
             continue;
@@ -992,18 +1080,6 @@ pub fn handle_experimental_buttons(
             }
             ViewerUiButton::SetSplatQuality(mode) if settings.splats_active() => {
                 settings.splat_quality = mode;
-            }
-            ViewerUiButton::LowerSplatLod if settings.splats_active() => {
-                settings.step_splat_lod(-SPLAT_LOD_STEP);
-            }
-            ViewerUiButton::RaiseSplatLod if settings.splats_active() => {
-                settings.step_splat_lod(SPLAT_LOD_STEP);
-            }
-            ViewerUiButton::LowerSplatFillRadius if settings.splats_active() => {
-                settings.step_splat_fill_radius(-(SPLAT_FILL_STEP as i32));
-            }
-            ViewerUiButton::RaiseSplatFillRadius if settings.splats_active() => {
-                settings.step_splat_fill_radius(SPLAT_FILL_STEP as i32);
             }
             ViewerUiButton::ToggleSplatJitter if settings.splats_active() => {
                 settings.splat_jitter = !settings.splat_jitter;
@@ -1051,18 +1127,6 @@ pub fn handle_experimental_buttons(
             }
             ViewerUiButton::SetDlss5Style(style) if settings.dlss5_active() => {
                 settings.dlss5_style = style;
-            }
-            ViewerUiButton::LowerDlss5Passes if settings.dlss5_active() => {
-                settings.step_dlss5_passes(-1);
-            }
-            ViewerUiButton::RaiseDlss5Passes if settings.dlss5_active() => {
-                settings.step_dlss5_passes(1);
-            }
-            ViewerUiButton::LowerDlss5Intensity if settings.dlss5_active() => {
-                settings.step_dlss5_intensity(-DLSS5_INTENSITY_STEP);
-            }
-            ViewerUiButton::RaiseDlss5Intensity if settings.dlss5_active() => {
-                settings.step_dlss5_intensity(DLSS5_INTENSITY_STEP);
             }
             ViewerUiButton::ToggleDlss5Temporal if settings.dlss5_active() => {
                 settings.dlss5_temporal = !settings.dlss5_temporal;
@@ -1114,8 +1178,8 @@ pub fn update_experimental_text(
             ViewerUiText::ExperimentalSplatStatus => {
                 set_text_if_neq(&mut text, settings.splat_status_summary());
             }
-            ViewerUiText::ExperimentalSplatTuning => {
-                set_text_if_neq(&mut text, settings.splat_tuning_summary());
+            ViewerUiText::ExperimentalSlider(slider) => {
+                set_text_if_neq(&mut text, settings.slider_text(slider));
             }
             ViewerUiText::ExperimentalSplatJitterMark => {
                 set_text_if_neq(&mut text, mark(settings.splat_jitter));
@@ -1128,9 +1192,6 @@ pub fn update_experimental_text(
             }
             ViewerUiText::ExperimentalDlss5Status => {
                 set_text_if_neq(&mut text, settings.dlss5_status_summary());
-            }
-            ViewerUiText::ExperimentalDlss5Tuning => {
-                set_text_if_neq(&mut text, settings.dlss5_tuning_summary());
             }
             ViewerUiText::ExperimentalDlss5TemporalMark => {
                 set_text_if_neq(&mut text, mark(settings.dlss5_temporal));
@@ -1198,6 +1259,7 @@ pub fn update_experimental_button_colors(
     added: AddedExperimentalButtons,
     mut initialized: Local<bool>,
     mut button_query: UiButtonColorQuery,
+    mut panels: UiPanelQuery,
     mut dimmed_splats_texts: Query<
         &mut TextColor,
         (With<DimmedWhileSplatsOff>, Without<DimmedWhileDlss5Off>),
@@ -1206,6 +1268,7 @@ pub fn update_experimental_button_colors(
         &mut TextColor,
         (With<DimmedWhileDlss5Off>, Without<DimmedWhileSplatsOff>),
     >,
+    mut values: Query<(&ViewerUiText, &mut MenuText)>,
 ) {
     if *initialized && !settings.is_changed() && changed_interactions.is_empty() && added.is_empty()
     {
@@ -1233,16 +1296,37 @@ pub fn update_experimental_button_colors(
         }
     }
 
+    for (text, mut style) in &mut values {
+        if let ViewerUiText::ExperimentalSlider(kind) = text {
+            let ink = if settings.slider_enabled(*kind) {
+                MenuInk::Readout
+            } else {
+                MenuInk::Label(LabelInk::Disabled)
+            };
+            let next = MenuText::new(style.role, ink);
+            style.set_if_neq(next);
+        }
+    }
+
+    for (mut node, panel) in &mut panels {
+        if let ViewerUiPanel::ExperimentalSliderFill(kind) = *panel {
+            set_field(
+                &mut node,
+                |node| &mut node.width,
+                Val::Percent(settings.slider_percent(kind)),
+            );
+        }
+    }
+
     for (button, interaction, face) in &mut button_query {
         let state = match *button {
             ViewerUiButton::ToggleGaussianSplats => Some((splats_available, splats_on)),
             ViewerUiButton::SetSplatQuality(mode) => {
                 Some((splats_on, splats_on && settings.splat_quality == mode))
             }
-            ViewerUiButton::LowerSplatLod
-            | ViewerUiButton::RaiseSplatLod
-            | ViewerUiButton::LowerSplatFillRadius
-            | ViewerUiButton::RaiseSplatFillRadius => Some((splats_on, false)),
+            ViewerUiButton::SetExperimentalFromSlider(slider) => {
+                Some((settings.slider_enabled(slider), false))
+            }
             ViewerUiButton::ToggleSplatJitter => {
                 Some((splats_on, splats_on && settings.splat_jitter))
             }
@@ -1265,18 +1349,6 @@ pub fn update_experimental_button_colors(
             ViewerUiButton::ToggleDlss5 => Some((settings.dlss5_available(), dlss5_on)),
             ViewerUiButton::SetDlss5Style(style) => {
                 Some((dlss5_on, dlss5_on && settings.dlss5_style == style))
-            }
-            ViewerUiButton::LowerDlss5Passes => {
-                Some((dlss5_on && settings.dlss5_passes > MIN_DLSS5_PASSES, false))
-            }
-            ViewerUiButton::RaiseDlss5Passes => {
-                Some((dlss5_on && settings.dlss5_passes < MAX_DLSS5_PASSES, false))
-            }
-            ViewerUiButton::LowerDlss5Intensity => {
-                Some((dlss5_on && settings.dlss5_intensity > 0.01, false))
-            }
-            ViewerUiButton::RaiseDlss5Intensity => {
-                Some((dlss5_on && settings.dlss5_intensity < 0.99, false))
             }
             ViewerUiButton::ToggleDlss5Temporal => {
                 Some((dlss5_on, dlss5_on && settings.dlss5_temporal))
@@ -1308,6 +1380,8 @@ pub fn update_experimental_button_colors(
 mod tests {
     use super::*;
     use crate::hud_style::HudToggle;
+    use crate::menu_style::MenuSlider;
+    use bevy::ui::RelativeCursorPosition;
 
     /// The switch for `action` after the color system ran over `settings`.
     fn shown_switch(settings: ExperimentalSettings, action: ViewerUiButton) -> HudToggle {
@@ -1497,27 +1571,117 @@ mod tests {
         );
     }
 
-    #[test]
-    fn lod_and_fill_radius_step_within_bounds() {
-        let mut settings = ExperimentalSettings::default();
-        for _ in 0..40 {
-            settings.step_splat_lod(-SPLAT_LOD_STEP);
-            settings.step_splat_fill_radius(-(SPLAT_FILL_STEP as i32));
-        }
-        assert_eq!(
-            settings.splat_gaussians_per_pixel,
-            MIN_SPLAT_GAUSSIANS_PER_PIXEL
-        );
-        assert_eq!(settings.splat_fill_radius, 0);
+    /// Splats and DLSS 5 on, as their sliders need.
+    fn tunable() -> ExperimentalSettings {
+        let mut settings = ExperimentalSettings {
+            gaussian_splats: true,
+            dlss5_enabled: true,
+            ..default()
+        };
+        settings.status.dlss5_available = true;
+        settings
+    }
 
-        for _ in 0..40 {
-            settings.step_splat_lod(SPLAT_LOD_STEP);
-            settings.step_splat_fill_radius(SPLAT_FILL_STEP as i32);
+    #[test]
+    fn sliders_cover_their_ranges_and_show_where_they_are() {
+        use ExperimentalSlider::{Dlss5Passes, Dlss5Strength, SplatDetail, SplatFill};
+
+        for (slider, texts) in [
+            (SplatDetail, ["1 splats/px", "13 splats/px", "24 splats/px"]),
+            (SplatFill, ["Off", "16 px", "32 px"]),
+            (Dlss5Passes, ["1x", "5x", "8x"]),
+            (Dlss5Strength, ["0%", "50%", "100%"]),
+        ] {
+            let mut settings = tunable();
+            for (position, text) in [0.0, 0.51, 7.0].into_iter().zip(texts) {
+                settings.set_from_slider(slider, position);
+                assert_eq!(settings.slider_text(slider), text);
+                let shown = settings.slider_percent(slider) / 100.0;
+                assert!(
+                    (shown - position.min(1.0)).abs() < 0.08,
+                    "{slider:?} {shown}"
+                );
+            }
+        }
+    }
+
+    /// Changing the passes drops the neural history, so a drag across the
+    /// track changes them once, on release; the rest follow the pointer.
+    #[test]
+    fn dragging_the_passes_applies_them_on_release() {
+        let mut app = App::new();
+        app.insert_resource(tunable())
+            .init_resource::<ViewerNotices>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .add_systems(Update, handle_experimental_buttons);
+        app.world_mut()
+            .commands()
+            .spawn(Node::default())
+            .with_children(spawn_dlss5_tray);
+        app.update();
+        let slider = |app: &mut App, kind| {
+            let world = app.world_mut();
+            world
+                .query_filtered::<(Entity, &ViewerUiButton), With<MenuSlider>>()
+                .iter(world)
+                .find(|(_, button)| {
+                    matches!(button, ViewerUiButton::SetExperimentalFromSlider(slider) if *slider == kind)
+                })
+                .map(|(entity, _)| entity)
+                .expect("slider")
+        };
+        let passes = slider(&mut app, ExperimentalSlider::Dlss5Passes);
+        let strength = slider(&mut app, ExperimentalSlider::Dlss5Strength);
+        let drag = |app: &mut App, entity, x: f32| {
+            let mut mouse = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
+            mouse.press(MouseButton::Left);
+            *app.world_mut().get_mut::<Interaction>(entity).unwrap() = Interaction::Pressed;
+            let mut cursor = app
+                .world_mut()
+                .get_mut::<RelativeCursorPosition>(entity)
+                .unwrap();
+            cursor.normalized = Some(Vec2::new(x - 0.5, 0.0));
+            app.update();
+        };
+        let release = |app: &mut App, entity| {
+            let mut mouse = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
+            mouse.release(MouseButton::Left);
+            *app.world_mut().get_mut::<Interaction>(entity).unwrap() = Interaction::None;
+            app.update();
+        };
+        let settings = |app: &App| app.world().resource::<ExperimentalSettings>().clone();
+
+        for x in [0.3, 0.6, 1.0] {
+            drag(&mut app, passes, x);
+            assert_eq!(settings(&app).dlss5_passes, 1, "held at {x}");
         }
         assert_eq!(
-            settings.splat_gaussians_per_pixel,
-            MAX_SPLAT_GAUSSIANS_PER_PIXEL
+            settings(&app).slider_text(ExperimentalSlider::Dlss5Passes),
+            "8x",
+            "the slider shows where the pointer is"
         );
-        assert_eq!(settings.splat_fill_radius, MAX_SPLAT_FILL_RADIUS);
+        release(&mut app, passes);
+        assert_eq!(settings(&app).dlss5_passes, 8);
+
+        drag(&mut app, strength, 0.5);
+        assert_eq!(settings(&app).dlss5_intensity, 0.5);
+        release(&mut app, strength);
+
+        // Lost during a drag, the passes stay as they were.
+        drag(&mut app, passes, 0.0);
+        let mut status = app.world_mut().resource_mut::<ExperimentalSettings>();
+        status.status.dlss5_available = false;
+        release(&mut app, passes);
+        assert_eq!(settings(&app).dlss5_passes, 8);
+        assert_eq!(settings(&app).dlss5_dragged_passes, None);
+        let mut status = app.world_mut().resource_mut::<ExperimentalSettings>();
+        status.status.dlss5_available = true;
+
+        // Turned off, the sliders take nothing.
+        app.world_mut()
+            .resource_mut::<ExperimentalSettings>()
+            .dlss5_enabled = false;
+        drag(&mut app, strength, 0.1);
+        assert_eq!(settings(&app).dlss5_intensity, 0.5);
     }
 }

@@ -28,6 +28,7 @@ use crate::hud_style::{
     EngravedLabel, GrilleSlot, HudAccent, HudFonts, HudIcon, HudInteraction, HudKey, HudKeyLabel,
     HudSegment, HudSegmented, HudToggle, LabelInk, TextRole, MAX_LEVEL_COLUMNS, NEEDLE_OVERHANG_PX,
 };
+use crate::menu_style::spawn_slider_with_glass_height;
 use crate::text_field_view::{spawn_text_field_viewport_with_extra, TextFieldBinding};
 use crate::{ViewerUiButton, ViewerUiPanel, ViewerUiText};
 
@@ -407,8 +408,8 @@ fn spawn_pill_header(pill: &mut ChildSpawnerCommands) {
     });
 }
 
-/// The stats readout beside the viewer's own slice depth, under the
-/// server's widgets.
+/// The stats readout, while there is one, beside the viewer's own slice
+/// depth, under the server's widgets.
 fn spawn_status_strip(expanded: &mut ChildSpawnerCommands) {
     expanded
         .spawn(Node {
@@ -431,6 +432,7 @@ fn spawn_status_strip(expanded: &mut ChildSpawnerCommands) {
                         ..default()
                     },
                     Chassis::well(),
+                    ViewerUiPanel::ControlStats,
                 ))
                 .with_children(|well| {
                     for index in 0..CONTROL_STAT_LINES {
@@ -462,31 +464,6 @@ fn spawn_status_strip(expanded: &mut ChildSpawnerCommands) {
                             ));
                         });
                     }
-                    well.spawn(Node {
-                        width: Val::Percent(100.0),
-                        justify_content: JustifyContent::SpaceBetween,
-                        align_items: AlignItems::Center,
-                        column_gap: Val::Px(12.0),
-                        ..default()
-                    })
-                    .with_children(|row| {
-                        row.spawn((
-                            text(
-                                "slice",
-                                PanelInk::new(TextRole::Label, PanelTone::Secondary),
-                            ),
-                            TextLayout::new_with_no_wrap(),
-                        ));
-                        row.spawn((
-                            text("", PanelInk::new(TextRole::Mono, PanelTone::Primary)),
-                            TextLayout::new_with_no_wrap(),
-                            Node {
-                                flex_shrink: 0.0,
-                                ..default()
-                            },
-                            ViewerUiText::ControlStatSlice,
-                        ));
-                    });
                     well.spawn((
                         Node {
                             display: Display::None,
@@ -511,31 +488,51 @@ fn spawn_status_strip(expanded: &mut ChildSpawnerCommands) {
                     });
                 });
             strip
+                .spawn((
+                    Node {
+                        flex_grow: 1.0,
+                        flex_basis: Val::Px(220.0),
+                        padding: UiRect::axes(Val::Px(12.0), Val::Px(10.0)),
+                        flex_direction: FlexDirection::Column,
+                        ..default()
+                    },
+                    Chassis::tray(),
+                ))
+                .with_children(spawn_slice_slider);
+        });
+}
+
+/// How far from the camera the scene is cut away, laid out like the server's
+/// sliders.
+fn spawn_slice_slider(parent: &mut ChildSpawnerCommands) {
+    spawn_slider_with_glass_height(
+        parent,
+        |column| {
+            column
                 .spawn(Node {
-                    flex_direction: FlexDirection::Column,
-                    justify_content: JustifyContent::Center,
-                    row_gap: Val::Px(8.0),
-                    padding: UiRect::horizontal(Val::Px(2.0)),
+                    width: Val::Percent(100.0),
+                    justify_content: JustifyContent::SpaceBetween,
+                    align_items: AlignItems::Baseline,
+                    // Theirs keep this gap before the unit, empty or not.
+                    padding: UiRect::right(Val::Px(6.0)),
                     ..default()
                 })
-                .with_children(|slice| {
-                    slice.spawn(EngravedLabel::new("Slice depth").with_ink(LabelInk::Header));
-                    slice
-                        .spawn(Node {
-                            column_gap: Val::Px(6.0),
-                            ..default()
-                        })
-                        .with_children(|keys| {
-                            for (action, label) in [
-                                (ViewerUiButton::SliceDepthLower, "Slice −"),
-                                (ViewerUiButton::SliceDepthHigher, "Slice +"),
-                            ] {
-                                keys.spawn((key_node(false), HudKey::raised(), action))
-                                    .with_child((Text::new(label), HudKeyLabel));
-                            }
-                        });
+                .with_children(|head| {
+                    head.spawn(text(
+                        "Slice depth",
+                        PanelInk::new(TextRole::Control, PanelTone::Secondary),
+                    ));
+                    head.spawn((
+                        text("", PanelInk::new(TextRole::Mono, PanelTone::Readout)),
+                        TextLayout::new_with_no_wrap(),
+                        ViewerUiText::ControlSliceDepth,
+                    ));
                 });
-        });
+        },
+        ViewerUiButton::SetSliceDepthFromSlider,
+        ViewerUiPanel::ControlSliceFill,
+        SLIDER_GLASS,
+    );
 }
 
 /// The pooled option list, floating under the select that opened it.

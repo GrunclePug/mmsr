@@ -14,7 +14,7 @@ use bevy::ui::{FocusPolicy, RelativeCursorPosition, UiGlobalTransform, UiSystems
 use bevy::window::{CursorIcon, PrimaryWindow, SystemCursorIcon};
 use spatial_theme::Theme;
 
-use crate::choice_control::logical_rect;
+use crate::choice_control::{drawn_rect, logical_rect};
 use crate::hud_frame::{HUD_DOCK_HEIGHT, HUD_GAP, HUD_INSET};
 use crate::hud_style::{
     chassis_drop_shadow, floating_drop_shadow, ui_color, Chassis, Corner, DotMatrix, EngravedLabel,
@@ -52,10 +52,20 @@ pub(crate) const MENU_AREA_PADDING: UiRect = UiRect {
 /// Tracks the slider entity captured by an active 2D mouse drag so dragging
 /// continues smoothly even when the pointer drifts vertically off the track,
 /// and preserves capture through the release frame so final motion is applied.
-#[derive(Resource, Default, Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// The track is where it was at the press, so a panel that moves or resizes
+/// under a held pointer does not change the value.
+#[derive(Resource, Default, Debug, Clone, Copy, PartialEq)]
 pub struct ActiveMenuSlider {
     pub entity: Option<Entity>,
     pub released: bool,
+    /// The held slider was hidden or disabled: nothing drags until the button
+    /// is released.
+    let_go: bool,
+    /// The captured track's left edge and width, in window pixels.
+    track: Option<(f32, f32)>,
+    /// Where the pointer last was across that track, unclamped.
+    fraction: Option<f32>,
 }
 
 impl ActiveMenuSlider {
@@ -75,9 +85,19 @@ impl ActiveMenuSlider {
     }
 
     fn clear(&mut self) {
-        if self.entity.is_some() || self.released {
-            self.entity = None;
-            self.released = false;
+        if self.entity.is_some() || self.released || self.let_go {
+            *self = Self::default();
+        }
+    }
+
+    /// Reads the pointer along the track, to be called only while the slider
+    /// is drawn: a hidden one keeps the value it was left at.
+    fn follow(&mut self, cursor: Option<Vec2>) {
+        if let (Some((left, width)), Some(cursor)) = (self.track, cursor) {
+            let fraction = Some((cursor.x - left) / width);
+            if self.fraction != fraction {
+                self.fraction = fraction;
+            }
         }
     }
 }
@@ -1232,17 +1252,15 @@ pub(crate) fn spawn_compact_slider_with_head(
     spawn_slider_with_glass_height(parent, head, slider, fill, COMPACT_SLIDER_GLASS_HEIGHT);
 }
 
-/// A standard dot-matrix slider with a left label and an inline monospaced value readout.
+/// A standard dot-matrix slider under the text `label` at the left and the
+/// text `value` at the right.
 pub(crate) fn spawn_labeled_slider(
     parent: &mut ChildSpawnerCommands,
-    label: impl Into<String>,
-    initial_value: impl Into<String>,
-    value_marker: impl Bundle,
+    label: impl Bundle,
+    value: impl Bundle,
     slider: impl Bundle,
     fill: impl Bundle,
 ) {
-    let label = label.into();
-    let initial_value = initial_value.into();
     spawn_slider_with_head(
         parent,
         |column| {
@@ -1255,16 +1273,8 @@ pub(crate) fn spawn_labeled_slider(
                     ..default()
                 })
                 .with_children(|head| {
-                    head.spawn((
-                        Text::new(label),
-                        MenuText::new(TextRole::Control, MenuInk::SECONDARY),
-                    ));
-                    head.spawn((
-                        Text::new(initial_value),
-                        TextLayout::new_with_no_wrap(),
-                        MenuText::new(TextRole::Label, MenuInk::Readout),
-                        value_marker,
-                    ));
+                    head.spawn(label);
+                    head.spawn((TextLayout::new_with_no_wrap(), value));
                 });
         },
         slider,
@@ -1282,15 +1292,37 @@ pub(crate) fn spawn_inline_slider_track(
     spawn_slider_track(parent, slider, fill, 16.0);
 }
 
+type CapturableSliderQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static Interaction,
+        &'static MenuSlider,
+        &'static ComputedNode,
+        &'static UiGlobalTransform,
+        Option<&'static InheritedVisibility>,
+    ),
+>;
+
+/// The glass past either end of a slider's travel, where half of a needle
+/// at rest there is drawn. A press on it holds the slider.
+#[derive(Component)]
+struct SliderEnd;
+
 /// Captures a 2D `MenuSlider` on left-button press and retains ownership until
 /// release (including the release frame's final cursor sample) even if the
-/// pointer leaves the slider track vertically or horizontally.
+/// pointer leaves the slider track vertically or horizontally. A slider that
+/// is hidden or disabled meanwhile is let go.
 fn sync_active_menu_slider(
     mouse_buttons: Option<Res<ButtonInput<MouseButton>>>,
     discover_pointer: Option<Res<crate::DiscoverUiPointer>>,
+    windows: Query<&Window, With<PrimaryWindow>>,
     mut active: ResMut<ActiveMenuSlider>,
-    sliders: Query<(Entity, &Interaction, &MenuSlider)>,
+    sliders: CapturableSliderQuery,
+    ends: Query<(&Interaction, &ChildOf), With<SliderEnd>>,
 ) {
+    let cursor = windows.single().ok().and_then(Window::cursor_position);
     let left_held = mouse_buttons
         .as_deref()
         .is_some_and(|buttons| buttons.pressed(MouseButton::Left));
@@ -1304,13 +1336,18 @@ fn sync_active_menu_slider(
         active.clear();
         return;
     }
+    let usable = |entity| {
+        sliders
+            .get(entity)
+            .is_ok_and(|(_, _, slider, node, _, visibility)| {
+                !slider.disabled && is_visible_rect(node, visibility)
+            })
+    };
     if left_released {
         if let Some(entity) = active.entity.filter(|_| !active.released) {
-            let valid = sliders
-                .get(entity)
-                .is_ok_and(|(_, _, slider)| !slider.disabled);
-            if valid {
+            if usable(entity) {
                 active.released = true;
+                active.follow(cursor);
                 return;
             }
         }
@@ -1324,19 +1361,34 @@ fn sync_active_menu_slider(
     if active.released {
         active.clear();
     }
+    if active.let_go {
+        return;
+    }
     if let Some(entity) = active.entity {
-        let valid = sliders
-            .get(entity)
-            .is_ok_and(|(_, _, slider)| !slider.disabled);
-        if !valid {
-            active.entity = None;
+        if usable(entity) {
+            active.follow(cursor);
+        } else {
+            *active = ActiveMenuSlider {
+                let_go: true,
+                ..default()
+            };
         }
         return;
     }
-    for (entity, interaction, slider) in &sliders {
-        if !slider.disabled && *interaction == Interaction::Pressed {
-            active.entity = Some(entity);
-            active.released = false;
+    let pressed_end = ends
+        .iter()
+        .find(|(interaction, _)| **interaction == Interaction::Pressed)
+        .map(|(_, slider)| slider.parent());
+    for (entity, interaction, _, node, transform, _) in &sliders {
+        if (*interaction == Interaction::Pressed || pressed_end == Some(entity)) && usable(entity) {
+            let rect = drawn_rect(node, transform);
+            let track = (rect.width() > 0.0).then(|| (rect.min.x, rect.width()));
+            *active = ActiveMenuSlider {
+                entity: Some(entity),
+                track,
+                ..default()
+            };
+            active.follow(cursor);
             break;
         }
     }
@@ -1368,7 +1420,7 @@ pub(crate) fn slider_drag_fraction(
     active_slider: Option<&ActiveMenuSlider>,
     discover_pointer: Option<&crate::DiscoverUiPointer>,
 ) -> Option<f32> {
-    if slider.disabled {
+    if slider.disabled || active_slider.is_some_and(|active| active.let_go) {
         return None;
     }
     let released_here = active_slider.is_some_and(|active| active.released_entity(entity))
@@ -1379,13 +1431,18 @@ pub(crate) fn slider_drag_fraction(
     }
     let captured =
         released_here || is_slider_captured(entity, interaction, active_slider, discover_pointer);
-    captured
-        .then(|| {
+    if !captured {
+        return None;
+    }
+    active_slider
+        .filter(|active| active.captures(entity))
+        .and_then(|active| active.fraction)
+        .or_else(|| {
             cursor
                 .and_then(crate::cursor_fraction)
-                .map(|position| position.x.clamp(0.0, 1.0))
+                .map(|position| position.x)
         })
-        .flatten()
+        .map(|fraction| fraction.clamp(0.0, 1.0))
 }
 
 fn spawn_slider_track(
@@ -1440,6 +1497,25 @@ fn spawn_slider_track(
                 FocusPolicy::Pass,
                 SliderCover,
             ));
+            for (left, right) in [
+                (Val::Px(-MATRIX_PAD.x), Val::Auto),
+                (Val::Auto, Val::Px(-MATRIX_PAD.x)),
+            ] {
+                slider.spawn((
+                    Node {
+                        position_type: PositionType::Absolute,
+                        left,
+                        right,
+                        top: Val::Px(0.0),
+                        bottom: Val::Px(0.0),
+                        width: Val::Px(MATRIX_PAD.x),
+                        ..default()
+                    },
+                    Interaction::default(),
+                    FocusPolicy::Block,
+                    SliderEnd,
+                ));
+            }
             slider.spawn((
                 Node {
                     display: Display::None,
@@ -1452,7 +1528,7 @@ fn spawn_slider_track(
         });
 }
 
-fn spawn_slider_with_glass_height(
+pub(crate) fn spawn_slider_with_glass_height(
     parent: &mut ChildSpawnerCommands,
     head: impl FnOnce(&mut ChildSpawnerCommands),
     slider: impl Bundle,
@@ -1538,7 +1614,10 @@ fn sync_menu_sliders(
             HudInteraction::from_interaction(*interaction)
         };
         for child in children.iter() {
-            if let Ok((_, mut shown)) = displays.get_mut(child) {
+            if let Ok((mut display, mut shown)) = displays.get_mut(child) {
+                if display.disabled != slider.disabled {
+                    display.disabled = slider.disabled;
+                }
                 shown.set_if_neq(state);
             }
             if let Ok((mut node, mut color)) = covers.get_mut(child) {
@@ -1669,6 +1748,185 @@ mod tests {
         assert!((fraction(&slider.app, slider.display) - 0.75).abs() < 1e-6);
         assert!(slider.hovered());
         assert!(!slider.dimmed());
+    }
+
+    fn point_at(app: &mut App, x: f32) {
+        let world = app.world_mut();
+        let mut windows = world.query_filtered::<&mut Window, With<PrimaryWindow>>();
+        let mut window = windows.single_mut(world).unwrap();
+        window.set_cursor_position(Some(Vec2::new(x, 50.0)));
+    }
+
+    /// What the held slider sets on the next frame.
+    fn value(app: &mut App) -> Option<f32> {
+        use bevy::ecs::system::RunSystemOnce;
+
+        app.update();
+        app.world_mut()
+            .run_system_once(
+                |mouse: Res<ButtonInput<MouseButton>>,
+                 active: Res<ActiveMenuSlider>,
+                 sliders: crate::MenuSliderQuery| {
+                    crate::dragged_sliders(&sliders, Some(&mouse), Some(&active))
+                        .next()
+                        .map(|(_, fraction)| fraction)
+                },
+            )
+            .unwrap()
+    }
+
+    #[track_caller]
+    fn close(got: Option<f32>, wanted: f32) {
+        assert!(
+            (got.unwrap() - wanted).abs() < 1e-4,
+            "{got:?}, not {wanted}"
+        );
+    }
+
+    /// A slider 200 pixels wide from x = 100, held a quarter along.
+    fn held_slider() -> (App, Entity) {
+        let mut app = App::new();
+        app.init_resource::<ActiveMenuSlider>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .add_systems(PreUpdate, sync_active_menu_slider);
+        app.world_mut().spawn((Window::default(), PrimaryWindow));
+        let slider = app
+            .world_mut()
+            .spawn((
+                Button,
+                MenuSlider::default(),
+                ViewerUiButton::SetSpeedFromSlider,
+                Interaction::Pressed,
+                RelativeCursorPosition::default(),
+                ComputedNode {
+                    size: Vec2::new(200.0, 20.0),
+                    ..default()
+                },
+                UiGlobalTransform::from_translation(Vec2::new(200.0, 50.0)),
+                InheritedVisibility::VISIBLE,
+            ))
+            .id();
+        point_at(&mut app, 150.0);
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Left);
+        close(value(&mut app), 0.25);
+        (app, slider)
+    }
+
+    /// Closing the panel of a held slider ends the drag: moving on, letting
+    /// go, or opening the panel again changes nothing.
+    #[test]
+    fn a_held_slider_keeps_its_value_when_its_panel_is_hidden() {
+        for by_layout in [true, false] {
+            for release_first in [true, false] {
+                let (mut app, slider) = held_slider();
+                let show = |app: &mut App, shown: bool| {
+                    let size = Vec2::new(200.0, 20.0);
+                    let mut slider = app.world_mut().entity_mut(slider);
+                    if by_layout {
+                        slider.insert(ComputedNode {
+                            size: if shown { size } else { Vec2::ZERO },
+                            ..default()
+                        });
+                    } else if shown {
+                        slider.insert(InheritedVisibility::VISIBLE);
+                    } else {
+                        slider.insert(InheritedVisibility::HIDDEN);
+                    }
+                };
+                show(&mut app, false);
+                point_at(&mut app, 110.0);
+                if !release_first {
+                    assert_eq!(value(&mut app), None);
+                    show(&mut app, true);
+                    assert_eq!(value(&mut app), None, "opened again");
+                }
+                app.world_mut()
+                    .resource_mut::<ButtonInput<MouseButton>>()
+                    .release(MouseButton::Left);
+                assert_eq!(value(&mut app), None, "released");
+            }
+        }
+    }
+
+    /// A held slider reads the pointer along the track it was pressed on, so
+    /// a panel that moves or resizes under a still pointer changes nothing.
+    #[test]
+    fn a_held_slider_keeps_its_value_when_its_panel_moves() {
+        let (mut app, slider) = held_slider();
+
+        app.world_mut().entity_mut(slider).insert((
+            ComputedNode {
+                size: Vec2::new(300.0, 20.0),
+                ..default()
+            },
+            UiGlobalTransform::from_translation(Vec2::new(420.0, 90.0)),
+            RelativeCursorPosition {
+                cursor_over: false,
+                normalized: Some(Vec2::new(-1.4, 0.0)),
+            },
+        ));
+        close(value(&mut app), 0.25);
+
+        // Moving on, and letting go, still follow the track as it was.
+        point_at(&mut app, 200.0);
+        close(value(&mut app), 0.5);
+        point_at(&mut app, 210.0);
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .release(MouseButton::Left);
+        close(value(&mut app), 0.55);
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .clear();
+        *app.world_mut().get_mut::<Interaction>(slider).unwrap() = Interaction::None;
+        assert_eq!(value(&mut app), None);
+    }
+
+    /// A needle at rest at either end is drawn half past the slider's
+    /// travel. A press on that half drags it like a press on the other.
+    #[test]
+    fn a_slider_can_be_grabbed_by_the_whole_of_a_needle_at_its_end() {
+        let mut app = App::new();
+        app.init_resource::<ActiveMenuSlider>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .add_systems(PreUpdate, sync_active_menu_slider);
+        app.world_mut().spawn((Window::default(), PrimaryWindow));
+        app.world_mut()
+            .commands()
+            .spawn(Node::default())
+            .with_children(|row| {
+                spawn_inline_slider_track(row, ViewerUiButton::SetSpeedFromSlider, ());
+            });
+        app.world_mut().flush();
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Left);
+        let world = app.world_mut();
+        let slider = world
+            .query_filtered::<Entity, With<MenuSlider>>()
+            .single(world)
+            .unwrap();
+        world.entity_mut(slider).insert((
+            ComputedNode {
+                size: Vec2::new(200.0, 20.0),
+                ..default()
+            },
+            InheritedVisibility::VISIBLE,
+        ));
+        let ends: Vec<Entity> = world
+            .query_filtered::<Entity, With<SliderEnd>>()
+            .iter(world)
+            .collect();
+        assert_eq!(ends.len(), 2);
+        for end in ends {
+            app.world_mut().entity_mut(end).insert(Interaction::Pressed);
+            app.update();
+            assert!(app.world().resource::<ActiveMenuSlider>().captures(slider));
+            app.world_mut().entity_mut(end).insert(Interaction::None);
+            app.world_mut().resource_mut::<ActiveMenuSlider>().clear();
+        }
     }
 
     fn billboard_popup() -> App {

@@ -1393,13 +1393,15 @@ impl ControlPanelState {
         self.slice_depth_cells
     }
 
-    pub(crate) fn lower_slice_depth(&mut self) {
-        self.slice_depth_cells = (self.slice_depth_cells - CONTROL_SLICE_STEP_CELLS).max(0.0);
+    fn set_slice_depth_from_slider(&mut self, normalized_x: f32) {
+        let cells = normalized_x.clamp(0.0, 1.0) * CONTROL_SLICE_MAX_CELLS;
+        self.slice_depth_cells =
+            (cells / CONTROL_SLICE_STEP_CELLS).round() * CONTROL_SLICE_STEP_CELLS;
     }
 
-    pub(crate) fn raise_slice_depth(&mut self) {
-        self.slice_depth_cells =
-            (self.slice_depth_cells + CONTROL_SLICE_STEP_CELLS).min(CONTROL_SLICE_MAX_CELLS);
+    /// Inverse of [`Self::set_slice_depth_from_slider`], for the fill bar.
+    fn slice_depth_percent(&self) -> f32 {
+        self.slice_depth_cells / CONTROL_SLICE_MAX_CELLS * 100.0
     }
 
     pub(crate) fn drag_slider(&mut self, control_id: &str, normalized_x: f32) {
@@ -1678,11 +1680,13 @@ pub(crate) fn control_summary_text(state: &ControlPanelState) -> String {
     format!("{:>6} pts", crate::compact_usize(state.projected_points))
 }
 
-pub(crate) fn control_stat_slice_value(state: &ControlPanelState) -> String {
+pub(crate) fn control_slice_depth_text(state: &ControlPanelState) -> String {
     if state.slice_depth_cells > 0.0 {
-        format!("hide nearest {:.1} cells", state.slice_depth_cells)
+        let cells = state.slice_depth_cells;
+        let unit = if cells == 1.0 { "cell" } else { "cells" };
+        format!("Nearest {cells} {unit} hidden")
     } else {
-        "off".to_owned()
+        "Off".to_owned()
     }
 }
 
@@ -2020,7 +2024,9 @@ type WidgetSliderQuery<'w, 's> = Query<
 pub fn handle_control_buttons(
     mut state: ResMut<ControlPanelState>,
     mouse_buttons: Res<ButtonInput<MouseButton>>,
+    active_slider: Option<Res<crate::menu_style::ActiveMenuSlider>>,
     slider_query: WidgetSliderQuery,
+    shell_sliders: crate::MenuSliderQuery,
     shell_query: ShellButtonQuery,
     widget_query: WidgetButtonQuery,
 ) {
@@ -2076,6 +2082,15 @@ pub fn handle_control_buttons(
     } else {
         state.release_slider();
     }
+    for (button, fraction) in crate::dragged_sliders(
+        &shell_sliders,
+        Some(&mouse_buttons),
+        active_slider.as_deref(),
+    ) {
+        if matches!(button, ViewerUiButton::SetSliceDepthFromSlider) {
+            state.set_slice_depth_from_slider(fraction);
+        }
+    }
 
     for (interaction, button) in &shell_query {
         if *interaction != Interaction::Pressed {
@@ -2086,8 +2101,6 @@ pub fn handle_control_buttons(
             ViewerUiButton::SelectControlDropdownOption(row_index) => {
                 state.select_dropdown_option(*row_index);
             }
-            ViewerUiButton::SliceDepthLower => state.lower_slice_depth(),
-            ViewerUiButton::SliceDepthHigher => state.raise_slice_depth(),
             _ => {}
         }
     }
@@ -2322,7 +2335,7 @@ pub fn update_control_text(
                 .get(*index)
                 .map(|stat| truncate_ui_label(&stat.value, 24))
                 .unwrap_or_default(),
-            ViewerUiText::ControlStatSlice => control_stat_slice_value(&state),
+            ViewerUiText::ControlSliceDepth => control_slice_depth_text(&state),
             ViewerUiText::ControlStatError => state
                 .error()
                 .map(|error| truncate_ui_label(error, 28))
@@ -2639,6 +2652,17 @@ pub fn update_control_panels(
                     &mut node,
                     |n| &mut n.display,
                     display_if(*index < state.panel.stats.len()),
+                );
+            }
+            ViewerUiPanel::ControlStats => {
+                let shown = !state.panel.stats.is_empty() || state.error().is_some();
+                set_if_differs(&mut node, |n| &mut n.display, display_if(shown));
+            }
+            ViewerUiPanel::ControlSliceFill => {
+                set_if_differs(
+                    &mut node,
+                    |n| &mut n.width,
+                    Val::Percent(state.slice_depth_percent()),
                 );
             }
             ViewerUiPanel::ControlStatErrorRow => {
@@ -3454,19 +3478,17 @@ mod tests {
     }
 
     #[test]
-    fn slice_depth_steps_and_clamps_at_zero() {
+    fn the_slice_slider_covers_its_range_in_half_cells() {
         let mut state = sample_state();
         assert_eq!(state.slice_depth_cells(), 0.0);
+        assert_eq!(control_slice_depth_text(&state), "Off");
 
-        state.lower_slice_depth();
-        assert_eq!(state.slice_depth_cells(), 0.0);
-
-        state.raise_slice_depth();
-        state.raise_slice_depth();
-        assert_eq!(state.slice_depth_cells(), 2.0 * CONTROL_SLICE_STEP_CELLS);
-
-        state.lower_slice_depth();
-        assert_eq!(state.slice_depth_cells(), CONTROL_SLICE_STEP_CELLS);
+        for (position, cells) in [(-1.0, 0.0), (0.26, 6.0), (0.5, 12.0), (2.0, 24.0)] {
+            state.set_slice_depth_from_slider(position);
+            assert_eq!(state.slice_depth_cells(), cells);
+            assert_eq!(state.slice_depth_percent(), cells / 24.0 * 100.0);
+        }
+        assert_eq!(control_slice_depth_text(&state), "Nearest 24 cells hidden");
     }
 
     #[test]

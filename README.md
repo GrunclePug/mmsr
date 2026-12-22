@@ -331,8 +331,9 @@ undo or redo.
   the images in it. **Select shown** selects visible matches. **Next** or
   `Enter` flies to the next match and **Previous** to the one before, opening
   the folders they are in.
-- **Navigation** shows movement stats and base speed. Use **Focus nearest
-  image** or **Jump to next cluster** to get your bearings.
+- **Navigation** sets the base speed with a slider, which follows the mouse
+  wheel. Use **Focus nearest image** or **Jump to next cluster** to get your
+  bearings.
 - **Developer** includes the [catalog benchmark](docs/benchmarking.md).
 
 Click a face of the axis gizmo to snap the camera to that axis. Click the

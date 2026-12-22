@@ -505,6 +505,17 @@ pub(crate) fn logical_rect(node: &ComputedNode, transform: &UiGlobalTransform) -
     Rect::from_center_size(transform.translation * scale, node.size() * scale)
 }
 
+/// [`logical_rect`] with the scale the node is drawn at, for a node its
+/// `UiTransform` may shrink.
+pub(crate) fn drawn_rect(node: &ComputedNode, transform: &UiGlobalTransform) -> Rect {
+    let drawn = Vec2::new(
+        transform.matrix2.x_axis.length(),
+        transform.matrix2.y_axis.length(),
+    );
+    let rect = logical_rect(node, transform);
+    Rect::from_center_size(rect.center(), rect.size() * drawn)
+}
+
 fn logical_width(node: &ComputedNode) -> f32 {
     node.size().x * node.inverse_scale_factor()
 }
