@@ -179,12 +179,12 @@ use folders::{
 };
 use image_loading::{
     billboard_rotation, commit_ready_hero_billboards, create_billboard_mesh,
-    enforce_billboard_atlas_budget, face_billboards_to_camera, publish_image_loading_stats,
-    receive_image_loads, schedule_tiered_billboard_loads, spawn_hero_pipeline_warmup,
-    spawn_visible_coordinate_labels, update_billboard_coordinate_label_visibility,
-    update_decode_budget, BillboardAxisLabels, BillboardLabelFont, BillboardPoint,
-    BillboardWorldSize, FrameUploadBudget, HeroReadinessPlugin, HeroSurfaceReadinessBridge,
-    ImageLoadingState, MediaBillboard, PreparedPendingIndex, BILLBOARD_GPU_UPLOAD_BYTES_PER_FRAME,
+    enforce_billboard_atlas_budget, face_billboards_to_camera, pace_gpu_uploads,
+    publish_image_loading_stats, receive_image_loads, schedule_tiered_billboard_loads,
+    spawn_hero_pipeline_warmup, spawn_visible_coordinate_labels,
+    update_billboard_coordinate_label_visibility, update_decode_budget, BillboardAxisLabels,
+    BillboardLabelFont, BillboardPoint, BillboardWorldSize, FrameUploadBudget, HeroReadinessPlugin,
+    HeroSurfaceReadinessBridge, ImageLoadingState, MediaBillboard, PreparedPendingIndex,
 };
 use image_morph::{ImageMorph, ImageMorphPlugin};
 use manual_spacing::{
@@ -1102,6 +1102,7 @@ fn build_app(
             )
                 .chain(),
         )
+        .add_systems(PreUpdate, pace_gpu_uploads)
         .add_systems(Update, enable_gpu_upload_budget_after_startup)
         // Sampled after bevy_ui focus so every Update system shares one
         // consistent picture of whether the pointer belongs to the UI.
@@ -2667,13 +2668,14 @@ fn disable_camera_msaa(
 fn enable_gpu_upload_budget_after_startup(
     mut startup_frames: Local<u8>,
     live_window_frames: Res<live_windows::LiveWindowFrameBytes>,
+    frame_budget: Res<FrameUploadBudget>,
     mut upload_budget: ResMut<RenderAssetBytesPerFrame>,
 ) {
     if upload_budget.max_bytes.is_none() && *startup_frames < 3 {
         *startup_frames += 1;
         return;
     }
-    let max_bytes = BILLBOARD_GPU_UPLOAD_BYTES_PER_FRAME + live_window_frames.0;
+    let max_bytes = frame_budget.limit_bytes() + live_window_frames.0;
     if upload_budget.max_bytes != Some(max_bytes) {
         *upload_budget = RenderAssetBytesPerFrame::new(max_bytes);
     }
@@ -3731,6 +3733,7 @@ mod tests {
     fn gpu_upload_budget_activates_after_static_startup_assets() {
         let mut app = App::new();
         app.init_resource::<RenderAssetBytesPerFrame>()
+            .init_resource::<FrameUploadBudget>()
             .init_resource::<live_windows::LiveWindowFrameBytes>()
             .add_systems(Update, enable_gpu_upload_budget_after_startup);
 
@@ -3744,7 +3747,21 @@ mod tests {
         app.update();
         assert_eq!(
             app.world().resource::<RenderAssetBytesPerFrame>().max_bytes,
-            Some(BILLBOARD_GPU_UPLOAD_BYTES_PER_FRAME)
+            Some(image_loading::BILLBOARD_GPU_UPLOAD_BYTES_PER_FRAME)
+        );
+
+        // The renderer's limit follows the tiers' own at lower frame rates.
+        let mut paced = FrameUploadBudget::default();
+        for _ in 0..20 {
+            paced.pace(std::time::Duration::from_secs_f64(1.0 / 60.0));
+        }
+        let limit = paced.limit_bytes();
+        assert!(limit > image_loading::BILLBOARD_GPU_UPLOAD_BYTES_PER_FRAME);
+        app.insert_resource(paced);
+        app.update();
+        assert_eq!(
+            app.world().resource::<RenderAssetBytesPerFrame>().max_bytes,
+            Some(limit)
         );
     }
 

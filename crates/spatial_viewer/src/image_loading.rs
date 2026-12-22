@@ -95,7 +95,9 @@ const BILLBOARD_COORDINATE_LABEL_SPAWNS_PER_FRAME: usize = 2;
 const BILLBOARD_RECEIVE_MAX_UPLOADS_PER_FRAME: usize = 8;
 const BILLBOARD_RECEIVE_MAX_SPAWNS_PER_FRAME: usize = 8;
 const BILLBOARD_RECEIVE_FRAME_BUDGET: Duration = Duration::from_millis(6);
-/// Soft ceiling on texture bytes uploaded per frame.
+/// Soft ceiling on texture bytes uploaded per frame at 240 fps and above, and
+/// the least any frame allows. Slower frames allow more (see
+/// [`FrameUploadBudget::pace`]).
 ///
 /// A billboard's texture is one contiguous surface, so this cannot split a
 /// large image across frames — `upload_fits_frame_budget` always admits the
@@ -103,13 +105,23 @@ const BILLBOARD_RECEIVE_FRAME_BUDGET: Duration = Duration::from_millis(6);
 /// else joining it. The median catalog image is ~8.9 MB of BC7 and the
 /// largest ~90 MB.
 pub const BILLBOARD_GPU_UPLOAD_BYTES_PER_FRAME: usize = 4 * 1024 * 1024;
+/// Texture bytes allowed per second between 60 and 240 fps: what the per-frame
+/// ceiling allows at 240 fps. Loading can still be slower for other reasons.
+const BILLBOARD_GPU_UPLOAD_BYTES_PER_SECOND: usize = BILLBOARD_GPU_UPLOAD_BYTES_PER_FRAME * 240;
+/// Most texture bytes one frame allows however slow frames get: the rate above
+/// at 60 fps. Uploading takes frame time itself, so an open-ended allowance
+/// could make slow frames slower still. No other cap has been measured.
+const BILLBOARD_GPU_UPLOAD_MAX_BYTES_PER_FRAME: usize = 16 * 1024 * 1024;
+/// Recent frame times the allowance follows. It uses their median, so a
+/// hitch of up to four frames never earns a bigger upload.
+const UPLOAD_PACING_FRAMES: usize = 9;
 /// Guaranteed per-frame Tier-0 Base upload floor (`700 KiB` >= 64 BC1 Base
 /// tiles or 8 RGBA8 Base tiles) so Hero streaming never starves Base cache
 /// hydration.
 pub(crate) const BASE_UPLOAD_FLOOR_BYTES: usize = 700 * 1024;
 /// Guaranteed per-frame Tier-1 Mid BC7 upload floor (`2` BC7 Mid tiles plus
 /// their optional `Mid -> Base` piggybacks ≈ `704 KiB`) so Hero streaming
-/// never starves Mid uploads while keeping combined uploads strictly <= 4 MiB.
+/// never starves Mid uploads while combined uploads stay within the frame's limit.
 pub(crate) const MID_UPLOAD_FLOOR_BYTES: usize =
     2 * (crate::media_decode::MID_TILE_BC7_BYTES + crate::media_decode::BASE_TILE_BC1_BYTES);
 
@@ -117,14 +129,17 @@ pub(crate) const MID_UPLOAD_FLOOR_BYTES: usize =
 /// (`receive_image_loads`), Tier-0 Base (`receive_base_tiles`), and Tier-1 Mid
 /// (`receive_mid_tiles`).
 ///
-/// Enforces the combined [`BILLBOARD_GPU_UPLOAD_BYTES_PER_FRAME`] (4 MiB) cap
-/// across ALL physical GPU uploads (including `Hero -> Base` and `Mid -> Base`
+/// Enforces the combined [`Self::limit_bytes`] cap (4 MiB at 240 fps) across
+/// ALL physical GPU uploads (including `Hero -> Base` and `Mid -> Base`
 /// piggybacks), while reserving guaranteed floors for Base (`~700 KiB`, 64 BC1
 /// tiles) and Mid (`~700 KiB`, 2 BC7 tiles) whenever those lanes have queued
 /// work. An oversized single Hero texture (> cap) is allowed ONLY when
 /// `total_uploaded_bytes == 0` on that frame.
 #[derive(Resource, Debug, Clone)]
 pub struct FrameUploadBudget {
+    limit_bytes: usize,
+    recent_frames: [Duration; UPLOAD_PACING_FRAMES],
+    oldest_frame: usize,
     total_uploaded_bytes: usize,
     hero_uploaded_bytes: usize,
     base_uploaded_bytes: usize,
@@ -142,6 +157,9 @@ pub struct FrameUploadBudget {
 impl Default for FrameUploadBudget {
     fn default() -> Self {
         Self {
+            limit_bytes: BILLBOARD_GPU_UPLOAD_BYTES_PER_FRAME,
+            recent_frames: [Duration::ZERO; UPLOAD_PACING_FRAMES],
+            oldest_frame: 0,
             total_uploaded_bytes: 0,
             hero_uploaded_bytes: 0,
             base_uploaded_bytes: 0,
@@ -156,9 +174,29 @@ impl Default for FrameUploadBudget {
 }
 
 impl FrameUploadBudget {
+    /// Texture bytes this frame may upload, across every tier.
+    pub fn limit_bytes(&self) -> usize {
+        self.limit_bytes
+    }
+
+    /// Sets this frame's limit from recent frame times, so that the allowance
+    /// per second stays the same when frames take longer, down to 60 fps.
+    pub fn pace(&mut self, last_frame: Duration) {
+        self.recent_frames[self.oldest_frame] = last_frame;
+        self.oldest_frame = (self.oldest_frame + 1) % UPLOAD_PACING_FRAMES;
+        let mut sorted = self.recent_frames;
+        sorted.sort_unstable();
+        let typical = sorted[UPLOAD_PACING_FRAMES / 2].as_secs_f64();
+        self.limit_bytes = ((typical * BILLBOARD_GPU_UPLOAD_BYTES_PER_SECOND as f64) as usize)
+            .clamp(
+                BILLBOARD_GPU_UPLOAD_BYTES_PER_FRAME,
+                BILLBOARD_GPU_UPLOAD_MAX_BYTES_PER_FRAME,
+            );
+    }
+
     /// Resets per-frame counters and reserves Base/Mid floors ONLY when those
     /// lanes have queued/staged upload work so an idle Base/Mid lane leaves the
-    /// full 4 MiB cap available for Hero.
+    /// full cap available for Hero.
     pub fn begin_frame(&mut self, base_has_work: bool, mid_has_work: bool, mid_use_bc7: bool) {
         self.defer_oversized_hero =
             self.starved_floor_this_frame && (base_has_work || mid_has_work);
@@ -187,14 +225,15 @@ impl FrameUploadBudget {
     }
 
     /// Whether a Hero upload of `bytes` (including any `Hero -> Base` piggyback)
-    /// fits within the shared 4 MiB cap minus active Base/Mid floors.
+    /// fits within the shared cap minus active Base/Mid floors.
     ///
     /// Ordinary Hero uploads ALWAYS respect Base/Mid reservations. A single
     /// Hero larger than `hero_cap` is admitted ONLY on an otherwise empty frame
     /// (`total_uploaded_bytes == 0`) when Base/Mid floors were not starved on
     /// the preceding frame.
     pub fn can_upload_hero(&self, bytes: usize) -> bool {
-        let hero_cap = BILLBOARD_GPU_UPLOAD_BYTES_PER_FRAME
+        let hero_cap = self
+            .limit_bytes
             .saturating_sub(self.base_reserved_floor)
             .saturating_sub(self.mid_reserved_floor);
         if self.total_uploaded_bytes.saturating_add(bytes) <= hero_cap {
@@ -213,18 +252,17 @@ impl FrameUploadBudget {
         self.total_uploaded_bytes = self.total_uploaded_bytes.saturating_add(bytes);
     }
 
-    /// Whether a Base tile upload fits strictly inside the 4 MiB combined cap
+    /// Whether a Base tile upload fits strictly inside the combined cap
     /// (up to `BASE_UPLOAD_FLOOR_BYTES` regardless of Mid's reservation, and up
-    /// to `4 MiB - mid_reserved_floor` beyond the floor).
+    /// to `limit_bytes - mid_reserved_floor` beyond the floor).
     pub fn can_upload_base(&self, bytes: usize) -> bool {
-        if self.total_uploaded_bytes.saturating_add(bytes) > BILLBOARD_GPU_UPLOAD_BYTES_PER_FRAME {
+        if self.total_uploaded_bytes.saturating_add(bytes) > self.limit_bytes {
             return false;
         }
         if self.base_uploaded_bytes.saturating_add(bytes) <= BASE_UPLOAD_FLOOR_BYTES {
             return true;
         }
-        let shared_cap =
-            BILLBOARD_GPU_UPLOAD_BYTES_PER_FRAME.saturating_sub(self.mid_reserved_floor);
+        let shared_cap = self.limit_bytes.saturating_sub(self.mid_reserved_floor);
         self.total_uploaded_bytes.saturating_add(bytes) <= shared_cap
     }
 
@@ -241,9 +279,9 @@ impl FrameUploadBudget {
 
     /// Whether a Mid tile payload (excluding optional `Mid -> Base` piggybacks,
     /// which are checked separately via [`Self::can_upload_base`]) fits
-    /// strictly inside the shared 4 MiB combined cap.
+    /// strictly inside the shared combined cap.
     pub fn can_upload_mid(&self, bytes: usize) -> bool {
-        self.total_uploaded_bytes.saturating_add(bytes) <= BILLBOARD_GPU_UPLOAD_BYTES_PER_FRAME
+        self.total_uploaded_bytes.saturating_add(bytes) <= self.limit_bytes
     }
 
     pub fn note_mid_blocked(&mut self) {
@@ -262,6 +300,20 @@ impl FrameUploadBudget {
         self.total_uploaded_bytes = self.total_uploaded_bytes.saturating_add(bytes);
     }
 }
+
+/// Runs before anything uploads, so every tier and the renderer's own limit
+/// share one allowance.
+pub fn pace_gpu_uploads(
+    time: Res<Time<Real>>,
+    loading: Res<ImageLoadingState>,
+    mut budget: ResMut<FrameUploadBudget>,
+) {
+    // A yielded GPU waits between frames on purpose. Those are not slow frames.
+    if !loading.uploads_paused() {
+        budget.pace(time.delta());
+    }
+}
+
 /// Largest square side a video frame is decoded to.
 ///
 /// Stills are decoded at source resolution, but a playing video replaces its
@@ -13363,6 +13415,88 @@ mod tests {
             assert_eq!(st.decode_backlog_with_tiers(Some(&tiers)), 1);
             world.insert_resource(tiers);
         }
+    }
+
+    /// Runs `budget` for `frames` frames of `base` plus the time the previous
+    /// frame's full allowance takes to upload, returning the last frame time.
+    fn run_uploading(
+        budget: &mut FrameUploadBudget,
+        frames: usize,
+        base: Duration,
+        upload_per_mib: Duration,
+    ) -> Duration {
+        let mut frame = base;
+        for _ in 0..frames {
+            budget.pace(frame);
+            frame = base + upload_per_mib.mul_f64(budget.limit_bytes() as f64 / 1_048_576.0);
+        }
+        frame
+    }
+
+    #[test]
+    fn upload_rate_per_second_does_not_depend_on_frame_rate() {
+        for fps in [60usize, 90, 144, 240] {
+            let mut budget = FrameUploadBudget::default();
+            run_uploading(
+                &mut budget,
+                20,
+                Duration::from_secs_f64(1.0 / fps as f64),
+                Duration::ZERO,
+            );
+            let per_second = budget.limit_bytes() * fps;
+            assert!(
+                per_second.abs_diff(BILLBOARD_GPU_UPLOAD_BYTES_PER_SECOND) < 1024 * 1024,
+                "{fps} fps uploads {per_second} bytes per second"
+            );
+            // The raised limit is what the tiers may actually spend.
+            budget.begin_frame(false, false, true);
+            assert!(budget.can_upload_hero(budget.limit_bytes()));
+            budget.record_hero(budget.limit_bytes());
+            assert!(!budget.can_upload_base(1) && !budget.can_upload_mid(1));
+        }
+        // Faster displays keep the whole per-frame allowance.
+        let mut budget = FrameUploadBudget::default();
+        run_uploading(
+            &mut budget,
+            20,
+            Duration::from_secs_f64(1.0 / 500.0),
+            Duration::ZERO,
+        );
+        assert_eq!(budget.limit_bytes(), BILLBOARD_GPU_UPLOAD_BYTES_PER_FRAME);
+    }
+
+    #[test]
+    fn slow_frames_do_not_feed_back_into_bigger_uploads() {
+        let refresh = Duration::from_secs_f64(1.0 / 240.0);
+        let mut budget = FrameUploadBudget::default();
+        run_uploading(&mut budget, 20, refresh, Duration::ZERO);
+        let settled = budget.limit_bytes();
+
+        // A hitch earns nothing, on any of its frames or the ones after it.
+        for frame in [Duration::from_millis(200); 4]
+            .into_iter()
+            .chain([refresh; 20])
+        {
+            budget.pace(frame);
+            assert_eq!(budget.limit_bytes(), settled);
+        }
+
+        // Uploads that take frame time settle instead of growing, and the
+        // limit comes back down after a long stall.
+        let upload_per_mib = Duration::from_micros(250);
+        let base = Duration::from_millis(6);
+        let steady = run_uploading(&mut budget, 200, base, upload_per_mib);
+        assert!(steady < Duration::from_millis(9), "settled at {steady:?}");
+        run_uploading(&mut budget, 30, Duration::from_millis(300), upload_per_mib);
+        let recovered = run_uploading(&mut budget, 200, base, upload_per_mib);
+        assert!(recovered.abs_diff(steady) < Duration::from_micros(50));
+
+        // A link too slow to ever settle stops at the ceiling.
+        run_uploading(&mut budget, 200, base, Duration::from_millis(50));
+        assert_eq!(
+            budget.limit_bytes(),
+            BILLBOARD_GPU_UPLOAD_MAX_BYTES_PER_FRAME
+        );
     }
 
     #[test]

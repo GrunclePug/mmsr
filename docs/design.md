@@ -126,7 +126,10 @@ The grid was never a batching win — it cost 14.4 draw calls per image on avera
 one now suffices. What it bought was upload pacing, splitting a large image across
 frames against the 4 MiB per-frame budget. A surface cannot be split, so that budget now
 admits the first upload of a frame however large it is (median catalog image ~8.9 MB of
-BC7, largest ~90 MB) and stops anything else joining it. Measured on the same 25 s fill,
+BC7, largest ~90 MB) and stops anything else joining it. The budget is 4 MiB at 240 fps
+and follows the median recent frame time up to 16 MiB at 60 fps, so it allows the same
+bytes per second in between. Loading still slows down at low frame rates for other
+reasons (90% of a 2,000-image fill took 13.3 s at 60 Hz and 28.5 s at 30 Hz). Measured on the same 25 s fill at the fixed 4 MiB,
 that traded nothing: identical VRAM, same MiB uploaded, and **229 fps against 158, p99
 8.2 ms against 17.5 ms, worst frame 17.8 ms against 35.3 ms**. Per-frame partial uploads
 into a pre-allocated texture remain available if a worse case turns up.
