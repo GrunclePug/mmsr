@@ -238,7 +238,7 @@ pub(super) struct Step {
 
 struct Worker {
     view: View,
-    revision: u64,
+    revision: (u64, u64),
     cancelled: crate::background_work::CancelToken,
     input: Sender<Arc<Target>>,
     output: Receiver<Vec<Vec3>>,
@@ -254,7 +254,7 @@ impl Worker {
     fn new(
         viewpoint: Viewpoint,
         framing: Framing,
-        revision: u64,
+        revision: (u64, u64),
         items: &[Item],
         thumbnails: &Thumbnails,
     ) -> Self {
@@ -393,7 +393,7 @@ impl Playback {
         &mut self,
         step: Step,
         viewpoint: Viewpoint,
-        revision: u64,
+        revision: (u64, u64),
         items: &[Item],
         thumbnails: &Thumbnails,
     ) -> Result<(), &'static str> {
@@ -494,7 +494,7 @@ impl Playback {
         seconds: f32,
         settings: VideoFileSettings,
         viewpoint: Viewpoint,
-        revision: u64,
+        revision: (u64, u64),
         items: &[Item],
         thumbnails: &Thumbnails,
     ) -> Result<bool, &'static str> {
@@ -634,7 +634,10 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
-    use crate::image_morph::{run::Run, tests::scattered};
+    use crate::{
+        image_loading::MediaBillboard,
+        image_morph::{run::Run, tests::scattered},
+    };
 
     fn step(seconds: f32) -> Step {
         Step {
@@ -822,8 +825,9 @@ mod tests {
         };
         let run = Run::new(&scattered(12), 0, 1.0, view);
         let colors = Thumbnails::default();
-        let tick =
-            |video: &mut Playback, step| video.tick(step, view, 0, &run.items, &colors).unwrap();
+        let tick = |video: &mut Playback, step| {
+            video.tick(step, view, (0, 0), &run.items, &colors).unwrap()
+        };
         let mut play = step(0.02);
         assert!(output.by_ref().take(4096).all(|sample| sample == 0.0));
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -926,7 +930,7 @@ mod tests {
             video.controls.clock_mut(CHANNEL).seek_to(time);
             loop {
                 video
-                    .tick(step(0.02), view, 0, &run.items, &Thumbnails::default())
+                    .tick(step(0.02), view, (0, 0), &run.items, &Thumbnails::default())
                     .unwrap();
                 if video.positions().is_some() {
                     break;
@@ -974,7 +978,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         while video.positions().is_none() {
             video
-                .tick(step(0.25), view, 0, &run.items, &Thumbnails::default())
+                .tick(step(0.25), view, (0, 0), &run.items, &Thumbnails::default())
                 .unwrap();
             assert!(Instant::now() < deadline);
             std::thread::yield_now();
@@ -1066,7 +1070,7 @@ mod tests {
                     .tick(
                         step(0.01),
                         viewpoint,
-                        run.items_revision,
+                        run.fit_revision(),
                         &run.items,
                         &colors,
                     )
@@ -1086,7 +1090,7 @@ mod tests {
             .tick(
                 step(0.0),
                 viewpoint,
-                run.items_revision,
+                run.fit_revision(),
                 &run.items,
                 &colors,
             )
@@ -1098,7 +1102,7 @@ mod tests {
             .tick(
                 step(0.0),
                 viewpoint,
-                run.items_revision,
+                run.fit_revision(),
                 &run.items,
                 &colors,
             )
@@ -1110,6 +1114,32 @@ mod tests {
             .unwrap()
             .iter()
             .all(|p| (p.truncate() / p.z).abs().max_element() <= 0.25));
+        // So does a picture that turns out to have another shape.
+        let cancelled = video.worker.as_ref().unwrap().cancelled.clone();
+        let wide = MediaBillboard {
+            image_id: run.items[0].image_id,
+            point_key: None,
+            primary_rev: 0,
+            settings_key: "wide".into(),
+            path: "wide".into(),
+            is_video: true,
+            duration_seconds: None,
+            source_size: Some(UVec2::new(400, 100)),
+            texture_side: 128,
+            surface_assets: Default::default(),
+        };
+        run.follow_loaded([&wide].into_iter());
+        video
+            .tick(
+                step(0.0),
+                viewpoint,
+                run.fit_revision(),
+                &run.items,
+                &colors,
+            )
+            .unwrap();
+        assert!(cancelled.is_cancelled());
+        pump(&mut video, &run, viewpoint, 1);
         run.adopt(&scattered(17), 1);
         for n in 2..=6 {
             pump(&mut video, &run, viewpoint, n);
@@ -1119,7 +1149,7 @@ mod tests {
             .tick(
                 step(1.0),
                 viewpoint,
-                run.items_revision,
+                run.fit_revision(),
                 &run.items,
                 &colors,
             )
@@ -1142,7 +1172,7 @@ mod tests {
                 near: 0.1,
             };
             assert_eq!(
-                video.tick(step(0.0), viewpoint, 0, &[], &Thumbnails::default()),
+                video.tick(step(0.0), viewpoint, (0, 0), &[], &Thumbnails::default()),
                 Err(FAILED)
             );
         }

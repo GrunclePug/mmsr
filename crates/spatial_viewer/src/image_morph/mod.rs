@@ -430,7 +430,7 @@ fn drive_morph(
     }
     for request in std::mem::take(&mut morph.requests) {
         if let Request::Start(framing) = request {
-            if let Err(message) = start(morph, &scene, framing, &surroundings) {
+            if let Err(message) = start(morph, &scene, framing, &surroundings, &billboards) {
                 morph.notice = Some(message.to_owned());
             }
         } else if let Some(run) = &mut morph.run {
@@ -445,6 +445,7 @@ fn drive_morph(
     let Some(run) = &mut morph.run else {
         return;
     };
+    run.follow_loaded(billboards.iter().map(|(billboard, _)| billboard));
     let seconds = time.delta_secs().min(MAX_STEP_SECONDS);
     if let Some(video) = run.video.as_ref().filter(|_| !over) {
         let step = video::Step {
@@ -504,6 +505,7 @@ fn start(
     scene: &ExplorerScene,
     framing: Framing,
     surroundings: &Surroundings,
+    billboards: &Query<(&MediaBillboard, &mut Transform), Without<FlyCamera>>,
 ) -> Result<(), &'static str> {
     let target = morph
         .target
@@ -543,6 +545,7 @@ fn start(
             }
         }
     };
+    run.follow_loaded(billboards.iter().map(|(billboard, _)| billboard));
     if let Some(video) = video {
         run.play(video, viewpoint);
     } else if let TargetMedia::Picture(picture) = &target.media {
@@ -564,6 +567,7 @@ fn start(
 struct Drawn {
     /// Which of the run's lists of items the mosaic was built for.
     items_revision: Option<u64>,
+    sizes_revision: u64,
     places: Vec<[f32; 4]>,
     settings: MosaicSettings,
     /// Items drawn from their real picture.
@@ -627,10 +631,16 @@ fn draw_mosaic(
         );
         *drawn = Drawn {
             items_revision: Some(run.items_revision),
+            sizes_revision: run.sizes_revision,
             uncolored: (0..run.items.len()).collect(),
             since_colors: COLOR_UPLOAD_SECONDS,
             ..default()
         };
+    }
+
+    if drawn.sizes_revision != run.sizes_revision {
+        mosaic.set_half_extents(run.items.iter().map(|item| item.half_extent));
+        drawn.sizes_revision = run.sizes_revision;
     }
 
     let half_height = match projection {

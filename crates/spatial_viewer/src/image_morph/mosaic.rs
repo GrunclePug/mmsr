@@ -57,14 +57,15 @@ impl Plugin for MosaicPlugin {
 #[derive(Default)]
 struct Writes {
     places: Option<Vec<u8>>,
+    half_extents: Option<Vec<u8>>,
     /// Colors, and where in their buffer they go.
     cells: Vec<(u64, Vec<u8>)>,
 }
 
-/// What did not reach the buffers yet, places first.
+/// What did not reach the buffers yet: places, half extents, then cells.
 #[derive(Resource, Default)]
 struct PendingWrites {
-    buffers: Option<[AssetId<ShaderStorageBuffer>; 2]>,
+    buffers: Option<[AssetId<ShaderStorageBuffer>; 3]>,
     writes: Writes,
 }
 
@@ -73,7 +74,7 @@ fn extract_writes(mut main_world: ResMut<MainWorld>, mut pending: ResMut<Pending
     let buffers = mosaic
         .parts
         .as_ref()
-        .map(|parts| [parts.places.id(), parts.cells.id()]);
+        .map(|parts| [&parts.places, &parts.half_extents, &parts.cells].map(Handle::id));
     if pending.buffers != buffers {
         *pending = PendingWrites {
             buffers,
@@ -84,6 +85,9 @@ fn extract_writes(mut main_world: ResMut<MainWorld>, mut pending: ResMut<Pending
     if writes.places.is_some() {
         pending.writes.places = writes.places;
     }
+    if writes.half_extents.is_some() {
+        pending.writes.half_extents = writes.half_extents;
+    }
     pending.writes.cells.extend(writes.cells);
 }
 
@@ -92,7 +96,7 @@ fn write_buffers(
     buffers: Res<RenderAssets<GpuShaderStorageBuffer>>,
     queue: Res<RenderQueue>,
 ) {
-    let Some([Some(places), Some(cells)]) =
+    let Some([Some(places), Some(half_extents), Some(cells)]) =
         pending.buffers.map(|ids| ids.map(|id| buffers.get(id)))
     else {
         return;
@@ -100,6 +104,9 @@ fn write_buffers(
     let writes = std::mem::take(&mut pending.writes);
     if let Some(contents) = writes.places {
         queue.write_buffer(&places.buffer, 0, &contents);
+    }
+    if let Some(contents) = writes.half_extents {
+        queue.write_buffer(&half_extents.buffer, 0, &contents);
     }
     for (offset, contents) in writes.cells {
         queue.write_buffer(&cells.buffer, offset, &contents);
@@ -285,6 +292,20 @@ impl Mosaic {
         if self.parts.is_some() {
             self.writes.places = Some(bytemuck::cast_slice(places).to_vec());
         }
+    }
+
+    pub(super) fn set_half_extents(&mut self, half_extents: impl Iterator<Item = Vec2>) {
+        if self.parts.is_some() {
+            let contents: Vec<[f32; 2]> = half_extents.map(|half| half.to_array()).collect();
+            self.writes.half_extents = Some(bytemuck::cast_slice(&contents).to_vec());
+        }
+    }
+
+    /// The half sizes that were set since the items were last rebuilt, before
+    /// a renderer takes them.
+    #[cfg(test)]
+    pub(super) fn half_extents_set(&self) -> Option<&[[f32; 2]]> {
+        Some(bytemuck::cast_slice(self.writes.half_extents.as_ref()?))
     }
 
     pub(super) fn set_settings(

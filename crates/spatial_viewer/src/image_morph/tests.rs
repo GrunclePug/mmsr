@@ -726,6 +726,112 @@ fn navigation_follows_what_is_shown(app: &mut App) {
         .reset_all();
 }
 
+/// What a press right in front of an item's place finds there, `aside` of its
+/// middle in item sizes. Whatever is further behind does not count.
+fn picture_at(app: &mut App, image_id: usize, aside: Vec2) -> Option<usize> {
+    let world = app.world_mut();
+    let camera = *world
+        .query_filtered::<&Transform, With<FlyCamera>>()
+        .single(world)
+        .unwrap();
+    let facing = *world.resource::<BillboardFacingSettings>();
+    let mut loaded =
+        world.query_filtered::<(&mut Transform, &mut GlobalTransform), With<MediaBillboard>>();
+    for (mut transform, mut shown) in loaded.iter_mut(world) {
+        face_camera(&mut transform, &camera, &facing);
+        *shown = (*transform).into();
+    }
+    let scene = world.resource::<ExplorerScene>();
+    let point = &scene.image_points[image_id - 1];
+    let mut place = Transform::from_translation(world.resource::<ImageMorph>().place_of(point));
+    face_camera(&mut place, &camera, &facing);
+    let origin = place.transform_point((aside * BILLBOARD_WORLD_SIZE).extend(0.05));
+    world
+        .run_system_once(
+            move |billboards: Query<(&MediaBillboard, &GlobalTransform, &Visibility)>,
+                  morph: Res<ImageMorph>| {
+                crate::manual_spacing::nearest_picture_hit(
+                    origin,
+                    *place.forward(),
+                    BILLBOARD_WORLD_SIZE,
+                    &billboards,
+                    &morph,
+                )
+            },
+        )
+        .unwrap()
+        .filter(|hit| hit.distance < 0.1)
+        .map(|hit| hit.image_id)
+}
+
+#[test]
+fn a_press_finds_the_picture_that_is_shown_all_through_a_morph() {
+    // Half sizes: the catalog has every item at 0.375 by 0.5.
+    const WIDE: UVec2 = UVec2::new(400, 200);
+    const IN_WIDE: Vec2 = Vec2::new(0.45, 0.0);
+    const IN_CATALOG: Vec2 = Vec2::new(0.0, 0.4);
+    const NOWHERE: Vec2 = Vec2::new(0.45, 0.4);
+    let [kept, dropped_id, late_id, unloaded_id, unknown_id] = [1, 2, 3, 4, 5];
+
+    fn load(app: &mut App, image_id: usize) -> Entity {
+        let scene = app.world().resource::<ExplorerScene>();
+        let point = scene.image_points[image_id - 1].clone();
+        let (entity, _) = make_test_resident(app.world_mut(), point);
+        let mut entity = app.world_mut().entity_mut(entity);
+        entity.insert(Visibility::Inherited);
+        entity.get_mut::<MediaBillboard>().unwrap().source_size = Some(WIDE);
+        entity.id()
+    }
+    fn assert_wide(app: &mut App, image_id: usize, when: &str) {
+        let found = [IN_WIDE, IN_CATALOG, NOWHERE].map(|aside| picture_at(app, image_id, aside));
+        assert_eq!(found, [Some(image_id), None, None], "{image_id} {when}");
+    }
+
+    let folder = Folder(std::env::temp_dir().join(format!("morph_pick_{}", std::process::id())));
+    let (mut app, key) = app_with_plugin(&folder);
+    app.world_mut().resource_mut::<ExplorerScene>().image_points[unknown_id - 1].source_size = None;
+    load(&mut app, kept);
+    let dropped = load(&mut app, dropped_id);
+    assert_wide(&mut app, kept, "in the layout");
+
+    start_with_last_item(&mut app, &key);
+    update_until(&mut app, "a finished morph", |morph| {
+        morph.activity() == MorphActivity::Holding && !morph.is_moving()
+    });
+    assert_wide(&mut app, kept, "in the morph");
+    assert_wide(&mut app, dropped_id, "in the morph");
+    // What was never loaded is as the catalog has it, or a square.
+    let unloaded = [IN_WIDE, IN_CATALOG, NOWHERE].map(|at| picture_at(&mut app, unloaded_id, at));
+    assert_eq!(unloaded, [None, Some(unloaded_id), None]);
+    let unknown = [IN_WIDE, IN_CATALOG, NOWHERE].map(|at| picture_at(&mut app, unknown_id, at));
+    assert_eq!(unknown, [Some(unknown_id); 3]);
+
+    // The mosaic goes on drawing a dropped picture in its own shape, and
+    // takes on that of one that comes late.
+    app.world_mut().despawn(dropped);
+    let late = load(&mut app, late_id);
+    // Nothing says whether it is drawn before or after it is taken in.
+    app.update();
+    app.update();
+    assert_wide(&mut app, dropped_id, "after it was dropped");
+    assert_wide(&mut app, late_id, "once loaded");
+    let drawn = app.world().resource::<Mosaic>().half_extents_set().unwrap();
+    let wide = [0.5, 0.25].map(|half| half * BILLBOARD_WORLD_SIZE);
+    assert_eq!([dropped_id, late_id].map(|id| drawn[id - 1]), [wide; 2]);
+    app.world_mut().despawn(late);
+    // Nor does a changed catalog make it forget.
+    app.world_mut().resource_mut::<ExplorerScene>().image_points[unloaded_id - 1].score = Some(0.5);
+    app.world_mut()
+        .resource_mut::<ExplorerScene>()
+        .folder_generation += 1;
+    app.update();
+    assert_wide(&mut app, dropped_id, "in a changed catalog");
+
+    click(&mut app, &key, RESTORE_BUTTON);
+    update_until(&mut app, "the layout", |morph| !morph.is_displacing());
+    assert_wide(&mut app, kept, "back in the layout");
+}
+
 fn shown_places(app: &App) -> HashMap<usize, Vec3> {
     app.world().resource::<ImageMorph>().shown().collect()
 }

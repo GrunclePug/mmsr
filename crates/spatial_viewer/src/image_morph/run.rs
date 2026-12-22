@@ -19,7 +19,7 @@ use super::{
     thumbnails::{Face, Thumbnails},
     video::Playback,
 };
-use crate::image_loading::{content_half_extents, BillboardPoint};
+use crate::image_loading::{content_half_extents, BillboardPoint, MediaBillboard};
 
 /// Natural frequency of the springs that carry items, in radians per second.
 /// They are critically damped and all alike, so items that set off together
@@ -74,7 +74,14 @@ pub(super) struct Item {
     pub(super) position: Vec3,
     pub velocity: Vec3,
     goal: Vec3,
+    /// By the size its picture turned out to have, or else the catalog's. A
+    /// picture of unknown size is a square until it is loaded.
     pub half_extent: Vec2,
+    /// By the catalog alone.
+    listed_half_extent: Vec2,
+    /// Size of its picture when it was last loaded.
+    loaded_size: Option<UVec2>,
+    scale: f32,
     /// Its place in the problem being solved, unless it joined later.
     solving: Option<usize>,
 }
@@ -84,6 +91,7 @@ type ItemKey = Arc<str>;
 
 impl Item {
     fn new(point: &BillboardPoint, world_size: f32) -> Option<Self> {
+        let half_extent = half_extent_of(point, world_size);
         Some(Self {
             image_id: point.image_id,
             key: point.settings_key(),
@@ -93,9 +101,17 @@ impl Item {
             position: point.position,
             velocity: Vec3::ZERO,
             goal: point.position,
-            half_extent: half_extent_of(point, world_size),
+            half_extent,
+            listed_half_extent: half_extent,
+            loaded_size: None,
+            scale: point.scale,
             solving: None,
         })
+    }
+
+    fn take_loaded_size(&mut self, size: UVec2, world_size: f32) {
+        self.loaded_size = Some(size);
+        self.half_extent = content_half_extents(Some(size), world_size) * self.scale;
     }
 
     /// One exact step of a critically damped spring, stable at any length.
@@ -117,6 +133,8 @@ pub(super) struct Run {
     pub items: Vec<Item>,
     /// Different for every list of items there has been.
     pub items_revision: u64,
+    /// Different for every change to how large they are since then.
+    pub sizes_revision: u64,
     pub item_of: HashMap<usize, usize>,
     /// Where each item is shown.
     pub shown: Vec<Vec3>,
@@ -147,6 +165,7 @@ impl Run {
             viewpoint,
             items: Vec::new(),
             items_revision: 0,
+            sizes_revision: 0,
             item_of: HashMap::new(),
             shown: Vec::new(),
             world_size,
@@ -177,6 +196,37 @@ impl Run {
         static REVISIONS: AtomicU64 = AtomicU64::new(1);
         self.items_revision = REVISIONS.fetch_add(1, Ordering::Relaxed);
         self.update_shown();
+    }
+
+    /// Has items take the shape of what is loaded for them, which is what is
+    /// shown even where the catalog says otherwise.
+    pub(super) fn follow_loaded<'a>(&mut self, loaded: impl Iterator<Item = &'a MediaBillboard>) {
+        for billboard in loaded {
+            let (Some(size), Some(&index)) =
+                (billboard.source_size, self.item_of.get(&billboard.image_id))
+            else {
+                continue;
+            };
+            let item = &mut self.items[index];
+            if item.loaded_size == Some(size) {
+                continue;
+            }
+            let before = item.half_extent;
+            item.take_loaded_size(size, self.world_size);
+            if item.half_extent == before {
+                continue;
+            }
+            self.sizes_revision += 1;
+            if item.solving.is_some() {
+                self.altered = true;
+                self.likeness = None;
+            }
+        }
+    }
+
+    /// Different whenever the items or their sizes are.
+    pub(super) fn fit_revision(&self) -> (u64, u64) {
+        (self.items_revision, self.sizes_revision)
     }
 
     fn update_shown(&mut self) {
@@ -247,17 +297,12 @@ impl Run {
         viewpoint: Viewpoint,
         thumbnails: &Thumbnails,
     ) -> Result<(), &'static str> {
+        let revision = self.fit_revision();
         let Some(video) = &mut self.video else {
             return Ok(());
         };
         self.viewpoint = viewpoint;
-        video.tick(
-            step,
-            viewpoint,
-            self.items_revision,
-            &self.items,
-            thumbnails,
-        )?;
+        video.tick(step, viewpoint, revision, &self.items, thumbnails)?;
         if let Some(positions) = video.positions() {
             for ((item, shown), &position) in
                 self.items.iter_mut().zip(&mut self.shown).zip(positions)
@@ -319,7 +364,7 @@ impl Run {
                     items.next().is_some_and(|item| {
                         item.image_id == point.image_id
                             && item.home == point.position
-                            && item.half_extent == half_extent_of(point, self.world_size)
+                            && item.listed_half_extent == half_extent_of(point, self.world_size)
                             && item.face.is_of(point)
                     })
                 })
@@ -340,6 +385,12 @@ impl Run {
             .filter_map(|point| {
                 let mut item = Item::new(point, self.world_size)?;
                 if let Some(before) = previous.remove(&item.key) {
+                    if let Some(size) = before
+                        .loaded_size
+                        .filter(|_| before.face.key == item.face.key)
+                    {
+                        item.take_loaded_size(size, self.world_size);
+                    }
                     altered |= before.solving.is_some()
                         && (before.face.key != item.face.key
                             || before.half_extent != item.half_extent);
