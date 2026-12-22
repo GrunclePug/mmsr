@@ -324,8 +324,11 @@ undo or redo.
 - **Folders** shows folder counts and offers **Open all** and **Close all**.
   You can hide tags, minimize icons and backgrounds independently. Hidden
   cubes still take clicks and appear when selected or dragged over.
-- **Search** finds file names as you type. **Select shown** selects visible
-  matches. **Next** or `Enter` flies to the next match and opens its folders.
+- **Search** finds files and folders by name as you type. A scene folder is
+  one match, fitted and selected without opening it. A folder on disk matches
+  the images in it. **Select shown** selects visible matches. **Next** or
+  `Enter` flies to the next match and **Previous** to the one before, opening
+  the folders they are in.
 - **Navigation** shows movement stats and base speed. Use **Focus nearest
   image** or **Jump to next cluster** to get your bearings.
 - **Developer** includes the [catalog benchmark](docs/benchmarking.md).

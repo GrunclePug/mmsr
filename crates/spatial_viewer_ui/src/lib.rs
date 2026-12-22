@@ -1072,6 +1072,7 @@ pub enum ViewerUiButton {
     ToggleSearchPill,
     FocusSearch,
     SelectSearchMatches,
+    PrevSearchMatch,
     NextSearchMatch,
     ToggleDebugPill,
     ToggleDistanceIndicator,

@@ -434,7 +434,7 @@ impl SelectionState {
     }
 
     /// Selects these images, folders and placeables and nothing else.
-    fn select_only(
+    pub(crate) fn select_only(
         &mut self,
         image_ids: impl IntoIterator<Item = usize>,
         folders: impl IntoIterator<Item = FolderKey>,
