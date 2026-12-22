@@ -43,3 +43,7 @@ disallowed-methods = [
   { path = "bevy::color::LinearRgba::new", reason = "take colors from `spatial_theme`/`HudTheme` via `ui_color(theme.…)`" },
   { path = "bevy::color::LinearRgba::rgb", reason = "take colors from `spatial_theme`/`HudTheme` via `ui_color(theme.…)`" },
 ]
+
+# A Bevy system takes one argument for each thing it reads, so the usual 7 says
+# little here. Past this many, a system does too much or needs a `SystemParam`.
+too-many-arguments-threshold = 12

@@ -79,7 +79,6 @@ const _: () = assert!(std::mem::size_of::<PackedGaussian>() == BYTES_PER_GAUSSIA
 
 impl PackedGaussian {
     /// Builds a record from `f32` values, quantizing to `f16`.
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         mean: [f32; 2],
         log_scale: [f32; 2],

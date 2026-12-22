@@ -34,7 +34,6 @@ pub(super) fn register(app: &mut App) {
     );
 }
 
-#[allow(clippy::too_many_arguments)]
 fn prepare(
     mut commands: Commands,
     scene: Res<ExplorerScene>,

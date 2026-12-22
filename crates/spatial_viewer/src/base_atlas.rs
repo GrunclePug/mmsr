@@ -997,7 +997,6 @@ fn create_uniform_storage_buffer(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn prepare_tier_texture_gpu(
     atlas_id: AssetId<Image>,
     label: &'static str,
@@ -2330,7 +2329,6 @@ impl BaseBillboardAtlas {
 
     /// Convenience wrapper preserving the 2-tier signature (`effective_hero_side_cap = 0`).
     #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
     pub fn rebuild_for_points(
         &mut self,
         commands: &mut Commands,
@@ -2923,7 +2921,6 @@ impl BaseBillboardAtlas {
     /// Evicts the preferred victim (or the farthest resident tile) if the atlas
     /// capacity is full. Returns `Some(evicted_image_id)` when an existing tile
     /// was displaced.
-    #[allow(clippy::too_many_arguments)]
     pub fn install_tile(
         &mut self,
         image_id: usize,
@@ -2939,7 +2936,6 @@ impl BaseBillboardAtlas {
     /// Like [`Self::install_tile`], honoring a classifier-selected
     /// `preferred_victim` image id in O(1) when the atlas is full. Strictly
     /// validates format and payload byte length BEFORE mutating any state.
-    #[allow(clippy::too_many_arguments)]
     pub fn install_tile_with_victim(
         &mut self,
         image_id: usize,
@@ -3160,7 +3156,6 @@ impl BaseBillboardAtlas {
     /// - When full and `allow_eviction` is true, evicts ONLY the explicitly
     ///   validated `preferred_victim` (never silently bypassing `stay_margin`
     ///   with a raw distance fallback!).
-    #[allow(clippy::too_many_arguments)]
     pub fn install_mid_tile_with_victim(
         &mut self,
         image_id: usize,
@@ -3543,7 +3538,6 @@ impl BaseBillboardAtlas {
     ///   via `tiers` (hidden-behind-Hero Mid tiles first, then lowest `v_mid` / `w`,
     ///   falling back to farthest distance) before relocating surviving high-layer
     ///   tiles into vacated low-layer slots.
-    #[allow(clippy::too_many_arguments)]
     pub fn enforce_budget_tiered(
         &mut self,
         total_budget_bytes: usize,
@@ -3704,7 +3698,6 @@ impl BaseBillboardAtlas {
         });
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn shrink_base_layers(
         &mut self,
         target_layers: u32,
@@ -3882,7 +3875,6 @@ impl BaseBillboardAtlas {
         evicted
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn shrink_mid_layers(
         &mut self,
         target_layers: u32,
@@ -4189,7 +4181,6 @@ impl BaseBillboardAtlas {
 
     /// Fast chunk-culled ray pick over visible Tier-0 base billboards so hover,
     /// selection, drag, and right-click work on all 50k displayed images.
-    #[allow(clippy::too_many_arguments)]
     pub fn nearest_hit(
         &self,
         ray_origin: Vec3,
@@ -4352,7 +4343,6 @@ impl BaseHoverContext<'_> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn combine_billboard_hit(
     atlas: Option<&BaseBillboardAtlas>,
     facing: Option<&BillboardFacingSettings>,
@@ -4397,7 +4387,6 @@ pub(crate) fn combine_billboard_hit(
 /// Note: Dynamic VRAM budget enforcement runs BEFORE Hero budget calculation
 /// and BEFORE `apply_point_cloud_edits` (in `enforce_billboard_atlas_budget`) so
 /// atlas shrinks and `PointCloud` fallback reveals land in the exact same frame.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn sync_base_atlas_frame(
     mut atlas: ResMut<BaseBillboardAtlas>,
     mut bridge: ResMut<BaseAtlasRenderBridge>,

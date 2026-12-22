@@ -504,7 +504,6 @@ impl BrokenFiles {
 
 /// Gives the files that failed since the last frame their cards, and takes
 /// the cards off those to try again.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn show_broken_files(
     mut commands: Commands,
     mut scene: ResMut<ExplorerScene>,

@@ -1252,7 +1252,6 @@ pub fn scroll_experimental_screen(
 type AddedExperimentalButtons<'w, 's> =
     Query<'w, 's, (), Or<(Added<ViewerUiButton>, Added<DimmedWhileSplatsOff>)>>;
 
-#[allow(clippy::too_many_arguments)]
 pub fn update_experimental_button_colors(
     settings: Res<ExperimentalSettings>,
     changed_interactions: Query<(), (With<ViewerUiButton>, Changed<Interaction>)>,

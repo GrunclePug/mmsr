@@ -239,7 +239,6 @@ fn stylized_split_arrow_head_mesh(
     mesh
 }
 
-#[allow(clippy::too_many_arguments)]
 fn append_split_arrow_head(
     positions: &mut Vec<[f32; 3]>,
     normals: &mut Vec<[f32; 3]>,
@@ -958,7 +957,7 @@ pub fn target_physical_size(logical_size: Vec2, scale_factor: f32) -> UVec2 {
     )
 }
 
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+#[allow(clippy::type_complexity)]
 fn sync_target_viewport_camera_and_target(
     panel: Res<Panel>,
     pause: Res<PauseMenuState>,
@@ -1058,7 +1057,7 @@ fn sync_target_viewport_camera_and_target(
     };
 }
 
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+#[allow(clippy::type_complexity)]
 fn sync_backdrop_and_rings(
     panel: Res<Panel>,
     pause: Res<PauseMenuState>,
@@ -1231,7 +1230,7 @@ pub(crate) fn neighbor_card_alpha(
     alpha
 }
 
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+#[allow(clippy::type_complexity)]
 fn sync_neighbors_and_locked(
     panel: Res<Panel>,
     pause: Res<PauseMenuState>,
@@ -1409,7 +1408,7 @@ fn sync_neighbors_and_locked(
     }
 }
 
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+#[allow(clippy::type_complexity)]
 fn sync_live_vector(
     panel: Res<Panel>,
     pause: Res<PauseMenuState>,

@@ -225,7 +225,6 @@ pub fn update_search_panels(
 type AddedSearchControls<'w, 's> =
     Query<'w, 's, (), Or<(Added<ViewerUiButton>, Added<TextEntryBox>)>>;
 
-#[allow(clippy::too_many_arguments)]
 pub fn update_search_button_colors(
     controls: Res<SearchControls>,
     text_entry: Res<TextEntry>,

@@ -421,7 +421,6 @@ fn remove_window(
 /// Shows each window's newest frame and removes windows whose capture ended
 /// (the window closed). A window closing is the application's doing, not an
 /// arrangement step to undo.
-#[allow(clippy::too_many_arguments)]
 fn show_live_window_frames(
     mut commands: Commands,
     mut images: ResMut<Assets<Image>>,

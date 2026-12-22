@@ -539,7 +539,6 @@ pub(crate) fn refresh_billboard_menu(
 
 /// A billboard's menu: a video's or an image's, then what the host's
 /// plugins offer for it.
-#[allow(clippy::too_many_arguments)]
 fn billboard_menu_model(
     item: &MenuItem,
     probes: &MediaProbes,

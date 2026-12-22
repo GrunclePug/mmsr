@@ -273,7 +273,6 @@ type CloseIconQuery<'w, 's> = Query<'w, 's, (Entity, &'static FolderCloseIcon)>;
 /// Gives the folders near the camera their tags and, while open, close
 /// icons; re-renders the tags whose text changed, and takes both from
 /// folders that went out of range or away.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn sync_folder_labels(
     mut commands: Commands,
     scene: Res<ExplorerScene>,

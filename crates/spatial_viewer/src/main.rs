@@ -1511,7 +1511,6 @@ fn build_app(
     Ok(app)
 }
 
-#[allow(clippy::too_many_arguments)]
 /// Picks the billboard texture format from the device that was actually
 /// negotiated, rather than from what was asked for.
 ///
@@ -2213,7 +2212,6 @@ fn is_dlss_negotiating(
 /// Bridges the UI's [`ExperimentalSettings`] with the live splat and DLSS
 /// render resources, and mirrors hardware support and runtime status back to
 /// the Experimental screen.
-#[allow(clippy::too_many_arguments)]
 fn sync_experimental_settings(
     inputs: ExperimentalSyncInputs,
     mut experimental: ResMut<ExperimentalSettings>,
@@ -2998,7 +2996,6 @@ fn sync_billboard_mip_bias(
 type RenderTargetCameraQuery<'w, 's> =
     Query<'w, 's, &'static mut RenderTarget, Or<(With<FlyCamera>, With<TranslateGizmoCamera>)>>;
 
-#[allow(clippy::too_many_arguments)]
 fn apply_render_resolution_requests(
     mut settings: ResMut<RenderResolutionSettings>,
     mut render_target: ResMut<SceneRenderTarget>,
@@ -3119,7 +3116,6 @@ fn wheel_sets_fly_speed(typing: bool, dragging: bool, ui_capture: &UiInputCaptur
     !(typing || dragging || ui_capture.pointer_taken())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn fly_camera_controls(
     input: FlyCameraInput,
     mut navigation_settings: ResMut<NavigationSettings>,
@@ -3229,7 +3225,6 @@ pub(crate) fn apply_fly_speed_wheel(
 /// release-frame motion) leaves the cursor untouched and emits
 /// [`WorldRightClick`]. Only fullscreen modal overlays (`menu_open`) suspend
 /// right-drag camera look.
-#[allow(clippy::too_many_arguments)]
 fn manage_right_drag_cursor(
     input: ControlInput,
     mut mouse_motion: MessageReader<MouseMotion>,
@@ -3408,7 +3403,6 @@ where
 /// and on lattices whose rows sit on staggered depth planes the probe can
 /// flip between planes — each flip leaking the inter-plane depth difference
 /// into the translation and ratcheting the camera toward the images.
-#[allow(clippy::too_many_arguments)]
 fn teleport_on_arrow_keys(
     input: ControlInput,
     pause_menu: Res<PauseMenuState>,

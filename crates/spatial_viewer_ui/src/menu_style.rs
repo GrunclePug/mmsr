@@ -631,7 +631,6 @@ fn is_visible_rect(computed: &ComputedNode, inherited_vis: Option<&InheritedVisi
 /// a combobox is open, preserves scroll offsets of zero-sized or hidden bodies
 /// on the active screen (e.g. inactive workspace tabs), and resets offsets when
 /// the screen itself closes.
-#[allow(clippy::too_many_arguments)]
 fn scroll_menu_bodies(
     mut wheel: MessageReader<MouseWheel>,
     pause_menu: Res<PauseMenuState>,

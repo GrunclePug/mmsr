@@ -656,7 +656,6 @@ type SuffixSpanQuery<'w, 's> = Query<
 /// `suffix`), selection background color, span font/ink inheritance, combobox
 /// filter prefix/placeholder visibility, and caret visibility before Bevy
 /// measures and lays out text.
-#[allow(clippy::too_many_arguments)]
 pub fn sync_text_field_views(
     theme: Option<Res<HudTheme>>,
     real_time: Option<Res<Time<Real>>>,

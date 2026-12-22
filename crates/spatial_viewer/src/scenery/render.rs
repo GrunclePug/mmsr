@@ -294,7 +294,6 @@ fn mirror_size(size: UVec2) -> UVec2 {
 
 type MainView = (With<FlyCamera>, Without<Sun>);
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn draw(
     mut commands: Commands,
     mut art: Art,

@@ -125,7 +125,6 @@ impl ScoreMatches {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn navigate_scores(
     input: ControlInput,
     pause_menu: Res<PauseMenuState>,
@@ -292,7 +291,6 @@ type RimQuery<'w, 's> = Query<
     With<ScoreRim>,
 >;
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn sync_score_rims(
     mut commands: Commands,
     hud: Res<ScoreHudState>,

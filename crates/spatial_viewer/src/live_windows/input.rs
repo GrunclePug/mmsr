@@ -441,7 +441,6 @@ pub(super) fn track_live_window_pointer(
 
 /// Passes a plain right-click on content on to the application, and opens a
 /// bar's menu on a right-click there.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn route_live_window_right_clicks(
     pause_menu: Res<PauseMenuState>,
     capture: Res<UiInputCapture>,
@@ -495,7 +494,6 @@ pub(super) fn route_live_window_right_clicks(
 /// (which happens as a click mid-look reaches a window), after reading that
 /// frame's key events. So on such a frame the reported keys wait, and the
 /// next frame presses again every reported key still held.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn deliver_passthrough_input(
     passthrough: Res<LivePassthrough>,
     host: Query<Entity, With<PrimaryWindow>>,
@@ -748,7 +746,6 @@ type AimWindows<'w, 's> = Query<'w, 's, (Entity, &'static LiveWindow)>;
 /// held, wherever the pointer goes. While the user looks around, the window
 /// under the crosshair is aimed at without letting the pointer through, so a
 /// click on it is held for it, and goes through once the view lets it.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn aim_live_window_pointer(
     mut passthrough: ResMut<LivePassthrough>,
     input: ControlInput,

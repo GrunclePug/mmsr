@@ -1636,7 +1636,6 @@ pub struct PluginPatchQueries<'w, 's> {
 
 /// Reconciles [`PluginUiSurfaces`] against live Bevy UI entities, patching
 /// props in place whenever the tree structure is unchanged.
-#[allow(clippy::too_many_arguments)]
 pub fn sync_plugin_ui_surfaces(
     mut commands: Commands,
     surfaces: Res<PluginUiSurfaces>,
@@ -2586,7 +2585,6 @@ fn tree_structure_matches(old: &PluginUiNode, new: &PluginUiNode) -> bool {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn spawn_panel(
     commands: &mut Commands,
     parent: Entity,
@@ -2735,7 +2733,6 @@ fn spawn_panel(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn spawn_widget_node(
     parent: &mut ChildSpawnerCommands,
     module_key: &str,
@@ -3611,7 +3608,6 @@ fn spawn_widget_node(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn patch_node_in_place(
     node: &PluginUiNode,
     records: &HashMap<String, SpawnedNodeRecord>,

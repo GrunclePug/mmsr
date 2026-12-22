@@ -158,7 +158,6 @@ impl ArrangementHistory {
 /// Applies the edit pill's buttons and the undo and redo keys, and
 /// publishes whether there is anything to undo or redo. The keys wait while
 /// a menu is open or a drag is changing the arrangement.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_edit_requests(
     input: ControlInput,
     pause_menu: Res<PauseMenuState>,

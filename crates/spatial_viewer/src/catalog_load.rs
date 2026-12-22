@@ -700,7 +700,6 @@ impl ProjectionMetadataSlots {
 }
 
 impl SceneReloadQueries<'_, '_> {
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn patch_point_metadata(
         &mut self,
         commands: &mut Commands,

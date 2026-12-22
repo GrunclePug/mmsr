@@ -978,7 +978,6 @@ fn failed(component: &Component, hint: &str, result: Result<(), Failure>) -> Not
 /// Opens the screen once something needs a component the user has not
 /// answered about. It pauses the viewer, loading included, so it waits for
 /// the pictures in view and for the user to be doing nothing else.
-#[allow(clippy::too_many_arguments)]
 fn ask_about_missing(
     mut components: ResMut<Components>,
     mut menu: ResMut<PauseMenuState>,

@@ -1077,7 +1077,6 @@ pub(crate) fn render_tag(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn draw_shadowed_text_line(
     image: &mut RgbaImage,
     font: &LabelFont,

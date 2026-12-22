@@ -683,7 +683,6 @@ pub(crate) struct MidReceiveSceneContext<'w, 's> {
 /// post-Hero piggybacks) into [`BaseBillboardAtlas`], respecting the shared
 /// per-frame GPU upload byte budget, exact arrival victim revalidation, and
 /// atlas pipeline readiness before hiding [`PointCloud`].
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn receive_mid_tiles(
     mut loader: ResMut<MidTileLoader>,
     mut base_loader: Option<ResMut<BaseTileLoader>>,
@@ -1116,7 +1115,6 @@ pub(crate) fn receive_mid_tiles(
 /// - On the exact frame `atlas_pipeline_ready` flips `true -> false`, hides
 ///   live `BaseAtlasChunkEntity` back to `Visibility::Hidden` in the SAME frame
 ///   that `PointCloud` restores markers.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn sync_atlas_point_cloud_hiding(
     mut atlas: ResMut<BaseBillboardAtlas>,
     hero_state: Res<ImageLoadingState>,

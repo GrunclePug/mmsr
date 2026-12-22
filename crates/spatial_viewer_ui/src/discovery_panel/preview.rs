@@ -624,7 +624,7 @@ fn spawn_fact_row(parent: &mut ChildSpawnerCommands, label: &str, value_marker: 
 // Input
 // ---------------------------------------------------------------------------
 
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+#[allow(clippy::type_complexity)]
 pub(crate) fn handle_input(
     mut panel: ResMut<Panel>,
     pause: Res<PauseMenuState>,
@@ -733,7 +733,7 @@ fn step_preview(panel: &mut Panel, vis: &[usize], next_pos: usize) {
 // Sync / Display
 // ---------------------------------------------------------------------------
 
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+#[allow(clippy::type_complexity)]
 pub(crate) fn sync_stage(
     mut panel: ResMut<Panel>,
     pause: Res<PauseMenuState>,
@@ -1051,7 +1051,7 @@ pub(crate) fn sync_details_facts(
     }
 }
 
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+#[allow(clippy::type_complexity)]
 pub(crate) fn sync_details_actions(
     panel: Res<Panel>,
     pause: Res<PauseMenuState>,

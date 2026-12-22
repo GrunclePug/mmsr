@@ -318,7 +318,6 @@ type AddedAnimationPanels<'w, 's> =
 
 /// Sizes the scale slider's fill and dims what "Disable animations"
 /// overrides.
-#[allow(clippy::too_many_arguments)]
 pub fn update_animation_panels(
     settings: Res<AnimationSettings>,
     pause_menu: Option<Res<PauseMenuState>>,

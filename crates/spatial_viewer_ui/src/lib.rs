@@ -804,7 +804,6 @@ impl UiInputCapture {
 /// Short-circuits the full `&Interaction` scan on steady-state frames where no
 /// `Interaction` component changed or was removed, while always clearing
 /// per-frame world/menu overlay flags cleanly without spurious change marking.
-#[allow(clippy::too_many_arguments)]
 pub fn update_ui_input_capture(
     mut capture: ResMut<UiInputCapture>,
     pause_menu: Res<PauseMenuState>,
@@ -3044,7 +3043,6 @@ pub enum BillboardStat {
 type AddedBillboardTextQuery<'w, 's> =
     Query<'w, 's, (), Or<(Added<ViewerUiText>, Added<BillboardStat>)>>;
 
-#[allow(clippy::too_many_arguments)]
 pub fn update_billboard_text(
     billboard_facing: Res<BillboardFacingSettings>,
     billboard_controls: Res<BillboardControls>,
@@ -3278,7 +3276,6 @@ pub fn update_resolution_text(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn update_audio_text(
     audio_settings: Res<AudioSettings>,
     playback_settings: Res<PlaybackSettings>,
@@ -3347,7 +3344,6 @@ pub fn update_audio_text(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn update_start_text(
     start_menu: Res<StartMenuState>,
     form: Res<SourcesForm>,
@@ -3575,7 +3571,6 @@ pub fn update_performance_panels(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn update_pause_panels(
     pause_menu: Res<PauseMenuState>,
     in_world: Option<Res<DiscoverInWorld>>,
@@ -3682,7 +3677,6 @@ pub fn update_pause_panels(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn update_start_panels(
     pause_menu: Res<PauseMenuState>,
     start_menu: Res<StartMenuState>,
@@ -3767,7 +3761,6 @@ type AddedBillboardButtonsQuery<'w, 's> = Query<
     )>,
 >;
 
-#[allow(clippy::too_many_arguments)]
 pub fn update_billboard_button_colors(
     billboard_facing: Res<BillboardFacingSettings>,
     billboard_controls: Res<BillboardControls>,
@@ -3810,7 +3803,6 @@ pub fn update_billboard_button_colors(
 type AddedDebugButtonsQuery<'w, 's> =
     Query<'w, 's, (), Or<(Added<ViewerUiButton>, Added<ViewerUiText>)>>;
 
-#[allow(clippy::too_many_arguments)]
 pub fn update_debug_button_colors(
     debug_settings: Res<DebugSettings>,
     benchmark: Res<BenchmarkControls>,
@@ -3865,7 +3857,6 @@ pub fn update_performance_button_colors(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn update_pause_button_colors(
     pause_menu: Res<PauseMenuState>,
     playback_settings: Res<PlaybackSettings>,
@@ -3945,7 +3936,6 @@ pub fn update_resolution_button_colors(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn update_start_button_colors(
     start_menu: Res<StartMenuState>,
     form: Res<SourcesForm>,

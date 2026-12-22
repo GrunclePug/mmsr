@@ -2982,7 +2982,6 @@ impl Daemon {
 
     /// Acquires a persistent background GPU lease (on resource-scheduler hosts) or legacy
     /// viewer GPU borrow and verifies the daemon can run GPU inference for `wait=false` indexing.
-    #[allow(clippy::too_many_arguments)]
     pub fn prepare_background_gpu(
         &self,
         wire: &mut Wire<'_, '_>,

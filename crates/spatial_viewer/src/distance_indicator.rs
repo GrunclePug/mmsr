@@ -182,7 +182,6 @@ struct RebuildState {
     pending: bool,
 }
 
-#[allow(clippy::too_many_arguments)]
 fn sync_distance_indicator(
     mut commands: Commands,
     debug: Res<DebugSettings>,
@@ -272,7 +271,6 @@ struct StarState {
     active: Vec<usize>,
 }
 
-#[allow(clippy::too_many_arguments)]
 fn sync_distance_stars(
     mut commands: Commands,
     assets: Res<DistanceIndicatorAssets>,

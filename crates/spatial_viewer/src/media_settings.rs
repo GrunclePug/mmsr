@@ -829,7 +829,6 @@ fn write_replacing(file: &Path, contents: &str) -> std::io::Result<()> {
 
 /// Saves the settings shortly after they change, including the app-wide
 /// ones the pause menu edits.
-#[allow(clippy::too_many_arguments)]
 pub fn save_media_settings(
     scenery: Res<ScenerySettings>,
     graphics: Res<GraphicsSettings>,
@@ -873,7 +872,6 @@ pub fn save_media_settings(
 
 /// Writes whatever is unsaved before the app closes. Runs after whatever
 /// records last-moment state (see `remember_positions_on_exit`).
-#[allow(clippy::too_many_arguments)]
 pub fn save_media_settings_on_exit(
     scenery: Res<ScenerySettings>,
     graphics: Res<GraphicsSettings>,

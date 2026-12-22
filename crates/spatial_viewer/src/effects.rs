@@ -563,7 +563,6 @@ impl EffectEngine {
     /// Drops requests with empty `session_id` or `request_id`. Fails closed by
     /// queuing an immediate `SourceApprovalDecision::Deny` (and returning `None`
     /// with no modal) if `canonical_path` fails strict validation.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn queue_source_approval(
         &mut self,
         session_id: String,

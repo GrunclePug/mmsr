@@ -312,7 +312,6 @@ type InkShapeQuery<'w, 's> = Query<
 type ChangedCapIconsQuery<'w, 's> =
     Query<'w, 's, (), (With<CapIcon>, Or<(Added<CapIcon>, Changed<ChildOf>)>)>;
 
-#[allow(clippy::too_many_arguments)]
 fn style_ink(
     theme: Res<HudTheme>,
     fonts: Res<HudFonts>,
@@ -439,7 +438,7 @@ fn ease_out_cubic(t: f32) -> f32 {
     1.0 - inv * inv * inv
 }
 
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+#[allow(clippy::type_complexity)]
 fn animate_expand_arrows(
     time: Option<Res<Time>>,
     theme: Option<Res<HudTheme>>,
@@ -588,7 +587,6 @@ pub(crate) fn spawn_cruise_readout(parent: &mut ChildSpawnerCommands) {
 
 const FPS_READOUT_INTERVAL_SECS: f64 = 0.2;
 
-#[allow(clippy::too_many_arguments)]
 fn sync_readout(
     navigation: Res<NavigationSettings>,
     performance: Res<PerformanceMetrics>,
@@ -664,7 +662,6 @@ const MIN_CATALOG_BODY: f32 = 150.0;
 /// The dock's drawers rise under the Catalog panel, which shortens to stay
 /// above them. In a window too low for that, what was opened last stays: the
 /// Catalog panel closes, or the drawers it has too little room above.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn share_height_with_drawers(
     windows: Query<&Window, With<PrimaryWindow>>,
     pills: Query<(&ViewerUiPanel, &ComputedNode, &UiGlobalTransform)>,

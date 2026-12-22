@@ -68,7 +68,6 @@ pub(super) fn live_window_menu_systems(
 
 /// The delete key deletes the selected windows, outside a menu and a press.
 /// (It deletes the selected folders too; see `crate::folders`.)
-#[allow(clippy::too_many_arguments)]
 fn delete_selected_windows(
     mut commands: Commands,
     input: ControlInput,
@@ -98,7 +97,6 @@ fn delete_selected_windows(
     selection.deselect_placeables(deleted);
 }
 
-#[allow(clippy::too_many_arguments)]
 fn apply_live_window_menu_commands(
     mut commands: Commands,
     assets: Res<LiveWindowAssets>,

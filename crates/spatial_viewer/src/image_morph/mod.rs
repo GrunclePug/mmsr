@@ -407,7 +407,6 @@ impl Surroundings<'_, '_> {
 }
 
 /// Starts and ends morphs, and moves what is loaded along with them.
-#[allow(clippy::too_many_arguments)]
 fn drive_morph(
     time: Res<Time<Real>>,
     mut morph: ResMut<ImageMorph>,

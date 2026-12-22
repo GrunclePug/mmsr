@@ -2777,7 +2777,6 @@ pub fn encode_mid_and_optional_base_tile_from_dynamic_cancellable(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn encode_mid_and_optional_base_from_rgba_slice(
     rgba: &[u8],
     w: u32,

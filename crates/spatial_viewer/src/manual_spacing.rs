@@ -2759,7 +2759,6 @@ fn axis_screen_mapping(
 /// whose quad died with an evicted billboard so a later reload gets its
 /// highlight back. A highlight follows changes to the picture or placeable
 /// bounds.
-#[allow(clippy::too_many_arguments)]
 pub fn sync_selection_highlights(
     mut commands: Commands,
     selection: Res<SelectionState>,
@@ -2837,7 +2836,6 @@ pub fn sync_selection_highlights(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn sync_placeable_highlights(
     commands: &mut Commands,
     selection: &SelectionState,

@@ -665,7 +665,6 @@ fn extract_hero_surface_readiness(
         .extend(bridge.pending_checks.iter().map(|(&k, &v)| (k, v)));
 }
 
-#[allow(clippy::too_many_arguments)]
 fn check_hero_surface_readiness(
     extracted: Res<ExtractedHeroReadiness>,
     mut render_state: ResMut<RenderHeroReadinessState>,
@@ -2624,7 +2623,6 @@ struct LoadCandidate {
 }
 
 /// Sizes the shared decode budget before the scheduler draws from it.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn update_decode_budget(
     time: Res<Time>,
     state: Res<ImageLoadingState>,
@@ -2777,7 +2775,6 @@ pub(crate) struct AtlasBudgetContext<'w, 's> {
 /// Enforces the single-slider VRAM budget across the unified Base + Mid atlas
 /// BEFORE `schedule_tiered_billboard_loads` computes Hero's remaining budget
 /// and BEFORE `apply_point_cloud_edits` bakes urgent `PointCloud` reveals.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn enforce_billboard_atlas_budget(
     state: Res<ImageLoadingState>,
     controls: Res<BillboardControls>,
@@ -2925,7 +2922,6 @@ fn classifier_eviction_order(
     valued.into_iter().map(|(_, id)| id).collect()
 }
 
-#[allow(clippy::too_many_arguments)]
 fn replacement_victims_by_classifier(
     state: &ImageLoadingState,
     candidate: &BillboardPoint,
@@ -3945,7 +3941,6 @@ impl LoadingStatsCache {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn publish_image_loading_stats(
     state: Res<ImageLoadingState>,
     base_atlas: Option<Res<BaseBillboardAtlas>>,
@@ -4684,7 +4679,6 @@ pub struct CommitHeroContext<'w> {
 /// [`HeroSurfaceReadinessBridge`] and atomically spawns Hero entities (or swaps
 /// existing Hero surfaces in-place) while hiding Base/PointCloud on the exact
 /// same frame.
-#[allow(clippy::too_many_arguments)]
 pub fn commit_ready_hero_billboards(
     mut commands: Commands,
     mut state: ResMut<ImageLoadingState>,
@@ -5018,7 +5012,6 @@ fn upload_fits_frame_budget(
         || uploaded_bytes.saturating_add(next_bytes) <= BILLBOARD_GPU_UPLOAD_BYTES_PER_FRAME
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn spawn_visible_coordinate_labels(
     mut commands: Commands,
     controls: Res<BillboardControls>,
@@ -5088,7 +5081,6 @@ fn labelled_at_scale(scale: f32) -> bool {
     scale >= 1.0
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn face_billboards_to_camera(
     settings: Res<BillboardFacingSettings>,
     navigation: Res<NavigationSettings>,
@@ -5232,7 +5224,6 @@ fn coordinate_label_lines(
 /// the billboard's camera-facing rotation for free instead of needing its
 /// own per-frame orientation system. Spawns nothing if `lines` is empty (no
 /// dimension is assigned to any axis).
-#[allow(clippy::too_many_arguments)]
 fn spawn_coordinate_label(
     commands: &mut Commands,
     meshes: &mut Assets<Mesh>,
@@ -5328,7 +5319,6 @@ pub fn update_billboard_coordinate_label_visibility(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn evict_over_cache_limit(
     commands: &mut Commands,
     state: &mut ImageLoadingState,
@@ -5486,7 +5476,6 @@ fn cancel_over_budget_pending_ready(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn evict_loaded_billboard(
     commands: &mut Commands,
     state: &mut ImageLoadingState,
@@ -5661,7 +5650,6 @@ fn start_image_load_with_base(
     );
 }
 
-#[allow(clippy::too_many_arguments)]
 fn start_image_load_with_base_and_mid(
     state: &mut ImageLoadingState,
     point: BillboardPoint,
@@ -5776,7 +5764,6 @@ fn start_image_load_with_base_and_mid(
     });
 }
 
-#[allow(clippy::too_many_arguments)]
 fn decode_and_encode_billboard(
     point: &BillboardPoint,
     texture_limit: u32,

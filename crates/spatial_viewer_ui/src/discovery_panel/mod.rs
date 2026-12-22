@@ -612,7 +612,7 @@ pub(crate) fn image_aspect(
     }
 }
 
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+#[allow(clippy::type_complexity)]
 fn handle_shell_input(
     mut panel: ResMut<Panel>,
     pause: Res<PauseMenuState>,

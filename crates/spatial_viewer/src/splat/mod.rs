@@ -858,7 +858,6 @@ fn needs_upscaled_texture(
 /// Creates, resizes, or frees the storage textures the resolve pass writes
 /// into. Kept absent while Gaussian splats are disabled so default billboard
 /// sessions allocate zero splat textures.
-#[allow(clippy::too_many_arguments)]
 fn manage_splat_textures(
     mut commands: Commands,
     mut images: ResMut<Assets<Image>>,

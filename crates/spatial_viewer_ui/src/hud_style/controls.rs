@@ -645,7 +645,7 @@ fn is_effectively_visible(
 /// Modulates lit [`StatusLamp`] materials and glows that carry a
 /// [`LampAnimation`] component, using `theme.motion.live_pulse` and
 /// `theme.motion.pending_blink`. Zero-duration motion tokens stay static.
-#[allow(clippy::type_complexity, clippy::too_many_arguments)]
+#[allow(clippy::type_complexity)]
 pub fn animate_status_lamps(
     time: Option<Res<Time<Real>>>,
     theme: Res<HudTheme>,
@@ -700,7 +700,7 @@ pub fn animate_status_lamps(
 }
 
 /// Give key labels their enclosing key's ink and the theme's control font.
-#[allow(clippy::type_complexity, clippy::too_many_arguments)]
+#[allow(clippy::type_complexity)]
 pub fn style_key_labels(
     theme: Res<HudTheme>,
     fonts: Res<HudFonts>,

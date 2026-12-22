@@ -920,7 +920,6 @@ pub(crate) fn sync_plugin_scene_3d(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn update_batched_mesh_entity(
     commands: &mut Commands,
     meshes: &mut Assets<Mesh>,
@@ -1029,7 +1028,6 @@ pub(crate) fn orient_plugin_3d_billboards(
 
 /// PreUpdate 3D hit-test: claims [`UiInputCapture::pointer_over_plugin_surface`]
 /// when an interactive plugin 3D primitive sits closer than any catalog billboard.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn track_plugin_3d_pointer(
     pause_menu: Option<Res<PauseMenuState>>,
     hud: Option<Res<HudVisibility>>,
@@ -1110,7 +1108,6 @@ pub(crate) fn track_plugin_3d_pointer(
 /// Converts routed [`ControlInput`] (`Action::Select`) and [`WorldRightClick`]
 /// interactions on 3D plugin primitives into [`PluginEvent`]s without reading raw
 /// device inputs.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn handle_plugin_3d_interactions(
     input: ControlInput,
     mut right_clicks: MessageReader<WorldRightClick>,
@@ -1720,7 +1717,6 @@ fn measure_text_width(font: &LabelFont, scale: PxScale, text: &str) -> f32 {
     width
 }
 
-#[allow(clippy::too_many_arguments)]
 fn draw_glyph_run(
     pixels: &mut [u8],
     width: u32,

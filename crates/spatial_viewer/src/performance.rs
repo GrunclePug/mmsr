@@ -1332,7 +1332,6 @@ fn action_event(action: &ScheduledAction, elapsed: f64, phase: &str, details: Va
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn collect_telemetry(
     mut harness: ResMut<PerformanceHarness>,
     mut probe: ResMut<FrameStageProbe>,

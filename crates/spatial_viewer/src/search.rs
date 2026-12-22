@@ -176,7 +176,6 @@ fn find_matches(
 }
 
 /// Keeps the search pill's counts current and carries out its buttons.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_search(
     real_time: Res<Time<Real>>,
     mut controls: ResMut<SearchControls>,
@@ -338,7 +337,6 @@ fn open_folders(
 /// Flies to and selects `image_id`, returning `true` once focused or when
 /// focusing cannot proceed, and `false` only while waiting for an enclosing
 /// folder to finish opening.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn focus_match(
     image_id: usize,
     scene: &ExplorerScene,

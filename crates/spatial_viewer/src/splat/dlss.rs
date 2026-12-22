@@ -1212,7 +1212,6 @@ impl DlssRenderState {
 /// `prepare_view_upscaling_textures`, `prepare_view_jitter`, and
 /// `prepare_view_targets`) runs.
 #[cfg(feature = "dlss")]
-#[allow(clippy::too_many_arguments)]
 pub fn prepare_dlss_state(
     capability: Option<Res<DlssCapability>>,
     dlss_config: Option<Res<DlssConfig>>,

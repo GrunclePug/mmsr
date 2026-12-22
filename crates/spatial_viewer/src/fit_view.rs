@@ -127,7 +127,6 @@ pub(crate) fn manual_camera_input(input: &ControlInput) -> bool {
 /// Starts a flight that fits the selection to the view when the fit key is
 /// pressed, or everything the scene shows when nothing is selected or the
 /// fit-all key is.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn fit_selection_to_view(
     input: ControlInput,
     pause_menu: Res<PauseMenuState>,

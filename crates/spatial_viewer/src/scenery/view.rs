@@ -70,7 +70,6 @@ fn viewpoint(
     Transform::from_translation(eye).looking_at(aim, Vec3::Y)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn frame(
     mut requests: MessageReader<SceneryRequest>,
     settings: Res<ScenerySettings>,

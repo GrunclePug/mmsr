@@ -1429,7 +1429,6 @@ pub(crate) fn spawn_menu_combobox(parent: &mut ChildSpawnerCommands) {
 /// While the menus' combobox is open, typing filters it, the wheel
 /// scrolls it, and a click anywhere but on it closes it: on the scrim, or
 /// on anything drawn above the scrim but beside the popup.
-#[allow(clippy::too_many_arguments)]
 pub fn handle_menu_combobox_input(
     mut combo: ResMut<MenuCombobox>,
     mut text_input: TextShortcutInput,
@@ -1581,7 +1580,6 @@ pub struct PopupReveal {
 /// widest option, and fills in its rows; closes it when that key's screen
 /// or the key itself is gone. A list just opened is laid out once, hidden,
 /// so it first shows at its real size and place.
-#[allow(clippy::too_many_arguments)]
 pub fn update_menu_combobox(
     mut combo: ResMut<MenuCombobox>,
     pause_menu: Option<Res<PauseMenuState>>,

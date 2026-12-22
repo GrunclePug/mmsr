@@ -975,7 +975,6 @@ impl TextShortcutInput<'_, '_> {
 /// Dispatches one [`KeyboardInput`] event against `buffer` using `bindings`
 /// for every text-editing shortcut, then falling back to printable character
 /// insertion when no shortcut or command modifier applies.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn dispatch_text_key_event(
     buffer: &mut TextEditBuffer,
     event: &KeyboardInput,

@@ -752,7 +752,7 @@ struct DiscoverSurfaceSyncTargets<'w, 's> {
 /// offscreen UI tree, keeps the perspective-projected offscreen render target
 /// matched to the main 3D scene pass size, and activates the camera only while
 /// Discover is open in the world.
-#[allow(clippy::type_complexity, clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn sync_discover_ui_surface(
     mut commands: Commands,
     pause: Res<PauseMenuState>,
@@ -955,7 +955,6 @@ fn clip_polygon_4d(poly: &[(Vec4, Vec2)], signed_dist: impl Fn(Vec4) -> f32) -> 
 /// screen-resolution buffer, there is no flat-sheet `s_fit` constraint: even at
 /// a steep grazing angle where the far edge of the panel remains in view, the
 /// near edge's true pixel density drives crisp glyphs and SDF borders.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_discover_glyph_scale(
     logical_size: UVec2,
     current_scale: f32,
@@ -1057,7 +1056,7 @@ pub(crate) fn compute_discover_glyph_scale(
 /// and logical layout to `DiscoverUiRoot`, while `DiscoverSurfacePerspective`
 /// carries this frame's exact `surface_world` and `virtual_size` to the render
 /// world for true 3D perspective projection.
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+#[allow(clippy::type_complexity)]
 fn sync_discover_perspective_surface(
     pause: Res<PauseMenuState>,
     mut in_world: ResMut<DiscoverInWorld>,
@@ -1326,7 +1325,7 @@ fn near_plane(perspective: Option<&PerspectiveProjection>) -> f32 {
 /// Keeps the gallery in the world while Discover is open, and places it in
 /// front of the camera each time Discover is asked for. In between it stays
 /// where the user leaves it.
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+#[allow(clippy::type_complexity)]
 fn sync_gallery_billboard(
     mut commands: Commands,
     pause: Res<PauseMenuState>,
@@ -2086,7 +2085,7 @@ struct DiscoverPointerScene<'w, 's> {
 /// Maps the camera cursor ray onto the gallery UI surface, its drag handle bar,
 /// or a world card's return-to-Discover arrow, feeding the offscreen Discover UI
 /// its pointer cursor and queueing Minimize when the return arrow is clicked.
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+#[allow(clippy::type_complexity)]
 fn route_discover_pointer(
     pause: Res<PauseMenuState>,
     in_world: Res<DiscoverInWorld>,
@@ -2342,7 +2341,6 @@ fn route_discover_pointer(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn spawn_card(
     commands: &mut Commands,
     materials: &mut Assets<StandardMaterial>,

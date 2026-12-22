@@ -299,7 +299,6 @@ pub fn is_safe_http_url(url: &str) -> bool {
         .is_some_and(|parsed| matches!(parsed.scheme(), "http" | "https"))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn sync_scene_selection_and_catalog(
     mut panel: ResMut<Panel>,
     selection: Option<Res<SelectionState>>,
@@ -390,7 +389,6 @@ fn maybe_refresh_review_on_growth(panel: &mut Panel, task: &mut DiscoveryClientT
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn drive_actions(
     mut panel: ResMut<Panel>,
     pause: Res<PauseMenuState>,
@@ -541,7 +539,6 @@ fn drive_actions(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn dispatch_api_action(
     action: DiscoveryUiAction,
     panel: &mut Panel,
@@ -993,7 +990,6 @@ fn dispatch_api_action(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn handle_reply(
     reply: ClientReply,
     panel: &mut Panel,
@@ -1526,7 +1522,6 @@ fn handle_reply(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn spawn_target_open(
     tx: &Sender<ClientReply>,
     client: SpatialApiClient,
@@ -1576,7 +1571,6 @@ fn spawn_target_fit_cancel(client: SpatialApiClient, session_id: String, target_
     });
 }
 
-#[allow(clippy::too_many_arguments)]
 fn spawn_save_pools(
     tx: &Sender<ClientReply>,
     client: SpatialApiClient,
@@ -1601,7 +1595,6 @@ fn spawn_save_pools(
     });
 }
 
-#[allow(clippy::too_many_arguments)]
 fn spawn_target_update_axes(
     tx: &Sender<ClientReply>,
     client: SpatialApiClient,

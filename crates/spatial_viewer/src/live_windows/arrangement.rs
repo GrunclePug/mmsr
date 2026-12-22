@@ -170,7 +170,6 @@ type ScreenPoses<'w, 's> = Query<
 /// record does not have, starts again the ones it has that are not in the
 /// world, and anchors each where the record says. A window that cannot be
 /// started again is left out, and the user told why.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn restore_window_arrangement(
     mut commands: Commands,
     mut arrangement: ResMut<WindowArrangement>,

@@ -359,7 +359,6 @@ type RowQuery<'w, 's, C> =
 type ButtonQuery<'w, 's, C> =
     Query<'w, 's, (&'static Interaction, &'static ContextMenuButton<C>), Changed<Interaction>>;
 
-#[allow(clippy::too_many_arguments)]
 fn handle_context_menu_input<C: Clone + PartialEq + Send + Sync + 'static>(
     mut menu: ResMut<ContextMenu<C>>,
     input: ControlInput,

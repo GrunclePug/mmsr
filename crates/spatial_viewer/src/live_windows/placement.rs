@@ -158,7 +158,6 @@ impl ViewPose<'_, '_> {
 
 /// Lists the windows when the picker asks, handles viewer-session launches,
 /// and places picked or newly launched windows.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn list_and_place_picked_windows(
     mut commands: Commands,
     mut picker: ResMut<WindowPicker>,
@@ -471,7 +470,6 @@ pub(super) fn undock(window: Entity, screens: &mut Query<&mut LiveScreen>) {
 /// Follows what the selection does to windows: one that starts moving
 /// leaves its screen, and one a drag drops with the pointer over a screen's
 /// panel docks there, in the slot under the pointer.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn follow_placeable_moves(
     mut commands: Commands,
     mut moves: MessageReader<PlaceableMoved>,

@@ -302,7 +302,6 @@ fn normalized_or_forward(vector: Vec3) -> Vec3 {
 /// Shares the benchmark's settle logic deliberately: "the loader has gone
 /// quiet" is the same condition in both cases, and a screenshot taken before
 /// it would show a half-filled scene.
-#[allow(clippy::too_many_arguments)]
 pub fn drive_headless_screenshot(
     mut commands: Commands,
     mut headless: ResMut<HeadlessScreenshot>,
@@ -706,7 +705,6 @@ impl LatencyTracker {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn sample(
         &mut self,
         elapsed_ms: f64,

@@ -851,7 +851,6 @@ impl PointCloud {
 
     /// Despawns all chunk entities and releases their meshes, then prepares a
     /// fresh static chunk set and GPU point buffer for `points`.
-    #[allow(clippy::too_many_arguments)]
     pub fn rebuild(
         &mut self,
         commands: &mut Commands,
@@ -876,7 +875,6 @@ impl PointCloud {
     /// Chunk entities are spawned with empty meshes and conservative `Aabb`s
     /// and queued for one-time initial baking, while all per-point state is
     /// uploaded to the persistent GPU storage buffer via `bridge`.
-    #[allow(clippy::too_many_arguments)]
     pub fn rebuild_from_layout(
         &mut self,
         commands: &mut Commands,

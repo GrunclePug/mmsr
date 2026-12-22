@@ -2319,7 +2319,6 @@ type AddedControlTextQuery<'w, 's> = Query<
 >;
 
 /// Fills in the panel's text and keeps its inks in step with the theme.
-#[allow(clippy::too_many_arguments)]
 pub fn update_control_text(
     state: Res<ControlPanelState>,
     theme: Option<Res<HudTheme>>,
@@ -2611,7 +2610,6 @@ impl PanelFit<'_, '_> {
 
 /// Shows, hides and sizes the panel's parts, and brings displays and
 /// segmented tracks in step with the panel state.
-#[allow(clippy::too_many_arguments)]
 pub fn update_control_panels(
     state: Res<ControlPanelState>,
     theme: Option<Res<HudTheme>>,

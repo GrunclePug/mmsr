@@ -739,7 +739,6 @@ fn render_time_label(font: &LabelFont, text: &str) -> crate::axis_gizmo::Rendere
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn spawn_video_strip(
     commands: &mut Commands,
     strip_assets: &VideoStripAssets,

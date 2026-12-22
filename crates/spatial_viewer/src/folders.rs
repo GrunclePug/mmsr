@@ -1823,7 +1823,6 @@ pub(crate) fn apply_folder_rename(
 
 /// Carries out what the right-click menus asked of folders, and the delete
 /// key on the selected folders.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_folder_commands(
     mut folder_commands: MessageReader<FolderCommand>,
     input: ControlInput,
@@ -2163,7 +2162,6 @@ impl BillboardHover {
 /// Moves and sizes billboards toward their layout and hover growth: each
 /// springs while its animation plays ([`Animation::Rearranging`] and
 /// [`Animation::HoverGrowth`]) and is simply there while it does not.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn animate_billboards(
     mut commands: Commands,
     real_time: Res<Time<Real>>,
@@ -2796,7 +2794,6 @@ pub(crate) fn sync_folder_shells(
 /// hover growth while [`Animation::HoverGrowth`] plays. Without backgrounds
 /// a shell shows only while it is accented (selected, or a drop target);
 /// it springs all the same, so it shows in place when it is.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn animate_folder_shells(
     real_time: Res<Time<Real>>,
     animations: Res<AnimationSettings>,

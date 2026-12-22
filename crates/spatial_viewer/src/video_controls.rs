@@ -1227,7 +1227,6 @@ pub(crate) fn remember_positions_on_exit(
 /// pointed at a new texture, along with the first frame written into it,
 /// only when the billboard's surface does not draw one of the frame's size;
 /// later frames overwrite it in place.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_video_playback_frame(
     mut commands: Commands,
     controls: Res<VideoControlsState>,

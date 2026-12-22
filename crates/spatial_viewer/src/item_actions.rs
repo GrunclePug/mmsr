@@ -756,7 +756,6 @@ impl ItemActions {
     }
 
     /// Starts `action` on `point_keys`.
-    #[allow(clippy::too_many_arguments)]
     fn execute(
         &mut self,
         client: &SpatialApiClient,
@@ -1003,7 +1002,6 @@ impl ItemActionParams<'_> {
 /// Fetches the catalog, collects what the host answers, runs effects and
 /// puts questions to the user. Runs after the menu's commands, so a command
 /// picked this frame is acted on this frame.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn drive_item_actions(
     mut actions: ResMut<ItemActions>,
     mut session: Option<ResMut<SessionStreamTask>>,

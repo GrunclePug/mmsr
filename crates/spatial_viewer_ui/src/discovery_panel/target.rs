@@ -2652,7 +2652,7 @@ pub(crate) fn build_sampler_combo_choices(target: &super::state::TargetUiState) 
 // Sync / Display systems
 // ---------------------------------------------------------------------------
 
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+#[allow(clippy::type_complexity)]
 pub(crate) fn sync_root_and_viewport(
     mut panel: ResMut<Panel>,
     pause: Res<PauseMenuState>,
@@ -3050,7 +3050,6 @@ pub(crate) fn sync_bottom_and_phase(
 }
 
 #[allow(clippy::type_complexity)]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn sync_samplers(
     panel: Res<Panel>,
     pause: Res<PauseMenuState>,
@@ -3386,7 +3385,7 @@ pub(crate) fn sync_force_and_mix_head(
     }
 }
 
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+#[allow(clippy::type_complexity)]
 pub(crate) fn sync_mix_a(
     mut commands: Commands,
     mut panel: ResMut<Panel>,
@@ -3771,7 +3770,7 @@ pub(crate) fn sync_footer(
 
 /// Computes overlay geometry into `TargetViewportOverlayLayout` and places
 /// clickable pole labels & locked-direction numbered badges (§6.2).
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+#[allow(clippy::type_complexity)]
 pub(crate) fn sync_overlay_poles_and_badges(
     panel: Res<Panel>,
     pause: Res<PauseMenuState>,

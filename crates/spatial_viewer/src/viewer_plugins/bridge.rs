@@ -365,7 +365,6 @@ impl ViewerPluginsRuntime {
 
     /// Builds a privacy-scoped `SceneSnapshot` whenever scene state changed or
     /// the camera throttle window elapsed.
-    #[allow(clippy::too_many_arguments)]
     fn maybe_build_scene_snapshot(
         &mut self,
         scene: &ExplorerScene,
@@ -918,7 +917,6 @@ pub(crate) struct SandboxDispatchScene<'w, 's> {
 
 /// Feeds scene snapshots, Surface A UI events, 3D primitive events, focused
 /// keyboard navigation actions, and backend replies into [`SandboxWorker`].
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn dispatch_sandbox_frame(
     mut runtime: ResMut<ViewerPluginsRuntime>,
     time: Res<Time>,

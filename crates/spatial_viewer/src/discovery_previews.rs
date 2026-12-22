@@ -2204,7 +2204,6 @@ fn commit_ready_original(
         .insert(staged.digest, OriginalLoadStatus::Ready);
 }
 
-#[allow(clippy::too_many_arguments)]
 fn poll_preview_loader(
     mut loader: ResMut<DiscoveryPreviewLoader>,
     mut bank: ResMut<PreviewTextureBank>,
@@ -2569,7 +2568,6 @@ fn digests_on_display(panel: &Panel, review_slots: &Query<&ReviewTileSlot>) -> H
 /// Frees the textures nobody needs: all of them [`CLOSED_RETENTION`] after
 /// Discover closes, or at once while the GPU is yielded. Popped-out cards keep
 /// theirs, and so does what an open Discover shows.
-#[allow(clippy::too_many_arguments)]
 fn release_unwanted_previews(
     mut loader: ResMut<DiscoveryPreviewLoader>,
     mut bank: ResMut<PreviewTextureBank>,

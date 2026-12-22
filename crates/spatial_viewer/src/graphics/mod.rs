@@ -240,7 +240,6 @@ fn raster_reason(
     None
 }
 
-#[allow(clippy::too_many_arguments)]
 fn configure_lighting(
     settings: Res<GraphicsSettings>,
     scene: Option<Res<ScenerySettings>>,

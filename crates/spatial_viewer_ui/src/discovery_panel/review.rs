@@ -1663,7 +1663,7 @@ fn start_commit(panel: &mut Panel, save_selected: bool, _now_secs: f64) {
 // Sync / Virtualization / Display
 // ---------------------------------------------------------------------------
 
-#[allow(clippy::type_complexity, clippy::too_many_arguments)]
+#[allow(clippy::type_complexity)]
 pub(crate) fn sync_toolbar(
     panel: Res<Panel>,
     theme: Res<HudTheme>,
@@ -1773,7 +1773,7 @@ pub(crate) fn sync_toolbar(
     }
 }
 
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+#[allow(clippy::type_complexity)]
 pub(crate) fn sync_grid_layout(
     mut commands: Commands,
     mut panel: ResMut<Panel>,
@@ -2015,7 +2015,7 @@ pub(crate) fn sync_empty_view(
     }
 }
 
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+#[allow(clippy::type_complexity)]
 pub(crate) fn sync_tiles_a(
     mut panel: ResMut<Panel>,
     pause: Res<PauseMenuState>,
@@ -2623,7 +2623,7 @@ fn footer_shedding(
     (picker_w, show_sel_keys, show_save_to, cta_w, discard_label)
 }
 
-#[allow(clippy::type_complexity, clippy::too_many_arguments)]
+#[allow(clippy::type_complexity)]
 pub(crate) fn sync_footer_dest(
     panel: Res<Panel>,
     pause: Res<PauseMenuState>,

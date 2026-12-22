@@ -381,7 +381,6 @@ pub fn receive_splat_loads(
 /// being shown; the billboard path hides one as its texture lands and restores
 /// it on eviction, and the splat path has to do the same or every image renders
 /// with a cube sitting in front of it.
-#[allow(clippy::too_many_arguments)]
 fn admit_or_evict(
     residency: &mut SplatResidency,
     queue: &mut SplatLoadQueue,

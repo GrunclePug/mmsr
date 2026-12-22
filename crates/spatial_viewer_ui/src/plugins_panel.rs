@@ -2669,7 +2669,6 @@ pub fn tick_plugins_panel(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn update_plugins_text(
     panel: Res<PluginsPanel>,
     text_entry: Res<TextEntry>,

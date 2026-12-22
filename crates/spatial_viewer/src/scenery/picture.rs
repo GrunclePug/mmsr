@@ -106,7 +106,6 @@ fn read(path: Option<PathBuf>, dialog: bool, limit: u32) -> Outcome {
     Ok(Some((path, image)))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn load(
     mut requests: MessageReader<SceneryRequest>,
     mut settings: ResMut<ScenerySettings>,

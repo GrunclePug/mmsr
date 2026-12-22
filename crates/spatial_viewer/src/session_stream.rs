@@ -955,7 +955,6 @@ impl SessionStreamTask {
         true
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn accept_activity(
         &mut self,
         id: &str,
@@ -2267,7 +2266,6 @@ fn source_approval_menu_model(
 /// auto-approving, and failing closed with `Deny` if the modal UI is
 /// unavailable) and submits user decisions to `POST /sources/approval` on a
 /// background thread.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn drive_source_approvals(
     session: Option<ResMut<SessionStreamTask>>,
     scene: Res<ExplorerScene>,
@@ -2492,7 +2490,6 @@ fn finite_vec3(v: Vec3, fallback: Vec3) -> Vec3 {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn viewport_request(
     report: ReportedState,
     scene: &ExplorerScene,
@@ -2597,7 +2594,6 @@ pub(crate) fn pace_yielded_frames(
     *last_frame = Some(Instant::now());
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn report_session_viewport(
     session: Option<ResMut<SessionStreamTask>>,
     time: Res<Time<Real>>,

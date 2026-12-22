@@ -1047,7 +1047,7 @@ pub(crate) fn spawn_footer(foot: &mut ChildSpawnerCommands) {
 // Input
 // ---------------------------------------------------------------------------
 
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+#[allow(clippy::type_complexity)]
 pub(crate) fn handle_input(
     mut panel: ResMut<Panel>,
     pause: Res<PauseMenuState>,

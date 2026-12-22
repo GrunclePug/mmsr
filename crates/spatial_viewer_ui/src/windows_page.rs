@@ -333,7 +333,6 @@ pub fn handle_window_picker_buttons(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn update_window_picker_text(
     picker: Res<WindowPicker>,
     text_entry: Res<TextEntry>,
@@ -416,7 +415,6 @@ pub fn update_window_picker_text(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn update_window_picker_panels(
     pause_menu: Res<PauseMenuState>,
     picker: Res<WindowPicker>,

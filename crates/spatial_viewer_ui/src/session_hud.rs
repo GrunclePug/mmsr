@@ -1052,7 +1052,6 @@ type PartTextQuery<'w, 's> = Query<
 /// Brings the pill, its bar and the popover in step with the state, and
 /// only when the queue's revision, the status, the popover or the menu
 /// changed. The bar slides only while the pill can be seen.
-#[allow(clippy::too_many_arguments)]
 pub fn update_session_hud(
     state: Res<SessionHudState>,
     time: Option<Res<Time<Real>>>,

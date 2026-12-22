@@ -499,7 +499,6 @@ impl BaseTileLoader {
     /// Marks indexed disk-cache hits directly in [`BillboardTierStore`] so
     /// decode workers jump straight to uncached items and Hero upgrades on
     /// frame 1.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn reset_for_points(
         &mut self,
         points: &[BillboardPoint],
@@ -883,7 +882,6 @@ pub(crate) struct BaseReceiveSceneContext<'w> {
 /// Drains completed Tier-0 tiles (both sequential disk hydration hits and
 /// background decodes) into [`BaseBillboardAtlas`] immediately with zero
 /// artificial coalescing delay, updating [`BillboardTierStore`] in lockstep.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn receive_base_tiles(
     mut loader: ResMut<BaseTileLoader>,
     mut atlas: ResMut<BaseBillboardAtlas>,

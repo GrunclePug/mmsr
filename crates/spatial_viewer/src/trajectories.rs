@@ -76,7 +76,6 @@ fn active_path(paths: &[TrajectoryPath]) -> Option<(usize, &TrajectoryPath)> {
         .filter(|(_, path)| !path.points.is_empty())
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn handle_trajectory_actions(
     session: Option<Res<SessionStreamTask>>,
     input: ControlInput,

@@ -1896,7 +1896,6 @@ impl BillboardTierStore {
     /// 2-tier compatibility wrapper delegating to [`Self::classify_frame_tiered`]
     /// with Tier-1 Mid disabled (`mid_active = false`).
     #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
     pub fn classify_frame(
         &mut self,
         view: &ClassifierView<'_>,
@@ -1926,7 +1925,6 @@ impl BillboardTierStore {
     /// Runs the two-pass zero-`sqrt` SIMD per-frame classification pass over
     /// flat SoA arrays and returns up to `worker_slots` ranked dispatch actions
     /// across `Base`, `Mid`, and `Hero` tiers.
-    #[allow(clippy::too_many_arguments)]
     pub fn classify_frame_tiered(
         &mut self,
         view: &ClassifierView<'_>,
@@ -2691,7 +2689,6 @@ fn eval_hover_s_sq(pv: &PreparedView, px: f32, py: f32, pz: f32, scale: f32) -> 
 /// Core branchless 8-wide zero-`sqrt`, zero-`powf` math kernel shared verbatim
 /// between portable SIMD and `#[target_feature(enable = "avx2,fma")]`.
 #[inline(always)]
-#[allow(clippy::too_many_arguments)]
 fn eval_chunk8_core<const MOVING: bool, const BOUNDS: u8, const FMA: bool>(
     pv: &PreparedView,
     px: &[f32; 8],
@@ -2834,7 +2831,6 @@ fn eval_chunk8_core<const MOVING: bool, const BOUNDS: u8, const FMA: bool>(
 }
 
 #[inline(always)]
-#[allow(clippy::too_many_arguments)]
 fn eval_range_core<const MOVING: bool, const BOUNDS: u8, const FMA: bool>(
     pv: &PreparedView,
     px: &[f32],
@@ -2869,7 +2865,6 @@ fn eval_range_core<const MOVING: bool, const BOUNDS: u8, const FMA: bool>(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-#[allow(clippy::too_many_arguments)]
 unsafe fn eval_range_avx2_fma<const MOVING: bool, const BOUNDS: u8>(
     pv: &PreparedView,
     px: &[f32],
@@ -2899,7 +2894,6 @@ unsafe fn eval_range_avx2_fma<const MOVING: bool, const BOUNDS: u8>(
 }
 
 #[inline]
-#[allow(clippy::too_many_arguments)]
 fn eval_range_portable_dispatch(
     pv: &PreparedView,
     px: &[f32],
@@ -2996,7 +2990,6 @@ fn eval_range_portable_dispatch(
 }
 
 #[inline]
-#[allow(clippy::too_many_arguments)]
 fn eval_range_dispatch(
     pv: &PreparedView,
     px: &[f32],
@@ -3117,7 +3110,6 @@ fn eval_range_dispatch(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-#[allow(clippy::too_many_arguments)]
 unsafe fn eval_chunk8_avx2_fma<const MOVING: bool, const BOUNDS: u8>(
     pv: &PreparedView,
     px: &[f32; 8],
@@ -3147,7 +3139,6 @@ unsafe fn eval_chunk8_avx2_fma<const MOVING: bool, const BOUNDS: u8>(
 }
 
 #[inline]
-#[allow(clippy::too_many_arguments)]
 fn eval_chunk8_portable_dispatch(
     pv: &PreparedView,
     px: &[f32; 8],
@@ -3244,7 +3235,6 @@ fn eval_chunk8_portable_dispatch(
 }
 
 #[inline]
-#[allow(clippy::too_many_arguments)]
 fn eval_chunk8_dispatch(
     pv: &PreparedView,
     px: &[f32; 8],
@@ -3753,7 +3743,6 @@ pub(crate) fn audit_state_consistency_full(
 /// chain so any drift between `BillboardTierStore` and its physical owners is
 /// caught immediately during interactive debug runs with zero release overhead.
 #[cfg(debug_assertions)]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn debug_audit_tier_store(
     mut frame: Local<u32>,
     store: Res<BillboardTierStore>,
