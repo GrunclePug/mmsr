@@ -524,7 +524,21 @@ impl LayoutHandler for Embeddings {
         _attachments: AttachmentMap,
     ) -> Result<LayoutProjectResult> {
         anyhow::ensure!(params.layout_id == "embeddings", "Unknown layout");
-        project(&self.runtime(), ctx, cancel, params)
+        let runtime = self.runtime();
+        let mut result = project(&runtime, ctx, cancel, params)?;
+        #[cfg(unix)]
+        let absence = runtime
+            .daemon
+            .absence()
+            .map(|absence| absence.explanation());
+        #[cfg(not(unix))]
+        let absence = Some(crate::enricher::UNIX_ONLY.to_owned());
+        if let Some(message) = absence {
+            result
+                .sections
+                .insert(0, crate::panel::absence_section(&message));
+        }
+        Ok(result)
     }
 
     fn unproject(

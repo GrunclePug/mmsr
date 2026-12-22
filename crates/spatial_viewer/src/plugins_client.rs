@@ -16,10 +16,10 @@ use bevy::{
 };
 use crossbeam_channel::{unbounded, Receiver, TryRecvError};
 use spatial_api::{
-    PluginInstallEvent, PluginInstallRequest, PluginPreviewOp, PluginPreviewRequest,
-    PluginPreviewResponse, PluginResolveRequest, PluginResolveResponse, PluginsListResponse,
-    SourceApprovalSubmit, SpatialApiClient, ViewerModuleDescriptor, ViewerModuleLoadError,
-    ViewerModulesListResponse, MAX_VIEWER_ARTIFACT_BYTES,
+    ControlValue, ControlValues, PluginInstallEvent, PluginInstallRequest, PluginPreviewOp,
+    PluginPreviewRequest, PluginPreviewResponse, PluginResolveRequest, PluginResolveResponse,
+    PluginsListResponse, SourceApprovalSubmit, SpatialApiClient, ViewerModuleDescriptor,
+    ViewerModuleLoadError, ViewerModulesListResponse, MAX_VIEWER_ARTIFACT_BYTES,
 };
 use spatial_viewer_ui::{PluginsPanel, PluginsRequest, SourcesForm};
 
@@ -893,6 +893,35 @@ fn run(client: SpatialApiClient, request: PluginsRequest, emit: &mut dyn FnMut(O
     emit(outcome);
 }
 
+/// Sets one setting of a plugin and says what it replaced. The host takes all
+/// that the plugin's page shows at once, so the others are sent as they are.
+pub(crate) fn fill_setting(
+    client: &SpatialApiClient,
+    plugin_id: &str,
+    setting: &str,
+    value: String,
+) -> Result<Option<String>, String> {
+    let plugins = client.list_plugins()?.plugins;
+    let mut values: ControlValues = plugins
+        .iter()
+        .find(|plugin| plugin.id == plugin_id)
+        .and_then(|plugin| plugin.config_panel.as_ref())
+        .ok_or_else(|| format!("{plugin_id} has no settings to change"))?
+        .walk()
+        .into_iter()
+        .filter_map(|(widget, _)| Some((widget.id().to_owned(), widget.value()?)))
+        .collect();
+    let current = values
+        .get_mut(setting)
+        .ok_or_else(|| format!("{plugin_id} has no setting {setting}"))?;
+    let previous = std::mem::replace(current, ControlValue::Text(value));
+    if previous == *current {
+        return Ok(None);
+    }
+    client.configure_plugin(plugin_id, values)?;
+    Ok(Some(previous.as_text()).filter(|previous| !previous.trim().is_empty()))
+}
+
 fn is_quiet(request: &PluginsRequest) -> bool {
     matches!(request, PluginsRequest::Logs { .. })
 }
@@ -1560,6 +1589,55 @@ mod tests {
                 plugin_id: "github.com/o/dep".to_owned()
             }]
         );
+    }
+
+    #[test]
+    fn filling_one_setting_sends_the_others_as_they_are() {
+        let fill = |command: &str| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let client =
+                SpatialApiClient::new(format!("http://{}", listener.local_addr().unwrap()));
+            let mut plugin = summary("tool", true);
+            plugin.config_panel = serde_json::from_value(serde_json::json!({
+                "revision": 1, "title": "Tool", "widgets": [
+                    {"kind": "text", "id": "command", "label": "Command", "value": command},
+                    {"kind": "text", "id": "socket", "label": "Socket", "value": "/run/tool"}
+                ]
+            }))
+            .unwrap();
+            let list = serde_json::json!({"plugins": [plugin], "rollback_available": false});
+            let server = std::thread::spawn(move || {
+                let mut sent = None;
+                while let Ok((mut socket, _)) = listener.accept() {
+                    let (head, body) = read_http_request(&socket);
+                    let body = String::from_utf8(body).unwrap();
+                    if head.starts_with("GET /done ") {
+                        break;
+                    }
+                    if head.starts_with("PUT /plugins/tool/config ") {
+                        sent = Some(serde_json::from_str::<serde_json::Value>(&body).unwrap());
+                    }
+                    let answer = list.to_string();
+                    write!(
+                        socket,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                        answer.len()
+                    )
+                    .unwrap();
+                }
+                sent
+            });
+            let replaced = fill_setting(&client, "tool", "command", "/bin/tool".to_owned());
+            assert!(fill_setting(&client, "tool", "gone", String::new()).is_err());
+            let address = client.base_url().trim_start_matches("http://").to_owned();
+            let mut stop = std::net::TcpStream::connect(address).unwrap();
+            write!(stop, "GET /done HTTP/1.1\r\n\r\n").unwrap();
+            (server.join().unwrap(), replaced.unwrap())
+        };
+        let sent = serde_json::json!({"values": {"command": "/bin/tool", "socket": "/run/tool"}});
+        assert_eq!(fill(""), (Some(sent.clone()), None));
+        assert_eq!(fill("/bin/tool"), (None, None));
+        assert_eq!(fill("mine"), (Some(sent), Some("mine".to_owned())));
     }
 
     #[test]

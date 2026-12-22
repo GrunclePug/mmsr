@@ -4,6 +4,7 @@ pub use choice_control::{
     choice_form, combo_bounds, ChoiceForm, ComboChoices, ComboList, ComboOwner, ComboScrim,
     ComboTip, ComboboxPlugin, DiscoverComboState, FieldForm, FieldPart, MenuCombobox,
 };
+mod components_page;
 mod context_menu;
 mod control_panel;
 mod controls_sheet;
@@ -84,6 +85,10 @@ mod windows_page;
 pub use animations_panel::{
     handle_animation_buttons, update_animation_button_colors, update_animation_panels,
     update_animation_text, Animation, AnimationSettings,
+};
+pub use components_page::{
+    ComponentAction, ComponentRow, ComponentsKey, ComponentsPage, ComponentsPagePlugin,
+    ComponentsPart, ComponentsReadout, ComponentsRequest, COMPONENT_ROWS,
 };
 pub use context_menu::{
     ContextMenu, ContextMenuItem, ContextMenuModel, ContextMenuOption, ContextMenuPlugin,
@@ -706,6 +711,7 @@ define_pause_screens! {
         Plugins,
         Experimental,
         Scenery,
+        Components,
     }
 }
 
@@ -713,6 +719,9 @@ define_pause_screens! {
 pub struct PauseMenuState {
     pub paused: bool,
     pub screen: PauseScreen,
+    /// The components screen opened over the scene, because something in it
+    /// needs one, rather than from Settings.
+    pub components_over_scene: bool,
     /// Discover is open in the world without pausing flight, independent of
     /// the pause overlay (`paused`). Kept separate so opening Discover from the
     /// world or the catalog sources overlay never leaves a pause screen behind.
@@ -1195,6 +1204,8 @@ pub enum ViewerUiButton {
     MenuComboOption(usize),
     /// A key, switch or slider of the Scenery screen.
     Scenery(SceneryControl),
+    /// A key of the Components screen, or the one that opens it.
+    Components(ComponentsKey),
 }
 
 #[derive(Component, Clone, Copy)]
@@ -1255,6 +1266,7 @@ pub enum ViewerUiText {
     ExperimentalHdrMark,
     ExperimentalTonemappingLabel,
     Scenery(SceneryReadout),
+    Components(ComponentsReadout),
     StartStatus,
     SourcesSummary,
     SourceRowLabel(usize),
@@ -1354,6 +1366,9 @@ pub enum ViewerUiPanel {
     PauseScenery,
     /// A part of the Scenery screen that shows, hides or resizes.
     Scenery(SceneryPart),
+    PauseComponents,
+    /// A part of the Components screen that shows or hides.
+    Components(ComponentsPart),
     ResolutionScaleFill,
     AudioVolumeFill,
     AnimationScaleFill,
@@ -1966,9 +1981,12 @@ impl PauseMenuState {
             | PauseScreen::Plugins
             | PauseScreen::Experimental
             | PauseScreen::Scenery => self.screen = PauseScreen::Main,
-            // Opened from the catalog panel's Sources key, not from a menu,
-            // so leaving it returns straight to the scene.
-            PauseScreen::CatalogOptions => self.resume(),
+            PauseScreen::Components if !self.components_over_scene => {
+                self.screen = PauseScreen::Settings;
+            }
+            // Opened from the scene, not from a menu, so leaving returns
+            // straight to it.
+            PauseScreen::CatalogOptions | PauseScreen::Components => self.resume(),
             PauseScreen::Discover => self.close_discovery(),
         }
     }
@@ -2004,6 +2022,14 @@ impl PauseMenuState {
     pub(crate) fn open_plugins(&mut self) {
         self.discover_open = false;
         self.screen = PauseScreen::Plugins;
+    }
+
+    /// Opens the components screen, over the scene or from Settings.
+    pub fn open_components(&mut self, over_scene: bool) {
+        self.discover_open = false;
+        self.paused = true;
+        self.screen = PauseScreen::Components;
+        self.components_over_scene = over_scene;
     }
 
     /// Opens Discover in the world (or over the centered pause overlay when
@@ -4203,6 +4229,7 @@ fn spawn_pause_overlay_at(parent: &mut ChildSpawnerCommands, global_z: Option<i3
         spawn_plugins_screen(overlay);
         spawn_experimental_screen(overlay);
         scenery_panel::spawn_scenery_screen(overlay);
+        components_page::spawn_components_screen(overlay);
         overlay
             .spawn(menu_chassis(ViewerUiPanel::PauseSettings, 380.0))
             .with_children(|settings| {
@@ -4263,6 +4290,7 @@ fn spawn_settings_trays(settings: &mut ChildSpawnerCommands) {
             KeyRow::Segmented,
         );
     });
+    components_page::spawn_components_tray(settings);
     spawn_tray(settings, Some("Behavior")).with_children(|tray| {
         spawn_menu_text(
             tray,

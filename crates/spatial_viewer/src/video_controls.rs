@@ -53,6 +53,7 @@ use crate::audio_stream::{
     AudioClock, AudioClockSample, AudioPlaybackState, SoundChoice, SoundTrack,
 };
 use crate::axis_gizmo::cursor_over_axis_gizmo;
+use crate::components::Components;
 use crate::folders::BillboardHover;
 use crate::image_loading::{ImageLoadingState, MediaBillboard, BILLBOARD_VIDEO_TEXTURE_SIDE};
 use crate::image_morph::{ImageMorph, MORPH_CHANNEL};
@@ -718,9 +719,17 @@ pub(crate) struct VideoPlaybackControl<'w> {
     media_settings: ResMut<'w, MediaSettings>,
     playback_settings: Res<'w, PlaybackSettings>,
     scene: Res<'w, ExplorerScene>,
+    components: Option<ResMut<'w, Components>>,
 }
 
 impl VideoPlaybackControl<'_> {
+    /// Whether nothing can play for want of FFmpeg, which the user is then
+    /// told.
+    pub(crate) fn lacks_ffmpeg(&mut self) -> bool {
+        let components = self.components.as_deref_mut();
+        components.is_some_and(Components::stops_video)
+    }
+
     pub(crate) fn state(&self) -> &VideoControlsState {
         &self.controls
     }
@@ -1058,6 +1067,9 @@ pub(crate) fn handle_video_keyboard(
             .filter(|billboard| billboard.is_video && selection.is_selected(billboard.image_id))
             .collect(),
     };
+    if !selected_videos.is_empty() && playback.lacks_ffmpeg() {
+        return;
+    }
     if toggle {
         let any_playing = selected_videos.iter().any(|billboard| {
             playback

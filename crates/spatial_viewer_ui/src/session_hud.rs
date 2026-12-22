@@ -436,17 +436,26 @@ pub fn task_fraction(entry: &TaskEntry) -> Option<f32> {
 }
 
 /// What the pill says: the status (or the active task), then how many
-/// tasks run, wait in the queue and are paused.
+/// tasks run, wait in the queue and are paused. When none do, what the user
+/// has to do for the one that is stuck.
 pub fn pill_summary(status: Option<&str>, tasks: Option<&TaskSummary>) -> String {
     let status = status.map(str::trim).filter(|status| !status.is_empty());
     let Some(summary) = tasks.filter(|summary| summary_visible(summary)) else {
         return status.unwrap_or_default().to_owned();
     };
+    // A task that waits uncounted goes nowhere until the user does something.
+    let blocked = (status.is_none() && summary.running + summary.queued + summary.paused == 0)
+        .then(|| {
+            let mut tasks = summary.tasks.iter();
+            tasks.find(|task| task.state == TaskState::Waiting)
+        })
+        .flatten();
     let lead = status.map(str::to_owned).or_else(|| {
         summary
             .tasks
             .iter()
             .find(|task| task.state == TaskState::Running)
+            .or(blocked)
             .or(summary.tasks.first())
             .map(|task| crate::truncate_ui_label(&task.label, TASK_LABEL_CHARS))
     });
@@ -459,6 +468,10 @@ pub fn pill_summary(status: Option<&str>, tasks: Option<&TaskSummary>) -> String
         if count > 0 {
             parts.push(format!("{count} {what}"));
         }
+    }
+    if let (Some(task), Some(lead)) = (blocked, parts.first_mut()) {
+        lead.push_str(" paused");
+        parts.extend(task.reason.clone());
     }
     parts.join(" \u{00b7} ")
 }
@@ -1741,6 +1754,24 @@ mod tests {
         assert_eq!(
             pill_summary(Some("Busy"), Some(&paused)),
             "Busy \u{00b7} 1 paused"
+        );
+        let stuck = TaskEntry {
+            label: "Embedding media".to_owned(),
+            reason: Some("media-index is not installed".to_owned()),
+            ..entry("a", TaskState::Waiting, 0, 0, "gpu")
+        };
+        let blocked = summary(1, vec![stuck.clone()]);
+        assert_eq!(
+            pill_summary(None, Some(&blocked)),
+            "Embedding media paused \u{00b7} media-index is not installed"
+        );
+        let queued = TaskSummary {
+            queued: 1,
+            ..blocked
+        };
+        assert_eq!(
+            pill_summary(None, Some(&queued)),
+            "Embedding media \u{00b7} 1 queued"
         );
     }
 

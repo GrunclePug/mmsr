@@ -38,8 +38,8 @@ use spatial_viewer_ui::discovery_panel::{
 use spatial_viewer_ui::gallery_stamp::{GalleryPageEntry, GalleryStamp};
 use spatial_viewer_ui::scenery::{Preset, ScenerySettings};
 use spatial_viewer_ui::{
-    BillboardControls, ControlPanelState, PauseMenuState, PauseScreen, PluginsPanel, ScoreHudState,
-    ViewerNotices,
+    BillboardControls, ComponentAction, ComponentRow, ComponentsPage, ControlPanelState, MenuInk,
+    PauseMenuState, PauseScreen, PluginsPanel, ScoreHudState, ViewerNotices,
 };
 
 use crate::image_loading::{BillboardSurfaceAssets, MediaBillboard};
@@ -119,6 +119,7 @@ impl GalleryPage {
             Self::Pause(PauseScreen::Plugins) => "Pause · Plugins",
             Self::Pause(PauseScreen::Experimental) => "Pause · Experimental",
             Self::Pause(PauseScreen::Scenery) => "Pause · Scenery",
+            Self::Pause(PauseScreen::Components) => "Pause · Components",
             Self::DiscoverWorkspace(DiscoveryWorkspace::Target) => "Discover · Target 3D",
             Self::DiscoverWorkspace(DiscoveryWorkspace::Pools) => "Discover · Pools & Search",
             Self::DiscoverWorkspace(DiscoveryWorkspace::Review) => "Discover · Review Grid",
@@ -156,6 +157,7 @@ const fn pause_screen_id(screen: PauseScreen) -> &'static str {
         PauseScreen::Plugins => "plugins",
         PauseScreen::Experimental => "experimental",
         PauseScreen::Scenery => "scenery",
+        PauseScreen::Components => "components",
     }
 }
 
@@ -601,6 +603,26 @@ fn seed_fixtures(
     .expect("valid sample control panel");
     controls.apply_panel(sample_panel, 1240, 1240);
     notices.post("Gallery UTF-8 check: UMAP ▾ ↔ → × 日本語 Привет".to_owned());
+
+    let mut components = ComponentsPage::default();
+    components.intro = "Optional programs the viewer uses.".to_owned();
+    components.rows = vec![ComponentRow {
+        id: "ffmpeg",
+        name: "FFmpeg".to_owned(),
+        status: "Not installed".to_owned(),
+        status_ink: MenuInk::Warning,
+        used_for: "Used for features such as video playback.".to_owned(),
+        about: "Install runs the command below.".to_owned(),
+        command: "/opt/homebrew/bin/brew install ffmpeg".to_owned(),
+        note: "FFmpeg could not be installed.".to_owned(),
+        note_ink: MenuInk::Error,
+        output: "error: no space left on device".to_owned(),
+        actions: vec![
+            (ComponentAction::Install, "Install".to_owned()),
+            (ComponentAction::NotNow, "Not now".to_owned()),
+        ],
+    }];
+    commands.insert_resource(components);
 
     // Plugins panel fixture.
     plugins_panel.set_supported(true);

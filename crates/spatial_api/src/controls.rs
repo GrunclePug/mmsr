@@ -339,6 +339,10 @@ pub enum LocalActionKind {
     /// Atomically exchange the current draft values of two controls in the
     /// same `submit_action` scope.
     SwapValues { first: String, second: String },
+    /// Offer to install a component the server found missing, by the id the
+    /// viewer knows it under, such as `media-index`. The id is all the viewer
+    /// takes from the server: what an install runs is the viewer's own.
+    MissingComponent { component: String },
     #[serde(other)]
     Unknown,
 }
@@ -1637,6 +1641,10 @@ fn hash_widgets(widgets: &[ControlWidget], depth: u32, hash: &mut u64) {
                         fnv_str(hash, "swap_values");
                         fnv_str(hash, first);
                         fnv_str(hash, second);
+                    }
+                    LocalActionKind::MissingComponent { component } => {
+                        fnv_str(hash, "missing_component");
+                        fnv_str(hash, component);
                     }
                     LocalActionKind::Unknown => fnv_str(hash, "unknown"),
                 }

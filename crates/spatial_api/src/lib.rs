@@ -19,6 +19,7 @@ mod controls;
 pub mod discovery;
 pub use discovery::*;
 mod plugins;
+pub mod programs;
 pub mod resample;
 mod theme;
 mod video_dimensions;
@@ -981,6 +982,20 @@ impl SpatialApiClient {
 
     pub fn token(&self) -> Option<&str> {
         self.token.as_deref()
+    }
+
+    /// Whether the server's address is this computer's own.
+    pub fn on_this_computer(&self) -> bool {
+        let Ok(url) = reqwest::Url::parse(&self.base_url) else {
+            return false;
+        };
+        url.host_str().is_some_and(|host| {
+            host == "localhost"
+                || host
+                    .trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|address| address.is_loopback())
+        })
     }
 
     pub fn base_url(&self) -> &str {
@@ -2276,6 +2291,26 @@ mod tests {
                 .contains("x-spatial-token: secret-launch-token"),
             "authenticated routes must carry X-Spatial-Token: {plugins_req}"
         );
+    }
+
+    #[test]
+    fn only_a_loopback_address_is_this_computer() {
+        let local = |url: &str| SpatialApiClient::new(url).on_this_computer();
+        for url in [
+            "http://127.0.0.1:8766",
+            "http://localhost:1/",
+            "http://[::1]:9",
+        ] {
+            assert!(local(url), "{url}");
+        }
+        for url in [
+            "http://192.168.1.4:8766",
+            "http://localhost.example.com",
+            "http://127.0.0.1.example.com",
+            "",
+        ] {
+            assert!(!local(url), "{url}");
+        }
     }
 
     #[test]

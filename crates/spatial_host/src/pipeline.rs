@@ -54,6 +54,8 @@ use crate::warm_cache::{CachedProjection, Envelope, WarmCache, MAX_ITEMS, MAX_LA
 const LOCAL_RESCAN: Duration = Duration::from_secs(30);
 const ROOT_CHECK: Duration = Duration::from_secs(1);
 const PENDING_RETRY_DELAY: Duration = Duration::from_secs(2);
+/// How much of a plugin's `blocked` reason a task shows.
+const MAX_BLOCKED_CHARS: usize = 200;
 const JOB_TIMEOUT: Duration = Duration::from_secs(25);
 const ENRICH_TIMEOUT: Duration = Duration::from_secs(120);
 const SOURCE_CONCURRENCY: usize = 4;
@@ -5363,6 +5365,15 @@ impl Pipeline {
                         updated,
                     );
                 }
+                self.scheduler.set_blocked(
+                    self.session,
+                    &task_id,
+                    result
+                        .blocked
+                        .as_deref()
+                        .map(|reason| reason.trim().chars().take(MAX_BLOCKED_CHARS).collect())
+                        .filter(|reason: &String| !reason.is_empty()),
+                );
                 let deferred = result.results.iter().any(|output| {
                     output.background_pending
                         || (work.cache_only && output.state == Some(EnricherItemState::Pending))
@@ -9535,6 +9546,42 @@ label = "Example"
                 ..Default::default()
             }),
         );
+    }
+
+    #[test]
+    fn a_blocked_batch_says_why_until_one_is_not() {
+        let scratch = scratch_dir();
+        let (mut pipeline, _) = restored_embeddings(scratch.path());
+        let (plugin, key, saved) = save_in_busy_layout(&mut pipeline, scratch.path());
+        mark_probed(&mut pipeline, &[saved]);
+        pipeline.start_enrichment(&plugin, &plugin.manifest.enrichers[0]);
+        let work = pipeline.enrichment.remove(&key).unwrap();
+        let pending = EnrichItemOutput {
+            background_pending: true,
+            ..failure_output(saved, &work.fences[&saved].0, EnricherItemState::Pending)
+        };
+        pipeline.finish_enrichment(
+            &key,
+            work,
+            Ok(EnrichBatchResult {
+                results: vec![pending],
+                blocked: Some(" tool is not installed\n".to_owned()),
+                ..Default::default()
+            }),
+        );
+        let task = |pipeline: &Pipeline| {
+            let summary = pipeline.scheduler.summary(pipeline.session);
+            (summary.tasks[0].reason.clone(), summary.queued)
+        };
+        // The next batch, for the other items, says so until it is back.
+        let blocked = (Some("tool is not installed".to_owned()), 0);
+        assert_eq!(task(&pipeline), blocked);
+        pipeline.start_enrichment(&plugin, &plugin.manifest.enrichers[0]);
+        assert_eq!(task(&pipeline), blocked);
+        let id = enrich_task(&plugin, &plugin.manifest.enrichers[0]);
+        let session = pipeline.session;
+        pipeline.scheduler.set_blocked(session, &id, None);
+        assert_ne!(task(&pipeline), blocked);
     }
 
     #[test]

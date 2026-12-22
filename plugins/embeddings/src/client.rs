@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::{fs::MetadataExt, net::UnixStream, process::CommandExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, TryLockError, Weak};
 use std::thread;
@@ -18,6 +18,7 @@ use spatial_plugin_protocol::{
     ResourceReclaimParams, ResourceReclaimResult, ResourceResumeParams, TaskProgressDetail,
     ViewerYieldPolicy, DEFAULT_RESOURCE_PAUSE_DEADLINE_MS, DEFAULT_RESOURCE_TTL_MS,
 };
+use spatial_sdk::api::programs::{find_user_program, is_program};
 use spatial_sdk::{CancelToken, PluginContext, ResourceAcquireError, ResourceLeaseGuard};
 
 use crate::spaces::{SpaceMix, StoredSpace};
@@ -1323,6 +1324,66 @@ impl SearchHit {
 struct Startup {
     child: Option<Child>,
     message: Option<String>,
+    /// Whether media-index ever answered here; `None` before the first try.
+    /// One that did is installed, wherever that is, so it is waited for.
+    answered: Option<bool>,
+}
+
+/// Why nothing answers at the socket, when waiting alone changes nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Absence {
+    NotInstalled,
+    NotRunning,
+}
+
+impl Absence {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::NotInstalled => "media-index is not installed",
+            Self::NotRunning => "media-index is installed but not running",
+        }
+    }
+
+    /// The same for the panel, which names media-index already.
+    pub fn explanation(self) -> String {
+        let state = match self {
+            Self::NotInstalled => "Not installed",
+            Self::NotRunning => "Installed, but not running",
+        };
+        format!("{state}. Needed for features such as this layout and semantic search.")
+    }
+}
+
+/// The absence behind an unanswered socket. None while the plugin can start
+/// `daemon_command` itself, or when that names some other missing program,
+/// which the failed start reports.
+fn absence(daemon_command: &str, installed: impl Fn(&str) -> Option<PathBuf>) -> Option<Absence> {
+    let program = shlex::split(daemon_command).and_then(|args| args.into_iter().next());
+    if let Some(program) = &program {
+        if installed(program).is_some() || !is_media_index(program) {
+            return None;
+        }
+    }
+    Some(match installed("media-index") {
+        Some(_) => Absence::NotRunning,
+        None => Absence::NotInstalled,
+    })
+}
+
+fn is_media_index(program: &str) -> bool {
+    Path::new(program)
+        .file_name()
+        .is_some_and(|name| name == "media-index")
+}
+
+/// Where `program` is, given as a path or as a name to look up.
+fn installed(program: &str) -> Option<PathBuf> {
+    let path = Path::new(program);
+    if path.components().count() > 1 {
+        is_program(path).then(|| path.to_owned())
+    } else {
+        find_user_program(program)
+    }
 }
 
 #[derive(Debug)]
@@ -1923,6 +1984,15 @@ impl Daemon {
 
     pub fn health(&self) -> Option<String> {
         self.startup.lock().unwrap().message.clone()
+    }
+
+    /// What keeps media-index from answering until the user does something.
+    pub fn absence(&self) -> Option<Absence> {
+        let socket = self.config.socket_path.as_deref()?;
+        let answered = self.startup.lock().unwrap().answered;
+        (answered == Some(false) || answered.is_none() && !socket.exists())
+            .then(|| absence(&self.config.daemon_command, installed))
+            .flatten()
     }
 
     pub fn probe(&self, scope: &Scope<'_>) -> Result<()> {
@@ -3238,7 +3308,14 @@ impl Daemon {
                     error.kind(),
                     io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
                 );
-                if !self.config.daemon_command.is_empty() && may_start {
+                let absence = if may_start && !*startup.answered.get_or_insert(false) {
+                    absence(&self.config.daemon_command, installed)
+                } else {
+                    None
+                };
+                if let Some(absence) = absence {
+                    startup.message = Some(absence.message().into());
+                } else if !self.config.daemon_command.is_empty() && may_start {
                     if let Err(error) = startup.start(&self.config.daemon_command, path) {
                         startup.message = Some(format!(
                             "Could not start media-index: {error:#}. Check the daemon command in \
@@ -3282,7 +3359,10 @@ impl Daemon {
                 offer.spaces.clear();
             }
         }
-        self.startup.lock().unwrap().message = None;
+        let mut startup = self.startup.lock().unwrap();
+        startup.message = None;
+        startup.answered = Some(true);
+        drop(startup);
         self.text_jobs.connected();
         Ok(connection)
     }
@@ -3303,10 +3383,10 @@ impl Startup {
 fn daemon_command(command: &str, socket_path: &Path) -> Result<Command> {
     let args = shlex::split(command).context("Invalid quoting in daemon command")?;
     let (program, args) = args.split_first().context("Daemon command is empty")?;
-    let mut command = Command::new(program);
-    let media_index = Path::new(program)
-        .file_name()
-        .is_some_and(|name| name == "media-index");
+    let media_index = is_media_index(program);
+    // The folder uv installs into is often missing from the host's PATH.
+    let found = media_index.then(|| installed(program)).flatten();
+    let mut command = Command::new(found.unwrap_or_else(|| program.into()));
     if media_index && args.is_empty() {
         command.arg("--socket").arg(socket_path).arg("daemon");
     } else {
@@ -4701,7 +4781,8 @@ mod tests {
         let daemon = daemon_at(&folder.path().join("media.sock"));
         daemon.shutdown_background(&context());
         let error = text_error(daemon);
-        assert!(error.starts_with("Waiting for media-index at"), "{error}");
+        // Why nothing answers, not that the wait for it ran out.
+        assert!(error.starts_with("media-index is"), "{error}");
     }
 
     #[test]
@@ -4947,6 +5028,26 @@ mod tests {
                 .collect::<Vec<_>>(),
             bits
         );
+    }
+
+    #[test]
+    fn only_a_daemon_nothing_can_start_is_absent() {
+        let having = |programs: &'static [&'static str]| {
+            move |name: &str| programs.contains(&name).then(|| PathBuf::from(name))
+        };
+        let nothing = having(&[]);
+        assert_eq!(absence("", nothing), Some(Absence::NotInstalled));
+        assert_eq!(absence("media-index", nothing), Some(Absence::NotInstalled));
+        let elsewhere = "/gone/media-index --backend example";
+        assert_eq!(absence(elsewhere, nothing), Some(Absence::NotInstalled));
+        // Another program's absence is the failed start's to report.
+        assert_eq!(absence("'my launcher'", nothing), None);
+
+        let installed = having(&["media-index"]);
+        assert_eq!(absence("", installed), Some(Absence::NotRunning));
+        assert_eq!(absence(elsewhere, installed), Some(Absence::NotRunning));
+        assert_eq!(absence("media-index", installed), None);
+        assert_eq!(absence("'my launcher'", having(&["my launcher"])), None);
     }
 
     #[test]

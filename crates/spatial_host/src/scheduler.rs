@@ -145,6 +145,8 @@ struct Task {
     preempted_for: Option<String>,
     synthetic_lease_id: Option<String>,
     implicit_profile: Option<ResolvedResourceProfile>,
+    /// What the user has to do before this task can get anywhere.
+    blocked: Option<String>,
 }
 
 struct Request {
@@ -828,6 +830,21 @@ impl Scheduler {
         task.entry.reason = Some(reason.into());
     }
 
+    /// Sets or clears why a task can't progress until the user does something.
+    /// It stands in for the state of every retry in between, and such a task
+    /// counts as neither running nor queued.
+    pub(crate) fn set_blocked(&self, session: u64, id: &str, reason: Option<String>) {
+        if let Some(task) = self
+            .inner
+            .lock()
+            .unwrap()
+            .tasks
+            .get_mut(&(session, id.into()))
+        {
+            task.blocked = reason;
+        }
+    }
+
     pub(crate) fn progress(&self, session: u64, id: &str, done: u64, total: u64) {
         if let Some(task) = self
             .inner
@@ -892,6 +909,7 @@ impl Scheduler {
             .get_mut(&(session, id.into()))
         {
             task.pending = None;
+            task.blocked = None;
             task.entry.state = TaskState::Failed;
             task.entry.reason = Some(reason);
         }
@@ -1139,6 +1157,11 @@ impl Scheduler {
                 entry.eta_seconds = None;
                 entry.paused_for = Some(owner.clone());
                 entry.reason = Some(format!("Paused for {owner}"));
+            } else if let Some(reason) = &task.blocked {
+                entry.state = TaskState::Waiting;
+                entry.eta_seconds = None;
+                entry.paused_for = None;
+                entry.reason = Some(reason.clone());
             } else if !task.running.is_empty()
                 || bound_lease.is_some_and(|view| view.state == LeaseState::Active)
             {
@@ -1148,6 +1171,7 @@ impl Scheduler {
             }
             match entry.state {
                 TaskState::Running => next.running += 1,
+                TaskState::Waiting if task.blocked.is_some() => {}
                 TaskState::Queued | TaskState::Waiting => next.queued += 1,
                 TaskState::Paused => next.paused += 1,
                 TaskState::Failed => {}
@@ -1744,6 +1768,7 @@ impl State {
                 preempted_for: None,
                 synthetic_lease_id: None,
                 implicit_profile: None,
+                blocked: None,
             }
         });
         if make_visible && !task.visible {

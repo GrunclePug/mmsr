@@ -281,6 +281,7 @@ pub struct ControlPanelState {
     /// every cursor sample, so one drag is one request.
     dragging_slider: Option<String>,
     collapsed_groups: HashSet<String>,
+    component_request: Option<String>,
     /// Control values from `--control` still waiting for their control. Each is
     /// applied over the first panel that has it, which may come after a panel
     /// the server shows while the plugin starts, so a scripted run starts
@@ -339,6 +340,7 @@ impl ControlPanelState {
             text_idle_elapsed: None,
             dragging_slider: None,
             collapsed_groups: HashSet::new(),
+            component_request: None,
             pending_initial_values: initial_values,
             rendered_revision: None,
             pill_expanded: false,
@@ -983,8 +985,31 @@ impl ControlPanelState {
                     self.queue_values(Some(control_id.to_owned()), &[&first, &second]);
                 }
             }
+            LocalActionKind::MissingComponent { component } => {
+                self.component_request = Some(component);
+            }
             LocalActionKind::Unknown => {}
         }
+    }
+
+    /// The component a pressed key asked to set up.
+    pub fn take_component_request(&mut self) -> Option<String> {
+        self.component_request.take()
+    }
+
+    /// The components the server reports missing for what the panel shows.
+    pub fn missing_components(&self) -> Vec<&str> {
+        self.panel
+            .walk()
+            .into_iter()
+            .filter_map(|(widget, _)| match widget {
+                ControlWidget::LocalAction {
+                    action: LocalActionKind::MissingComponent { component },
+                    ..
+                } => Some(component.as_str()),
+                _ => None,
+            })
+            .collect()
     }
 
     /// Ends typing into one of `control_ids`, returning the text it has yet

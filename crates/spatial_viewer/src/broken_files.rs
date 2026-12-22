@@ -24,6 +24,7 @@ use spatial_viewer_ui::{BillboardControls, BillboardStats, ScoreHudState};
 
 use crate::base_atlas::point_visual_hash;
 use crate::catalog_load::{SceneReloadAssets, SceneReloadQueries};
+use crate::components::{NEEDS_FFMPEG, VIDEOS_NEED_FFMPEG};
 use crate::ffmpeg_pipe::CommandTimedOut;
 use crate::image_loading::{BillboardPoint, ImageLoadingState};
 use crate::kind_tile::{StatusCardFace, StatusCardKind, TileFace, TILE_SIDE};
@@ -309,7 +310,7 @@ fn not_opened(name: &str) -> Reason {
     )
 }
 
-fn is_not_found(error: &anyhow::Error) -> bool {
+pub(crate) fn is_not_found(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
         cause
             .downcast_ref::<io::Error>()
@@ -326,10 +327,7 @@ fn video_problem(error: &anyhow::Error) -> Reason {
     }
     if is_not_found(error) {
         // The video is there, so what is missing is the program.
-        return Reason::new(
-            "FFmpeg is not installed",
-            "The viewer needs FFmpeg to open videos. Install FFmpeg and reload the catalog.",
-        );
+        return Reason::new(NEEDS_FFMPEG, VIDEOS_NEED_FFMPEG);
     }
     let said = format!("{error:#}");
     if said.contains("matches no streams") {
@@ -482,6 +480,10 @@ impl BrokenFiles {
     /// may stand for as long as the catalog.
     fn log(&mut self, image_id: usize, problem: &mut FileProblem) {
         let error = std::mem::take(&mut problem.log);
+        // Said once, for all of them, as FFmpeg was looked for.
+        if &*problem.short == NEEDS_FFMPEG {
+            return;
+        }
         self.logged += 1;
         if self.logged <= LOGGED_PROBLEMS {
             eprintln!("Failed to load image {image_id}: {error}");
@@ -519,6 +521,7 @@ pub(crate) fn show_broken_files(
     let mut changed = std::mem::take(&mut loading.broken.retried);
     for image_id in &changed {
         loading.broken.files.remove(image_id);
+        loading.forget_failure(*image_id);
     }
     for (image_id, visual_hash, mut problem) in found {
         let shown = index
@@ -736,7 +739,7 @@ mod tests {
             );
             let error = decode_video_still(&path, 0.0, 64).expect_err("no ffmpeg");
             let problem = FileProblem::new(&error, &path, FileRole::Video);
-            assert_eq!(&*problem.short, "FFmpeg is not installed");
+            assert_eq!(&*problem.short, "Needs FFmpeg to play");
         }
     }
 

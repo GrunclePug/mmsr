@@ -67,8 +67,9 @@ and [Pexels photographs](https://www.pexels.com/license/) on pushes to `main`.
   ```
 
 For video, put [FFmpeg](https://ffmpeg.org/) (`ffmpeg` and `ffprobe`) on
-`PATH`. For web sources, [yt-dlp](https://github.com/yt-dlp/yt-dlp) handles
-video and browser cookies, [gallery-dl](https://github.com/mikf/gallery-dl)
+`PATH`, or let the viewer [install it](#optional-components). For web sources,
+[yt-dlp](https://github.com/yt-dlp/yt-dlp) handles video and browser cookies,
+[gallery-dl](https://github.com/mikf/gallery-dl)
 handles supported image galleries, and Chrome or Edge handles pages that
 load more as you scroll. Local images work without these tools.
 
@@ -126,6 +127,23 @@ The viewer reopens saved folders and web pages on startup. The
 choose **Plugins** to enable plugins and change their settings. In multiline
 plugin fields, `Shift+Enter` inserts a line break and `Enter` commits the edit.
 
+### Optional components
+
+FFmpeg and [media-index](#embedding-layouts) are optional. When a video or the
+Embeddings layout first needs one that is missing, the viewer asks whether to
+install it and shows the exact command. Nothing runs until you press
+**Install**. **Not now** is remembered. **Menu → Settings → Components** lists
+both at any time and looks for them again. Once media-index is installed, a
+button there lets the Embeddings plugin start it.
+
+| Component | Windows | macOS | Linux |
+|---|---|---|---|
+| FFmpeg | winget | Homebrew | `pacman`, `apt-get`, `dnf` or `zypper`, after your system's password prompt |
+| media-index | Not available | No supported install | [uv](https://docs.astral.sh/uv/), without a password |
+
+Elsewhere, or when the installer itself is missing, the screen shows the command
+to copy or the page to get it from.
+
 ## Catalogs and layouts
 
 Spatial Host scans local folders recursively and watches for changes while
@@ -139,8 +157,10 @@ time, media length or hierarchy.
 
 ### Embedding layouts
 
-On Unix, install [media-index](https://github.com/poipoi300/media-index)
-and open **Pause → Plugins → Embeddings → Settings**. Enter `media-index`
+On Linux, the viewer can [install media-index](#optional-components) and set up
+the plugin. To do it yourself on Unix, install
+[media-index](https://github.com/poipoi300/media-index) and open
+**Pause → Plugins → Embeddings → Settings**. Enter `media-index`
 in **Daemon command** to let the plugin start it. For an existing daemon,
 set **Socket path** or pass `--media-index-socket PATH` to the launcher.
 **Automatic indexing** defaults to **When idle**.

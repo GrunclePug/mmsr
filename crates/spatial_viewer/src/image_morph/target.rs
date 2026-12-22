@@ -17,6 +17,8 @@ use super::{
     video::Clip,
 };
 use crate::{
+    broken_files::is_not_found,
+    components::VIDEOS_NEED_FFMPEG,
     file_dialog::{pick_morph_dialog, FolderPickOutcome},
     image_loading::BillboardPoint,
     media_decode::{atlas_content_geometry, open_image_file, single_video_preview},
@@ -139,8 +141,14 @@ fn read_video(file: &Path, key: Option<Arc<str>>) -> Result<ChosenTarget, String
             content_of(&still),
         ))
     };
-    let (clip, (pixels, size)) =
-        read().map_err(|error| format!("Could not read {label}: {error:#}"))?;
+    let (clip, (pixels, size)) = read().map_err(|error| {
+        if is_not_found(&error) && file.is_file() {
+            // The video is there, so what is missing is the program.
+            VIDEOS_NEED_FFMPEG.to_owned()
+        } else {
+            format!("Could not read {label}: {error:#}")
+        }
+    })?;
     let description = preview(label, &pixels, size, clip.display_size())?;
     Ok(ChosenTarget {
         folder: None,

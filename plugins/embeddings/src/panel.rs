@@ -1067,6 +1067,19 @@ pub fn config_panel(settings: &ControlValues) -> ControlPanel {
     }
 }
 
+/// Why this layout has nothing to arrange, with the way out: the viewer
+/// knows how to install and set up `media-index`.
+pub(crate) fn absence_section(message: &str) -> Value {
+    let mut children = vec![info("media_index_absence", "Status", message)];
+    if cfg!(unix) {
+        children.push(json!({
+            "kind": "local_action", "id": "media_index_setup", "label": "Set up media-index",
+            "action": { "kind": "missing_component", "component": "media-index" }
+        }));
+    }
+    json!({ "id": "media_index", "label": "Media index", "children": children })
+}
+
 #[cfg(unix)]
 pub(crate) fn indexing_section(roots: &[(std::borrow::Cow<'_, str>, String)]) -> Option<Value> {
     (!roots.is_empty()).then(|| {

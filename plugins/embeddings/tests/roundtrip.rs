@@ -1956,6 +1956,53 @@ fn a_text_axis_recalibrates_once_its_cohort_has_loaded() {
     session.finish();
 }
 
+#[test]
+fn an_absent_media_index_is_reported_until_one_answers() {
+    let folder = tempfile::tempdir().unwrap();
+    let socket = folder.path().join("media.sock");
+    let image = file(folder.path(), "a.png", b"a");
+    let items = [item(
+        1,
+        &image,
+        true,
+        RepresentationRole::Primary,
+        "image/png",
+    )];
+    let mut session = Session::with_data(folder.path());
+    // Whether this machine has a media-index of its own decides which of the
+    // two it says.
+    let absent = [
+        "media-index is not installed",
+        "media-index is installed but not running",
+    ];
+    session.configure(&socket, json!({"roots": folder.path()}));
+    let batch = session.enrich(3, &items, json!({}));
+    let blocked = batch.blocked.expect("nothing answers");
+    assert!(absent.contains(&blocked.as_str()), "{blocked}");
+    let sections = session.project(4, &[1], json!({}), false).sections;
+    let status = sections[0]["children"][0]["value"].as_str().unwrap();
+    assert!(status.contains("nstalled") && status.contains("features such as"));
+    assert_eq!(
+        sections[0]["children"][1]["action"],
+        json!({"kind": "missing_component", "component": "media-index"})
+    );
+
+    let paths = [image];
+    let daemon = Mock::start(&socket, move |request| {
+        maxsim_reply(&paths, request["cmd"].as_str().unwrap(), &request)
+    });
+    assert_eq!(session.enrich(5, &items, json!({})).blocked, None);
+    let sections = session.project(6, &[1], json!({}), false).sections;
+    assert_ne!(sections[0]["id"], "media_index");
+
+    // One that restarts is installed, wherever that is.
+    drop(daemon);
+    fs::remove_file(&socket).unwrap();
+    let sections = session.project(7, &[1], json!({}), false).sections;
+    assert_ne!(sections[0]["id"], "media_index");
+    session.finish();
+}
+
 /// The text-scoring reply of `result`, which waits for media-index.
 fn waiting_for_text(result: &LayoutProjectResult) -> Option<&str> {
     let stat = result

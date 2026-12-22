@@ -121,7 +121,7 @@ mod unix {
     use anyhow::Context;
     use sha2::{Digest, Sha256};
     use spatial_plugin_protocol::{
-        ContentStamp, EnrichBatchItem, RepresentationAccess, RepresentationRole,
+        ContentStamp, EnrichBatchItem, EnrichItemOutput, RepresentationAccess, RepresentationRole,
     };
 
     use super::*;
@@ -242,7 +242,7 @@ mod unix {
         query_scope.check()?;
         let mut store = runtime.store.lock().unwrap();
         query_scope.check()?;
-        let outputs = params
+        let outputs: Vec<_> = params
             .items
             .iter()
             .zip(results)
@@ -273,9 +273,18 @@ mod unix {
                 })
             })
             .collect();
+        drop(store);
+        let pending = |output: &EnrichItemOutput| output.state == Some(EnricherItemState::Pending);
+        let blocked = outputs
+            .iter()
+            .any(pending)
+            .then(|| runtime.daemon.absence())
+            .flatten()
+            .map(|absence| absence.message().to_owned());
         Ok(EnrichBatchResult {
             results: outputs,
             sections,
+            blocked,
             ..EnrichBatchResult::default()
         })
     }

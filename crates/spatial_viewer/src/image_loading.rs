@@ -1839,6 +1839,11 @@ impl ImageLoadingState {
         self.loaded.insert(record.point.image_id, record);
     }
 
+    /// Lets an item that failed be read again as it is.
+    pub(crate) fn forget_failure(&mut self, image_id: usize) {
+        self.failed.remove(&image_id);
+    }
+
     /// Whether the loaded picture is of the item as it is now, not of a file
     /// that changed since.
     pub(crate) fn shows_newest(&self, image_id: usize) -> bool {

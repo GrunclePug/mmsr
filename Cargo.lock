@@ -7349,6 +7349,7 @@ dependencies = [
  "uuid",
  "wgpu",
  "wgpu-types",
+ "windows-registry",
  "zstd",
 ]
 

@@ -408,6 +408,9 @@ pub(crate) fn handle_video_strip_input(
                         | VideoStripPart::TimelineTrack
                 )
             {
+                if playback.lacks_ffmpeg() {
+                    return;
+                }
                 playback.started(billboard);
             }
             let (controls, settings) = playback.state_and_settings();

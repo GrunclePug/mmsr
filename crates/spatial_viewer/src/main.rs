@@ -87,6 +87,8 @@ mod mid_tile_loader;
 mod tier_classifier;
 mod tile_cache;
 use label_font::load_label_font;
+mod component_install;
+mod components;
 mod controls_store;
 mod decode_budget;
 mod distance_indicator;
@@ -789,6 +791,10 @@ fn build_app(
     if let Some(seconds) = args.benchmark_seconds {
         app.insert_resource(benchmark::HeadlessBenchmark::new(seconds));
     }
+    // Nor are such runs asked to install anything.
+    if !measuring {
+        app.insert_resource(components::Components::load());
+    }
     // Loaded before the UI starts, so the settings screen opens on the
     // remembered values. Benchmark and harness runs neither follow nor
     // change the user's settings.
@@ -1009,6 +1015,7 @@ fn build_app(
         .add_plugins(spatial_viewer_ui::MenuStylePlugin)
         .add_plugins(spatial_viewer_ui::ComboboxPlugin)
         .add_plugins(spatial_viewer_ui::PluginsPanelPlugin)
+        .add_plugins(components::ComponentsPlugin)
         .insert_resource(plugins_client_task)
         .add_systems(
             Update,

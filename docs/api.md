@@ -221,6 +221,14 @@ and the viewer then uses `position` as sent.
 `button`, `slider`, `text` and `toggle`. Each leaf carries an `id`, a `label`,
 its current `value`, and optionally `detail` and `disabled`.
 
+With `panel_layout_v2`, a `local_action` key is handled by the viewer alone. Its
+`action` is `{"kind": "swap_values", "first": "...", "second": "..."}`, or
+`{"kind": "missing_component", "component": "media-index"}` when what the panel
+shows needs a program this machine lacks. The viewer then offers to install the
+component, but only one it knows by that id and only when the server's address
+is this computer's own. What an install runs comes from the viewer, never from
+the server. A viewer ignores the key when it does not know the kind.
+
 **`submits` is how a server declares its apply model.** Interacting with a
 `submits: true` widget sends the request; a `submits: false` widget only
 updates the viewer's local values until something else submits. So apply-on-
@@ -500,6 +508,11 @@ following protocol methods:
   most 240 times for one view. With `error` set as well, the host keeps the
   current layout, shows the error as the layout task's waiting reason, and
   keeps the submitted controls.
+- **Blocked Enrichment (`blocked` in an `enrich.batch` result)**: An optional
+  sentence saying why pending items stay pending until the user does something,
+  such as `media-index is not installed`. The host shows it as the task's
+  waiting reason through every retry, and counts the task as neither running
+  nor queued, until a batch comes back without it. Older hosts ignore it.
 - **Layout Unprojection (`layout.unproject`, `host.unproject`)**: Maps a
   cube-space camera target plus optional `slot` / `slot_fraction` /
   `anchor_point_key` / `anchor_group_key` hint back into authoritative axis

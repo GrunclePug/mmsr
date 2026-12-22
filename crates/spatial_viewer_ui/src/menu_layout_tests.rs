@@ -94,6 +94,11 @@ const SCREENS: &[Screen] = &[
         footer: &[Footer::Viewer(ViewerUiButton::PauseBack)],
     },
     Screen {
+        name: "components",
+        panel: ViewerUiPanel::PauseComponents,
+        footer: &[Footer::Viewer(ViewerUiButton::PauseBack)],
+    },
+    Screen {
         name: "discover",
         panel: ViewerUiPanel::Discover,
         footer: &[],
@@ -251,7 +256,8 @@ fn show(app: &mut App, screen: ViewerUiPanel) {
             | ViewerUiPanel::PluginConfigActions
             | ViewerUiPanel::PluginLogs
             | ViewerUiPanel::SourceRow(_)
-            | ViewerUiPanel::SourceField(_) => true,
+            | ViewerUiPanel::SourceField(_)
+            | ViewerUiPanel::Components(_) => true,
             other if same(&other, &screen) => true,
             ViewerUiPanel::PauseMain
             | ViewerUiPanel::PauseSettings
@@ -261,7 +267,8 @@ fn show(app: &mut App, screen: ViewerUiPanel) {
             | ViewerUiPanel::PauseControls
             | ViewerUiPanel::Discover
             | ViewerUiPanel::PauseExperimental
-            | ViewerUiPanel::PauseScenery => false,
+            | ViewerUiPanel::PauseScenery
+            | ViewerUiPanel::PauseComponents => false,
             _ => continue,
         };
         node.display = crate::display_if(shown);
