@@ -1,5 +1,6 @@
 //! Reusable hover and keyboard-focus tooltip chip styled identically to
-//! [`choice_control`](crate::choice_control)'s popup: opaque, clamped inside the HUD frame, with dwell delay and
+//! [`choice_control`](crate::choice_control)'s popup tooltip: an opaque, edged
+//! `Chassis::tip()`, clamped inside the HUD frame, with dwell delay and
 //! wrapped max width.
 
 use bevy::prelude::*;
@@ -24,6 +25,12 @@ pub struct HoverTip(pub String);
 /// projected items inside them).
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
 pub struct HoverTipAnchor(pub Option<Rect>);
+
+/// A HUD panel that tips on its buttons open clear of, and that tips on the
+/// buttons of other such panels do not cover.
+#[derive(Component, Clone, Copy, Debug, Default)]
+#[doc(hidden)]
+pub struct TipSurface;
 
 impl HoverTip {
     pub fn new(text: impl Into<String>) -> Self {
@@ -94,7 +101,7 @@ pub fn spawn_hover_tip_with<R: Bundle, T: Bundle>(
             // Revealed once laid out so it never flashes at its prior position.
             Visibility::Hidden,
             // Opaque like the popups: Bevy UI cannot blur what is behind it.
-            Chassis::panel().with_chamfer(None).with_glow(false),
+            Chassis::tip(),
             floating_drop_shadow(),
             GlobalZIndex(MENU_COMBOBOX_Z_INDEX + 1),
             root_marker,
@@ -247,6 +254,31 @@ pub fn hover_tip_rect(anchor: Rect, tip: Vec2, bounds: Rect) -> Rect {
     Rect::from_corners(Vec2::new(x, y), Vec2::new(x, y) + tip)
 }
 
+/// How far under a panel a tip on it can reach, for what it would cover.
+const TIP_REACH: f32 = 48.0;
+
+/// Moves a tip on a button at `anchor` clear of the panel `surface` that
+/// holds the button, and keeps it left of a panel among `others` that starts
+/// right underneath.
+fn clear_of_panels(
+    anchor: Rect,
+    surface: Rect,
+    others: impl Iterator<Item = Rect>,
+    mut bounds: Rect,
+) -> (Rect, Rect) {
+    for other in others.filter(|other| !other.is_empty()) {
+        let below = (surface.max.y..surface.max.y + TIP_REACH).contains(&other.min.y);
+        if below && other.min.x < anchor.max.x && other.max.x > anchor.min.x {
+            bounds.max.x = bounds.max.x.min(other.min.x - TIP_GAP);
+        }
+    }
+    let anchor = Rect {
+        min: Vec2::new(anchor.min.x, surface.min.y),
+        max: Vec2::new(anchor.max.x, surface.max.y),
+    };
+    (anchor, bounds)
+}
+
 type HoverTipSourceQuery<'w, 's> = Query<
     'w,
     's,
@@ -292,6 +324,8 @@ pub fn update_hover_tip(
     discover_pointer: Option<Res<crate::DiscoverUiPointer>>,
     windows: Query<&Window, With<PrimaryWindow>>,
     sources: HoverTipSourceQuery,
+    surfaces: Query<(Entity, &ComputedNode, &UiGlobalTransform), With<TipSurface>>,
+    parents: Query<&ChildOf>,
     mut chips: HoverTipChipQuery,
     mut texts: HoverTipTextQuery,
     layouts: HoverTipLayoutQuery,
@@ -312,7 +346,7 @@ pub fn update_hover_tip(
     } else {
         window.and_then(Window::cursor_position)
     };
-    let bounds = if in_world_active {
+    let mut bounds = if in_world_active {
         in_world
             .as_deref()
             .map(|world| combo_bounds(world.size.as_vec2()))
@@ -320,7 +354,7 @@ pub fn update_hover_tip(
         window.map(|w| combo_bounds(w.resolution.size()))
     };
 
-    let active = if combo_open {
+    let mut active = if combo_open {
         None
     } else {
         let mut best_hover: Option<(u32, HoverTipTarget)> = None;
@@ -385,6 +419,20 @@ pub fn update_hover_tip(
         best_hover.or(best_focus).map(|(_, target)| target)
     };
 
+    if let (Some(target), Some(room)) = (&mut active, &mut bounds) {
+        let surface = parents
+            .iter_ancestors(target.entity)
+            .find_map(|ancestor| surfaces.get(ancestor).ok());
+        if let Some((panel, node, transform)) = surface {
+            let others = surfaces
+                .iter()
+                .filter(|(entity, ..)| *entity != panel)
+                .map(|(_, node, transform)| logical_rect(node, transform));
+            (target.anchor, *room) =
+                clear_of_panels(target.anchor, logical_rect(node, transform), others, *room);
+        }
+    }
+
     let dt = time.as_deref().map_or(0.0, |time| time.delta_secs());
     present_hover_tip(
         active,
@@ -440,6 +488,32 @@ mod tests {
         );
         assert!((above.max.y - (385.0 - TIP_GAP)).abs() < 1e-4);
         assert!(above.min.x >= bounds.min.x && above.max.x <= bounds.max.x);
+    }
+
+    /// A tip on a button inside a panel opens a gap away from the panel, not
+    /// from the button, and beside a panel that starts right underneath.
+    #[test]
+    fn tips_open_clear_of_the_panels_around_their_button() {
+        let bounds = Rect::new(18.0, 18.0, 1902.0, 950.0);
+        let tip = Vec2::new(130.0, 32.0);
+        let button = Rect::new(1854.0, 31.0, 1886.0, 63.0);
+        let status = Rect::new(1562.0, 18.0, 1902.0, 75.0);
+        for navigation in [
+            Rect::new(1738.0, 84.0, 1902.0, 122.0),
+            Rect::new(1602.0, 84.0, 1902.0, 238.0),
+        ] {
+            let developer = Rect::new(1738.0, 250.0, 1902.0, 288.0);
+            let (anchor, room) =
+                clear_of_panels(button, status, [navigation, developer].into_iter(), bounds);
+            let placed = hover_tip_rect(anchor, tip, room);
+            assert_eq!(placed.min.y, status.max.y + TIP_GAP);
+            assert_eq!(placed.max.x, navigation.min.x - TIP_GAP);
+        }
+        let undo = Rect::new(795.0, 26.0, 827.0, 58.0);
+        let edit = Rect::new(786.0, 18.0, 876.0, 66.0);
+        let (anchor, room) = clear_of_panels(undo, edit, [status].into_iter(), bounds);
+        let placed = hover_tip_rect(anchor, tip, room);
+        assert_eq!(placed.min, Vec2::new(undo.min.x, edit.max.y + TIP_GAP));
     }
 
     #[test]

@@ -7,6 +7,7 @@ use bevy::ui::{
 use bevy::window::PrimaryWindow;
 use spatial_theme::Rgba;
 
+use crate::hover_tip::HoverTip;
 use crate::hud_frame::{hud_dock_rect, HUD_DOCK_HEIGHT, HUD_GAP, HUD_INSET};
 use crate::hud_style::{
     chassis_drop_shadow, floating_drop_shadow, ui_color, CapButton, Chassis, Corner, DotMatrix,
@@ -15,9 +16,9 @@ use crate::hud_style::{
 };
 use crate::session_hud::SessionPillLane;
 use crate::{
-    display_if, hud_gizmo_rect, hud_safe_frame, ControlPanelState, DebugSettings,
-    NavigationSettings, PauseMenuState, PerformanceMetrics, ViewerUiButton, ViewerUiPanel,
-    ViewerUiText,
+    display_if, hud_gizmo_rect, hud_safe_frame, Action, ControlBindings, ControlPanelState,
+    DebugSettings, NavigationSettings, PauseMenuState, PerformanceMetrics, ViewerUiButton,
+    ViewerUiPanel, ViewerUiText,
 };
 
 /// Fits and updates the themed chrome spawned by the viewer UI.
@@ -45,6 +46,7 @@ impl Plugin for HudFramePlugin {
                     fit_hud_messages,
                     (sync_caps, fit_drawers).chain(),
                     sync_readout,
+                    name_icon_buttons.run_if(resource_exists::<ControlBindings>),
                     (sync_expand_arrows, animate_expand_arrows).chain(),
                     crate::control_panel::animate_dropdown_option_marquee,
                     crate::session_hud::fit_session_popover,
@@ -497,6 +499,31 @@ fn animate_expand_arrows(
     }
 }
 
+/// Names the HUD's icon-only buttons in their tips, with the shortcut each
+/// has now.
+fn name_icon_buttons(
+    bindings: Res<ControlBindings>,
+    added: Query<(), Added<ViewerUiButton>>,
+    mut buttons: Query<(&ViewerUiButton, &mut HoverTip)>,
+) {
+    if !bindings.is_changed() && added.is_empty() {
+        return;
+    }
+    for (button, mut tip) in &mut buttons {
+        let (name, action) = match button {
+            ViewerUiButton::UndoArrangement => ("Undo", Some(Action::Undo)),
+            ViewerUiButton::RedoArrangement => ("Redo", Some(Action::Redo)),
+            ViewerUiButton::TogglePerformancePill => ("Performance details", None),
+            _ => continue,
+        };
+        let shortcut = action.filter(|action| bindings.chords(*action).next().is_some());
+        tip.set_if_neq(HoverTip::new(match shortcut {
+            Some(action) => format!("{name} ({})", bindings.label(action)),
+            None => name.to_owned(),
+        }));
+    }
+}
+
 #[derive(Component)]
 pub(crate) enum Readout {
     Speed,
@@ -543,6 +570,7 @@ pub(crate) fn spawn_cruise_readout(parent: &mut ChildSpawnerCommands) {
             ViewerUiButton::TogglePerformancePill,
             cap_seat(32.0),
             CapButton::default(),
+            HoverTip::default(),
         ))
         .with_children(|face| spawn_cap_icon(face, HudIcon::Performance, 15.0));
 }
@@ -1068,6 +1096,54 @@ mod tests {
             assert_eq!(cap.accent, HudAccent::Hardware);
             assert_eq!(cap.led, None);
         }
+    }
+
+    #[test]
+    fn icon_buttons_name_themselves_and_their_current_shortcut() {
+        let mut app = App::new();
+        app.init_resource::<ControlBindings>()
+            .add_systems(Update, name_icon_buttons);
+        app.world_mut()
+            .commands()
+            .spawn(Node::default())
+            .with_children(|parent| {
+                crate::edit_panel::spawn_edit_pill(parent);
+                spawn_cruise_readout(parent);
+            });
+        let tips = |app: &mut App| {
+            app.update();
+            let mut tips = app.world_mut().query::<(&ViewerUiButton, &HoverTip)>();
+            let find = |wanted: fn(&ViewerUiButton) -> bool| {
+                tips.iter(app.world())
+                    .find_map(|(button, tip)| wanted(button).then(|| tip.0.clone()))
+                    .expect("a tip")
+            };
+            let mut find = find;
+            [
+                find(|button| matches!(button, ViewerUiButton::UndoArrangement)),
+                find(|button| matches!(button, ViewerUiButton::RedoArrangement)),
+                find(|button| matches!(button, ViewerUiButton::TogglePerformancePill)),
+            ]
+        };
+        assert_eq!(
+            tips(&mut app),
+            [
+                "Undo (Ctrl+Z)",
+                "Redo (Ctrl+Shift+Z / Ctrl+Y)",
+                "Performance details"
+            ]
+        );
+
+        // Rebound and unbound keys show at once.
+        let mut bindings = app.world_mut().resource_mut::<ControlBindings>();
+        let redo = bindings.slots(Action::Redo)[1];
+        bindings.set_slot(Action::Redo, 0, None).unwrap();
+        bindings.set_slot(Action::Redo, 1, None).unwrap();
+        bindings.set_slot(Action::Undo, 0, redo).unwrap();
+        assert_eq!(
+            tips(&mut app),
+            ["Undo (Ctrl+Y)", "Redo", "Performance details"]
+        );
     }
 
     #[test]

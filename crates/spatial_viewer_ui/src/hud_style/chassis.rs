@@ -31,6 +31,8 @@ pub enum ChassisSurface {
     Raised,
     /// Translucent chip or overlay floating over the scene.
     Floating,
+    /// Tooltip: darker than the panels it opens over, with a bright edge.
+    Tip,
 }
 
 /// Perforated speaker-grille area inside a chassis node.
@@ -108,6 +110,11 @@ impl Chassis {
         Self::plain(ChassisSurface::Floating)
     }
 
+    /// A tooltip.
+    pub const fn tip() -> Self {
+        Self::plain(ChassisSurface::Tip)
+    }
+
     const fn chamfered(surface: ChassisSurface) -> Self {
         Self {
             surface,
@@ -174,7 +181,7 @@ impl Chassis {
             ChassisSurface::Dock => (shape.dock_radius_px, shape.dock_chamfer_px),
             ChassisSurface::Tray => (theme.section.radius_px, 0.0),
             ChassisSurface::Well | ChassisSurface::Raised => (shape.control_radius_px, 0.0),
-            ChassisSurface::Floating => (shape.popover_radius_px, 0.0),
+            ChassisSurface::Floating | ChassisSurface::Tip => (shape.popover_radius_px, 0.0),
         };
         let mut outline = CornerShape::rounded(self.radius.unwrap_or(radius));
         if chamfer > 0.0 {
@@ -389,6 +396,15 @@ fn surface_look(surface: ChassisSurface, theme: &Theme) -> SurfaceLook {
             bottom_line: Vec4::ZERO,
             outline: Vec4::ZERO,
             ..chassis(theme.surface.chassis)
+        },
+        ChassisSurface::Tip => SurfaceLook {
+            alpha: 1.0,
+            gradient_end: 1.0,
+            top_line: Vec4::ZERO,
+            bottom_line: Vec4::ZERO,
+            outline: srgb_with_alpha(theme.ink.muted, 0.7),
+            grain: 0.0,
+            ..chassis(theme.surface.sunken)
         },
         ChassisSurface::Tray => SurfaceLook {
             fill: theme.surface.tray,

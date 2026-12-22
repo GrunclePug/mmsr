@@ -738,7 +738,7 @@ pub(crate) fn spawn_combo_tip(parent: &mut ChildSpawnerCommands) {
             },
             // Placed once laid out, so it never shows where it was last.
             Visibility::Hidden,
-            Chassis::floating(),
+            Chassis::tip(),
             floating_drop_shadow(),
             GlobalZIndex(DROPDOWN_Z_INDEX + 1),
             // Takes the pointer over its pixels, as the popup does, so the

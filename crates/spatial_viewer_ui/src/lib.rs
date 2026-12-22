@@ -4416,7 +4416,10 @@ fn spawn_speed_pill(parent: &mut ChildSpawnerCommands) {
     use hud_style::Chassis;
 
     parent
-        .spawn(pill_node(164.0, ViewerUiPanel::NavigationPill))
+        .spawn((
+            pill_node(164.0, ViewerUiPanel::NavigationPill),
+            hover_tip::TipSurface,
+        ))
         .with_children(|pill| {
             spawn_pill_button(
                 pill,
@@ -4807,6 +4810,7 @@ fn spawn_performance_pill(parent: &mut ChildSpawnerCommands) {
         .spawn((
             pill_node(READOUT_WIDTH, ViewerUiPanel::PerformancePill),
             hud_frame::PauseOccludedPill,
+            hover_tip::TipSurface,
         ))
         .with_children(|pill| {
             style_cruise(pill);

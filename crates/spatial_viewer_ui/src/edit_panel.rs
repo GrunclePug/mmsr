@@ -3,6 +3,7 @@
 use bevy::prelude::*;
 use bevy::ui::FocusPolicy;
 
+use crate::hover_tip::{HoverTip, TipSurface};
 use crate::hud_chrome::{cap_seat, spawn_cap_icon};
 use crate::hud_style::{chassis_drop_shadow, CapButton, Chassis, HudIcon};
 use crate::{ButtonInteractionQuery, ViewerUiButton, ViewerUiPanel};
@@ -48,6 +49,7 @@ pub(crate) fn spawn_edit_pill(parent: &mut ChildSpawnerCommands) {
             Chassis::panel().with_chamfer(None).with_glow(false),
             chassis_drop_shadow(),
             ViewerUiPanel::EditPill,
+            TipSurface,
             crate::hud_frame::PauseOccludedPill,
             Interaction::default(),
             FocusPolicy::Block,
@@ -65,6 +67,7 @@ pub(crate) fn spawn_edit_pill(parent: &mut ChildSpawnerCommands) {
                         disabled: true,
                         ..default()
                     },
+                    HoverTip::default(),
                 ))
                 .with_children(|face| spawn_cap_icon(face, icon, EDIT_ICON_SIZE));
             }
