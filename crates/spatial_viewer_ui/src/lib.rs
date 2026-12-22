@@ -1056,8 +1056,6 @@ pub enum ViewerUiButton {
     ToggleBillboardHoverGrowth,
     SetScoreStrengthFromSlider,
     NavigateScores(ScoreNavigationRequest),
-    TextureLower,
-    TextureHigher,
     SetTextureSharpnessFromSlider,
     SetTextureBudgetFromSlider,
     ToggleTileDiskCache,
@@ -1216,6 +1214,7 @@ pub enum ViewerUiText {
     BillboardGridSnapMark,
     BillboardHoverGrowthMark,
     BillboardTextureSharpnessSummary,
+    BillboardTextureLimit,
     BillboardTextureBudgetSummary,
     BillboardTileCacheMark,
     BillboardTileCacheSummary,
@@ -1334,6 +1333,7 @@ pub enum ViewerUiPanel {
     BillboardScoreStrength,
     BillboardScoreStrengthFill,
     BillboardTextureSharpnessFill,
+    BillboardTextureLimit,
     BillboardTextureBudgetFill,
     BillboardTileCacheFill,
     FolderPill,
@@ -1853,18 +1853,6 @@ impl BillboardControls {
             self.score_strength.clamp(0.0, 1.0)
         } else {
             Self::DEFAULT_SCORE_STRENGTH
-        }
-    }
-
-    fn lower_texture_limit(&mut self) {
-        if self.max_texture_side > 0 {
-            self.max_texture_side = ((self.max_texture_side as f32 / 1.25).round() as u32).max(64);
-        }
-    }
-
-    fn raise_texture_limit(&mut self) {
-        if self.max_texture_side > 0 {
-            self.max_texture_side = ((self.max_texture_side as f32 * 1.25).round() as u32).max(64);
         }
     }
 
@@ -2623,7 +2611,7 @@ pub fn handle_billboard_buttons(
     }
 
     for (interaction, button) in &interaction_query {
-        if *interaction != Interaction::Pressed || button_disabled(button, &billboard_controls) {
+        if *interaction != Interaction::Pressed {
             continue;
         }
         match button {
@@ -2635,8 +2623,6 @@ pub fn handle_billboard_buttons(
             ViewerUiButton::ToggleBillboardGridSnap => billboard_controls.toggle_snap_to_grid(),
             ViewerUiButton::ToggleBillboardHoverGrowth => billboard_controls.toggle_grow_on_hover(),
             ViewerUiButton::ToggleTileDiskCache => billboard_controls.toggle_tile_cache(),
-            ViewerUiButton::TextureLower => billboard_controls.lower_texture_limit(),
-            ViewerUiButton::TextureHigher => billboard_controls.raise_texture_limit(),
             _ => {}
         }
     }
@@ -3084,6 +3070,12 @@ pub fn update_billboard_text(
                     format!("{:.0}%", billboard_controls.texture_sharpness() * 100.0),
                 );
             }
+            ViewerUiText::BillboardTextureLimit => {
+                set_text_if_neq(
+                    &mut text,
+                    format!("{} px", billboard_controls.max_texture_side),
+                );
+            }
             ViewerUiText::BillboardTextureBudgetSummary => {
                 let used_gib =
                     billboard_stats.texture_bytes_used as f32 / (1024.0 * 1024.0 * 1024.0);
@@ -3107,9 +3099,9 @@ pub fn update_billboard_text(
                     let used_mib = billboard_stats.tile_cache_used_bytes as f32 / (1024.0 * 1024.0);
                     let cap_mib = billboard_controls.tile_cache_budget_mib;
                     if billboard_stats.tile_cache_demoted {
-                        format!("{used_mib:.0}/{cap_mib} MiB (RAM)")
+                        format!("{used_mib:.0} of {cap_mib} MiB (RAM)")
                     } else {
-                        format!("{used_mib:.1}/{cap_mib} MiB")
+                        format!("{used_mib:.1} of {cap_mib} MiB")
                     }
                 };
                 set_text_if_neq(&mut text, summary);
@@ -3458,6 +3450,13 @@ pub fn update_billboard_panels(
                     display_if(scores.has_scores),
                 );
             }
+            ViewerUiPanel::BillboardTextureLimit => {
+                set_field(
+                    &mut node,
+                    |node| &mut node.display,
+                    display_if(billboard_controls.max_texture_side > 0),
+                );
+            }
             ViewerUiPanel::BillboardScoreStrengthFill => {
                 set_field(
                     &mut node,
@@ -3746,7 +3745,6 @@ pub fn update_billboard_button_colors(
     billboard_controls: Res<BillboardControls>,
     added: AddedBillboardButtonsQuery,
     mut initialized: Local<bool>,
-    mut keys: Query<(&ViewerUiButton, &mut HudKey)>,
     mut toggles: Query<(&ViewerUiText, &mut hud_style::HudToggle)>,
     mut axes: Query<&mut hud_style::HudSegmented, With<BillboardAxisSegments>>,
 ) {
@@ -3759,15 +3757,6 @@ pub fn update_billboard_button_colors(
     }
     *initialized = true;
 
-    for (button, key) in &mut keys {
-        if matches!(
-            button,
-            ViewerUiButton::TextureLower | ViewerUiButton::TextureHigher
-        ) {
-            key.map_unchanged(|key| &mut key.disabled)
-                .set_if_neq(button_disabled(button, &billboard_controls));
-        }
-    }
     for (mark, toggle) in &mut toggles {
         let on = match mark {
             ViewerUiText::BillboardCoordinatesMark => billboard_controls.show_coordinates,
@@ -4532,7 +4521,7 @@ pub(crate) fn spawn_hud_slider(
 }
 
 fn spawn_billboards_pill(parent: &mut ChildSpawnerCommands) {
-    use hud_chrome::{spawn_hud_key, spawn_hud_key_row, spawn_hud_text, spawn_hud_toggle};
+    use hud_chrome::{spawn_hud_key, spawn_hud_text, spawn_hud_toggle};
     use hud_style::{DotMatrix, HudInteraction, HudSegment, HudSegmented};
 
     parent
@@ -4611,13 +4600,6 @@ fn spawn_billboards_pill(parent: &mut ChildSpawnerCommands) {
                             detail.spawn(
                                 EngravedLabel::new("Cache and detail").with_ink(LabelInk::Header),
                             );
-                            spawn_hud_key_row(
-                                detail,
-                                &[
-                                    (ViewerUiButton::TextureLower, "Texture -"),
-                                    (ViewerUiButton::TextureHigher, "Texture +"),
-                                ],
-                            );
                             detail.spawn(billboard_readout()).with_children(|row| {
                                 row.spawn(EngravedLabel::new("Texture VRAM"));
                                 spawn_hud_text(
@@ -4640,30 +4622,22 @@ fn spawn_billboards_pill(parent: &mut ChildSpawnerCommands) {
                                 HudInteraction::default(),
                                 ViewerUiPanel::BillboardTextureBudgetFill,
                             ));
+                            // The limit has a line of its own: beside the
+                            // switch and its label it has no room.
+                            spawn_hud_toggle(
+                                detail,
+                                ViewerUiButton::ToggleTileDiskCache,
+                                ViewerUiText::BillboardTileCacheMark,
+                                "Disk cache",
+                            );
                             detail.spawn(billboard_readout()).with_children(|row| {
-                                row.spawn(Node {
-                                    align_items: AlignItems::Center,
-                                    column_gap: Val::Px(6.0),
-                                    ..default()
-                                })
-                                .with_children(|left| {
-                                    left.spawn((
-                                        Button,
-                                        Node {
-                                            width: Val::Px(28.0),
-                                            height: Val::Px(18.0),
-                                            flex_shrink: 0.0,
-                                            ..default()
-                                        },
-                                        hud_style::HudToggle::default(),
-                                        ViewerUiButton::ToggleTileDiskCache,
-                                        ViewerUiText::BillboardTileCacheMark,
-                                    ));
-                                    left.spawn(EngravedLabel::new("Disk cache"));
-                                });
+                                row.spawn(EngravedLabel::new("Limit"));
                                 spawn_hud_text(
                                     row,
-                                    ViewerUiText::BillboardTileCacheSummary,
+                                    (
+                                        ViewerUiText::BillboardTileCacheSummary,
+                                        TextLayout::new_with_no_wrap(),
+                                    ),
                                     TextRole::Mono,
                                     LabelInk::Primary,
                                 );
@@ -4731,6 +4705,12 @@ fn spawn_billboard_stats(parent: &mut ChildSpawnerCommands) {
         ("Skipped", BillboardStat::Skipped),
         ("Textured", BillboardStat::Textured),
     ];
+    let row = Node {
+        align_items: AlignItems::Center,
+        justify_content: JustifyContent::SpaceBetween,
+        column_gap: Val::Px(4.0),
+        ..default()
+    };
     parent
         .spawn((
             Node {
@@ -4742,7 +4722,7 @@ fn spawn_billboard_stats(parent: &mut ChildSpawnerCommands) {
             ViewerUiText::BillboardsDetails,
         ))
         .with_children(|stats| {
-            for column in [COUNTS, ACTIVITY] {
+            for (column, limit) in [(COUNTS, false), (ACTIVITY, true)] {
                 stats
                     .spawn(Node {
                         flex_direction: FlexDirection::Column,
@@ -4752,16 +4732,30 @@ fn spawn_billboard_stats(parent: &mut ChildSpawnerCommands) {
                     })
                     .with_children(|stats| {
                         for &(label, stat) in column {
+                            stats.spawn(row.clone()).with_children(|row| {
+                                row.spawn(EngravedLabel::new(label));
+                                spawn_hud_text(row, stat, TextRole::Mono, LabelInk::Primary);
+                            });
+                        }
+                        // The limit is set when the viewer starts, so the
+                        // panel only says that there is one.
+                        if limit {
                             stats
-                                .spawn(Node {
-                                    align_items: AlignItems::Center,
-                                    justify_content: JustifyContent::SpaceBetween,
-                                    column_gap: Val::Px(4.0),
-                                    ..default()
-                                })
+                                .spawn((
+                                    row.clone(),
+                                    ViewerUiPanel::BillboardTextureLimit,
+                                    hover_tip::HoverTip::new(
+                                        "Set by --max-texture-side when the viewer starts",
+                                    ),
+                                ))
                                 .with_children(|row| {
-                                    row.spawn(EngravedLabel::new(label));
-                                    spawn_hud_text(row, stat, TextRole::Mono, LabelInk::Primary);
+                                    row.spawn(EngravedLabel::new("Max texture"));
+                                    spawn_hud_text(
+                                        row,
+                                        ViewerUiText::BillboardTextureLimit,
+                                        TextRole::Mono,
+                                        LabelInk::Primary,
+                                    );
                                 });
                         }
                     });
@@ -5137,13 +5131,6 @@ pub(crate) fn set_disabled_switch(face: impl ShowButtonState, on: bool) {
 #[allow(clippy::disallowed_methods)]
 pub(crate) fn disabled_button_color() -> Color {
     Color::srgba(0.08, 0.09, 0.12, 0.68)
-}
-
-fn button_disabled(button: &ViewerUiButton, controls: &BillboardControls) -> bool {
-    matches!(
-        button,
-        ViewerUiButton::TextureLower | ViewerUiButton::TextureHigher
-    ) && controls.max_texture_side == 0
 }
 
 #[cfg(test)]
