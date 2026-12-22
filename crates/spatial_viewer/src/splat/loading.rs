@@ -224,6 +224,7 @@ pub fn billboard_extent(source_size: UVec2, world_size: f32) -> Vec2 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ffmpeg_pipe::test_support::TempDirGuard;
     use spatial_splat::PackedGaussian;
 
     #[test]
@@ -282,9 +283,8 @@ mod tests {
     fn a_truncated_sidecar_is_rejected_rather_than_uploaded() {
         // An interrupted encode leaves a partial file. Uploading those bytes
         // would splat garbage geometry across the scene.
-        let dir = std::env::temp_dir().join("splat_loading_tests");
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        let image = dir.join("truncated.png");
+        let dir = TempDirGuard::new("splat_loading");
+        let image = dir.path().join("truncated.png");
         let sidecar = sidecar_path(image.to_str().expect("path"));
 
         let gaussians =
@@ -311,15 +311,12 @@ mod tests {
             matches!(result, Err(SplatLoadError::Format(_))),
             "{result:?}"
         );
-
-        let _ = std::fs::remove_file(&sidecar);
     }
 
     #[test]
     fn a_valid_sidecar_round_trips_to_the_bytes_the_gpu_will_see() {
-        let dir = std::env::temp_dir().join("splat_loading_tests");
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        let image = dir.join("valid.png");
+        let dir = TempDirGuard::new("splat_loading");
+        let image = dir.path().join("valid.png");
         let sidecar = sidecar_path(image.to_str().expect("path"));
 
         let gaussians: Vec<PackedGaussian> = (0..8)
@@ -359,15 +356,12 @@ mod tests {
         let first: &PackedGaussian =
             bytemuck::from_bytes(&loaded.records[..spatial_splat::BYTES_PER_GAUSSIAN]);
         assert_eq!(*first, gaussians[0]);
-
-        let _ = std::fs::remove_file(&sidecar);
     }
 
     #[test]
     fn an_oversized_header_is_rejected_before_reading_records() {
-        let dir = std::env::temp_dir().join("splat_loading_tests");
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        let image = dir.join("oversized.png");
+        let dir = TempDirGuard::new("splat_loading");
+        let image = dir.path().join("oversized.png");
         let sidecar = sidecar_path(image.to_str().expect("path"));
 
         // Craft a valid 32-byte header claiming 500,000,000 gaussians (~9 GiB)
@@ -393,8 +387,6 @@ mod tests {
             ),
             "{result:?}"
         );
-
-        let _ = std::fs::remove_file(&sidecar);
     }
 
     #[test]
