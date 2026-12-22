@@ -1226,12 +1226,20 @@ pub(crate) fn apply_video_playback_frame(
     mut frame_uploads: ResMut<VideoFrameUploads>,
     mut loading: Option<ResMut<ImageLoadingState>>,
     mut tiers: ResMut<BillboardTierStore>,
+    mut held_size: Local<Option<(usize, UVec2)>>,
 ) {
+    // New bounds move the strip, and with it a slider that is read off a held
+    // pointer. They wait until it is let go of, which needs no new frame.
+    let dragged = controls.dragged_slider().map(|(image_id, _)| image_id);
+    let released = held_size.take_if(|(image_id, _)| dragged != Some(*image_id));
     if controls.clocks.is_empty() {
         return;
     }
     for (entity, mut billboard, frame_texture) in &mut billboard_query {
         let image_id = billboard.image_id;
+        if let Some((_, size)) = released.filter(|(released, _)| *released == image_id) {
+            billboard.source_size = Some(size);
+        }
         let Some(clock) = controls.clocks.get(&image_id) else {
             continue;
         };
@@ -1302,14 +1310,24 @@ pub(crate) fn apply_video_playback_frame(
                 (texture, true)
             }
         };
-        if refresh_geometry {
-            let probed_size = probe
-                .info()
-                .and_then(|info| info.video.as_ref())
-                .map(|video| UVec2::new(video.width, video.height));
-            billboard.source_size = frame
-                .video_picture_size(probed_size)
-                .or(billboard.source_size);
+        let video = probe.info().and_then(|info| info.video.as_ref());
+        let probed_size = video.map(|video| UVec2::new(video.width, video.height));
+        // Transparency of the video's own cannot be told from padding, so the
+        // bounds of a stream with an alpha channel only follow a seek. They
+        // would chase whatever moves in it otherwise.
+        let picture_size = if video.is_some_and(|video| video.opaque) {
+            frame.opaque_stream_picture_size(probed_size)
+        } else if refresh_geometry {
+            frame.video_picture_size(probed_size)
+        } else {
+            None
+        };
+        if let Some(size) = picture_size {
+            if dragged == Some(image_id) {
+                *held_size = Some((image_id, size));
+            } else if billboard.source_size != Some(size) {
+                billboard.source_size = Some(size);
+            }
         }
         frame_uploads.queue(&texture, frame);
     }
@@ -1376,6 +1394,8 @@ pub(crate) fn format_seconds_mmss(seconds: f32) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
     use crate::media_probe::{MediaInfo, MediaTrack};
 
@@ -1392,14 +1412,8 @@ mod tests {
         state
     }
 
-    #[test]
-    fn display_matrix_keeps_playback_picking_and_strip_on_the_picture() {
-        use crate::image_loading::BillboardSurfaceAssets;
-        use crate::media_decode::DecodedImage;
-        use crate::media_probe::receive_media_probes;
-        use crate::video_strip_layout::{place_strip_on_picture, STRIP_HEIGHT};
-        use std::time::{Duration, Instant};
-
+    /// The folder of rotated clips, or `None` where they cannot be played.
+    fn rotation_fixtures() -> Option<PathBuf> {
         if !["ffmpeg", "ffprobe"].into_iter().all(|program| {
             std::process::Command::new(program)
                 .arg("-version")
@@ -1407,13 +1421,120 @@ mod tests {
                 .is_ok_and(|output| output.status.success())
         }) {
             eprintln!("Skipping video playback test without ffmpeg and ffprobe");
-            return;
+            return None;
         }
         bevy::tasks::AsyncComputeTaskPool::get_or_init(|| {
             bevy::tasks::TaskPoolBuilder::new().num_threads(2).build()
         });
-        let fixtures =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/video-rotation");
+        Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/video-rotation"))
+    }
+
+    /// An app that plays the clip at `path` on the billboard it returns, which
+    /// the catalog lists at 320x180.
+    fn app_playing(path: PathBuf, probed: bool, duration_seconds: f32) -> (App, Entity) {
+        use crate::image_loading::BillboardSurfaceAssets;
+        use crate::media_probe::receive_media_probes;
+
+        let key: Arc<str> = path.to_str().unwrap().into();
+        let duration = Some(duration_seconds);
+        let mut probes = MediaProbes::default();
+        let missing = path.with_file_name("unreadable.mp4");
+        probes.request(&key, if probed { &path } else { &missing });
+        let mut controls = VideoControlsState::default();
+        controls.start_clock(VIDEO, &key, duration, 0.0);
+        let mut playback = VideoPlaybackState::default();
+        playback.activate(VIDEO, path, 128);
+        let mut app = App::new();
+        app.insert_resource(probes)
+            .insert_resource(controls)
+            .insert_resource(playback)
+            .insert_resource(MediaSettings::in_memory())
+            .init_resource::<VideoFrameUploads>()
+            .init_resource::<BillboardTierStore>()
+            .init_resource::<Assets<Image>>()
+            .init_resource::<Assets<StandardMaterial>>()
+            .add_systems(
+                Update,
+                (receive_media_probes, apply_video_playback_frame).chain(),
+            );
+
+        let world = app.world_mut();
+        let material = world
+            .resource_mut::<Assets<StandardMaterial>>()
+            .add(StandardMaterial::default());
+        let poster_crop = Transform::from_scale(Vec3::new(1.0, 0.5625, 1.0));
+        let surface = world.spawn(poster_crop).id();
+        let billboard = world
+            .spawn(MediaBillboard {
+                image_id: VIDEO,
+                point_key: None,
+                primary_rev: 0,
+                settings_key: key.clone(),
+                path: key,
+                is_video: true,
+                duration_seconds: duration,
+                source_size: Some(UVec2::new(320, 180)),
+                texture_side: 128,
+                surface_assets: BillboardSurfaceAssets {
+                    entity: Some(surface),
+                    material_handle: Some(material),
+                    texture_handle: None,
+                },
+            })
+            .id();
+        (app, billboard)
+    }
+
+    /// The part of the last frame the billboard was given that has a picture.
+    fn picture_in_frame(world: &World, billboard: Entity) -> (URect, u32) {
+        let billboard = world.get::<MediaBillboard>(billboard).unwrap();
+        let texture = billboard.surface_assets.texture_handle.as_ref().unwrap();
+        let (pixels, side) = world
+            .resource::<VideoFrameUploads>()
+            .queued_pixels(texture)
+            .unwrap();
+        let picture = crate::media_decode::DecodedImage::video_letterboxed(side, pixels.to_vec())
+            .atlas_content
+            .expect("a fixture frame has visible pixels");
+        (picture, side)
+    }
+
+    /// Checks the picking bounds and the control strip against the pixels of
+    /// the last frame.
+    fn assert_bounds_fit_the_frame(world: &World, billboard: Entity, name: &str) {
+        use crate::video_strip_layout::{place_strip_on_picture, STRIP_HEIGHT};
+
+        let (picture, side) = picture_in_frame(world, billboard);
+        let picture_extents = picture.size().as_vec2() / side as f32;
+        let billboard = world.get::<MediaBillboard>(billboard).unwrap();
+        let half_extents = billboard.content_half_extents(2.0);
+        assert_eq!(half_extents, picture_extents, "playback frame for {name}");
+        let hit = |x, y| {
+            ray_rect_hit(
+                Vec3::new(x, y, 1.0),
+                Vec3::NEG_Z,
+                &GlobalTransform::IDENTITY,
+                half_extents,
+            )
+            .is_some()
+        };
+        let landscape = picture.width() > picture.height();
+        assert_eq!(hit(0.8, 0.0), landscape);
+        assert_eq!(hit(0.0, 0.8), !landscape);
+        let strip = place_strip_on_picture(&Transform::IDENTITY, half_extents);
+        let strip_bottom =
+            strip.transform.translation.y - STRIP_HEIGHT * 0.5 * strip.transform.scale.y;
+        assert!((strip_bottom + picture_extents.y).abs() < 1e-4);
+        assert!(strip.width * strip.transform.scale.x <= 2.0 * picture_extents.x + 1e-4);
+    }
+
+    #[test]
+    fn display_matrix_keeps_playback_picking_and_strip_on_the_picture() {
+        use std::time::{Duration, Instant};
+
+        let Some(fixtures) = rotation_fixtures() else {
+            return;
+        };
         for (name, probed, first, after_seek) in [
             ("0", true, (320, 180), None),
             ("90", true, (180, 320), None),
@@ -1426,53 +1547,8 @@ mod tests {
             ("seek", true, (640, 360), Some((96, 128))),
         ] {
             let path = fixtures.join(format!("video-{name}.mp4"));
-            let key: Arc<str> = path.to_str().unwrap().into();
-            let mut probes = MediaProbes::default();
-            let missing = fixtures.join("unreadable.mp4");
-            probes.request(&key, if probed { &path } else { &missing });
-            let duration = Some(if after_seek.is_some() { 4.0 } else { 1.0 });
-            let mut controls = VideoControlsState::default();
-            controls.start_clock(VIDEO, &key, duration, 0.0);
-            let mut playback = VideoPlaybackState::default();
-            playback.activate(VIDEO, path, 128);
-            let mut app = App::new();
-            app.insert_resource(probes)
-                .insert_resource(controls)
-                .insert_resource(playback)
-                .insert_resource(MediaSettings::in_memory())
-                .init_resource::<VideoFrameUploads>()
-                .init_resource::<BillboardTierStore>()
-                .init_resource::<Assets<Image>>()
-                .init_resource::<Assets<StandardMaterial>>()
-                .add_systems(
-                    Update,
-                    (receive_media_probes, apply_video_playback_frame).chain(),
-                );
-
-            let world = app.world_mut();
-            let material = world
-                .resource_mut::<Assets<StandardMaterial>>()
-                .add(StandardMaterial::default());
-            let poster_crop = Transform::from_scale(Vec3::new(1.0, 0.5625, 1.0));
-            let surface = world.spawn(poster_crop).id();
-            let billboard = world
-                .spawn(MediaBillboard {
-                    image_id: VIDEO,
-                    point_key: None,
-                    primary_rev: 0,
-                    settings_key: key.clone(),
-                    path: key,
-                    is_video: true,
-                    duration_seconds: duration,
-                    source_size: Some(UVec2::new(320, 180)),
-                    texture_side: 128,
-                    surface_assets: BillboardSurfaceAssets {
-                        entity: Some(surface),
-                        material_handle: Some(material),
-                        texture_handle: None,
-                    },
-                })
-                .id();
+            let duration = if after_seek.is_some() { 4.0 } else { 1.0 };
+            let (mut app, billboard) = app_playing(path, probed, duration);
 
             for (generation, (width, height)) in
                 std::iter::once(first).chain(after_seek).enumerate()
@@ -1495,43 +1571,190 @@ mod tests {
                     std::thread::sleep(Duration::from_millis(2));
                 }
                 let world = app.world();
+                let shown = world.get::<MediaBillboard>(billboard).unwrap();
+                let surface = shown.surface_assets.entity.unwrap();
                 assert_eq!(world.get::<Transform>(surface), Some(&Transform::IDENTITY));
-                let billboard = world.get::<MediaBillboard>(billboard).unwrap();
-                assert_eq!(
-                    billboard.source_size,
-                    Some(UVec2::new(width, height)),
-                    "{name}"
-                );
-
-                let texture = billboard.surface_assets.texture_handle.as_ref().unwrap();
-                let (pixels, side) = world
-                    .resource::<VideoFrameUploads>()
-                    .queued_pixels(texture)
-                    .unwrap();
-                let visible = DecodedImage::video_letterboxed(side, pixels.to_vec())
-                    .atlas_content
-                    .expect("a fixture frame has visible pixels");
-                let picture_extents = visible.size().as_vec2() / side as f32;
-                let half_extents = billboard.content_half_extents(2.0);
-                assert_eq!(half_extents, picture_extents, "playback frame for {name}");
-                let hit = |x, y| {
-                    ray_rect_hit(
-                        Vec3::new(x, y, 1.0),
-                        Vec3::NEG_Z,
-                        &GlobalTransform::IDENTITY,
-                        half_extents,
-                    )
-                    .is_some()
-                };
-                assert_eq!(hit(0.8, 0.0), width > height);
-                assert_eq!(hit(0.0, 0.8), height > width);
-                let strip = place_strip_on_picture(&Transform::IDENTITY, half_extents);
-                let strip_bottom =
-                    strip.transform.translation.y - STRIP_HEIGHT * 0.5 * strip.transform.scale.y;
-                assert!((strip_bottom + picture_extents.y).abs() < 1e-4);
-                assert!(strip.width * strip.transform.scale.x <= 2.0 * picture_extents.x + 1e-4);
+                assert_eq!(shown.source_size, Some(UVec2::new(width, height)), "{name}");
+                assert_bounds_fit_the_frame(world, billboard, name);
             }
         }
+    }
+
+    /// Plays the clip until `end_seconds`, half a frame at a time and each only
+    /// once its frame is there.
+    fn play_to(app: &mut App, end_seconds: f32, mut each_step: impl FnMut(&mut World, f32)) {
+        use std::time::{Duration, Instant};
+
+        let settings = MediaSettings::in_memory();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            app.update();
+            let world = app.world_mut();
+            let mut controls = world.resource_mut::<VideoControlsState>();
+            let clock = controls.clock_mut(VIDEO);
+            clock.playing = true;
+            let seconds = clock.time_seconds;
+            each_step(world, seconds);
+            world.resource_scope(|world, mut controls: Mut<VideoControlsState>| {
+                let playback = world.resource::<VideoPlaybackState>();
+                if playback.shows_frame_at(VIDEO, seconds) {
+                    if seconds >= end_seconds {
+                        controls.clock_mut(VIDEO).playing = false;
+                    } else {
+                        let shown = |_, _| true;
+                        controls.advance_clocks(0.1, &settings, |_, _| AudioClock::Free, shown);
+                    }
+                }
+            });
+            let clock = app.world().resource::<VideoControlsState>().clock(VIDEO);
+            if !clock.unwrap().playing {
+                return;
+            }
+            assert!(Instant::now() < deadline, "stuck at {seconds} s");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn playing_into_another_picture_shape_moves_picking_and_strip_along() {
+        let Some(fixtures) = rotation_fixtures() else {
+            return;
+        };
+        let (mut app, billboard) = app_playing(fixtures.join("video-seek.mp4"), true, 4.0);
+        let mut shapes = Vec::new();
+        play_to(&mut app, 3.0, |world, seconds| {
+            if world.get::<VideoFrameTexture>(billboard).is_some() {
+                assert_bounds_fit_the_frame(world, billboard, &format!("{seconds} s"));
+                let shape = picture_in_frame(world, billboard).0.size();
+                if shapes.last() != Some(&shape) {
+                    shapes.push(shape);
+                }
+            }
+        });
+        assert_eq!(shapes, [UVec2::new(128, 72), UVec2::new(96, 128)]);
+        let controls = app.world().resource::<VideoControlsState>();
+        assert_eq!(controls.clocks[&VIDEO].seek_generation, 0, "nothing seeked");
+    }
+
+    #[test]
+    fn a_held_slider_stays_put_until_it_is_let_go_of() {
+        use crate::video_strip_layout::{place_strip_on_picture, StripLayout};
+
+        let Some(fixtures) = rotation_fixtures() else {
+            return;
+        };
+        let (mut app, billboard) = app_playing(fixtures.join("video-seek.mp4"), true, 4.0);
+        // Where the volume slider is with the current bounds, along its length.
+        let volume_slider = |world: &World| {
+            let shown = world.get::<MediaBillboard>(billboard).unwrap();
+            let half_extents = shown.content_half_extents(2.0);
+            let strip = place_strip_on_picture(&Transform::IDENTITY, half_extents);
+            let layout = StripLayout {
+                width: strip.width,
+                label_width: 80.0,
+                volume_popup_upward: strip.volume_popup_upward,
+            };
+            [0.0, 1.0].map(|end| {
+                let end = layout.volume().at(end).extend(0.0);
+                strip.transform.transform_point(end).y
+            })
+        };
+        let source_size = |app: &App| {
+            let shown = app.world().get::<MediaBillboard>(billboard).unwrap();
+            shown.source_size
+        };
+        let release = |app: &mut App| {
+            app.world_mut()
+                .resource_mut::<VideoControlsState>()
+                .end_slider_drag();
+            app.update();
+        };
+        let landscape = Some(UVec2::new(640, 360));
+        let portrait = Some(UVec2::new(96, 128));
+
+        play_to(&mut app, 1.0, |_, _| {});
+        assert_eq!(source_size(&app), landscape);
+        let [bottom, top] = volume_slider(app.world());
+        let pointer = bottom + (top - bottom) * 0.3;
+        let mut settings = MediaSettings::in_memory();
+        let path: Arc<str> = path();
+        app.world_mut()
+            .resource_mut::<VideoControlsState>()
+            .begin_volume_drag(VIDEO, &path, 0.3, &mut settings);
+        play_to(&mut app, 3.0, |world, seconds| {
+            let [bottom, top] = volume_slider(world);
+            world
+                .resource_mut::<VideoControlsState>()
+                .drag_slider_to((pointer - bottom) / (top - bottom), &mut settings);
+            let volume = settings.video(&path).volume;
+            assert!((volume - 0.3).abs() < 1e-4, "{volume} at {seconds} s");
+        });
+        assert_eq!(source_size(&app), landscape);
+        // The clip stands still now, so nothing but the release changes it.
+        release(&mut app);
+        assert_eq!(source_size(&app), portrait);
+        assert_bounds_fit_the_frame(app.world(), billboard, "a released volume");
+
+        // A held timeline seeks to the other shape, and back.
+        let show = |app: &mut App| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                app.update();
+                let world = app.world();
+                let clock = world.resource::<VideoControlsState>().clock(VIDEO).unwrap();
+                let playback = world.resource::<VideoPlaybackState>();
+                if playback.shows_frame_at(VIDEO, clock.time_seconds) {
+                    return picture_in_frame(world, billboard).0.size();
+                }
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        };
+        for (end, shown, released) in [(0.7, (96, 128), portrait), (0.1, (128, 72), landscape)] {
+            let mut controls = app.world_mut().resource_mut::<VideoControlsState>();
+            controls.begin_scrub(VIDEO, ScrubGrab::Track(0.1));
+            assert_eq!(show(&mut app), UVec2::new(128, 72));
+            assert_eq!(source_size(&app), portrait);
+            let mut controls = app.world_mut().resource_mut::<VideoControlsState>();
+            controls.drag_slider_to(end, &mut settings);
+            assert_eq!(show(&mut app), shown.into());
+            assert_eq!(source_size(&app), portrait);
+            release(&mut app);
+            assert_eq!(source_size(&app), released);
+        }
+    }
+
+    #[test]
+    fn a_band_in_a_transparent_video_is_not_taken_for_its_shape() {
+        if rotation_fixtures().is_none() {
+            return;
+        }
+        let folder = crate::ffmpeg_pipe::test_support::TempDirGuard::new("alpha-band");
+        let clip = folder.path().join("band.mov");
+        // Full at first, then only a band across the middle. It is not scaled,
+        // so the band keeps hard edges.
+        let picture = "color=black@0:s=128x72:r=5:d=2,format=argb,\
+            drawbox=w=128:h=72:color=red@1:t=fill:replace=1:enable='lt(t,1)',\
+            drawbox=y=24:w=128:h=24:color=red@1:t=fill:replace=1:enable='gte(t,1)'";
+        let made = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-f", "lavfi", "-i", picture, "-c:v", "qtrle"])
+            .arg(&clip)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let (mut app, billboard) = app_playing(clip, true, 2.0);
+        let mut shapes = Vec::new();
+        play_to(&mut app, 1.6, |world, seconds| {
+            if world.get::<VideoFrameTexture>(billboard).is_some() {
+                let shown = world.get::<MediaBillboard>(billboard).unwrap();
+                assert_eq!(shown.source_size, Some(UVec2::new(128, 72)), "{seconds} s");
+                let shape = picture_in_frame(world, billboard).0.size();
+                if shapes.last() != Some(&shape) {
+                    shapes.push(shape);
+                }
+            }
+        });
+        assert_eq!(shapes, [UVec2::new(128, 72), UVec2::new(128, 24)]);
     }
 
     #[test]

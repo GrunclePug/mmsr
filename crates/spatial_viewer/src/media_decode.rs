@@ -136,17 +136,36 @@ impl DecodedImage {
         }
     }
 
-    /// Picture size of a padded still or the first frame on a playback surface.
+    /// Picture size of a playback frame from a stream without an alpha channel.
+    /// All that is transparent is padding then, so the lines through the middle
+    /// tell exactly where the picture is, cheaply enough for every frame.
+    pub fn opaque_stream_picture_size(&self, source_size: Option<UVec2>) -> Option<UVec2> {
+        let side = self.side as usize;
+        let middle = side / 2;
+        let visible = |x: usize, y: usize| self.rgba[(y * side + x) * 4 + 3] > 0;
+        let across = |x: &usize| visible(*x, middle);
+        let down = |y: &usize| visible(middle, *y);
+        let width = (0..side).rfind(across)? + 1 - (0..side).find(across)?;
+        let height = (0..side).rfind(down)? + 1 - (0..side).find(down)?;
+        let picture = UVec2::new(width as u32, height as u32);
+        // The dimensions of the file are more exact than those of the scaled
+        // picture, as long as this is the picture they are of.
+        source_size
+            .into_iter()
+            .flat_map(|size| [size, size.yx()])
+            .find(|size| scales_to(*size, self.side, picture))
+            .or(Some(picture))
+    }
+
+    /// Picture size of a padded still, or of a playback frame that may have
+    /// transparency of its own.
     pub fn video_picture_size(&self, source_size: Option<UVec2>) -> Option<UVec2> {
         let visible = if self.video_letterboxed {
             self.atlas_content
         } else {
             detect_opaque_letterbox_rect(&self.rgba, self.side)
         };
-        source_size
-            .filter(|s| s.x > 0 && s.y > 0)
-            .and_then(|size| video_letterbox_geometry(self, size, visible).map(|(_, size)| size))
-            .or_else(|| visible.map(|rect| rect.size()))
+        video_picture(self, source_size, visible).map(|(_, size)| size)
     }
 }
 
@@ -177,6 +196,15 @@ fn letterbox_content_rect(source_size: UVec2, side: u32) -> Option<URect> {
     Some(URect::new(x, y, x + iw, y + ih))
 }
 
+/// Whether a source of `source_size` is scaled to a picture of this size in
+/// the square, give or take the rounding.
+fn scales_to(source_size: UVec2, side: u32, picture: UVec2) -> bool {
+    let expected = letterbox_content_rect(source_size, side)
+        .map_or(UVec2::splat(side), |content| content.size());
+    let off = expected.as_ivec2() - picture.as_ivec2();
+    source_size.min_element() > 0 && off.abs().max_element() <= 1
+}
+
 #[inline]
 fn rect_contains(outer: URect, inner: URect) -> bool {
     outer.min.x <= inner.min.x
@@ -202,20 +230,32 @@ fn video_letterbox_geometry(
         })
 }
 
+/// Where the picture is in a letterboxed video frame and the dimensions it is
+/// drawn at: the file's where they agree with what is visible, else those of
+/// what is. Loaded pictures and their Base/Mid tiles both go by this.
+fn video_picture(
+    decoded: &DecodedImage,
+    source_size: Option<UVec2>,
+    visible: Option<URect>,
+) -> Option<(URect, UVec2)> {
+    source_size
+        .filter(|s| s.x > 0 && s.y > 0)
+        .and_then(|size| video_letterbox_geometry(decoded, size, visible))
+        .or_else(|| visible.map(|rect| (rect, rect.size())))
+}
+
 /// The crop and the dimensions used to draw that same crop in Base/Mid.
 pub(crate) fn atlas_content_geometry(
     decoded: &DecodedImage,
     source_size: Option<UVec2>,
 ) -> (URect, UVec2) {
-    let crop = decoded.atlas_content.unwrap_or(decoded.content);
-    match source_size.filter(|s| s.x > 0 && s.y > 0) {
-        Some(size) if decoded.video_letterboxed => {
-            video_letterbox_geometry(decoded, size, decoded.atlas_content)
-                .unwrap_or((decoded.content, decoded.content.size()))
-        }
-        Some(size) => (crop, size),
-        None => (crop, crop.size()),
+    if decoded.video_letterboxed {
+        return video_picture(decoded, source_size, decoded.atlas_content)
+            .unwrap_or((decoded.content, decoded.content.size()));
     }
+    let crop = decoded.atlas_content.unwrap_or(decoded.content);
+    let size = source_size.filter(|s| s.x > 0 && s.y > 0);
+    (crop, size.unwrap_or(crop.size()))
 }
 
 /// Fallback full-frame scan of an FFmpeg `letterbox_filter` RGBA square for the
@@ -5419,6 +5459,58 @@ mod tests {
         assert_eq!(base.source_size, displayed_size);
         assert_eq!(mid.source_size, displayed_size);
         assert!(!base.has_alpha && !mid.has_alpha);
+    }
+
+    /// A letterboxed square with an opaque picture of this size.
+    fn letterboxed_rgba(side: u32, size: UVec2) -> Vec<u8> {
+        let corner = (UVec2::splat(side) - size) / 2;
+        let picture = URect::from_corners(corner, corner + size);
+        (0..side * side)
+            .flat_map(|index| {
+                let (x, y) = (index % side, index / side);
+                let inside = (picture.min.x..picture.max.x).contains(&x)
+                    && (picture.min.y..picture.max.y).contains(&y);
+                [0, 0, 0, if inside { u8::MAX } else { 0 }]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_frame_without_alpha_tells_its_own_shape() {
+        const SIDE: u32 = 128;
+        let file = Some(UVec2::new(1920, 1080));
+        for (picture, size) in [
+            ((128, 72), (1920, 1080)),
+            ((128, 71), (1920, 1080)),
+            ((72, 128), (1080, 1920)),
+            // All of these have room for, or fit into, the file's own shape.
+            ((128, 54), (128, 54)),
+            ((54, 128), (54, 128)),
+            ((128, 96), (128, 96)),
+            ((128, 128), (128, 128)),
+        ] {
+            let frame = DecodedImage::full(SIDE, letterboxed_rgba(SIDE, picture.into()));
+            let shown = frame.opaque_stream_picture_size(file);
+            assert_eq!(shown, Some(size.into()));
+            assert_eq!(frame.opaque_stream_picture_size(None), Some(picture.into()));
+        }
+        let nothing = DecodedImage::full(SIDE, vec![0; (SIDE * SIDE * 4) as usize]);
+        assert_eq!(nothing.opaque_stream_picture_size(file), None);
+    }
+
+    #[test]
+    fn a_loaded_video_still_and_its_tiles_have_one_shape() {
+        const SIDE: u32 = 128;
+        for picture in [(128, 72), (72, 128), (128, 54), (96, 128), (128, 96)] {
+            for file in [None, Some(UVec2::new(1920, 1080)), Some(UVec2::ONE)] {
+                let rgba = letterboxed_rgba(SIDE, picture.into());
+                let still = DecodedImage::video_letterboxed(SIDE, rgba);
+                let (crop, size) = atlas_content_geometry(&still, file);
+                assert_eq!(still.video_picture_size(file), Some(size), "{picture:?}");
+                let shape = |size: UVec2| size.x as f32 / size.y as f32;
+                assert!((shape(crop.size()) - shape(size)).abs() < 0.02);
+            }
+        }
     }
 
     #[test]

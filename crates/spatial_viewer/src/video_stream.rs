@@ -509,6 +509,7 @@ mod tests {
                 width: 16,
                 height: 16,
                 frame_rate,
+                opaque: true,
             }),
             audio_tracks: Vec::new(),
             subtitle_tracks: Vec::new(),

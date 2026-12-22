@@ -83,6 +83,8 @@ pub struct VideoStreamInfo {
     /// Average rate, falling back to the nominal one; `None` when the file
     /// reports neither.
     pub frame_rate: Option<f32>,
+    /// The stream is known to have no alpha channel.
+    pub opaque: bool,
 }
 
 /// One sound or subtitle track.
@@ -371,8 +373,8 @@ fn displayed_pixel_aspect(stream: &ProbeStream) -> f32 {
 
 fn probe_entries() -> String {
     format!(
-        "stream=index,codec_type,codec_name,width,height,start_time,sample_aspect_ratio,avg_frame_rate,r_frame_rate\
-         :stream_tags=language,title\
+        "stream=index,codec_type,codec_name,pix_fmt,width,height,start_time,sample_aspect_ratio,avg_frame_rate,r_frame_rate\
+         :stream_tags=language,title,alpha_mode\
          :stream_disposition=default,attached_pic\
          :{}\
          :format=duration,size,start_time",
@@ -398,6 +400,15 @@ fn probe_media(location: &MediaLocation) -> Result<MediaInfo> {
     Ok(media_info_from_report(report))
 }
 
+/// Whether FFmpeg's pixel format of this name has no alpha channel. One that
+/// is not listed counts as having one.
+fn is_opaque_format(name: &str) -> bool {
+    let starts_with = |prefixes: &[&str]| prefixes.iter().any(|prefix| name.starts_with(prefix));
+    starts_with(&[
+        "yuv", "nv", "p0", "p2", "p4", "y21", "gray", "gbrp", "rgb", "bgr", "uyvy", "yuyv",
+    ]) && !starts_with(&["yuva", "rgba", "bgra"])
+}
+
 fn media_info_from_report(report: ProbeReport) -> MediaInfo {
     let mut audio_tracks = Vec::new();
     let mut subtitle_tracks = Vec::new();
@@ -419,12 +430,16 @@ fn media_info_from_report(report: ProbeReport) -> MediaInfo {
                     stream.height.unwrap_or(0),
                     rotation,
                 );
+                // VP8 and VP9 have their alpha on the side, and say so in a tag.
+                let opaque = stream.tags.alpha_mode.is_none()
+                    && stream.pix_fmt.as_deref().is_some_and(is_opaque_format);
                 video = Some(VideoStreamInfo {
                     stream_index: stream.index,
                     codec: stream.codec_name,
                     width,
                     height,
                     frame_rate,
+                    opaque,
                 });
                 continue;
             }
@@ -509,6 +524,7 @@ struct ProbeStream {
     codec_type: String,
     #[serde(default)]
     codec_name: String,
+    pix_fmt: Option<String>,
     width: Option<u32>,
     height: Option<u32>,
     start_time: Option<String>,
@@ -533,6 +549,8 @@ impl ProbeStream {
 struct ProbeTags {
     language: Option<String>,
     title: Option<String>,
+    #[serde(alias = "ALPHA_MODE")]
+    alpha_mode: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -651,7 +669,7 @@ mod tests {
     const EPISODE_REPORT: &str = r#"{
         "streams": [
             {"index": 0, "codec_name": "hevc", "codec_type": "video", "width": 1920, "height": 1080,
-             "r_frame_rate": "24000/1001", "avg_frame_rate": "24000/1001",
+             "r_frame_rate": "24000/1001", "avg_frame_rate": "24000/1001", "pix_fmt": "yuv420p10le",
              "disposition": {"default": 1, "attached_pic": 0}, "tags": {"title": "Presented By EMBER"}},
             {"index": 1, "codec_name": "aac", "codec_type": "audio",
              "disposition": {"default": 1, "attached_pic": 0}, "tags": {"language": "eng", "title": "Golumpa@FUNI"}},
@@ -689,6 +707,26 @@ mod tests {
         assert_eq!(info.duration_seconds, Some(1441.5));
         assert_eq!(info.size_bytes, Some(851_673_088));
         assert_eq!(info.start_seconds, 0.042);
+    }
+
+    #[test]
+    fn only_a_stream_known_to_have_no_alpha_is_opaque() {
+        let opaque = |report: &str| {
+            let info = media_info_from_report(serde_json::from_str(report).unwrap());
+            info.video.unwrap().opaque
+        };
+        assert!(opaque(EPISODE_REPORT));
+        for format in [
+            "yuva420p", "gbrap", "bgra", "rgba64le", "argb", "pal8", "ya8", "ayuv",
+        ] {
+            assert!(!opaque(&EPISODE_REPORT.replace("yuv420p10le", format)));
+        }
+        assert!(!opaque(&EPISODE_REPORT.replace("pix_fmt", "unknown")));
+        let tagged = EPISODE_REPORT.replace(
+            r#"{"title": "Presented By EMBER"}"#,
+            r#"{"alpha_mode": "1"}"#,
+        );
+        assert!(!opaque(&tagged));
     }
 
     #[test]

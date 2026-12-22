@@ -1493,6 +1493,7 @@ mod tests {
                 width: 1920,
                 height: 1080,
                 frame_rate: Some(24000.0 / 1001.0),
+                opaque: true,
             }),
             audio_tracks: vec![track(1, 0, "aac", true), track(2, 1, "ac3", false)],
             subtitle_tracks: vec![
