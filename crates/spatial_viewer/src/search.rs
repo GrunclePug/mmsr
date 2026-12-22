@@ -517,8 +517,9 @@ mod tests {
         let mut scene = crate::tests::test_scene();
         scene.projection =
             crate::catalog_load::tests::test_snapshot(&[(1, [0.0; 3]), (2, [1.0; 3])], true)
-                .projection;
-        for point in &mut scene.projection.points {
+                .projection
+                .into();
+        for point in &mut Arc::make_mut(&mut scene.projection).points {
             point.group = Some(spatial_api::PointGroup {
                 key: "beach".to_owned(),
                 index: [0; 3],

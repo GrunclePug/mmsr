@@ -1123,6 +1123,14 @@ impl ArrangementStore {
         self.kept_revision = Some(arrangement.revision());
     }
 
+    /// What `view` would start out arranged as; see [`Self::switch_view`].
+    pub(crate) fn saved_contents(&self, view: &str, origin: Vec3) -> ArrangedContents {
+        self.views
+            .get(view)
+            .map(|saved| live_contents(saved, origin))
+            .unwrap_or_default()
+    }
+
     pub(crate) fn end_view(
         &mut self,
         arrangement: &mut ManualArrangement,

@@ -1197,7 +1197,8 @@ mod tests {
                 "image_id": 1, "path": "/m/a.mp4", "position": [0.0, 0.0, 0.0],
                 "media_type": "video", "status": "ready", "coordinate_labels": [null, null, null]
             });
-            scene.projection.points = vec![serde_json::from_value(video).unwrap()];
+            Arc::make_mut(&mut scene.projection).points =
+                vec![serde_json::from_value(video).unwrap()];
             let file = folder.path().join(DECLINED_FILE_NAME);
             let machine = machine(System::Linux, &["arch"], &programs);
             let mut app = App::new();
@@ -1477,7 +1478,7 @@ mod tests {
     fn having_pressed_install_the_user_is_not_asked_again() {
         for body in ["sleep 1", "exit 1"] {
             let (mut viewer, _, ran) = viewer_with_uv(body);
-            viewer.get::<ExplorerScene>().projection.points.clear();
+            viewer.get::<ExplorerScene>().projection = Arc::default();
             viewer.show_panel("media-index");
             viewer.wait(4.0);
             assert!(viewer.is_open());
@@ -1507,7 +1508,7 @@ mod tests {
         ] {
             let mut viewer = Viewer::new(&[]);
             let mut scene = viewer.get::<ExplorerScene>();
-            scene.projection.points.clear();
+            scene.projection = Arc::default();
             scene.client = SpatialApiClient::new(server);
             viewer.show_panel("ffmpeg");
             viewer.wait(3.0);

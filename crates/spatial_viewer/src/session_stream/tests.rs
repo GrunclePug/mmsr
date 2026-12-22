@@ -1,5 +1,5 @@
 use super::*;
-use crate::folders::ManualPlacement;
+use crate::folders::{FolderKey, ManualPlacement};
 use crate::{
     catalog_load::{
         apply_control_submit_requests,
@@ -7,6 +7,7 @@ use crate::{
     },
     effects::absolute_test_path,
     image_loading::make_test_resident,
+    manual_spacing::SelectionState,
     tests::test_scene,
 };
 use spatial_api::{ControlValue, ControlValues, PointStatus, SourceEntry, ViewKeyInput};
@@ -126,15 +127,20 @@ fn session_app() -> App {
 }
 
 fn install_test_stream(app: &mut App) -> crossbeam_channel::Sender<StreamUpdate> {
-    let (send, updates) = bounded(32);
     let mut session = session();
+    let send = connect_test_stream(&mut session);
+    session.source_request = Some(ProjectionRequest::new(10));
+    app.insert_resource(session);
+    send
+}
+
+fn connect_test_stream(session: &mut SessionStreamTask) -> crossbeam_channel::Sender<StreamUpdate> {
+    let (send, updates) = bounded(32);
     session.stream = Some(StreamConnection {
         load_cancel: Arc::default(),
         cancel: CancelToken::new(),
         updates,
     });
-    session.source_request = Some(ProjectionRequest::new(10));
-    app.insert_resource(session);
     send
 }
 
@@ -606,9 +612,8 @@ fn a_pending_folder_relayout_keeps_the_latest_capability_bits_and_table() {
     let generation = app.world().resource::<ExplorerScene>().folder_generation;
     let mut changed = previous.points[0].clone();
     changed.caps = vec![0];
-    app.world_mut()
-        .resource_mut::<ExplorerScene>()
-        .projection
+    let mut scene = app.world_mut().resource_mut::<ExplorerScene>();
+    Arc::make_mut(&mut scene.projection)
         .cap_table
         .push("file:local".into());
     let mut update = delta(1, 1);
@@ -1475,7 +1480,7 @@ fn viewport_round_trips_cube_coordinates_and_preserves_coalesced_requests() {
     else {
         unreachable!()
     };
-    scene.projection = *projection;
+    scene.projection = Arc::new(*projection);
     let camera = Transform::from_translation(cube_to_world([1.0, 2.0, 3.0], &scene));
     let report = ReportedState {
         frame: SessionFrame {
@@ -3795,4 +3800,729 @@ fn same_budget_gpu_yield_releases_atlas_staging_ring_and_acks_without_manual_que
                 }
             });
     }
+}
+
+/// Points 1 to `count` in a row, more than fit into one frame.
+fn row(count: usize) -> Vec<(usize, [f32; 3])> {
+    assert!(count > INLINE_PAGE_POINTS);
+    row_at(count, 0.0)
+}
+
+/// Points 1 to `count` in a row at `height`.
+fn row_at(count: usize, height: f32) -> Vec<(usize, [f32; 3])> {
+    (1..=count)
+        .map(|id| (id, [id as f32, height, 0.0]))
+        .collect()
+}
+
+/// Waits for the page being laid out and leaves it for the next frame.
+/// Returns what it was laid out under.
+fn finish_pending_page(app: &mut App) -> Option<FolderLayoutInput> {
+    let mut session = app.world_mut().resource_mut::<SessionStreamTask>();
+    let pending = session
+        .pending_page
+        .as_mut()
+        .expect("a page is being laid out");
+    let next = pending
+        .next
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the page is laid out");
+    let forecast = match &next.points {
+        NextPoints::LaidOut(page) => Some(page.forecast.clone()),
+        NextPoints::SameScene(_) => None,
+    };
+    let (send, receive) = bounded(1);
+    assert!(send.send(next).is_ok());
+    pending.next = receive;
+    forecast
+}
+
+/// What the scene would be laid out under if nothing changed it.
+fn current_layout(app: &App) -> FolderLayoutInput {
+    let scene = app.world().resource::<ExplorerScene>();
+    FolderViewState::clone(app.world().resource()).layout_input(
+        scene.billboard_world_size,
+        &scene.folders,
+        &app.world().resource::<CatalogLoadTask>().arrangement(),
+    )
+}
+
+fn shown_points(app: &App) -> usize {
+    app.world()
+        .resource::<ExplorerScene>()
+        .projection
+        .points
+        .len()
+}
+
+#[test]
+fn a_large_page_reaches_the_scene_whole_in_a_later_frame() {
+    let mut app = session_app();
+    let stream = install_test_stream(&mut app);
+    send(
+        &stream,
+        viewed("session-1", "shapes", snapshot(1, 1, &[(1, [0.0; 3])])),
+    );
+    app.update();
+    let view = |app: &App| {
+        app.world()
+            .resource::<ArrangementStore>()
+            .current_view()
+            .map(str::to_owned)
+    };
+    let first_view = view(&app);
+
+    let mut large = snapshot(2, 7, &row(600));
+    if let CatalogStreamEvent::Snapshot { panel, .. } = &mut large {
+        panel.revision = 11;
+        panel.summary = "Second panel".into();
+    }
+    send(&stream, viewed("session-1", "dimensions", large));
+    // Read only once the page is on show, so it cannot overtake it.
+    let mut remove = delta(2, 7);
+    if let CatalogStreamEvent::Delta { removals, .. } = &mut remove {
+        removals.push("key-600".to_owned());
+    }
+    app.update();
+    send(&stream, remove);
+    assert_eq!(shown_points(&app), 1);
+    assert_eq!(view(&app), first_view);
+    assert_eq!(
+        app.world().resource::<ControlPanelState>().panel().summary,
+        "Stream panel"
+    );
+    let session = app.world().resource::<SessionStreamTask>();
+    assert_eq!(session.coord_revision(), 1);
+    assert!(session.page_pending());
+    finish_pending_page(&mut app);
+
+    app.update();
+    assert_eq!(shown_points(&app), 600);
+    assert_ne!(view(&app), first_view);
+    assert_eq!(
+        app.world().resource::<ControlPanelState>().panel().summary,
+        "Second panel"
+    );
+    let scene = app.world().resource::<ExplorerScene>();
+    assert_eq!(scene.image_points.len(), 600);
+    let session = app.world().resource::<SessionStreamTask>();
+    assert_eq!(session.coord_revision(), 7);
+    assert!(session.index.is_coherent_with(&scene.projection.points));
+
+    app.world_mut()
+        .resource_mut::<SessionStreamTask>()
+        .last_projection_rebuild = None;
+    app.update();
+    finish_pending_page(&mut app);
+    app.update();
+    assert_eq!(shown_points(&app), 599);
+    let scene = app.world().resource::<ExplorerScene>();
+    assert!(app
+        .world()
+        .resource::<SessionStreamTask>()
+        .index
+        .is_coherent_with(&scene.projection.points));
+}
+
+#[test]
+fn a_large_page_swap_keeps_what_the_user_has_going() {
+    let mut app = session_app();
+    app.init_resource::<crate::arrangement_history::ArrangementHistory>()
+        .init_resource::<crate::live_windows::WindowArrangement>()
+        .init_resource::<SelectionState>();
+    let stream = install_test_stream(&mut app);
+    send(
+        &stream,
+        viewed("session-1", "shapes", snapshot(1, 1, &row(600))),
+    );
+    app.update();
+    finish_pending_page(&mut app);
+    app.update();
+    let point = app.world().resource::<ExplorerScene>().image_points[0].clone();
+    let (entity, texture) = make_test_resident(app.world_mut(), point);
+    app.world_mut()
+        .resource_mut::<SelectionState>()
+        .select_only_images([1, 2]);
+    let record = |app: &mut App| {
+        app.world_mut()
+            .run_system_cached(
+                |mut history: ResMut<crate::arrangement_history::ArrangementHistory>,
+                 task: Res<CatalogLoadTask>,
+                 windows: Res<crate::live_windows::WindowArrangement>| {
+                    history.record(&task.arrangement(), &windows);
+                },
+            )
+            .unwrap();
+    };
+    record(&mut app);
+
+    send(&stream, upsert(added_point(900)));
+    app.world_mut()
+        .resource_mut::<SessionStreamTask>()
+        .last_projection_rebuild = None;
+    app.update();
+    finish_pending_page(&mut app);
+    // The user moves an image and opens a folder while the page is laid out.
+    let folder = crate::folders::FolderKey::group("elsewhere");
+    app.world()
+        .resource::<CatalogLoadTask>()
+        .arrangement()
+        .place(3, ManualPlacement::Loose(Vec3::new(5.0, 6.0, 7.0)));
+    record(&mut app);
+    app.world_mut()
+        .resource_mut::<FolderViewState>()
+        .toggle(&folder, 1.0);
+    app.update();
+
+    assert_eq!(shown_points(&app), 601);
+    let scene = app.world().resource::<ExplorerScene>();
+    let moved = scene.image_points.iter().find(|point| point.image_id == 3);
+    assert_eq!(moved.unwrap().position, Vec3::new(5.0, 6.0, 7.0));
+    let folder_view = app.world().resource::<FolderViewState>();
+    assert!(folder_view.is_open(&folder));
+    assert_eq!(scene.folders.revision, folder_view.revision());
+    let selected: HashSet<_> = app
+        .world()
+        .resource::<SelectionState>()
+        .selected()
+        .collect();
+    assert_eq!(selected, HashSet::from([1, 2]));
+    let loading = app.world().resource::<ImageLoadingState>();
+    assert_eq!(loading.loaded_entity(1), Some(entity));
+    assert!(app.world().resource::<Assets<Image>>().contains(texture));
+    let history = app
+        .world()
+        .resource::<crate::arrangement_history::ArrangementHistory>();
+    assert!(history.can_undo());
+}
+
+#[test]
+fn a_large_page_is_laid_out_once_for_the_view_it_opens() {
+    let mut app = session_app();
+    let stream = install_test_stream(&mut app);
+    let show = |app: &mut App, layout: &str, epoch: u64| {
+        send(
+            &stream,
+            viewed("session-1", layout, snapshot(epoch, epoch, &row(600))),
+        );
+        app.update();
+        let forecast = finish_pending_page(app).expect("a new layout");
+        app.update();
+        assert_eq!(shown_points(app), 600);
+        assert!(
+            forecast.same_layout(&current_layout(app)),
+            "{layout} was laid out under something else"
+        );
+    };
+    show(&mut app, "shapes", 1);
+    place_key_1(&mut app, Vec3::X);
+    show(&mut app, "dimensions", 2);
+    assert_eq!(key_1_placement(&app), None);
+    show(&mut app, "shapes", 3);
+    assert_eq!(key_1_placement(&app), Some(ManualPlacement::Loose(Vec3::X)));
+}
+
+#[test]
+fn a_page_of_a_session_that_ended_never_reaches_the_scene() {
+    let mut app = session_app();
+    let stream = install_test_stream(&mut app);
+    send(&stream, snapshot(1, 1, &[(1, [0.0; 3])]));
+    app.update();
+    send(&stream, snapshot(1, 1, &row(600)));
+    app.update();
+    finish_pending_page(&mut app);
+    let mut session = app.world_mut().resource_mut::<SessionStreamTask>();
+    session.reset_session();
+    session.reset_scene = true;
+    app.update();
+    assert_eq!(shown_points(&app), 0);
+    let session = app.world().resource::<SessionStreamTask>();
+    assert!(!session.page_pending());
+    assert!(session.stable_positions.is_empty());
+}
+
+#[test]
+fn stopping_a_load_keeps_the_page_that_had_arrived() {
+    let mut app = session_app();
+    let stream = install_test_stream(&mut app);
+    send(&stream, snapshot(1, 1, &row(600)));
+    app.update();
+    let client = SpatialApiClient::new("http://127.0.0.1:1");
+    app.world_mut()
+        .resource_mut::<SessionStreamTask>()
+        .stop_loading(&client);
+    finish_pending_page(&mut app);
+    app.update();
+    assert_eq!(shown_points(&app), 600);
+}
+
+#[test]
+fn no_viewport_is_reported_in_coordinates_that_are_not_on_show_yet() {
+    let mut app = session_app();
+    app.init_resource::<PauseMenuState>()
+        .init_resource::<spatial_viewer_ui::ControlBindings>()
+        .init_resource::<spatial_viewer_ui::ControlInputState>()
+        .init_resource::<spatial_viewer_ui::TypingFocus>()
+        .init_resource::<ButtonInput<KeyCode>>()
+        .init_resource::<ButtonInput<MouseButton>>()
+        .add_systems(Update, report_session_viewport.after(poll_session_stream));
+    let stream = install_test_stream(&mut app);
+    app.world_mut().resource_mut::<SessionStreamTask>().viewport = Some(ViewportSender::start(
+        SpatialApiClient::new("http://127.0.0.1:1"),
+    ));
+    let reported = |app: &App| {
+        let session = app.world().resource::<SessionStreamTask>();
+        let last = session.cadence.last_state.as_ref();
+        last.map(|state| state.frame.coord_revision)
+    };
+    send(&stream, snapshot(1, 1, &[(1, [0.0; 3])]));
+    app.update();
+    assert_eq!(reported(&app), Some(1));
+    send(&stream, snapshot(2, 2, &row(600)));
+    app.update();
+    assert_eq!(reported(&app), Some(1));
+    finish_pending_page(&mut app);
+    app.update();
+    assert_eq!(reported(&app), Some(2));
+}
+
+/// Runs frames until the stream is read and nothing is being laid out.
+fn settle(app: &mut App) {
+    loop {
+        app.update();
+        let session = app.world().resource::<SessionStreamTask>();
+        if session.page_pending() {
+            finish_pending_page(app);
+        } else if session
+            .stream
+            .as_ref()
+            .is_none_or(|stream| stream.updates.is_empty())
+        {
+            return;
+        }
+    }
+}
+
+/// The heights the points stand at.
+fn shown_heights(app: &App) -> std::collections::BTreeSet<i32> {
+    let points = &app.world().resource::<ExplorerScene>().projection.points;
+    points
+        .iter()
+        .map(|point| point.position[1] as i32)
+        .collect()
+}
+
+#[test]
+fn of_two_coordinate_revisions_in_one_frame_the_newer_one_shows() {
+    let mut app = session_app();
+    let stream = install_test_stream(&mut app);
+    send(&stream, snapshot(1, 1, &row_at(3, 0.0)));
+    app.update();
+    send(&stream, snapshot(1, 2, &row_at(3, 20.0)));
+    send(&stream, snapshot(1, 3, &row_at(3, 30.0)));
+    app.update();
+    assert_eq!(shown_heights(&app), [30].into());
+}
+
+#[test]
+fn of_the_coordinate_revisions_that_arrive_during_a_layout_the_newest_shows() {
+    let mut app = session_app();
+    let stream = install_test_stream(&mut app);
+    send(&stream, snapshot(1, 1, &row_at(600, 10.0)));
+    app.update();
+    send(&stream, snapshot(1, 2, &row_at(600, 20.0)));
+    send(&stream, snapshot(1, 3, &row_at(600, 30.0)));
+    settle(&mut app);
+    assert_eq!(shown_heights(&app), [30].into());
+    send(&stream, snapshot(1, 3, &row_at(600, 30.0)));
+    settle(&mut app);
+    assert_eq!(shown_heights(&app), [30].into());
+}
+
+/// A number below `limit`, the next of the sequence `state` is at.
+fn random(state: &mut u64, limit: usize) -> usize {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    (*state >> 16) as usize % limit
+}
+
+/// Sends random snapshots and deltas, read in random batches. Where a point
+/// stands follows from the revision, so what must show in the end is known.
+fn show_random_pages(seed: u64, revisions_change: bool) {
+    let mut rng = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let mut app = session_app();
+    let stream = install_test_stream(&mut app);
+    let mut expected = std::collections::BTreeSet::new();
+    let mut revision = 1;
+    let height = |revision: u64| revision as f32 * 10.0;
+    for step in 0..60 {
+        if step == 0 || random(&mut rng, 4) == 0 {
+            revision += u64::from(revisions_change && random(&mut rng, 2) == 0);
+            let count = [3, 40, 501, 900][random(&mut rng, 4)];
+            send(
+                &stream,
+                snapshot(1, revision, &row_at(count, height(revision))),
+            );
+            expected = (1..=count).collect();
+        } else {
+            let mut event = delta(1, revision);
+            if let CatalogStreamEvent::Delta {
+                upserts, removals, ..
+            } = &mut event
+            {
+                let ids: std::collections::BTreeSet<_> = (0..random(&mut rng, 30))
+                    .map(|_| 1 + random(&mut rng, 1200))
+                    .collect();
+                for id in ids {
+                    if random(&mut rng, 2) == 0 {
+                        let mut point = added_point(id);
+                        point.position = [id as f32, height(revision), 0.0];
+                        upserts.push(point);
+                        expected.insert(id);
+                    } else {
+                        removals.push(format!("key-{id}"));
+                        expected.remove(&id);
+                    }
+                }
+            }
+            send(&stream, event);
+        }
+        if random(&mut rng, 5) == 0 {
+            app.world_mut()
+                .resource_mut::<FolderViewState>()
+                .toggle(&crate::folders::FolderKey::group("elsewhere"), 1.0);
+        }
+        for _ in 0..random(&mut rng, 3) {
+            app.update();
+        }
+        if stream.len() > 25 {
+            settle(&mut app);
+        }
+    }
+    let mut last = delta(1, revision);
+    if let CatalogStreamEvent::Delta { complete, .. } = &mut last {
+        *complete = Some(true);
+    }
+    send(&stream, last);
+    settle(&mut app);
+
+    let scene = app.world().resource::<ExplorerScene>();
+    let points = &scene.projection.points;
+    let shown: std::collections::BTreeSet<_> = points.iter().map(|point| point.image_id).collect();
+    assert_eq!(shown, expected, "seed {seed}");
+    assert_eq!(scene.image_points.len(), expected.len(), "seed {seed}");
+    let session = app.world().resource::<SessionStreamTask>();
+    assert!(session.index.is_coherent_with(points), "seed {seed}");
+    let heights = expected.iter().map(|_| height(revision) as i32).collect();
+    assert_eq!(shown_heights(&app), heights, "seed {seed}");
+}
+
+#[test]
+fn random_pages_end_in_the_newest_points_and_coordinates() {
+    for seed in 1..=20 {
+        show_random_pages(seed, false);
+        show_random_pages(seed, true);
+    }
+}
+
+/// Stops the load and loads the same sources again. Returns the stream of
+/// the session that opens.
+fn stop_and_load_again(app: &mut App) -> crossbeam_channel::Sender<StreamUpdate> {
+    let client = SpatialApiClient::new("http://127.0.0.1:1");
+    let mut session = app.world_mut().resource_mut::<SessionStreamTask>();
+    let capability = CAPABILITY_SESSION_LOAD_CONTROL.to_owned();
+    session.capabilities.insert(capability);
+    session.stop_loading(&client);
+    session.start(client, ProjectionRequest::new(10), None);
+    connect_test_stream(&mut session)
+}
+
+/// `event` as a session named `id` sends it.
+fn from_session(id: &str, mut event: CatalogStreamEvent) -> CatalogStreamEvent {
+    if let CatalogStreamEvent::Snapshot { session_id, .. } = &mut event {
+        *session_id = Some(id.to_owned());
+    }
+    event
+}
+
+#[test]
+fn a_page_of_a_stopped_session_stays_out_of_the_next_one() {
+    let mut app = session_app();
+    let stream = install_test_stream(&mut app);
+    send(&stream, snapshot(1, 1, &[(1, [0.0; 3])]));
+    app.update();
+    let mut page = snapshot(1, 1, &row(600));
+    if let CatalogStreamEvent::Snapshot {
+        submit_rejections, ..
+    } = &mut page
+    {
+        submit_rejections.push(spatial_api::SubmitRejection {
+            serial: 5,
+            submit_seq: 1,
+            message: "Not now".to_owned(),
+            clear_drafts: false,
+        });
+    }
+    send(&stream, page);
+    app.update();
+    assert!(app.world().resource::<SessionStreamTask>().page_pending());
+
+    let stream = stop_and_load_again(&mut app);
+    settle(&mut app);
+    assert_eq!(shown_points(&app), 1);
+    // The next session counts its rejections from one again.
+    assert_eq!(app.world().resource::<SessionStreamTask>().rejection_ack, 0);
+
+    send(
+        &stream,
+        from_session("session-2", snapshot(1, 1, &row(700))),
+    );
+    settle(&mut app);
+    assert_eq!(shown_points(&app), 700);
+}
+
+#[test]
+fn a_change_to_a_small_page_copies_none_of_it() {
+    let mut app = session_app();
+    let stream = install_test_stream(&mut app);
+    send(&stream, snapshot(1, 1, &row_at(3, 0.0)));
+    app.update();
+    let parts = |app: &App| {
+        let session = app.world().resource::<SessionStreamTask>();
+        let scene = app.world().resource::<ExplorerScene>();
+        (
+            scene.projection.points.as_ptr() as usize,
+            Arc::as_ptr(&session.index) as usize,
+            Arc::as_ptr(&session.stable_positions) as usize,
+        )
+    };
+    let before = parts(&app);
+    let mut changed = added_point(2);
+    changed.path = "elsewhere.png".to_owned();
+    let mut event = upsert(changed);
+    if let CatalogStreamEvent::Delta { complete, .. } = &mut event {
+        *complete = Some(true);
+    }
+    send(&stream, event);
+    app.update();
+    let scene = app.world().resource::<ExplorerScene>();
+    let paths = scene.projection.points.iter().map(|point| &point.path);
+    assert!(paths.into_iter().any(|path| path == "elsewhere.png"));
+    assert_eq!(parts(&app), before);
+}
+
+#[test]
+fn a_source_the_host_added_outlives_the_page_it_came_with() {
+    for expired in [false, true] {
+        let mut app = session_app();
+        let stream = install_test_stream(&mut app);
+        send(&stream, snapshot(1, 1, &[(1, [0.0; 3])]));
+        app.update();
+        send(&stream, snapshot(1, 1, &row(600)));
+        let sources = vec![source_entry("old", "/old"), source_entry("added", "/added")];
+        send(
+            &stream,
+            CatalogStreamEvent::SourcesUpdated {
+                session_id: "session-1".to_owned(),
+                sources: sources.clone(),
+                roots: vec!["/old".to_owned(), "/added".to_owned()],
+                added_entry_id: None,
+                persist: false,
+            },
+        );
+        app.update();
+
+        // The page is dropped before it is laid out.
+        let client = SpatialApiClient::new("http://127.0.0.1:1");
+        let mut session = app.world_mut().resource_mut::<SessionStreamTask>();
+        assert!(session.page_pending());
+        if expired {
+            session.reset_scene = true;
+            session.reopen_expired_session(&client, "");
+        } else {
+            let mut request = ProjectionRequest::new(10);
+            request.force_reload = true;
+            session.start(client, request, None);
+        }
+        assert!(!session.page_pending());
+        let _stream = connect_test_stream(&mut session);
+        settle(&mut app);
+
+        assert_eq!(app.world().resource::<StartMenuState>().sources, sources);
+    }
+}
+
+#[test]
+fn a_large_page_settles_the_submit_it_reports_applied() {
+    let sized = |size, applied_submit_seq, epoch| {
+        let mut event = sized_snapshot(size, applied_submit_seq);
+        let CatalogStreamEvent::Snapshot {
+            projection: large, ..
+        } = snapshot(1, 1, &row(600))
+        else {
+            unreachable!()
+        };
+        if let CatalogStreamEvent::Snapshot {
+            projection,
+            stream_epoch,
+            ..
+        } = &mut event
+        {
+            *projection = large;
+            *stream_epoch = epoch;
+        }
+        event
+    };
+    let mut app = session_app();
+    app.add_systems(
+        Update,
+        apply_control_submit_requests.before(poll_session_stream),
+    );
+    let stream = install_test_stream(&mut app);
+    send(&stream, sized(1.0, 0, 1));
+    settle(&mut app);
+    let seq = {
+        let mut controls = app.world_mut().resource_mut::<ControlPanelState>();
+        controls.set_value("size", ControlValue::Number(4.4));
+        controls.submit(Some("size".to_owned()));
+        controls.take_pending_submit().unwrap().seq
+    };
+    let (_unanswered, reply) = bounded(1);
+    let mut session = app.world_mut().resource_mut::<SessionStreamTask>();
+    let frame = session.frame.clone().unwrap();
+    session.submission = Some(ControlRequest {
+        reply,
+        frame,
+        seq,
+        sequenced: true,
+        values: ControlValues::new(),
+    });
+
+    // The stream resumes under a new epoch, which gives the request up, and
+    // its first page says the server applied it, rounded.
+    send(&stream, sized(4.0, seq, 2));
+    app.update();
+    assert!(app.world().resource::<SessionStreamTask>().page_pending());
+    settle(&mut app);
+    app.update();
+
+    let controls = app.world().resource::<ControlPanelState>();
+    assert_eq!(controls.value("size"), Some(&ControlValue::Number(4.0)));
+    assert!(!controls.is_edited("size"));
+}
+
+#[test]
+fn a_folder_change_landing_before_the_page_counts_its_labels_once() {
+    let labelled = |label: &str| {
+        let mut event = snapshot(1, 1, &row(600));
+        if let CatalogStreamEvent::Snapshot { projection, .. } = &mut event {
+            for point in &mut projection.points {
+                point.group = Some(spatial_api::PointGroup {
+                    key: "album".to_owned(),
+                    index: [0; 3],
+                    offset: point.position,
+                });
+                point.coordinate_labels[0] = Some(label.to_owned());
+            }
+        }
+        event
+    };
+    let shared = |app: &App| {
+        app.world().resource::<ExplorerScene>().folders.folders[0].shared_coordinates[0].clone()
+    };
+    let mut app = session_app();
+    let stream = install_test_stream(&mut app);
+    send(&stream, labelled("before"));
+    settle(&mut app);
+    assert_eq!(shared(&app).as_deref(), Some("before"));
+
+    // Every image in the folder gets a new label, along with a change that
+    // needs a new page.
+    let before = app.world().resource::<ExplorerScene>().projection.clone();
+    let CatalogStreamEvent::Snapshot { projection, .. } = labelled("after") else {
+        unreachable!()
+    };
+    let mut labels = delta(1, 1);
+    if let CatalogStreamEvent::Delta { upserts, .. } = &mut labels {
+        *upserts = projection.points;
+    }
+    send(&stream, labels);
+    let mut unknown = delta(1, 1);
+    if let CatalogStreamEvent::Delta { removals, .. } = &mut unknown {
+        removals.push("key-unknown".to_owned());
+    }
+    send(&stream, unknown);
+    let mut session = app.world_mut().resource_mut::<SessionStreamTask>();
+    session.last_projection_rebuild = None;
+    app.update();
+
+    assert!(app.world().resource::<SessionStreamTask>().page_pending());
+
+    // The folder was being opened meanwhile, from the images as they were, and
+    // that lands first.
+    let mut folder_view = app.world_mut().resource_mut::<FolderViewState>();
+    folder_view.toggle(&FolderKey::group("album"), 1.0);
+    let mut folder_view = folder_view.clone();
+    let scene = app.world().resource::<ExplorerScene>();
+    let task = app.world().resource::<CatalogLoadTask>();
+    let opened = folder_view.layout_input(
+        scene.billboard_world_size,
+        &scene.folders,
+        &task.arrangement(),
+    );
+    let mut session = app.world_mut().resource_mut::<SessionStreamTask>();
+    let pending = session.pending_page.as_mut().unwrap();
+    let (send_page, receive) = bounded(1);
+    let page = std::mem::replace(&mut pending.next, receive);
+    let mut task = app.world_mut().resource_mut::<CatalogLoadTask>();
+    task.start_relayout(before, opened);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !app.world_mut().resource_mut::<CatalogLoadTask>().is_idle() {
+        assert!(Instant::now() < deadline, "the folder never opened");
+        std::thread::sleep(Duration::from_millis(1));
+        app.update();
+    }
+    let page = page.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(send_page.send(page).is_ok());
+    settle(&mut app);
+
+    assert_eq!(shared(&app).as_deref(), Some("after"));
+}
+
+#[test]
+fn a_stopped_sessions_rejections_do_not_hide_the_next_ones() {
+    let rejected = |serial, message: &str, mut event| {
+        if let CatalogStreamEvent::Snapshot {
+            submit_rejections, ..
+        } = &mut event
+        {
+            submit_rejections.push(spatial_api::SubmitRejection {
+                serial,
+                submit_seq: 1,
+                message: message.to_owned(),
+                clear_drafts: false,
+            });
+        }
+        event
+    };
+    let mut app = session_app();
+    let stream = install_test_stream(&mut app);
+    send(&stream, rejected(5, "old", snapshot(1, 1, &row(600))));
+    app.update();
+    let client = SpatialApiClient::new("http://127.0.0.1:1");
+    app.world_mut()
+        .resource_mut::<SessionStreamTask>()
+        .stop_loading(&client);
+    settle(&mut app);
+
+    let mut session = app.world_mut().resource_mut::<SessionStreamTask>();
+    session.start(client, ProjectionRequest::new(10), None);
+    let stream = connect_test_stream(&mut session);
+    let page = from_session("session-2", snapshot(1, 1, &[(1, [0.0; 3])]));
+    send(&stream, rejected(1, "new", page));
+    settle(&mut app);
+
+    let controls = app.world().resource::<ControlPanelState>();
+    assert_eq!(controls.last_error.as_deref(), Some("new"));
 }

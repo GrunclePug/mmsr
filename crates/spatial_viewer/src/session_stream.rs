@@ -1,4 +1,9 @@
 //! Long-lived catalog sessions, fenced updates, and asynchronous viewport reports.
+//!
+//! A page too large to lay out within a frame is laid out on a background
+//! thread ([`PendingPage`]). Until it is done the stream is not read and
+//! nothing that came with the page is applied, so the page, its view, panel
+//! and arrangement all change in one frame, in the order the server sent them.
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -46,8 +51,9 @@ use crate::{
         ProjectionMetadataSlots, SceneReloadAssets, SceneReloadQueries, StablePositions,
         StreamPointIdentity,
     },
+    drop_in_background,
     fit_view::{manual_camera_input, CameraFlight},
-    folders::FolderViewState,
+    folders::{FolderLayoutInput, FolderViewState, PointKeys},
     image_loading::ImageLoadingState,
     indexed_projection::{DeltaReport, ProjectionIndex},
     item_actions::ItemActions,
@@ -89,6 +95,9 @@ const DIMENSIONS_LAYOUT_ID: &str = "dimensions";
 const RECONNECT_DELAYS_MS: [u64; 5] = [250, 500, 1000, 2000, 5000];
 const MOVE_INTERVAL: Duration = Duration::from_millis(250);
 const PROJECTION_REBUILD_INTERVAL: Duration = Duration::from_millis(250);
+/// Pages of up to this many points are laid out in the frame they arrive in,
+/// which takes less time than waiting a frame for a background thread.
+const INLINE_PAGE_POINTS: usize = 500;
 const DWELL_INTERVAL: Duration = Duration::from_millis(400);
 /// Shortest time between frames while the GPU is yielded.
 const YIELD_FRAME_INTERVAL: Duration = Duration::from_millis(33);
@@ -217,6 +226,133 @@ struct ControlRequest {
     values: ControlValues,
 }
 
+/// One step from the page on show to the next one.
+enum PageStep {
+    Snapshot {
+        projection: Box<ProjectionPage>,
+        /// It opens a session or a coordinate revision, so its points do not
+        /// keep the places they had.
+        new_coordinates: bool,
+    },
+    Delta(PointDelta),
+}
+
+/// The points a session shows and what goes with them. The parts are shared
+/// so a background thread can work the next page out from them while they
+/// stay as they are.
+struct SessionPage {
+    projection: Arc<ProjectionPage>,
+    index: Arc<ProjectionIndex>,
+    stable_positions: Arc<StablePositions>,
+}
+
+impl SessionPage {
+    /// Takes `steps` in the order the stream sent them. Returns whether the
+    /// scene has to be laid out again.
+    fn advance(&mut self, steps: Vec<PageStep>) -> bool {
+        let mut lay_out = false;
+        for step in steps {
+            match step {
+                PageStep::Snapshot {
+                    mut projection,
+                    new_coordinates,
+                } => {
+                    if new_coordinates {
+                        self.stable_positions = Arc::default();
+                    }
+                    let identities: HashSet<_> = projection
+                        .points
+                        .iter()
+                        .map(StreamPointIdentity::of)
+                        .collect();
+                    let stable_positions = Arc::make_mut(&mut self.stable_positions);
+                    stable_positions.retain(|key, _| identities.contains(key));
+                    stabilize_streamed_projection_positions(&mut projection, stable_positions);
+                    self.index = Arc::new(ProjectionIndex::build(&projection.points));
+                    self.projection = Arc::new(*projection);
+                    lay_out = true;
+                }
+                PageStep::Delta(delta) => {
+                    lay_out |= delta
+                        .apply(
+                            Arc::make_mut(&mut self.projection),
+                            Arc::make_mut(&mut self.index),
+                            Arc::make_mut(&mut self.stable_positions),
+                        )
+                        .needs_scene_update();
+                }
+            }
+        }
+        lay_out
+    }
+}
+
+/// A page laid out for the scene.
+struct LaidOutPage {
+    prepared: PreparedProjection,
+    point_keys: PointKeys,
+    /// What it was laid out under.
+    forecast: FolderLayoutInput,
+}
+
+impl LaidOutPage {
+    fn new(projection: Arc<ProjectionPage>, forecast: FolderLayoutInput) -> Self {
+        let point_keys = PointKeys::new(&projection, true);
+        let prepared = PreparedProjection::new(
+            LoadedCatalog {
+                panel: None,
+                projection: Arc::unwrap_or_clone(projection),
+                complete: true,
+                roots: None,
+            },
+            &forecast,
+        );
+        Self {
+            prepared,
+            point_keys,
+            forecast,
+        }
+    }
+}
+
+/// The next page, worked out away from the scene.
+struct NextPage {
+    index: Arc<ProjectionIndex>,
+    stable_positions: Arc<StablePositions>,
+    points: NextPoints,
+}
+
+enum NextPoints {
+    LaidOut(Box<LaidOutPage>),
+    /// Nothing the scene draws changed.
+    SameScene(Arc<ProjectionPage>),
+}
+
+impl NextPage {
+    fn new(mut page: SessionPage, steps: Vec<PageStep>, forecast: FolderLayoutInput) -> Self {
+        let lay_out = page.advance(steps);
+        Self {
+            index: page.index,
+            stable_positions: page.stable_positions,
+            points: if lay_out {
+                NextPoints::LaidOut(Box::new(LaidOutPage::new(page.projection, forecast)))
+            } else {
+                NextPoints::SameScene(page.projection)
+            },
+        }
+    }
+}
+
+/// A page being laid out on a background thread. The stream is not read
+/// further until it is on show, so pages cannot overtake each other, and
+/// what came with it waits to reach the scene in the same frame.
+struct PendingPage {
+    changes: SessionChanges,
+    next: Receiver<NextPage>,
+    /// The frame of the points on show meanwhile.
+    shown: Option<SessionFrame>,
+}
+
 #[derive(Resource)]
 pub(crate) struct SessionStreamTask {
     capabilities: HashSet<String>,
@@ -228,11 +364,12 @@ pub(crate) struct SessionStreamTask {
     viewport: Option<ViewportSender>,
     retry: usize,
     frame: Option<SessionFrame>,
-    stable_positions: StablePositions,
+    stable_positions: Arc<StablePositions>,
     /// Where each keyed point of the scene's projection sits, kept in step
     /// with it so a delta costs what it names.
-    index: ProjectionIndex,
+    index: Arc<ProjectionIndex>,
     deferred_deltas: Vec<PointDelta>,
+    pending_page: Option<PendingPage>,
     last_projection_rebuild: Option<Duration>,
     /// Job progress the stream reported, for the item actions to take.
     action_states: Vec<ActionStateUpdate>,
@@ -240,6 +377,8 @@ pub(crate) struct SessionStreamTask {
     /// confirmation modal.
     pub(crate) discovery: (u64, spatial_api::DiscoveryOffer, usize),
     source_approval_requests: Vec<PendingSourceApproval>,
+    /// The host's newest source list, until the menu has it.
+    sources_updated: Option<SourcesUpdate>,
     /// In-flight `POST /sources/approval` background submissions.
     approval_submits: Vec<Receiver<Result<(), String>>>,
     connected: bool,
@@ -366,13 +505,15 @@ impl SessionStreamTask {
             viewport: None,
             retry: 0,
             frame: None,
-            stable_positions: HashMap::new(),
-            index: ProjectionIndex::default(),
+            stable_positions: Arc::default(),
+            index: Arc::default(),
             deferred_deltas: Vec::new(),
+            pending_page: None,
             last_projection_rebuild: None,
             action_states: Vec::new(),
             discovery: Default::default(),
             source_approval_requests: Vec::new(),
+            sources_updated: None,
             approval_submits: Vec::new(),
             connected: false,
             stopped: false,
@@ -443,8 +584,24 @@ impl SessionStreamTask {
         self.frame.as_ref().map(|frame| frame.id.as_str())
     }
 
+    /// The frame of the points on show. It differs from the newest one the
+    /// stream sent while a page is being laid out.
+    fn shown_frame(&self) -> Option<&SessionFrame> {
+        match &self.pending_page {
+            Some(pending) => pending.shown.as_ref(),
+            None => self.frame.as_ref(),
+        }
+    }
+
+    /// The coordinate revision of the points on show.
     pub(crate) fn coord_revision(&self) -> u64 {
-        self.frame.as_ref().map_or(0, |frame| frame.coord_revision)
+        self.shown_frame().map_or(0, |frame| frame.coord_revision)
+    }
+
+    /// Whether a page is being laid out, for the folders as it finds them
+    /// when it is done.
+    pub(crate) fn page_pending(&self) -> bool {
+        self.pending_page.is_some()
     }
 
     /// Host-requested dynamic local source approvals waiting for explicit user confirmation.
@@ -522,6 +679,11 @@ impl SessionStreamTask {
             self.reset_session();
             self.reset_scene = true;
         }
+        if self.frame.is_none() {
+            // What a stopped load left behind is of a session that is over.
+            self.pending_page = None;
+            self.rejection_ack = 0;
+        }
         self.stopped = false;
         self.load_complete = false;
         self.load_progress = None;
@@ -559,11 +721,14 @@ impl SessionStreamTask {
     }
 
     pub(crate) fn stop_loading(&mut self, client: &SpatialApiClient) {
+        // Its points have arrived, and what arrived stays.
+        let arrived = self.pending_page.take();
         if self.capabilities.contains(CAPABILITY_SESSION_LOAD_CONTROL) {
             self.cancel_load_request(client);
             self.reset_session();
         }
         self.stop();
+        self.pending_page = arrived;
         self.load_complete = true;
         self.load_progress = None;
         self.load_error = None;
@@ -720,8 +885,8 @@ impl SessionStreamTask {
 
     fn reset_session(&mut self) {
         self.frame = None;
+        self.pending_page = None;
         self.rejection_ack = 0;
-        self.stable_positions.clear();
         self.clear_activity();
         self.deferred_deltas.clear();
         self.discovery = Default::default();
@@ -752,13 +917,6 @@ impl SessionStreamTask {
             .is_some_and(|accepted| accepted.id != frame.id || accepted.epoch > frame.epoch)
         {
             return false;
-        }
-        if self
-            .frame
-            .as_ref()
-            .is_none_or(|accepted| accepted.coord_revision != frame.coord_revision)
-        {
-            self.stable_positions.clear();
         }
         if self
             .frame
@@ -863,8 +1021,12 @@ impl SessionStreamTask {
         scene: &ExplorerScene,
         controls: &mut ControlPanelState,
     ) {
-        if let Some(seq) = self.abandoned_submit.take() {
-            controls.abandon_submit(seq);
+        // A page being laid out may still report the submit as applied, which
+        // has to settle it first.
+        if self.pending_page.is_none() {
+            if let Some(seq) = self.abandoned_submit.take() {
+                controls.abandon_submit(seq);
+            }
         }
         self.poll_refresh(scene);
         if self.stopped {
@@ -1037,7 +1199,7 @@ impl SessionStreamTask {
             };
             match *event {
                 CatalogStreamEvent::Snapshot {
-                    mut projection,
+                    projection,
                     panel,
                     complete,
                     session_id: Some(id),
@@ -1052,6 +1214,10 @@ impl SessionStreamTask {
                     let new_session = self.frame.is_none();
                     let activity_reset =
                         self.frame.as_ref().is_none_or(|frame| frame.epoch != epoch);
+                    let new_coordinates = self
+                        .frame
+                        .as_ref()
+                        .is_none_or(|frame| frame.coord_revision != coord_revision);
                     if !self.accept_frame(SessionFrame {
                         id,
                         epoch,
@@ -1072,21 +1238,12 @@ impl SessionStreamTask {
                     changes.new_session |= new_session;
                     changes.activity_reset |= activity_reset;
                     changes.snapshot = true;
-                    let identities: HashSet<_> = projection
-                        .points
-                        .iter()
-                        .map(StreamPointIdentity::of)
-                        .collect();
-                    self.stable_positions
-                        .retain(|key, _| identities.contains(key));
-                    stabilize_streamed_projection_positions(
-                        &mut projection,
-                        &mut self.stable_positions,
-                    );
-                    self.index = ProjectionIndex::build(&projection.points);
                     self.deferred_deltas.clear();
                     changes.metadata.clear();
-                    changes.projection = Some(*projection);
+                    changes.steps.push(PageStep::Snapshot {
+                        projection,
+                        new_coordinates,
+                    });
                     changes.panel = Some(panel);
                     changes.view_key = view_key;
                     changes.note_applied_submit(applied_submit_seq);
@@ -1127,8 +1284,8 @@ impl SessionStreamTask {
                         total,
                         score_label,
                     };
-                    if let Some(page) = &mut changes.projection {
-                        delta.apply(page, &mut self.index, &mut self.stable_positions);
+                    if !changes.steps.is_empty() {
+                        changes.steps.push(PageStep::Delta(delta));
                     } else if !changes.clear_scene && !delta.is_empty() {
                         if self.deferred_deltas.is_empty()
                             && delta.preserves_layout(
@@ -1139,7 +1296,7 @@ impl SessionStreamTask {
                         {
                             self.apply_metadata_delta(
                                 delta,
-                                &mut scene.projection,
+                                Arc::make_mut(&mut scene.projection),
                                 metadata_slots,
                                 &mut changes,
                             );
@@ -1235,7 +1392,7 @@ impl SessionStreamTask {
                         request.sources = sources.clone();
                         request.roots = roots;
                     }
-                    changes.sources_updated = Some(SourcesUpdate { sources, persist });
+                    self.sources_updated = Some(SourcesUpdate { sources, persist });
                 }
                 CatalogStreamEvent::SourceApprovalRequest {
                     session_id,
@@ -1291,20 +1448,162 @@ impl SessionStreamTask {
                 || scene.projection.points.is_empty()
                 || projection_due)
         {
-            let mut projection = std::mem::take(&mut scene.projection);
-            let mut rebuild = false;
-            for delta in self.deferred_deltas.drain(..) {
-                rebuild |= delta
-                    .apply(&mut projection, &mut self.index, &mut self.stable_positions)
-                    .needs_scene_update();
-            }
-            if rebuild {
-                changes.projection = Some(projection);
-            } else {
-                scene.projection = projection;
-            }
+            let deltas = self.deferred_deltas.drain(..);
+            changes.steps.extend(deltas.map(PageStep::Delta));
+        }
+        if changes.clear_scene && changes.steps.is_empty() {
+            changes.steps.push(PageStep::Snapshot {
+                projection: Box::default(),
+                new_coordinates: true,
+            });
         }
         changes
+    }
+
+    /// Everything that reaches the scene this frame: what the stream sent,
+    /// or a page that finished laying out with what came with it. `None`
+    /// while a page is being laid out.
+    fn next_changes(
+        &mut self,
+        scene: &mut ExplorerScene,
+        state: &SessionSceneState,
+        metadata_slots: Option<&ProjectionMetadataSlots>,
+        now: Duration,
+    ) -> Option<SessionChanges> {
+        if let Some(pending) = &self.pending_page {
+            let next = match pending.next.try_recv() {
+                Ok(next) => next,
+                Err(TryRecvError::Empty) => return None,
+                Err(TryRecvError::Disconnected) => panic!("laying out a page panicked"),
+            };
+            let mut changes = self.pending_page.take()?.changes;
+            self.take_page(next, scene, &mut changes);
+            return Some(changes);
+        }
+        let shown = self.frame.clone();
+        let mut changes = self.receive_updates(scene, metadata_slots, now);
+        self.note_view(&mut changes, scene, state);
+        if changes.steps.is_empty() {
+            return Some(changes);
+        }
+        let steps = std::mem::take(&mut changes.steps);
+        let points: usize = scene.projection.points.len().max(
+            steps
+                .iter()
+                .map(|step| match step {
+                    PageStep::Snapshot { projection, .. } => projection.points.len(),
+                    PageStep::Delta(delta) => delta.upserts.len(),
+                })
+                .sum(),
+        );
+        let forecast = changes.forecast_layout(scene, state);
+        let page = SessionPage {
+            projection: scene.projection.clone(),
+            index: self.index.clone(),
+            stable_positions: self.stable_positions.clone(),
+        };
+        if points <= INLINE_PAGE_POINTS {
+            // Held by `page` alone, these change in place instead of in a
+            // copy, and `take_page` puts them back right below. The points a
+            // snapshot replaces are still read after that, so they stay.
+            self.index = Arc::default();
+            self.stable_positions = Arc::default();
+            if let Some(PageStep::Delta(_)) = steps.first() {
+                scene.projection = Arc::default();
+            }
+        }
+        if changes.clear_scene || points <= INLINE_PAGE_POINTS {
+            let next = NextPage::new(page, steps, forecast);
+            self.take_page(next, scene, &mut changes);
+            return Some(changes);
+        }
+        let (send, next) = bounded(1);
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let _ = send.send(NextPage::new(page, steps, forecast));
+            wake(&proxy);
+        });
+        self.pending_page = Some(PendingPage {
+            changes,
+            next,
+            shown,
+        });
+        None
+    }
+
+    fn take_page(
+        &mut self,
+        next: NextPage,
+        scene: &mut ExplorerScene,
+        changes: &mut SessionChanges,
+    ) {
+        drop_in_background((
+            std::mem::replace(&mut self.index, next.index),
+            std::mem::replace(&mut self.stable_positions, next.stable_positions),
+        ));
+        match next.points {
+            NextPoints::LaidOut(page) => changes.page = Some(page),
+            NextPoints::SameScene(projection) => {
+                drop_in_background(std::mem::replace(&mut scene.projection, projection));
+            }
+        }
+    }
+
+    /// Works out which view `changes` shows and whether the camera and the
+    /// folders start over in it.
+    fn note_view(
+        &self,
+        changes: &mut SessionChanges,
+        scene: &ExplorerScene,
+        state: &SessionSceneState,
+    ) {
+        // Every accepted snapshot names its view, so a layout switch inside
+        // one session opens that layout's arrangement, and one reached again
+        // after a reconnect or a host restart finds the same one.
+        let layout_changed = changes
+            .view_key
+            .as_ref()
+            .is_some_and(|view| self.shown_layout.as_deref() != Some(view.layout_id.as_str()));
+        let snapshot = changes.steps.iter().rev().find_map(|step| match step {
+            PageStep::Snapshot { projection, .. } => Some(projection),
+            PageStep::Delta(_) => None,
+        });
+        let axes_changed = changes.snapshot
+            && snapshot.is_some_and(|projection| {
+                projection.axis_labels != scene.projection.axis_labels
+                    || projection.axis_pole_labels != scene.projection.axis_pole_labels
+            });
+        changes.reset_placement = changes.new_session || layout_changed || axes_changed;
+        // A server that sends no view key names the view once, as the
+        // session opens.
+        if !changes.snapshot || (changes.view_key.is_none() && !changes.new_session) {
+            return;
+        }
+        let Some(source) = &self.source_request else {
+            return;
+        };
+        let (roots, url_catalogs) = if source.sources.is_empty() {
+            (source.roots.clone(), source.url_catalogs.clone())
+        } else {
+            (
+                local_roots(&source.sources),
+                legacy_url_catalogs(&source.sources),
+            )
+        };
+        let key = ArrangementStore::session_view_key(
+            changes.view_key.as_ref(),
+            &roots,
+            &url_catalogs,
+            &source.control_values,
+        );
+        if changes.clear_scene || state.arrangements.current_view() != Some(key.as_str()) {
+            changes.opens_view = Some(OpenedView {
+                key,
+                roots,
+                url_catalogs,
+                values: source.control_values.clone(),
+            });
+        }
     }
 
     fn apply_metadata_delta(
@@ -1332,7 +1631,11 @@ impl SessionStreamTask {
                 );
             }
         }
-        let report = delta.apply(projection, &mut self.index, &mut self.stable_positions);
+        let report = delta.apply(
+            projection,
+            Arc::make_mut(&mut self.index),
+            Arc::make_mut(&mut self.stable_positions),
+        );
         for key in report.replaced {
             if let Some((id, coordinates, previous_score, score)) = edits.remove(&key) {
                 changes.metadata.entry(id).or_insert(coordinates);
@@ -1393,9 +1696,23 @@ impl PointDelta {
     }
 }
 
+/// A view a snapshot opens, and what older keys for it are made of.
+struct OpenedView {
+    key: String,
+    roots: Vec<String>,
+    url_catalogs: Vec<UrlCatalog>,
+    values: ControlValues,
+}
+
 #[derive(Default)]
 struct SessionChanges {
-    projection: Option<ProjectionPage>,
+    /// What turns the page on show into the next one, until it is laid out.
+    steps: Vec<PageStep>,
+    /// The next page, laid out.
+    page: Option<Box<LaidOutPage>>,
+    opens_view: Option<OpenedView>,
+    /// The camera and the folders start over.
+    reset_placement: bool,
     metadata: HashMap<usize, CoordinateValues>,
     scores_changed: bool,
     flush_projection: bool,
@@ -1410,10 +1727,34 @@ struct SessionChanges {
     /// Highest `applied_submit_seq` reported in this batch of events.
     applied_submit_seq: Option<u64>,
     rejections: Vec<spatial_api::SubmitRejection>,
-    sources_updated: Option<SourcesUpdate>,
 }
 
 impl SessionChanges {
+    /// What the next page will be laid out under when it reaches the scene,
+    /// unless the user moves something by then. A page laid out under
+    /// anything else is laid out again there.
+    fn forecast_layout(
+        &self,
+        scene: &ExplorerScene,
+        state: &SessionSceneState,
+    ) -> FolderLayoutInput {
+        let mut folder_view = FolderViewState::clone(&state.folder_view);
+        if self.clear_scene || self.reset_placement {
+            folder_view.reset_to_first_open();
+        }
+        let mut input = folder_view.layout_input(
+            scene.billboard_world_size,
+            &scene.folders,
+            &state.catalog.arrangement(),
+        );
+        if let Some(view) = &self.opens_view {
+            input.arrangement.contents = state.arrangements.saved_contents(&view.key, input.origin);
+        } else if self.clear_scene {
+            input.arrangement.contents = Default::default();
+        }
+        input
+    }
+
     fn note_applied_submit(&mut self, seq: u64) {
         if seq != 0 {
             self.applied_submit_seq = self.applied_submit_seq.max(Some(seq));
@@ -1460,11 +1801,51 @@ pub(crate) fn poll_session_stream(
     };
     let now = state.time.elapsed();
     let was_empty = scene.projection.points.is_empty();
-    let mut changes = session.receive_updates(
+    let mut next = session.next_changes(
         scene.bypass_change_detection(),
+        &state,
         queries.metadata_slots.as_deref(),
         now,
     );
+    // These do not wait for the page they came with: the user can load again
+    // before it is laid out, which drops it.
+    if let Some(update) = session.sources_updated.take() {
+        menu.start_menu.sources = update.sources.clone();
+        if update.persist && std::env::var_os("SPATIAL_VIEWER_PERF_CONFIG").is_none() {
+            if let Err(error) = save_last_sources(&update.sources) {
+                eprintln!("Failed to remember updated sources: {error}");
+            }
+        }
+    }
+    // The page on show already has these, and a folder change laid out from it
+    // before the next page lands would count them a second time.
+    let on_show = match &mut next {
+        Some(changes) => changes.page.is_none().then_some(changes),
+        None => session.pending_page.as_mut().map(|page| &mut page.changes),
+    };
+    if let Some(changes) = on_show.filter(|changes| !changes.metadata.is_empty()) {
+        let strength = state
+            .score_hud
+            .as_ref()
+            .filter(|hud| hud.has_scores)
+            .map_or(0.0, |_| billboard_controls.score_strength());
+        queries.patch_point_metadata(
+            &mut commands,
+            &mut scene,
+            &mut loading,
+            &mut cloud,
+            &mut stats,
+            &mut assets,
+            std::mem::take(&mut changes.metadata),
+            strength,
+        );
+        if std::mem::take(&mut changes.scores_changed) {
+            scene.folder_generation += 1;
+        }
+    }
+    let Some(mut changes) = next else {
+        return;
+    };
     if let Some(hud) = state.hud.as_mut() {
         let latest = session
             .tasks
@@ -1490,9 +1871,6 @@ pub(crate) fn poll_session_stream(
         state.folder_view.reset_to_first_open();
         menu.initial_player_placement.reset(None);
         controls.reset_session();
-        changes
-            .projection
-            .get_or_insert_with(ProjectionPage::default);
         changes.panel.get_or_insert_with(ControlPanel::default);
         changes.trajectories.get_or_insert_with(Vec::new);
         state.trajectories.reset();
@@ -1502,95 +1880,58 @@ pub(crate) fn poll_session_stream(
     if let Some(notice) = session.take_notice() {
         state.notices.post(notice);
     }
-    if let Some(update) = changes.sources_updated.take() {
-        menu.start_menu.sources = update.sources.clone();
-        if update.persist && std::env::var_os("SPATIAL_VIEWER_PERF_CONFIG").is_none() {
-            if let Err(error) = save_last_sources(&update.sources) {
-                eprintln!("Failed to remember updated sources: {error}");
-            }
-        }
-    }
-    // Every accepted snapshot names its view, so a layout switch inside one
-    // session opens that layout's arrangement, and one reached again after a
-    // reconnect or a host restart finds the same one.
-    let mut layout_changed = false;
     if let Some(view) = &changes.view_key {
-        layout_changed = session.shown_layout.as_deref() != Some(view.layout_id.as_str());
         session.shown_layout = Some(view.layout_id.clone());
     }
-    let axes_changed = changes.snapshot
-        && changes.projection.as_ref().is_some_and(|projection| {
-            projection.axis_labels != scene.projection.axis_labels
-                || projection.axis_pole_labels != scene.projection.axis_pole_labels
-        });
-    let reset_placement = changes.new_session || layout_changed || axes_changed;
-    // A server that sends no view key names the view once, as the session opens.
-    if changes.snapshot && (changes.view_key.is_some() || changes.new_session) {
-        if let Some(source) = &session.source_request {
-            let (roots, url_catalogs) = if source.sources.is_empty() {
-                (source.roots.clone(), source.url_catalogs.clone())
-            } else {
-                (
-                    local_roots(&source.sources),
-                    legacy_url_catalogs(&source.sources),
-                )
-            };
-            let view = ArrangementStore::session_view_key(
-                changes.view_key.as_ref(),
-                &roots,
-                &url_catalogs,
-                &source.control_values,
-            );
-            if state.arrangements.current_view() != Some(view.as_str()) {
-                let legacy = LegacyViewSources {
-                    roots,
-                    url_catalogs,
-                    url_alias: changes
-                        .view_key
-                        .as_ref()
-                        .zip(changes.panel.as_ref())
-                        .and_then(|(view, panel)| rendered_url_alias(view, panel))
-                        .or_else(|| {
-                            state
-                                .sources_form
-                                .as_ref()?
-                                .schema_of(UrlCatalog::SOURCE_PLUGIN_ID)
-                                .map(|schema| schema.alias.clone())
-                        }),
-                    values: source.control_values.clone(),
-                };
-                let axes_view = view.clone();
-                state.arrangements.switch_view_migrating(
-                    view,
-                    &legacy,
-                    &LegacyControlIds::shapes(),
-                    &mut state.catalog.arrangement(),
-                    &scene.projection,
-                    scene.folders.origin,
-                );
-                if !reset_placement && scene.folders.origin != Vec3::ZERO {
+    let reset_placement = changes.reset_placement;
+    if let Some(view) = changes.opens_view.take() {
+        let legacy = LegacyViewSources {
+            roots: view.roots,
+            url_catalogs: view.url_catalogs,
+            url_alias: changes
+                .view_key
+                .as_ref()
+                .zip(changes.panel.as_ref())
+                .and_then(|(view, panel)| rendered_url_alias(view, panel))
+                .or_else(|| {
                     state
-                        .arrangements
-                        .reload_current(&mut state.catalog.arrangement(), scene.folders.origin);
-                }
-                // A view with numbered axes may still have an older
-                // arrangement a plugin can name the facets of.
-                if let Some(input) = changes
-                    .view_key
-                    .as_ref()
-                    .filter(|input| is_dimensions_layout(&input.layout_id))
-                {
-                    let probes = state.arrangements.legacy_axes_probes(&axes_view, &legacy);
-                    let proxy = session.proxy.clone();
-                    session.axes_lookup.start(
-                        scene.client.clone(),
-                        axes_view,
-                        input.clone(),
-                        probes,
-                        move || wake(&proxy),
-                    );
-                }
-            }
+                        .sources_form
+                        .as_ref()?
+                        .schema_of(UrlCatalog::SOURCE_PLUGIN_ID)
+                        .map(|schema| schema.alias.clone())
+                }),
+            values: view.values,
+        };
+        let axes_view = view.key.clone();
+        state.arrangements.switch_view_migrating(
+            view.key,
+            &legacy,
+            &LegacyControlIds::shapes(),
+            &mut state.catalog.arrangement(),
+            &scene.projection,
+            scene.folders.origin,
+        );
+        if !reset_placement && scene.folders.origin != Vec3::ZERO {
+            state
+                .arrangements
+                .reload_current(&mut state.catalog.arrangement(), scene.folders.origin);
+        }
+        // A view with numbered axes may still have an older arrangement a
+        // plugin can name the facets of.
+        if let Some(input) = changes
+            .view_key
+            .as_ref()
+            .filter(|input| is_dimensions_layout(&input.layout_id))
+        {
+            let probes = state.arrangements.legacy_axes_probes(&axes_view, &legacy);
+            let proxy = session.proxy.clone();
+            session.axes_lookup.start(
+                scene.client.clone(),
+                axes_view,
+                input.clone(),
+                probes,
+                move || wake(&proxy),
+            );
         }
     }
     let live_camera_untouched = reset_placement
@@ -1641,20 +1982,24 @@ pub(crate) fn poll_session_stream(
             menu.initial_player_placement
                 .reset(state.arrangements.current_camera());
         }
-        if changes.projection.is_none() && !scene.projection.points.is_empty() {
-            changes.projection = Some(scene.projection.clone());
+        if changes.page.is_none() && !scene.projection.points.is_empty() {
+            let forecast = changes.forecast_layout(&scene, &state);
+            changes.page = Some(Box::new(LaidOutPage::new(
+                scene.projection.clone(),
+                forecast,
+            )));
         }
     }
 
     if let Some(trajectories) = changes.trajectories {
         state.trajectories.set_paths(trajectories);
     }
-    if let Some(projection) = changes.projection {
+    if let Some(page) = changes.page {
         // A relayout in flight holds the old projection. This layout already
         // uses the latest folder state, so the old result can be discarded.
         state.catalog.stop();
         let mut arrangement = state.catalog.arrangement();
-        arrangement.index_points(&projection, true);
+        drop_in_background(arrangement.set_point_keys(page.point_keys));
         let input = state.folder_view.layout_input(
             scene.billboard_world_size,
             &scene.folders,
@@ -1662,22 +2007,15 @@ pub(crate) fn poll_session_stream(
         );
         drop(arrangement);
         session.last_projection_rebuild = Some(now);
+        let mut prepared = page.prepared.settle(&page.forecast, &input);
+        prepared.panel = changes.panel.take();
         let player_placement = menu.initial_player_placement.for_projection(
-            !projection.points.is_empty(),
+            !prepared.projection.points.is_empty(),
             session.load_complete,
             queries.camera.single().ok(),
             navigation.base_speed,
         );
         let reset = changes.clear_scene;
-        let prepared = PreparedProjection::new(
-            LoadedCatalog {
-                projection,
-                panel: changes.panel.take(),
-                complete: session.load_complete,
-                roots: None,
-            },
-            &input,
-        );
         let placed = apply_projection_to_scene(
             &mut commands,
             &mut scene,
@@ -1700,36 +2038,14 @@ pub(crate) fn poll_session_stream(
         if let Some(placed) = placed {
             menu.initial_player_placement.placed = Some(placed);
         }
-    } else {
-        if !changes.metadata.is_empty() {
-            let strength = state
-                .score_hud
-                .as_ref()
-                .filter(|hud| hud.has_scores)
-                .map_or(0.0, |_| billboard_controls.score_strength());
-            queries.patch_point_metadata(
-                &mut commands,
-                &mut scene,
-                &mut loading,
-                &mut cloud,
-                &mut stats,
-                &mut assets,
-                changes.metadata,
-                strength,
-            );
-            if changes.scores_changed {
-                scene.folder_generation += 1;
-            }
-        }
-        if let Some(placement) = menu.initial_player_placement.for_projection(
-            !scene.projection.points.is_empty(),
-            session.load_complete,
-            queries.camera.single().ok(),
-            navigation.base_speed,
-        ) {
-            menu.initial_player_placement.placed =
-                place_player(&scene, &mut navigation, &mut queries, placement);
-        }
+    } else if let Some(placement) = menu.initial_player_placement.for_projection(
+        !scene.projection.points.is_empty(),
+        session.load_complete,
+        queries.camera.single().ok(),
+        navigation.base_speed,
+    ) {
+        menu.initial_player_placement.placed =
+            place_player(&scene, &mut navigation, &mut queries, placement);
     }
     controls.projected_total = scene.projection.total;
     if let Some(panel) = changes.panel {
@@ -2420,7 +2736,9 @@ pub(crate) fn report_session_viewport(
             || (session.capabilities.contains(CAPABILITY_SESSION_SETTLEMENT)
                 && ack_due(session.rejection_ack, |last| last.rejection_ack))
     };
-    if !send {
+    // The camera does not stand in the frame's coordinates while the page
+    // that brings them is still being laid out.
+    if !send || session.coord_revision() != frame.coord_revision {
         return;
     }
     let report = ReportedState {

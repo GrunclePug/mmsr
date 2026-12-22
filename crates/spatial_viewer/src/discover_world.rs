@@ -7264,7 +7264,7 @@ mod tests {
             .unwrap()
         };
         let mut scene = crate::tests::test_scene();
-        scene.projection.points = picture
+        std::sync::Arc::make_mut(&mut scene.projection).points = picture
             .iter()
             .map(|_| point(1, None))
             .chain(

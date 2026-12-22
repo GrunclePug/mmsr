@@ -1791,7 +1791,7 @@ mod tests {
         );
         app.insert_resource(PauseMenuState::default())
             .insert_resource(ExplorerScene {
-                projection: spatial_api::ProjectionPage::default(),
+                projection: Default::default(),
                 bounds: spatial_geometry::bounds_of([point.position]),
                 image_points: vec![point],
                 client: crate::SpatialApiClient::new("http://127.0.0.1:0".to_owned()),

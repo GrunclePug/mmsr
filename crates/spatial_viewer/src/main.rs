@@ -272,7 +272,9 @@ struct BaseAtlasHandoff<'w> {
 
 #[derive(Resource)]
 struct ExplorerScene {
-    projection: spatial_api::ProjectionPage,
+    /// Shared so a background layout can read it without the frame waiting
+    /// for a copy.
+    projection: std::sync::Arc<spatial_api::ProjectionPage>,
     bounds: Bounds3,
     image_points: Vec<BillboardPoint>,
     client: SpatialApiClient,
@@ -929,7 +931,7 @@ fn build_app(
             in_memory_only: measuring && args.tile_cache_enabled.is_none(),
         })
         .insert_resource(ExplorerScene {
-            projection,
+            projection: projection.into(),
             bounds,
             image_points,
             client,
@@ -5085,7 +5087,8 @@ mod tests {
                 limit: 0,
                 total: 0,
                 points: Vec::new(),
-            },
+            }
+            .into(),
             bounds: Bounds3 {
                 minimum: Vec3::ZERO,
                 maximum: Vec3::ZERO,

@@ -1017,7 +1017,7 @@ mod tests {
             0,
         ));
         let mut scene = app.world_mut().resource_mut::<ExplorerScene>();
-        scene.projection = projection.clone();
+        scene.projection = projection.clone().into();
         scene.folders = laid_out.folders;
         scene.image_points = laid_out.points;
         scene.bounds = bounds;

@@ -548,7 +548,8 @@ mod tests {
         let mut other = grouped.clone();
         other.image_id = 3;
         other.score = None;
-        scene.projection.points = vec![point(1, Some(0.75), "image"), grouped, other];
+        std::sync::Arc::make_mut(&mut scene.projection).points =
+            vec![point(1, Some(0.75), "image"), grouped, other];
         relayout(&mut scene, &mut folders);
         let key = FolderKey::group("landscapes");
         assert!(!folders.is_open(&key));

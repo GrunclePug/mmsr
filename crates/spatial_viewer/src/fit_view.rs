@@ -568,7 +568,9 @@ mod tests {
 
         let mut scene = crate::tests::test_scene();
         let points = [(0, [0.0; 3]), (1, [2.0, 0.0, 0.0]), (2, [4.0, 0.0, 0.0])];
-        scene.projection = crate::catalog_load::tests::test_snapshot(&points, true).projection;
+        scene.projection = crate::catalog_load::tests::test_snapshot(&points, true)
+            .projection
+            .into();
         let input = crate::folders::FolderViewState::default().layout_input(
             20.0,
             &scene.folders,

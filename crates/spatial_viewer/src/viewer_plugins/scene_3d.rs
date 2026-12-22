@@ -1881,7 +1881,8 @@ mod tests {
                 limit: 100,
                 total: 0,
                 points: Vec::new(),
-            },
+            }
+            .into(),
             bounds: Bounds3 {
                 minimum: Vec3::ZERO,
                 maximum: Vec3::ZERO,

@@ -158,6 +158,21 @@ impl PreparedProjection {
             input,
         )
     }
+
+    /// The projection as `input` lays it out: as it stands when `forecast`,
+    /// which it was laid out under, says the same, or else laid out again.
+    pub(crate) fn settle(
+        mut self,
+        forecast: &FolderLayoutInput,
+        input: &FolderLayoutInput,
+    ) -> Self {
+        if !forecast.same_layout(input) {
+            return self.relaid_out(input);
+        }
+        self.folders.revision = input.revision;
+        self.arrangement_revision = input.arrangement.revision;
+        self
+    }
 }
 
 #[derive(Resource, Default)]
@@ -273,15 +288,19 @@ impl CatalogLoadTask {
     /// Re-derives `projection` under `input` on a background thread. It
     /// arrives through [`poll_catalog_load_task`] as a snapshot that changes
     /// which images show and where, and nothing else. Only call while idle.
-    pub(crate) fn start_relayout(&mut self, projection: ProjectionPage, input: FolderLayoutInput) {
-        let relayout = LoadedCatalog {
-            panel: None,
-            projection,
-            complete: true,
-            roots: None,
-        };
+    pub(crate) fn start_relayout(
+        &mut self,
+        projection: Arc<ProjectionPage>,
+        input: FolderLayoutInput,
+    ) {
         let (sender, receiver) = sync_channel(1);
         std::thread::spawn(move || {
+            let relayout = LoadedCatalog {
+                panel: None,
+                projection: Arc::unwrap_or_clone(projection),
+                complete: true,
+                roots: None,
+            };
             let _ = sender.send(Ok(PreparedProjection::new(relayout, &input)));
         });
         *self.receiver.get_mut().expect("catalog load task lock") = Some(receiver);
@@ -1571,7 +1590,7 @@ fn projection_updates_scores(previous: &ProjectionPage, next: &ProjectionPage) -
 /// Grouped images are laid out by the viewer from their group's slot, which
 /// a newly discovered value can shift: pinning them would stack two groups
 /// in one slot. They move instead, springing to their new places.
-#[derive(Hash, Eq, PartialEq)]
+#[derive(Clone, Hash, Eq, PartialEq)]
 pub(crate) enum StreamPointIdentity {
     Key(String),
     Id(usize),
@@ -1813,7 +1832,10 @@ pub(crate) fn apply_projection_to_scene(
     scene.initial_view_distance = initial_view_distance;
     scene.axis_labels = axis_labels;
     commands.insert_resource(billboard_axis_labels(&projection.axis_labels));
-    drop_in_background(std::mem::replace(&mut scene.projection, projection));
+    drop_in_background(std::mem::replace(
+        &mut scene.projection,
+        Arc::new(projection),
+    ));
     controls.projected_points = scene.projection.points.len();
     controls.projected_total = scene.projection.total;
     if let Some(panel) = panel {
@@ -2069,7 +2091,7 @@ pub(crate) mod tests {
     use std::sync::mpsc::sync_channel;
 
     pub(crate) fn test_snapshot(points: &[(usize, [f32; 3])], complete: bool) -> LoadedCatalog {
-        let mut projection = test_scene().projection;
+        let mut projection = Arc::unwrap_or_clone(test_scene().projection);
         projection.points = points
             .iter()
             .map(|&(image_id, position)| spatial_api::ProjectionPoint {
@@ -3008,10 +3030,8 @@ pub(crate) mod tests {
             Some("mood:calm".to_owned()),
             None,
         ];
-        app.world_mut()
-            .resource_mut::<ExplorerScene>()
-            .projection
-            .points[0] = promoted_api;
+        let mut scene = app.world_mut().resource_mut::<ExplorerScene>();
+        Arc::make_mut(&mut scene.projection).points[0] = promoted_api;
 
         let mut patch_state = bevy::ecs::system::SystemState::<(
             Commands,
@@ -3197,7 +3217,8 @@ pub(crate) mod tests {
         // Apply the same-path `Unknown -> Ready` projection via the full rebuild
         // path and confirm `BaseBillboardAtlas`, `BaseTileLoader`, and
         // `BillboardTierStore` stay in exact lockstep.
-        let mut rebuilt = app.world().resource::<ExplorerScene>().projection.clone();
+        let mut rebuilt =
+            ProjectionPage::clone(&app.world().resource::<ExplorerScene>().projection);
         rebuilt.points[0] = ready_1;
         assert!(prepare_loaded_catalog(
             |loaded| sender.send(loaded).is_ok(),

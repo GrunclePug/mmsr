@@ -2203,7 +2203,8 @@ mod tests {
                 limit: 100,
                 total: proj_points.len(),
                 points: proj_points,
-            },
+            }
+            .into(),
             bounds: Bounds3 {
                 minimum: Vec3::ZERO,
                 maximum: Vec3::ZERO,
@@ -2894,13 +2895,14 @@ mod tests {
         let mut runtime = ViewerPluginsRuntime::new_sync().expect("sync runtime");
         let mut scene = make_sample_scene();
         // Inject JSON-encoded OS path group_key, URI face_label, and path/URI coordinate labels.
-        scene.projection.points[0].group = Some(spatial_api::PointGroup {
+        let point = &mut Arc::make_mut(&mut scene.projection).points[0];
+        point.group = Some(spatial_api::PointGroup {
             key: r#"[["std.folder","none","none"],["/home/alice/private/album",null,null]]"#
                 .to_owned(),
             index: [0, 0, 0],
             offset: [0.0, 0.0, 0.0],
         });
-        scene.projection.points[0].face_label =
+        point.face_label =
             Some("https://alice:pw@secret.internal:8443/vault/dir/render_0.png?sig=abc".to_owned());
         scene.image_points[0].coordinate_labels = [
             Some(Arc::from("file:/private/users/alice/docs/shot.png")),
@@ -2944,7 +2946,8 @@ mod tests {
         // Simulate a non-session catalog reload (`folder_generation` increments) with new point keys.
         scene.folder_generation += 1;
         scene.image_points[0].point_key = Some(Arc::from("file:/other/catalog/item_new.png"));
-        scene.projection.points[0].point_key = Some("file:/other/catalog/item_new.png".to_owned());
+        Arc::make_mut(&mut scene.projection).points[0].point_key =
+            Some("file:/other/catalog/item_new.png".to_owned());
 
         let snap2 = runtime
             .maybe_build_scene_snapshot(

@@ -62,6 +62,7 @@ use crate::manual_spacing::{
     cursor_world_ray, nearest_picture_hit, ImagePointIndex, SelectionState,
 };
 use crate::point_cloud::PointCloud;
+use crate::session_stream::SessionStreamTask;
 use crate::{ExplorerScene, FlyCamera};
 
 /// Names a folder across snapshots and relayouts.
@@ -234,6 +235,18 @@ pub(crate) struct FolderLayoutInput {
     pub arrangement: ArrangementSnapshot,
 }
 
+impl FolderLayoutInput {
+    /// Whether both lay a projection out the same way, whatever their
+    /// revisions say.
+    pub(crate) fn same_layout(&self, other: &Self) -> bool {
+        self.cube_size == other.cube_size
+            && self.origin == other.origin
+            && self.anchor == other.anchor
+            && self.open == other.open
+            && self.arrangement.contents == other.arrangement.contents
+    }
+}
+
 /// Where the user put an image or a folder by hand.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum ManualPlacement {
@@ -252,6 +265,29 @@ enum PointPlacementKey {
         path: Option<Arc<str>>,
     },
     Path(Arc<str>),
+}
+
+/// What names each point of a page in placements, by image id.
+#[derive(Debug, Default)]
+pub(crate) struct PointKeys(HashMap<usize, PointPlacementKey>);
+
+impl PointKeys {
+    pub(crate) fn new(projection: &ProjectionPage, session: bool) -> Self {
+        let keys = projection.points.iter().filter_map(|point| {
+            let key = if let Some(key) = &point.point_key {
+                PointPlacementKey::Key {
+                    key: Arc::from(key.as_str()),
+                    path: (!point.path.is_empty()).then(|| Arc::from(point.path.as_str())),
+                }
+            } else if session && !point.path.is_empty() {
+                PointPlacementKey::Path(Arc::from(point.path.as_str()))
+            } else {
+                return None;
+            };
+            Some((point.image_id, key))
+        });
+        Self(keys.collect())
+    }
 }
 
 /// What the user arranged by hand in one view: where they put images and
@@ -337,7 +373,7 @@ impl ArrangementReader {
 #[derive(Debug, Default)]
 pub(crate) struct ManualArrangement {
     contents: ArrangedContents,
-    point_keys: HashMap<usize, PointPlacementKey>,
+    point_keys: PointKeys,
     /// Folders made so far, never lowered: a folder key stays unique across
     /// views and undos.
     folders_made: u64,
@@ -349,7 +385,7 @@ pub(crate) struct ManualArrangement {
 
 impl ManualArrangement {
     pub(crate) fn place(&mut self, image_id: usize, placement: ManualPlacement) {
-        match self.point_keys.get(&image_id) {
+        match self.point_keys.0.get(&image_id) {
             Some(PointPlacementKey::Key { key, .. }) => {
                 Arc::make_mut(&mut self.contents.keyed_placements).insert(key.clone(), placement);
             }
@@ -364,7 +400,7 @@ impl ManualArrangement {
     }
 
     pub(crate) fn placement(&self, image_id: usize) -> Option<&ManualPlacement> {
-        match self.point_keys.get(&image_id) {
+        match self.point_keys.0.get(&image_id) {
             Some(PointPlacementKey::Key { key, path }) => {
                 self.contents.keyed_placements.get(key).or_else(|| {
                     path.as_ref()
@@ -377,23 +413,12 @@ impl ManualArrangement {
     }
 
     pub(crate) fn index_points(&mut self, projection: &ProjectionPage, session: bool) {
-        self.point_keys = projection
-            .points
-            .iter()
-            .filter_map(|point| {
-                let key = if let Some(key) = &point.point_key {
-                    PointPlacementKey::Key {
-                        key: Arc::from(key.as_str()),
-                        path: (!point.path.is_empty()).then(|| Arc::from(point.path.as_str())),
-                    }
-                } else if session && !point.path.is_empty() {
-                    PointPlacementKey::Path(Arc::from(point.path.as_str()))
-                } else {
-                    return None;
-                };
-                Some((point.image_id, key))
-            })
-            .collect();
+        self.set_point_keys(PointKeys::new(projection, session));
+    }
+
+    /// Names the points by `keys` from now on, and returns what named them.
+    pub(crate) fn set_point_keys(&mut self, keys: PointKeys) -> PointKeys {
+        std::mem::replace(&mut self.point_keys, keys)
     }
 
     pub(crate) fn place_folder(&mut self, key: FolderKey, placement: ManualPlacement) {
@@ -461,7 +486,7 @@ impl ManualArrangement {
     /// numbered below `folders_made`.
     pub(crate) fn start_view(&mut self, contents: ArrangedContents, folders_made: u64) {
         self.contents = contents;
-        self.point_keys.clear();
+        self.point_keys = PointKeys::default();
         self.folders_made = self.folders_made.max(folders_made);
         self.view += 1;
         self.revision += 1;
@@ -1588,7 +1613,7 @@ fn preview_offset(slot: usize, count: usize) -> Vec3 {
 /// Which folders are open, as the user left them. The scene catches up
 /// through [`apply_folder_changes`] whenever `revision` moves past the
 /// revision it was laid out at.
-#[derive(Resource, Default)]
+#[derive(Resource, Default, Clone)]
 pub(crate) struct FolderViewState {
     open: HashSet<FolderKey>,
     revision: u64,
@@ -2479,15 +2504,17 @@ pub(crate) fn update_billboard_hover(
 /// The relayout re-derives the current projection on a background thread
 /// and arrives through the catalog load task. While a load is in flight nothing starts: the load's snapshots are
 /// re-derived on arrival instead, and this catches up once the task is free.
+/// A session's page on its way is laid out for the folders as it finds them.
 pub(crate) fn apply_folder_changes(
     mut folder_view: ResMut<FolderViewState>,
     scene: Res<ExplorerScene>,
     mut task: ResMut<CatalogLoadTask>,
+    session: Option<Res<SessionStreamTask>>,
 ) {
     if folder_view.revision() == scene.folders.revision {
         return;
     }
-    if !task.is_idle() {
+    if !task.is_idle() || session.is_some_and(|session| session.page_pending()) {
         return;
     }
     let input = folder_view.layout_input(
