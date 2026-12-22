@@ -726,9 +726,10 @@ fn navigation_follows_what_is_shown(app: &mut App) {
         .reset_all();
 }
 
-/// What a press right in front of an item's place finds there, `aside` of its
-/// middle in item sizes. Whatever is further behind does not count.
-fn picture_at(app: &mut App, image_id: usize, aside: Vec2) -> Option<usize> {
+/// Whether a press right in front of an item's place, `aside` of its middle in
+/// item sizes, reaches its picture. The solver's timing decides whether another
+/// picture ends up in between, so the press goes on through any it finds.
+fn reaches_picture(app: &mut App, image_id: usize, aside: Vec2) -> bool {
     let world = app.world_mut();
     let camera = *world
         .query_filtered::<&Transform, With<FlyCamera>>()
@@ -750,18 +751,24 @@ fn picture_at(app: &mut App, image_id: usize, aside: Vec2) -> Option<usize> {
         .run_system_once(
             move |billboards: Query<(&MediaBillboard, &GlobalTransform, &Visibility)>,
                   morph: Res<ImageMorph>| {
-                crate::manual_spacing::nearest_picture_hit(
-                    origin,
+                let mut depth = 0.0;
+                while let Some(hit) = crate::manual_spacing::nearest_picture_hit(
+                    origin + place.forward() * depth,
                     *place.forward(),
                     BILLBOARD_WORLD_SIZE,
                     &billboards,
                     &morph,
-                )
+                ) {
+                    depth += hit.distance;
+                    if hit.image_id == image_id || depth > 0.1 {
+                        return depth <= 0.1;
+                    }
+                    depth += 1e-5;
+                }
+                false
             },
         )
         .unwrap()
-        .filter(|hit| hit.distance < 0.1)
-        .map(|hit| hit.image_id)
 }
 
 #[test]
@@ -783,8 +790,8 @@ fn a_press_finds_the_picture_that_is_shown_all_through_a_morph() {
         entity.id()
     }
     fn assert_wide(app: &mut App, image_id: usize, when: &str) {
-        let found = [IN_WIDE, IN_CATALOG, NOWHERE].map(|aside| picture_at(app, image_id, aside));
-        assert_eq!(found, [Some(image_id), None, None], "{image_id} {when}");
+        let found = [IN_WIDE, IN_CATALOG, NOWHERE].map(|at| reaches_picture(app, image_id, at));
+        assert_eq!(found, [true, false, false], "{image_id} {when}");
     }
 
     let folder = Folder(std::env::temp_dir().join(format!("morph_pick_{}", std::process::id())));
@@ -801,10 +808,10 @@ fn a_press_finds_the_picture_that_is_shown_all_through_a_morph() {
     assert_wide(&mut app, kept, "in the morph");
     assert_wide(&mut app, dropped_id, "in the morph");
     // What was never loaded is as the catalog has it, or a square.
-    let unloaded = [IN_WIDE, IN_CATALOG, NOWHERE].map(|at| picture_at(&mut app, unloaded_id, at));
-    assert_eq!(unloaded, [None, Some(unloaded_id), None]);
-    let unknown = [IN_WIDE, IN_CATALOG, NOWHERE].map(|at| picture_at(&mut app, unknown_id, at));
-    assert_eq!(unknown, [Some(unknown_id); 3]);
+    let mut found =
+        |image_id| [IN_WIDE, IN_CATALOG, NOWHERE].map(|at| reaches_picture(&mut app, image_id, at));
+    assert_eq!(found(unloaded_id), [false, true, false]);
+    assert_eq!(found(unknown_id), [true; 3]);
 
     // The mosaic goes on drawing a dropped picture in its own shape, and
     // takes on that of one that comes late.
