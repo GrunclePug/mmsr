@@ -1124,7 +1124,14 @@ fn build_app(
         // Clears the previous frame's stamps before recording this one, so
         // the probe measures a single frame whether or not anything is
         // draining it.
-        .add_systems(First, performance::begin_frame_stages)
+        .add_systems(
+            First,
+            (
+                session_stream::pace_yielded_frames.before(bevy::time::TimeSystems),
+                performance::begin_frame_stages,
+            )
+                .chain(),
+        )
         .add_systems(
             Update,
             (

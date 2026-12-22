@@ -1478,6 +1478,35 @@ fn ack_only_viewport_sends_yield_and_settlement_without_camera_reports() {
 }
 
 #[test]
+fn a_yielded_gpu_caps_the_frame_rate_input_can_ask_for() {
+    let mut app = App::new();
+    app.insert_resource(session())
+        .add_systems(First, pace_yielded_frames);
+    // Input events make winit update the app again as soon as it returns.
+    let elapsed_over_updates = |app: &mut App, updates: u32| {
+        let start = Instant::now();
+        for _ in 0..updates {
+            app.update();
+        }
+        start.elapsed()
+    };
+
+    elapsed_over_updates(&mut app, 1);
+    app.world_mut()
+        .resource_mut::<SessionStreamTask>()
+        .manual_yield = true;
+    elapsed_over_updates(&mut app, 1);
+    let yielded = elapsed_over_updates(&mut app, 4);
+    assert!(yielded >= YIELD_FRAME_INTERVAL * 4, "{yielded:?}");
+
+    app.world_mut()
+        .resource_mut::<SessionStreamTask>()
+        .manual_yield = false;
+    let resumed = elapsed_over_updates(&mut app, 4);
+    assert!(resumed < YIELD_FRAME_INTERVAL * 4, "{resumed:?}");
+}
+
+#[test]
 fn paused_viewport_immediately_reports_enforced_budget_and_ack_transitions() {
     use spatial_viewer_ui::{ControlBindings, ControlInputState, Input, TypingFocus};
     let (mut app, _, _) = catalog_app();

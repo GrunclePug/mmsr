@@ -3,7 +3,7 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::{Arc, Condvar, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use bevy::{
@@ -89,6 +89,10 @@ const RECONNECT_DELAYS_MS: [u64; 5] = [250, 500, 1000, 2000, 5000];
 const MOVE_INTERVAL: Duration = Duration::from_millis(250);
 const PROJECTION_REBUILD_INTERVAL: Duration = Duration::from_millis(250);
 const DWELL_INTERVAL: Duration = Duration::from_millis(400);
+/// Shortest time between frames while the GPU is yielded.
+const YIELD_FRAME_INTERVAL: Duration = Duration::from_millis(33);
+/// Time between frames while the GPU is yielded and nothing happens.
+const YIELD_IDLE_FRAME_INTERVAL: Duration = Duration::from_millis(500);
 /// Periodic stationary dwell heartbeat for reactive sessions so the host's
 /// `DwellGate` observes rising `dwell_ms` up to its configurable threshold.
 const REACTIVE_DWELL_HEARTBEAT: Duration = Duration::from_millis(500);
@@ -2215,6 +2219,24 @@ pub(crate) struct SessionAtlasTelemetry<'w> {
     mid_loader: Option<Res<'w, MidTileLoader>>,
 }
 
+/// Holds frames to [`YIELD_FRAME_INTERVAL`] while the GPU is yielded. The
+/// reactive update mode alone draws a frame for every input event, so moving
+/// the mouse brought back the full frame rate. The first frame after an idle
+/// moment is not held.
+pub(crate) fn pace_yielded_frames(
+    session: Option<Res<SessionStreamTask>>,
+    mut last_frame: Local<Option<Instant>>,
+) {
+    if !session.is_some_and(|session| session.yielding()) {
+        *last_frame = None;
+        return;
+    }
+    if let Some(last_frame) = *last_frame {
+        std::thread::sleep(YIELD_FRAME_INTERVAL.saturating_sub(last_frame.elapsed()));
+    }
+    *last_frame = Some(Instant::now());
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn report_session_viewport(
     session: Option<ResMut<SessionStreamTask>>,
@@ -2290,7 +2312,11 @@ pub(crate) fn report_session_viewport(
 
     if let Some(settings) = winit.as_mut() {
         let next = if yielding {
-            let mode = UpdateMode::reactive(Duration::from_millis(if moving { 33 } else { 500 }));
+            let mode = UpdateMode::reactive(if moving {
+                YIELD_FRAME_INTERVAL
+            } else {
+                YIELD_IDLE_FRAME_INTERVAL
+            });
             WinitSettings {
                 focused_mode: mode,
                 unfocused_mode: mode,
