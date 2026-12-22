@@ -29,7 +29,7 @@
 //! things are simply where they end up.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use bevy::asset::embedded_asset;
 use bevy::mesh::MeshVertexBufferLayoutRef;
@@ -234,17 +234,6 @@ pub(crate) struct FolderLayoutInput {
     pub arrangement: ArrangementSnapshot,
 }
 
-impl FolderLayoutInput {
-    /// The same input with the arrangement as it stands now, for a load
-    /// thread that lays out many snapshots from one input.
-    pub(crate) fn with_arrangement(&self, arrangement: &ManualArrangement) -> Self {
-        Self {
-            arrangement: arrangement.snapshot(),
-            ..self.clone()
-        }
-    }
-}
-
 /// Where the user put an image or a folder by hand.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum ManualPlacement {
@@ -306,10 +295,45 @@ impl ArrangedContents {
     }
 }
 
-/// What the user arranged by hand in the current view. Shared with the load
-/// thread, so each snapshot it lays out already carries it and the main
-/// thread re-derives one only when the arrangement changed while it was in
-/// flight.
+/// The live arrangement, which the main thread edits. The load thread gets an
+/// [`ArrangementReader`], so each snapshot it lays out already carries it and
+/// the main thread re-derives one only when the arrangement changed while it
+/// was in flight.
+#[derive(Default)]
+pub(crate) struct SharedArrangement(Arc<Mutex<ManualArrangement>>);
+
+impl SharedArrangement {
+    pub(crate) fn lock(&self) -> MutexGuard<'_, ManualArrangement> {
+        self.0.lock().expect("manual arrangement lock")
+    }
+
+    pub(crate) fn reader(&self) -> ArrangementReader {
+        ArrangementReader(self.0.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_locked(&self) -> bool {
+        self.0.try_lock().is_err()
+    }
+}
+
+/// Copies the live arrangement for a load thread. It never gives out the
+/// lock: a load thread waits for the main thread to take its snapshots, and
+/// the main thread stops for this lock.
+pub(crate) struct ArrangementReader(Arc<Mutex<ManualArrangement>>);
+
+impl ArrangementReader {
+    /// `input` with the arrangement as it stands now, for a load thread that
+    /// lays out many snapshots from one input.
+    pub(crate) fn latest_input(&self, input: &FolderLayoutInput) -> FolderLayoutInput {
+        FolderLayoutInput {
+            arrangement: self.0.lock().expect("manual arrangement lock").snapshot(),
+            ..input.clone()
+        }
+    }
+}
+
+/// What the user arranged by hand in the current view.
 #[derive(Debug, Default)]
 pub(crate) struct ManualArrangement {
     contents: ArrangedContents,

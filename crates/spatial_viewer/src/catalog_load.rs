@@ -49,8 +49,9 @@ use crate::base_tile_loader::BaseTileLoader;
 use crate::broken_files::BrokenFiles;
 use crate::file_dialog::{pick_folder_dialog, FolderPickOutcome};
 use crate::folders::{
-    lay_out_points, BillboardGrowth, BillboardMotion, FolderLayoutInput, FolderScene,
-    FolderViewState, LaidOutProjection, ManualArrangement, RetiringBillboard,
+    lay_out_points, ArrangementReader, BillboardGrowth, BillboardMotion, FolderLayoutInput,
+    FolderScene, FolderViewState, LaidOutProjection, ManualArrangement, RetiringBillboard,
+    SharedArrangement,
 };
 use crate::image_loading::{
     BillboardPoint, ImageLoadingState, MediaBillboard, PreparedPendingIndex,
@@ -198,7 +199,7 @@ pub(crate) struct CatalogLoadTask {
     abandoned_submit: Option<u64>,
     /// What the user arranged by hand since this load began, laid out over
     /// every later snapshot of it and every folder change.
-    arrangement: Arc<Mutex<ManualArrangement>>,
+    arrangement: SharedArrangement,
     /// The sources the current catalog was loaded with. Control changes send
     /// these rather than the screen's list: only a load fetches, so a source
     /// added since has nothing to show until the next one.
@@ -238,7 +239,7 @@ impl CatalogStreamControl {
 
 impl CatalogLoadTask {
     pub(crate) fn arrangement(&self) -> MutexGuard<'_, ManualArrangement> {
-        self.arrangement.lock().expect("manual arrangement lock")
+        self.arrangement.lock()
     }
 
     /// Gives up whatever is in flight: a catalog load's stream closes at its
@@ -289,20 +290,73 @@ impl CatalogLoadTask {
     }
 }
 
+/// Handles one event of a catalog load's stream, on the load's thread.
+/// `deliver` hands a result to the main thread and blocks until it has room
+/// for one. Returns `false` when the load was given up.
+fn handle_catalog_event(
+    event: CatalogStreamEvent,
+    stream: &CatalogStreamControl,
+    stable_positions: &mut StablePositions,
+    input: &FolderLayoutInput,
+    arrangement: &ArrangementReader,
+    deliver: impl FnOnce(Result<PreparedProjection, String>) -> bool,
+) -> bool {
+    match event {
+        _ if stream.stopped() => false,
+        CatalogStreamEvent::Snapshot {
+            panel,
+            projection,
+            complete,
+            roots,
+            ..
+        } => prepare_loaded_catalog(
+            deliver,
+            stable_positions,
+            LoadedCatalog {
+                panel: Some(panel),
+                projection: *projection,
+                complete,
+                roots: Some(roots),
+            },
+            &arrangement.latest_input(input),
+        ),
+        CatalogStreamEvent::Error { message, .. } => deliver(Err(message)),
+        CatalogStreamEvent::Progress { message, .. }
+        | CatalogStreamEvent::Warning { message, .. } => {
+            stream.report_progress(message);
+            true
+        }
+        CatalogStreamEvent::SessionExpired { reason, .. } => {
+            deliver(Err(if reason.is_empty() {
+                "Session expired.".to_owned()
+            } else {
+                reason
+            }));
+            false
+        }
+        CatalogStreamEvent::Heartbeat
+        | CatalogStreamEvent::Delta { .. }
+        | CatalogStreamEvent::Activity { .. }
+        | CatalogStreamEvent::ActionState { .. }
+        | CatalogStreamEvent::DiscoveryOffer { .. }
+        | CatalogStreamEvent::SourcesUpdated { .. }
+        | CatalogStreamEvent::SourceApprovalRequest { .. }
+        | CatalogStreamEvent::Unknown => true,
+    }
+}
+
 /// Runs on the catalog load thread: pins every ungrouped image to its first
 /// streamed coordinate, then derives the scene data the main thread would
 /// otherwise compute per snapshot. Returns `false` when the viewer dropped
 /// the load.
 pub(crate) fn prepare_loaded_catalog(
-    sender: &std::sync::mpsc::SyncSender<Result<PreparedProjection, String>>,
+    deliver: impl FnOnce(Result<PreparedProjection, String>) -> bool,
     stable_positions: &mut StablePositions,
     mut loaded: LoadedCatalog,
     input: &FolderLayoutInput,
 ) -> bool {
     stabilize_streamed_projection_positions(&mut loaded.projection, stable_positions);
-    sender
-        .send(Ok(PreparedProjection::new(loaded, input)))
-        .is_ok()
+    deliver(Ok(PreparedProjection::new(loaded, input)))
 }
 
 /// Exact world-space camera state written by automatic placement. While the
@@ -1095,53 +1149,20 @@ pub(crate) fn handle_start_menu_requests(
         &FolderScene::default(),
         &catalog_load_task.arrangement(),
     );
-    let arrangement = catalog_load_task.arrangement.clone();
+    let arrangement = catalog_load_task.arrangement.reader();
     let stream = Arc::new(CatalogStreamControl::default());
     catalog_load_task.stream = Some(stream.clone());
     std::thread::spawn(move || {
         let mut stable_positions = HashMap::new();
-        let result = client.stream_catalog(&request, |event| match event {
-            _ if stream.stopped() => false,
-            CatalogStreamEvent::Snapshot {
-                panel,
-                projection,
-                complete,
-                roots,
-                ..
-            } => prepare_loaded_catalog(
-                &sender,
+        let result = client.stream_catalog(&request, |event| {
+            handle_catalog_event(
+                event,
+                &stream,
                 &mut stable_positions,
-                LoadedCatalog {
-                    panel: Some(panel),
-                    projection: *projection,
-                    complete,
-                    roots: Some(roots),
-                },
-                &input.with_arrangement(&arrangement.lock().expect("manual arrangement lock")),
-            ),
-            CatalogStreamEvent::Error { message, .. } => sender.send(Err(message)).is_ok(),
-            CatalogStreamEvent::Progress { message, .. }
-            | CatalogStreamEvent::Warning { message, .. } => {
-                stream.report_progress(message);
-                true
-            }
-            CatalogStreamEvent::SessionExpired { reason, .. } => {
-                let message = if reason.is_empty() {
-                    "Session expired.".to_owned()
-                } else {
-                    reason
-                };
-                let _ = sender.send(Err(message));
-                false
-            }
-            CatalogStreamEvent::Heartbeat
-            | CatalogStreamEvent::Delta { .. }
-            | CatalogStreamEvent::Activity { .. }
-            | CatalogStreamEvent::ActionState { .. }
-            | CatalogStreamEvent::DiscoveryOffer { .. }
-            | CatalogStreamEvent::SourcesUpdated { .. }
-            | CatalogStreamEvent::SourceApprovalRequest { .. }
-            | CatalogStreamEvent::Unknown => true,
+                &input,
+                &arrangement,
+                |loaded| sender.send(loaded).is_ok(),
+            )
         });
         if let Err(error) = result {
             if !stream.stopped() {
@@ -1972,7 +1993,7 @@ pub(crate) fn apply_control_submit_requests(
     std::thread::spawn(move || match client.projection(&request) {
         Ok(snapshot) => {
             prepare_loaded_catalog(
-                &sender,
+                |loaded| sender.send(loaded).is_ok(),
                 &mut HashMap::new(),
                 LoadedCatalog {
                     panel: Some(snapshot.panel),
@@ -2303,6 +2324,44 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_snapshot_waiting_to_be_taken_leaves_the_arrangement_free() {
+        let task = CatalogLoadTask::default();
+        let input = FolderViewState::default().layout_input(
+            1.0,
+            &FolderScene::default(),
+            &ManualArrangement::default(),
+        );
+        let snapshot = test_snapshot(&[(0, [0.0; 3])], true);
+        let mut delivered = false;
+        assert!(handle_catalog_event(
+            CatalogStreamEvent::Snapshot {
+                panel: ControlPanel::default(),
+                projection: Box::new(snapshot.projection),
+                complete: true,
+                roots: Vec::new(),
+                session_id: None,
+                stream_epoch: 0,
+                coord_revision: 0,
+                trajectories: Vec::new(),
+                applied_submit_seq: 0,
+                submit_rejections: Vec::new(),
+                view_key: None,
+            },
+            &CatalogStreamControl::default(),
+            &mut StablePositions::default(),
+            &input,
+            &task.arrangement.reader(),
+            |loaded| {
+                delivered = loaded.is_ok();
+                // Delivery blocks until the main thread takes the snapshot
+                // before this one, and systems ahead of that lock this.
+                !task.arrangement.is_locked()
+            },
+        ));
+        assert!(delivered);
+    }
+
+    #[test]
     fn a_remembered_camera_is_placed_instead_of_the_initial_view() {
         let (mut app, camera, sender) = catalog_app();
         let saved = SavedCamera {
@@ -2320,7 +2379,7 @@ pub(crate) mod tests {
             &ManualArrangement::default(),
         );
         assert!(prepare_loaded_catalog(
-            &sender,
+            |loaded| sender.send(loaded).is_ok(),
             &mut HashMap::new(),
             test_snapshot(&[(0, [100.0, 20.0, 30.0])], true),
             &input,
@@ -2364,7 +2423,7 @@ pub(crate) mod tests {
             &ManualArrangement::default(),
         );
         assert!(prepare_loaded_catalog(
-            &sender,
+            |loaded| sender.send(loaded).is_ok(),
             &mut HashMap::new(),
             test_snapshot(&[(0, [100.0, 20.0, 30.0])], true),
             &input,
@@ -2466,7 +2525,7 @@ pub(crate) mod tests {
         // thread applies, sharing one pin map across the stream.
         let mut stable_positions = HashMap::new();
         assert!(prepare_loaded_catalog(
-            &sender,
+            |loaded| sender.send(loaded).is_ok(),
             &mut stable_positions,
             test_snapshot(&[(0, [100.0, 20.0, 30.0])], false),
             &input,
@@ -2496,7 +2555,7 @@ pub(crate) mod tests {
             .unwrap()
             .translation = moved;
         assert!(prepare_loaded_catalog(
-            &sender,
+            |loaded| sender.send(loaded).is_ok(),
             &mut stable_positions,
             test_snapshot(&[(0, [200.0, 20.0, 30.0]), (1, [300.0, 20.0, 30.0])], true,),
             &input,
@@ -2559,7 +2618,7 @@ pub(crate) mod tests {
             &ManualArrangement::default(),
         );
         assert!(prepare_loaded_catalog(
-            &sender,
+            |loaded| sender.send(loaded).is_ok(),
             &mut HashMap::new(),
             snapshot,
             &input
@@ -2671,7 +2730,7 @@ pub(crate) mod tests {
             &ManualArrangement::default(),
         );
         assert!(prepare_loaded_catalog(
-            &sender,
+            |loaded| sender.send(loaded).is_ok(),
             &mut HashMap::new(),
             snapshot,
             &input,
@@ -2915,7 +2974,7 @@ pub(crate) mod tests {
             &ManualArrangement::default(),
         );
         assert!(prepare_loaded_catalog(
-            &sender,
+            |loaded| sender.send(loaded).is_ok(),
             &mut HashMap::new(),
             snapshot,
             &input,
@@ -3080,7 +3139,7 @@ pub(crate) mod tests {
             &ManualArrangement::default(),
         );
         assert!(prepare_loaded_catalog(
-            &sender,
+            |loaded| sender.send(loaded).is_ok(),
             &mut HashMap::new(),
             snapshot,
             &input,
@@ -3141,7 +3200,7 @@ pub(crate) mod tests {
         let mut rebuilt = app.world().resource::<ExplorerScene>().projection.clone();
         rebuilt.points[0] = ready_1;
         assert!(prepare_loaded_catalog(
-            &sender,
+            |loaded| sender.send(loaded).is_ok(),
             &mut HashMap::new(),
             LoadedCatalog {
                 panel: Some(ControlPanel::default()),
@@ -3186,7 +3245,7 @@ pub(crate) mod tests {
             &ManualArrangement::default(),
         );
         assert!(prepare_loaded_catalog(
-            &sender,
+            |loaded| sender.send(loaded).is_ok(),
             &mut HashMap::new(),
             snapshot,
             &input,
