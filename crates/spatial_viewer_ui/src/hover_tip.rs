@@ -1,6 +1,5 @@
 //! Reusable hover and keyboard-focus tooltip chip styled identically to
-//! [`choice_control`](crate::choice_control)'s popup tooltip: opaque
-//! `Chassis::floating()`, clamped inside the HUD frame, with dwell delay and
+//! [`choice_control`](crate::choice_control)'s popup: opaque, clamped inside the HUD frame, with dwell delay and
 //! wrapped max width.
 
 use bevy::prelude::*;
@@ -94,7 +93,8 @@ pub fn spawn_hover_tip_with<R: Bundle, T: Bundle>(
             },
             // Revealed once laid out so it never flashes at its prior position.
             Visibility::Hidden,
-            Chassis::floating(),
+            // Opaque like the popups: Bevy UI cannot blur what is behind it.
+            Chassis::panel().with_chamfer(None).with_glow(false),
             floating_drop_shadow(),
             GlobalZIndex(MENU_COMBOBOX_Z_INDEX + 1),
             root_marker,

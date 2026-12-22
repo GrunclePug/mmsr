@@ -29,8 +29,8 @@ use crate::choice_control::{ComboOwner, DiscoverComboState, MenuCombobox};
 use crate::context_menu::{ContextMenu, ContextMenuPlugin, ContextMenuSystems};
 use crate::hover_tip::HoverTip;
 use crate::hud_style::{
-    Chassis, HudAccent, HudKey, HudKeyLabel, HudSegmented, HudTheme, LampAnimation, LampTone,
-    StatusLamp, TextRole,
+    ui_color, Chassis, HudAccent, HudIcon, HudInteraction, HudKey, HudKeyLabel, HudSegmented,
+    HudTheme, LampAnimation, LampTone, StatusLamp, TextRole,
 };
 use crate::input_bindings::{Action as KeyAction, ControlInput};
 use crate::menu_style::{
@@ -68,6 +68,13 @@ pub struct DiscoverTabSegment(pub DiscoveryWorkspace);
 
 #[derive(Component)]
 pub struct DiscoverReviewTabBadge;
+
+/// The header's close key, and the cross on it.
+#[derive(Component)]
+struct CloseKey;
+
+#[derive(Component)]
+struct CloseMark;
 
 #[derive(Component)]
 pub struct DiscoverHeaderJobChip;
@@ -111,7 +118,7 @@ pub struct DiscoverPanelPlugin;
 
 impl Plugin for DiscoverPanelPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Update, collapse_right_drawers)
+        app.add_systems(Update, (collapse_right_drawers, style_close_key))
             .add_message::<crate::WorldRightClick>()
             .init_resource::<crate::UiInputCapture>()
             .init_resource::<Panel>()
@@ -122,7 +129,14 @@ impl Plugin for DiscoverPanelPlugin {
             .init_resource::<target::TargetViewportOverlayLayout>()
             .init_resource::<review::ReviewGridPoolMeta>()
             .add_plugins(ContextMenuPlugin::<DiscoverTileCommand>::in_discover_world())
-            .add_systems(PreUpdate, apply_discover_pointer.after(UiSystems::Focus))
+            .add_systems(
+                PreUpdate,
+                // Before the keys copy what the pointer is on, or none would
+                // light in the world.
+                apply_discover_pointer
+                    .after(UiSystems::Focus)
+                    .before(crate::hud_style::HudStateSystems),
+            )
             .add_systems(
                 Update,
                 (
@@ -282,6 +296,7 @@ pub(crate) fn spawn(overlay: &mut ChildSpawnerCommands) {
                         },
                     );
                 },
+                4.0,
                 |trailing| {
                     let chip = spawn_chip_with(
                         trailing,
@@ -305,8 +320,33 @@ pub(crate) fn spawn(overlay: &mut ChildSpawnerCommands) {
                         overflow: Overflow::clip(),
                         ..default()
                     });
+                    trailing
+                        .spawn((
+                            Button,
+                            Node {
+                                width: Val::Px(36.0),
+                                height: Val::Px(26.0),
+                                padding: UiRect::ZERO,
+                                flex_shrink: 0.0,
+                                ..key_node()
+                            },
+                            HudKey::raised(),
+                            ViewerUiButton::PauseResume,
+                            HoverTip::new("Close Discover (Esc)"),
+                            CloseKey,
+                            Outline::default(),
+                        ))
+                        .with_child((
+                            CloseMark,
+                            ImageNode::new(HudIcon::Close.handle()),
+                            Node {
+                                width: Val::Px(16.0),
+                                height: Val::Px(16.0),
+                                flex_shrink: 0.0,
+                                ..default()
+                            },
+                        ));
                 },
-                &[(ViewerUiButton::PauseResume, "\u{00d7}")],
             );
 
             // Flexible workspace body (hosts Target, Pools & Search, Review, Preview overlay, Toast).
@@ -488,6 +528,30 @@ fn collapse_right_drawers(
     if let Some(mut plugins) = plugins {
         for module_key in plugins.expanded_right_column() {
             plugins.set_user_collapsed(&module_key, true);
+        }
+    }
+}
+
+/// Lights the close key's rim and cross while the pointer is on it, as the
+/// drag bar's rim and grip are in the world.
+fn style_close_key(
+    theme: Res<HudTheme>,
+    mut keys: Query<(&HudInteraction, &mut Outline), With<CloseKey>>,
+    mut marks: Query<&mut ImageNode, With<CloseMark>>,
+) {
+    for (state, mut rim) in &mut keys {
+        let (ink, strength) = if state.engaged() {
+            (theme.ink.primary, 0.9)
+        } else {
+            (theme.ink.secondary, 0.45)
+        };
+        rim.set_if_neq(Outline {
+            width: Val::Px(1.5),
+            offset: Val::Px(-1.5),
+            color: ui_color(ink.with_alpha(strength)),
+        });
+        for mut mark in &mut marks {
+            set!(mark.color = ui_color(ink));
         }
     }
 }
@@ -918,7 +982,7 @@ pub fn apply_discover_pointer(
         }
     }
     // A winning surface ray hit always claims pointer ownership across the
-    // whole opaque gallery quad (including chamfered chassis corners) so
+    // whole gallery quad, even in the cut corners the scene shows through, so
     // clicks and scroll never leak to pictures or fly speed behind it.
     pointer.over_ui = true;
 

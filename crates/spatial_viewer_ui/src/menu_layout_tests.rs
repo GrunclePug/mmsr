@@ -1085,7 +1085,7 @@ mod discover_layout_tests {
         DiscoveryUiAction, DiscoveryWorkspace, HeldDiscardState, Panel, ReviewTileSize,
         SceneSeedSelection, TargetPhase,
     };
-    use crate::hud_style::HudKey;
+    use crate::hud_style::{HudInteraction, HudKey};
     use crate::input_bindings::{ControlBindings, ControlInputState};
     use crate::{
         update_pause_panels, update_start_panels, update_start_text, ControlPanelState,
@@ -6382,5 +6382,71 @@ mod discover_layout_tests {
         };
         let collapsed = request();
         assert_eq!(request(), collapsed, "nothing is open, nothing is written");
+    }
+
+    #[test]
+    fn discover_has_a_close_key_large_enough_to_see_and_press() {
+        for size in [UVec2::new(1600, 900), UVec2::new(960, 540)] {
+            let mut app = rv_review(size, 3);
+            settle(&mut app);
+            let world = app.world_mut();
+            let discover = world
+                .query::<(Entity, &ViewerUiPanel)>()
+                .iter(world)
+                .find(|(_, panel)| matches!(panel, ViewerUiPanel::Discover))
+                .map(|(entity, _)| entity)
+                .expect("Discover panel");
+            let parents = world.query::<&ChildOf>();
+            let buttons = world.query::<(Entity, &crate::ViewerUiButton)>();
+            let world = app.world();
+            let parents = parents.query_manual(world);
+            let close = buttons
+                .iter_manual(world)
+                .filter(|(_, button)| matches!(button, crate::ViewerUiButton::PauseResume))
+                .map(|(entity, _)| entity)
+                .find(|key| parents.iter_ancestors(*key).any(|it| it == discover))
+                .expect("close key");
+            let logical = |entity| {
+                let node = world.get::<ComputedNode>(entity).unwrap();
+                node.size() * node.inverse_scale_factor()
+            };
+            let key = logical(close);
+            assert!(key.x >= 32.0 && key.y >= 24.0, "{size}: key is {key}");
+            let icon = world.get::<Children>(close).unwrap()[0];
+            let mark = logical(icon);
+            assert!(mark.min_element() >= 14.0, "{size}: mark is {mark}");
+
+            let looks = |app: &App| {
+                let color = app.world().get::<ImageNode>(icon).unwrap().color;
+                (color, *app.world().get::<Outline>(close).unwrap())
+            };
+            let idle = looks(&app);
+            app.world_mut().entity_mut(close).insert(HudInteraction {
+                hovered: true,
+                pressed: false,
+            });
+            app.update();
+            let lit = looks(&app);
+            assert!(lit.0 != idle.0 && lit.1 != idle.1, "{size}: hover shows");
+        }
+    }
+
+    #[test]
+    fn the_save_key_is_accented_only_while_it_can_save() {
+        let mut app = rv_review(UVec2::new(1600, 900), 3);
+        for selected in [false, true, false] {
+            {
+                let review = &mut app.world_mut().resource_mut::<Panel>().review;
+                review.selected.clear();
+                if selected {
+                    review.selected.insert("dig-001".into());
+                }
+            }
+            settle(&mut app);
+            let save =
+                rv_one::<crate::discovery_panel::review::ReviewFooterPrimaryButton>(&mut app);
+            let key = app.world().get::<HudKey>(save).unwrap();
+            assert_eq!((key.selected, key.disabled), (selected, !selected));
+        }
     }
 }

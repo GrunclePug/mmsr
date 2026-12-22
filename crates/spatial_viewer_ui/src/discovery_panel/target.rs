@@ -3759,6 +3759,8 @@ pub(crate) fn sync_footer(
     for (mut node, mut key) in &mut footer_q.p6() {
         set!(node.width = Val::Px(cta_width));
         set!(key.disabled = cta_disabled);
+        // Only a key that can be pressed takes the accent.
+        set!(key.selected = !cta_disabled);
     }
     for mut text in &mut footer_q.p7() {
         if text.0 != cta_text {

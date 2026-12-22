@@ -376,17 +376,33 @@ pub fn spawn_menu_head_with(
     middle: impl FnOnce(&mut ChildSpawnerCommands),
     keys: &[(ViewerUiButton, &str)],
 ) {
-    spawn_menu_head_slots(parent, title, middle, |_| {}, keys);
+    let gap = if keys.is_empty() { 30.0 } else { 4.0 };
+    spawn_menu_head_slots(parent, title, middle, gap, |head| {
+        for (action, label) in keys {
+            spawn_key(
+                head,
+                HudKey::flat(),
+                Node {
+                    width: Val::Px(SMALL_KEY_HEIGHT + 4.0),
+                    height: Val::Px(SMALL_KEY_HEIGHT),
+                    flex_shrink: 0.0,
+                    ..key_node()
+                },
+                *action,
+                Text::new(*label),
+            );
+        }
+    });
 }
 
 /// A panel header with both `middle` content (between the title and grille)
-/// and `trailing` content (between the grille and header keys, e.g. a job chip).
+/// and `trailing` content (`gap` after the grille, e.g. a job chip and keys).
 pub fn spawn_menu_head_slots(
     parent: &mut ChildSpawnerCommands,
     title: &str,
     middle: impl FnOnce(&mut ChildSpawnerCommands),
+    gap: f32,
     trailing: impl FnOnce(&mut ChildSpawnerCommands),
-    keys: &[(ViewerUiButton, &str)],
 ) {
     parent
         .spawn(Node {
@@ -417,26 +433,12 @@ pub fn spawn_menu_head_slots(
                 Node {
                     flex_grow: 1.0,
                     height: Val::Px(12.0),
-                    margin: UiRect::right(Val::Px(if keys.is_empty() { 30.0 } else { 4.0 })),
+                    margin: UiRect::right(Val::Px(gap)),
                     ..default()
                 },
                 GrilleSlot { edge_fade: 0.15 },
             ));
             trailing(head);
-            for (action, label) in keys {
-                spawn_key(
-                    head,
-                    HudKey::flat(),
-                    Node {
-                        width: Val::Px(SMALL_KEY_HEIGHT + 4.0),
-                        height: Val::Px(SMALL_KEY_HEIGHT),
-                        flex_shrink: 0.0,
-                        ..key_node()
-                    },
-                    *action,
-                    Text::new(*label),
-                );
-            }
         });
 }
 

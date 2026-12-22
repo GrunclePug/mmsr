@@ -34,6 +34,7 @@ pub enum HudIcon {
     OpenExternal,
     ResetView,
     Swap,
+    Close,
 }
 
 const BILLBOARDS_HANDLE: Handle<Image> = uuid_handle!("37c91e95-7cb1-43c9-bf50-c78f8bb90101");
@@ -53,6 +54,7 @@ const RESET_VIEW_HANDLE: Handle<Image> = uuid_handle!("37c91e95-7cb1-43c9-bf50-c
 const SWAP_HANDLE: Handle<Image> = uuid_handle!("37c91e95-7cb1-43c9-bf50-c78f8bb90115");
 const MINIMIZE_HANDLE: Handle<Image> = uuid_handle!("37c91e95-7cb1-43c9-bf50-c78f8bb90116");
 const RETURN_ARROW_HANDLE: Handle<Image> = uuid_handle!("37c91e95-7cb1-43c9-bf50-c78f8bb90117");
+const CLOSE_HANDLE: Handle<Image> = uuid_handle!("37c91e95-7cb1-43c9-bf50-c78f8bb90118");
 
 const CHECK_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="#ffffff" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5 9.5 17 19 7.5"/></svg>"##;
 const EXPAND_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 3.5h6v6"/><path d="M9.5 20.5h-6v-6"/><path d="M20.5 3.5l-6.5 6.5"/><path d="M3.5 20.5l6.5-6.5"/></svg>"##;
@@ -61,8 +63,9 @@ const RETURN_ARROW_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewB
 const OPEN_EXTERNAL_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 4h5v5"/><path d="M10 14 20 4"/><path d="M19 13v5a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h5"/></svg>"##;
 const RESET_VIEW_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>"##;
 const SWAP_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m7 4-4 4 4 4"/><path d="M3 8h18"/><path d="m17 20 4-4-4-4"/><path d="M21 16H3"/></svg>"##;
+const CLOSE_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M5 5l14 14"/><path d="M19 5 5 19"/></svg>"##;
 
-const EMBEDDED_ICONS: [(HudIcon, Handle<Image>, &str); 17] = [
+const EMBEDDED_ICONS: [(HudIcon, Handle<Image>, &str); 18] = [
     (
         HudIcon::Billboards,
         BILLBOARDS_HANDLE,
@@ -124,6 +127,7 @@ const EMBEDDED_ICONS: [(HudIcon, Handle<Image>, &str); 17] = [
     ),
     (HudIcon::ResetView, RESET_VIEW_HANDLE, RESET_VIEW_SVG),
     (HudIcon::Swap, SWAP_HANDLE, SWAP_SVG),
+    (HudIcon::Close, CLOSE_HANDLE, CLOSE_SVG),
 ];
 
 impl HudIcon {
@@ -147,6 +151,7 @@ impl HudIcon {
             Self::OpenExternal => OPEN_EXTERNAL_HANDLE,
             Self::ResetView => RESET_VIEW_HANDLE,
             Self::Swap => SWAP_HANDLE,
+            Self::Close => CLOSE_HANDLE,
         }
     }
 }

@@ -19,7 +19,8 @@ use bevy::render::camera::{ExtractedCamera, TemporalJitter};
 use bevy::render::extract_component::{ExtractComponent, ExtractComponentPlugin};
 use bevy::render::extract_resource::{extract_resource, ExtractResource};
 use bevy::render::render_resource::{
-    AsBindGroup, Face, RenderPipelineDescriptor, SpecializedMeshPipelineError, TextureFormat,
+    AsBindGroup, Face, RenderPipelineDescriptor, ShaderType, SpecializedMeshPipelineError,
+    TextureFormat,
 };
 use bevy::render::view::{prepare_view_uniforms, ExtractedView};
 use bevy::render::{ExtractSchedule, Render, RenderApp, RenderSystems};
@@ -48,11 +49,26 @@ pub(crate) struct DiscoverSurfacePerspective {
 
 /// Custom unlit 3D material for `DiscoverGallerySurface` that composites the
 /// perspective-projected `DiscoverUiCamera` render target 1:1 in screen space.
+///
+/// It takes two quads in the same place. The solid one draws the pixels the
+/// panel covers whole, in the opaque passes and the prepasses temporal
+/// upscaling reads. The `edge` one blends those it covers in part over the
+/// scene, so the panel's cut corners show what is behind them.
 #[derive(Asset, TypePath, AsBindGroup, Debug, Clone)]
 pub(crate) struct DiscoverSurfaceMaterial {
     #[texture(0)]
     #[sampler(1)]
     pub surface_tex: Handle<Image>,
+    #[uniform(2)]
+    pub look: DiscoverSurfaceLook,
+}
+
+#[derive(ShaderType, Debug, Default, Clone, Copy)]
+pub(crate) struct DiscoverSurfaceLook {
+    /// Color behind a translucent panel, and the panel's own alpha.
+    pub backing: LinearRgba,
+    /// 1 for the edge quad, 0 for the solid one.
+    pub edge: f32,
 }
 
 impl Material for DiscoverSurfaceMaterial {
@@ -60,8 +76,17 @@ impl Material for DiscoverSurfaceMaterial {
         "embedded://spatial_viewer/discover_surface.wgsl".into()
     }
 
+    fn prepass_fragment_shader() -> ShaderRef {
+        Self::fragment_shader()
+    }
+
     fn alpha_mode(&self) -> AlphaMode {
-        AlphaMode::Opaque
+        if self.look.edge > 0.5 {
+            AlphaMode::Premultiplied
+        } else {
+            // The shader decides what to discard.
+            AlphaMode::Mask(0.5)
+        }
     }
 
     fn enable_shadows() -> bool {
