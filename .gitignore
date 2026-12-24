@@ -1,6 +1,8 @@
 target/
 .sdks
 __pycache__/
+# Your own settings for the Makefile
+/local.mk
 # Debug screenshots captured while testing the viewer
 *.png
 # Keep CI workflows tracked even where a parent ignore rule hides `workflows/`

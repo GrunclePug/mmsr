@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 LAUNCHER_PATH = REPO_ROOT / "scripts" / "launch_viewer.py"
@@ -216,6 +217,29 @@ class WorktreeSdkResolutionTests(unittest.TestCase):
 
             status = _git(wt_root, "status", "--porcelain")
             self.assertEqual(status.stdout.strip(), "")
+
+
+class BuildOnlyTests(unittest.TestCase):
+    def test_builds_what_a_launch_does_and_starts_nothing(self) -> None:
+        with (
+            mock.patch.object(launch_viewer, "resolve_workspace_root", return_value=REPO_ROOT),
+            mock.patch.object(launch_viewer, "_build_workspace_packages") as build,
+            mock.patch.object(launch_viewer, "_spawn_managed") as spawn,
+        ):
+            self.assertEqual(launch_viewer.main(["host", "--build-only"]), 0)
+        packages = build.call_args.args[1]
+        self.assertEqual(packages[:2], ("spatial_host", "spatial_viewer"))
+        self.assertIn("spatial-plugin-shapes", packages)
+        spawn.assert_not_called()
+
+    def test_refuses_recast(self) -> None:
+        for option in (["--recast"], ["--follow", "main"]):
+            with (
+                self.subTest(option),
+                mock.patch.object(launch_viewer, "resolve_workspace_root", side_effect=AssertionError("launched")),
+                self.assertRaisesRegex(launch_viewer.LaunchError, "--build-only"),
+            ):
+                launch_viewer.launch(launch_viewer.parse_args(["--build-only", *option]))
 
 
 if __name__ == "__main__":
