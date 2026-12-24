@@ -71,7 +71,7 @@ type layoutReg struct {
 }
 
 type actionReg struct {
-	order   int
+	order   int // index in action.list, without gaps as actions are never removed
 	desc    ActionDescriptor
 	handler ActionExecuteHandler
 }
@@ -175,8 +175,8 @@ func (p *Plugin) HandleLayoutUnproject(id string, h LayoutUnprojectHandler) {
 	p.layoutUnproject[id] = h
 }
 
-// HandleAction registers an action. Menus show actions in the order they were
-// first registered.
+// HandleAction registers an action. The host gets actions in the order they
+// were first registered. Registering an ID again replaces its action in place.
 func (p *Plugin) HandleAction(d ActionDescriptor, h ActionExecuteHandler) {
 	order := len(p.actions)
 	if old, ok := p.actions[d.ID]; ok {

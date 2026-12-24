@@ -386,9 +386,12 @@ func TestLayoutResultAsksToBeProjectedAgainOnlyWhenSet(t *testing.T) {
 func TestActionListKeepsRegistrationOrder(t *testing.T) {
 	p := New(WithID("ordered"), WithAlias("ordered"))
 	ids := []string{"approve", "reject", "open", "copy", "share", "delete"}
-	for _, id := range append(ids, "reject") {
+	for _, id := range ids {
 		p.HandleAction(ActionDescriptor{ID: id, Label: id}, nil)
 	}
+	// Registering an ID again replaces the action and keeps its place.
+	p.HandleAction(ActionDescriptor{ID: "reject", Label: "replaced"}, nil)
+	want := "approve replaced open copy share delete"
 	hostConn, pluginConn := net.Pipe()
 	done := make(chan error, 1)
 	go func() {
@@ -411,10 +414,10 @@ func TestActionListKeepsRegistrationOrder(t *testing.T) {
 		}
 		got := make([]string, len(listed.Actions))
 		for i, action := range listed.Actions {
-			got[i] = action.ID
+			got[i] = action.Label
 		}
-		if strings.Join(got, " ") != strings.Join(ids, " ") {
-			t.Fatalf("call %d listed %v, want %v", call, got, ids)
+		if strings.Join(got, " ") != want {
+			t.Fatalf("call %d listed %v, want %s", call, got, want)
 		}
 	}
 }
