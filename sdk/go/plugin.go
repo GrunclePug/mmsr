@@ -71,6 +71,7 @@ type layoutReg struct {
 }
 
 type actionReg struct {
+	order   int // index in action.list, without gaps as actions are never removed
 	desc    ActionDescriptor
 	handler ActionExecuteHandler
 }
@@ -173,9 +174,17 @@ func (p *Plugin) HandleLayoutUnproject(id string, h LayoutUnprojectHandler) {
 	}
 	p.layoutUnproject[id] = h
 }
+
+// HandleAction registers an action. The host gets actions in the order they
+// were first registered. Registering an ID again replaces its action in place.
 func (p *Plugin) HandleAction(d ActionDescriptor, h ActionExecuteHandler) {
-	p.actions[d.ID] = actionReg{desc: d, handler: h}
+	order := len(p.actions)
+	if old, ok := p.actions[d.ID]; ok {
+		order = old.order
+	}
+	p.actions[d.ID] = actionReg{order: order, desc: d, handler: h}
 }
+
 func (p *Plugin) HandleActionState(h ActionStateHandler)         { p.actionStateHandler = h }
 func (p *Plugin) HandleActionCancel(h ActionCancelHandler)       { p.actionCancelHandler = h }
 func (p *Plugin) HandleConfigure(h ConfigureHandler)             { p.configureHandler = h }
@@ -2066,7 +2075,7 @@ func (rt *pluginRuntime) dispatch(ctx context.Context, req *RPCRequest, att *Mes
 		return rt.plugin.mediaFetchHandler(ctx, rt.pctx, &params)
 
 	case MethodActionList:
-		actions := make([]ActionDescriptor, 0, len(rt.plugin.actions))
+		actions := make([]ActionDescriptor, len(rt.plugin.actions))
 		for _, reg := range rt.plugin.actions {
 			desc := reg.desc
 			if desc.PluginID == "" {
@@ -2084,7 +2093,7 @@ func (rt *pluginRuntime) dispatch(ctx context.Context, req *RPCRequest, att *Mes
 			if desc.Effects == nil {
 				desc.Effects = []string{}
 			}
-			actions = append(actions, desc)
+			actions[reg.order] = desc
 		}
 		return &ActionListResult{Actions: actions}, nil
 
