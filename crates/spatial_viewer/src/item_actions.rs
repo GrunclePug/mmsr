@@ -373,7 +373,8 @@ pub(crate) struct ItemActions {
     job_stamps: HashMap<String, u64>,
     executions: Vec<Execution>,
     pub(crate) engine: EffectEngine,
-    /// Where a question to the user opens: where the last menu did.
+    /// Where a question to the user opens: where the last click that ran an
+    /// action was.
     anchor: Vec2,
     asked: Option<u64>,
     queue: Vec<Vec<SideEffect>>,
@@ -1012,7 +1013,7 @@ pub(crate) fn drive_item_actions(
     plugins: Res<PluginsPanel>,
     mut notices: ResMut<ViewerNotices>,
     mut clipboard: NonSendMut<ClipboardHandle>,
-    target: Option<Res<BillboardMenuTarget>>,
+    mut target: Option<ResMut<BillboardMenuTarget>>,
     mut menu: ResMut<ContextMenu<BillboardMenuCommand>>,
     proxy: Option<Res<EventLoopProxyWrapper>>,
 ) {
@@ -1182,7 +1183,7 @@ pub(crate) fn drive_item_actions(
         }
     }
 
-    // Questions to the user: one at a time, opened where the menu was.
+    // Questions to the user: one at a time, opened where they clicked.
     if let Some(shown) = actions.asked {
         if !menu.is_open() {
             // Dismissed without an answer is a no.
@@ -1194,6 +1195,9 @@ pub(crate) fn drive_item_actions(
             actions.asked = Some(pending.id);
             let anchor = actions.anchor;
             menu.open(anchor, confirmation_model(&pending));
+            if let Some(target) = target.as_deref_mut() {
+                target.set_question();
+            }
         }
     }
 

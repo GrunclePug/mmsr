@@ -4203,6 +4203,67 @@ mod tests {
         assert_eq!(use_as_target(points), (true, None));
     }
 
+    /// A plugin's question isn't about what was right-clicked last, if
+    /// anything was: it stays open until it's answered.
+    #[test]
+    fn a_plugins_question_waits_for_its_answer() {
+        let right_clicked = || BillboardMenuTarget::video(7, "clip.mp4");
+        for (target, allow) in [
+            (BillboardMenuTarget::default(), true),
+            (right_clicked(), true),
+            (right_clicked(), false),
+        ] {
+            let server = CountingCatalogServer::start("synthetic::inspect");
+            let mut scene = test_scene();
+            scene.client = SpatialApiClient::new(&server.base_url);
+            let mut app = billboard_menu_test_app(scene, item_actions::ItemActions::new(true));
+            app.insert_resource(target);
+
+            let sources = vec![spatial_api::SourceEntry {
+                plugin_id: "example.plugin".to_owned(),
+                entry_id: "asked".to_owned(),
+                config: [(
+                    "path".to_owned(),
+                    spatial_api::ControlValue::Text("/asked".to_owned()),
+                )]
+                .into(),
+            }];
+            let outcome = app
+                .world_mut()
+                .resource_mut::<item_actions::ItemActions>()
+                .engine
+                .handle_from_viewer_module(
+                    "example::panel",
+                    &effects::EffectContext {
+                        plugin_id: "example.plugin",
+                        runtime: None,
+                        current_sources: &[],
+                    },
+                    spatial_api::TypedEffect::OpenSources {
+                        entries: sources.clone(),
+                        mode: spatial_api::OpenSourcesMode::Replace,
+                        push_history: false,
+                    },
+                );
+            let effects::EffectOutcome::Confirm(id) = outcome else {
+                panic!("opening a new path must ask first");
+            };
+            for _ in 0..3 {
+                app.update();
+            }
+            let mut menu = app
+                .world_mut()
+                .resource_mut::<spatial_viewer_ui::ContextMenu<BillboardMenuCommand>>();
+            assert!(menu.is_open());
+
+            let answer = item_actions::ItemActionCommand::Answer { id, allow };
+            menu.activate(BillboardMenuCommand::Action(answer), true);
+            app.update();
+            let opened = &app.world().resource::<StartMenuState>().sources;
+            assert_eq!(effects::same_sources(opened, &sources), allow);
+        }
+    }
+
     #[test]
     fn default_plugins_leave_out_gamepads_and_bevy_audio() {
         // Gilrs opens every readable /dev/input/event* node and bevy's audio

@@ -127,6 +127,8 @@ enum MenuTarget {
     Morph(Arc<str>),
     Folder(FolderKey),
     Space,
+    /// Nothing in the scene: the menu asks the user about a plugin's effect.
+    Question,
 }
 
 #[derive(Clone)]
@@ -201,8 +203,16 @@ impl BillboardMenuTarget {
     pub(crate) fn point_key(&self) -> Option<&str> {
         match self.0.as_ref()? {
             MenuTarget::Billboard(item) => item.point_key.as_deref(),
-            MenuTarget::Folder(_) | MenuTarget::Space | MenuTarget::Morph(_) => None,
+            MenuTarget::Folder(_)
+            | MenuTarget::Space
+            | MenuTarget::Morph(_)
+            | MenuTarget::Question => None,
         }
+    }
+
+    /// Lets go of what was right-clicked, so the menu can ask a question.
+    pub(crate) fn set_question(&mut self) {
+        self.0 = Some(MenuTarget::Question);
     }
 
     /// A target as a right-click on the video would set it.
@@ -506,7 +516,7 @@ pub(crate) fn refresh_billboard_menu(
             }
             return;
         }
-        MenuTarget::Space => return,
+        MenuTarget::Space | MenuTarget::Question => return,
     };
     // An item replaced under the menu (a new revision of its media) is not
     // the item the menu was opened for.
@@ -720,7 +730,7 @@ pub(crate) fn apply_billboard_menu_commands(
                     ActionTargetScope::SingleBillboard,
                     item.point_key.as_deref(),
                 ),
-                Some(MenuTarget::Space) => (ActionTargetScope::Space, None),
+                Some(MenuTarget::Space | MenuTarget::Question) => (ActionTargetScope::Space, None),
                 Some(MenuTarget::Folder(_)) => (ActionTargetScope::Folder, None),
                 None | Some(MenuTarget::Morph(_)) => continue,
             };

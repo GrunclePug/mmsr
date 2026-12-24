@@ -23,6 +23,7 @@
 use std::collections::{HashMap, HashSet};
 
 use bevy::prelude::*;
+use bevy::window::PrimaryWindow;
 use bevy::winit::{EventLoopProxyWrapper, WinitUserEvent};
 use crossbeam_channel::{bounded, Receiver, TryRecvError};
 use spatial_api::{
@@ -76,6 +77,8 @@ struct InFlightAction {
     request_id: u64,
     plugin_id: String,
     qualified_action_id: String,
+    /// Where the pointer was at the click, for questions about the result.
+    clicked_at: Option<Vec2>,
     receiver: Receiver<Result<ActionExecuteResponse, String>>,
 }
 
@@ -186,6 +189,7 @@ pub(crate) fn drive_plugin_backend_bridge(
     mut clipboard: Option<NonSendMut<ClipboardHandle>>,
     mut flight: Option<ResMut<CameraFlight>>,
     camera_query: Query<(&Transform, &Projection), With<FlyCamera>>,
+    windows: Query<&Window, With<PrimaryWindow>>,
     proxy: Option<Res<EventLoopProxyWrapper>>,
 ) {
     let live_generations = runtime.live_generations();
@@ -441,6 +445,7 @@ pub(crate) fn drive_plugin_backend_bridge(
                     request_id,
                     plugin_id,
                     qualified_action_id,
+                    clicked_at: windows.single().ok().and_then(Window::cursor_position),
                     receiver: rx,
                 });
             }
@@ -497,6 +502,7 @@ pub(crate) fn drive_plugin_backend_bridge(
                     flight.request_id,
                     flight.plugin_id.clone(),
                     flight.qualified_action_id.clone(),
+                    flight.clicked_at,
                     result,
                 ));
                 false
@@ -509,6 +515,7 @@ pub(crate) fn drive_plugin_backend_bridge(
                     flight.request_id,
                     flight.plugin_id.clone(),
                     flight.qualified_action_id.clone(),
+                    flight.clicked_at,
                     Err("backend action worker disconnected".to_owned()),
                 ));
                 false
@@ -516,7 +523,9 @@ pub(crate) fn drive_plugin_backend_bridge(
         }
     });
 
-    for (module_key, generation, request_id, plugin_id, action_id, result) in finished_actions {
+    for (module_key, generation, request_id, plugin_id, action_id, clicked_at, result) in
+        finished_actions
+    {
         let reply = match result {
             Ok(response) => {
                 let mut applied = 0u32;
@@ -545,6 +554,11 @@ pub(crate) fn drive_plugin_backend_bridge(
                             }
                             EffectOutcome::Confirm(_) => {
                                 pending_confirmations += 1;
+                                // Ask by the panel that was clicked, not where
+                                // the last right-click was.
+                                if let Some(at) = clicked_at {
+                                    actions.remember_anchor(at);
+                                }
                             }
                             EffectOutcome::Refused(reason) => {
                                 if let Some(notices) = notices.as_deref_mut() {
