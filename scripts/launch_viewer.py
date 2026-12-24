@@ -1199,7 +1199,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=[],
         help="Additional local plugin directory to pass to spatial_host (repeatable).",
     )
-    parser.add_argument("--no-build", action="store_true", help="Reuse built Rust binaries.")
+    build = parser.add_mutually_exclusive_group()
+    build.add_argument("--no-build", action="store_true", help="Reuse built Rust binaries.")
+    build.add_argument("--build-only", action="store_true", help="Build the Rust binaries and exit.")
     parser.add_argument(
         "--recast",
         action="store_true",
@@ -1402,6 +1404,8 @@ def launch(args: argparse.Namespace) -> int:
     """Build, start the host and viewer, then release their temporary files."""
     if not math.isfinite(args.poll_interval) or args.poll_interval <= 0:
         raise LaunchError(f"Invalid --poll-interval {args.poll_interval}. Use a positive, finite number of seconds.")
+    if args.build_only and (args.recast or args.follow):
+        raise LaunchError("--build-only can't be used with --recast or --follow.")
     workspace_root = resolve_workspace_root()
     if not (args.recast or args.follow):
         return _launch(args, workspace_root)
@@ -1485,6 +1489,8 @@ def _launch(args: argparse.Namespace, workspace_root: Path) -> int:
                             raise LaunchError(f"Missing release binary {binary}. Run without --no-build.")
                 else:
                     _build_workspace_packages(workspace_root, packages, should_stop, managed)
+                if args.build_only:
+                    return 0
 
                 plugins_dir = packaged or Path(scratch) / "plugins"
                 if packaged is None:

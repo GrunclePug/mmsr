@@ -97,6 +97,12 @@ to the host with a temporary token file. It tries `127.0.0.1:8765`, picks a
 free port if needed, and stops the host when you quit. On subsequent runs,
 add `--no-build` to reuse the binaries.
 
+With [GNU Make](https://www.gnu.org/software/make/), `make setup` and
+`make run` do the same, and `make build` only builds. On macOS, use the
+build below instead. The [Makefile](Makefile) lists the other targets. To
+always load a plugin of yours, put `PLUGINS = path/to/plugin` in `local.mk`,
+which Git ignores.
+
 ### Build without Solari and DLSS
 
 Use this build on macOS or if you want to skip the NVIDIA and Vulkan SDKs.
