@@ -382,3 +382,39 @@ func TestLayoutResultAsksToBeProjectedAgainOnlyWhenSet(t *testing.T) {
 		t.Fatalf("unexpected retry_after_ms: %s", plain)
 	}
 }
+
+func TestActionListKeepsRegistrationOrder(t *testing.T) {
+	p := New(WithID("ordered"), WithAlias("ordered"))
+	ids := []string{"approve", "reject", "open", "copy", "share", "delete"}
+	for _, id := range append(ids, "reject") {
+		p.HandleAction(ActionDescriptor{ID: id, Label: id}, nil)
+	}
+	hostConn, pluginConn := net.Pipe()
+	done := make(chan error, 1)
+	go func() {
+		done <- p.RunOverConn(pluginConn)
+		_ = pluginConn.Close()
+	}()
+	defer func() {
+		_ = hostConn.Close()
+		<-done
+	}()
+
+	for call := uint64(1); call <= 5; call++ {
+		req, _ := NewRPCRequest(call, MethodActionList, map[string]any{})
+		if err := WriteJSONRPC(hostConn, req); err != nil {
+			t.Fatal(err)
+		}
+		var listed ActionListResult
+		if err := json.Unmarshal(readRPC(t, hostConn).Response.Result, &listed); err != nil {
+			t.Fatal(err)
+		}
+		got := make([]string, len(listed.Actions))
+		for i, action := range listed.Actions {
+			got[i] = action.ID
+		}
+		if strings.Join(got, " ") != strings.Join(ids, " ") {
+			t.Fatalf("call %d listed %v, want %v", call, got, ids)
+		}
+	}
+}
