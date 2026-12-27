@@ -2459,6 +2459,7 @@ pub(super) mod tests {
 
         // Exercise real ffprobe + poster verification on a tiny synthetic 16K clip
         // when ffmpeg/ffprobe are available on the machine.
+        // MJPEG, because VP9 takes 13 GB of memory for one frame of this size.
         let dir = tempfile::tempdir().unwrap();
         let clip = dir.path().join("16k.mkv");
         let generated = std::process::Command::new("ffmpeg")
@@ -2474,21 +2475,26 @@ pub(super) mod tests {
                 "-frames:v",
                 "1",
                 "-c:v",
-                "libvpx-vp9",
-                "-lossless",
-                "0",
-                "-crf",
-                "63",
-                "-b:v",
-                "0",
-                "-cpu-used",
-                "8",
+                "mjpeg",
+                "-q:v",
+                "31",
                 "-threads",
                 "1",
             ])
             .arg(&clip)
-            .status()
-            .is_ok_and(|s| s.success());
+            .status();
+        // Without ffmpeg this part is skipped; with it, a clip that cannot be made is a failure.
+        let generated = match generated {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            status => {
+                let status = status.unwrap();
+                assert!(
+                    status.success(),
+                    "ffmpeg could not make the 16K clip: {status}"
+                );
+                true
+            }
+        };
         if generated {
             let bytes = fs::read(&clip).unwrap();
             let (w, h, fmt, thumb, _) = verify(&bytes, || false).expect("16K video verifies");
