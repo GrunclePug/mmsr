@@ -1,0 +1,5 @@
+schema = 1
+repo = "poipoi300/Mixed-Media-Spatial-Renderer"
+description = "3D image and video viewer: fly through large media collections arranged by metadata or visual similarity (SigLIP 2 embeddings, t-SNE). Built with Rust and Bevy."
+topics = ["3d-viewer", "bevy", "data-visualization", "embeddings-visualization", "image-viewer", "media-browser", "rust", "siglip", "tsne"]
+searches = ["3d image viewer bevy", "3d image viewer", "embeddings visualization 3d"]
